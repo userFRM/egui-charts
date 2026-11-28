@@ -12766,6 +12766,7 @@ mod tests {
     /// Canvas choices preview on the active chart, change dense-bar grouping and persist.
     #[test]
     fn chart_settings_conflation_reaches_the_demo_chart() {
+        use egui::accesskit::Role;
         use egui_charts::widget::settings::Conflation;
         let ctx = egui::Context::default();
         let mut app = DemoApp::new_at(
@@ -12773,34 +12774,46 @@ mod tests {
             "2026-11-18T15:30:00Z".parse().unwrap(),
             true,
         );
-        let size = egui::vec2(1440.0, 900.0);
-        let click = |app: &mut DemoApp, text: &str| {
-            for _ in 0..5 {
-                ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()));
-            }
-            let texts = ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()));
-            let point = texts
-                .iter()
-                .find(|(label, _)| label == text)
-                .unwrap_or_else(|| panic!("missing {text}"))
-                .1
-                .center();
-            ui_click(&ctx, size, point, |ui| app.show_dialogs(ui.ctx()));
-        };
         // At 0.25 physical pixels per bar, a 1-pixel group has 4 bars, a 4-pixel group 16.
         assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 4);
         app.open_chart_settings_dialog();
-        for text in ["Canvas", "Below 1 px", "Below 4 px"] {
-            click(&mut app, text);
-        }
-        assert!(app.settings_dialog.is_open);
-        assert_eq!(app.chart.config().conflation_threshold, Some(4.0));
-        click(&mut app, "Ok");
-        assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 16);
-        app.open_chart_settings_dialog();
-        for text in ["Canvas", "Below 4 px", "Off", "Ok"] {
-            click(&mut app, text);
-        }
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+        harness.run();
+        harness.get_by_label("Canvas").click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Data conflation")
+            .click();
+        harness.run();
+        harness.get_by_label("Below 4 px").click();
+        harness.run();
+        assert!(harness.state().settings_dialog.is_open);
+        assert_eq!(
+            harness.state().chart.config().conflation_threshold,
+            Some(4.0)
+        );
+        harness.get_by_label("Ok").click();
+        harness.run();
+        assert_eq!(harness.state_mut().chart.prepare_conflation(0.25, 1.0), 16);
+        harness.state_mut().open_chart_settings_dialog();
+        harness.run();
+        harness.get_by_label("Canvas").click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Data conflation")
+            .click();
+        harness.run();
+        harness.get_by_label("Off").click();
+        harness.run();
+        assert!(harness.state().settings_dialog.is_open);
+        assert_eq!(harness.state().chart.config().conflation_threshold, None);
+        harness.get_by_label("Ok").click();
+        harness.run();
+        let app = harness.state_mut();
+        assert!(!app.settings_dialog.is_open);
         assert_eq!(app.chart.config().conflation_threshold, None);
         assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 1);
         let saved = serde_json::to_string(&ChartSettingsState::from_chart(&app.chart)).unwrap();
