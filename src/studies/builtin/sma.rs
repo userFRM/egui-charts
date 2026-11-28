@@ -50,7 +50,7 @@ use std::collections::VecDeque;
 pub struct SMA {
     period: usize,
     values: IndicatorValues,
-    stepper: Stepper<(VecDeque<f64>, Smoothed)>,
+    smoothed: Option<Box<Stepper<(VecDeque<f64>, Smoothed)>>>,
     color: Color32,
     smoothing: SmoothingType,
     smoothing_length: usize,
@@ -68,7 +68,7 @@ impl SMA {
         Self {
             period: period.max(1),
             values: IndicatorValues::new(),
-            stepper: Stepper::default(),
+            smoothed: None,
             color: palette::BLUE,
             smoothing: SmoothingType::None,
             smoothing_length: 14,
@@ -106,7 +106,11 @@ impl Indicator for SMA {
             if smoothing in SmoothingType::WITH_LENGTH,
         smoothing_deviation: number("Band deviation", 0.0, f64::MAX)
             if smoothing in SmoothingType::WITH_BANDS
-    ; {});
+    ; changed => {
+        if changed == "smoothing" {
+            self.values.clear();
+        }
+    });
 
     fn name(&self) -> &str {
         "SMA"
@@ -121,14 +125,34 @@ impl Indicator for SMA {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
+        if self.smoothing == SmoothingType::None {
+            self.smoothed = None;
+            let period = self.period;
+            self.values.truncate(from.min(data.len()));
+            for i in self.values.len()..data.len() {
+                self.values.push(if i + 1 < period {
+                    IndicatorValue::None
+                } else {
+                    // Summed afresh each bar so long series do not accumulate rounding drift.
+                    let window = &data[i + 1 - period..=i];
+                    IndicatorValue::Single(
+                        window.iter().map(|b| b.close).sum::<f64>() / period as f64,
+                    )
+                });
+            }
+            return;
+        }
         let (period, kind, length, deviation) = (
             self.period,
             self.smoothing,
             self.smoothing_length,
             self.smoothing_deviation,
         );
-        self.stepper
-            .run(data, from, &mut self.values, |(window, smoothed), bar| {
+        self.smoothed.get_or_insert_with(Default::default).run(
+            data,
+            from,
+            &mut self.values,
+            |(window, smoothed), bar| {
                 window.push_back(bar.close);
                 if window.len() > period {
                     window.pop_front();
@@ -142,7 +166,8 @@ impl Indicator for SMA {
                     return IndicatorValue::None;
                 }
                 smoothed.next(kind, length, deviation, mean, bar.volume)
-            });
+            },
+        );
     }
 
     fn is_incremental(&self) -> bool {
@@ -156,6 +181,20 @@ impl Indicator for SMA {
     fn colors(&self) -> Vec<Color32> {
         let [average, upper, lower] = self.smoothing_colors;
         vec![self.color, average, upper, lower]
+    }
+
+    fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
+        let [average, upper, lower] = self.smoothing_colors;
+        crate::studies::PlotStyle {
+            color: [self.color, average, upper, lower]
+                .get(line)
+                .copied()
+                .unwrap_or(Color32::WHITE),
+            width: self.line_style(line).width,
+            pattern: crate::model::LineStyle::Solid,
+            plot_type: crate::studies::PlotType::Line,
+            visible: true,
+        }
     }
 
     fn fills(&self) -> Vec<crate::studies::StudyFill> {
@@ -185,6 +224,10 @@ impl Indicator for SMA {
 
     fn clone_box(&self) -> Box<dyn Indicator> {
         Box::new(self.clone())
+    }
+
+    fn line_count(&self) -> usize {
+        1 + self.smoothing.lines()
     }
 
     fn line_names(&self) -> Vec<String> {

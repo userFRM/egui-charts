@@ -56,7 +56,8 @@ pub struct EMA {
     first_seed: bool,
     values: IndicatorValues,
     /// The exponential average of the finite closes stepped so far.
-    stepper: Stepper<(Smoothing, Smoothed)>,
+    stepper: Stepper<Smoothing>,
+    smoothed: Option<Box<Stepper<(Smoothing, Smoothed)>>>,
     color: Color32,
     smoothing: SmoothingType,
     smoothing_length: usize,
@@ -81,6 +82,7 @@ impl EMA {
             first_seed: false,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
+            smoothed: None,
             color: palette::BLUE, // Blue
             smoothing: SmoothingType::None,
             smoothing_length: 14,
@@ -123,7 +125,11 @@ impl Indicator for EMA {
             if smoothing in SmoothingType::WITH_LENGTH,
         smoothing_deviation: number("Band deviation", 0.0, f64::MAX)
             if smoothing in SmoothingType::WITH_BANDS
-    ; {});
+    ; changed => {
+        if changed == "smoothing" {
+            self.values.clear();
+        }
+    });
 
     fn name(&self) -> &str {
         "EMA"
@@ -138,21 +144,34 @@ impl Indicator for EMA {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
-        let (period, kind, length, deviation) = (
-            self.period,
+        let period = self.period;
+        let alpha = 2.0 / (period as f64 + 1.0);
+        let seed = if self.first_seed { 1 } else { period };
+        if self.smoothing == SmoothingType::None {
+            self.smoothed = None;
+            // A bar without a finite close has no value and leaves the average as it was.
+            self.stepper.run(data, from, &mut self.values, |ema, bar| {
+                IndicatorValue::Single(ema.next(bar.close, seed, alpha))
+            });
+            return;
+        }
+        let (kind, length, deviation) = (
             self.smoothing,
             self.smoothing_length,
             self.smoothing_deviation,
         );
-        let alpha = 2.0 / (period as f64 + 1.0);
-        self.stepper
-            .run(data, from, &mut self.values, |(ema, smoothed), bar| {
-                let value = ema.next(bar.close, if self.first_seed { 1 } else { period }, alpha);
+        self.smoothed.get_or_insert_with(Default::default).run(
+            data,
+            from,
+            &mut self.values,
+            |(ema, smoothed), bar| {
+                let value = ema.next(bar.close, seed, alpha);
                 if !value.is_finite() {
                     return IndicatorValue::None;
                 }
                 smoothed.next(kind, length, deviation, value, bar.volume)
-            });
+            },
+        );
     }
 
     fn is_incremental(&self) -> bool {
@@ -166,6 +185,20 @@ impl Indicator for EMA {
     fn colors(&self) -> Vec<Color32> {
         let [average, upper, lower] = self.smoothing_colors;
         vec![self.color, average, upper, lower]
+    }
+
+    fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
+        let [average, upper, lower] = self.smoothing_colors;
+        crate::studies::PlotStyle {
+            color: [self.color, average, upper, lower]
+                .get(line)
+                .copied()
+                .unwrap_or(Color32::WHITE),
+            width: self.line_style(line).width,
+            pattern: crate::model::LineStyle::Solid,
+            plot_type: crate::studies::PlotType::Line,
+            visible: true,
+        }
     }
 
     fn fills(&self) -> Vec<crate::studies::StudyFill> {
@@ -195,6 +228,10 @@ impl Indicator for EMA {
 
     fn clone_box(&self) -> Box<dyn Indicator> {
         Box::new(self.clone())
+    }
+
+    fn line_count(&self) -> usize {
+        1 + self.smoothing.lines()
     }
 
     fn line_names(&self) -> Vec<String> {

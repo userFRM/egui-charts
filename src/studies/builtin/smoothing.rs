@@ -350,4 +350,35 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn disabling_moving_average_smoothing_releases_extra_output_columns() {
+        use crate::studies::{EMA, SMA};
+
+        let fixture = bars(&[(9., 1.), (7., 3.), (6., 2.), (2., 4.)]);
+        for mut study in [
+            Box::new(SMA::new(2)) as Box<dyn Indicator>,
+            Box::new(EMA::new(2)),
+        ] {
+            study.set_input("smoothing", InputValue::Choice(2)).unwrap();
+            study.calculate(&fixture);
+            assert_eq!(study.values().columns().len(), 4);
+
+            study.set_input("smoothing", InputValue::Choice(0)).unwrap();
+            study.calculate(&fixture[..3]);
+            study.update(&fixture, 3);
+            assert_eq!(study.line_count(), 1);
+            assert_eq!(study.values().columns().len(), 1, "{}", study.name());
+            let resumed = study.values().line(0).to_vec();
+            study.calculate(&fixture);
+            for (resumed, fresh) in resumed.iter().zip(study.values().line(0)) {
+                assert!(resumed == fresh || resumed.is_nan() && fresh.is_nan());
+            }
+
+            study.set_input("smoothing", InputValue::Choice(2)).unwrap();
+            study.calculate(&fixture);
+            assert_eq!(study.line_count(), 4);
+            assert_eq!(study.values().columns().len(), 4);
+        }
+    }
 }
