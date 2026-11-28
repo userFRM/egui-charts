@@ -1252,9 +1252,7 @@ impl ProfileStudy {
             let time = bar.time;
             while opens.next_if(|&(open, _)| open < time).is_some() {}
             // Executions in a slot that no bar of the range opens belong to bars it lacks.
-            let Some(&(open, i)) = opens.peek() else {
-                return None;
-            };
+            let &(open, i) = opens.peek()?;
             if open != time {
                 return None;
             }

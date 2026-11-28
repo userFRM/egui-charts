@@ -1256,7 +1256,7 @@ mod tests {
                     0..1,
                     0,
                     &price,
-                    &study.tpo().unwrap(),
+                    study.tpo().unwrap(),
                     Some(1.0),
                     &crate::model::Timeframe::Min30.into(),
                     |_, _| 30.0,
