@@ -8,7 +8,10 @@ use crate::widget::settings::ChartSettingsState;
 pub enum SettingsAction {
     /// No action taken
     None,
-    /// Apply the given settings state to the chart
+    /// Apply the given settings to the chart. After
+    /// [`SettingsDialog::show_preview_for_chart`](super::SettingsDialog::show_preview_for_chart)
+    /// the chart is restored to its opening state; apply in one
+    /// [`Chart::user_action`](crate::Chart::user_action) to record one undo step.
     Apply(Box<ChartSettingsState>),
     /// Apply the given settings state to every chart of the layout, with
     /// [`LayoutCopy::Settings`](crate::widget::LayoutCopy::Settings). Offered after
@@ -23,9 +26,11 @@ pub enum SettingsAction {
     },
     /// Empty depth columns and heatmap textures through
     /// [`Chart::clear_depth_history`](crate::Chart::clear_depth_history). The Order flow tab's
-    /// Release memory button leaves the dialog open; edited settings still apply only with Ok.
+    /// Release memory button leaves the dialog open; edited settings stay pending until Ok or Cancel.
     ClearDepthHistory,
-    /// Cancel and discard pending settings changes
+    /// Discard pending settings changes, which
+    /// [`SettingsDialog::show_preview_for_chart`](super::SettingsDialog::show_preview_for_chart)
+    /// has already taken off the chart.
     Cancel,
     /// Save current settings as a named template
     SaveTemplate(String),

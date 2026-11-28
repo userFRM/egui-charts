@@ -1639,7 +1639,10 @@ impl DemoApp {
         self.show_templates(ctx);
 
         // Chart settings.
-        match self.settings_dialog.show(ctx, &self.theme) {
+        match self
+            .settings_dialog
+            .show_preview_for_chart(ctx, &self.theme, &mut self.chart)
+        {
             SettingsAction::Apply(state) => self.apply_chart_settings(*state),
             SettingsAction::ApplyToAll(state) => {
                 self.request_layout_copy(LayoutCopy::Settings(state))
@@ -13104,7 +13107,7 @@ mod tests {
     }
 
     /// The demo opens the footprint colouring rows, hides side shade pickers when unused,
-    /// and applies the accepted choice to its chart.
+    /// previews the choice on its chart and keeps it with Ok.
     #[test]
     fn footprint_colourings_reach_the_chart_through_demo_settings() {
         use egui_charts::model::FootprintColor;
@@ -13165,8 +13168,8 @@ mod tests {
         assert!(scroll_to(&mut app, "Buy shade 1").is_none());
         assert_eq!(
             app.chart.chart_type_params().footprint_color_by,
-            FootprintColor::VolumeSteps,
-            "the choice stays staged until Ok"
+            FootprintColor::LargerSide,
+            "the chart previews the choice"
         );
         let ok = scroll_to(&mut app, "Ok").expect("Ok");
         ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));

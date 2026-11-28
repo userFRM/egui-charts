@@ -44,6 +44,10 @@ pub struct SettingsDialog {
     pub is_open: bool,
     active_tab: SettingsTab,
     settings: ChartSettingsState,
+    /// Settings the dialog opened with; returning to them ends the preview.
+    opened: ChartSettingsState,
+    /// The edited settings last shown on the chart.
+    previewed: Option<ChartSettingsState>,
     /// Current template name (empty if using default/unsaved settings)
     template_name: String,
     /// Whether the template dropdown menu is open
@@ -173,6 +177,8 @@ impl SettingsDialog {
             margin_bottom_str: format!("{}", settings.margins.bottom_percent),
             margin_right_str: format!("{}", settings.margins.right_bars),
             settings,
+            opened: ChartSettingsState::default(),
+            previewed: None,
             template_name: String::new(),
             template_menu_open: false,
             templates: TemplateStore::new(StoreKind::ChartTemplates),
@@ -290,6 +296,7 @@ impl SettingsDialog {
         self.release_depth_history = false;
         self.opened_font_family = settings.scales_appearance.font_family.clone();
         self.opened_precision = settings.precision;
+        self.opened = settings.clone();
         self.settings = settings;
         self.active_tab = SettingsTab::Symbol;
         self.update_color_pickers_from_settings();
@@ -352,6 +359,7 @@ impl SettingsDialog {
     }
 
     /// Show the dialog and return the requested action.
+    /// [`Self::show_preview_for_chart`] also previews the edits on a chart.
     pub fn show(&mut self, ctx: &Context, theme: &Theme) -> SettingsAction {
         self.templates.poll(ctx);
         let mut action = SettingsAction::None;
@@ -463,16 +471,7 @@ impl SettingsDialog {
         }
 
         if let SettingsAction::Apply(settings) = &mut action {
-            let basic = &mut settings.chart_basic_styles;
-            for (color, themed) in [
-                (&mut basic.background_color, theme.chart.bg),
-                (&mut basic.background_gradient_top, theme.chart.bg),
-                (&mut basic.background_gradient_bottom, theme.chart.bg_axis),
-            ] {
-                if *color == Color32::PLACEHOLDER {
-                    *color = themed;
-                }
-            }
+            resolve_backgrounds(settings, theme);
         }
 
         if let Some((name, volume)) = self.sound_preview.take() {
@@ -482,6 +481,77 @@ impl SettingsDialog {
             return SettingsAction::ClearDepthHistory;
         }
         action
+    }
+
+    /// Show the dialog as [`Self::show`] does, previewing edits on `chart` without recording
+    /// history. Cancel, Escape, closing the window and [`Self::close`] restore the chart before
+    /// its first preview. [`SettingsAction::Apply`] and [`SettingsAction::ApplyToAll`] restore
+    /// it too: the host applies their settings in one [`Chart::user_action`](crate::Chart::user_action)
+    /// to record one undo step. An invalid edit keeps the last valid preview.
+    ///
+    /// Hours changes reload history while previewing and again when restored. Host-owned
+    /// Trading and Alerts groups, dividend adjustment and the history needed for futures data
+    /// choices apply on Ok only. Call every frame from opening until closing with the same
+    /// chart; after [`Self::close`] the next call restores it.
+    pub fn show_preview_for_chart(
+        &mut self,
+        ctx: &Context,
+        theme: &Theme,
+        chart: &mut crate::widget::Chart,
+    ) -> SettingsAction {
+        let action = self.show(ctx, theme);
+        if !self.is_open {
+            if self.previewed.take().is_some() {
+                chart.end_preview();
+                ctx.request_repaint();
+            }
+            return action;
+        }
+        let shown = self.previewed.as_ref().unwrap_or(&self.opened);
+        if self.settings == *shown || self.edit_error().is_some() {
+            return action;
+        }
+        if self.settings == self.opened {
+            chart.end_preview();
+            self.previewed = None;
+        } else {
+            let mut staged = self.settings.clone();
+            resolve_backgrounds(&mut staged, theme);
+            // A user action or a drag holds history: try again next frame.
+            if chart
+                .preview_action(|chart| staged.apply_to_chart(chart))
+                .is_none()
+            {
+                return action;
+            }
+            self.previewed = Some(self.settings.clone());
+        }
+        ctx.request_repaint();
+        action
+    }
+
+    /// Why Ok is disabled, if it is.
+    fn edit_error(&self) -> Option<String> {
+        self.settings
+            .validate()
+            .err()
+            .map(|error| error.to_string())
+            .or_else(|| {
+                // Margins leaving no room for prices are kept when unedited; the fit ignores them.
+                let (top, bottom) = (
+                    self.settings.margins.top_percent,
+                    self.settings.margins.bottom_percent,
+                );
+                (top + bottom >= 100.0 && (top, bottom) != self.loaded_margins).then(|| {
+                    crate::widget::settings::ChartSettingsError::Margins { top, bottom }.to_string()
+                })
+            })
+            .or_else(|| {
+                (self.margin_top_str.parse::<f32>().is_err()
+                    || self.margin_bottom_str.parse::<f32>().is_err()
+                    || self.margin_right_str.parse::<f32>().is_err())
+                .then(|| "Enter valid margins".to_owned())
+            })
     }
 
     fn draw_content(&mut self, ui: &mut Ui, theme: &Theme) -> SettingsAction {
@@ -537,27 +607,7 @@ impl SettingsDialog {
         });
         self.active_tab = active;
 
-        let error = self
-            .settings
-            .validate()
-            .err()
-            .map(|error| error.to_string())
-            .or_else(|| {
-                // Margins leaving no room for prices are kept when unedited; the fit ignores them.
-                let (top, bottom) = (
-                    self.settings.margins.top_percent,
-                    self.settings.margins.bottom_percent,
-                );
-                (top + bottom >= 100.0 && (top, bottom) != self.loaded_margins).then(|| {
-                    crate::widget::settings::ChartSettingsError::Margins { top, bottom }.to_string()
-                })
-            })
-            .or_else(|| {
-                (self.margin_top_str.parse::<f32>().is_err()
-                    || self.margin_bottom_str.parse::<f32>().is_err()
-                    || self.margin_right_str.parse::<f32>().is_err())
-                .then(|| "Enter valid margins".to_owned())
-            });
+        let error = self.edit_error();
         let (ok, cancel) = DialogFooter::new("Ok")
             .secondary("Cancel")
             .primary_enabled(error.is_none())
@@ -1070,6 +1120,20 @@ impl SettingsDialog {
             && !menu_rect.contains(pos)
         {
             self.template_menu_open = false;
+        }
+    }
+}
+
+/// Resolve theme backgrounds as Ok hands them to the host.
+fn resolve_backgrounds(settings: &mut ChartSettingsState, theme: &Theme) {
+    let basic = &mut settings.chart_basic_styles;
+    for (color, themed) in [
+        (&mut basic.background_color, theme.chart.bg),
+        (&mut basic.background_gradient_top, theme.chart.bg),
+        (&mut basic.background_gradient_bottom, theme.chart.bg_axis),
+    ] {
+        if *color == Color32::PLACEHOLDER {
+            *color = themed;
         }
     }
 }

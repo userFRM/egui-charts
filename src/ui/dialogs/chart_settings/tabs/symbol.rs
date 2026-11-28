@@ -654,7 +654,9 @@ mod tests {
             },
             |ui| {
                 chart.show(ui);
-                if let SettingsAction::Apply(settings) = dialog.show(ui.ctx(), theme) {
+                if let SettingsAction::Apply(settings) =
+                    dialog.show_preview_for_chart(ui.ctx(), theme, chart)
+                {
                     chart.begin_user_action();
                     settings.apply_to_chart(chart).unwrap();
                     chart.end_user_action();
@@ -831,13 +833,14 @@ mod tests {
         }
     }
 
-    /// Real pointer edits reach the painter only after acceptance; Cancel keeps the original
-    /// component and scale settings in both themes. Templates saved before Ok retain each
-    /// chart type's independent previous-close rule.
+    /// Real pointer edits preview on the chart; Cancel restores the original component and scale
+    /// settings without history, and Ok records one undo step in both themes. Templates saved
+    /// before Ok retain each chart type's independent previous-close rule.
     #[test]
     fn candle_dialogs_accept_and_cancel_component_and_scale_edits() {
         for theme in [Theme::light(), Theme::dark()] {
             for (kind, label) in [
+                (ChartType::Candles, "Body"),
                 (ChartType::Candles, "Color bars based on previous close"),
                 (ChartType::Heikin, "Body"),
                 (ChartType::Heikin, "Borders"),
@@ -888,7 +891,45 @@ mod tests {
                     for _ in 0..3 {
                         frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
                     }
+                    let edits = chart.edit_count();
                     click(&ctx, &mut chart, &mut dialog, &theme, label);
+                    let mut edited = before.candle_colors.clone();
+                    match label {
+                        "Body" => edited.show_body = false,
+                        "Borders" => edited.show_border = false,
+                        "Wick" => edited.show_wick = false,
+                        "Color bars based on previous close" => {
+                            edited.color_by_previous_close = kind == ChartType::Candles;
+                        }
+                        "Use original prices on scale" => {}
+                        "Reset to defaults" => {
+                            edited = crate::widget::settings::CandleColorConfig {
+                                show_border: true,
+                                ..Default::default()
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    let components = |painted: &[Shape], plot: Rect, style: &crate::widget::settings::CandleColorConfig| {
+                        let body = painted.iter().any(|s| matches!(s, Shape::Rect(r)
+                            if plot.contains(r.rect.center()) && r.fill == style.body_up));
+                        let border = painted.iter().any(|s| matches!(s, Shape::Rect(r)
+                            if plot.contains(r.rect.center()) && r.stroke.color == style.border_up));
+                        let wick = painted.iter().any(|s| matches!(s, Shape::LineSegment { points, stroke }
+                            if plot.contains(points[0]) && points[0].x == points[1].x && stroke.color == style.wick_up));
+                        assert_eq!(body, style.show_body);
+                        assert_eq!(border, style.show_border && style.border_up != style.body_up);
+                        assert_eq!(wick, style.show_wick);
+                    };
+                    let painted = crate::widget::test_frames::shapes(&ctx, &mut chart, 0.5, vec![]);
+                    assert!(dialog.is_open);
+                    assert_eq!(ChartSettingsState::from_chart(&chart).candle_colors, edited);
+                    assert!(!chart.can_undo());
+                    assert_eq!(chart.edit_count(), edits);
+                    components(&painted, chart.get_rendered_price_rect(), &edited);
+                    if label == "Use original prices on scale" {
+                        assert!(chart.chart_type_params().styles.heikin.real_price_only);
+                    }
                     if label == "Color bars based on previous close" {
                         // Saving before Ok must carry the edit even when loaded on another type.
                         let saved = serde_json::to_string(dialog.settings()).unwrap();
@@ -933,25 +974,11 @@ mod tests {
                     // Theme colours only apply once a frame has run, so compare the candle
                     // settings rather than the whole state.
                     let style = after.candle_colors.clone();
-                    let mut expected = before.candle_colors.clone();
-                    if accept {
-                        match label {
-                            "Body" => expected.show_body = false,
-                            "Borders" => expected.show_border = false,
-                            "Wick" => expected.show_wick = false,
-                            "Color bars based on previous close" => {
-                                expected.color_by_previous_close = kind == ChartType::Candles;
-                            }
-                            "Use original prices on scale" => {}
-                            "Reset to defaults" => {
-                                expected = crate::widget::settings::CandleColorConfig {
-                                    show_border: true,
-                                    ..Default::default()
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
+                    let expected = if accept {
+                        edited
+                    } else {
+                        before.candle_colors.clone()
+                    };
                     assert_eq!(style, expected);
                     let styles = &chart.chart_type_params().styles;
                     assert_eq!(
@@ -978,31 +1005,26 @@ mod tests {
                     );
                     // Paint the accepted state after the modal has closed.
                     let painted = crate::widget::test_frames::shapes(&ctx, &mut chart, 1.0, vec![]);
-                    let plot = chart.get_rendered_price_rect();
-                    let body = painted.iter().any(|s| {
-                        matches!(s, Shape::Rect(r)
-                        if plot.contains(r.rect.center()) && r.fill == style.body_up)
-                    });
-                    assert_eq!(body, style.show_body);
-                    let border = painted.iter().any(|s| {
-                        matches!(s, Shape::Rect(r)
-                        if plot.contains(r.rect.center()) && r.stroke.color == style.border_up)
-                    });
-                    let wick = painted.iter().any(|s| matches!(s, Shape::LineSegment { points, stroke }
-                        if plot.contains(points[0]) && points[0].x == points[1].x && stroke.color == style.wick_up));
-                    // Only the defaults restored by the reset share the body's colour.
-                    assert_eq!(
-                        border,
-                        style.show_border && style.border_up != style.body_up
-                    );
-                    assert_eq!(wick, style.show_wick);
+                    components(&painted, chart.get_rendered_price_rect(), &style);
+                    if accept {
+                        assert!(chart.can_undo());
+                        assert!(chart.undo());
+                        assert_eq!(
+                            ChartSettingsState::from_chart(&chart).candle_colors,
+                            before.candle_colors
+                        );
+                        assert!(!chart.can_undo());
+                    } else {
+                        assert!(!chart.can_undo());
+                        assert_eq!(chart.edit_count(), edits);
+                    }
                 }
             }
         }
     }
 
-    /// Each switch of the HLC area hides its own line or fill through the dialog and the painter
-    /// after acceptance only, in both themes, while undo and saved charts keep every value apart.
+    /// Each HLC area switch hides its line or fill through the painter after Ok, and Cancel
+    /// restores it in both themes, while undo and saved charts keep every value apart.
     #[test]
     fn hlc_area_dialog_edits_reach_the_painter_and_keep_independent_saved_values() {
         use crate::model::{HlcAreaStyle, LinePlotStyle};
@@ -1249,8 +1271,8 @@ mod tests {
 
     /// Bars colour by their own open or the previous close, and columns reach the selected price
     /// in their own colours, comparing their close with the previous close or their own open,
-    /// through the painter after acceptance only, in both themes. Undo and saved charts keep these values
-    /// apart from the candle and line settings, and a layout saved before columns had colours
+    /// through the painter after Ok, with Cancel restoring them in both themes. Undo and saved
+    /// charts keep these apart from candle and line settings; a layout saved before columns had colours
     /// draws them in its candle body colours.
     #[test]
     fn bars_and_columns_dialog_edits_reach_the_painter_and_keep_independent_saved_values() {
