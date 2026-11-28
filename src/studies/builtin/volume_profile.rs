@@ -1265,7 +1265,7 @@ impl ProfileStudy {
                 } else {
                     candle.close >= candle.open
                 };
-                merged.absorb_grouped((&sided(bar, up)).into(), 1);
+                merged.absorb_grouped(&sided(bar, up), 1);
             } else {
                 merged.absorb_grouped(bar, 1);
             }

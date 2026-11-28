@@ -1594,6 +1594,8 @@ mod tests {
             tick_size: 0.0,
             period_minutes: 30,
             initial_balance_minutes: 60,
+            initial_balance_periods: 0,
+            auto_rows_nearest: false,
             value_area_pct: 0.70,
             display_mode: crate::model::TPODisplayMode::Letters,
             split_periods: false,
