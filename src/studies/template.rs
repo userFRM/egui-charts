@@ -1422,6 +1422,17 @@ impl StudyTemplate {
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
             changed = true;
         }
+        // Restore the preset before explicit sources so saved symbols win over its side effects.
+        if study == "Cumulative Volume Index"
+            && declares("exchange")
+            && declares("original_calculation")
+            && let Some(at) = template.inputs.iter().position(|(id, _)| id == "exchange")
+            && at > 0
+        {
+            let exchange = template.inputs.remove(at);
+            template.inputs.insert(0, exchange);
+            changed = true;
+        }
         changed.then_some(template)
     }
 
@@ -1455,7 +1466,7 @@ mod tests {
     fn saved_calendar_and_breadth_studies_keep_values_and_presentation() {
         use crate::model::{BarClock, Timeframe};
         use crate::studies::{StudyCell, StudyData};
-        let saves: Vec<StudyTemplate> = [
+        let mut saves: Vec<StudyTemplate> = [
             r#"{"name":"Performance","inputs":[["symbols",{"Text":"AAPL, NASDAQ:AMZN, EURUSD, ES1!, BTCUSD"}],["include_chart_symbol",{"Toggle":true}],["periods",{"Text":"1W, 1M, 3M, 6M, 12M, YTD, 5Y"}],["positive_color",{"Color":[8,153,129,255]}],["negative_color",{"Color":[242,55,69,255]}],["color_cutoff",{"Number":10.0}],["table_position",{"Choice":4}],["table_width",{"Number":100.0}],["table_height",{"Number":95.0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Performance.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"None"}"#,
             r#"{"name":"Advance/Decline Line","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_ISSUES"}],["declining_symbol",{"Symbol":"DECLINING_ISSUES"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.AdvanceDeclineLine.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
             r#"{"name":"Advance/Decline Ratio","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_ISSUES"}],["declining_symbol",{"Symbol":"DECLINING_ISSUES"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.AdvanceDeclineRatio.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
@@ -1463,6 +1474,21 @@ mod tests {
             r#"{"name":"52W High/Low","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Week52HighLowLevels.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[233,30,99,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
             r#"{"name":"Higher Interval Candles","inputs":[["auto_interval",{"Toggle":true}],["interval",{"Choice":14}],["extended_hours",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.HigherIntervalCandles.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#
         ].into_iter().map(|text| serde_json::from_str(text).unwrap()).collect();
+        // An older custom source can have the same key as a newly offered exchange preset.
+        let mut custom = saves
+            .iter()
+            .find(|save| save.name == "Cumulative Volume Index")
+            .unwrap()
+            .clone();
+        for (id, value) in &mut custom.inputs {
+            if id == "advancing_symbol" {
+                *value = InputValue::Symbol("ADVANCING_VOLUME_NASDAQ".into());
+            }
+            if id == "declining_symbol" {
+                *value = InputValue::Symbol("DECLINING_VOLUME_NASDAQ".into());
+            }
+        }
+        saves.push(custom);
         let bar =
             |time: &str, close| Bar::new(time.parse().unwrap(), close, close, close, close, 1.0);
         let chart = [
@@ -1539,7 +1565,27 @@ mod tests {
                         "Advance/Decline Line"
                         | "Advance/Decline Ratio"
                         | "Cumulative Volume Index" => {
+                            let inputs = study
+                                .inputs()
+                                .into_iter()
+                                .map(|input| (input.id, input.value))
+                                .collect::<Vec<_>>();
+                            let settings = study.settings();
+                            study.apply_settings(&inputs, settings).unwrap();
                             let requests = study.data_requests();
+                            for (request, id) in requests
+                                .iter()
+                                .zip(["advancing_symbol", "declining_symbol"])
+                            {
+                                let expected =
+                                    saved.inputs.iter().find(|(saved, _)| saved == id).unwrap();
+                                if InputValue::Symbol(request.symbol.clone()) != expected.1 {
+                                    failures.push(format!(
+                                        "{} saved {id}: {}",
+                                        saved.name, request.symbol
+                                    ));
+                                }
+                            }
                             if requests.len() != 2 {
                                 failures.push(format!("{} requests", saved.name));
                             }

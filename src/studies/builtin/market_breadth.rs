@@ -194,9 +194,10 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
             ("declining_symbol", InputValue::Symbol(value)) => self.declining_symbol = value,
             ("unchanged_symbol", InputValue::Symbol(value)) => self.unchanged_symbol = value,
             ("exchange", InputValue::Choice(at)) => {
-                if EXCHANGES
-                    .iter()
-                    .any(|(_, a, d)| self.advancing_symbol == *a && self.declining_symbol == *d)
+                if at != self.exchange
+                    && EXCHANGES
+                        .iter()
+                        .any(|(_, a, d)| self.advancing_symbol == *a && self.declining_symbol == *d)
                 {
                     self.advancing_symbol = EXCHANGES[at].1.into();
                     self.declining_symbol = EXCHANGES[at].2.into();
@@ -537,6 +538,20 @@ mod tests {
             study.set_input(id, value).unwrap();
         }
         assert_eq!(keys(&study), ["MY_UP", "MY_DOWN"]);
+        // Explicit sources stay explicit when a saved exchange names another preset.
+        for (id, key) in [
+            ("advancing_symbol", "ADVANCING_VOLUME"),
+            ("declining_symbol", "DECLINING_VOLUME"),
+        ] {
+            study.set_input(id, InputValue::Symbol(key.into())).unwrap();
+        }
+        let restored = crate::studies::StudyTemplate::from_study(&study)
+            .create()
+            .unwrap();
+        assert_eq!(
+            keys(restored.as_ref()),
+            ["ADVANCING_VOLUME", "DECLINING_VOLUME"]
+        );
         let defaults: Vec<_> = study
             .inputs()
             .into_iter()
