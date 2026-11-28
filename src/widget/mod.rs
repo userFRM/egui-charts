@@ -523,6 +523,9 @@ pub struct Chart {
     pub(crate) layout_inactive: bool,
     /// The layout's field selectors occupy the right end of the status line's first row this frame.
     pub(crate) layout_link_controls: bool,
+    /// `Some` while a grid preset of a [`ChartLayout`] with more than one chart shows this chart,
+    /// which then reports an Alt (Option) plot click as `Some(true)`.
+    pub(crate) layout_alt_click: Option<bool>,
     /// `Control::Settings` is hidden: the legend's series settings button, the settings buttons
     /// of study and added series legend rows and the price axis corner's scale settings button
     /// are not drawn.
