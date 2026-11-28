@@ -8,8 +8,9 @@ use std::ops::Range;
 
 /// Candles spanning the loaded bars of a higher interval, which follows the chart's by default.
 ///
-/// The automatic interval is two hours on charts below one minute whose interval divides two
-/// hours, one day on the other charts below one day, one week below one week, one month below one
+/// The automatic interval is two hours on charts below one minute, a bar that runs past two hours
+/// staying with the period it opens in, one day on the other charts below one day, one week below
+/// one week, one month below one
 /// month, three months below three months and twelve months from there on. Turning it off
 /// aggregates into the chosen interval, which must be longer than the chart's.
 ///
@@ -108,9 +109,18 @@ impl HigherIntervalCandles {
                 Some(session) => self.instrument.clone().with_session(session.clone()),
                 None => self.instrument.clone(),
             };
+            // Non-dividing seconds bars join the period of their open, retaining session hours.
+            let source = if self.automatic
+                && source.duration_ms() < Timeframe::Min1.duration_ms()
+                && 7_200_000 % source.duration_ms() != 0
+            {
+                self.clock.for_timeframe(Timeframe::Sec1)
+            } else {
+                self.clock.clone()
+            };
             crate::data::resample_periods(
                 &bars,
-                self.clock.clone(),
+                source,
                 target,
                 &instrument,
                 self.extended_hours,
@@ -142,9 +152,8 @@ impl HigherIntervalCandles {
 fn automatic_interval(source: Timeframe) -> Timeframe {
     let months = |count| Timeframe::Months(NonZeroU32::new(count).unwrap());
     match source.duration_ms() {
-        // Below a minute, an interval that does not divide two hours has a bar across a two-hour
-        // boundary, but its bars still nest in the day. Ticks have no duration and no output.
-        ms if ms < Timeframe::Min1.duration_ms() && 7_200_000_i64.checked_rem(ms) == Some(0) => {
+        // Below a minute, two-hour periods; a straddling bar stays with the period it opens in.
+        ms if ms < Timeframe::Min1.duration_ms() => {
             Timeframe::Custom(NonZeroU64::new(7200).unwrap())
         }
         ms if ms < Timeframe::Day1.duration_ms() => Timeframe::Day1,
@@ -334,17 +343,17 @@ mod tests {
                 ],
                 &["2024-03-08T00:00:00Z", "2024-03-08T02:00:00Z"],
             ),
-            // Seven seconds do not divide two hours: the bar from 01:59:56 runs past 02:00, so each
-            // day is a period.
+            // Seven seconds do not divide two hours: the bar from 01:59:56 runs past 02:00
+            // and stays with the period it opens in.
             (
                 Timeframe::Custom(NonZeroU64::new(7).unwrap()),
                 [
+                    "2024-03-08T01:59:42Z",
                     "2024-03-08T01:59:56Z",
                     "2024-03-08T02:00:03Z",
-                    "2024-03-09T01:59:56Z",
-                    "2024-03-09T02:00:10Z",
+                    "2024-03-08T02:00:10Z",
                 ],
-                &["2024-03-08T00:00:00Z", "2024-03-09T00:00:00Z"],
+                &["2024-03-08T00:00:00Z", "2024-03-08T02:00:00Z"],
             ),
             (
                 Timeframe::Min15,
