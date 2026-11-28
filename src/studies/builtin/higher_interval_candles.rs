@@ -25,10 +25,13 @@ use std::ops::Range;
 ///
 /// [`Indicator::candles`] exposes period OHLCV and source ranges. The two output columns contain
 /// each period's close on its source bars, in the up or down column; unchanged closes count as up.
+/// Older templates keep daily automatic grouping on seconds intervals that do not divide two
+/// hours through the Original automatic interval input.
 #[derive(Clone, Debug)]
 pub struct HigherIntervalCandles {
     interval: Timeframe,
     automatic: bool,
+    original_calculation: bool,
     clock: BarClock,
     instrument: Instrument,
     extended_hours: bool,
@@ -45,6 +48,7 @@ impl HigherIntervalCandles {
         Self {
             interval,
             automatic: false,
+            original_calculation: false,
             clock: BarClock::new(Timeframe::Min1),
             instrument: Instrument::new(""),
             extended_hours: true,
@@ -80,7 +84,14 @@ impl HigherIntervalCandles {
             return;
         };
         let interval = if self.automatic {
-            automatic_interval(source)
+            if self.original_calculation
+                && source.duration_ms() < Timeframe::Min1.duration_ms()
+                && 7_200_000_i64.checked_rem(source.duration_ms()) != Some(0)
+            {
+                Timeframe::Day1
+            } else {
+                automatic_interval(source)
+            }
         } else {
             self.interval
         };
@@ -111,6 +122,7 @@ impl HigherIntervalCandles {
             };
             // Non-dividing seconds bars join the period of their open, retaining session hours.
             let source = if self.automatic
+                && !self.original_calculation
                 && source.duration_ms() < Timeframe::Min1.duration_ms()
                 && 7_200_000 % source.duration_ms() != 0
             {
@@ -212,6 +224,13 @@ impl Indicator for HigherIntervalCandles {
         let intervals = self.intervals();
         vec![
             StudyInput::new(
+                "original_calculation",
+                "Original automatic interval",
+                InputValue::Toggle(self.original_calculation),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false)),
+            StudyInput::new(
                 "auto_interval",
                 "Automatic interval",
                 InputValue::Toggle(self.automatic),
@@ -246,6 +265,9 @@ impl Indicator for HigherIntervalCandles {
                     .intervals()
                     .get(index)
                     .ok_or_else(|| crate::studies::StudyError::invalid_input(id))?
+            }
+            ("original_calculation", InputValue::Toggle(enabled)) => {
+                self.original_calculation = enabled
             }
             ("auto_interval", InputValue::Toggle(enabled)) => self.automatic = enabled,
             ("extended_hours", InputValue::Toggle(enabled)) => self.extended_hours = enabled,

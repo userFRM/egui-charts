@@ -74,9 +74,12 @@ enum Period {
 
 impl Period {
     /// The date the period starts from before `date`, or `None` before the calendar's start.
-    fn target(self, date: NaiveDate) -> Option<NaiveDate> {
+    fn target(self, date: NaiveDate, original: bool) -> Option<NaiveDate> {
         match self {
             Self::Days(days) => date.checked_sub_days(Days::new(days)),
+            Self::Months(months) if original => {
+                date.checked_sub_months(chrono::Months::new(months))
+            }
             Self::Months(months) => {
                 let month =
                     i64::from(date.year()) * 12 + i64::from(date.month0()) - i64::from(months);
@@ -84,6 +87,9 @@ impl Period {
                 NaiveDate::from_ymd_opt(year, month.rem_euclid(12) as u32 + 1, 1)?
                     .checked_add_days(Days::new(u64::from(date.day0())))
             }
+            Self::YearToDate if original => NaiveDate::from_ymd_opt(date.year(), 1, 1)
+                .filter(|first| *first < date)
+                .or_else(|| date.pred_opt()),
             Self::YearToDate => NaiveDate::from_ymd_opt(date.year(), 1, 1)?.pred_opt(),
         }
     }
@@ -91,8 +97,11 @@ impl Period {
 
 /// Latest close's percentage change over calendar periods, of the chart symbol and of listed
 /// symbols, shown as a table. The study opens in a pane of its own.
+/// Older templates keep their calendar rules, caption, row order and signed percentages through
+/// the Original calculation and table input; new studies use the defaults described above.
 #[derive(Clone, Debug)]
 pub struct Performance {
+    original_calculation: bool,
     days: ExchangeDays,
     values: IndicatorValues,
     stepper: Stepper<State>,
@@ -164,6 +173,7 @@ impl Performance {
     /// supplied.
     pub fn new() -> Self {
         Self {
+            original_calculation: false,
             days: ExchangeDays::default(),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
@@ -225,12 +235,24 @@ impl Performance {
         let listed = table_periods(&self.periods);
         let mut starts = Vec::new();
         if let Some(&Close { date, .. }) = self.history.last() {
-            starts.extend(PERIODS.iter().map(|(_, period)| period.target(date)));
-            starts.extend(listed.iter().map(|(_, period)| period.target(date)));
+            starts.extend(
+                PERIODS
+                    .iter()
+                    .map(|(_, period)| period.target(date, self.original_calculation)),
+            );
+            starts.extend(
+                listed
+                    .iter()
+                    .map(|(_, period)| period.target(date, self.original_calculation)),
+            );
         }
         for compared in &self.compared {
             if let Some(&Close { date, .. }) = compared.closes.last() {
-                starts.extend(listed.iter().map(|(_, period)| period.target(date)));
+                starts.extend(
+                    listed
+                        .iter()
+                        .map(|(_, period)| period.target(date, self.original_calculation)),
+                );
             }
         }
         starts.into_iter().flatten().min()
@@ -247,7 +269,15 @@ impl Performance {
             periods
                 .iter()
                 .map(|&(_, period)| {
-                    latest.and_then(|close| change(close.value, close.date, period, histories))
+                    latest.and_then(|close| {
+                        change(
+                            close.value,
+                            close.date,
+                            period,
+                            histories,
+                            self.original_calculation,
+                        )
+                    })
                 })
                 .collect::<Vec<_>>()
         };
@@ -271,7 +301,7 @@ impl Performance {
             (label, changes(latest.as_ref(), [own, &self.daily[..]]))
         });
         let listed = self.compared_symbols();
-        if !listed.contains(&self.chart_symbol.as_str()) {
+        if self.original_calculation || !listed.contains(&self.chart_symbol.as_str()) {
             rows.extend(chart_row.take());
         }
         for symbol in listed {
@@ -289,12 +319,22 @@ impl Performance {
             rows.push((label.to_owned(), changes(closes.last(), [closes, &[]])));
         }
         let table = &mut self.table;
+        table.title = if self.original_calculation {
+            "Performance".into()
+        } else {
+            String::new()
+        };
+        table.omit_plus_sign = !self.original_calculation;
         table.rows.clear();
         table.cell_colors.clear();
         table.cell_text_colors.clear();
         table.cell_tooltips.clear();
         for (label, values) in rows {
-            let mut tooltips = vec![label.clone()];
+            let mut tooltips = vec![if self.original_calculation {
+                String::new()
+            } else {
+                label.clone()
+            }];
             let mut cells = vec![StudyCell::Text(label)];
             let mut fills = vec![LABEL_FILL];
             let mut text_colors = vec![None];
@@ -322,10 +362,18 @@ impl Performance {
             table.cell_text_colors.push(text_colors);
             table.cell_tooltips.push(tooltips);
         }
-        self.table.columns = std::iter::once(String::new())
-            .chain(periods.into_iter().map(|(label, _)| label))
-            .collect();
-        self.table.heading_colors = vec![LABEL_FILL; self.table.columns.len()];
+        self.table.columns = std::iter::once(if self.original_calculation {
+            "Symbol".to_owned()
+        } else {
+            String::new()
+        })
+        .chain(periods.into_iter().map(|(label, _)| label))
+        .collect();
+        self.table.heading_colors = if self.original_calculation {
+            Vec::new()
+        } else {
+            vec![LABEL_FILL; self.table.columns.len()]
+        };
         self.table.position = self.table_position;
         self.table.width = share(self.table_width);
         self.table.height = share(self.table_height);
@@ -394,9 +442,10 @@ fn change(
     date: NaiveDate,
     period: Period,
     histories: [&[Close]; 2],
+    original: bool,
 ) -> Option<(f64, NaiveDate)> {
-    let mut target = period.target(date)?;
-    if let Period::YearToDate = period {
+    let mut target = period.target(date, original)?;
+    if !original && matches!(period, Period::YearToDate) {
         let first = target.succ_opt()?;
         let midnight = histories.iter().any(|history| {
             let at = history.partition_point(|close| close.date < first);
@@ -494,6 +543,7 @@ impl Indicator for Performance {
     }
 
     crate::studies::inputs::study_inputs!(self;
+        original_calculation: toggle("Original calculation and table"),
         symbols: text("Symbol list"),
         include_chart_symbol: toggle("Include chart symbol"),
         periods: text("Timeframe list"),
@@ -630,9 +680,14 @@ impl Indicator for Performance {
                         (date, &self.history[..])
                     };
                     for (line, (_, period)) in PERIODS.into_iter().enumerate() {
-                        state.latest[line] =
-                            change(bar.close, closed, period, [own, &self.daily[..]])
-                                .map(|(change, _)| change);
+                        state.latest[line] = change(
+                            bar.close,
+                            closed,
+                            period,
+                            [own, &self.daily[..]],
+                            self.original_calculation,
+                        )
+                        .map(|(change, _)| change);
                     }
                     IndicatorValue::Multiple(
                         state.latest.map(|value| value.unwrap_or(f64::NAN)).to_vec(),
@@ -798,7 +853,10 @@ mod tests {
         chart_row
             .extend([20.0, 44.0, 80.0, 125.0, 80.0].map(|change| StudyCell::Percent(Some(change))));
         chart_row.push(StudyCell::Text("No data".into()));
-        assert_eq!(table.columns, ["", "1W", "1M", "3M", "6M", "YTD", "1Y"]);
+        assert_eq!(
+            table.columns,
+            ["Symbol", "1W", "1M", "3M", "6M", "YTD", "1Y"]
+        );
         assert_eq!(table.rows, [chart_row]);
         assert_eq!(
             (table.position, table.width, table.height),
@@ -815,6 +873,9 @@ mod tests {
         #[cfg(feature = "widget")]
         {
             use crate::widget::{Chart, test_frames::shapes};
+            study
+                .set_input("original_calculation", InputValue::Toggle(false))
+                .unwrap();
             let ctx = egui::Context::default();
             let mut chart = Chart::new(crate::model::BarData::from_bars(bars));
             let id = chart.add_indicator(study);

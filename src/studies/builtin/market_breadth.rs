@@ -48,12 +48,15 @@ const EXCHANGES: [(&str, &str, &str); 6] = [
 /// Index's Exchange input selects default volume keys, keeping custom symbol pairs. NYSE uses
 /// `ADVANCING_VOLUME` and `DECLINING_VOLUME`; the other exchanges append `_NASDAQ`, `_AMEX`,
 /// `_ARCA`, `_US` or `_DJ`, respectively.
+/// Older templates keep the original two-series calculation and missing one-sided dates through
+/// the Original calculation input; new studies use the adjusted line and carry one-sided dates.
 #[derive(Clone, Debug)]
 pub struct MarketBreadth<const RATIO: bool, const VOLUME: bool> {
     advancing_symbol: String,
     declining_symbol: String,
     unchanged_symbol: String,
     exchange: usize,
+    original_calculation: bool,
     timeframe: Option<crate::model::Timeframe>,
     clock: Option<crate::model::BarClock>,
     wait_for_close: bool,
@@ -80,6 +83,7 @@ impl<const RATIO: bool, const VOLUME: bool> Default for MarketBreadth<RATIO, VOL
             .into(),
             unchanged_symbol: "UNCHANGED_ISSUES".into(),
             exchange: 0,
+            original_calculation: false,
             timeframe: None,
             clock: None,
             wait_for_close: true,
@@ -153,6 +157,13 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
         }
         inputs.extend([
             StudyInput::new(
+                "original_calculation",
+                "Original calculation",
+                InputValue::Toggle(self.original_calculation),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false)),
+            StudyInput::new(
                 "timeframe",
                 "Interval",
                 InputValue::Timeframe(self.timeframe),
@@ -192,6 +203,9 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
                 }
                 self.exchange = at;
             }
+            ("original_calculation", InputValue::Toggle(value)) => {
+                self.original_calculation = value
+            }
             ("timeframe", InputValue::Timeframe(value)) => self.timeframe = value,
             ("wait_for_close", InputValue::Toggle(value)) => self.wait_for_close = value,
             _ => return Err(crate::studies::StudyError::invalid_input(id)),
@@ -202,7 +216,9 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
     fn data_requests(&self) -> Vec<StudyDataRequest> {
         [&self.advancing_symbol, &self.declining_symbol]
             .into_iter()
-            .chain((!RATIO && !VOLUME).then_some(&self.unchanged_symbol))
+            .chain(
+                (!RATIO && !VOLUME && !self.original_calculation).then_some(&self.unchanged_symbol),
+            )
             .map(|symbol| StudyDataRequest {
                 metric: None,
                 symbol: symbol.clone(),
@@ -230,7 +246,7 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
             self.calculate(data);
             return;
         };
-        let unchanged = if !RATIO && !VOLUME {
+        let unchanged = if !RATIO && !VOLUME && !self.original_calculation {
             let Some(source) = sources.iter().find(|source| source.request == requests[2]) else {
                 self.calculate(data);
                 return;
@@ -239,6 +255,58 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
         } else {
             None
         };
+        // Older saves pair each advancing bar with a declining bar on that date.
+        if self.original_calculation {
+            if from == 0 {
+                let mut total = 0.0;
+                self.periods = advancing
+                    .bars
+                    .iter()
+                    .map(|bar| {
+                        let value = (|| {
+                            let other = declining
+                                .bar_on(&advancing.clock, bar.time)
+                                .map(|at| declining.bars[at].close)?;
+                            if !bar.close.is_finite()
+                                || !other.is_finite()
+                                || (RATIO && other == 0.0)
+                            {
+                                return None;
+                            }
+                            let value = if RATIO {
+                                bar.close / other
+                            } else {
+                                total + bar.close - other
+                            };
+                            if !value.is_finite() {
+                                return None;
+                            }
+                            if !RATIO {
+                                total = value;
+                            }
+                            Some(value)
+                        })();
+                        (advancing.clock.bar_open(bar.time), value)
+                    })
+                    .collect();
+            }
+            let from = from.saturating_sub(1);
+            self.values.truncate(from);
+            let clock = self.clock.as_ref().unwrap_or(&advancing.clock);
+            for (at, bar) in data.iter().enumerate().skip(from) {
+                let unpaired =
+                    advancing.bar_at(bar.time).is_none() && declining.bar_at(bar.time).is_some();
+                let value = if unpaired {
+                    None
+                } else {
+                    advancing.closed_on(clock, self.wait_for_close, bar.time, at + 1 == data.len())
+                }
+                .and_then(|at| self.periods[at].1)
+                .unwrap_or(f64::NAN);
+                self.values.push_lines(&[value]);
+            }
+            return;
+        }
         let key = |bar: &Bar| advancing.clock.bar_open(bar.time);
         let mut dates: Vec<_> = advancing
             .bars
