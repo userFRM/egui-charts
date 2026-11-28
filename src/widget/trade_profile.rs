@@ -1349,7 +1349,13 @@ mod tests {
                     .find(|b| b.time == corrected)
                     .unwrap()
                     .volume += 7.0;
+                if chart_type {
+                    chart.set_chart_type(ChartType::Candles);
+                }
                 chart.set_study_data(request, history, None);
+                if chart_type {
+                    chart.set_chart_type(ChartType::TimePriceOpportunity);
+                }
                 assert_eq!(
                     cached_volume(&chart),
                     before + 7.0,

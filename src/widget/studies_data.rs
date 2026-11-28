@@ -803,13 +803,8 @@ impl Chart {
     /// a change before its last bar, as for a new history, and otherwise keeping their values until
     /// their next full recompute. Studies that read only other histories stay as they are.
     fn restart_study_data(&mut self, changes: &Changes) {
-        if self.tpo_block_requests().iter().any(|request| {
-            let request = resolved(request, &self.symbol, self.timeframe);
-            changes
-                .0
-                .iter()
-                .any(|(changed, hard)| *hard && *changed == request)
-        }) {
+        // Cached TPO views may be revisited after their history changes while hidden.
+        if changes.0.iter().any(|(_, hard)| *hard) {
             self.readout_revision = crate::model::next_revision();
         }
         for (at, study) in self.studies.indicators().iter().enumerate() {
