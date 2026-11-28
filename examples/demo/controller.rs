@@ -1900,9 +1900,9 @@ impl DemoApp {
         };
         if result.is_confirmed() {
             self.apply_layout_copy(copy);
-        } else if let LayoutCopy::Settings(state) = copy {
-            // The edits came from the dialog, which closed for this prompt; hand them back.
-            self.settings_dialog.open(*state);
+        } else if matches!(copy, LayoutCopy::Settings(_)) {
+            // Resume the pending edits with the baseline from before the dialog opened.
+            self.settings_dialog.is_open = true;
         }
     }
 
@@ -7379,7 +7379,8 @@ mod tests {
     }
 
     /// The menu actions reach the other chart, which lacks nothing, without a prompt; a chart
-    /// without bars is named first, and the copy waits for the answer.
+    /// without bars is named first, and the copy waits for the answer. Declining a settings copy
+    /// resumes its pending preview, which Cancel still restores without recording an edit.
     #[test]
     fn layout_copy_actions_reach_other_charts_and_prompt_for_what_they_lack() {
         let ctx = egui::Context::default();
@@ -7416,6 +7417,67 @@ mod tests {
         app.chart.set_indicator_source(linked, source).unwrap();
         app.handle_study_context(&ctx, linked, StudyContextMenuAction::AddToLayout);
         assert!(app.layout_copy_prompt.is_none());
+
+        let edits = app.chart.edit_count();
+        app.open_chart_settings_dialog();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+        harness.run();
+        harness.get_by_label("Body").click();
+        harness.run();
+        assert!(
+            !harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        let pending = harness.state().settings_dialog.settings().clone();
+        harness.state_mut().settings_dialog.close();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        harness.state_mut().layout_copy_prompt = Some((
+            LayoutCopy::Settings(Box::new(pending)),
+            "Some charts cannot take these settings.".into(),
+        ));
+        harness.run();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().layout_copy_prompt.is_none());
+        assert!(harness.state().settings_dialog.is_open);
+        assert!(
+            !harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        assert_eq!(harness.state().chart.edit_count(), edits);
     }
 
     pub(super) fn ui_frame(
