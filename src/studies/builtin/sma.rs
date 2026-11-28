@@ -42,6 +42,8 @@ use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
 use egui::Color32;
 use std::collections::VecDeque;
 
+type SmoothedSma = Stepper<(VecDeque<f64>, Smoothed)>;
+
 /// Simple Moving Average indicator.
 ///
 /// Computes the arithmetic mean of closing prices over a rolling window of
@@ -50,7 +52,7 @@ use std::collections::VecDeque;
 pub struct SMA {
     period: usize,
     values: IndicatorValues,
-    smoothed: Option<Box<Stepper<(VecDeque<f64>, Smoothed)>>>,
+    smoothed: Option<Box<SmoothedSma>>,
     color: Color32,
     smoothing: SmoothingType,
     smoothing_length: usize,
