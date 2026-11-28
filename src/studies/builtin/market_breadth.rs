@@ -448,7 +448,7 @@ mod tests {
                 [Some(10.0), Some(14.0), Some(8.0), None, Some(5.0)],
                 [Some(4.0), Some(7.0), Some(0.0), Some(3.0), Some(10.0)],
                 [
-                    Some(1.4142135623730951),
+                    Some(std::f64::consts::SQRT_2),
                     Some(4.059964873437686),
                     Some(5.474178435810781),
                     Some(7.0553172658949705),
@@ -472,7 +472,7 @@ mod tests {
                 [Some(10.0), Some(14.0), Some(8.0), None, Some(5.0)],
                 [Some(4.0), Some(7.0), Some(0.0), None, Some(10.0)],
                 [
-                    Some(1.4142135623730951),
+                    Some(std::f64::consts::SQRT_2),
                     Some(4.059964873437686),
                     Some(5.474178435810781),
                     Some(5.474178435810781),
