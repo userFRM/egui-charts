@@ -9,7 +9,34 @@ pub(crate) struct TpoBars<'a> {
     chart: Option<&'a [crate::model::Bar]>,
 }
 
-impl TpoBars<'_> {
+impl<'a> TpoBars<'a> {
+    /// Keep the chart and history borrows separate from the chart's mutable frame state.
+    pub(crate) fn from_history(
+        chart: &'a [crate::model::Bar],
+        clock: crate::model::BarClock,
+        config: crate::model::TPOConfig,
+        history: Option<crate::studies::StudyData<'a>>,
+    ) -> Self {
+        if let Some(data) = history.filter(|data| !data.bars.is_empty()) {
+            let from = chart.first().map_or(data.bars.len(), |first| {
+                data.bars.partition_point(|b| b.time < first.time)
+            });
+            Self {
+                bars: &data.bars[from..],
+                clock: clock.for_timeframe(data.timeframe),
+                config,
+                chart: Some(chart),
+            }
+        } else {
+            Self {
+                bars: chart,
+                clock,
+                config,
+                chart: None,
+            }
+        }
+    }
+
     /// Chart index of a source bar; the endpoint maps just past the chart's last bar.
     pub(crate) fn chart_index(&self, i: usize) -> usize {
         self.chart.map_or(i, |chart| {
@@ -204,10 +231,8 @@ impl Chart {
     /// Profiles use the period history once it holds bars, otherwise the chart's bars.
     pub(crate) fn tpo_bars(&self, config: &crate::model::TPOConfig) -> TpoBars<'_> {
         let (clock, config) = self.tpo_division(config);
-        let chart = &self.state.data().bars;
-        if let Some(request) = self.tpo_block_request(&config)
-            && let Some(data) = self
-                .study_data
+        let history = self.tpo_block_request(&config).and_then(|request| {
+            self.study_data
                 .data(
                     vec![request],
                     self.symbol(),
@@ -215,24 +240,9 @@ impl Chart {
                     self.replay_time(),
                 )
                 .into_iter()
-                .find(|data| !data.bars.is_empty())
-        {
-            let from = chart.first().map_or(data.bars.len(), |first| {
-                data.bars.partition_point(|b| b.time < first.time)
-            });
-            return TpoBars {
-                bars: &data.bars[from..],
-                clock: clock.for_timeframe(data.timeframe),
-                config,
-                chart: Some(chart),
-            };
-        }
-        TpoBars {
-            bars: chart,
-            clock,
-            config,
-            chart: None,
-        }
+                .next()
+        });
+        TpoBars::from_history(&self.state.data().bars, clock, config, history)
     }
 
     /// The calendar and settings the TPO chart type draws with: its parameters at the

@@ -1863,7 +1863,25 @@ impl Chart {
                 self.state.revision(),
                 &self.chart_type_params,
             );
-        let tpo_source = tpo_chart.as_ref().map(|(_, config)| self.tpo_bars(config));
+        let tpo_source = tpo_chart.as_ref().map(|(clock, config)| {
+            let history = self.tpo_block_request(config).and_then(|request| {
+                self.study_data
+                    .data(
+                        vec![request],
+                        self.symbol(),
+                        self.timeframe(),
+                        self.replay_time(),
+                    )
+                    .into_iter()
+                    .next()
+            });
+            sessions::TpoBars::from_history(
+                &self.state.data().bars,
+                clock.clone(),
+                config.clone(),
+                history,
+            )
+        });
         let tpo_index = |i| {
             tpo_source
                 .as_ref()
