@@ -262,8 +262,8 @@ impl StudyDataCache {
 }
 
 impl Chart {
-    /// Period histories shared by the visible TPO chart type and studies.
-    fn tpo_block_requests(&self) -> Vec<StudyDataRequest> {
+    /// Period histories and their first selected instant for the visible TPO consumers.
+    fn tpo_block_reaches(&self) -> Vec<(StudyDataRequest, Option<chrono::DateTime<chrono::Utc>>)> {
         let chart = (self.chart_type == crate::model::ChartType::TimePriceOpportunity).then(|| {
             self.chart_type_params
                 .tpo_config(self.instrument().and_then(|i| i.tick_size))
@@ -277,7 +277,11 @@ impl Chart {
                     })
                     .filter_map(|(_, study)| study.tpo()),
             )
-            .filter_map(|config| self.tpo_block_request(config))
+            .filter_map(|config| {
+                let request = self.tpo_block_request(config)?;
+                let start = self.tpo_history_start(config, request.timeframe?);
+                Some((request, start))
+            })
             .collect()
     }
 
@@ -301,7 +305,7 @@ impl Chart {
                 requests.push(request);
             }
         }
-        for declared in self.tpo_block_requests() {
+        for (declared, _) in self.tpo_block_reaches() {
             let request = resolved(&declared, self.symbol(), self.timeframe());
             if !requests.contains(&request) {
                 requests.push(request);
@@ -447,8 +451,7 @@ impl Chart {
                 None => reaches.push((request, start)),
             }
         }
-        let tpo_start = first.map(|time| self.bar_clock().bar_start(time));
-        for declared in self.tpo_block_requests() {
+        for (declared, tpo_start) in self.tpo_block_reaches() {
             let request = resolved(&declared, self.symbol(), self.timeframe());
             match reaches.iter_mut().find(|(known, _)| *known == request) {
                 Some((_, reach)) => *reach = (*reach).min(tpo_start),
@@ -884,6 +887,32 @@ pub(super) mod tests {
             ),
         ]))));
         assert_eq!(chart.study_data_reaches()[0].1, Some(open));
+        let at = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+        chart.set_instrument(Some(
+            Instrument::new("X").with_session(
+                Session::new([SessionWindow::new([Weekday::Tue], at(9), at(17))])
+                    .with_extended_windows([
+                        SessionWindow::new([Weekday::Tue], at(4), at(9)),
+                        SessionWindow::new([Weekday::Tue], at(17), at(20)),
+                    ]),
+            ),
+        ));
+        let premarket = date + Duration::hours(4);
+        for chart_type in [true, false] {
+            if chart_type {
+                chart.set_chart_type_params(crate::model::ChartTypeParams {
+                    tpo_session: crate::model::ProfileSession::PreMarket,
+                    ..Default::default()
+                });
+            } else {
+                use crate::studies::{Indicator, TimePriceOpportunity};
+                chart.set_chart_type(ChartType::Candles);
+                let mut study = TimePriceOpportunity::default();
+                study.set_input("hours", InputValue::Choice(3)).unwrap();
+                chart.add_indicator(Box::new(study));
+            }
+            assert_eq!(chart.study_data_reaches()[0].1, Some(premarket));
+        }
     }
 
     #[derive(Default)]
