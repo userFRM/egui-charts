@@ -220,7 +220,11 @@ impl Chart {
         config: &crate::model::TPOConfig,
         timeframe: crate::model::Timeframe,
     ) -> (crate::model::BarClock, crate::model::TPOConfig) {
-        let (clock, session) = self.profile_hours_on(&config.session, timeframe);
+        let (clock, session) = if timeframe == self.timeframe.unwrap_or_default() {
+            self.profile_hours(&config.session)
+        } else {
+            self.profile_hours_on(&config.session, timeframe)
+        };
         let config = crate::model::TPOConfig {
             session: session.into_owned(),
             regular_hours: self
