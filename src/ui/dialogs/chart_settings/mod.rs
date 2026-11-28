@@ -2677,7 +2677,7 @@ mod tests {
         let mut dialog = SettingsDialog::new();
         dialog.open(ChartSettingsState::from_chart(&chart));
         dialog.active_tab = SettingsTab::Canvas;
-        let action = click_through(&mut dialog, &["Proportional", "Monospace", "Ok"]);
+        let action = click_through(&mut dialog, &["scroll", "Proportional", "Monospace", "Ok"]);
         let SettingsAction::Apply(settings) = action else {
             panic!("Ok must apply the settings");
         };
