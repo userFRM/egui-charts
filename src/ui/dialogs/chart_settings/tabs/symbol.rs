@@ -1872,9 +1872,7 @@ mod tests {
                 harness.run();
                 harness
                     .get_by_role_and_label(Role::CheckBox, label)
-                    .scroll_to_me();
-                harness.run();
-                harness.get_by_role_and_label(Role::CheckBox, label).click();
+                    .click_accesskit();
                 harness.run();
                 harness
                     .get_by_label(if accept { "Ok" } else { "Cancel" })

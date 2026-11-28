@@ -2886,7 +2886,11 @@ mod tests {
                 } else {
                     assert!(rows.is_empty());
                 }
-                assert_eq!(shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == Color32::RED)), layer == PlotLayer::Foreground);
+                assert_eq!(
+                    shapes.iter().any(|s| matches!(&s.shape, Shape::Path(path)
+                    if path.stroke.color == egui::epaint::ColorMode::Solid(Color32::RED))),
+                    layer == PlotLayer::Foreground
+                );
             }
         }
     }
