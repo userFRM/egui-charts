@@ -2,9 +2,10 @@
 //! compared with.
 //!
 //! Each reference is the last finite close on or before the same trading date a period earlier,
-//! a number of days, weeks, months or years; month subtraction clamps to the last day of a
-//! shorter month, and year to date starts on 1 January, from the latest close on or before it,
-//! or from the latest earlier close on 1 January itself. Dates
+//! a number of days, weeks, months or years. Month periods keep the day number and carry days past
+//! the end of a shorter month into the next one, so 31 May less one month is 1 May. Year to date
+//! starts from 1 January's close when the symbol's first bar that day opens at midnight, otherwise
+//! from the latest close before it; on such a 1 January itself the change is 0. Dates
 //! follow the instrument's trading calendar, as VWAP does. On every interval but one day the
 //! study requests the symbol's daily bars. Below a day it takes the later of the daily close and
 //! the chart's own close on or before each date, the daily close on the same date. On bars longer
@@ -40,7 +41,7 @@ use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, PlotStyle, StudyCell, StudyData, StudyDataRequest,
     StudyTable, TablePosition,
 };
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Utc};
 use egui::Color32;
 
 /// The standard periods: the plots, in this order.
@@ -63,10 +64,11 @@ const MISSING_FILL: Color32 = Color32::from_rgba_unmultiplied_const(120, 123, 13
 enum Period {
     /// The same date this many days earlier.
     Days(u64),
-    /// The same date this many months earlier, clamped to the last day of a shorter month.
+    /// The same day number this many months earlier, with days past a shorter month's end
+    /// carried into the next month.
     Months(u32),
-    /// 1 January of the date's year, or the day before on 1 January itself, whose own close
-    /// is still developing.
+    /// 1 January of the date's year when the year opens at midnight, so that day itself reads
+    /// no change, or the day before otherwise.
     YearToDate,
 }
 
@@ -75,10 +77,14 @@ impl Period {
     fn target(self, date: NaiveDate) -> Option<NaiveDate> {
         match self {
             Self::Days(days) => date.checked_sub_days(Days::new(days)),
-            Self::Months(months) => date.checked_sub_months(Months::new(months)),
-            Self::YearToDate => NaiveDate::from_ymd_opt(date.year(), 1, 1)
-                .filter(|first| *first < date)
-                .or_else(|| date.pred_opt()),
+            Self::Months(months) => {
+                let month =
+                    i64::from(date.year()) * 12 + i64::from(date.month0()) - i64::from(months);
+                let year = i32::try_from(month.div_euclid(12)).ok()?;
+                NaiveDate::from_ymd_opt(year, month.rem_euclid(12) as u32 + 1, 1)?
+                    .checked_add_days(Days::new(u64::from(date.day0())))
+            }
+            Self::YearToDate => NaiveDate::from_ymd_opt(date.year(), 1, 1)?.pred_opt(),
         }
     }
 }
@@ -90,14 +96,14 @@ pub struct Performance {
     days: ExchangeDays,
     values: IndicatorValues,
     stepper: Stepper<State>,
-    history: Vec<(NaiveDate, f64)>,
+    history: Vec<Close>,
     before_last_history: usize,
     intraday: bool,
     /// The chart interval, which decides whether daily bars are requested and whether the
     /// chart's own bars may start a period.
     timeframe: Option<Timeframe>,
-    /// Trading date and finite close of each requested daily bar, in time order.
-    daily: Vec<(NaiveDate, f64)>,
+    /// Finite closes of requested daily bars, in time order.
+    daily: Vec<Close>,
     /// The oldest period start of any row, kept while the study is emptied for a recompute.
     oldest_target: Option<NaiveDate>,
     table: StudyTable,
@@ -126,13 +132,22 @@ pub struct Performance {
     compared: Vec<Compared>,
 }
 
+/// A finite close on its trading date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Close {
+    date: NaiveDate,
+    value: f64,
+    /// Whether its bar opened at 00:00 of `date`, the year-to-date boundary on 1 January.
+    midnight: bool,
+}
+
 /// A compared symbol, the description its instrument gives, and the UTC date and finite close of
 /// its daily bars, in time order.
 #[derive(Clone, Debug)]
 struct Compared {
     symbol: String,
     description: Option<String>,
-    closes: Vec<(NaiveDate, f64)>,
+    closes: Vec<Close>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -209,12 +224,12 @@ impl Performance {
     fn oldest_start(&self) -> Option<NaiveDate> {
         let listed = table_periods(&self.periods);
         let mut starts = Vec::new();
-        if let Some(&(date, _)) = self.history.last() {
+        if let Some(&Close { date, .. }) = self.history.last() {
             starts.extend(PERIODS.iter().map(|(_, period)| period.target(date)));
             starts.extend(listed.iter().map(|(_, period)| period.target(date)));
         }
         for compared in &self.compared {
-            if let Some(&(date, _)) = compared.closes.last() {
+            if let Some(&Close { date, .. }) = compared.closes.last() {
                 starts.extend(listed.iter().map(|(_, period)| period.target(date)));
             }
         }
@@ -228,11 +243,11 @@ impl Performance {
     /// measured from as its tooltip; a change without a value reads "No data".
     fn fill_table(&mut self) {
         let periods = table_periods(&self.periods);
-        let changes = |latest: Option<&(NaiveDate, f64)>, histories: [&[(NaiveDate, f64)]; 2]| {
+        let changes = |latest: Option<&Close>, histories: [&[Close]; 2]| {
             periods
                 .iter()
                 .map(|&(_, period)| {
-                    latest.and_then(|&(date, close)| change(close, date, period, histories))
+                    latest.and_then(|close| change(close.value, close.date, period, histories))
                 })
                 .collect::<Vec<_>>()
         };
@@ -244,12 +259,13 @@ impl Performance {
                 None => self.chart_symbol.clone(),
             };
             let long = self.long_bars();
-            let latest = self.history.last().map(|&(date, close)| {
-                if long {
-                    (close_date(&self.daily, date, None), close)
+            let latest = self.history.last().map(|&close| Close {
+                date: if long {
+                    close_date(&self.daily, close.date, None)
                 } else {
-                    (date, close)
-                }
+                    close.date
+                },
+                ..close
             });
             let own = if long { &[][..] } else { &self.history[..] };
             (label, changes(latest.as_ref(), [own, &self.daily[..]]))
@@ -334,13 +350,17 @@ fn daily_bars(symbol: &str) -> StudyDataRequest {
 
 /// The UTC date and finite close of each bar. Bars out of time order count as none supplied,
 /// since the period lookup is a binary search.
-fn closes(bars: &[Bar]) -> Vec<(NaiveDate, f64)> {
+fn closes(bars: &[Bar]) -> Vec<Close> {
     let closes: Vec<_> = bars
         .iter()
         .filter(|bar| bar.close.is_finite())
-        .map(|bar| (bar.time.date_naive(), bar.close))
+        .map(|bar| Close {
+            date: bar.time.date_naive(),
+            value: bar.close,
+            midnight: bar.time.time() == NaiveTime::MIN,
+        })
         .collect();
-    if closes.is_sorted_by_key(|(day, _)| *day) {
+    if closes.is_sorted_by_key(|close| close.date) {
         closes
     } else {
         Vec::new()
@@ -349,13 +369,13 @@ fn closes(bars: &[Bar]) -> Vec<(NaiveDate, f64)> {
 
 /// The date of the close of a chart bar longer than a day, dated `date`, whose next bar is
 /// dated `next`: the last daily close from `date` up to `next`, or `date` without one.
-fn close_date(daily: &[(NaiveDate, f64)], date: NaiveDate, next: Option<NaiveDate>) -> NaiveDate {
+fn close_date(daily: &[Close], date: NaiveDate, next: Option<NaiveDate>) -> NaiveDate {
     let end = next.map_or(daily.len(), |next| {
-        daily.partition_point(|(day, _)| *day < next)
+        daily.partition_point(|close| close.date < next)
     });
     daily[..end]
         .last()
-        .map(|(day, _)| *day)
+        .map(|close| close.date)
         .filter(|day| *day >= date)
         .unwrap_or(date)
 }
@@ -373,19 +393,34 @@ fn change(
     close: f64,
     date: NaiveDate,
     period: Period,
-    histories: [&[(NaiveDate, f64)]; 2],
+    histories: [&[Close]; 2],
 ) -> Option<(f64, NaiveDate)> {
-    let target = period.target(date)?;
+    let mut target = period.target(date)?;
+    if let Period::YearToDate = period {
+        let first = target.succ_opt()?;
+        let midnight = histories.iter().any(|history| {
+            let at = history.partition_point(|close| close.date < first);
+            history
+                .get(at)
+                .is_some_and(|close| close.date == first && close.midnight)
+        });
+        if midnight {
+            if first == date {
+                return Some((0.0, date));
+            }
+            target = first;
+        }
+    }
     // `max_by_key` keeps the last of equal dates.
-    let (day, reference) = histories
+    let reference = histories
         .into_iter()
         .filter_map(|history| {
-            let at = history.partition_point(|(day, _)| *day <= target);
+            let at = history.partition_point(|close| close.date <= target);
             at.checked_sub(1).map(|at| history[at])
         })
-        .max_by_key(|(day, _)| *day)?;
-    let change = 100.0 * (close - reference) / reference;
-    (reference != 0.0 && change.is_finite()).then_some((change, day))
+        .max_by_key(|close| close.date)?;
+    let change = 100.0 * (close - reference.value) / reference.value;
+    (reference.value != 0.0 && change.is_finite()).then_some((change, reference.date))
 }
 
 /// The periods of a list such as "1W, 3M, YTD, 2Y", in any case: a positive count of days (D),
@@ -581,6 +616,11 @@ impl Indicator for Performance {
                         return IndicatorValue::None;
                     }
                     let date = self.days.day(bar, !self.intraday);
+                    self.history.push(Close {
+                        date,
+                        value: bar.close,
+                        midnight: self.days.opens_at_midnight(bar, !self.intraday),
+                    });
                     let (closed, own) = if long {
                         let next = data.get(source + 1).map(|next| next.time.date_naive());
                         (close_date(&self.daily, date, next), &[][..])
@@ -592,7 +632,6 @@ impl Indicator for Performance {
                             change(bar.close, closed, period, [own, &self.daily[..]])
                                 .map(|(change, _)| change);
                     }
-                    self.history.push((date, bar.close));
                     IndicatorValue::Multiple(
                         state.latest.map(|value| value.unwrap_or(f64::NAN)).to_vec(),
                     )
@@ -698,8 +737,8 @@ mod tests {
     /// Calendar lookbacks use the last close on or before the target date, not bar counts, and
     /// a study saved before Performance had inputs shows the chart symbol alone over the six
     /// periods, fitted at the lower right, with falling changes in the red it had. Year to date
-    /// starts from 1 January's close when the symbol trades then, and from the latest earlier
-    /// close otherwise.
+    /// starts from 1 January's close when its first bar opens at midnight, and from the latest
+    /// earlier close otherwise.
     #[test]
     fn performance_uses_calendar_dates_and_missing_history() {
         let bar = |(y, m, d, c)| {
@@ -835,11 +874,18 @@ mod tests {
             (2025, 3, 1, 121.0),
         ];
         let closed_new_year = [(2024, 12, 31, 100.0), (2025, 3, 1, 121.0)];
-        for (closes, ytd, from) in [
-            (&trades_new_year[..], 10.0, "01 Jan 2025"),
-            (&closed_new_year[..], 21.0, "31 Dec 2024"),
+        let mut opens_late = trades_new_year.map(bar);
+        opens_late[1].time += chrono::Duration::hours(10);
+        for (bars, ytd, from) in [
+            (trades_new_year.map(bar).to_vec(), 10.0, "01 Jan 2025"),
+            (closed_new_year.map(bar).to_vec(), 21.0, "31 Dec 2024"),
+            (opens_late.to_vec(), 21.0, "31 Dec 2024"),
+            (
+                trades_new_year[..2].iter().copied().map(bar).collect(),
+                0.0,
+                "01 Jan 2025",
+            ),
         ] {
-            let bars: Vec<_> = closes.iter().copied().map(bar).collect();
             let mut study = Performance::new();
             study
                 .set_input("symbols", InputValue::Text(String::new()))
@@ -860,11 +906,33 @@ mod tests {
                 "plot, {from}"
             );
         }
+        // Calendar carry: April's 31st is May 1; February's 31st is March 2 in a leap year.
+        let start = Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
+        let bars: Vec<_> = (0..517)
+            .map(|day| {
+                let time = start + chrono::Duration::days(day);
+                Bar::new(time, 100.0, 100.0, 100.0, 100.0, 1.0)
+            })
+            .collect();
+        for (end, dates) in [
+            (517, ["Chart", "01 May 2024", "02 Mar 2024", "31 May 2023"]),
+            (425, ["Chart", "29 Jan 2024", "29 Nov 2023", "01 Mar 2023"]),
+        ] {
+            let mut study = Performance::new();
+            study
+                .set_input("symbols", InputValue::Text(String::new()))
+                .unwrap();
+            study
+                .set_input("periods", InputValue::Text("1M, 3M, 12M".into()))
+                .unwrap();
+            study.calculate(&bars[..end]);
+            assert_eq!(study.table().unwrap().cell_tooltips[0], dates);
+        }
     }
 
     /// On an intraday chart each period starts from the requested daily bars, the daily close
     /// winning on the same date, and from the chart's own bars when none are supplied or they
-    /// are out of time order, and on 1 January year to date starts from the year before.
+    /// are out of time order. Year to date reads zero on 1 January when a history opens at midnight.
     #[test]
     fn performance_takes_period_starts_from_daily_bars() {
         use crate::model::{BarClock, Timeframe};
@@ -904,17 +972,23 @@ mod tests {
         let from_daily = [20.0, 44.0, 100.0, 125.0, 80.0, 260.0].map(Some);
         let without_daily = [Some(12.5), None, None, None, None, None];
         let reversed: Vec<_> = daily.iter().rev().cloned().collect();
-        // On 1 January, year to date starts from the year before, never from the day's
-        // developing daily bar.
+        // A midnight opening makes 1 January's year-to-date change zero, without reading
+        // its developing close. A later opening still starts from the year before.
         let new_year = [(2024, 12, 31, 0, 0, 100.0), (2025, 1, 1, 0, 0, 999.0)].map(bar);
         let new_year_day = [(2025, 1, 1, 14, 30, 105.0), (2025, 1, 1, 14, 31, 110.0)].map(bar);
-        let ytd_only = [None, None, None, None, Some(10.0), None];
+        let ytd_only = [None, None, None, None, Some(0.0), None];
+        let late_new_year = [(2024, 12, 31, 0, 0, 100.0), (2025, 1, 1, 10, 0, 999.0)].map(bar);
         for (chart, supplied, expected) in [
             (today.to_vec(), &daily[..], from_daily),
             (week_before.clone(), &daily[..], from_daily),
             (week_before.clone(), &[][..], without_daily),
             (week_before, &reversed[..], without_daily),
             (new_year_day.to_vec(), &new_year[..], ytd_only),
+            (
+                new_year_day.to_vec(),
+                &late_new_year[..],
+                [None, None, None, None, Some(10.0), None],
+            ),
         ] {
             let mut study = Performance::new();
             study
