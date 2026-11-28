@@ -1463,7 +1463,7 @@ impl Chart {
                     source.bars,
                     source.visible(start_idx..end_idx),
                     self.tpo_revision(),
-                    (config, tick),
+                    (&source.config, tick),
                     &source.clock,
                     (price_rect, |i| mapping.idx_to_x(source.chart_index(i))),
                     |profile, _, anchor, _, _, _| {

@@ -495,7 +495,8 @@ pub enum ProfileSource {
     /// Bar volume spread over each bar's high-low range, split by candle direction, from the
     /// chart's bars or from finer bars where they cover the chart bars.
     Estimated,
-    /// Executed volume in each price row, split by aggressor side, with unclassified volume
+    /// Executed volume in each price row, split by aggressor side or, when a study selects it,
+    /// candle direction, with unclassified volume
     /// apart. `complete` is false when the span starts before held coverage or includes a bar
     /// whose executions may be missing. Prepared bars before a later gap can still form a complete span.
     Executions {
