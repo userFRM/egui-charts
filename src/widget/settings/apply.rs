@@ -172,6 +172,14 @@ impl ChartSettingsState {
             price_source: Some(chart.config().price_source),
             events: chart.event_visibility().clone(),
             show_session_breaks: Some(config.show_session_breaks),
+            conflation: Some(match config.conflation_threshold {
+                None => super::Conflation::Off,
+                Some(pixels) if pixels.is_finite() && pixels > 0.0 => {
+                    super::Conflation::Threshold(pixels)
+                }
+                // Other host thresholds draw as one pixel, and NaN cannot round-trip in JSON.
+                Some(_) => super::Conflation::Threshold(1.0),
+            }),
             extended_hours: Some(chart.extended_hours()),
             overnight_hours: Some(chart.overnight_hours()),
             back_adjust_futures: chart.back_adjust_futures,
@@ -761,6 +769,13 @@ impl ChartSettingsState {
         }
         if let Some(color) = self.price_target_negative_color {
             config.price_target_negative_color = color;
+        }
+
+        if let Some(conflation) = self.conflation {
+            config.conflation_threshold = match conflation {
+                super::Conflation::Off => None,
+                super::Conflation::Threshold(pixels) => Some(pixels),
+            };
         }
 
         set_unless_resolved(

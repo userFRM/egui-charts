@@ -5,7 +5,7 @@
 
 use crate::localization as l10n;
 use crate::theme::ThemeExt;
-use crate::widget::settings::{ChartSettingsState, PrecisionMode};
+use crate::widget::settings::{ChartSettingsState, Conflation, PrecisionMode};
 mod tabs;
 
 use crate::icons::icons as embedded_icons;
@@ -946,6 +946,7 @@ impl SettingsDialog {
                     .show_session_breaks
                     .or(self.settings.show_session_breaks);
                 let crosshair_lines = template.crosshair_lines.or(self.settings.crosshair_lines);
+                let conflation = template.conflation.or(self.settings.conflation);
                 let positive = template
                     .price_target_positive_color
                     .or(self.settings.price_target_positive_color);
@@ -983,6 +984,7 @@ impl SettingsDialog {
                     .keep_left_edge_on_interval_change = keep_left_edge;
                 self.settings.show_session_breaks = session_breaks;
                 self.settings.crosshair_lines = crosshair_lines;
+                self.settings.conflation = conflation;
                 self.settings.extended_hours = extended_hours;
                 self.settings.overnight_hours = overnight_hours;
                 self.settings.session_background = session_background;
@@ -1059,6 +1061,7 @@ impl SettingsDialog {
                 price_source: Some(Default::default()),
                 show_session_breaks: Some(false),
                 crosshair_lines: Some(Default::default()),
+                conflation: Some(Conflation::Threshold(1.0)),
                 price_target_positive_color: Some(Color32::PLACEHOLDER),
                 price_target_negative_color: Some(Color32::PLACEHOLDER),
                 ..Default::default()
@@ -1196,6 +1199,7 @@ mod tests {
                 let mut chart = crate::ChartBuilder::new().with_theme(theme.clone()).build();
                 let expected = ChartSettingsState::from_chart(&chart);
                 chart.config_mut().price_target_positive_color = Color32::RED;
+                chart.config_mut().conflation_threshold = None;
                 chart.config_mut().price_target_negative_color = Color32::GREEN;
                 chart.pane_options_mut().separator_color = Some(Color32::GREEN);
                 chart.set_date_format(Some("%d.%m.%Y".into()));
@@ -1287,6 +1291,7 @@ mod tests {
                 assert_eq!(saved.crosshair.color, Color32::PLACEHOLDER);
                 settings.apply_to_chart(&mut chart).unwrap();
                 let actual = ChartSettingsState::from_chart(&chart);
+                assert_eq!(actual.conflation, expected.conflation, "{preset}");
                 let scales = &actual.scales_and_lines;
                 assert_eq!(
                     (
@@ -3182,8 +3187,8 @@ mod tests {
     }
 
     /// Templates saved before the fractional margin, font family, thousands separator, session
-    /// breaks, analyst target colours, last price bar, time label and left edge choices keep the
-    /// chart's choices. Their whole-bar margin keeps the chart's fractional margin when it is the same
+    /// breaks, analyst target colours, last price bar, time label, left edge and data conflation
+    /// choices keep the chart's choices. Their whole-bar margin keeps its fractional margin when it is the same
     /// margin unedited, whether the chart's margin is in bars or pixels.
     /// Their pane separators follow the theme, as they did when such a template was saved.
     #[test]
@@ -3212,6 +3217,7 @@ mod tests {
             for (group, choice) in [
                 ("", "show_session_breaks"),
                 ("", "crosshair_lines"),
+                ("", "conflation"),
                 ("", "extended_hours"),
                 ("", "overnight_hours"),
                 ("", "session_background"),
@@ -3247,6 +3253,7 @@ mod tests {
             chart.config_mut().axis_font_family = FontFamily::Monospace;
             chart.config_mut().thousands_sep = Some('\'');
             chart.config_mut().show_session_breaks = true;
+            chart.config_mut().conflation_threshold = None;
             chart.set_overnight_hours(true);
             chart.config_mut().show_extended_hours = false;
             chart.config_mut().premarket_color = Some(Color32::GOLD);
@@ -3270,6 +3277,7 @@ mod tests {
             dialog.open(current);
             load_template(&mut dialog, "Old");
             let shown = dialog.settings();
+            assert_eq!(shown.conflation, Some(Conflation::Off), "{pixels:?}");
             // Older templates hold the default futures data choices.
             assert!(shown.settlement_as_close);
             assert!(!shown.back_adjust_futures);
@@ -3335,6 +3343,7 @@ mod tests {
                 Some(DateFormat::Pattern("%d.%m.%Y".into()))
             );
             let config = chart.config();
+            assert_eq!(config.conflation_threshold, None, "{pixels:?}");
             assert_eq!(config.axis_font_family, FontFamily::Monospace);
             assert_eq!(config.thousands_sep, Some('\''));
             assert!(config.show_session_breaks);
