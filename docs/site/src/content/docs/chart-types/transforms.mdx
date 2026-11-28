@@ -91,6 +91,11 @@ and the data window. With Phantom bars off, the default, only the bar in progres
 closes at its range limit. The next bar opens at the price beyond the gap, leaving
 out ranges no trade reached. Moves along an OHLC bar's own path still complete
 every range they cross in either setting.
+Older saved charts, layouts and templates keep their gap elements, study inputs
+and filled appearance, including saves with Phantom bars off or without Range
+styles. Changing Phantom bars in the series settings opts into the current
+behavior: on outlines the gap elements, and off omits them. New saves retain
+that choice.
 The newest bar uses its forming colour until its range is complete. Its last price
 line and label use the same colour; a flat bar is falling. A trade ending exactly
 on a boundary leaves every bar complete, unless Phantom bars is off and it reaches

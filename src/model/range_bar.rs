@@ -80,7 +80,7 @@ pub struct RangeBar {
     /// for a bar that closed without a trade in its range: a trade beyond a price gap, or an
     /// OHLC bar that opens beyond one, closes a bar at each boundary on the way, and only the
     /// first of them holds a trade. Without phantom bars (`RangeStyle::phantom_bars` off on a
-    /// chart), a move across a gap closes only the bar in progress, so every bar holds a trade.
+    /// new chart), a move across a gap closes only the bar in progress, so every bar holds a trade.
     pub tick_cnt: usize,
 }
 

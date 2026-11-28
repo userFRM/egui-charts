@@ -673,9 +673,8 @@ fn candle_body_color() -> Color32 {
     Color32::PLACEHOLDER
 }
 
-/// What a missing [`RangeStyle::blocks`] reads: Range styles saved before bold bars drew
-/// filled blocks.
-fn saved_blocks() -> bool {
+/// Missing Range fields preserve the filled blocks and gap elements of older saves.
+fn saved_range_bars() -> bool {
     true
 }
 
@@ -790,15 +789,19 @@ pub struct RangeStyle {
     /// without open and close ticks, instead of a bold OHLC bar. Off by default; Range styles
     /// saved before bold bars read it on, so they draw as they were drawn. Changing Thin bars in
     /// the series settings turns it off.
-    #[serde(default = "saved_blocks")]
+    #[serde(default = "saved_range_bars")]
     pub blocks: bool,
     /// Fill gaps with outlined bars in their direction's colour. A trade far from the last one,
     /// or an OHLC bar opening far from the previous close, completes a bar at each range
     /// boundary; bars completed without a trade in their range are outlined. They remain chart
-    /// elements for studies, the legend and the data window. Off by default: only the bar in
-    /// progress closes at its limit, and the next bar opens at the price beyond the gap, leaving
-    /// out ranges no trade reached.
+    /// elements for studies, the legend and the data window. Off by default on new charts: only
+    /// the bar in progress closes at its limit, and the next bar opens beyond the gap, leaving
+    /// out ranges no trade reached. Older saves retain their gap elements and filled appearance
+    /// until Phantom bars is changed in the series settings.
     pub phantom_bars: bool,
+    /// Older styles built gap elements even with Phantom bars off; editing the switch opts out.
+    #[serde(default = "saved_range_bars")]
+    pub(crate) legacy_gap_bars: bool,
     /// Colour of a completed bar whose close is above its open. [`Color32::PLACEHOLDER`] draws it
     /// in the chart's rising candle body colour, as documents saved before this colour read.
     #[serde(default = "candle_body_color")]
@@ -826,6 +829,7 @@ impl Default for RangeStyle {
             thin_bars: true,
             blocks: false,
             phantom_bars: false,
+            legacy_gap_bars: false,
             up_color: DESIGN_TOKENS.semantic.extended.bullish,
             down_color: DESIGN_TOKENS.semantic.extended.bearish,
             // Light green and light red, apart from the completed bars on dark and light charts.
@@ -842,6 +846,7 @@ impl RangeStyle {
         Self {
             thin_bars: false,
             blocks: true,
+            legacy_gap_bars: true,
             up_color: Color32::PLACEHOLDER,
             down_color: Color32::PLACEHOLDER,
             forming_up: Color32::PLACEHOLDER,

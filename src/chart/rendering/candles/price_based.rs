@@ -277,7 +277,8 @@ pub(super) fn range_bars(
     params: &ChartTypeParams,
 ) -> Rc<Built<RangeBarBuilder>> {
     let size = params.range_size;
-    let phantom_bars = params.styles.range.phantom_bars;
+    let style = &params.styles.range;
+    let phantom_bars = style.phantom_bars || style.legacy_gap_bars;
     cached(
         &RANGE,
         (size, phantom_bars),
@@ -335,15 +336,11 @@ impl ExecutionRanges {
             *self = Self::default();
             return None;
         }
-        let key = (
-            params.range_size,
-            params.styles.range.phantom_bars,
-            trades_revision,
-            cutoff,
-        );
+        let style = &params.styles.range;
+        let phantom_bars = style.phantom_bars || style.legacy_gap_bars;
+        let key = (params.range_size, phantom_bars, trades_revision, cutoff);
         if self.key != Some(key) {
-            let mut builder =
-                RangeBarBuilder::new(params.range_size, params.styles.range.phantom_bars);
+            let mut builder = RangeBarBuilder::new(params.range_size, phantom_bars);
             let mut first = None;
             for trade in trades.filter(|t| cutoff.is_none_or(|c| t.ts < c)) {
                 first.get_or_insert(trade.ts);
@@ -1590,12 +1587,13 @@ mod tests {
         let start = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
         let at = |minute| start + Duration::minutes(minute);
         let flat = |minute, price| Bar::new(at(minute), price, price, price, price, 0.0);
-        // (phantom bars, history, two trade prices, phantom closes, retained bar count)
-        type Row = (bool, Vec<Bar>, [f64; 2], Vec<f64>, usize);
-        let rows: [Row; 5] = [
-            (true, vec![], [100.0, 103.5], vec![102.0, 103.0], 4),
+        // (phantom bars, legacy gaps, history, two trade prices, phantom closes, retained count)
+        type Row = (bool, bool, Vec<Bar>, [f64; 2], Vec<f64>, usize);
+        let rows: [Row; 7] = [
+            (true, false, vec![], [100.0, 103.5], vec![102.0, 103.0], 4),
             (
                 true,
+                false,
                 vec![flat(0, 100.0), flat(1, 103.5)],
                 [104.0, 105.5],
                 vec![102.0, 103.0],
@@ -1603,6 +1601,7 @@ mod tests {
             ),
             (
                 true,
+                false,
                 vec![
                     flat(0, 0.0),
                     Bar::new(at(1), 0.0, 5000.0, 0.0, 5000.0, 0.0),
@@ -1612,29 +1611,41 @@ mod tests {
                 vec![5002.0, 5003.0],
                 5000,
             ),
-            (false, vec![], [100.0, 103.5], vec![], 2),
+            (false, false, vec![], [100.0, 103.5], vec![], 2),
             (
+                false,
                 false,
                 vec![flat(0, 100.0), flat(1, 103.5)],
                 [104.0, 105.5],
                 vec![],
                 3,
             ),
+            (false, true, vec![], [100.0, 103.5], vec![102.0, 103.0], 4),
+            (
+                false,
+                true,
+                vec![flat(0, 100.0), flat(1, 103.5)],
+                [104.0, 105.5],
+                vec![102.0, 103.0],
+                5,
+            ),
         ];
         let mut params = ChartTypeParams {
             range_size: 1.0,
             ..Default::default()
         };
-        for (phantom_bars, history, prices, expected, len) in rows {
+        for (phantom_bars, legacy_gap_bars, history, prices, expected, len) in rows {
             let first = at(history.len() as i64);
             let trades = prices.map(|price| Tick::new(first, price, 1.0, None));
             let mut ranges = ExecutionRanges::default();
             let clock = BarClock::new(Timeframe::Min1);
-            params.styles.range.phantom_bars = !phantom_bars;
+            params.styles.range.legacy_gap_bars = false;
+            params.styles.range.phantom_bars = !(phantom_bars || legacy_gap_bars);
             ranges
                 .bars(&params, &history, 0, &clock, 0, trades.iter(), None)
                 .unwrap();
             params.styles.range.phantom_bars = phantom_bars;
+            params.styles.range.legacy_gap_bars = legacy_gap_bars;
             let (bars, _) = ranges
                 .bars(&params, &history, 0, &clock, 0, trades.iter(), None)
                 .unwrap();
