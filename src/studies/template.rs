@@ -1012,6 +1012,14 @@ impl StudyTemplate {
                     }
                 }
             }
+            // Before source inputs, 52 Week High/Low read the bars' highs and lows.
+            "52W High/Low" if declares("high_source") && !has("high_source") => {
+                for id in ["high_source", "low_source"] {
+                    if !has(id) {
+                        template.inputs.push((id.to_owned(), InputValue::Choice(1)));
+                    }
+                }
+            }
             // Chart patterns saved before developing boundaries had their own plot drew them
             // in its default style.
             "Continuation Chart Patterns" | "Reversal Chart Patterns"
@@ -1462,6 +1470,34 @@ impl StudyTemplate {
                 changed = true;
             }
         }
+        // These studies changed calculation and presentation defaults. A save without the
+        // switch keeps its original behavior, including when a host uses another study name.
+        if matches!(
+            study,
+            "Performance"
+                | "Advance/Decline Line"
+                | "Advance/Decline Ratio"
+                | "Cumulative Volume Index"
+                | "Higher Interval Candles"
+        ) && declares("original_calculation")
+            && !has("original_calculation")
+        {
+            template
+                .inputs
+                .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
+            changed = true;
+        }
+        // Restore the preset before explicit sources so saved symbols win over its side effects.
+        if study == "Cumulative Volume Index"
+            && declares("exchange")
+            && declares("original_calculation")
+            && let Some(at) = template.inputs.iter().position(|(id, _)| id == "exchange")
+            && at > 0
+        {
+            let exchange = template.inputs.remove(at);
+            template.inputs.insert(0, exchange);
+            changed = true;
+        }
         changed.then_some(template)
     }
 
@@ -1488,6 +1524,206 @@ mod tests {
     };
     use chrono::{NaiveTime, TimeZone, Utc, Weekday};
     use egui::Color32;
+
+    /// Literal main saves retain calculations, host requests and table presentation, including
+    /// after a chart set restore and after saving the restored study again.
+    #[test]
+    fn saved_calendar_and_breadth_studies_keep_values_and_presentation() {
+        use crate::model::{BarClock, Timeframe};
+        use crate::studies::{StudyCell, StudyData};
+        let mut saves: Vec<StudyTemplate> = [
+            r#"{"name":"Performance","inputs":[["symbols",{"Text":"AAPL, NASDAQ:AMZN, EURUSD, ES1!, BTCUSD"}],["include_chart_symbol",{"Toggle":true}],["periods",{"Text":"1W, 1M, 3M, 6M, 12M, YTD, 5Y"}],["positive_color",{"Color":[8,153,129,255]}],["negative_color",{"Color":[242,55,69,255]}],["color_cutoff",{"Number":10.0}],["table_position",{"Choice":4}],["table_width",{"Number":100.0}],["table_height",{"Number":95.0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Performance.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"None"}"#,
+            r#"{"name":"Advance/Decline Line","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_ISSUES"}],["declining_symbol",{"Symbol":"DECLINING_ISSUES"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.AdvanceDeclineLine.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            r#"{"name":"Advance/Decline Ratio","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_ISSUES"}],["declining_symbol",{"Symbol":"DECLINING_ISSUES"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.AdvanceDeclineRatio.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            r#"{"name":"52W High/Low","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Week52HighLowLevels.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[233,30,99,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+            r#"{"name":"Higher Interval Candles","inputs":[["auto_interval",{"Toggle":true}],["interval",{"Choice":14}],["extended_hours",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.HigherIntervalCandles.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#
+        ].into_iter().map(|text| serde_json::from_str(text).unwrap()).collect();
+        // An older custom source can have the same key as a newly offered exchange preset.
+        let mut custom = saves
+            .iter()
+            .find(|save| save.name == "Cumulative Volume Index")
+            .unwrap()
+            .clone();
+        for (id, value) in &mut custom.inputs {
+            if id == "advancing_symbol" {
+                *value = InputValue::Symbol("ADVANCING_VOLUME_NASDAQ".into());
+            }
+            if id == "declining_symbol" {
+                *value = InputValue::Symbol("DECLINING_VOLUME_NASDAQ".into());
+            }
+        }
+        saves.push(custom);
+        let bar =
+            |time: &str, close| Bar::new(time.parse().unwrap(), close, close, close, close, 1.0);
+        let chart = [
+            bar("2024-12-31T00:00:00Z", 100.0),
+            bar("2025-01-01T10:00:00Z", 110.0),
+            bar("2025-03-01T00:00:00Z", 121.0),
+        ];
+        let advancing = [bar("2024-12-31T00:00:00Z", 10.0)];
+        let declining = [
+            bar("2024-12-31T00:00:00Z", 4.0),
+            bar("2025-01-01T00:00:00Z", 7.0),
+        ];
+        let mut failures = Vec::new();
+        for saved in saves {
+            let restored = vec![saved.create().unwrap()];
+            #[cfg(feature = "widget")]
+            let restored = {
+                let mut restored = restored;
+                let mut host = crate::widget::Chart::new(crate::model::BarData::new());
+                let set = crate::studies::StudyTemplateSet {
+                    studies: vec![saved.clone()],
+                    ..Default::default()
+                };
+                let ids = host.apply_study_template_set(&set).unwrap();
+                restored.push(host.indicator_mut(ids[0]).unwrap().clone_box());
+                restored
+            };
+            for initial in restored {
+                let again = StudyTemplate::from_study(initial.as_ref())
+                    .create()
+                    .unwrap();
+                for mut study in [initial, again] {
+                    assert_eq!(study.settings(), saved.settings, "{} styles", saved.name);
+                    assert_eq!(Some(study.scale()), saved.scale);
+                    study.set_timeframe(Timeframe::Day1);
+                    study.set_bar_clock(&BarClock::new(Timeframe::Day1));
+                    match saved.name.as_str() {
+                        "Performance" => {
+                            study.set_chart_symbol("EURUSD");
+                            study.calculate(&chart);
+                            let table = study.table().unwrap();
+                            if table.title != "Performance"
+                                || table.columns[0] != "Symbol"
+                                || table.omit_plus_sign
+                                || !table.heading_colors.is_empty()
+                                || table.rows[0][0] != StudyCell::Text("EURUSD".into())
+                                || !table.cell_tooltips[0][0].is_empty()
+                            {
+                                failures.push("Performance presentation".to_owned());
+                            }
+                            if study.values().value(4, 2) != Some(10.0) {
+                                failures.push("Performance saved YTD".into());
+                            }
+                            let days: Vec<_> = (0..517)
+                                .map(|day| {
+                                    Bar::new(
+                                        "2023-01-01T00:00:00Z"
+                                            .parse::<chrono::DateTime<chrono::Utc>>()
+                                            .unwrap()
+                                            + chrono::Duration::days(day),
+                                        100.0,
+                                        100.0,
+                                        100.0,
+                                        100.0,
+                                        1.0,
+                                    )
+                                })
+                                .collect();
+                            study.calculate(&days);
+                            if study.table().unwrap().cell_tooltips[0][2] != "30 Apr 2024" {
+                                failures.push("Performance saved month".into());
+                            }
+                        }
+                        "Advance/Decline Line"
+                        | "Advance/Decline Ratio"
+                        | "Cumulative Volume Index" => {
+                            let inputs = study
+                                .inputs()
+                                .into_iter()
+                                .map(|input| (input.id, input.value))
+                                .collect::<Vec<_>>();
+                            let settings = study.settings();
+                            study.apply_settings(&inputs, settings).unwrap();
+                            let requests = study.data_requests();
+                            for (request, id) in requests
+                                .iter()
+                                .zip(["advancing_symbol", "declining_symbol"])
+                            {
+                                let expected =
+                                    saved.inputs.iter().find(|(saved, _)| saved == id).unwrap();
+                                if InputValue::Symbol(request.symbol.clone()) != expected.1 {
+                                    failures.push(format!(
+                                        "{} saved {id}: {}",
+                                        saved.name, request.symbol
+                                    ));
+                                }
+                            }
+                            if requests.len() != 2 {
+                                failures.push(format!("{} requests", saved.name));
+                            }
+                            let sources: Vec<_> = requests
+                                .into_iter()
+                                .zip([&advancing[..], &declining[..]])
+                                .map(|(request, bars)| StudyData {
+                                    request,
+                                    bars,
+                                    clock: BarClock::new(Timeframe::Day1),
+                                    instrument: None,
+                                    timeframe: Timeframe::Day1,
+                                    chart: None,
+                                })
+                                .collect();
+                            study.update_data(&chart, 0, &sources);
+                            let first = if saved.name == "Advance/Decline Ratio" {
+                                2.5
+                            } else {
+                                6.0
+                            };
+                            if study.values().value(0, 0) != Some(first)
+                                || study.values().value(0, 1).is_some()
+                            {
+                                failures.push(format!("{} values", saved.name));
+                            }
+                        }
+                        "Higher Interval Candles" => {
+                            study.set_timeframe("7s".parse().unwrap());
+                            let bars = [
+                                bar("2024-03-08T01:59:42Z", 10.0),
+                                bar("2024-03-08T01:59:56Z", 11.0),
+                                bar("2024-03-08T02:00:03Z", 12.0),
+                                bar("2024-03-08T02:00:10Z", 13.0),
+                            ];
+                            study.calculate(&bars);
+                            if study.candles().len() != 1
+                                || study.candles()[0].bars != (0..4)
+                                || study.candles()[0].bar.close != 13.0
+                            {
+                                failures.push("Higher Interval Candles grouping".into());
+                            }
+                        }
+                        "52W High/Low" => {
+                            let bars = [
+                                Bar::new(
+                                    "2024-01-01T00:00:00Z".parse().unwrap(),
+                                    10.0,
+                                    20.0,
+                                    5.0,
+                                    12.0,
+                                    1.0,
+                                ),
+                                Bar::new(
+                                    "2024-12-30T00:00:00Z".parse().unwrap(),
+                                    11.0,
+                                    15.0,
+                                    8.0,
+                                    14.0,
+                                    1.0,
+                                ),
+                            ];
+                            study.calculate(&bars);
+                            assert_eq!(study.values().value(0, 1), Some(20.0));
+                            assert_eq!(study.values().value(1, 1), Some(5.0));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join(", "));
+    }
 
     /// Missing permissions inherit the study's declaration; explicit permissions survive saves.
     #[test]
@@ -2921,6 +3157,45 @@ mod tests {
                 "{name}"
             );
         }
+        // Literal defaults saved on origin/main c629fa9da retain their sources and styles.
+        for (text, expected) in [
+            (
+                r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+                vec![("exchange", Choice(0))],
+            ),
+            (
+                r#"{"name":"52W High/Low","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Week52HighLowLevels.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[233,30,99,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![("high_source", Choice(1)), ("low_source", Choice(1))],
+            ),
+        ] {
+            let saved: StudyTemplate = serde_json::from_str(text).unwrap();
+            let restored = saved.create().unwrap();
+            assert_eq!(restored.settings(), saved.settings);
+            assert_eq!(Some(restored.scale()), saved.scale);
+            for (id, value) in expected {
+                assert_eq!(
+                    restored
+                        .inputs()
+                        .iter()
+                        .find(|i| i.id == id)
+                        .map(|i| &i.value),
+                    Some(&value),
+                    "{} {id}",
+                    saved.name
+                );
+            }
+            if saved.name == "Cumulative Volume Index" {
+                assert_eq!(
+                    restored
+                        .data_requests()
+                        .into_iter()
+                        .map(|r| r.symbol)
+                        .collect::<Vec<_>>(),
+                    ["ADVANCING_VOLUME", "DECLINING_VOLUME"]
+                );
+            }
+        }
+
         // A new raw study's declared source is saved too, so it is not mistaken for an older
         // source-less save when restored.
         let captured = StudyTemplate::from_study(&crate::studies::WoodiesCCI::default());

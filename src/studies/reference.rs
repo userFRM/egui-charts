@@ -1177,12 +1177,30 @@ fn staple_studies_match_published_definitions() {
         ("TEMA(20)-constant", Box::new(TEMA::new(20)), constant),
         (
             "52W-levels-calendar",
-            Box::new(Week52HighLowLevels::default()) as Box<dyn Indicator>,
+            Box::new({
+                let mut study = Week52HighLowLevels::default();
+                study
+                    .set_input("high_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+                    .set_input("low_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+            }) as Box<dyn Indicator>,
             calendar.clone(),
         ),
         (
             "52W-levels-weekly",
-            Box::new(Week52HighLowLevels::default()),
+            Box::new({
+                let mut study = Week52HighLowLevels::default();
+                study
+                    .set_input("high_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+                    .set_input("low_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+            }),
             weekly.clone(),
         ),
         ("52W%-flat", Box::new(Week52HighLow::default()), flat),

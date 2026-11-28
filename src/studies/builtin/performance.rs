@@ -2,9 +2,10 @@
 //! compared with.
 //!
 //! Each reference is the last finite close on or before the same trading date a period earlier,
-//! a number of days, weeks, months or years; month subtraction clamps to the last day of a
-//! shorter month, and year to date starts on 1 January, from the latest close on or before it,
-//! or from the latest earlier close on 1 January itself. Dates
+//! a number of days, weeks, months or years. Month periods keep the day number and carry days past
+//! the end of a shorter month into the next one, so 31 May less one month is 1 May. Year to date
+//! starts from 1 January's close when the symbol's first bar that day opens at midnight, otherwise
+//! from the latest close before it; on such a 1 January itself the change is 0. Dates
 //! follow the instrument's trading calendar, as VWAP does. On every interval but one day the
 //! study requests the symbol's daily bars. Below a day it takes the later of the daily close and
 //! the chart's own close on or before each date, the daily close on the same date. On bars longer
@@ -16,8 +17,9 @@
 //!
 //! The table has a row for the chart symbol and one for each other symbol of the Symbol list,
 //! whose daily bars the study requests on every interval and measures from that symbol's own
-//! latest close, and a column for each period of the Timeframe list. With Include chart symbol
-//! off, a listed chart symbol has a row of its own. The six plots keep the chart symbol's
+//! latest close, and a column for each period of the Timeframe list. The chart symbol's row keeps
+//! its place in the Symbol list, and comes first when the list does not name it; with Include
+//! chart symbol off, a listed chart symbol has a row of its own. The six plots keep the chart symbol's
 //! standard periods. A new study compares `AAPL, NASDAQ:AMZN, EURUSD, ES1!, BTCUSD` over
 //! `1W, 1M, 3M, 6M, 12M, YTD, 5Y` in a pane of its own, in a table at the middle centre, 100%
 //! of that pane wide and 95% high, with falling changes in `#F23745`.
@@ -26,7 +28,9 @@
 //! and with the ticker otherwise. Each change is written in its sign's colour, the Positive
 //! colour for no change, over a fill of that colour that runs from 90% transparency at no change
 //! to 70% at Colour intensity cutoff (%) and beyond. A change without a value reads "No data".
-//! Resting the pointer on a change shows the date of the close it is measured from.
+//! Resting the pointer on a change shows the date of the close it is measured from. The table has
+//! no caption and an empty corner; its headings and row labels sit on a grey fill, a row label
+//! shows its full text while the pointer rests on it, and changes have no plus sign, as `21.62%`.
 
 use super::anchor_period::ExchangeDays;
 use crate::model::{Bar, Instrument, Timeframe};
@@ -37,7 +41,7 @@ use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, PlotStyle, StudyCell, StudyData, StudyDataRequest,
     StudyTable, TablePosition,
 };
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Utc};
 use egui::Color32;
 
 /// The standard periods: the plots, in this order.
@@ -50,7 +54,7 @@ const PERIODS: [(&str, Period); 6] = [
     ("1Y", Period::Months(12)),
 ];
 
-/// Behind each row's label, the grey the table paints behind Performance's headings.
+/// Behind each row's label and each heading.
 pub(super) const LABEL_FILL: Color32 = Color32::from_rgba_unmultiplied_const(120, 123, 134, 51);
 /// Behind a change without a value.
 const MISSING_FILL: Color32 = Color32::from_rgba_unmultiplied_const(120, 123, 134, 26);
@@ -60,41 +64,55 @@ const MISSING_FILL: Color32 = Color32::from_rgba_unmultiplied_const(120, 123, 13
 enum Period {
     /// The same date this many days earlier.
     Days(u64),
-    /// The same date this many months earlier, clamped to the last day of a shorter month.
+    /// The same day number this many months earlier, with days past a shorter month's end
+    /// carried into the next month.
     Months(u32),
-    /// 1 January of the date's year, or the day before on 1 January itself, whose own close
-    /// is still developing.
+    /// 1 January of the date's year when the year opens at midnight, so that day itself reads
+    /// no change, or the day before otherwise.
     YearToDate,
 }
 
 impl Period {
     /// The date the period starts from before `date`, or `None` before the calendar's start.
-    fn target(self, date: NaiveDate) -> Option<NaiveDate> {
+    fn target(self, date: NaiveDate, original: bool) -> Option<NaiveDate> {
         match self {
             Self::Days(days) => date.checked_sub_days(Days::new(days)),
-            Self::Months(months) => date.checked_sub_months(Months::new(months)),
-            Self::YearToDate => NaiveDate::from_ymd_opt(date.year(), 1, 1)
+            Self::Months(months) if original => {
+                date.checked_sub_months(chrono::Months::new(months))
+            }
+            Self::Months(months) => {
+                let month =
+                    i64::from(date.year()) * 12 + i64::from(date.month0()) - i64::from(months);
+                let year = i32::try_from(month.div_euclid(12)).ok()?;
+                NaiveDate::from_ymd_opt(year, month.rem_euclid(12) as u32 + 1, 1)?
+                    .checked_add_days(Days::new(u64::from(date.day0())))
+            }
+            Self::YearToDate if original => NaiveDate::from_ymd_opt(date.year(), 1, 1)
                 .filter(|first| *first < date)
                 .or_else(|| date.pred_opt()),
+            Self::YearToDate => NaiveDate::from_ymd_opt(date.year(), 1, 1)?.pred_opt(),
         }
     }
 }
 
 /// Latest close's percentage change over calendar periods, of the chart symbol and of listed
 /// symbols, shown as a table. The study opens in a pane of its own.
+/// Older templates keep their calendar rules, caption, row order and signed percentages through
+/// the Original calculation and table input; new studies use the defaults described above.
 #[derive(Clone, Debug)]
 pub struct Performance {
+    original_calculation: bool,
     days: ExchangeDays,
     values: IndicatorValues,
     stepper: Stepper<State>,
-    history: Vec<(NaiveDate, f64)>,
+    history: Vec<Close>,
     before_last_history: usize,
     intraday: bool,
     /// The chart interval, which decides whether daily bars are requested and whether the
     /// chart's own bars may start a period.
     timeframe: Option<Timeframe>,
-    /// Trading date and finite close of each requested daily bar, in time order.
-    daily: Vec<(NaiveDate, f64)>,
+    /// Finite closes of requested daily bars, in time order.
+    daily: Vec<Close>,
     /// The oldest period start of any row, kept while the study is emptied for a recompute.
     oldest_target: Option<NaiveDate>,
     table: StudyTable,
@@ -102,7 +120,7 @@ pub struct Performance {
     visible: bool,
     /// The symbols to compare, separated by commas.
     symbols: String,
-    /// Whether the chart symbol has the first row.
+    /// Whether the chart symbol has a row of its own.
     include_chart_symbol: bool,
     /// The table's periods, separated by commas.
     periods: String,
@@ -123,13 +141,22 @@ pub struct Performance {
     compared: Vec<Compared>,
 }
 
+/// A finite close on its trading date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Close {
+    date: NaiveDate,
+    value: f64,
+    /// Whether its bar opened at 00:00 of `date`, the year-to-date boundary on 1 January.
+    midnight: bool,
+}
+
 /// A compared symbol, the description its instrument gives, and the UTC date and finite close of
 /// its daily bars, in time order.
 #[derive(Clone, Debug)]
 struct Compared {
     symbol: String,
     description: Option<String>,
-    closes: Vec<(NaiveDate, f64)>,
+    closes: Vec<Close>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -146,6 +173,7 @@ impl Performance {
     /// supplied.
     pub fn new() -> Self {
         Self {
+            original_calculation: false,
             days: ExchangeDays::default(),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
@@ -156,7 +184,7 @@ impl Performance {
             daily: Vec::new(),
             oldest_target: None,
             table: StudyTable {
-                title: "Performance".into(),
+                omit_plus_sign: true,
                 ..Default::default()
             },
             colors: [palette::BLUE; 6],
@@ -206,54 +234,80 @@ impl Performance {
     fn oldest_start(&self) -> Option<NaiveDate> {
         let listed = table_periods(&self.periods);
         let mut starts = Vec::new();
-        if let Some(&(date, _)) = self.history.last() {
-            starts.extend(PERIODS.iter().map(|(_, period)| period.target(date)));
-            starts.extend(listed.iter().map(|(_, period)| period.target(date)));
+        if let Some(&Close { date, .. }) = self.history.last() {
+            starts.extend(
+                PERIODS
+                    .iter()
+                    .map(|(_, period)| period.target(date, self.original_calculation)),
+            );
+            starts.extend(
+                listed
+                    .iter()
+                    .map(|(_, period)| period.target(date, self.original_calculation)),
+            );
         }
         for compared in &self.compared {
-            if let Some(&(date, _)) = compared.closes.last() {
-                starts.extend(listed.iter().map(|(_, period)| period.target(date)));
+            if let Some(&Close { date, .. }) = compared.closes.last() {
+                starts.extend(
+                    listed
+                        .iter()
+                        .map(|(_, period)| period.target(date, self.original_calculation)),
+                );
             }
         }
         starts.into_iter().flatten().min()
     }
 
-    /// Fills the table from the latest closes: a row for the chart symbol when it is included,
-    /// then one for each other compared symbol, labelled with its description when it has one,
+    /// Fills the table from the latest closes: the listed symbols, including the chart symbol
+    /// in its listed place or first when unlisted, labelled with its description when it has one,
     /// under a column for each listed period. Each change is written in its sign's colour over
     /// that colour at 10% opacity, growing to 30% at the cutoff, with the date of the close it is
     /// measured from as its tooltip; a change without a value reads "No data".
     fn fill_table(&mut self) {
         let periods = table_periods(&self.periods);
-        let changes = |latest: Option<&(NaiveDate, f64)>, histories: [&[(NaiveDate, f64)]; 2]| {
+        let changes = |latest: Option<&Close>, histories: [&[Close]; 2]| {
             periods
                 .iter()
                 .map(|&(_, period)| {
-                    latest.and_then(|&(date, close)| change(close, date, period, histories))
+                    latest.and_then(|close| {
+                        change(
+                            close.value,
+                            close.date,
+                            period,
+                            histories,
+                            self.original_calculation,
+                        )
+                    })
                 })
                 .collect::<Vec<_>>()
         };
         let mut rows = Vec::new();
-        if self.include_chart_symbol {
+        let mut chart_row = self.include_chart_symbol.then(|| {
             let label = match &self.chart_description {
                 Some(description) => description.clone(),
                 None if self.chart_symbol.is_empty() => "Chart".to_owned(),
                 None => self.chart_symbol.clone(),
             };
             let long = self.long_bars();
-            let latest = self.history.last().map(|&(date, close)| {
-                if long {
-                    (close_date(&self.daily, date, None), close)
+            let latest = self.history.last().map(|&close| Close {
+                date: if long {
+                    close_date(&self.daily, close.date, None)
                 } else {
-                    (date, close)
-                }
+                    close.date
+                },
+                ..close
             });
             let own = if long { &[][..] } else { &self.history[..] };
-            rows.push((label, changes(latest.as_ref(), [own, &self.daily[..]])));
+            (label, changes(latest.as_ref(), [own, &self.daily[..]]))
+        });
+        let listed = self.compared_symbols();
+        if self.original_calculation || !listed.contains(&self.chart_symbol.as_str()) {
+            rows.extend(chart_row.take());
         }
-        for symbol in self.compared_symbols() {
+        for symbol in listed {
             // The chart symbol's row stands for a listed copy of it.
             if self.include_chart_symbol && symbol == self.chart_symbol {
+                rows.extend(chart_row.take());
                 continue;
             }
             // A listed symbol has its row before any daily bars are supplied for it.
@@ -265,15 +319,25 @@ impl Performance {
             rows.push((label.to_owned(), changes(closes.last(), [closes, &[]])));
         }
         let table = &mut self.table;
+        table.title = if self.original_calculation {
+            "Performance".into()
+        } else {
+            String::new()
+        };
+        table.omit_plus_sign = !self.original_calculation;
         table.rows.clear();
         table.cell_colors.clear();
         table.cell_text_colors.clear();
         table.cell_tooltips.clear();
         for (label, values) in rows {
+            let mut tooltips = vec![if self.original_calculation {
+                String::new()
+            } else {
+                label.clone()
+            }];
             let mut cells = vec![StudyCell::Text(label)];
             let mut fills = vec![LABEL_FILL];
             let mut text_colors = vec![None];
-            let mut tooltips = vec![String::new()];
             for value in values {
                 let Some((change, date)) = value else {
                     cells.push(StudyCell::Text("No data".into()));
@@ -298,9 +362,18 @@ impl Performance {
             table.cell_text_colors.push(text_colors);
             table.cell_tooltips.push(tooltips);
         }
-        self.table.columns = std::iter::once("Symbol".to_owned())
-            .chain(periods.into_iter().map(|(label, _)| label))
-            .collect();
+        self.table.columns = std::iter::once(if self.original_calculation {
+            "Symbol".to_owned()
+        } else {
+            String::new()
+        })
+        .chain(periods.into_iter().map(|(label, _)| label))
+        .collect();
+        self.table.heading_colors = if self.original_calculation {
+            Vec::new()
+        } else {
+            vec![LABEL_FILL; self.table.columns.len()]
+        };
         self.table.position = self.table_position;
         self.table.width = share(self.table_width);
         self.table.height = share(self.table_height);
@@ -325,13 +398,19 @@ fn daily_bars(symbol: &str) -> StudyDataRequest {
 
 /// The UTC date and finite close of each bar. Bars out of time order count as none supplied,
 /// since the period lookup is a binary search.
-fn closes(bars: &[Bar]) -> Vec<(NaiveDate, f64)> {
+fn closes(bars: &[Bar], instrument: Option<&Instrument>) -> Vec<Close> {
+    let mut days = ExchangeDays::default();
+    days.set(instrument);
     let closes: Vec<_> = bars
         .iter()
         .filter(|bar| bar.close.is_finite())
-        .map(|bar| (bar.time.date_naive(), bar.close))
+        .map(|bar| Close {
+            date: bar.time.date_naive(),
+            value: bar.close,
+            midnight: days.opens_at_midnight(bar),
+        })
         .collect();
-    if closes.is_sorted_by_key(|(day, _)| *day) {
+    if closes.is_sorted_by_key(|close| close.date) {
         closes
     } else {
         Vec::new()
@@ -340,13 +419,13 @@ fn closes(bars: &[Bar]) -> Vec<(NaiveDate, f64)> {
 
 /// The date of the close of a chart bar longer than a day, dated `date`, whose next bar is
 /// dated `next`: the last daily close from `date` up to `next`, or `date` without one.
-fn close_date(daily: &[(NaiveDate, f64)], date: NaiveDate, next: Option<NaiveDate>) -> NaiveDate {
+fn close_date(daily: &[Close], date: NaiveDate, next: Option<NaiveDate>) -> NaiveDate {
     let end = next.map_or(daily.len(), |next| {
-        daily.partition_point(|(day, _)| *day < next)
+        daily.partition_point(|close| close.date < next)
     });
     daily[..end]
         .last()
-        .map(|(day, _)| *day)
+        .map(|close| close.date)
         .filter(|day| *day >= date)
         .unwrap_or(date)
 }
@@ -364,19 +443,35 @@ fn change(
     close: f64,
     date: NaiveDate,
     period: Period,
-    histories: [&[(NaiveDate, f64)]; 2],
+    histories: [&[Close]; 2],
+    original: bool,
 ) -> Option<(f64, NaiveDate)> {
-    let target = period.target(date)?;
+    let mut target = period.target(date, original)?;
+    if !original && matches!(period, Period::YearToDate) {
+        let first = target.succ_opt()?;
+        let midnight = histories.iter().any(|history| {
+            let at = history.partition_point(|close| close.date < first);
+            history
+                .get(at)
+                .is_some_and(|close| close.date == first && close.midnight)
+        });
+        if midnight {
+            if first == date {
+                return Some((0.0, date));
+            }
+            target = first;
+        }
+    }
     // `max_by_key` keeps the last of equal dates.
-    let (day, reference) = histories
+    let reference = histories
         .into_iter()
         .filter_map(|history| {
-            let at = history.partition_point(|(day, _)| *day <= target);
+            let at = history.partition_point(|close| close.date <= target);
             at.checked_sub(1).map(|at| history[at])
         })
-        .max_by_key(|(day, _)| *day)?;
-    let change = 100.0 * (close - reference) / reference;
-    (reference != 0.0 && change.is_finite()).then_some((change, day))
+        .max_by_key(|close| close.date)?;
+    let change = 100.0 * (close - reference.value) / reference.value;
+    (reference.value != 0.0 && change.is_finite()).then_some((change, reference.date))
 }
 
 /// The periods of a list such as "1W, 3M, YTD, 2Y", in any case: a positive count of days (D),
@@ -421,7 +516,8 @@ pub(super) fn share(percent: f64) -> Option<f32> {
 /// The pane height that shows `table` whole at its text size: its rows under the title and
 /// the headings, the 40 points the table leaves around itself, at most 420 points.
 pub(super) fn table_pane_height(table: &StudyTable) -> f32 {
-    let content = 2.0 * table.text_size.points() * (table.rows.len() + 2) as f32;
+    let rows = table.rows.len() + 1 + usize::from(!table.title.is_empty());
+    let content = 2.0 * table.text_size.points() * rows as f32;
     // Fitted tables use at most half the pane, so leave room for their full content.
     let minimum = if table.height.is_none() {
         2.0 * content
@@ -449,6 +545,7 @@ impl Indicator for Performance {
     }
 
     crate::studies::inputs::study_inputs!(self;
+        original_calculation: toggle("Original calculation and table"),
         symbols: text("Symbol list"),
         include_chart_symbol: toggle("Include chart symbol"),
         periods: text("Timeframe list"),
@@ -518,7 +615,7 @@ impl Indicator for Performance {
             self.daily = self
                 .daily_request()
                 .and_then(|request| supplied(&request))
-                .map_or_else(Vec::new, |source| closes(source.bars));
+                .map_or_else(Vec::new, |source| closes(source.bars, source.instrument));
             self.compared = self
                 .compared_symbols()
                 .into_iter()
@@ -527,7 +624,8 @@ impl Indicator for Performance {
                     Compared {
                         symbol: symbol.to_owned(),
                         description: source.and_then(|source| description(source.instrument)),
-                        closes: source.map_or_else(Vec::new, |source| closes(source.bars)),
+                        closes: source
+                            .map_or_else(Vec::new, |source| closes(source.bars, source.instrument)),
                     }
                 })
                 .collect();
@@ -565,12 +663,19 @@ impl Indicator for Performance {
                         self.before_last_history = self.history.len();
                     }
                     let date = bar.time.date_naive();
-                    state.intraday |= state.previous_date == Some(date);
+                    state.intraday |= self.timeframe.is_some_and(|timeframe| {
+                        timeframe.duration_ms() < Timeframe::Day1.duration_ms()
+                    }) || state.previous_date == Some(date);
                     state.previous_date = Some(date);
                     if !bar.close.is_finite() {
                         return IndicatorValue::None;
                     }
                     let date = self.days.day(bar, !self.intraday);
+                    self.history.push(Close {
+                        date,
+                        value: bar.close,
+                        midnight: self.days.opens_at_midnight(bar),
+                    });
                     let (closed, own) = if long {
                         let next = data.get(source + 1).map(|next| next.time.date_naive());
                         (close_date(&self.daily, date, next), &[][..])
@@ -578,11 +683,15 @@ impl Indicator for Performance {
                         (date, &self.history[..])
                     };
                     for (line, (_, period)) in PERIODS.into_iter().enumerate() {
-                        state.latest[line] =
-                            change(bar.close, closed, period, [own, &self.daily[..]])
-                                .map(|(change, _)| change);
+                        state.latest[line] = change(
+                            bar.close,
+                            closed,
+                            period,
+                            [own, &self.daily[..]],
+                            self.original_calculation,
+                        )
+                        .map(|(change, _)| change);
                     }
-                    self.history.push((date, bar.close));
                     IndicatorValue::Multiple(
                         state.latest.map(|value| value.unwrap_or(f64::NAN)).to_vec(),
                     )
@@ -665,7 +774,7 @@ mod tests {
         let heading_y = painted
             .iter()
             .find_map(|shape| match shape {
-                egui::Shape::Text(text) if text.galley.text() == "Symbol" => Some(text.pos.y),
+                egui::Shape::Text(text) if text.galley.text() == "1W" => Some(text.pos.y),
                 _ => None,
             })
             .unwrap();
@@ -674,8 +783,8 @@ mod tests {
             .reduce(f32::max)
             .unwrap();
         assert!(heading_y > candle_bottom);
-        // Six rows, headings and title at 22 points per row, with 40 points around the table.
-        assert!((chart.pane_height(pane).unwrap() - 216.0).abs() < 0.5);
+        // Six rows and headings at 22 points per row, with 40 points around the table.
+        assert!((chart.pane_height(pane).unwrap() - 194.0).abs() < 0.5);
         assert_eq!(
             chart.indicators().next().unwrap().1.scale(),
             StudyScale::None
@@ -685,11 +794,103 @@ mod tests {
         assert_eq!(chart.series_pane(id), Some(PaneId::MAIN));
     }
 
+    /// Daily labels stay on their UTC dates, while YTD midnight uses each source's zone.
+    #[test]
+    fn daily_ytd_uses_each_sources_exchange_midnight() {
+        use super::daily_bars;
+        use crate::model::{Instrument, Timeframe};
+        for (offset, hour, want, date) in [
+            (0, 0, 10.0, "01 Jan 2025"),
+            (-18_000, 5, 10.0, "01 Jan 2025"),
+            (-18_000, 15, 21.0, "31 Dec 2024"),
+        ] {
+            let instrument = Instrument::new("OTHER")
+                .with_time_zone(crate::model::TimezoneId::fixed_offset(offset).unwrap());
+            let bars: Vec<_> = [
+                (2024, 12, 31, 100.0),
+                (2025, 1, 1, 110.0),
+                (2025, 3, 1, 121.0),
+            ]
+            .into_iter()
+            .map(|(y, m, d, c)| {
+                Bar::new(
+                    Utc.with_ymd_and_hms(y, m, d, hour, 0, 0).unwrap(),
+                    c,
+                    c,
+                    c,
+                    c,
+                    1.0,
+                )
+            })
+            .collect();
+            for compared in [false, true] {
+                let mut study = Performance::new();
+                study.set_timeframe(Timeframe::Day1);
+                // Deliberately use another chart zone for compared data.
+                let chart_instrument = Instrument::new("CHART");
+                study.set_instrument(Some(if compared {
+                    &chart_instrument
+                } else {
+                    &instrument
+                }));
+                study
+                    .set_input(
+                        "symbols",
+                        InputValue::Text(if compared {
+                            "OTHER".into()
+                        } else {
+                            String::new()
+                        }),
+                    )
+                    .unwrap();
+                study
+                    .set_input("include_chart_symbol", InputValue::Toggle(!compared))
+                    .unwrap();
+                study
+                    .set_input("periods", InputValue::Text("YTD".into()))
+                    .unwrap();
+                let sources = [StudyData {
+                    request: daily_bars("OTHER"),
+                    bars: &bars,
+                    clock: crate::model::BarClock::new(Timeframe::Day1),
+                    instrument: Some(&instrument),
+                    timeframe: Timeframe::Day1,
+                    chart: None,
+                }];
+                study.update_data(&bars, 0, if compared { &sources } else { &[] });
+                let table = study.table().unwrap();
+                assert_eq!(
+                    table.rows[0][1],
+                    StudyCell::Percent(Some(want)),
+                    "offset {offset}, hour {hour}, compared {compared}"
+                );
+                assert_eq!(table.cell_tooltips[0][1], date);
+                // The chart's requested daily history also carries its own metadata.
+                if !compared {
+                    study.set_timeframe(Timeframe::Hour1);
+                    let sources = [StudyData {
+                        request: daily_bars(""),
+                        bars: &bars,
+                        clock: crate::model::BarClock::new(Timeframe::Day1),
+                        instrument: Some(&instrument),
+                        timeframe: Timeframe::Day1,
+                        chart: None,
+                    }];
+                    study.update_data(&bars[2..], 0, &sources);
+                    assert_eq!(
+                        study.table().unwrap().rows[0][1],
+                        StudyCell::Percent(Some(want))
+                    );
+                }
+            }
+        }
+    }
+
     /// Calendar lookbacks use the last close on or before the target date, not bar counts, and
     /// a study saved before Performance had inputs shows the chart symbol alone over the six
     /// periods, fitted at the lower right, with falling changes in the red it had. Year to date
-    /// starts from 1 January's close when the symbol trades then, and from the latest earlier
-    /// close otherwise.
+    /// starts from 1 January's close when its first bar opens at midnight, and from the latest
+    /// earlier close otherwise.
     #[test]
     fn performance_uses_calendar_dates_and_missing_history() {
         let bar = |(y, m, d, c)| {
@@ -767,6 +968,9 @@ mod tests {
         #[cfg(feature = "widget")]
         {
             use crate::widget::{Chart, test_frames::shapes};
+            study
+                .set_input("original_calculation", InputValue::Toggle(false))
+                .unwrap();
             let ctx = egui::Context::default();
             let mut chart = Chart::new(crate::model::BarData::from_bars(bars));
             let id = chart.add_indicator(study);
@@ -776,14 +980,35 @@ mod tests {
                 )
             };
             let painted = shapes(&ctx, &mut chart, 0.0, Vec::new());
-            for expected in ["Symbol", "Chart", "1W", "+44.00%", "No data"] {
+            for expected in ["Chart", "1W", "44.00%", "No data"] {
                 assert!(has(&painted, expected), "missing table cell {expected}");
             }
+            assert!(!has(&painted, "Symbol"));
+            assert!(!has(&painted, "Performance"));
+            let heading = painted
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(text) if text.galley.text() == "1W" => {
+                        Some(text.pos + text.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(painted.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == super::LABEL_FILL && rect.rect.contains(heading))));
+            assert_eq!(
+                chart
+                    .indicator_mut(id)
+                    .unwrap()
+                    .table()
+                    .unwrap()
+                    .cell_tooltips[0][0],
+                "Chart"
+            );
             // Resting the pointer on the 1M change shows the date of the close it starts from. A
             // new tooltip is laid out unseen on its first frame.
             assert!(!has(&painted, "29 Feb 2024"));
             let centre = painted.iter().find_map(|shape| match shape {
-                egui::Shape::Text(text) if text.galley.text() == "+44.00%" => {
+                egui::Shape::Text(text) if text.galley.text() == "44.00%" => {
                     Some(text.pos + text.galley.rect.center().to_vec2())
                 }
                 _ => None,
@@ -795,7 +1020,7 @@ mod tests {
             chart.indicator_mut(id).unwrap().set_visible(false);
             let painted = shapes(&ctx, &mut chart, 1.0, Vec::new());
             assert!(!painted.iter().any(
-                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "Symbol")
+                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "1W")
             ));
         }
         // Year to date starts at 1 January: from its close when the symbol trades then, from the
@@ -807,11 +1032,18 @@ mod tests {
             (2025, 3, 1, 121.0),
         ];
         let closed_new_year = [(2024, 12, 31, 100.0), (2025, 3, 1, 121.0)];
-        for (closes, ytd, from) in [
-            (&trades_new_year[..], 10.0, "01 Jan 2025"),
-            (&closed_new_year[..], 21.0, "31 Dec 2024"),
+        let mut opens_late = trades_new_year.map(bar);
+        opens_late[1].time += chrono::Duration::hours(10);
+        for (bars, ytd, from) in [
+            (trades_new_year.map(bar).to_vec(), 10.0, "01 Jan 2025"),
+            (closed_new_year.map(bar).to_vec(), 21.0, "31 Dec 2024"),
+            (opens_late.to_vec(), 21.0, "31 Dec 2024"),
+            (
+                trades_new_year[..2].iter().copied().map(bar).collect(),
+                0.0,
+                "01 Jan 2025",
+            ),
         ] {
-            let bars: Vec<_> = closes.iter().copied().map(bar).collect();
             let mut study = Performance::new();
             study
                 .set_input("symbols", InputValue::Text(String::new()))
@@ -832,11 +1064,60 @@ mod tests {
                 "plot, {from}"
             );
         }
+        // Calendar carry: April's 31st is May 1; February's 31st is March 2 in a leap year.
+        let start = Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
+        let bars: Vec<_> = (0..517)
+            .map(|day| {
+                let time = start + chrono::Duration::days(day);
+                Bar::new(time, 100.0, 100.0, 100.0, 100.0, 1.0)
+            })
+            .collect();
+        for (end, dates) in [
+            (517, ["Chart", "01 May 2024", "02 Mar 2024", "31 May 2023"]),
+            (425, ["Chart", "29 Jan 2024", "29 Nov 2023", "01 Mar 2023"]),
+        ] {
+            let mut study = Performance::new();
+            study
+                .set_input("symbols", InputValue::Text(String::new()))
+                .unwrap();
+            study
+                .set_input("periods", InputValue::Text("1M, 3M, 12M".into()))
+                .unwrap();
+            study.calculate(&bars[..end]);
+            assert_eq!(study.table().unwrap().cell_tooltips[0], dates);
+        }
+        // A known intraday interval keeps the exchange clock even with one bar per UTC date.
+        let mut study = Performance::new();
+        study.set_timeframe(crate::model::Timeframe::Min1);
+        study.set_instrument(Some(
+            &crate::model::Instrument::new("CLOCK")
+                .with_time_zone(crate::model::TimezoneId::fixed_offset(19_800).unwrap()),
+        ));
+        study
+            .set_input("symbols", InputValue::Text(String::new()))
+            .unwrap();
+        study
+            .set_input("periods", InputValue::Text("YTD".into()))
+            .unwrap();
+        let bars = [
+            (2024, 12, 30, 100.0),
+            (2024, 12, 31, 110.0),
+            (2025, 1, 1, 121.0),
+        ]
+        .map(|(y, m, d, close)| {
+            let time = Utc.with_ymd_and_hms(y, m, d, 18, 30, 0).unwrap();
+            Bar::new(time, close, close, close, close, 1.0)
+        });
+        for (end, change) in [(2, 0.0), (3, 10.0)] {
+            study.calculate(&bars[..end]);
+            assert_eq!(study.values().value(4, end - 1), Some(change));
+            assert_eq!(study.table().unwrap().cell_tooltips[0][1], "01 Jan 2025");
+        }
     }
 
     /// On an intraday chart each period starts from the requested daily bars, the daily close
     /// winning on the same date, and from the chart's own bars when none are supplied or they
-    /// are out of time order, and on 1 January year to date starts from the year before.
+    /// are out of time order. Year to date reads zero on 1 January when a history opens at midnight.
     #[test]
     fn performance_takes_period_starts_from_daily_bars() {
         use crate::model::{BarClock, Timeframe};
@@ -876,17 +1157,23 @@ mod tests {
         let from_daily = [20.0, 44.0, 100.0, 125.0, 80.0, 260.0].map(Some);
         let without_daily = [Some(12.5), None, None, None, None, None];
         let reversed: Vec<_> = daily.iter().rev().cloned().collect();
-        // On 1 January, year to date starts from the year before, never from the day's
-        // developing daily bar.
+        // A midnight opening makes 1 January's year-to-date change zero, without reading
+        // its developing close. A later opening still starts from the year before.
         let new_year = [(2024, 12, 31, 0, 0, 100.0), (2025, 1, 1, 0, 0, 999.0)].map(bar);
         let new_year_day = [(2025, 1, 1, 14, 30, 105.0), (2025, 1, 1, 14, 31, 110.0)].map(bar);
-        let ytd_only = [None, None, None, None, Some(10.0), None];
+        let ytd_only = [None, None, None, None, Some(0.0), None];
+        let late_new_year = [(2024, 12, 31, 0, 0, 100.0), (2025, 1, 1, 10, 0, 999.0)].map(bar);
         for (chart, supplied, expected) in [
             (today.to_vec(), &daily[..], from_daily),
             (week_before.clone(), &daily[..], from_daily),
             (week_before.clone(), &[][..], without_daily),
             (week_before, &reversed[..], without_daily),
             (new_year_day.to_vec(), &new_year[..], ytd_only),
+            (
+                new_year_day.to_vec(),
+                &late_new_year[..],
+                [None, None, None, None, Some(10.0), None],
+            ),
         ] {
             let mut study = Performance::new();
             study
@@ -979,7 +1266,7 @@ mod tests {
         };
         let changes = [Some(25.0), Some(60.0), Some(150.0), None, Some(100.0), None];
         let dates = [
-            "",
+            "Chart",
             "22 Feb 2024",
             "29 Jan 2024",
             "29 Nov 2023",
@@ -1020,7 +1307,11 @@ mod tests {
                 }
                 assert_eq!(
                     table.cell_tooltips[0],
-                    if supplied.is_empty() { [""; 7] } else { dates }
+                    if supplied.is_empty() {
+                        ["Chart", "", "", "", "", "", ""]
+                    } else {
+                        dates
+                    }
                 );
                 assert_eq!(study.data_requests(), std::slice::from_ref(&request));
                 if timeframe == Timeframe::Month1 && !supplied.is_empty() {
@@ -1159,10 +1450,7 @@ mod tests {
             [daily(""), daily("GOOG"), daily("MSFT")]
         );
         study.update_data(&chart, 0, std::slice::from_ref(&source));
-        assert_eq!(
-            columns(&study),
-            ["Symbol", "1W", "1M", "3M", "6M", "YTD", "1Y"]
-        );
+        assert_eq!(columns(&study), ["", "1W", "1M", "3M", "6M", "YTD", "1Y"]);
         // AAPL as in the first test. MSFT from March 28: 1W from March 21, 100 * 12 / 48 = 25
         // (from the chart's March 31 it would start on March 22: 100 * -15 / 75 = -20); 1M from
         // February 28, 100 * -60 / 120 = -50; 3M and YTD from December 28, 100 * 20 / 40 = 50;
@@ -1224,7 +1512,7 @@ mod tests {
             table.cell_tooltips,
             [
                 [
-                    "",
+                    "AAPL",
                     "22 Mar 2024",
                     "29 Feb 2024",
                     "29 Dec 2023",
@@ -1232,9 +1520,9 @@ mod tests {
                     "29 Dec 2023",
                     ""
                 ],
-                [""; 7],
+                ["GOOG", "", "", "", "", "", ""],
                 [
-                    "",
+                    "MSFT",
                     "21 Mar 2024",
                     "28 Feb 2024",
                     "28 Dec 2023",
@@ -1268,7 +1556,7 @@ mod tests {
             .set_input("periods", InputValue::Text("1W, 1M, 6M, YTD, 1Y".into()))
             .unwrap();
         study.update_data(&chart, 0, std::slice::from_ref(&source));
-        assert_eq!(columns(&study), ["Symbol", "1W", "1M", "6M", "YTD", "1Y"]);
+        assert_eq!(columns(&study), ["", "1W", "1M", "6M", "YTD", "1Y"]);
         // Lower case reads; an unknown unit, a repeat and a zero count are skipped. MSFT's 5D
         // starts on March 23: 100 * -15 / 75 = -20; its 2Y on 2022-03-28, before its history.
         study
@@ -1278,7 +1566,7 @@ mod tests {
             )
             .unwrap();
         study.update_data(&chart, 0, std::slice::from_ref(&source));
-        assert_eq!(columns(&study), ["Symbol", "2Y", "YTD", "1W", "5D"]);
+        assert_eq!(columns(&study), ["", "2Y", "YTD", "1W", "5D"]);
         assert_eq!(
             rows(&study)[2],
             (
@@ -1315,9 +1603,8 @@ mod tests {
             (TablePosition::TopLeft, Some(0.5), Some(0.25))
         );
 
-        // With the chart symbol included, a listed copy of it is not a second row: the chart's
-        // row comes first with the chart's own changes, the other listed symbols follow in list
-        // order. Without it, the listed AAPL is a row of its own, without daily bars or changes.
+        // With the chart symbol included, its row keeps its listed place with its own changes
+        // and comes first only when the list lacks it. Without it, the listed AAPL is a row of its own, without daily bars or changes.
         let aapl = (
             "AAPL".to_owned(),
             vec![
@@ -1335,7 +1622,7 @@ mod tests {
         );
         for (symbols, include, expected) in [
             ("AAPL, MSFT", true, [aapl.clone(), msft_row.clone()]),
-            ("MSFT, AAPL", true, [aapl.clone(), msft_row.clone()]),
+            ("MSFT, AAPL", true, [msft_row.clone(), aapl.clone()]),
             ("MSFT", true, [aapl, msft_row.clone()]),
             (
                 "AAPL, MSFT",
@@ -1370,7 +1657,7 @@ mod tests {
         study.calculate(&flat);
         assert_eq!(
             columns(&study),
-            ["Symbol", "1W", "1M", "3M", "6M", "12M", "YTD", "5Y"]
+            ["", "1W", "1M", "3M", "6M", "12M", "YTD", "5Y"]
         );
         let unchanged = [true, true, true, true, false, true, false].map(|has| has.then_some(0.0));
         let mut expected = vec![("Chart".to_owned(), unchanged.to_vec())];
