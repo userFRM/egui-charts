@@ -1470,7 +1470,7 @@ impl Chart {
                     self.tpo_revision(),
                     (&source.config, tick),
                     &source.clock,
-                    (price_rect, |i| mapping.idx_to_x(source.chart_index(i))),
+                    (price_rect, |i| mapping.index_to_x(source.chart_position(i))),
                     |profile, _, anchor, _, _, _| {
                         if anchor >= price_rect.right() {
                             return;
@@ -1897,6 +1897,7 @@ impl Chart {
         let tpo_source = match tpo_division {
             Some((clock, config)) => Some(sessions::TpoBars::from_history(
                 &self.state.data().bars,
+                self.bar_clock(),
                 clock,
                 config,
                 tpo_history,
@@ -1906,7 +1907,7 @@ impl Chart {
         let tpo_index = |i| {
             tpo_source
                 .as_ref()
-                .map_or(i, |source| source.chart_index(i))
+                .map_or(i as f64, |source| source.chart_position(i))
         };
         let render_ctx = rendering::CandleDataContext {
             price_ctx: &clipped_price_ctx,
@@ -1930,10 +1931,12 @@ impl Chart {
             clock: &bar_clock,
             tpo: tpo_source.as_ref().map(|source| &source.config),
             tpo_bars: tpo_source.as_ref().map(|source| {
+                let visible = source.visible(start_idx..start_idx + visible_data.len());
                 (
                     source.bars,
                     &source.clock,
-                    &tpo_index as &dyn Fn(usize) -> usize,
+                    (visible.start, visible.end),
+                    &tpo_index as &dyn Fn(usize) -> f64,
                 )
             }),
             tick_size: self
@@ -2432,7 +2435,7 @@ impl Chart {
                     &source.config,
                     render_ctx.tick_size,
                     &source.clock,
-                    |i, min_x| idx_to_coord(source.chart_index(i), min_x),
+                    |i, _| coords.index_to_x(source.chart_position(i)),
                     chart_rect.min.x,
                     colors.bullish,
                     colors.bearish,
@@ -3052,7 +3055,7 @@ impl Chart {
                     self.tpo_revision(),
                     (&source.config, tick),
                     &source.clock,
-                    (price_rect, |i| coords.idx_to_x(source.chart_index(i))),
+                    (price_rect, |i| coords.index_to_x(source.chart_position(i))),
                     (&ui.active_theme().chart, colors.bullish, colors.bearish),
                 )
                 .into_iter()
@@ -4159,7 +4162,7 @@ impl Chart {
                 self.tpo_revision(),
                 (&source.config, render_ctx.tick_size),
                 &source.clock,
-                (price_rect, |i| coords.idx_to_x(source.chart_index(i))),
+                (price_rect, |i| coords.index_to_x(source.chart_position(i))),
                 |profile, config, anchor, column, _, _| {
                     let cropped = [
                         profile.row_span(profile.profile_low).0,

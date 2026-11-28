@@ -9,11 +9,12 @@ use std::ops::Range;
 use crate::chart::rendering::{RenderContext, StyleColors};
 use crate::model::{Bar, PriceSource};
 
-/// Period history, its calendar and the chart index of each source bar.
+/// Period history, its calendar, visible source range and fractional chart positions.
 pub type TpoBarMapping<'a> = (
     &'a [Bar],
     &'a crate::model::BarClock,
-    &'a dyn Fn(usize) -> usize,
+    (usize, usize),
+    &'a dyn Fn(usize) -> f64,
 );
 
 /// Core rendering contexts and data

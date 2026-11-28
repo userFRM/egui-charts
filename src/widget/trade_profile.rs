@@ -1337,7 +1337,7 @@ mod tests {
                         &source.clock,
                         (
                             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0)),
-                            |i| source.chart_index(i) as f32 * 10.0,
+                            |i| source.chart_position(i) as f32 * 10.0,
                         ),
                         |profile, _, _, _, _, _| total += profile.total_volume,
                     );
@@ -1413,5 +1413,179 @@ mod tests {
             config.block_interval(Some(Timeframe::Hour1), Some(&[])),
             None
         );
+    }
+    /// Daily trading dates keep the preceding evening and separate adjacent sessions.
+    #[cfg(feature = "studies")]
+    #[test]
+    fn daily_tpo_keeps_overnight_session_open_3568() {
+        use crate::model::{TPOConfig, to_tpo_profiles};
+        use crate::studies::{Indicator, InputValue, TimePriceOpportunity};
+        let open: DateTime<Utc> = "2026-03-02T18:00:00Z".parse().unwrap();
+        let date: DateTime<Utc> = "2026-03-03T00:00:00Z".parse().unwrap();
+        for chart_type in [false, true] {
+            let mut chart = Chart::new(BarData::from_bars(
+                (0..2)
+                    .map(|day| {
+                        Bar::new(date + TimeDelta::days(day), 100.0, 110.0, 90.0, 101.0, 46.0)
+                    })
+                    .collect(),
+            ));
+            chart.set_timeframe(Timeframe::Day1);
+            chart.set_instrument(Some(Instrument::new("X").with_session(Session::new([
+                SessionWindow::new(
+                    [
+                        Weekday::Mon,
+                        Weekday::Tue,
+                        Weekday::Wed,
+                        Weekday::Thu,
+                        Weekday::Fri,
+                    ],
+                    NaiveTime::from_hms_opt(18, 0, 0).unwrap(),
+                    NaiveTime::from_hms_opt(17, 0, 0).unwrap(),
+                ),
+            ]))));
+            let config = if chart_type {
+                chart.set_chart_type(ChartType::TimePriceOpportunity);
+                TPOConfig::default()
+            } else {
+                let mut study = TimePriceOpportunity::default();
+                study.set_input("hours", InputValue::Choice(1)).unwrap();
+                let config = study.tpo().unwrap().clone();
+                chart.add_indicator(Box::new(study));
+                config
+            };
+            // Include an older session so trimming is checked as well as retention.
+            let history: Vec<_> = (-1..2)
+                .flat_map(|day| {
+                    (0..46).map(move |i| {
+                        Bar::new(
+                            open + TimeDelta::days(day) + TimeDelta::minutes(i * 30),
+                            100.0,
+                            if i == 0 { 110.0 } else { 102.0 },
+                            if i == 0 { 90.0 } else { 99.0 },
+                            101.0,
+                            1.0,
+                        )
+                    })
+                })
+                .collect();
+            let request = chart.study_data_requests().pop().unwrap();
+            chart.set_study_data(request, history, None);
+            let source = chart.tpo_bars(&config);
+            assert_eq!(source.bars.len(), 92);
+            assert_eq!(source.visible(0..1), 0..46);
+            assert_eq!(source.visible(1..2), 46..92);
+            for i in 0..92 {
+                assert_eq!(source.chart_index(i), i / 46);
+            }
+            let profiles = to_tpo_profiles(source.bars, &source.config, &source.clock);
+            assert_eq!(profiles.len(), 2);
+            for (day, profile) in profiles.iter().enumerate() {
+                assert_eq!(profile.session_date, open + TimeDelta::days(day as i64));
+                assert_eq!(profile.total_volume, 46.0);
+                assert_eq!(
+                    (profile.initial_balance_high, profile.initial_balance_low),
+                    (110.0, 90.0)
+                );
+                assert_eq!(profile.letters.first().unwrap().letter, 'A');
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_tpo_draws_both_parts_of_an_intra_bar_split_3568() {
+        use crate::model::{TPOConfig, to_tpo_profiles};
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let bar = |minutes| {
+            Bar::new(
+                at + TimeDelta::minutes(minutes),
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                1.0,
+            )
+        };
+        let mut chart = Chart::new(BarData::from_bars((0..4).map(|i| bar(i * 60)).collect()));
+        chart.set_timeframe(Timeframe::Hour1);
+        chart.set_chart_type(ChartType::TimePriceOpportunity);
+        chart.set_instrument(Some(Instrument::new("X")));
+        let request = chart.study_data_requests().pop().unwrap();
+        chart.set_study_data(request, (0..8).map(|i| bar(i * 30)).collect(), None);
+        let config = TPOConfig {
+            splits: vec![at + TimeDelta::minutes(30)],
+            ..Default::default()
+        };
+        let source = chart.tpo_bars(&config);
+        let profiles = to_tpo_profiles(source.bars, &source.config, &source.clock);
+        assert_eq!(
+            profiles.iter().map(|p| p.total_volume).collect::<Vec<_>>(),
+            [1.0, 7.0]
+        );
+        assert_eq!(source.chart_position(0), 0.0);
+        assert_eq!(source.chart_position(1), 0.5);
+        assert_eq!(source.chart_position(8), 4.0);
+        let placed = |coarse| {
+            let mut volumes = Vec::new();
+            crate::chart::rendering::candles::tpo::visit_profiles(
+                source.bars,
+                source.visible(0..4),
+                chart.tpo_revision(),
+                (&source.config, Some(1.0)),
+                &source.clock,
+                (
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0)),
+                    |i| {
+                        if coarse {
+                            source.chart_position(i) as f32 * 10.0
+                        } else {
+                            i as f32 * 5.0
+                        }
+                    },
+                ),
+                |profile, _, anchor, _, _, _| volumes.push((anchor, profile.total_volume)),
+            );
+            volumes
+        };
+        assert_eq!(
+            placed(false),
+            [(0.0, 1.0), (5.0, 7.0)],
+            "two parts fit at their half-hour positions"
+        );
+        assert_eq!(
+            placed(true),
+            [(0.0, 1.0), (5.0, 7.0)],
+            "the coarse mapping must keep both split parts visible"
+        );
+        #[cfg(feature = "ui")]
+        {
+            use crate::chart::coords::ChartMapping;
+            use crate::scales::{PriceMap, PriceRange, PriceTransform};
+            let price = PriceMap::new(
+                PriceTransform::default(),
+                PriceRange::new(99.0, 101.0),
+                0.0,
+                400.0,
+                false,
+            );
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0));
+            let mapping = ChartMapping::new(rect, 100.0, 0, 9, 0.0, price);
+            for (i, expected) in [(0, at), (1, at + TimeDelta::minutes(30))] {
+                let x = mapping.index_to_x(source.chart_position(i)) + 0.5;
+                let hit = crate::chart::rendering::candles::tpo::profile_at(
+                    source.bars,
+                    source.visible(0..4),
+                    chart.tpo_revision(),
+                    &source.config,
+                    Some(1.0),
+                    &source.clock,
+                    &mapping,
+                    |i| source.chart_position(i),
+                    egui::pos2(x, price.price_to_y(100.0)),
+                )
+                .unwrap();
+                assert_eq!(hit.0, expected);
+            }
+        }
     }
 }

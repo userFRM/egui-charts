@@ -447,11 +447,12 @@ impl Chart {
                 None => reaches.push((request, start)),
             }
         }
+        let tpo_start = first.map(|time| self.bar_clock().bar_start(time));
         for declared in self.tpo_block_requests() {
             let request = resolved(&declared, self.symbol(), self.timeframe());
             match reaches.iter_mut().find(|(known, _)| *known == request) {
-                Some((_, reach)) => *reach = (*reach).min(first),
-                None => reaches.push((request, first)),
+                Some((_, reach)) => *reach = (*reach).min(tpo_start),
+                None => reaches.push((request, tpo_start)),
             }
         }
         if self.footprint_open_interest {
@@ -863,6 +864,27 @@ pub(super) mod tests {
     use crate::studies::{InputValue, SMA};
     use crate::widget::{ChartBuilder, test_frames::shapes};
     use chrono::{DateTime, Duration};
+
+    #[test]
+    fn tpo_period_history_reaches_the_daily_session_open() {
+        use crate::model::{ChartType, Instrument, Session, SessionWindow, Timeframe};
+        use chrono::{NaiveTime, Weekday};
+        let date: DateTime<chrono::Utc> = "2026-03-03T00:00:00Z".parse().unwrap();
+        let open: DateTime<chrono::Utc> = "2026-03-02T18:00:00Z".parse().unwrap();
+        let mut chart = Chart::new(crate::model::BarData::from_bars(vec![Bar::new(
+            date, 100.0, 102.0, 99.0, 101.0, 46.0,
+        )]));
+        chart.set_timeframe(Timeframe::Day1);
+        chart.set_chart_type(ChartType::TimePriceOpportunity);
+        chart.set_instrument(Some(Instrument::new("X").with_session(Session::new([
+            SessionWindow::new(
+                [Weekday::Mon, Weekday::Tue, Weekday::Wed],
+                NaiveTime::from_hms_opt(18, 0, 0).unwrap(),
+                NaiveTime::from_hms_opt(17, 0, 0).unwrap(),
+            ),
+        ]))));
+        assert_eq!(chart.study_data_reaches()[0].1, Some(open));
+    }
 
     #[derive(Default)]
     struct Feed {

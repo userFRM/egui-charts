@@ -480,23 +480,17 @@ pub fn render_chart_type(
                     &built
                 }
             };
-            let (bars, clock, index) = ctx.tpo_bars.unwrap_or((ctx.full_data, ctx.clock, &|i| i));
-            let visible = if ctx.tpo_bars.is_some() {
-                let from = ctx
-                    .full_data
-                    .get(ctx.start_idx)
-                    .map_or(bars.len(), |first| {
-                        bars.partition_point(|b| b.time < first.time)
-                    });
-                let end = ctx
-                    .full_data
-                    .get(ctx.start_idx + ctx.visible_data.len())
-                    .map_or(bars.len(), |last| {
-                        bars.partition_point(|b| b.time < last.time)
-                    });
-                from..end
-            } else {
-                ctx.start_idx..ctx.start_idx + ctx.visible_data.len()
+            let identity = |i: usize| i as f64;
+            let (bars, clock, visible, index) = match &ctx.tpo_bars {
+                Some((bars, clock, visible, index)) => {
+                    (*bars, *clock, visible.0..visible.1, *index)
+                }
+                None => (
+                    ctx.full_data,
+                    ctx.clock,
+                    ctx.start_idx..ctx.start_idx + ctx.visible_data.len(),
+                    &identity as &dyn Fn(usize) -> f64,
+                ),
             };
             tpo::render_live_tpo(
                 painter,
@@ -508,7 +502,12 @@ pub fn render_chart_type(
                 tpo_config,
                 ctx.tick_size,
                 clock,
-                |i, min_x| idx_to_coord(index(i), min_x),
+                |i, min_x| {
+                    let position = index(i);
+                    let whole = position.floor() as usize;
+                    let x = idx_to_coord(whole, min_x);
+                    x + position.fract() as f32 * (idx_to_coord(whole.saturating_add(1), min_x) - x)
+                },
                 params.chart_rect_min_x(),
                 params.bullish_color(),
                 params.bearish_color(),

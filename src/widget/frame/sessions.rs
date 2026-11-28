@@ -7,25 +7,29 @@ pub(crate) struct TpoBars<'a> {
     pub(crate) clock: crate::model::BarClock,
     pub(crate) config: crate::model::TPOConfig,
     chart: Option<&'a [crate::model::Bar]>,
+    chart_clock: crate::model::BarClock,
 }
 
 impl<'a> TpoBars<'a> {
     /// Keep the chart and history borrows separate from the chart's mutable frame state.
     pub(crate) fn from_history(
         chart: &'a [crate::model::Bar],
+        chart_clock: crate::model::BarClock,
         clock: crate::model::BarClock,
         config: crate::model::TPOConfig,
         history: Option<crate::studies::StudyData<'a>>,
     ) -> Self {
         if let Some(data) = history.filter(|data| !data.bars.is_empty()) {
             let from = chart.first().map_or(data.bars.len(), |first| {
-                data.bars.partition_point(|b| b.time < first.time)
+                let start = chart_clock.bar_start(first.time);
+                data.bars.partition_point(|b| b.time < start)
             });
             Self {
                 bars: &data.bars[from..],
                 clock: clock.for_timeframe(data.timeframe),
                 config,
                 chart: Some(chart),
+                chart_clock,
             }
         } else {
             Self {
@@ -33,6 +37,7 @@ impl<'a> TpoBars<'a> {
                 clock,
                 config,
                 chart: None,
+                chart_clock,
             }
         }
     }
@@ -42,10 +47,32 @@ impl<'a> TpoBars<'a> {
         self.chart.map_or(i, |chart| {
             self.bars.get(i).map_or(chart.len(), |bar| {
                 chart
-                    .partition_point(|b| b.time <= bar.time)
+                    .partition_point(|b| self.chart_clock.bar_start(b.time) <= bar.time)
                     .saturating_sub(1)
             })
         })
+    }
+
+    /// Preserve each period's offset inside its containing chart bar.
+    pub(crate) fn chart_position(&self, i: usize) -> f64 {
+        let index = self.chart_index(i);
+        let Some(chart) = self.chart else {
+            return index as f64;
+        };
+        let Some((source, bar)) = self.bars.get(i).zip(chart.get(index)) else {
+            return index as f64;
+        };
+        let start = self.chart_clock.bar_start(bar.time);
+        let Some(end) = self
+            .chart_clock
+            .bar_close(bar.time)
+            .filter(|end| *end > start)
+        else {
+            return index as f64;
+        };
+        let offset = (source.time - start).num_milliseconds() as f64
+            / (end - start).num_milliseconds() as f64;
+        index as f64 + offset.clamp(0.0, 1.0)
     }
 
     /// Source indices for the chart bars in `visible`.
@@ -56,9 +83,11 @@ impl<'a> TpoBars<'a> {
         let Some(start) = chart.get(visible.start).filter(|_| !visible.is_empty()) else {
             return self.bars.len()..self.bars.len();
         };
-        let from = self.bars.partition_point(|b| b.time < start.time);
+        let start = self.chart_clock.bar_start(start.time);
+        let from = self.bars.partition_point(|b| b.time < start);
         let end = chart.get(visible.end).map_or(self.bars.len(), |end| {
-            self.bars.partition_point(|b| b.time < end.time)
+            let end = self.chart_clock.bar_start(end.time);
+            self.bars.partition_point(|b| b.time < end)
         });
         from..end
     }
@@ -271,7 +300,13 @@ impl Chart {
             .as_ref()
             .map_or(self.timeframe.unwrap_or_default(), |data| data.timeframe);
         let (clock, config) = self.tpo_division_on(config, timeframe);
-        TpoBars::from_history(&self.state.data().bars, clock, config, history)
+        TpoBars::from_history(
+            &self.state.data().bars,
+            self.bar_clock(),
+            clock,
+            config,
+            history,
+        )
     }
 
     /// Profile caches must also rebuild after corrections inside their period history.

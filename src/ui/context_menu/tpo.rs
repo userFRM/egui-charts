@@ -48,7 +48,7 @@ impl TpoMenu {
                 tick,
                 &source.clock,
                 &mapping,
-                |i| source.chart_index(i),
+                |i| source.chart_position(i),
                 pos,
             )?;
             Some((source.clock, source.config, profile))
