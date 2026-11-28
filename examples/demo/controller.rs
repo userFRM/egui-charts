@@ -6996,6 +6996,90 @@ mod tests {
         assert_eq!(study.order_flow_inputs().len(), 1);
     }
 
+    /// Breadth keys and the two 52-week sources are reachable through the demo's settings.
+    #[test]
+    fn breadth_and_week52_inputs_reach_the_demo() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        };
+        for (name, choices, expected, keys) in [
+            (
+                "Cumulative Volume Index",
+                Some(("Exchange", "NASDAQ")),
+                vec![("exchange", InputValue::Choice(1))],
+                vec!["ADVANCING_VOLUME_NASDAQ", "DECLINING_VOLUME_NASDAQ"],
+            ),
+            (
+                "Advance/Decline Line",
+                None,
+                vec![(
+                    "unchanged_symbol",
+                    InputValue::Symbol("UNCHANGED_ISSUES".into()),
+                )],
+                vec!["ADVANCING_ISSUES", "DECLINING_ISSUES", "UNCHANGED_ISSUES"],
+            ),
+            (
+                "52W High/Low",
+                Some(("High source", "High")),
+                vec![
+                    ("high_source", InputValue::Choice(1)),
+                    ("low_source", InputValue::Choice(0)),
+                ],
+                vec![],
+            ),
+        ] {
+            let id = app
+                .chart
+                .add_indicator(IndicatorFactory::new().create(name).unwrap());
+            app.open_indicator_settings(id);
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            if let Some((input, choice)) = choices {
+                click(&mut app, input);
+                click(&mut app, choice);
+            } else {
+                control(&draw(&ctx, &mut app, vec![]), "Unchanged symbol");
+            }
+            click(&mut app, "Apply");
+            assert!(!app.indicator_settings.is_open());
+            let study = app.chart.indicator_mut(id).unwrap();
+            for (id, value) in expected {
+                assert_eq!(
+                    study.inputs().iter().find(|i| i.id == id).map(|i| &i.value),
+                    Some(&value),
+                    "{name} {id}"
+                );
+            }
+            assert_eq!(
+                study
+                    .data_requests()
+                    .into_iter()
+                    .map(|r| r.symbol)
+                    .collect::<Vec<_>>(),
+                keys,
+                "{name}"
+            );
+        }
+    }
+
     /// The demo's generic settings bindings apply guides, precision and renamed inputs.
     #[test]
     fn study_enhancement_dialog_cases_apply_settings_and_readouts() {
