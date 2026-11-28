@@ -987,6 +987,14 @@ impl StudyTemplate {
                     }
                 }
             }
+            // Before source inputs, 52 Week High/Low read the bars' highs and lows.
+            "52W High/Low" if declares("high_source") && !has("high_source") => {
+                for id in ["high_source", "low_source"] {
+                    if !has(id) {
+                        template.inputs.push((id.to_owned(), InputValue::Choice(1)));
+                    }
+                }
+            }
             // Chart patterns saved before developing boundaries had their own plot drew them
             // in its default style.
             "Continuation Chart Patterns" | "Reversal Chart Patterns"
@@ -2742,10 +2750,16 @@ mod tests {
             );
         }
         // Literal defaults saved on origin/main c629fa9da retain their sources and styles.
-        for (text, expected) in [(
-            r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
-            vec![("exchange", Choice(0))],
-        )] {
+        for (text, expected) in [
+            (
+                r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+                vec![("exchange", Choice(0))],
+            ),
+            (
+                r#"{"name":"52W High/Low","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Week52HighLowLevels.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[233,30,99,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![("high_source", Choice(1)), ("low_source", Choice(1))],
+            ),
+        ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
             let restored = saved.create().unwrap();
             assert_eq!(restored.settings(), saved.settings);
