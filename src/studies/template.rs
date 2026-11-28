@@ -2741,6 +2741,39 @@ mod tests {
                 "{name}"
             );
         }
+        // Literal defaults saved on origin/main c629fa9da retain their sources and styles.
+        for (text, expected) in [(
+            r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            vec![("exchange", Choice(0))],
+        )] {
+            let saved: StudyTemplate = serde_json::from_str(text).unwrap();
+            let restored = saved.create().unwrap();
+            assert_eq!(restored.settings(), saved.settings);
+            assert_eq!(Some(restored.scale()), saved.scale);
+            for (id, value) in expected {
+                assert_eq!(
+                    restored
+                        .inputs()
+                        .iter()
+                        .find(|i| i.id == id)
+                        .map(|i| &i.value),
+                    Some(&value),
+                    "{} {id}",
+                    saved.name
+                );
+            }
+            if saved.name == "Cumulative Volume Index" {
+                assert_eq!(
+                    restored
+                        .data_requests()
+                        .into_iter()
+                        .map(|r| r.symbol)
+                        .collect::<Vec<_>>(),
+                    ["ADVANCING_VOLUME", "DECLINING_VOLUME"]
+                );
+            }
+        }
+
         // A new raw study's declared source is saved too, so it is not mistaken for an older
         // source-less save when restored.
         let captured = StudyTemplate::from_study(&crate::studies::WoodiesCCI::default());
