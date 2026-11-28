@@ -595,12 +595,7 @@ mod tests {
                 .unwrap()
                 .click();
             harness.run();
-            // The study header also announces Collapse pane; select the popup entry.
-            harness
-                .query_all_by_label("Collapse pane")
-                .find(|node| node.rect().left() > rect.center().x)
-                .unwrap()
-                .click();
+            harness.get_by_label("Collapse pane").click();
             harness.run();
             harness.run();
             assert!(harness.state().pane_height(PaneId::MAIN).unwrap() <= 24.0);
@@ -697,11 +692,7 @@ mod tests {
                 .click();
             harness.run();
             for entry in ["Move pane up", "Move pane down", "Collapse pane"] {
-                // The study header also announces Collapse pane; select the popup entry.
-                let node = harness
-                    .query_all_by_label(entry)
-                    .find(|node| node.rect().left() > rect.center().x)
-                    .unwrap();
+                let node = harness.get_by_label(entry);
                 assert!(
                     node.accesskit_node().is_disabled(),
                     "price={price}: {entry}"

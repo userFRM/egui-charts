@@ -1356,6 +1356,7 @@ fn panes_fit_and_share_the_lowest_time_axis() {
             let header =
                 chart.get_rendered_indicator_panes()[0].chart_rect.min + egui::vec2(10.0, 12.0);
             let was_collapsed = size.1 <= 200.0;
+            chart.selection.deselect();
             for events in [
                 vec![Event::PointerMoved(header)],
                 vec![Event::PointerButton {
@@ -1396,10 +1397,15 @@ fn panes_fit_and_share_the_lowest_time_axis() {
             } else {
                 assert_eq!(
                     panes[0].panel_rect.height(),
-                    24.0,
-                    "pane did not collapse at {size:?}"
+                    138.0,
+                    "title click changed the pane at {size:?}"
                 );
             }
+            assert_eq!(
+                chart.selection.selected_id(),
+                (!was_collapsed).then_some(crate::chart::selection::ChartElementId::Indicator(rsi)),
+                "{size:?}"
+            );
             assert!(
                 panes
                     .iter()
