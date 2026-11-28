@@ -1166,6 +1166,7 @@ mod tests {
         params.profile.rows = ProfileRows::Ticks(4);
         params.profile.value_area = Some(0.6);
         params.tpo_row_ticks = 3;
+        params.tpo_auto_rows_nearest = true;
         params.tpo_value_area = 60.0;
         params.tpo_poor_highs_lows = true;
         params.tpo_poor_high = true;
@@ -1398,6 +1399,7 @@ mod tests {
                 profile.rows,
                 profile.value_area,
                 params.tpo_row_ticks,
+                params.tpo_auto_rows_nearest,
                 params.tpo_value_area,
             ),
             (
@@ -1405,6 +1407,7 @@ mod tests {
                 ProfileRows::Ticks(4),
                 Some(0.6),
                 3,
+                true,
                 60.0
             ),
             "the profile and TPO content settings stay the chart's own"
