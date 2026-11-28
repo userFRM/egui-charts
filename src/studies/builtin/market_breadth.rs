@@ -236,7 +236,7 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
         self.periods.clear();
     }
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
-        let mut from = from.min(self.values.len()).min(data.len());
+        let from = from.min(self.values.len()).min(data.len());
         let requests = self.data_requests();
         let Some(advancing) = sources.iter().find(|source| source.request == requests[0]) else {
             self.calculate(data);
@@ -308,16 +308,16 @@ impl<const RATIO: bool, const VOLUME: bool> Indicator for MarketBreadth<RATIO, V
             return;
         }
         let key = |bar: &Bar| advancing.clock.bar_open(bar.time);
-        let mut dates: Vec<_> = advancing
-            .bars
-            .iter()
-            .chain(declining.bars)
-            .map(key)
-            .collect();
-        dates.sort_unstable();
-        dates.dedup();
-        if from == 0 || self.periods.len() != dates.len() {
-            from = 0;
+        // Nonzero from guarantees unchanged requested histories; only chart bars need updating.
+        if from == 0 {
+            let mut dates: Vec<_> = advancing
+                .bars
+                .iter()
+                .chain(declining.bars)
+                .map(key)
+                .collect();
+            dates.sort_unstable();
+            dates.dedup();
             let mut total = 0.0;
             self.periods = dates
                 .into_iter()
@@ -412,6 +412,84 @@ mod tests {
     use super::*;
     use crate::model::{BarClock, Timeframe};
     use chrono::{DateTime, Duration};
+
+    /// Cachegrind subtracts loading 20,000 auxiliary bars from twenty live-bar updates. The
+    /// two-million-instruction ceiling allows lookup overhead but catches a source-history scan.
+    #[test]
+    #[ignore = "instruction-count workload"]
+    fn breadth_live_updates_reuse_auxiliary_history() {
+        if std::env::var_os("BREADTH_UPDATES").is_none() {
+            let instructions = |updates: &str| {
+                let output = std::process::Command::new("valgrind")
+                    .args([
+                        "--tool=cachegrind",
+                        "--cache-sim=no",
+                        "--branch-sim=no",
+                        "--cachegrind-out-file=/dev/null",
+                    ])
+                    .arg(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "studies::builtin::market_breadth::tests::breadth_live_updates_reuse_auxiliary_history",
+                    ])
+                    .env("BREADTH_UPDATES", updates)
+                    .env("RUST_TEST_THREADS", "1")
+                    .env("MALLOC_MMAP_THRESHOLD_", "131072")
+                    .output()
+                    .expect("this ignored workload requires Cachegrind");
+                let log = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{log}");
+                log.lines()
+                    .find_map(|line| {
+                        line.split_once("I refs:")
+                            .map(|(_, count)| count.trim().replace(',', "").parse::<u64>().unwrap())
+                    })
+                    .expect("Cachegrind instruction count")
+            };
+            let zero = instructions("0");
+            let twenty = instructions("20");
+            let per_update = (twenty - zero) / 20;
+            assert!(
+                per_update < 2_000_000,
+                "live update: {per_update} instructions"
+            );
+            return;
+        }
+        let bars: Vec<_> = (0..20_000)
+            .map(|i| {
+                Bar::new(
+                    DateTime::UNIX_EPOCH + Duration::days(i),
+                    10.0,
+                    10.0,
+                    10.0,
+                    10.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let mut study = AdvanceDeclineRatio::default();
+        let sources: Vec<_> = study
+            .data_requests()
+            .into_iter()
+            .map(|request| StudyData {
+                request,
+                bars: &bars,
+                clock: BarClock::new(Timeframe::Day1),
+                instrument: None,
+                timeframe: Timeframe::Day1,
+                chart: None,
+            })
+            .collect();
+        study.set_bar_clock(&BarClock::new(Timeframe::Day1));
+        study.update_data(&bars, 0, &sources);
+        let repetitions: usize = std::env::var("BREADTH_UPDATES").unwrap().parse().unwrap();
+        for _ in 0..repetitions {
+            study.update_data(std::hint::black_box(&bars), bars.len() - 1, &sources);
+            std::hint::black_box(study.values());
+        }
+        assert_eq!(study.values().value(0, bars.len() - 1), Some(1.0));
+    }
 
     /// Exchange edits select host keys after symbol edits, retaining custom sources and old saves.
     #[test]
