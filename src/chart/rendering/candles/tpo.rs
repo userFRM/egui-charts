@@ -777,8 +777,8 @@ pub fn render_live_tpo(
     {
         let theme = painter.ctx().active_theme();
         painter.text(
-            price_rect.left_top() + egui::vec2(8.0, 8.0),
-            egui::Align2::LEFT_TOP,
+            price_rect.right_top() + egui::vec2(-8.0, 8.0),
+            egui::Align2::RIGHT_TOP,
             l10n::format_text(
                 painter.ctx(),
                 "Rows widened to {ticks} ticks to stay within 1,000 rows",
@@ -5615,6 +5615,18 @@ mod tests {
                     Color32::RED,
                 )
             });
+            if expected {
+                let note = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text().starts_with("Rows widened to") => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!((note.pos.x + note.galley.size().x - (rect.right() - 8.0)).abs() < 1.0);
+                assert!((note.pos.y - (rect.top() + 8.0)).abs() < 1.0);
+            }
             let count = output
                 .shapes
                 .iter()
