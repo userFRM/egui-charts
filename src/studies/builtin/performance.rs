@@ -16,8 +16,9 @@
 //!
 //! The table has a row for the chart symbol and one for each other symbol of the Symbol list,
 //! whose daily bars the study requests on every interval and measures from that symbol's own
-//! latest close, and a column for each period of the Timeframe list. With Include chart symbol
-//! off, a listed chart symbol has a row of its own. The six plots keep the chart symbol's
+//! latest close, and a column for each period of the Timeframe list. The chart symbol's row keeps
+//! its place in the Symbol list, and comes first when the list does not name it; with Include
+//! chart symbol off, a listed chart symbol has a row of its own. The six plots keep the chart symbol's
 //! standard periods. A new study compares `AAPL, NASDAQ:AMZN, EURUSD, ES1!, BTCUSD` over
 //! `1W, 1M, 3M, 6M, 12M, YTD, 5Y` in a pane of its own, in a table at the middle centre, 100%
 //! of that pane wide and 95% high, with falling changes in `#F23745`.
@@ -26,7 +27,9 @@
 //! and with the ticker otherwise. Each change is written in its sign's colour, the Positive
 //! colour for no change, over a fill of that colour that runs from 90% transparency at no change
 //! to 70% at Colour intensity cutoff (%) and beyond. A change without a value reads "No data".
-//! Resting the pointer on a change shows the date of the close it is measured from.
+//! Resting the pointer on a change shows the date of the close it is measured from. The table has
+//! no caption and an empty corner; its headings and row labels sit on a grey fill, a row label
+//! shows its full text while the pointer rests on it, and changes have no plus sign, as `21.62%`.
 
 use super::anchor_period::ExchangeDays;
 use crate::model::{Bar, Instrument, Timeframe};
@@ -50,7 +53,7 @@ const PERIODS: [(&str, Period); 6] = [
     ("1Y", Period::Months(12)),
 ];
 
-/// Behind each row's label, the grey the table paints behind Performance's headings.
+/// Behind each row's label and each heading.
 pub(super) const LABEL_FILL: Color32 = Color32::from_rgba_unmultiplied_const(120, 123, 134, 51);
 /// Behind a change without a value.
 const MISSING_FILL: Color32 = Color32::from_rgba_unmultiplied_const(120, 123, 134, 26);
@@ -102,7 +105,7 @@ pub struct Performance {
     visible: bool,
     /// The symbols to compare, separated by commas.
     symbols: String,
-    /// Whether the chart symbol has the first row.
+    /// Whether the chart symbol has a row of its own.
     include_chart_symbol: bool,
     /// The table's periods, separated by commas.
     periods: String,
@@ -156,7 +159,7 @@ impl Performance {
             daily: Vec::new(),
             oldest_target: None,
             table: StudyTable {
-                title: "Performance".into(),
+                omit_plus_sign: true,
                 ..Default::default()
             },
             colors: [palette::BLUE; 6],
@@ -218,8 +221,8 @@ impl Performance {
         starts.into_iter().flatten().min()
     }
 
-    /// Fills the table from the latest closes: a row for the chart symbol when it is included,
-    /// then one for each other compared symbol, labelled with its description when it has one,
+    /// Fills the table from the latest closes: the listed symbols, including the chart symbol
+    /// in its listed place or first when unlisted, labelled with its description when it has one,
     /// under a column for each listed period. Each change is written in its sign's colour over
     /// that colour at 10% opacity, growing to 30% at the cutoff, with the date of the close it is
     /// measured from as its tooltip; a change without a value reads "No data".
@@ -234,7 +237,7 @@ impl Performance {
                 .collect::<Vec<_>>()
         };
         let mut rows = Vec::new();
-        if self.include_chart_symbol {
+        let mut chart_row = self.include_chart_symbol.then(|| {
             let label = match &self.chart_description {
                 Some(description) => description.clone(),
                 None if self.chart_symbol.is_empty() => "Chart".to_owned(),
@@ -249,11 +252,16 @@ impl Performance {
                 }
             });
             let own = if long { &[][..] } else { &self.history[..] };
-            rows.push((label, changes(latest.as_ref(), [own, &self.daily[..]])));
+            (label, changes(latest.as_ref(), [own, &self.daily[..]]))
+        });
+        let listed = self.compared_symbols();
+        if !listed.contains(&self.chart_symbol.as_str()) {
+            rows.extend(chart_row.take());
         }
-        for symbol in self.compared_symbols() {
+        for symbol in listed {
             // The chart symbol's row stands for a listed copy of it.
             if self.include_chart_symbol && symbol == self.chart_symbol {
+                rows.extend(chart_row.take());
                 continue;
             }
             // A listed symbol has its row before any daily bars are supplied for it.
@@ -270,10 +278,10 @@ impl Performance {
         table.cell_text_colors.clear();
         table.cell_tooltips.clear();
         for (label, values) in rows {
+            let mut tooltips = vec![label.clone()];
             let mut cells = vec![StudyCell::Text(label)];
             let mut fills = vec![LABEL_FILL];
             let mut text_colors = vec![None];
-            let mut tooltips = vec![String::new()];
             for value in values {
                 let Some((change, date)) = value else {
                     cells.push(StudyCell::Text("No data".into()));
@@ -298,9 +306,10 @@ impl Performance {
             table.cell_text_colors.push(text_colors);
             table.cell_tooltips.push(tooltips);
         }
-        self.table.columns = std::iter::once("Symbol".to_owned())
+        self.table.columns = std::iter::once(String::new())
             .chain(periods.into_iter().map(|(label, _)| label))
             .collect();
+        self.table.heading_colors = vec![LABEL_FILL; self.table.columns.len()];
         self.table.position = self.table_position;
         self.table.width = share(self.table_width);
         self.table.height = share(self.table_height);
@@ -421,7 +430,8 @@ pub(super) fn share(percent: f64) -> Option<f32> {
 /// The pane height that shows `table` whole at its text size: its rows under the title and
 /// the headings, the 40 points the table leaves around itself, at most 420 points.
 pub(super) fn table_pane_height(table: &StudyTable) -> f32 {
-    let content = 2.0 * table.text_size.points() * (table.rows.len() + 2) as f32;
+    let rows = table.rows.len() + 1 + usize::from(!table.title.is_empty());
+    let content = 2.0 * table.text_size.points() * rows as f32;
     // Fitted tables use at most half the pane, so leave room for their full content.
     let minimum = if table.height.is_none() {
         2.0 * content
@@ -665,7 +675,7 @@ mod tests {
         let heading_y = painted
             .iter()
             .find_map(|shape| match shape {
-                egui::Shape::Text(text) if text.galley.text() == "Symbol" => Some(text.pos.y),
+                egui::Shape::Text(text) if text.galley.text() == "1W" => Some(text.pos.y),
                 _ => None,
             })
             .unwrap();
@@ -674,8 +684,8 @@ mod tests {
             .reduce(f32::max)
             .unwrap();
         assert!(heading_y > candle_bottom);
-        // Six rows, headings and title at 22 points per row, with 40 points around the table.
-        assert!((chart.pane_height(pane).unwrap() - 216.0).abs() < 0.5);
+        // Six rows and headings at 22 points per row, with 40 points around the table.
+        assert!((chart.pane_height(pane).unwrap() - 194.0).abs() < 0.5);
         assert_eq!(
             chart.indicators().next().unwrap().1.scale(),
             StudyScale::None
@@ -747,10 +757,7 @@ mod tests {
         chart_row
             .extend([20.0, 44.0, 80.0, 125.0, 80.0].map(|change| StudyCell::Percent(Some(change))));
         chart_row.push(StudyCell::Text("No data".into()));
-        assert_eq!(
-            table.columns,
-            ["Symbol", "1W", "1M", "3M", "6M", "YTD", "1Y"]
-        );
+        assert_eq!(table.columns, ["", "1W", "1M", "3M", "6M", "YTD", "1Y"]);
         assert_eq!(table.rows, [chart_row]);
         assert_eq!(
             (table.position, table.width, table.height),
@@ -776,14 +783,35 @@ mod tests {
                 )
             };
             let painted = shapes(&ctx, &mut chart, 0.0, Vec::new());
-            for expected in ["Symbol", "Chart", "1W", "+44.00%", "No data"] {
+            for expected in ["Chart", "1W", "44.00%", "No data"] {
                 assert!(has(&painted, expected), "missing table cell {expected}");
             }
+            assert!(!has(&painted, "Symbol"));
+            assert!(!has(&painted, "Performance"));
+            let heading = painted
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(text) if text.galley.text() == "1W" => {
+                        Some(text.pos + text.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(painted.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == super::LABEL_FILL && rect.rect.contains(heading))));
+            assert_eq!(
+                chart
+                    .indicator_mut(id)
+                    .unwrap()
+                    .table()
+                    .unwrap()
+                    .cell_tooltips[0][0],
+                "Chart"
+            );
             // Resting the pointer on the 1M change shows the date of the close it starts from. A
             // new tooltip is laid out unseen on its first frame.
             assert!(!has(&painted, "29 Feb 2024"));
             let centre = painted.iter().find_map(|shape| match shape {
-                egui::Shape::Text(text) if text.galley.text() == "+44.00%" => {
+                egui::Shape::Text(text) if text.galley.text() == "44.00%" => {
                     Some(text.pos + text.galley.rect.center().to_vec2())
                 }
                 _ => None,
@@ -795,7 +823,7 @@ mod tests {
             chart.indicator_mut(id).unwrap().set_visible(false);
             let painted = shapes(&ctx, &mut chart, 1.0, Vec::new());
             assert!(!painted.iter().any(
-                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "Symbol")
+                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "1W")
             ));
         }
         // Year to date starts at 1 January: from its close when the symbol trades then, from the
@@ -979,7 +1007,7 @@ mod tests {
         };
         let changes = [Some(25.0), Some(60.0), Some(150.0), None, Some(100.0), None];
         let dates = [
-            "",
+            "Chart",
             "22 Feb 2024",
             "29 Jan 2024",
             "29 Nov 2023",
@@ -1020,7 +1048,11 @@ mod tests {
                 }
                 assert_eq!(
                     table.cell_tooltips[0],
-                    if supplied.is_empty() { [""; 7] } else { dates }
+                    if supplied.is_empty() {
+                        ["Chart", "", "", "", "", "", ""]
+                    } else {
+                        dates
+                    }
                 );
                 assert_eq!(study.data_requests(), std::slice::from_ref(&request));
                 if timeframe == Timeframe::Month1 && !supplied.is_empty() {
@@ -1159,10 +1191,7 @@ mod tests {
             [daily(""), daily("GOOG"), daily("MSFT")]
         );
         study.update_data(&chart, 0, std::slice::from_ref(&source));
-        assert_eq!(
-            columns(&study),
-            ["Symbol", "1W", "1M", "3M", "6M", "YTD", "1Y"]
-        );
+        assert_eq!(columns(&study), ["", "1W", "1M", "3M", "6M", "YTD", "1Y"]);
         // AAPL as in the first test. MSFT from March 28: 1W from March 21, 100 * 12 / 48 = 25
         // (from the chart's March 31 it would start on March 22: 100 * -15 / 75 = -20); 1M from
         // February 28, 100 * -60 / 120 = -50; 3M and YTD from December 28, 100 * 20 / 40 = 50;
@@ -1224,7 +1253,7 @@ mod tests {
             table.cell_tooltips,
             [
                 [
-                    "",
+                    "AAPL",
                     "22 Mar 2024",
                     "29 Feb 2024",
                     "29 Dec 2023",
@@ -1232,9 +1261,9 @@ mod tests {
                     "29 Dec 2023",
                     ""
                 ],
-                [""; 7],
+                ["GOOG", "", "", "", "", "", ""],
                 [
-                    "",
+                    "MSFT",
                     "21 Mar 2024",
                     "28 Feb 2024",
                     "28 Dec 2023",
@@ -1268,7 +1297,7 @@ mod tests {
             .set_input("periods", InputValue::Text("1W, 1M, 6M, YTD, 1Y".into()))
             .unwrap();
         study.update_data(&chart, 0, std::slice::from_ref(&source));
-        assert_eq!(columns(&study), ["Symbol", "1W", "1M", "6M", "YTD", "1Y"]);
+        assert_eq!(columns(&study), ["", "1W", "1M", "6M", "YTD", "1Y"]);
         // Lower case reads; an unknown unit, a repeat and a zero count are skipped. MSFT's 5D
         // starts on March 23: 100 * -15 / 75 = -20; its 2Y on 2022-03-28, before its history.
         study
@@ -1278,7 +1307,7 @@ mod tests {
             )
             .unwrap();
         study.update_data(&chart, 0, std::slice::from_ref(&source));
-        assert_eq!(columns(&study), ["Symbol", "2Y", "YTD", "1W", "5D"]);
+        assert_eq!(columns(&study), ["", "2Y", "YTD", "1W", "5D"]);
         assert_eq!(
             rows(&study)[2],
             (
@@ -1315,9 +1344,8 @@ mod tests {
             (TablePosition::TopLeft, Some(0.5), Some(0.25))
         );
 
-        // With the chart symbol included, a listed copy of it is not a second row: the chart's
-        // row comes first with the chart's own changes, the other listed symbols follow in list
-        // order. Without it, the listed AAPL is a row of its own, without daily bars or changes.
+        // With the chart symbol included, its row keeps its listed place with its own changes
+        // and comes first only when the list lacks it. Without it, the listed AAPL is a row of its own, without daily bars or changes.
         let aapl = (
             "AAPL".to_owned(),
             vec![
@@ -1335,7 +1363,7 @@ mod tests {
         );
         for (symbols, include, expected) in [
             ("AAPL, MSFT", true, [aapl.clone(), msft_row.clone()]),
-            ("MSFT, AAPL", true, [aapl.clone(), msft_row.clone()]),
+            ("MSFT, AAPL", true, [msft_row.clone(), aapl.clone()]),
             ("MSFT", true, [aapl, msft_row.clone()]),
             (
                 "AAPL, MSFT",
@@ -1370,7 +1398,7 @@ mod tests {
         study.calculate(&flat);
         assert_eq!(
             columns(&study),
-            ["Symbol", "1W", "1M", "3M", "6M", "12M", "YTD", "5Y"]
+            ["", "1W", "1M", "3M", "6M", "12M", "YTD", "5Y"]
         );
         let unchanged = [true, true, true, true, false, true, false].map(|has| has.then_some(0.0));
         let mut expected = vec![("Chart".to_owned(), unchanged.to_vec())];

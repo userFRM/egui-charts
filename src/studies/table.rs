@@ -14,7 +14,7 @@ pub enum StudyCell {
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct StudyTable {
-    /// Caption above the column headings.
+    /// Caption above the column headings; an empty title takes no row.
     pub title: String,
     /// One heading per column.
     pub columns: Vec<String>,
@@ -33,6 +33,13 @@ pub struct StudyTable {
     /// Background of the column headings, which also frames the table in white, or `None` for
     /// the default.
     pub header_color: Option<egui::Color32>,
+    /// Background of each column heading, in column order, without the white frame
+    /// [`header_color`](Self::header_color) draws. Headings past the end of the list take
+    /// `header_color`.
+    pub heading_colors: Vec<egui::Color32>,
+    /// Whether rising percentages omit their plus sign, as `21.62%` instead of `+21.62%`.
+    /// Falling percentages keep their minus sign.
+    pub omit_plus_sign: bool,
     /// Text of the column headings and of cells with a background, or `None` for the default.
     /// Text over a background it does not contrast with turns towards black.
     pub text_color: Option<egui::Color32>,
@@ -179,6 +186,8 @@ pub(crate) fn paint(
     use egui::{Align2, FontId, Rect, Stroke, StrokeKind, pos2, vec2};
 
     let styled = table.header_color.is_some();
+    let caption = !table.title.is_empty();
+    let above = usize::from(caption);
     let painter = ui.painter().clone();
     let theme = ui.active_theme();
     let font = FontId::proportional(table.text_size.points());
@@ -186,7 +195,13 @@ pub(crate) fn paint(
     let mut row_height = 2.0 * table.text_size.points();
     let text = |cell: &StudyCell| match cell {
         StudyCell::Text(text) => text.clone(),
-        StudyCell::Percent(Some(value)) if value.is_finite() => format!("{value:+.2}%"),
+        StudyCell::Percent(Some(value)) if value.is_finite() => {
+            if table.omit_plus_sign {
+                format!("{:.2}%", value + 0.0)
+            } else {
+                format!("{:+.2}%", value + 0.0)
+            }
+        }
         StudyCell::Percent(_) => "N/A".into(),
     };
     let mut widths: Vec<_> = table
@@ -212,17 +227,21 @@ pub(crate) fn paint(
         }
     }
     let mut width = widths.iter().sum::<f32>();
-    let mut height = row_height * (table.rows.len() + 2) as f32;
+    let mut height = row_height * (table.rows.len() + 1 + above) as f32;
     let mut available = rect.shrink(8.0);
     available.min.y += 24.0;
     if !available.is_positive() || rect.height() < 44.0 {
         return Rect::from_min_size(rect.min, egui::Vec2::ZERO);
     }
-    let title_width = painter
-        .layout_no_wrap(table.title.clone(), font.clone(), theme.ui.text)
-        .size()
-        .x
-        + 16.0;
+    let title_width = if caption {
+        painter
+            .layout_no_wrap(table.title.clone(), font.clone(), theme.ui.text)
+            .size()
+            .x
+            + 16.0
+    } else {
+        0.0
+    };
     // A share of 0 or less, or NaN, fits the cells.
     let shares = (
         table.width.filter(|share| *share > 0.0),
@@ -280,18 +299,20 @@ pub(crate) fn paint(
         ),
         StrokeKind::Inside,
     );
-    painter.text(
-        bounds.min + vec2(8.0, row_height / 2.0),
-        Align2::LEFT_CENTER,
-        &table.title,
-        font.clone(),
-        theme.ui.text,
-    );
+    if caption {
+        painter.text(
+            bounds.min + vec2(8.0, row_height / 2.0),
+            Align2::LEFT_CENTER,
+            &table.title,
+            font.clone(),
+            theme.ui.text,
+        );
+    }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(id)
             .max_rect(Rect::from_min_max(
-                bounds.min + vec2(0.0, row_height),
+                bounds.min + vec2(0.0, row_height * above as f32),
                 bounds.max,
             )),
     );
@@ -299,8 +320,10 @@ pub(crate) fn paint(
     egui::ScrollArea::both()
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
-            let (content, _) =
-                ui.allocate_exact_size(vec2(width, height - row_height), egui::Sense::hover());
+            let (content, _) = ui.allocate_exact_size(
+                vec2(width, height - row_height * above as f32),
+                egui::Sense::hover(),
+            );
             let painter = ui.painter();
             let mut y = content.top();
             for (row_index, row) in std::iter::once(
@@ -318,7 +341,11 @@ pub(crate) fn paint(
                 for (column, (cell, width)) in row.iter().zip(&widths).enumerate() {
                     let cell_rect = Rect::from_min_size(pos2(x, y), vec2(*width, row_height));
                     let fill = match row_index {
-                        0 => table.header_color,
+                        0 => table
+                            .heading_colors
+                            .get(column)
+                            .copied()
+                            .or(table.header_color),
                         row => table
                             .cell_colors
                             .get(row - 1)
@@ -495,6 +522,9 @@ mod tests {
                             }
                         },
                     );
+                    if frame == 0 {
+                        assert!(output.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Text(text) if text.galley.text() == "+12.34%")));
+                    }
                     if frame == 0 && top {
                         for fill in &table.cell_colors[0] {
                             let cells = output
@@ -564,18 +594,20 @@ mod tests {
         // 24-point legend row; three 22-point rows (title, headings, one row) fit in 66 points.
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0));
         for (_, theme) in crate::theme::presets() {
-            for (position, width, height, [left, top, right, bottom]) in [
+            for (position, width, height, [left, top, right, bottom], caption) in [
                 (
                     TablePosition::BottomRight,
                     Some(0.5),
                     Some(0.5),
                     [392.0, 142.0, 792.0, 292.0],
+                    true,
                 ),
                 (
                     TablePosition::BottomLeft,
                     Some(0.25),
                     Some(0.25),
                     [8.0, 217.0, 208.0, 292.0],
+                    true,
                 ),
                 // Twice the pane's width stays within its margins; NaN fits the rows.
                 (
@@ -583,14 +615,28 @@ mod tests {
                     Some(2.0),
                     Some(f32::NAN),
                     [8.0, 226.0, 792.0, 292.0],
+                    true,
+                ),
+                (
+                    TablePosition::BottomRight,
+                    Some(0.5),
+                    Some(0.5),
+                    [392.0, 142.0, 792.0, 292.0],
+                    false,
                 ),
             ] {
-                let table = StudyTable {
+                let mut table = StudyTable {
                     position,
                     width,
                     height,
                     ..sized.clone()
                 };
+                if !caption {
+                    table.title.clear();
+                    table.omit_plus_sign = true;
+                    table.heading_colors = vec![Color32::GOLD];
+                    table.rows[0][2] = StudyCell::Percent(Some(21.62));
+                }
                 let ctx = egui::Context::default();
                 crate::theme::apply_to_egui(&ctx, &theme);
                 let mut bounds = Rect::NOTHING;
@@ -616,10 +662,13 @@ mod tests {
                     Rect::from_min_max(pos2(left, top), pos2(right, bottom)),
                     "{position:?}"
                 );
-                let last = shapes.iter().find_map(|shape| match shape {
-                    Shape::Rect(cell) if cell.fill == Color32::GOLD => Some(cell.rect),
-                    _ => None,
-                });
+                let last = shapes
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        Shape::Rect(cell) if cell.fill == Color32::GOLD => Some(cell.rect),
+                        _ => None,
+                    })
+                    .last();
                 let last = last.expect("last cell painted");
                 assert!(
                     (last.max - bounds.max).length() < 0.5,
@@ -645,7 +694,27 @@ mod tests {
                 // A cell's own text colour is kept apart from the default one, and painted as
                 // given where it reads: navy on gold has a contrast of 11.4.
                 assert_ne!(text("tinted"), text("faint"), "{position:?}");
-                assert_eq!(text("last"), navy, "{position:?}");
+                assert_eq!(
+                    text(if caption { "last" } else { "21.62%" }),
+                    navy,
+                    "{position:?}"
+                );
+                if !caption {
+                    assert!(!shapes.iter().any(
+                        |shape| matches!(shape, Shape::Text(text) if text.galley.text() == "Sized")
+                    ));
+                    let heading = shapes
+                        .iter()
+                        .find_map(|shape| match shape {
+                            Shape::Text(text) if text.galley.text() == "A" => {
+                                Some(text.pos + text.galley.rect.center().to_vec2())
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(cell) if cell.fill == Color32::GOLD && cell.rect.contains(heading))));
+                    assert!(!shapes.iter().any(|shape| matches!(shape, Shape::Rect(cell) if cell.stroke == Stroke::new(2.0, Color32::WHITE))));
+                }
                 assert!(
                     !shapes.iter().any(|shape| matches!(shape,
                         Shape::Rect(cell) if cell.stroke == Stroke::new(1.0, Color32::WHITE))),
