@@ -109,6 +109,7 @@ pub(crate) fn paint_level(
     );
 }
 
+#[cfg(any(feature = "drawings", test))]
 pub(crate) fn paint_profile(
     painter: &egui::Painter,
     profile: &VolumeProfile,
