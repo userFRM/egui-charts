@@ -265,6 +265,7 @@ impl Chart {
             // Multi-chart sync
             layout_inactive: false,
             layout_link_controls: false,
+            layout_alt_click: None,
             settings_hidden: false,
             layout_identity: crate::model::next_revision(),
             host_crosshair: None,
