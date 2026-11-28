@@ -792,10 +792,12 @@ pub struct RangeStyle {
     /// the series settings turns it off.
     #[serde(default = "saved_blocks")]
     pub blocks: bool,
-    /// Draw a bar that closed without a trade in its range, as one of the bars a single trade
-    /// across a price gap closes, as an outline in its direction's colour without a fill. These
-    /// bars stay elements of the chart: studies, the legend and the data window read them as
-    /// they read the bars that traded.
+    /// Fill gaps with outlined bars in their direction's colour. A trade far from the last one,
+    /// or an OHLC bar opening far from the previous close, completes a bar at each range
+    /// boundary; bars completed without a trade in their range are outlined. They remain chart
+    /// elements for studies, the legend and the data window. Off by default: only the bar in
+    /// progress closes at its limit, and the next bar opens at the price beyond the gap, leaving
+    /// out ranges no trade reached.
     pub phantom_bars: bool,
     /// Colour of a completed bar whose close is above its open. [`Color32::PLACEHOLDER`] draws it
     /// in the chart's rising candle body colour, as documents saved before this colour read.

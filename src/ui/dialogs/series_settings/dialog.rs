@@ -491,14 +491,25 @@ mod tests {
 
     /// A chart of the closes 100, 102 and 101.5 with the colours `up` and `down` as its candle
     /// body colours and no last price line: one thin Kagi line from 100 to 102, or one column of
-    /// Xs from 100 to 102.
+    /// Xs from 100 to 102. The second bar trades from 100 to 102, so Range colours do not rely
+    /// on filling a price gap.
     fn price_based_chart(kind: ChartType, [up, down]: [egui::Color32; 2]) -> crate::Chart {
         use crate::model::{Bar, BarData};
         let time = chrono::DateTime::UNIX_EPOCH;
         let bars = [100.0, 102.0, 101.5]
             .into_iter()
             .enumerate()
-            .map(|(i, c)| Bar::new(time + chrono::Duration::days(i as i64), c, c, c, c, 0.0))
+            .map(|(i, c)| {
+                let open = if i == 1 { 100.0_f64 } else { c };
+                Bar::new(
+                    time + chrono::Duration::days(i as i64),
+                    open,
+                    c,
+                    open.min(c),
+                    c,
+                    0.0,
+                )
+            })
             .collect();
         let mut chart = crate::Chart::new(BarData::from_bars(bars));
         chart.config_mut().show_volume = false;
@@ -612,7 +623,7 @@ mod tests {
         }
     }
 
-    /// With the default range of 1, the closes 100, 102 and 101.5 complete the rising bars 100 to
+    /// With the default range of 1, a bar trading from 100 to 102 completes the rising bars 100 to
     /// 101 and 101 to 102, and 101.5 reaches neither 103 nor 101: the bar from 102 falling to
     /// 101.5 is in progress and takes the light red forming colour of new charts. New charts
     /// draw thin OHLC bars; older styles keep their blocks and candle colours. A layout or
