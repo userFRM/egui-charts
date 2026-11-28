@@ -103,12 +103,8 @@ impl ExchangeDays {
         data.iter().map(|bar| self.day(bar, daily)).collect()
     }
 
-    /// Whether `bar` opens at 00:00 of its trading day: in UTC for daily bars, and in the
-    /// exchange time zone otherwise.
-    pub(super) fn opens_at_midnight(&self, bar: &Bar, daily: bool) -> bool {
-        if daily {
-            return bar.time.time() == NaiveTime::MIN;
-        }
+    /// Whether `bar` opens at 00:00 in its exchange time zone, independently of its date label.
+    pub(super) fn opens_at_midnight(&self, bar: &Bar) -> bool {
         let zone = self
             .0
             .as_ref()
@@ -156,29 +152,26 @@ mod tests {
         let bars =
             |times: [&str; 2]| times.map(|t| Bar::new(t.parse().unwrap(), 1.0, 1.0, 1.0, 1.0, 1.0));
         let date = |d: &str| d.parse::<NaiveDate>().unwrap();
-        for (instrument, bar, daily, expected) in [
+        for (instrument, bar, expected) in [
             (
                 Some(&new_york),
                 bars(["2024-01-02T05:00:00Z"; 2])[0].clone(),
-                false,
                 true,
             ),
             (
                 Some(&chicago),
                 bars(["2026-03-02T23:00:00Z"; 2])[0].clone(),
                 false,
-                false,
             ),
             (
                 Some(&new_york),
                 bars(["2024-01-02T00:00:00Z"; 2])[0].clone(),
-                true,
-                true,
+                false,
             ),
         ] {
             let mut days = ExchangeDays::default();
             days.set(instrument);
-            assert_eq!(days.opens_at_midnight(&bar, daily), expected);
+            assert_eq!(days.opens_at_midnight(&bar), expected);
         }
         // 15:00 and 17:00 in Chicago on Monday 2 March 2026; daily bars at 00:00 UTC.
         let intraday = bars(["2026-03-02T21:00:00Z", "2026-03-02T23:00:00Z"]);

@@ -398,14 +398,16 @@ fn daily_bars(symbol: &str) -> StudyDataRequest {
 
 /// The UTC date and finite close of each bar. Bars out of time order count as none supplied,
 /// since the period lookup is a binary search.
-fn closes(bars: &[Bar]) -> Vec<Close> {
+fn closes(bars: &[Bar], instrument: Option<&Instrument>) -> Vec<Close> {
+    let mut days = ExchangeDays::default();
+    days.set(instrument);
     let closes: Vec<_> = bars
         .iter()
         .filter(|bar| bar.close.is_finite())
         .map(|bar| Close {
             date: bar.time.date_naive(),
             value: bar.close,
-            midnight: bar.time.time() == NaiveTime::MIN,
+            midnight: days.opens_at_midnight(bar),
         })
         .collect();
     if closes.is_sorted_by_key(|close| close.date) {
@@ -613,7 +615,7 @@ impl Indicator for Performance {
             self.daily = self
                 .daily_request()
                 .and_then(|request| supplied(&request))
-                .map_or_else(Vec::new, |source| closes(source.bars));
+                .map_or_else(Vec::new, |source| closes(source.bars, source.instrument));
             self.compared = self
                 .compared_symbols()
                 .into_iter()
@@ -622,7 +624,8 @@ impl Indicator for Performance {
                     Compared {
                         symbol: symbol.to_owned(),
                         description: source.and_then(|source| description(source.instrument)),
-                        closes: source.map_or_else(Vec::new, |source| closes(source.bars)),
+                        closes: source
+                            .map_or_else(Vec::new, |source| closes(source.bars, source.instrument)),
                     }
                 })
                 .collect();
@@ -671,7 +674,7 @@ impl Indicator for Performance {
                     self.history.push(Close {
                         date,
                         value: bar.close,
-                        midnight: self.days.opens_at_midnight(bar, !self.intraday),
+                        midnight: self.days.opens_at_midnight(bar),
                     });
                     let (closed, own) = if long {
                         let next = data.get(source + 1).map(|next| next.time.date_naive());
@@ -789,6 +792,98 @@ mod tests {
         assert!(chart.move_series_to_pane(id, PaneId::MAIN));
         assert_eq!(chart.panes().len(), 1);
         assert_eq!(chart.series_pane(id), Some(PaneId::MAIN));
+    }
+
+    /// Daily labels stay on their UTC dates, while YTD midnight uses each source's zone.
+    #[test]
+    fn daily_ytd_uses_each_sources_exchange_midnight() {
+        use super::daily_bars;
+        use crate::model::{Instrument, Timeframe};
+        for (offset, hour, want, date) in [
+            (0, 0, 10.0, "01 Jan 2025"),
+            (-18_000, 5, 10.0, "01 Jan 2025"),
+            (-18_000, 15, 21.0, "31 Dec 2024"),
+        ] {
+            let instrument = Instrument::new("OTHER")
+                .with_time_zone(crate::model::TimezoneId::fixed_offset(offset).unwrap());
+            let bars: Vec<_> = [
+                (2024, 12, 31, 100.0),
+                (2025, 1, 1, 110.0),
+                (2025, 3, 1, 121.0),
+            ]
+            .into_iter()
+            .map(|(y, m, d, c)| {
+                Bar::new(
+                    Utc.with_ymd_and_hms(y, m, d, hour, 0, 0).unwrap(),
+                    c,
+                    c,
+                    c,
+                    c,
+                    1.0,
+                )
+            })
+            .collect();
+            for compared in [false, true] {
+                let mut study = Performance::new();
+                study.set_timeframe(Timeframe::Day1);
+                // Deliberately use another chart zone for compared data.
+                let chart_instrument = Instrument::new("CHART");
+                study.set_instrument(Some(if compared {
+                    &chart_instrument
+                } else {
+                    &instrument
+                }));
+                study
+                    .set_input(
+                        "symbols",
+                        InputValue::Text(if compared {
+                            "OTHER".into()
+                        } else {
+                            String::new()
+                        }),
+                    )
+                    .unwrap();
+                study
+                    .set_input("include_chart_symbol", InputValue::Toggle(!compared))
+                    .unwrap();
+                study
+                    .set_input("periods", InputValue::Text("YTD".into()))
+                    .unwrap();
+                let sources = [StudyData {
+                    request: daily_bars("OTHER"),
+                    bars: &bars,
+                    clock: crate::model::BarClock::new(Timeframe::Day1),
+                    instrument: Some(&instrument),
+                    timeframe: Timeframe::Day1,
+                    chart: None,
+                }];
+                study.update_data(&bars, 0, if compared { &sources } else { &[] });
+                let table = study.table().unwrap();
+                assert_eq!(
+                    table.rows[0][1],
+                    StudyCell::Percent(Some(want)),
+                    "offset {offset}, hour {hour}, compared {compared}"
+                );
+                assert_eq!(table.cell_tooltips[0][1], date);
+                // The chart's requested daily history also carries its own metadata.
+                if !compared {
+                    study.set_timeframe(Timeframe::Hour1);
+                    let sources = [StudyData {
+                        request: daily_bars(""),
+                        bars: &bars,
+                        clock: crate::model::BarClock::new(Timeframe::Day1),
+                        instrument: Some(&instrument),
+                        timeframe: Timeframe::Day1,
+                        chart: None,
+                    }];
+                    study.update_data(&bars[2..], 0, &sources);
+                    assert_eq!(
+                        study.table().unwrap().rows[0][1],
+                        StudyCell::Percent(Some(want))
+                    );
+                }
+            }
+        }
     }
 
     /// Calendar lookbacks use the last close on or before the target date, not bar counts, and
