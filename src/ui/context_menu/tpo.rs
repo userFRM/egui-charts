@@ -43,7 +43,7 @@ impl TpoMenu {
             let profile = crate::chart::rendering::candles::tpo::profile_at(
                 source.bars,
                 source.visible(start..end),
-                chart.state().revision(),
+                chart.tpo_revision(),
                 &source.config,
                 tick,
                 &source.clock,

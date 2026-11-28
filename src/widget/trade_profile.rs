@@ -1311,7 +1311,8 @@ mod tests {
             );
             if let Some(request) = requests.into_iter().next() {
                 let minutes = request.timeframe.unwrap().duration_ms() / 60_000;
-                chart.set_study_data(request, bars(minutes, 2880 / minutes), None);
+                let mut history = bars(minutes, 2880 / minutes);
+                chart.set_study_data(request.clone(), history.clone(), None);
                 let source = chart.tpo_bars(&config);
                 assert_eq!(
                     source.visible(1..2),
@@ -1323,6 +1324,36 @@ mod tests {
                     profiles.iter().map(|p| p.letters.len()).collect::<Vec<_>>(),
                     lengths,
                     "{case}"
+                );
+                let corrected = profiles[0].letters[1].ts;
+                let cached_volume = |chart: &Chart| {
+                    let source = chart.tpo_bars(&config);
+                    let mut total = 0.0;
+                    crate::chart::rendering::candles::tpo::visit_profiles(
+                        source.bars,
+                        source.visible(0..48),
+                        chart.tpo_revision(),
+                        (&source.config, Some(1.0)),
+                        &source.clock,
+                        (
+                            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0)),
+                            |i| source.chart_index(i) as f32 * 10.0,
+                        ),
+                        |profile, _, _, _, _, _| total += profile.total_volume,
+                    );
+                    total
+                };
+                let before = cached_volume(&chart);
+                history
+                    .iter_mut()
+                    .find(|b| b.time == corrected)
+                    .unwrap()
+                    .volume += 7.0;
+                chart.set_study_data(request, history, None);
+                assert_eq!(
+                    cached_volume(&chart),
+                    before + 7.0,
+                    "interior correction: {case}"
                 );
                 for profile in profiles {
                     let letters: String = profile
@@ -1344,6 +1375,28 @@ mod tests {
                 );
             }
         }
+        // Daily bars carry dates; their finer history still selects intraday regular hours.
+        let at = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+        let mut daily = Chart::new(BarData::from_bars(bars(1440, 2)));
+        daily.set_timeframe(Timeframe::Day1);
+        daily.set_instrument(Some(Instrument::new("X").with_session(Session::new([
+            SessionWindow::new([Weekday::Thu, Weekday::Fri], at(9), at(11)),
+        ]))));
+        let mut study = TimePriceOpportunity::default();
+        study.set_input("hours", InputValue::Choice(1)).unwrap();
+        let config = study.tpo().unwrap().clone();
+        daily.add_indicator(Box::new(study));
+        let request = daily.study_data_requests().pop().unwrap();
+        daily.set_study_data(request, bars(30, 96), None);
+        let source = daily.tpo_bars(&config);
+        let profiles = to_tpo_profiles(source.bars, &source.config, &source.clock);
+        assert_eq!(
+            profiles
+                .iter()
+                .map(|p| p.letters.iter().map(|l| l.letter).collect::<String>())
+                .collect::<Vec<_>>(),
+            ["ABCD", "ABCD"]
+        );
         let config = TPOConfig::default();
         assert_eq!(config.block_interval(Some(Timeframe::Min30), None), None);
         assert_eq!(

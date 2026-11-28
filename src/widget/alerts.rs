@@ -300,7 +300,7 @@ impl Chart {
             let levels = crate::chart::rendering::candles::tpo::open_levels(
                 source.bars,
                 source.visible(start..end),
-                self.state.revision(),
+                self.tpo_revision(),
                 (&source.config, self.instrument().and_then(|i| i.tick_size)),
                 &source.clock,
             );

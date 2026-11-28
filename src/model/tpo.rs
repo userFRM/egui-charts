@@ -1047,7 +1047,8 @@ const AUTO_ROWS: f64 = 80.0;
 ///
 /// The price range of the latest [`AUTO_ROW_BARS`] of them is divided into about 80 rows. With a
 /// usable `instrument_tick` the ticks per row are rounded up to a multiple of 5 below 100 ticks,
-/// of 50 below 1,000, of 500 below 10,000 and so on, so rows stay whole ticks. Without one, or when
+/// of 50 below 1,000, of 500 below 10,000 and so on, or to the nearest such step with `nearest`.
+/// Rows stay whole ticks. Without one, or when
 /// the tick count overflows, the height is [`derive_tick_size`]'s step for 80 rows. A flat range
 /// counts as 1% of its price, as the price scale fits flat data. Bars without a finite low and high
 /// at or below it are skipped; `None` when no bar is left.

@@ -134,12 +134,23 @@ impl Chart {
         crate::model::BarClock,
         Cow<'a, crate::model::ProfileSession>,
     ) {
+        self.profile_hours_on(selection, self.timeframe.unwrap_or_default())
+    }
+
+    /// Resolve hours on the interval supplying a profile's bars, including finer TPO history.
+    fn profile_hours_on<'a>(
+        &self,
+        selection: &'a crate::model::ProfileSession,
+        timeframe: crate::model::Timeframe,
+    ) -> (
+        crate::model::BarClock,
+        Cow<'a, crate::model::ProfileSession>,
+    ) {
         use crate::model::{ProfileSession, Timeframe, TimezoneId};
-        let mut clock = self.bar_clock();
+        let mut clock = self.bar_clock().for_timeframe(timeframe);
         let instrument = self.instrument();
         // Daily and longer bars carry a trading date rather than a time of day to divide or re-zone.
-        let intraday =
-            self.timeframe.unwrap_or_default().duration_ms() < Timeframe::Day1.duration_ms();
+        let intraday = timeframe.duration_ms() < Timeframe::Day1.duration_ms();
         let zone = instrument
             .and_then(|i| i.time_zone.clone())
             .unwrap_or_else(TimezoneId::utc);
@@ -200,10 +211,21 @@ impl Chart {
         &self,
         config: &crate::model::TPOConfig,
     ) -> (crate::model::BarClock, crate::model::TPOConfig) {
-        let (clock, session) = self.profile_hours(&config.session);
+        self.tpo_division_on(config, self.timeframe.unwrap_or_default())
+    }
+
+    /// Resolve TPO hours on the bars that build its profiles.
+    pub(super) fn tpo_division_on(
+        &self,
+        config: &crate::model::TPOConfig,
+        timeframe: crate::model::Timeframe,
+    ) -> (crate::model::BarClock, crate::model::TPOConfig) {
+        let (clock, session) = self.profile_hours_on(&config.session, timeframe);
         let config = crate::model::TPOConfig {
             session: session.into_owned(),
-            regular_hours: self.regular_hours_clock(),
+            regular_hours: self
+                .regular_hours_clock()
+                .map(|clock| clock.for_timeframe(timeframe)),
             ..config.clone()
         };
         (clock, config)
@@ -230,8 +252,7 @@ impl Chart {
 
     /// Profiles use the period history once it holds bars, otherwise the chart's bars.
     pub(crate) fn tpo_bars(&self, config: &crate::model::TPOConfig) -> TpoBars<'_> {
-        let (clock, config) = self.tpo_division(config);
-        let history = self.tpo_block_request(&config).and_then(|request| {
+        let history = self.tpo_block_request(config).and_then(|request| {
             self.study_data
                 .data(
                     vec![request],
@@ -240,9 +261,18 @@ impl Chart {
                     self.replay_time(),
                 )
                 .into_iter()
-                .next()
+                .find(|data| !data.bars.is_empty())
         });
+        let timeframe = history
+            .as_ref()
+            .map_or(self.timeframe.unwrap_or_default(), |data| data.timeframe);
+        let (clock, config) = self.tpo_division_on(config, timeframe);
         TpoBars::from_history(&self.state.data().bars, clock, config, history)
+    }
+
+    /// Profile caches must also rebuild after corrections inside their period history.
+    pub(crate) fn tpo_revision(&self) -> u64 {
+        self.state.revision().max(self.readout_revision)
     }
 
     /// The calendar and settings the TPO chart type draws with: its parameters at the

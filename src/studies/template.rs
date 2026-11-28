@@ -2950,6 +2950,17 @@ mod tests {
         )
         .unwrap();
         let study = saved.create().unwrap();
+        for id in ["candle_sides", "exact_opacity"] {
+            assert_eq!(
+                study
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == id)
+                    .map(|input| &input.value),
+                Some(&InputValue::Toggle(false)),
+                "older profile save: {id}"
+            );
+        }
         let mut expected_settings = saved.settings.clone();
         expected_settings.plots = (0..3)
             .map(|line| crate::studies::VolProfileSession::default().plot_style(line))

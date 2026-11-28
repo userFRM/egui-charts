@@ -1433,8 +1433,13 @@ impl Chart {
         }
         // The TPO chart type's calendar and settings, with the hours its settings choose: one
         // pair for the fit, the paint, the scale tags and the labels of cropped profiles.
-        let tpo_chart =
-            (self.chart_type == ChartType::TimePriceOpportunity).then(|| self.tpo_chart_division());
+        let tpo_chart = (self.chart_type == ChartType::TimePriceOpportunity).then(|| {
+            (
+                self.tpo_chart_division().0,
+                self.chart_type_params
+                    .tpo_config(self.instrument().and_then(|i| i.tick_size)),
+            )
+        });
         if self.main_series_visible
             && footprint.is_none()
             && self.chart_type == ChartType::TimePriceOpportunity
@@ -1457,7 +1462,7 @@ impl Chart {
                 rendering::candles::tpo::visit_profiles(
                     source.bars,
                     source.visible(start_idx..end_idx),
-                    self.state.revision(),
+                    self.tpo_revision(),
                     (config, tick),
                     &source.clock,
                     (price_rect, |i| mapping.idx_to_x(source.chart_index(i))),
@@ -1863,25 +1868,36 @@ impl Chart {
                 self.state.revision(),
                 &self.chart_type_params,
             );
-        let tpo_source = tpo_chart.as_ref().map(|(clock, config)| {
-            let history = self.tpo_block_request(config).and_then(|request| {
-                self.study_data
-                    .data(
-                        vec![request],
-                        self.symbol(),
-                        self.timeframe(),
-                        self.replay_time(),
-                    )
-                    .into_iter()
-                    .next()
-            });
-            sessions::TpoBars::from_history(
-                &self.state.data().bars,
-                clock.clone(),
-                config.clone(),
-                history,
+        let tpo_request = tpo_chart
+            .as_ref()
+            .and_then(|(_, config)| self.tpo_block_request(config));
+        let tpo_history = self
+            .study_data
+            .data(
+                tpo_request.into_iter().collect(),
+                &self.symbol,
+                self.timeframe,
+                self.replay_time(),
+            )
+            .into_iter()
+            .find(|data| !data.bars.is_empty());
+        let tpo_division = tpo_chart.as_ref().map(|(_, config)| {
+            self.tpo_division_on(
+                config,
+                tpo_history
+                    .as_ref()
+                    .map_or(self.timeframe.unwrap_or_default(), |data| data.timeframe),
             )
         });
+        let tpo_source = match tpo_division {
+            Some((clock, config)) => Some(sessions::TpoBars::from_history(
+                &self.state.data().bars,
+                clock,
+                config,
+                tpo_history,
+            )),
+            None => None,
+        };
         let tpo_index = |i| {
             tpo_source
                 .as_ref()
@@ -1899,7 +1915,11 @@ impl Chart {
             shows_elements: self.state.shows_elements(),
             range_phantoms: &range_phantoms,
             range_forming,
-            revision: self.state.revision(),
+            revision: if tpo_chart.is_some() {
+                self.tpo_revision()
+            } else {
+                self.state.revision()
+            },
             heikin_ashi: &self.heikin_ashi,
             start_idx,
             clock: &bar_clock,
@@ -2402,7 +2422,7 @@ impl Chart {
                     price_rect,
                     source.bars,
                     source.visible(start_idx..start_idx + visible_data.len()),
-                    self.state.revision(),
+                    self.tpo_revision(),
                     &price_map,
                     &source.config,
                     render_ctx.tick_size,
@@ -3024,7 +3044,7 @@ impl Chart {
                 rendering::candles::tpo::latest_level_tags(
                     source.bars,
                     source.visible(start_idx..start_idx + visible_data.len()),
-                    self.state.revision(),
+                    self.tpo_revision(),
                     (&source.config, tick),
                     &source.clock,
                     (price_rect, |i| coords.idx_to_x(source.chart_index(i))),
@@ -4125,7 +4145,7 @@ impl Chart {
             rendering::candles::tpo::visit_profiles(
                 source.bars,
                 source.visible(start_idx..end_idx),
-                self.state.revision(),
+                self.tpo_revision(),
                 (&source.config, render_ctx.tick_size),
                 &source.clock,
                 (price_rect, |i| coords.idx_to_x(source.chart_index(i))),
