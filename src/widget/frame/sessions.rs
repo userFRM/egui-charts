@@ -1,6 +1,42 @@
 use super::Chart;
 use std::borrow::Cow;
 
+/// Chart bars, or the period history read for TPO profiles on a coarser chart, with its calendar.
+pub(crate) struct TpoBars<'a> {
+    pub(crate) bars: &'a [crate::model::Bar],
+    pub(crate) clock: crate::model::BarClock,
+    pub(crate) config: crate::model::TPOConfig,
+    chart: Option<&'a [crate::model::Bar]>,
+}
+
+impl TpoBars<'_> {
+    /// Chart index of a source bar; the endpoint maps just past the chart's last bar.
+    pub(crate) fn chart_index(&self, i: usize) -> usize {
+        self.chart.map_or(i, |chart| {
+            self.bars.get(i).map_or(chart.len(), |bar| {
+                chart
+                    .partition_point(|b| b.time <= bar.time)
+                    .saturating_sub(1)
+            })
+        })
+    }
+
+    /// Source indices for the chart bars in `visible`.
+    pub(crate) fn visible(&self, visible: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let Some(chart) = self.chart else {
+            return visible;
+        };
+        let Some(start) = chart.get(visible.start).filter(|_| !visible.is_empty()) else {
+            return self.bars.len()..self.bars.len();
+        };
+        let from = self.bars.partition_point(|b| b.time < start.time);
+        let end = chart.get(visible.end).map_or(self.bars.len(), |end| {
+            self.bars.partition_point(|b| b.time < end.time)
+        });
+        from..end
+    }
+}
+
 impl Chart {
     /// The session break dividers in the chart's colour, width and pattern.
     pub(in crate::widget) fn session_break_renderer(
@@ -144,6 +180,59 @@ impl Chart {
             ..config.clone()
         };
         (clock, config)
+    }
+
+    /// The history needed when chart bars cannot fit the requested periods.
+    pub(crate) fn tpo_block_request(
+        &self,
+        config: &crate::model::TPOConfig,
+    ) -> Option<crate::studies::StudyDataRequest> {
+        let advertised = self.instrument().and_then(|i| {
+            i.supported_timeframes
+                .as_deref()
+                .or(i.native_timeframes.as_deref())
+        });
+        config
+            .block_interval(self.timeframe(), advertised)
+            .map(|timeframe| crate::studies::StudyDataRequest {
+                symbol: String::new(),
+                timeframe: Some(timeframe),
+                metric: None,
+            })
+    }
+
+    /// Profiles use the period history once it holds bars, otherwise the chart's bars.
+    pub(crate) fn tpo_bars(&self, config: &crate::model::TPOConfig) -> TpoBars<'_> {
+        let (clock, config) = self.tpo_division(config);
+        let chart = &self.state.data().bars;
+        if let Some(request) = self.tpo_block_request(&config)
+            && let Some(data) = self
+                .study_data
+                .data(
+                    vec![request],
+                    self.symbol(),
+                    self.timeframe(),
+                    self.replay_time(),
+                )
+                .into_iter()
+                .find(|data| !data.bars.is_empty())
+        {
+            let from = chart.first().map_or(data.bars.len(), |first| {
+                data.bars.partition_point(|b| b.time < first.time)
+            });
+            return TpoBars {
+                bars: &data.bars[from..],
+                clock: clock.for_timeframe(data.timeframe),
+                config,
+                chart: Some(chart),
+            };
+        }
+        TpoBars {
+            bars: chart,
+            clock,
+            config,
+            chart: None,
+        }
     }
 
     /// The calendar and settings the TPO chart type draws with: its parameters at the

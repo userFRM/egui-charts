@@ -1290,8 +1290,9 @@ pub struct ChartTypeParams {
     /// Columns: the price the columns rise above or fall below; `None` draws them up from the
     /// pane bottom.
     pub columns_base: Option<f64>,
-    /// TPO: minutes per period. Bars longer than a period draw no profiles; the chart asks for
-    /// a shorter interval.
+    /// TPO: minutes per period. On coarser charts profiles read the coarsest advertised interval
+    /// dividing the period, or the period interval without an advertised list. Until history
+    /// arrives, or without a dividing interval, the chart asks for shorter bars.
     pub tpo_period_minutes: u32,
     /// TPO: minutes from the session open included in the initial balance, 60 by default.
     pub tpo_initial_balance_minutes: u32,

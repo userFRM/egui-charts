@@ -1191,4 +1191,168 @@ mod tests {
             ]
         );
     }
+    /// Coarse charts request dividing history and use it for both study and chart profiles.
+    #[cfg(feature = "studies")]
+    #[test]
+    fn coarser_charts_build_tpo_profiles_from_period_history() {
+        use crate::model::{BarClock, TPOConfig, to_tpo_profiles};
+        use crate::studies::{Indicator, InputValue, TimePriceOpportunity};
+        let bars = |minutes: i64, count| {
+            (0..count)
+                .map(|i| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::minutes(i * minutes),
+                        100.0,
+                        100.0,
+                        100.0,
+                        100.0,
+                        1.0,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+        for (case, chart_type, regular, days, instrument, period, wanted, lengths) in [
+            (
+                "chart",
+                true,
+                false,
+                1,
+                Instrument::new("X"),
+                30,
+                Some(Timeframe::Min30),
+                vec![48, 48],
+            ),
+            (
+                "regular study",
+                false,
+                true,
+                1,
+                Instrument::new("X").with_session(Session::new([SessionWindow::new(
+                    [
+                        Weekday::Mon,
+                        Weekday::Tue,
+                        Weekday::Wed,
+                        Weekday::Thu,
+                        Weekday::Fri,
+                        Weekday::Sat,
+                        Weekday::Sun,
+                    ],
+                    at(9),
+                    at(11),
+                )])),
+                30,
+                Some(Timeframe::Min30),
+                vec![4, 4],
+            ),
+            (
+                "two days",
+                false,
+                false,
+                2,
+                Instrument::new("X"),
+                30,
+                Some(Timeframe::Min30),
+                vec![96],
+            ),
+            (
+                "native minutes",
+                true,
+                false,
+                1,
+                Instrument::new("X").with_native_timeframes([Timeframe::Min1, Timeframe::Day1]),
+                30,
+                Some(Timeframe::Min1),
+                vec![48, 48],
+            ),
+            (
+                "no dividing interval",
+                true,
+                false,
+                1,
+                Instrument::new("X").with_supported_timeframes([Timeframe::Min30]),
+                45,
+                None,
+                vec![],
+            ),
+        ] {
+            let mut chart = Chart::new(BarData::from_bars(bars(60, 48)));
+            chart.set_timeframe(Timeframe::Hour1);
+            chart.set_instrument(Some(instrument));
+            let mut study = TimePriceOpportunity::new(period);
+            study
+                .set_input("profile_periods", InputValue::Length(days))
+                .unwrap();
+            if regular {
+                study.set_input("hours", InputValue::Choice(1)).unwrap();
+            }
+            let config = if chart_type {
+                chart.set_chart_type(ChartType::TimePriceOpportunity);
+                let params = crate::model::ChartTypeParams {
+                    tpo_period_minutes: period,
+                    ..Default::default()
+                };
+                let config = params.tpo_config(Some(1.0));
+                chart.set_chart_type_params(params);
+                config
+            } else {
+                let config = study.tpo().unwrap().clone();
+                chart.add_indicator(Box::new(study));
+                config
+            };
+            let requests = chart.study_data_requests();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|r| r.timeframe.unwrap())
+                    .collect::<Vec<_>>(),
+                wanted.into_iter().collect::<Vec<_>>(),
+                "{case}"
+            );
+            if let Some(request) = requests.into_iter().next() {
+                let minutes = request.timeframe.unwrap().duration_ms() / 60_000;
+                chart.set_study_data(request, bars(minutes, 2880 / minutes), None);
+                let source = chart.tpo_bars(&config);
+                assert_eq!(
+                    source.visible(1..2),
+                    (60 / minutes) as usize..(120 / minutes) as usize
+                );
+                assert_eq!(source.chart_index((90 / minutes) as usize), 1);
+                let profiles = to_tpo_profiles(source.bars, &source.config, &source.clock);
+                assert_eq!(
+                    profiles.iter().map(|p| p.letters.len()).collect::<Vec<_>>(),
+                    lengths,
+                    "{case}"
+                );
+                for profile in profiles {
+                    let letters: String = profile
+                        .letters
+                        .iter()
+                        .filter(|l| l.period_idx < 2)
+                        .map(|l| l.letter)
+                        .collect();
+                    assert_eq!(letters, if days == 2 { "ABAB" } else { "AB" }, "{case}");
+                }
+            } else {
+                assert!(
+                    to_tpo_profiles(
+                        chart.bars(crate::widget::SeriesId::MAIN),
+                        &config,
+                        &BarClock::new(Timeframe::Hour1)
+                    )
+                    .is_empty()
+                );
+            }
+        }
+        let config = TPOConfig::default();
+        assert_eq!(config.block_interval(Some(Timeframe::Min30), None), None);
+        assert_eq!(
+            config.block_interval(Some(Timeframe::Ticks(std::num::NonZeroU64::MIN)), None),
+            None
+        );
+        assert_eq!(
+            config.block_interval(Some(Timeframe::Hour1), Some(&[])),
+            None
+        );
+    }
 }

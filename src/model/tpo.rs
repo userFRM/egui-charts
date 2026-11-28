@@ -752,6 +752,42 @@ impl TPOConfig {
         )
     }
 
+    /// The coarsest advertised interval dividing the periods on a coarser time chart, or
+    /// the period's own interval when no interval list is advertised.
+    #[cfg(feature = "widget")]
+    pub(crate) fn block_interval(
+        &self,
+        chart: Option<crate::model::Timeframe>,
+        advertised: Option<&[crate::model::Timeframe]>,
+    ) -> Option<crate::model::Timeframe> {
+        use crate::model::Timeframe;
+        let chart = chart?;
+        if chart.is_trade_based() || self.fits_periods(Some(chart)) {
+            return None;
+        }
+        let period = self.period_length().duration_ms();
+        match advertised {
+            Some(list) => list
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, t)| {
+                    !t.is_trade_based()
+                        && t.duration_ms() > 0
+                        && t.duration_ms() <= period
+                        && period % t.duration_ms() == 0
+                })
+                .min_by_key(|(i, t)| (std::cmp::Reverse(t.duration_ms()), *i))
+                .map(|(_, t)| t),
+            None => Some(
+                Timeframe::all()
+                    .into_iter()
+                    .find(|t| t.duration_ms() == period)
+                    .unwrap_or_else(|| self.period_length()),
+            ),
+        }
+    }
+
     /// Whether bars fit the periods, counting each in the period it opens in. Trade-based
     /// intervals, which have no length, and an unknown interval fit.
     pub(crate) fn fits_periods(&self, interval: Option<crate::model::Timeframe>) -> bool {
@@ -1259,7 +1295,9 @@ pub(crate) fn profile_parts(
 ///
 /// Bars longer than `config.period_minutes`, such as hourly bars under 30-minute periods,
 /// give no profiles: they cannot be divided into the selected periods. The chart reports the
-/// shorter interval it needs in place of the profiles. Trade-based bars fit any period.
+/// shorter interval it needs until a history of bars that divide the periods arrives. It reads
+/// the coarsest dividing advertised interval, or the period interval without an advertised list.
+/// Profiles cover only the sessions held in that history. Trade-based bars fit any period.
 ///
 /// # Arguments
 /// * `bars` - Source OHLCV bars

@@ -281,19 +281,28 @@ impl Chart {
         let (start, end) = self.state.visible_range();
         let chart_type = (self.chart_type == ChartType::TimePriceOpportunity
             && self.main_series_visible)
-            .then(|| (self.tpo_chart_division(), None));
+            .then(|| {
+                (
+                    self.tpo_bars(
+                        &self
+                            .chart_type_params
+                            .tpo_config(self.instrument().and_then(|i| i.tick_size)),
+                    ),
+                    None,
+                )
+            });
         let tpo_studies = self
             .indicators()
             .filter(|(_, study)| self.shows_study(*study) && !self.chart_type.is_time_independent())
-            .filter_map(|(_, study)| Some((self.tpo_division(study.tpo()?), Some(study.name()))));
+            .filter_map(|(_, study)| Some((self.tpo_bars(study.tpo()?), Some(study.name()))));
         let mut tpo: Vec<(AlertSource, AlertSourceName)> = Vec::new();
-        for ((clock, config), study) in chart_type.into_iter().chain(tpo_studies) {
+        for (source, study) in chart_type.into_iter().chain(tpo_studies) {
             let levels = crate::chart::rendering::candles::tpo::open_levels(
-                &self.state.data().bars,
-                start..end,
+                source.bars,
+                source.visible(start..end),
                 self.state.revision(),
-                (&config, self.instrument().and_then(|i| i.tick_size)),
-                &clock,
+                (&source.config, self.instrument().and_then(|i| i.tick_size)),
+                &source.clock,
             );
             for (profile, level, price, text) in levels {
                 let source = AlertSource::TPOLevel(TPOLevelSource::new(profile, level, price));

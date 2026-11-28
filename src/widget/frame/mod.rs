@@ -1439,7 +1439,7 @@ impl Chart {
             && footprint.is_none()
             && self.chart_type == ChartType::TimePriceOpportunity
             && !self.state.price_scale().is_manual()
-            && let Some((clock, config)) = &tpo_chart
+            && let Some((_, config)) = &tpo_chart
         {
             let tick = self
                 .instrument()
@@ -1453,13 +1453,14 @@ impl Chart {
                 let (mut low, mut high) = fitted;
                 let (mut traded_low, mut traded_high) = data_range;
                 let mapping = self.get_chart_mapping().with_rect(price_rect);
+                let source = self.tpo_bars(config);
                 rendering::candles::tpo::visit_profiles(
-                    &self.state.data().bars,
-                    start_idx..end_idx,
+                    source.bars,
+                    source.visible(start_idx..end_idx),
                     self.state.revision(),
                     (config, tick),
-                    clock,
-                    (price_rect, |i| mapping.idx_to_x(i)),
+                    &source.clock,
+                    (price_rect, |i| mapping.idx_to_x(source.chart_index(i))),
                     |profile, _, anchor, _, _, _| {
                         if anchor >= price_rect.right() {
                             return;
@@ -1862,6 +1863,12 @@ impl Chart {
                 self.state.revision(),
                 &self.chart_type_params,
             );
+        let tpo_source = tpo_chart.as_ref().map(|(_, config)| self.tpo_bars(config));
+        let tpo_index = |i| {
+            tpo_source
+                .as_ref()
+                .map_or(i, |source| source.chart_index(i))
+        };
         let render_ctx = rendering::CandleDataContext {
             price_ctx: &clipped_price_ctx,
             volume_ctx: &clipped_volume_ctx,
@@ -1878,7 +1885,14 @@ impl Chart {
             heikin_ashi: &self.heikin_ashi,
             start_idx,
             clock: &bar_clock,
-            tpo: tpo_chart.as_ref().map(|(_, config)| config),
+            tpo: tpo_source.as_ref().map(|source| &source.config),
+            tpo_bars: tpo_source.as_ref().map(|source| {
+                (
+                    source.bars,
+                    &source.clock,
+                    &tpo_index as &dyn Fn(usize) -> usize,
+                )
+            }),
             tick_size: self
                 .instrument()
                 .and_then(|instrument| instrument.tick_size),
@@ -2364,18 +2378,18 @@ impl Chart {
                 .tpo()
                 .filter(|_| !self.chart_type.is_time_independent())
             {
-                let (clock, config) = self.tpo_division(config);
+                let source = self.tpo_bars(config);
                 rendering::candles::tpo::render_live_tpo(
                     &clipped_painter,
                     price_rect,
-                    &self.state.data().bars,
-                    start_idx..start_idx + visible_data.len(),
+                    source.bars,
+                    source.visible(start_idx..start_idx + visible_data.len()),
                     self.state.revision(),
                     &price_map,
-                    &config,
+                    &source.config,
                     render_ctx.tick_size,
-                    &clock,
-                    idx_to_coord,
+                    &source.clock,
+                    |i, min_x| idx_to_coord(source.chart_index(i), min_x),
                     chart_rect.min.x,
                     colors.bullish,
                     colors.bearish,
@@ -2987,14 +3001,15 @@ impl Chart {
             && let Some((_, config)) = &tpo_chart
         {
             let tick = render_ctx.tick_size;
+            let source = self.tpo_bars(config);
             pending_values.extend(
                 rendering::candles::tpo::latest_level_tags(
-                    &self.state.data().bars,
-                    start_idx..start_idx + visible_data.len(),
+                    source.bars,
+                    source.visible(start_idx..start_idx + visible_data.len()),
                     self.state.revision(),
-                    (config, tick),
-                    &bar_clock,
-                    (price_rect, |i| coords.idx_to_x(i)),
+                    (&source.config, tick),
+                    &source.clock,
+                    (price_rect, |i| coords.idx_to_x(source.chart_index(i))),
                     (&ui.active_theme().chart, colors.bullish, colors.bearish),
                 )
                 .into_iter()
@@ -4088,13 +4103,14 @@ impl Chart {
             && self.state.price_scale().is_manual()
             && let Some((_, config)) = &tpo_chart
         {
+            let source = self.tpo_bars(config);
             rendering::candles::tpo::visit_profiles(
-                &self.state.data().bars,
-                start_idx..end_idx,
+                source.bars,
+                source.visible(start_idx..end_idx),
                 self.state.revision(),
-                (config, render_ctx.tick_size),
-                &bar_clock,
-                (price_rect, |i| coords.idx_to_x(i)),
+                (&source.config, render_ctx.tick_size),
+                &source.clock,
+                (price_rect, |i| coords.idx_to_x(source.chart_index(i))),
                 |profile, config, anchor, column, _, _| {
                     let cropped = [
                         profile.row_span(profile.profile_low).0,

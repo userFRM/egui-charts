@@ -1181,6 +1181,7 @@ pub(crate) fn profile_at(
     instrument_tick: Option<f64>,
     clock: &BarClock,
     mapping: &crate::chart::coords::ChartMapping,
+    chart_index: impl Fn(usize) -> usize,
     pos: Pos2,
 ) -> Option<(
     chrono::DateTime<chrono::Utc>,
@@ -1207,7 +1208,7 @@ pub(crate) fn profile_at(
         mapping.rect,
         &config,
         &sessions,
-        |i| mapping.idx_to_x(i),
+        |i| mapping.idx_to_x(chart_index(i)),
         |profile, anchor, column, _, label_room| {
             let column = column.min(profile_row_height(profile, &mapping.price));
             let price = mapping.y_to_price(pos.y);

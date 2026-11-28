@@ -45,6 +45,13 @@ pub struct CandleDataContext<'a> {
     /// The TPO chart type's settings with their hours resolved for the chart's instrument.
     /// `None` builds them from the parameters, on the hours of `clock`.
     pub tpo: Option<&'a crate::model::TPOConfig>,
+    /// Period history, its calendar and source-to-chart index mapping on a coarser TPO chart.
+    /// `None` builds profiles from `full_data`.
+    pub tpo_bars: Option<(
+        &'a [Bar],
+        &'a crate::model::BarClock,
+        &'a dyn Fn(usize) -> usize,
+    )>,
     /// The instrument's minimum price increment, if known.
     pub tick_size: Option<f64>,
     /// Host formatting of the price labels a chart type prints beside its bars.

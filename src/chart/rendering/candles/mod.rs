@@ -480,17 +480,35 @@ pub fn render_chart_type(
                     &built
                 }
             };
+            let (bars, clock, index) = ctx.tpo_bars.unwrap_or((ctx.full_data, ctx.clock, &|i| i));
+            let visible = if ctx.tpo_bars.is_some() {
+                let from = ctx
+                    .full_data
+                    .get(ctx.start_idx)
+                    .map_or(bars.len(), |first| {
+                        bars.partition_point(|b| b.time < first.time)
+                    });
+                let end = ctx
+                    .full_data
+                    .get(ctx.start_idx + ctx.visible_data.len())
+                    .map_or(bars.len(), |last| {
+                        bars.partition_point(|b| b.time < last.time)
+                    });
+                from..end
+            } else {
+                ctx.start_idx..ctx.start_idx + ctx.visible_data.len()
+            };
             tpo::render_live_tpo(
                 painter,
                 price_rect,
-                ctx.full_data,
-                ctx.start_idx..ctx.start_idx + ctx.visible_data.len(),
+                bars,
+                visible,
                 ctx.revision,
                 ctx.price_scale,
                 tpo_config,
                 ctx.tick_size,
-                ctx.clock,
-                &idx_to_coord,
+                clock,
+                |i, min_x| idx_to_coord(index(i), min_x),
                 params.chart_rect_min_x(),
                 params.bullish_color(),
                 params.bearish_color(),

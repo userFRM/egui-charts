@@ -262,6 +262,25 @@ impl StudyDataCache {
 }
 
 impl Chart {
+    /// Period histories shared by the visible TPO chart type and studies.
+    fn tpo_block_requests(&self) -> Vec<StudyDataRequest> {
+        let chart = (self.chart_type == crate::model::ChartType::TimePriceOpportunity).then(|| {
+            self.chart_type_params
+                .tpo_config(self.instrument().and_then(|i| i.tick_size))
+        });
+        chart
+            .iter()
+            .chain(
+                self.indicators()
+                    .filter(|(_, study)| {
+                        self.shows_study(*study) && !self.chart_type.is_time_independent()
+                    })
+                    .filter_map(|(_, study)| study.tpo()),
+            )
+            .filter_map(|config| self.tpo_block_request(config))
+            .collect()
+    }
+
     /// Histories required by feed-backed series, study inputs, profile drawings and the open
     /// interest rows of the footprint statistics, with chart defaults resolved. Hosts without a connected feed supply these through [`Self::set_study_data`]. A connected
     /// feed receives resolve, history and subscription calls automatically on the next frame.
@@ -278,6 +297,12 @@ impl Chart {
         #[cfg(feature = "drawings")]
         for (request, _) in self.profile_histories(&self.drawings) {
             let request = resolved(&request, self.symbol(), self.timeframe());
+            if !requests.contains(&request) {
+                requests.push(request);
+            }
+        }
+        for declared in self.tpo_block_requests() {
+            let request = resolved(&declared, self.symbol(), self.timeframe());
             if !requests.contains(&request) {
                 requests.push(request);
             }
@@ -420,6 +445,13 @@ impl Chart {
             match reaches.iter_mut().find(|(known, _)| *known == request) {
                 Some((_, reach)) => *reach = (*reach).min(start),
                 None => reaches.push((request, start)),
+            }
+        }
+        for declared in self.tpo_block_requests() {
+            let request = resolved(&declared, self.symbol(), self.timeframe());
+            match reaches.iter_mut().find(|(known, _)| *known == request) {
+                Some((_, reach)) => *reach = (*reach).min(first),
+                None => reaches.push((request, first)),
             }
         }
         if self.footprint_open_interest {

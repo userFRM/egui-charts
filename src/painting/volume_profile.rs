@@ -319,15 +319,11 @@ pub(crate) fn paint_profile(
         let rgba = |c: [u8; 4]| {
             let alpha = if drawing && !in_value_area {
                 (u16::from(c[3]) * 2 / 3) as u8
-            } else if drawing || options {
+            } else if drawing || options || config.exact_row_opacity {
                 c[3]
             } else {
-                // Studies can sit above price bars, also with opaque colours from saved styles.
-                if config.exact_row_opacity {
-                    c[3]
-                } else {
-                    c[3].min(STUDY_ROW_ALPHA)
-                }
+                // Studies above price bars retain the saved-colour readability cap.
+                c[3].min(STUDY_ROW_ALPHA)
             };
             Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha)
         };
