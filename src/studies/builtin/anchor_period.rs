@@ -2,7 +2,7 @@
 
 use super::vwap::trading_day;
 use crate::model::{Bar, Instrument, SessionWindow, TimezoneId};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveTime, Offset, TimeZone};
 
 /// A calendar period of trading days.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +103,19 @@ impl ExchangeDays {
         data.iter().map(|bar| self.day(bar, daily)).collect()
     }
 
+    /// Whether `bar` opens at 00:00 in its exchange time zone, independently of its date label.
+    pub(super) fn opens_at_midnight(&self, bar: &Bar) -> bool {
+        let zone = self
+            .0
+            .as_ref()
+            .map_or_else(TimezoneId::utc, |(zone, _)| zone.clone());
+        let utc = bar.time.naive_utc();
+        let local = utc
+            .checked_add_offset(zone.offset_from_utc_datetime(&utc).fix())
+            .unwrap_or(utc);
+        local.time() == NaiveTime::MIN
+    }
+
     /// Trading day with the caller's already established daily/intraday classification.
     pub(super) fn day(&self, bar: &Bar, daily: bool) -> NaiveDate {
         if daily {
@@ -139,6 +152,27 @@ mod tests {
         let bars =
             |times: [&str; 2]| times.map(|t| Bar::new(t.parse().unwrap(), 1.0, 1.0, 1.0, 1.0, 1.0));
         let date = |d: &str| d.parse::<NaiveDate>().unwrap();
+        for (instrument, bar, expected) in [
+            (
+                Some(&new_york),
+                bars(["2024-01-02T05:00:00Z"; 2])[0].clone(),
+                true,
+            ),
+            (
+                Some(&chicago),
+                bars(["2026-03-02T23:00:00Z"; 2])[0].clone(),
+                false,
+            ),
+            (
+                Some(&new_york),
+                bars(["2024-01-02T00:00:00Z"; 2])[0].clone(),
+                false,
+            ),
+        ] {
+            let mut days = ExchangeDays::default();
+            days.set(instrument);
+            assert_eq!(days.opens_at_midnight(&bar), expected);
+        }
         // 15:00 and 17:00 in Chicago on Monday 2 March 2026; daily bars at 00:00 UTC.
         let intraday = bars(["2026-03-02T21:00:00Z", "2026-03-02T23:00:00Z"]);
         let daily = bars(["2024-01-04T00:00:00Z", "2024-01-05T00:00:00Z"]);
