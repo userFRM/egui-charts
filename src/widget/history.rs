@@ -18,7 +18,7 @@ pub(super) struct ChartHistory {
     redo: Vec<Action>,
     pending: Option<Pending>,
     /// The way back from a settings preview, held outside both stacks.
-    preview: Option<Action>,
+    preview: Option<Box<Action>>,
     view_restore: Option<ViewRestore>,
     /// Expires when the press on a divider or its drag ends, or its layout is dropped.
     pub(super) resizing: std::sync::Weak<()>,
@@ -821,7 +821,7 @@ impl Chart {
         let edits = (self.history.edits, self.history.drawing_edits);
         let result = self.user_action(edit);
         // A settings edit keeps the symbol, so it records one step at most.
-        self.history.preview = self.history.undo.pop();
+        self.history.preview = self.history.undo.pop().map(Box::new);
         debug_assert!(self.history.undo.is_empty());
         self.history.undo = undo;
         self.history.redo = redo;
