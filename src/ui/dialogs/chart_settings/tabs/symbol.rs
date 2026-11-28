@@ -993,7 +993,9 @@ mod tests {
                     );
                     assert_eq!(
                         styles.candles.color_by_previous_close,
-                        accept && kind == ChartType::Candles
+                        accept
+                            && kind == ChartType::Candles
+                            && label == "Color bars based on previous close"
                     );
                     assert_eq!(
                         chart.chart_type_params().styles.heikin.real_price_only,
