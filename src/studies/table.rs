@@ -662,13 +662,10 @@ mod tests {
                     Rect::from_min_max(pos2(left, top), pos2(right, bottom)),
                     "{position:?}"
                 );
-                let last = shapes
-                    .iter()
-                    .filter_map(|shape| match shape {
-                        Shape::Rect(cell) if cell.fill == Color32::GOLD => Some(cell.rect),
-                        _ => None,
-                    })
-                    .last();
+                let last = shapes.iter().rev().find_map(|shape| match shape {
+                    Shape::Rect(cell) if cell.fill == Color32::GOLD => Some(cell.rect),
+                    _ => None,
+                });
                 let last = last.expect("last cell painted");
                 assert!(
                     (last.max - bounds.max).length() < 0.5,

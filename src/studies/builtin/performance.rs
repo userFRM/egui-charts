@@ -610,7 +610,9 @@ impl Indicator for Performance {
                         self.before_last_history = self.history.len();
                     }
                     let date = bar.time.date_naive();
-                    state.intraday |= state.previous_date == Some(date);
+                    state.intraday |= self.timeframe.is_some_and(|timeframe| {
+                        timeframe.duration_ms() < Timeframe::Day1.duration_ms()
+                    }) || state.previous_date == Some(date);
                     state.previous_date = Some(date);
                     if !bar.close.is_finite() {
                         return IndicatorValue::None;
@@ -927,6 +929,33 @@ mod tests {
                 .unwrap();
             study.calculate(&bars[..end]);
             assert_eq!(study.table().unwrap().cell_tooltips[0], dates);
+        }
+        // A known intraday interval keeps the exchange clock even with one bar per UTC date.
+        let mut study = Performance::new();
+        study.set_timeframe(crate::model::Timeframe::Min1);
+        study.set_instrument(Some(
+            &crate::model::Instrument::new("CLOCK")
+                .with_time_zone(crate::model::TimezoneId::fixed_offset(19_800).unwrap()),
+        ));
+        study
+            .set_input("symbols", InputValue::Text(String::new()))
+            .unwrap();
+        study
+            .set_input("periods", InputValue::Text("YTD".into()))
+            .unwrap();
+        let bars = [
+            (2024, 12, 30, 100.0),
+            (2024, 12, 31, 110.0),
+            (2025, 1, 1, 121.0),
+        ]
+        .map(|(y, m, d, close)| {
+            let time = Utc.with_ymd_and_hms(y, m, d, 18, 30, 0).unwrap();
+            Bar::new(time, close, close, close, close, 1.0)
+        });
+        for (end, change) in [(2, 0.0), (3, 10.0)] {
+            study.calculate(&bars[..end]);
+            assert_eq!(study.values().value(4, end - 1), Some(change));
+            assert_eq!(study.table().unwrap().cell_tooltips[0][1], "01 Jan 2025");
         }
     }
 
