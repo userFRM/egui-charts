@@ -1445,8 +1445,8 @@ impl ChartLayout {
         }
     }
 
-    /// The chart slot shown alone in place of the preset, by Alt+Enter in a grid or
-    /// [`Self::set_maximized`]; `None` while the preset shows.
+    /// The chart slot shown alone in place of the preset, by Alt+Enter, an Alt (Option) plot
+    /// click in a grid with drawing support, or [`Self::set_maximized`]; `None` while the preset shows.
     pub fn maximized(&self) -> Option<usize> {
         self.maximized
     }
@@ -1463,6 +1463,18 @@ impl ChartLayout {
             Some(_) => {}
             None => self.maximized = None,
         }
+    }
+
+    /// Shows slot `index` alone or restores the preset when it already shows that slot alone,
+    /// and makes it the active chart.
+    fn toggle_maximized(&mut self, ctx: &egui::Context, index: usize) {
+        self.maximized = if self.maximized == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        self.set_active(index);
+        ctx.request_repaint();
     }
 
     /// Moves the sync memberships, detached state and drawing links of two slots with their
@@ -2100,7 +2112,9 @@ impl ChartLayout {
     /// With more than one chart, Tab and Shift+Tab activate and focus the next and previous chart
     /// in slot order, skipping detached ones and wrapping at the ends; while a chart is maximized,
     /// that chart is shown maximized instead. Alt+Enter in a grid shows the active chart alone and
-    /// restores the preset. These keys stay with the layout even when the host drains
+    /// restores the preset. With drawing support, an Alt (Option) click without movement on a
+    /// grid chart's plot does the same for that chart, while an Alt drag still marks it.
+    /// These keys stay with the layout even when the host drains
     /// [`Chart::take_shortcut_requests`] first; with one chart they reach the host.
     /// Its header and corner menu offer independent symbol and interval groups; the corner menu
     /// also offers detachment and the synchronization group. The active border is painted
@@ -2332,6 +2346,7 @@ impl ChartLayout {
             })
             .collect();
         let mut rendered = [false; MAX_CHARTS];
+        let mut alt_click = None;
         for index in 0..count {
             if self.mode == ChartLayoutMode::Tabs
                 && !self.tab_shown(index, count)
@@ -2418,9 +2433,14 @@ impl ChartLayout {
                     let link_controls =
                         total > 1 && rect.right() - plot_left >= LINK_CONTROLS_MIN_WIDTH;
                     charts[index].layout_link_controls = link_controls;
+                    charts[index].layout_alt_click =
+                        (self.mode != ChartLayoutMode::Tabs && count > 1).then_some(false);
                     let response = render(ui, index, charts[index]);
                     rendered[index] = true;
                     charts[index].layout_link_controls = false;
+                    if charts[index].layout_alt_click.take() == Some(true) {
+                        alt_click = Some(index);
+                    }
                     charts[index].layout_inactive = false;
                     // Reselecting a focused canvas must keep its arrow-key filter.
                     if focus && !response.has_focus() {
@@ -2564,15 +2584,13 @@ impl ChartLayout {
                     *request != ShortcutRequest::Action(KeyboardAction::MaximizeChart)
                 });
                 if requests.len() != before {
-                    self.maximized = if self.maximized == Some(index) {
-                        None
-                    } else {
-                        Some(index)
-                    };
-                    self.set_active(index);
-                    ui.ctx().request_repaint();
+                    self.toggle_maximized(ui.ctx(), index);
                 }
             }
+        }
+        // Unlike queued keys, a click is not repeated after a discarded pass.
+        if let Some(index) = alt_click {
+            self.toggle_maximized(ui.ctx(), index);
         }
         // Tab from a chart that dispatched while drawn; a lone chart leaves it to the host.
         if count > 1 {
@@ -5736,6 +5754,119 @@ mod tests {
                 "{row}: supplied chart {supplied:?}"
             );
         }
+    }
+
+    /// An Alt click toggles a grid tile without leaving a dot; a drag, a single chart,
+    /// tabs and a plain Demonstration click keep their marks.
+    #[test]
+    #[cfg(feature = "drawings")]
+    fn alt_click_toggles_a_tile_and_alt_drag_marks() {
+        use crate::config::CrosshairStyle;
+        use egui::Modifiers;
+        let mut failures = Vec::new();
+        for (mode, maximized, slot, drag, demonstration, expected, dot) in [
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Some(1),
+                false,
+            ),
+            (ChartLayoutMode::Four, true, 1, false, false, None, false),
+            (ChartLayoutMode::Four, false, 2, true, false, None, true),
+            (ChartLayoutMode::Single, false, 0, false, false, None, true),
+            (ChartLayoutMode::Tabs, false, 0, false, false, None, true),
+            (ChartLayoutMode::Four, false, 3, false, true, None, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut layout = ChartLayout {
+                mode,
+                ..Default::default()
+            };
+            let mut charts = [chart(60), chart(60), chart(60), chart(60)];
+            if demonstration {
+                charts[slot].chart_options.crosshair.style = CrosshairStyle::Demonstration;
+            }
+            let modifiers = if demonstration {
+                Modifiers::NONE
+            } else {
+                Modifiers::ALT
+            };
+            let mut time = 0.0;
+            let mut frame =
+                |layout: &mut ChartLayout, charts: &mut [Chart; 4], mut events: Vec<Event>| {
+                    time += 0.1;
+                    events.insert(0, Event::ModifiersChanged(modifiers));
+                    let output = ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                            time: Some(time),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            layout.show(ui, &mut charts.each_mut());
+                        },
+                    );
+                    let shapes = output.shapes.clone();
+                    output.drop_without_applying_deltas();
+                    shapes
+                };
+            for _ in 0..3 {
+                frame(&mut layout, &mut charts, vec![]);
+            }
+            let tile = charts[slot].get_rendered_price_rect();
+            if maximized {
+                layout.set_maximized(Some(slot));
+                for _ in 0..2 {
+                    frame(&mut layout, &mut charts, vec![]);
+                }
+            }
+            let p = charts[slot].get_rendered_price_rect().center();
+            let end = if drag { p + vec2(40.0, 0.0) } else { p };
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            frame(&mut layout, &mut charts, vec![Event::PointerMoved(p)]);
+            frame(&mut layout, &mut charts, vec![button(p, true)]);
+            if drag {
+                frame(&mut layout, &mut charts, vec![Event::PointerMoved(end)]);
+            }
+            frame(&mut layout, &mut charts, vec![button(end, false)]);
+            let shapes = frame(&mut layout, &mut charts, vec![]);
+            frame(&mut layout, &mut charts, vec![]);
+            let row = format!(
+                "{mode:?}, maximized={maximized}, drag={drag}, demonstration={demonstration}"
+            );
+            if (layout.maximized(), layout.active()) != (expected, slot) {
+                failures.push(format!(
+                    "{row}: {:?}, expected {:?}",
+                    (layout.maximized(), layout.active()),
+                    (expected, slot)
+                ));
+                continue;
+            }
+            assert_eq!(
+                shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Circle(c) if c.radius == 5.0 && c.center == p)),
+                dot,
+                "{row}: mark"
+            );
+            if expected.is_some() {
+                assert!(
+                    charts[slot].get_rendered_price_rect().width() > tile.width() * 1.8,
+                    "{row}"
+                );
+            } else if maximized {
+                assert_eq!(charts[slot].get_rendered_price_rect(), tile, "{row}");
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Alt+Enter shows the focused tile alone and a second press brings the preset back with the

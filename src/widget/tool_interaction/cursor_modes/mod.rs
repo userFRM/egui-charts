@@ -40,6 +40,8 @@ pub struct CursorModeState {
     hold: bool,
     /// The primary gesture in progress marks the chart.
     marking: bool,
+    /// The marking gesture began with Alt (Option) held, rather than under Demonstration alone.
+    alt: bool,
     /// The plot column of every pane, where the last press was checked and the trail is
     /// painted.
     plot: Option<egui::Rect>,
@@ -121,7 +123,8 @@ impl CursorModeState {
     /// press decides for the whole gesture: one that `response`, the plots of every pane, receives
     /// on `plot`, the plot column of every pane, marks when `free` and either `trail` (the
     /// Demonstration cursor) or Alt (Option) is held without Ctrl or Command. `plot` is
-    /// kept for painting the trail.
+    /// kept for painting the trail. A click without movement that an Alt press began is reported
+    /// by [`Self::alt_clicked`].
     pub(crate) fn marks(
         &mut self,
         ui: &egui::Ui,
@@ -144,8 +147,10 @@ impl CursorModeState {
                 && (trail || alt)
                 && (response.is_pointer_button_down_on() || response.clicked())
                 && origin.is_some_and(|pos| plot.contains(pos));
+            self.alt = self.marking && alt;
         } else if !held {
             self.marking = false;
+            self.alt = false;
         }
         self.marking
     }
@@ -153,6 +158,12 @@ impl CursorModeState {
     /// Whether the primary gesture that [`Self::marks`] last decided on marks the chart.
     pub(crate) fn marking(&self) -> bool {
         self.marking
+    }
+
+    /// Whether `response`, the response [`Self::marks`] decided on, ends an Alt (Option)
+    /// marking gesture with a click. A grid layout uses it to maximize or restore the chart.
+    pub(crate) fn alt_clicked(&self, response: &egui::Response) -> bool {
+        self.marking && self.alt && response.clicked()
     }
 
     /// `response` as the drawings see it: while the primary gesture marks the chart, the hover
