@@ -1350,6 +1350,89 @@ mod tests {
         }
     }
 
+    /// The demo carries layout Alt clicks and pane title selection through its chart host.
+    #[test]
+    fn alt_click_maximizes_a_chart_and_a_pane_title_selects() {
+        use eframe::App;
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_charts::widget::ChartElementId;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.live.set_paused(true);
+        let rsi = app
+            .chart
+            .add_indicator(Box::new(egui_charts::studies::RSI::new(14)));
+        app.ensure_chart_slots(ChartLayoutMode::TwoHorizontal);
+        app.extra_charts[0].live.set_paused(true);
+        settle(&mut app, &ctx);
+        let mut time = ctx.input(|i| i.time);
+        let mut frame = |app: &mut DemoApp, mut events: Vec<Event>, modifiers| {
+            time += 0.1;
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            )
+            .drop_without_applying_deltas();
+        };
+        let mut click = |app: &mut DemoApp, pos, modifiers| {
+            frame(app, vec![Event::PointerMoved(pos)], modifiers);
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    }],
+                    modifiers,
+                );
+            }
+            for _ in 0..2 {
+                frame(app, vec![], modifiers);
+            }
+        };
+        let pane = app.chart.get_rendered_indicator_panes()[0].clone();
+        click(
+            &mut app,
+            pane.chart_rect.min + egui::vec2(10.0, 12.0),
+            Modifiers::NONE,
+        );
+        let selected = app.chart.selected_element();
+        let height = app.chart.get_rendered_indicator_panes()[0]
+            .panel_rect
+            .height();
+        let other = usize::from(app.layout_slot == 0);
+        let pos = app.extra_charts[0].chart.get_rendered_price_rect().center();
+        click(&mut app, pos, Modifiers::ALT);
+        let maximized = app.layout.maximized();
+        // The demo exchanges its active chart with the clicked slot.
+        let pos = app.chart.get_rendered_price_rect().center();
+        click(&mut app, pos, Modifiers::ALT);
+        assert_eq!(
+            (selected, height, maximized, app.layout.maximized()),
+            (
+                Some(ChartElementId::Indicator(rsi)),
+                pane.panel_rect.height(),
+                Some(other),
+                None
+            )
+        );
+    }
+
     #[test]
     fn keyboard_cycles_charts_and_layout_switches_keep_history_closed() {
         use super::super::TopToolbarAction;

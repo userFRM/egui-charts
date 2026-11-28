@@ -791,6 +791,11 @@ impl Chart {
                     .filter(|pos| marking && hover_rect.contains(*pos)),
                 marking && ui.input(|input| input.pointer.primary_down()),
             );
+            // The layout changes this chart's rect, so its Alt click must leave no mark there.
+            if self.layout_alt_click.is_some() && self.cursor_modes.alt_clicked(&mark_response) {
+                self.layout_alt_click = Some(true);
+                self.cursor_modes.move_pointer(None);
+            }
         }
         // The gestures that own the pointer wherever they began.
         #[cfg(feature = "drawings")]
