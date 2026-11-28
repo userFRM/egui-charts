@@ -507,36 +507,38 @@ impl IndicatorRenderer {
             .min(coords.x_to_idx(context.rect.left()).saturating_sub(1));
         let display_end = coords.x_to_idx(context.rect.right()).saturating_add(2);
         let visible = crate::chart::rendering::volume_profile::profile_range(coords);
-        for mut plot in indicator.volume_profiles(visible.clone()) {
-            if layer == PlotLayer::Backgrounds {
+        for plot in indicator.volume_profiles(visible.clone()) {
+            use crate::painting::volume_profile::ProfilePass;
+            let pass = if layer == PlotLayer::Backgrounds {
                 if !plot.config.exact_row_opacity {
                     continue;
                 }
-                plot.config.show_poc = false;
-                plot.config.show_value_area_lines = false;
-                plot.config.show_value_area_high = false;
-                plot.config.show_value_area_low = false;
-                plot.config.show_values = false;
+                ProfilePass::Rows
             } else if plot.config.exact_row_opacity {
-                plot.config.show_rows = false;
-            }
-            crate::painting::volume_profile::paint_profile(
+                ProfilePass::Foreground
+            } else {
+                ProfilePass::All
+            };
+            crate::painting::volume_profile::paint_profile_pass(
                 &context.painter.with_clip_rect(context.rect),
                 &plot.profile,
                 plot.config,
                 plot.color,
                 crate::chart::rendering::volume_profile::profile_span(&plot, coords),
-                crate::painting::volume_profile::ProfileStyle::Study {
-                    right_aligned: plot.right_aligned,
-                    strip: plot.strip.is_some(),
-                    walls_visible: if plot.profile.walls.is_some() {
-                        [3, 4].map(|line| indicator.plot_style(line).visible)
-                    } else {
-                        [true; 2]
+                (
+                    crate::painting::volume_profile::ProfileStyle::Study {
+                        right_aligned: plot.right_aligned,
+                        strip: plot.strip.is_some(),
+                        walls_visible: if plot.profile.walls.is_some() {
+                            [3, 4].map(|line| indicator.plot_style(line).visible)
+                        } else {
+                            [true; 2]
+                        },
+                        width: plot.width,
+                        volume_decimals: plot.volume_decimals,
                     },
-                    width: plot.width,
-                    volume_decimals: plot.volume_decimals,
-                },
+                    pass,
+                ),
                 &|price| price_scale.price_to_y(price),
             );
         }
@@ -2955,8 +2957,14 @@ mod tests {
             12.0,
             10.0,
         )];
+        let mut ordinary_values = Vec::new();
         for exact in [false, true] {
             let mut study = VolProfileVisible::new(2);
+            study
+                .set_input("show_values", InputValue::Toggle(true))
+                .unwrap();
+            study.set_input("display", InputValue::Choice(0)).unwrap();
+            study.set_input("width", InputValue::Number(50.0)).unwrap();
             study
                 .set_input("exact_opacity", InputValue::Toggle(exact))
                 .unwrap();
@@ -2969,7 +2977,7 @@ mod tests {
                 study.volume_profiles(0..1)[0].config.exact_row_opacity,
                 exact
             );
-            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(240.0, 120.0));
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 120.0));
             let price = PriceMap::new(
                 PriceTransform::default(),
                 PriceRange::new(9.0, 13.0),
@@ -2992,6 +3000,36 @@ mod tests {
                 });
                 let shapes = std::mem::take(&mut output.shapes);
                 output.drop_without_applying_deltas();
+                let mut values = Vec::new();
+                let mut notes = 0;
+                for shape in &shapes {
+                    if let Shape::Text(text) = &shape.shape {
+                        if text.galley.text() == "Estimated from bars" {
+                            notes += 1;
+                            assert_eq!(
+                                text.galley.job.sections[0].format.color,
+                                Color32::from_rgba_unmultiplied(255, 0, 0, 200)
+                            );
+                        } else {
+                            values.push((text.galley.text().to_owned(), text.pos));
+                        }
+                    }
+                }
+                assert_eq!(
+                    notes,
+                    usize::from(layer == PlotLayer::Foreground),
+                    "source note: {exact}, {layer:?}"
+                );
+                if layer == PlotLayer::Foreground {
+                    assert_eq!(values.len(), 2);
+                    if exact {
+                        assert_eq!(values, ordinary_values);
+                    } else {
+                        ordinary_values = values;
+                    }
+                } else {
+                    assert!(values.is_empty());
+                }
                 let rows: Vec<_> = shapes
                     .iter()
                     .filter_map(|s| match &s.shape {

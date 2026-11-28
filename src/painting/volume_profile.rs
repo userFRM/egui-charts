@@ -118,6 +118,34 @@ pub(crate) fn paint_profile(
     style: ProfileStyle,
     price_to_y: &dyn Fn(f64) -> f32,
 ) {
+    paint_profile_pass(
+        painter,
+        profile,
+        config,
+        color,
+        span,
+        (style, ProfilePass::All),
+        price_to_y,
+    );
+}
+
+/// A layered study retains its row geometry in both passes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfilePass {
+    All,
+    Rows,
+    Foreground,
+}
+
+pub(crate) fn paint_profile_pass(
+    painter: &egui::Painter,
+    profile: &VolumeProfile,
+    config: VolumeProfileConfig,
+    color: [u8; 4],
+    span: Range<f32>,
+    (style, pass): (ProfileStyle, ProfilePass),
+    price_to_y: &dyn Fn(f64) -> f32,
+) {
     let (left, right) = (span.start, span.end);
     if left >= right {
         return;
@@ -280,7 +308,7 @@ pub(crate) fn paint_profile(
         .volume
         .iter()
         .enumerate()
-        .filter(|_| config.show_rows)
+        .filter(|_| config.show_rows && pass != ProfilePass::Foreground)
     {
         // Ordered on screen: the upper row edge is lower down on an inverted scale.
         let (upper, lower) = (y_at_row(row + 1), y_at_row(row));
@@ -393,6 +421,10 @@ pub(crate) fn paint_profile(
                 );
             }
         }
+    }
+
+    if pass == ProfilePass::Rows {
+        return;
     }
 
     // Past the figures and the key, room for the put wall's pennant and for the call wall's of the
