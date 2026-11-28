@@ -1235,6 +1235,8 @@ impl Chart {
     /// Applies a step, swapping its recorded parts with the chart's. A study rejecting its
     /// recorded settings leaves the chart unchanged and returns false.
     fn replay(&mut self, action: &mut Action, redo: bool) -> bool {
+        #[cfg(not(feature = "drawings"))]
+        let _ = redo;
         #[cfg(feature = "drawings")]
         let placed = self.placement_pane();
         // Validate on temporary calculations before changing chart state. A host study may
