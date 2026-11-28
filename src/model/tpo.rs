@@ -738,7 +738,8 @@ impl TPOConfig {
     /// Initial balance length in minutes, from its period count when set.
     pub(crate) fn initial_balance_length(&self) -> i64 {
         if self.initial_balance_periods > 0 {
-            i64::from(self.initial_balance_periods) * i64::from(self.period_minutes.max(1))
+            i64::from(self.initial_balance_periods)
+                .saturating_mul(i64::from(self.period_minutes.max(1)))
         } else {
             i64::from(self.initial_balance_minutes)
         }
@@ -2983,6 +2984,15 @@ mod tests {
     /// Initial balance follows a period count after a block edit, while zero keeps minutes.
     #[test]
     fn initial_balance_can_count_periods_instead_of_minutes() {
+        assert_eq!(
+            TPOConfig {
+                period_minutes: u32::MAX,
+                initial_balance_periods: u32::MAX,
+                ..Default::default()
+            }
+            .initial_balance_length(),
+            i64::MAX
+        );
         let bars: Vec<_> = (0..5)
             .map(|i| {
                 Bar::new(
