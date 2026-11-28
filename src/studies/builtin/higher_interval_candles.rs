@@ -8,8 +8,9 @@ use std::ops::Range;
 
 /// Candles spanning the loaded bars of a higher interval, which follows the chart's by default.
 ///
-/// The automatic interval is two hours on charts below one minute whose interval divides two
-/// hours, one day on the other charts below one day, one week below one week, one month below one
+/// The automatic interval is two hours on charts below one minute, a bar that runs past two hours
+/// staying with the period it opens in, one day on the other charts below one day, one week below
+/// one week, one month below one
 /// month, three months below three months and twelve months from there on. Turning it off
 /// aggregates into the chosen interval, which must be longer than the chart's.
 ///
@@ -24,10 +25,13 @@ use std::ops::Range;
 ///
 /// [`Indicator::candles`] exposes period OHLCV and source ranges. The two output columns contain
 /// each period's close on its source bars, in the up or down column; unchanged closes count as up.
+/// Older templates keep daily automatic grouping on seconds intervals that do not divide two
+/// hours through the Original automatic interval input.
 #[derive(Clone, Debug)]
 pub struct HigherIntervalCandles {
     interval: Timeframe,
     automatic: bool,
+    original_calculation: bool,
     clock: BarClock,
     instrument: Instrument,
     extended_hours: bool,
@@ -44,6 +48,7 @@ impl HigherIntervalCandles {
         Self {
             interval,
             automatic: false,
+            original_calculation: false,
             clock: BarClock::new(Timeframe::Min1),
             instrument: Instrument::new(""),
             extended_hours: true,
@@ -79,7 +84,14 @@ impl HigherIntervalCandles {
             return;
         };
         let interval = if self.automatic {
-            automatic_interval(source)
+            if self.original_calculation
+                && source.duration_ms() < Timeframe::Min1.duration_ms()
+                && 7_200_000_i64.checked_rem(source.duration_ms()) != Some(0)
+            {
+                Timeframe::Day1
+            } else {
+                automatic_interval(source)
+            }
         } else {
             self.interval
         };
@@ -108,9 +120,19 @@ impl HigherIntervalCandles {
                 Some(session) => self.instrument.clone().with_session(session.clone()),
                 None => self.instrument.clone(),
             };
+            // Non-dividing seconds bars join the period of their open, retaining session hours.
+            let source = if self.automatic
+                && !self.original_calculation
+                && source.duration_ms() < Timeframe::Min1.duration_ms()
+                && 7_200_000 % source.duration_ms() != 0
+            {
+                self.clock.for_timeframe(Timeframe::Sec1)
+            } else {
+                self.clock.clone()
+            };
             crate::data::resample_periods(
                 &bars,
-                self.clock.clone(),
+                source,
                 target,
                 &instrument,
                 self.extended_hours,
@@ -142,9 +164,8 @@ impl HigherIntervalCandles {
 fn automatic_interval(source: Timeframe) -> Timeframe {
     let months = |count| Timeframe::Months(NonZeroU32::new(count).unwrap());
     match source.duration_ms() {
-        // Below a minute, an interval that does not divide two hours has a bar across a two-hour
-        // boundary, but its bars still nest in the day. Ticks have no duration and no output.
-        ms if ms < Timeframe::Min1.duration_ms() && 7_200_000_i64.checked_rem(ms) == Some(0) => {
+        // Below a minute, two-hour periods; a straddling bar stays with the period it opens in.
+        ms if ms < Timeframe::Min1.duration_ms() => {
             Timeframe::Custom(NonZeroU64::new(7200).unwrap())
         }
         ms if ms < Timeframe::Day1.duration_ms() => Timeframe::Day1,
@@ -203,6 +224,13 @@ impl Indicator for HigherIntervalCandles {
         let intervals = self.intervals();
         vec![
             StudyInput::new(
+                "original_calculation",
+                "Original automatic interval",
+                InputValue::Toggle(self.original_calculation),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false)),
+            StudyInput::new(
                 "auto_interval",
                 "Automatic interval",
                 InputValue::Toggle(self.automatic),
@@ -237,6 +265,9 @@ impl Indicator for HigherIntervalCandles {
                     .intervals()
                     .get(index)
                     .ok_or_else(|| crate::studies::StudyError::invalid_input(id))?
+            }
+            ("original_calculation", InputValue::Toggle(enabled)) => {
+                self.original_calculation = enabled
             }
             ("auto_interval", InputValue::Toggle(enabled)) => self.automatic = enabled,
             ("extended_hours", InputValue::Toggle(enabled)) => self.extended_hours = enabled,
@@ -334,17 +365,17 @@ mod tests {
                 ],
                 &["2024-03-08T00:00:00Z", "2024-03-08T02:00:00Z"],
             ),
-            // Seven seconds do not divide two hours: the bar from 01:59:56 runs past 02:00, so each
-            // day is a period.
+            // Seven seconds do not divide two hours: the bar from 01:59:56 runs past 02:00
+            // and stays with the period it opens in.
             (
                 Timeframe::Custom(NonZeroU64::new(7).unwrap()),
                 [
+                    "2024-03-08T01:59:42Z",
                     "2024-03-08T01:59:56Z",
                     "2024-03-08T02:00:03Z",
-                    "2024-03-09T01:59:56Z",
-                    "2024-03-09T02:00:10Z",
+                    "2024-03-08T02:00:10Z",
                 ],
-                &["2024-03-08T00:00:00Z", "2024-03-09T00:00:00Z"],
+                &["2024-03-08T00:00:00Z", "2024-03-08T02:00:00Z"],
             ),
             (
                 Timeframe::Min15,
