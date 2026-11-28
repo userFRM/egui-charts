@@ -9,6 +9,8 @@
 //! instrument suggests for the length and dates of each profile, or without suggestions the
 //! advertised interval nearest its detail, through Feed suggested interval and
 //! [`Instrument::profile_resolutions`](crate::model::Instrument::profile_resolutions).
+//! Older saved studies keep advertised fallback off, preserving their source selection;
+//! explicit sources and feed suggestions still apply.
 //! [`ProfileInput`] tells how much of a profile the finer bars cover.
 //! The chart notes each profile "Estimated from bars", also when finer bars cover all of it:
 //! they narrow the estimate without making it exact.
@@ -113,6 +115,8 @@ struct ProfileStudy {
     source: Option<Timeframe>,
     /// Read the interval the instrument suggests while `source` follows the chart.
     feed_source: bool,
+    /// Advertised fallback, disabled when restoring studies saved before it existed.
+    advertised_source: bool,
     /// Count executions by candle direction instead of their aggressor side.
     candle_sides: bool,
     /// Paint row colours at their selected opacity beneath price bars.
@@ -408,6 +412,7 @@ impl ProfileStudy {
             clock: BarClock::new(Timeframe::Min1),
             source: None,
             feed_source: true,
+            advertised_source: true,
             candle_sides: false,
             exact_opacity: false,
             adaptive: false,
@@ -510,6 +515,13 @@ impl ProfileStudy {
                 InputValue::Toggle(self.feed_source),
                 InputKind::Toggle,
             ),
+            StudyInput::new(
+                "advertised_source",
+                "Advertised interval fallback",
+                InputValue::Toggle(self.advertised_source),
+                InputKind::Toggle,
+            )
+            .shown_when("feed_source", [1]),
             StudyInput::new(
                 "candle_sides",
                 "Executions by candle direction",
@@ -906,6 +918,7 @@ impl ProfileStudy {
             ("display", InputValue::Choice(v)) => self.display = DISPLAYS[v],
             ("source_interval", InputValue::Timeframe(v)) => self.source = v,
             ("feed_source", InputValue::Toggle(v)) => self.feed_source = v,
+            ("advertised_source", InputValue::Toggle(v)) => self.advertised_source = v,
             ("candle_sides", InputValue::Toggle(v)) => self.candle_sides = v,
             ("exact_opacity", InputValue::Toggle(v)) => self.exact_opacity = v,
             ("adaptive_rows", InputValue::Toggle(v)) => self.adaptive = v,
@@ -968,6 +981,7 @@ impl ProfileStudy {
     /// interval. Equal durations keep the first advertised entry.
     fn advertised_source(&self) -> Option<Timeframe> {
         if self.source.is_some()
+            || !self.advertised_source
             || !self.feed_source
             || !self.resolutions.is_empty()
             || self.interval.is_trade_based()
