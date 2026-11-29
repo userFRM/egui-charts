@@ -1217,7 +1217,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "csv")]
     use crate::model::Instrument;
-    #[cfg(any(feature = "csv", feature = "drawings"))]
+    #[cfg(any(feature = "csv", feature = "drawings", feature = "studies"))]
     use crate::model::{Bar, BarData, Timeframe};
     #[cfg(any(feature = "csv", feature = "drawings"))]
     use crate::studies::CustomIndicator;
