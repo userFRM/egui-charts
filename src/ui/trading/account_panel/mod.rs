@@ -33,7 +33,7 @@ pub(super) const HISTORY_LIMIT: usize = 1_000;
 pub(super) struct Fills {
     pub(super) orders: HashMap<OrderId, OrderRequest>,
     pub(super) executions: Vec<Execution>,
-    /// How many executions at the front came from pages that the stream has not repeated.
+    /// Length of the prefix inserted by pages. Identified fills can be corrected in place there.
     paged: usize,
     working: HashSet<OrderId>,
     filled: HashMap<OrderId, f64>,
@@ -54,32 +54,103 @@ impl Fills {
             .iter()
             .filter(|fill| fill.order == order.id)
             .max_by_key(|fill| fill.time)
-            .cloned()
         {
-            self.remember(&order.request.symbol, &fill);
+            remember(&mut self.latest, &order.request.symbol, fill, true);
         }
     }
 
     pub(super) fn execution(&mut self, fill: &Execution) {
-        let (repeated, dropped) = push_live(&mut self.executions, &mut self.paged, fill);
+        let (repeated, dropped) = if let Some(id) = &fill.id {
+            if let Some(at) = self
+                .executions
+                .iter()
+                .position(|old| old.id.as_ref() == Some(id))
+            {
+                self.correct(at, fill);
+                return;
+            }
+            (
+                false,
+                append(&mut self.executions, &mut self.paged, fill.clone()),
+            )
+        } else {
+            push_live(&mut self.executions, &mut self.paged, fill)
+        };
         // A fill that a page brought first was counted then.
         if !repeated {
             *self.filled.entry(fill.order.clone()).or_default() += fill.quantity;
         }
-        if let Some(symbol) = self.symbol(fill).map(str::to_owned) {
-            self.remember(&symbol, fill);
+        if let Some(symbol) = fill_symbol(&self.orders, fill) {
+            remember(&mut self.latest, symbol, fill, true);
         }
         if let Some(old) = dropped {
             self.forget(&old.order);
         }
     }
 
+    fn correct(&mut self, at: usize, fill: &Execution) {
+        if self.executions[at] == *fill {
+            return;
+        }
+        let old = std::mem::replace(&mut self.executions[at], fill.clone());
+        let total = self
+            .filled
+            .get_mut(&old.order)
+            .expect("retained fill was counted");
+        if old.order == fill.order {
+            *total += fill.quantity - old.quantity;
+        } else {
+            *total -= old.quantity;
+            *self.filled.entry(fill.order.clone()).or_default() += fill.quantity;
+        }
+        self.correct_price(&old, fill);
+        if old.order != fill.order {
+            self.forget(&old.order);
+        }
+    }
+
+    fn correct_price(&mut self, old: &Execution, fill: &Execution) {
+        let before = fill_symbol(&self.orders, old);
+        let after = fill_symbol(&self.orders, fill);
+        // Changing only the price or quantity cannot change which fill is last, even on a tie.
+        if before == after && old.time == fill.time {
+            if let Some(last) = after.and_then(|s| self.latest.get_mut(s))
+                && last.id == fill.id
+            {
+                last.clone_from(fill);
+            }
+            return;
+        }
+        let stale = before
+            .filter(|s| Some(*s) != after && self.latest.get(*s).is_some_and(|f| f.id == fill.id));
+        for symbol in stale.into_iter().chain(after) {
+            if self
+                .latest
+                .get(symbol)
+                .is_some_and(|last| last.id != fill.id && last.time > fill.time)
+            {
+                continue;
+            }
+            let newest = self
+                .executions
+                .iter()
+                .filter(|f| fill_symbol(&self.orders, f) == Some(symbol))
+                .max_by_key(|f| f.time);
+            match (self.latest.get_mut(symbol), newest) {
+                (Some(last), Some(newest)) => last.clone_from(newest),
+                (None, Some(newest)) => {
+                    self.latest.insert(symbol.to_owned(), newest.clone());
+                }
+                (_, None) => {
+                    self.latest.remove(symbol);
+                }
+            }
+        }
+    }
+
     /// The order's symbol when known, otherwise the fill's own.
     pub(super) fn symbol<'a>(&'a self, fill: &'a Execution) -> Option<&'a str> {
-        self.orders
-            .get(&fill.order)
-            .map(|order| order.symbol.as_str())
-            .or(fill.symbol.as_deref())
+        fill_symbol(&self.orders, fill)
     }
 
     pub(super) fn forget(&mut self, id: &OrderId) {
@@ -89,22 +160,40 @@ impl Fills {
         }
     }
 
-    fn remember(&mut self, symbol: &str, fill: &Execution) {
-        if self
-            .latest
-            .get(symbol)
-            .is_none_or(|old| old.time <= fill.time)
-        {
-            self.latest.insert(symbol.to_owned(), fill.clone());
-        }
-    }
-
     pub(super) fn price(&self, symbol: &str) -> Option<f64> {
         self.latest.get(symbol).map(|fill| fill.price)
     }
 
     pub(super) fn filled_quantity(&self, id: &OrderId) -> f64 {
         self.filled.get(id).copied().unwrap_or_default()
+    }
+}
+
+fn fill_symbol<'a>(
+    orders: &'a HashMap<OrderId, OrderRequest>,
+    fill: &'a Execution,
+) -> Option<&'a str> {
+    orders
+        .get(&fill.order)
+        .map(|order| order.symbol.as_str())
+        .or(fill.symbol.as_deref())
+}
+
+/// A live fill follows existing rows at the same time; an older history page precedes them.
+fn remember(
+    latest: &mut HashMap<String, Execution>,
+    symbol: &str,
+    fill: &Execution,
+    after_ties: bool,
+) {
+    match latest.get_mut(symbol) {
+        Some(last) if last.time < fill.time || (after_ties && last.time == fill.time) => {
+            last.clone_from(fill);
+        }
+        None => {
+            latest.insert(symbol.to_owned(), fill.clone());
+        }
+        _ => {}
     }
 }
 
@@ -122,14 +211,17 @@ fn push_live<T: PartialEq + Clone>(
         list.remove(at);
         *paged -= 1;
     }
-    list.push(entry.clone());
-    let dropped = if list.len() > HISTORY_LIMIT {
+    (repeated.is_some(), append(list, paged, entry.clone()))
+}
+
+fn append<T>(list: &mut Vec<T>, paged: &mut usize, entry: T) -> Option<T> {
+    list.push(entry);
+    if list.len() > HISTORY_LIMIT {
         *paged = paged.saturating_sub(1);
         Some(list.remove(0))
     } else {
         None
-    };
-    (repeated.is_some(), dropped)
+    }
 }
 
 /// What the user asked for in the [`AccountPanel`] that the host carries out. Cancelling or
@@ -623,6 +715,99 @@ mod tests {
             assert!(harness.state().0.has_broker());
             assert!(harness.state().0.is_connected());
         }
+    }
+
+    #[test]
+    fn corrected_execution_replaces_only_its_own_csv_row() {
+        let ctx = egui::Context::default();
+        let mut trading = Trading::default();
+        trading.set_service(Arc::new(Recorder::default()));
+        let mut toasts = Toasts::new();
+        trading.poll(&ctx, &mut toasts);
+        let time = DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        let order = OrderId::new("7");
+        let report = |id, price, quantity| {
+            AccountEvent::Execution(
+                Execution::new(order.clone(), time, OrderSide::Buy, price, quantity).with_id(id),
+            )
+        };
+        for (event, total) in [
+            (report("a", 41.0, 1.0), 1.0),
+            (report("b", 41.0, 1.0), 2.0),
+            (report("a", 41.25, 3.0), 4.0),
+            (report("a", 41.25, 3.0), 4.0),
+            (report("c", 41.25, 1.0), 5.0),
+        ] {
+            trading.apply(&ctx, event, &mut toasts);
+            assert_eq!(trading.account_panel.fills.filled_quantity(&order), total);
+        }
+        trading.account_panel.tab = Tab::History;
+        trading.account_panel.show_executions = true;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 400.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (trading, exported): &mut (Trading, Option<String>)| {
+                    if let Some(AccountPanelAction::Export { csv, .. }) =
+                        trading.show_account_panel(ui, "SYM")
+                    {
+                        *exported = Some(csv);
+                    }
+                },
+                (trading, None),
+            );
+        harness.run();
+        harness.get_by_label("Columns and export").click();
+        harness.run();
+        harness.get_by_label("Export as CSV").click();
+        harness.run();
+        let csv = harness.state().1.as_ref().expect("execution export");
+        let mut reader = ::csv::Reader::from_reader(csv.as_bytes());
+        let columns = reader.headers().unwrap();
+        let price = columns.iter().position(|c| c == "Fill Price").unwrap();
+        let qty = columns.iter().position(|c| c == "Qty").unwrap();
+        let rows: Vec<_> = reader
+            .records()
+            .map(|row| {
+                let row = row.unwrap();
+                (
+                    row[price].parse::<f64>().unwrap(),
+                    row[qty].parse::<f64>().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [(41.25, 1.0), (41.0, 1.0), (41.25, 3.0)]);
+    }
+
+    #[test]
+    fn correcting_an_execution_keeps_the_last_price_on_the_right_symbol() {
+        let mut fills = Fills::default();
+        let time = DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        let mut first =
+            Execution::new(OrderId::new("1"), time, OrderSide::Buy, 40.0, 2.0).with_id("a");
+        first.symbol = Some("ONE".into());
+        let mut last = first.clone().with_id("b");
+        last.price = 45.0;
+        fills.execution(&first);
+        fills.execution(&last);
+        first.price = 41.0;
+        fills.execution(&first);
+        assert_eq!(
+            fills.price("ONE"),
+            Some(45.0),
+            "a correction keeps its position at a tied time"
+        );
+        last.time -= chrono::Duration::seconds(1);
+        fills.execution(&last);
+        assert_eq!(fills.price("ONE"), Some(41.0));
+        first.order = OrderId::new("2");
+        first.symbol = Some("TWO".into());
+        first.quantity = 1.0;
+        fills.execution(&first);
+        assert_eq!(fills.price("ONE"), Some(45.0));
+        assert_eq!(fills.price("TWO"), Some(41.0));
+        assert_eq!(fills.filled_quantity(&last.order), 2.0);
+        assert_eq!(fills.filled_quantity(&first.order), 1.0);
     }
 
     /// Completed positions keep their column order, numeric units and missing opening time in
