@@ -50,6 +50,8 @@ pub struct IndicatorSettingsDialog {
     /// The edited study's name, for the title.
     study: String,
     line_names: Vec<String>,
+    /// The order the Style tab lists the plots in, from [`Indicator::style_lines`].
+    plot_order: Vec<usize>,
     /// The plots that hold no values, offered without a plot type, scale tag or latest value
     /// line.
     valueless_plots: Vec<usize>,
@@ -157,10 +159,11 @@ impl IndicatorSettingsDialog {
         self.sources.clear();
     }
 
-    /// Reads the plot names, the plots without values, the plots offered only a colour, the
-    /// characters declared for the plots and the guide levels of `study`.
+    /// Reads the plot names and order, the plots without values, the plots offered only a
+    /// colour, the characters declared for the plots and the guide levels of `study`.
     fn read_plots(&mut self, study: &dyn Indicator) {
         self.line_names = study.line_names();
+        self.plot_order = study.style_lines();
         self.valueless_plots = (0..study.line_count())
             .filter(|&line| !study.plot_holds_values(line))
             .collect();
@@ -473,7 +476,16 @@ impl IndicatorSettingsDialog {
                                 });
                                 ui.separator();
                             }
-                            for (line, plot) in edit.settings.plots.iter_mut().enumerate() {
+                            // Each plot once, in the study's order; plots it leaves out follow.
+                            let plots = edit.settings.plots.len();
+                            let mut order = Vec::with_capacity(plots);
+                            for line in self.plot_order.iter().copied().chain(0..plots) {
+                                if line < plots && !order.contains(&line) {
+                                    order.push(line);
+                                }
+                            }
+                            for line in order {
+                                let plot = &mut edit.settings.plots[line];
                                 let color_only = self.color_only_plots.contains(&line);
                                 ui.push_id(line, |ui| {
                                     ui.horizontal_wrapped(|ui| {
@@ -3419,13 +3431,14 @@ mod tests {
     /// profile offer only their visibility, unticked on a new profile, and their colour.
     /// Developing of a chart pattern study, which only styles the boundaries of unconfirmed
     /// formations, is offered as a zone plot is, and each Analyst price forecast output only its
-    /// visibility and colour.
+    /// visibility and colour. Each study lists its plots in the order it sets for the Style tab:
+    /// Directional Movement lists the ADX before +DI and -DI.
     #[test]
     fn plots_offer_only_the_styles_they_use() {
         use crate::data::{Datafeed, HistoryPage, HistoryRequest, OptionChain, OptionChainQuery};
         use crate::studies::{
-            AnalystPriceForecast, AutoKeyLevels, ChartPatterns, Gaps, MissedPivots,
-            OptionsVolumeProfile,
+            AnalystPriceForecast, AutoKeyLevels, ChartPatterns, DirectionalMovement, Gaps,
+            MissedPivots, OptionsVolumeProfile,
         };
         use egui::accesskit::{Role, Toggled};
         use egui_kittest::Harness;
@@ -3454,7 +3467,7 @@ mod tests {
             usize,
             &'static [&'static str],
         );
-        let rows: [Row; 8] = [
+        let rows: [Row; 9] = [
             (
                 Box::new(MissedPivots::default()),
                 None,
@@ -3500,6 +3513,15 @@ mod tests {
                 &[],
             ),
             (Box::new(SMA::new(2)), None, &["SMA(2)"], 1, 1, 1, &[]),
+            (
+                Box::new(DirectionalMovement::default()),
+                None,
+                &["ADX(14)", "+DI(14)", "-DI(14)"],
+                3,
+                3,
+                3,
+                &[],
+            ),
             // Nine plot colours and six bar colours.
             (
                 Box::new(profile),
@@ -3586,6 +3608,15 @@ mod tests {
                 })
                 .collect();
             assert_eq!(unticked, off, "{names:?}");
+            let listed: Vec<String> = harness
+                .query_all_by_role(Role::CheckBox)
+                .filter_map(|node| node.accesskit_node().label())
+                .filter(|label| names.contains(&label.as_str()))
+                .collect();
+            assert_eq!(
+                listed, names,
+                "the Style tab lists the plots in their order"
+            );
         }
     }
 }

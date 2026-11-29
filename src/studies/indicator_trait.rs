@@ -341,6 +341,14 @@ pub trait Indicator: Send + ConcreteStudy {
         (0..self.line_count()).collect()
     }
 
+    /// The output lines the Style tab lists, in the order it lists them: all of them in plot
+    /// order by default. Like [`legend_lines`](Self::legend_lines) it changes only the order
+    /// shown; saved styles, alerts and studies on this one keep addressing outputs by position.
+    /// A line missing here is listed after the others, in plot order.
+    fn style_lines(&self) -> Vec<usize> {
+        (0..self.line_count()).collect()
+    }
+
     /// Whether plot `line` shows its last value in a tag on the price scale while the chart
     /// shows study values. By default every plot of a study with up to four plots does and no
     /// plot of a study with more, whose values stay in the legend, so that the tags leave the

@@ -2293,6 +2293,9 @@ impl Indicator for ConfiguredStudy {
     fn legend_lines(&self) -> Vec<usize> {
         self.study.legend_lines()
     }
+    fn style_lines(&self) -> Vec<usize> {
+        self.study.style_lines()
+    }
     fn legend_visible(&self, line: usize) -> bool {
         // The style tab shows or hides a readout that the chart never draws.
         if self.study.readout_only(line) {
