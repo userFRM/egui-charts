@@ -242,3 +242,34 @@ impl Strategy for ScriptStrategy {
         self.failure.as_ref().map(ToString::to_string)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_charts::strategies::Backtest;
+    use egui_charts::studies::IndicatorFactory;
+
+    #[test]
+    fn live_updates_restart_the_full_time_limit() {
+        let script = Script::compile(
+            "Test",
+            "entry(\"Long\", \"long\");",
+            &IndicatorFactory::new(),
+        )
+        .unwrap();
+        let mut strategy = script.strategy();
+        let mut live = Backtest::new("Test", "TEST", Timeframe::Min1, 10_000.0);
+        let bars: Vec<_> = (0..3)
+            .map(|minute| {
+                let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(minute);
+                Bar::from_value(time, 100.0)
+            })
+            .collect();
+        live.update(&mut strategy, &bars[..2], &[]);
+        // An exhausted prior budget must not stop the next update's decision.
+        strategy.spent = script.limits.full;
+        live.update(&mut strategy, &bars, &[]);
+        assert_eq!(script.last_error(), None);
+        assert_eq!(live.report().unwrap().unavailable, None);
+    }
+}
