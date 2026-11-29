@@ -915,6 +915,144 @@ pub(super) mod tests {
         }
     }
 
+    /// Selected hours must not regroup the trading dates already carried by multi-day bars.
+    #[test]
+    fn multi_day_tpo_custom_hours_keep_primary_trading_dates() {
+        use crate::model::{
+            BarData, ChartType, ChartTypeParams, CustomProfileSession, CustomProfileSessions,
+            ProfileSession, Session, SessionWindow, TPOConfig, to_tpo_profiles,
+        };
+        use crate::studies::{Indicator, TimePriceOpportunity};
+        use chrono::{NaiveTime, Weekday};
+
+        let date: DateTime<chrono::Utc> = "2026-03-10T00:00:00Z".parse().unwrap();
+        let at = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+        let dates = [0, 1, 2, 3, 6, 7];
+        for groups in [1, 2] {
+            for chart_type in [false, true] {
+                let mut chart = Chart::new(BarData::from_bars(
+                    dates[..groups * 3]
+                        .iter()
+                        .step_by(3)
+                        .map(|day| {
+                            Bar::new(date + Duration::days(*day), 100.0, 110.0, 90.0, 101.0, 48.0)
+                        })
+                        .collect(),
+                ));
+                chart.set_timeframe("3D".parse().unwrap());
+                chart.set_instrument(Some(Instrument::new("X").with_session(Session::new([
+                    SessionWindow::new(
+                        [
+                            Weekday::Mon,
+                            Weekday::Tue,
+                            Weekday::Wed,
+                            Weekday::Thu,
+                            Weekday::Fri,
+                        ],
+                        at(9),
+                        at(17),
+                    ),
+                ]))));
+                let config = if chart_type {
+                    let session = ProfileSession::Custom(CustomProfileSessions::new([
+                        CustomProfileSession::new(at(9), at(17)),
+                    ]));
+                    chart.set_chart_type(ChartType::TimePriceOpportunity);
+                    chart.set_chart_type_params(ChartTypeParams {
+                        tpo_session: session.clone(),
+                        ..Default::default()
+                    });
+                    TPOConfig {
+                        session,
+                        ..Default::default()
+                    }
+                } else {
+                    let mut study = TimePriceOpportunity::default();
+                    study.set_input("hours", InputValue::Choice(2)).unwrap();
+                    study
+                        .set_input("session_start", InputValue::TimeOfDay(at(9)))
+                        .unwrap();
+                    study
+                        .set_input("session_end", InputValue::TimeOfDay(at(17)))
+                        .unwrap();
+                    let config = study.tpo().unwrap().clone();
+                    chart.add_indicator(Box::new(study));
+                    config
+                };
+                let (request, reach) = chart.study_data_reaches().pop().unwrap();
+                assert_eq!(request.timeframe, Some(Timeframe::Min30));
+                assert_eq!(
+                    reach,
+                    Some(date + Duration::hours(9)),
+                    "chart type {chart_type}"
+                );
+                // Include the preceding date to verify trimming as well as retention.
+                let history = std::iter::once(-1)
+                    .chain(dates[..groups * 3].iter().copied())
+                    .flat_map(|day| {
+                        (0..16).map(move |i| {
+                            Bar::new(
+                                date + Duration::days(day) + Duration::minutes(540 + i * 30),
+                                100.0,
+                                if i == 0 { 110.0 } else { 102.0 },
+                                if i == 0 { 90.0 } else { 99.0 },
+                                101.0,
+                                1.0,
+                            )
+                        })
+                    })
+                    .collect();
+                chart.set_study_data(request, history, None);
+                let source = chart.tpo_bars(&config);
+                assert_eq!(source.bars.len(), groups * 48);
+                for group in 0..groups {
+                    assert_eq!(
+                        source.visible(group..group + 1),
+                        group * 48..(group + 1) * 48
+                    );
+                }
+                for i in 0..source.bars.len() {
+                    assert_eq!(source.chart_index(i), i / 48);
+                    assert!((i / 48) as f64 <= source.chart_position(i));
+                    assert!(source.chart_position(i) < (i / 48 + 1) as f64);
+                    if i > 0 {
+                        assert!(source.chart_position(i - 1) < source.chart_position(i));
+                    }
+                }
+                let profiles = to_tpo_profiles(source.bars, &source.config, &source.clock);
+                assert_eq!(profiles.len(), groups * 3);
+                for (profile, day) in profiles.iter().zip(dates) {
+                    assert_eq!(
+                        profile.session_date,
+                        date + Duration::days(day) + Duration::hours(9)
+                    );
+                    assert_eq!(profile.total_volume, 16.0);
+                    assert_eq!(
+                        (profile.initial_balance_high, profile.initial_balance_low),
+                        (110.0, 90.0)
+                    );
+                    assert_eq!(profile.letters.first().unwrap().letter, 'A');
+                }
+                let mut placed = Vec::new();
+                crate::chart::rendering::candles::tpo::visit_profiles(
+                    source.bars,
+                    source.visible(0..groups),
+                    chart.tpo_revision(),
+                    (&source.config, Some(1.0)),
+                    &source.clock,
+                    (
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3000.0, 400.0)),
+                        |i| 100.0 + source.chart_position(i) as f32 * 1000.0,
+                    ),
+                    |profile, _, anchor, _, _, _| placed.push((anchor, profile.total_volume)),
+                );
+                assert_eq!(placed.len(), groups * 3);
+                assert!(placed.iter().all(|(_, volume)| *volume == 16.0));
+                assert!(placed.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Feed {
         sinks: Mutex<Vec<(String, Sink)>>,
