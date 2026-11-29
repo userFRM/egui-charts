@@ -24,7 +24,8 @@
 //!   the conventional definition, aligned and centred.
 //! - Swenlin for the Price Momentum Oscillator; Pring for the Special K, whose 725-bar warm-up needs a
 //!   1000-bar series of its own; Spearman for the RCI Ribbon; Dorsey for the Relative Volatility Index;
-//!   Blau for the SMI Ergodic lines; Lambert's CCI of the close for Woodies CCI.
+//!   Blau for the SMI Ergodic lines; Lambert's CCI of the typical price for Woodies CCI, and of
+//!   the close for a Woodies CCI whose source is the close.
 //! - Chande and Kroll 1994 for the Chande Kroll Stop; Wilder's volatility system for the Volatility Stop;
 //!   the median of the bar midpoints with ATR bands for the Median; the angle of the 34-bar EMA for the
 //!   Chop Zone.
@@ -57,7 +58,7 @@
 //!   simple, exponential and weighted averages.
 //!
 //! Where a definition leaves a convention open, the expected series follows the one the study
-//! documents (EMA and MACD seed with the first close, PPO and the Percentage Volume Oscillator
+//! documents (EMA and MACD seed each exponential average with the mean of its first values, PPO and the Percentage Volume Oscillator
 //! seed their EMAs with the mean of the first values and their signal with the mean of the first
 //! values of the oscillator, Force Index, Elder Ray, Bull Bear Power, TRIX and the Mass Index seed their EMAs with the mean of
 //! their first values, the Envelopes EMA and the Chaikin volatility and Chaikin Oscillator EMAs seed with their first input, an
@@ -81,7 +82,7 @@
 //! with the mean of the first medians, the Chop Zone seeds its EMA with the mean of the first 34 closes,
 //! and the Volatility Stop starts at the first close in an uptrend and uses the bar's true range as its
 //! band until its ATR has a full length. The McGinley Dynamic starts at the first close; a
-//! simple MACD signal averages the MACD values only, and an exponential one starts at the first; ATR's
+//! MACD signal averages the MACD values only, under either formula; ATR's
 //! simple, exponential and weighted smoothings start on the period-th true range, the exponential one at
 //! their mean; a Chandelier Exit value needs a full lookback window.
 //! The Rank Correlation Index starts on the bar after its first full window; the RCI Ribbon
@@ -216,15 +217,11 @@ fn bollinger_basis_replaces_the_middle_and_keeps_the_deviation() {
         (a - b).abs() < 1e-12
     });
     // Middles at bars 1 and 2, then at bar 2 once its close is 10. WMA(2) weighs 1 and 2:
-    // (2 + 8) / 3, (4 + 16) / 3, (4 + 20) / 3. EMA(2) has alpha 2/3 and the first close as
-    // seed: 10/3, 10/3 + (8 - 10/3) * 2/3 = 58/9, 10/3 + (10 - 10/3) * 2/3 = 70/9.
+    // (2 + 8) / 3, (4 + 16) / 3, (4 + 20) / 3. EMA(2) has alpha 2/3 and the mean of the
+    // first two closes, 3, as seed on bar 1: 3 + (8 - 3) * 2/3 = 19/3, 3 + (10 - 3) * 2/3 = 23/3.
     let cases = [
         (AverageType::Weighted, 2, [10.0 / 3.0, 20.0 / 3.0, 8.0]),
-        (
-            AverageType::Exponential,
-            1,
-            [10.0 / 3.0, 58.0 / 9.0, 70.0 / 9.0],
-        ),
+        (AverageType::Exponential, 1, [3.0, 19.0 / 3.0, 23.0 / 3.0]),
     ];
     for (basis, choice, [first, second, corrected]) in cases {
         let mut study = BollingerBands::new(2, 2.0).with_basis(basis);
@@ -554,7 +551,8 @@ fn line_value(value: &IndicatorValue, line: usize) -> Option<f64> {
 fn warm_ups_show_each_value_on_a_series_ending_at_its_bar() {
     let bars = fixture();
     type Case = (&'static str, fn() -> Box<dyn Indicator>);
-    let studies: [Case; 4] = [
+    let studies: [Case; 5] = [
+        ("MACD(12,26,9)", || Box::new(MACD::default())),
         ("Chop(14)", || Box::new(ChoppinessIndex::default())),
         ("Mass(9,25)", || Box::new(MassIndex::default())),
         ("SuperTrend(10,3)", || Box::new(SuperTrend::default())),
@@ -793,6 +791,18 @@ fn staple_studies_match_published_definitions() {
         ("SMIEI(20,5,5)", Box::new(SMIErgodicIndicator::default())),
         ("SMIEO(20,5,5)", Box::new(SMIErgodicOscillator::default())),
         ("Woodies(6,14)", Box::new(WoodiesCCI::default())),
+        ("Woodies(6,14,close)", {
+            let mut study = crate::studies::ConfiguredStudy::new(Box::new(WoodiesCCI::default()));
+            study
+                .set_input(
+                    "source",
+                    crate::studies::InputValue::Source(crate::studies::StudySource::Price(
+                        crate::model::PriceSource::Close,
+                    )),
+                )
+                .unwrap();
+            Box::new(study)
+        }),
         ("Fractals(2)", Box::new(WilliamsFractals::default())),
         ("Fractals(3)", Box::new(WilliamsFractals::new(3))),
         (
@@ -1167,12 +1177,30 @@ fn staple_studies_match_published_definitions() {
         ("TEMA(20)-constant", Box::new(TEMA::new(20)), constant),
         (
             "52W-levels-calendar",
-            Box::new(Week52HighLowLevels::default()) as Box<dyn Indicator>,
+            Box::new({
+                let mut study = Week52HighLowLevels::default();
+                study
+                    .set_input("high_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+                    .set_input("low_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+            }) as Box<dyn Indicator>,
             calendar.clone(),
         ),
         (
             "52W-levels-weekly",
-            Box::new(Week52HighLowLevels::default()),
+            Box::new({
+                let mut study = Week52HighLowLevels::default();
+                study
+                    .set_input("high_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+                    .set_input("low_source", crate::studies::InputValue::Choice(1))
+                    .unwrap();
+                study
+            }),
             weekly.clone(),
         ),
         ("52W%-flat", Box::new(Week52HighLow::default()), flat),
@@ -1314,8 +1342,38 @@ fn staple_studies_match_published_definitions() {
     };
     studies.extend(time_studies(&bars));
     studies.retain(|(name, _, _)| available(name));
-    for (_, study, data) in &mut studies {
+    for (name, study, data) in &mut studies {
         study.calculate(data);
+        if name.starts_with("RVOL-") {
+            let line = |study: &dyn Indicator| {
+                (0..study.values().len())
+                    .map(|at| study.plot_value(0, at))
+                    .collect::<Vec<_>>()
+            };
+            let expected = line(study.as_ref());
+            let mut incremental = study.clone_box();
+            incremental.calculate(&[]);
+            for end in 1..=data.len() {
+                incremental.update(&data[..end], end - 1);
+                assert_eq!(line(incremental.as_ref()), expected[..end], "{name} {end}");
+                let mut corrected = data[..end].to_vec();
+                corrected[end - 1].volume *= 2.0;
+                incremental.update(&corrected, end - 1);
+                let mut fresh = study.clone_box();
+                fresh.calculate(&corrected);
+                assert_eq!(
+                    line(incremental.as_ref()),
+                    line(fresh.as_ref()),
+                    "{name} correction {end}"
+                );
+                incremental.update(&data[..end], end - 1);
+                assert_eq!(
+                    line(incremental.as_ref()),
+                    expected[..end],
+                    "{name} restore {end}"
+                );
+            }
+        }
     }
 
     let mut failures = Vec::new();
@@ -1580,6 +1638,50 @@ fn time_studies(bars: &[Bar]) -> Vec<(&'static str, Box<dyn Indicator>, Vec<Bar>
                 Timeframe::Day1,
             ),
             daily,
+        ),
+        (
+            "RVOL-4h",
+            clock(
+                Box::new(RelativeVolumeAtTime::new(1).with_anchor_interval(Some(Timeframe::Hour4))),
+                Timeframe::Hour1,
+            ),
+            volumes(
+                &[
+                    (0, 10.0),
+                    (1, 20.0),
+                    (2, 30.0),
+                    (3, 40.0),
+                    (4, 20.0),
+                    (5, 10.0),
+                    (6, 30.0),
+                    (7, 140.0),
+                ]
+                .map(|(h, v)| (h * 3600, v)),
+            ),
+        ),
+        (
+            "RVOL-36h",
+            clock(
+                Box::new(RelativeVolumeAtTime::new(1).with_anchor_interval(Some(
+                    Timeframe::Custom(std::num::NonZeroU64::new(129_600).unwrap()),
+                ))),
+                Timeframe::Hour1,
+            ),
+            volumes(
+                &(0..38)
+                    .map(|h| (h * 3600, if h == 36 { 2.0 } else { 1.0 }))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        (
+            "RVOL-bars",
+            clock(
+                Box::new(RelativeVolumeAtTime::new(2).with_anchor_interval(Some(
+                    Timeframe::Custom(std::num::NonZeroU64::new(2400).unwrap()),
+                ))),
+                Timeframe::Hour1,
+            ),
+            volumes(&[(0, 10.0), (1, 20.0), (2, 30.0), (3, 60.0)].map(|(h, v)| (h * 3600, v))),
         ),
         (
             "Seasonality-hand",

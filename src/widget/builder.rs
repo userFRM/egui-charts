@@ -265,6 +265,7 @@ impl Chart {
             // Multi-chart sync
             layout_inactive: false,
             layout_link_controls: false,
+            layout_alt_click: None,
             settings_hidden: false,
             layout_identity: crate::model::next_revision(),
             host_crosshair: None,
@@ -290,6 +291,8 @@ impl Chart {
             trading_outlined: Vec::new(),
             #[cfg(feature = "ui")]
             trading_bid_ask: false,
+            #[cfg(feature = "ui")]
+            trading_read_only: false,
             #[cfg(feature = "ui")]
             order_quantity: None,
             #[cfg(feature = "ui")]

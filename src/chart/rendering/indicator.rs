@@ -15,6 +15,16 @@ use egui::{Color32, Pos2, Stroke};
 /// Renders indicator lines overlay on the chart
 pub struct IndicatorRenderer;
 
+/// The part of a study one render call paints. The price chart paints every study's backgrounds
+/// beneath its series, then each study's foreground in the pane's visual order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlotLayer {
+    /// The study's tint and its background colour plots.
+    Backgrounds,
+    /// Everything else the study paints.
+    Foreground,
+}
+
 /// Paint one study plot through `points`: one uninterrupted run for a type with breaks, the
 /// defined values across gaps for a joined type.
 pub(crate) fn paint_study_plot(
@@ -352,6 +362,7 @@ fn paint_fills(
 }
 
 impl IndicatorRenderer {
+    #[cfg(test)]
     pub fn render(
         context: &RenderContext,
         indicators: &[Box<dyn Indicator>],
@@ -359,45 +370,70 @@ impl IndicatorRenderer {
         price_scale: &PriceMap,
         coords: &ChartMapping,
     ) {
-        for indicator in indicators {
-            if !indicator.is_visible() {
-                continue;
+        for layer in [PlotLayer::Backgrounds, PlotLayer::Foreground] {
+            for indicator in indicators {
+                Self::render_overlay(
+                    context,
+                    indicator.as_ref(),
+                    bars,
+                    price_scale,
+                    coords,
+                    layer,
+                );
             }
-
-            // Only render overlay indicators
-            if !indicator.is_overlay()
-                || (indicator.is_volume()
-                    && !matches!(indicator.scale(), crate::studies::StudyScale::Shared(_)))
-            {
-                continue;
-            }
-
-            let mapping = super::study_mapping(
-                indicator.as_ref(),
-                &ChartMapping {
-                    price: *price_scale,
-                    ..coords.clone()
-                },
-            );
-            if let Some(color) = indicator.background() {
-                context
-                    .painter
-                    .with_clip_rect(context.rect)
-                    .rect_filled(context.rect, 0.0, color);
-            }
-            Self::render_study(
-                context,
-                indicator.as_ref(),
-                bars,
-                coords.start_idx,
-                &mapping.price,
-                &mapping,
-            );
         }
     }
 
+    /// One overlay study's plots in `layer`, on the price scale it is drawn against.
+    pub(crate) fn render_overlay(
+        context: &RenderContext,
+        indicator: &dyn Indicator,
+        bars: &[Bar],
+        price_scale: &PriceMap,
+        coords: &ChartMapping,
+        layer: PlotLayer,
+    ) {
+        if !indicator.is_visible() {
+            return;
+        }
+
+        // Only render overlay indicators
+        if !indicator.is_overlay()
+            || (indicator.is_volume()
+                && !matches!(indicator.scale(), crate::studies::StudyScale::Shared(_)))
+        {
+            return;
+        }
+
+        let mapping = super::study_mapping(
+            indicator,
+            &ChartMapping {
+                price: *price_scale,
+                ..coords.clone()
+            },
+        );
+        if layer == PlotLayer::Backgrounds
+            && let Some(color) = indicator.background()
+        {
+            context
+                .painter
+                .with_clip_rect(context.rect)
+                .rect_filled(context.rect, 0.0, color);
+        }
+        Self::render_study_layer(
+            context,
+            indicator,
+            bars,
+            coords.start_idx,
+            &mapping.price,
+            &mapping,
+            layer,
+        );
+    }
+
     /// Shared study geometry for overlays and indicator panes. Each paints the study's tint first,
-    /// beneath what else it paints there.
+    /// beneath what else it paints there. Its background colour plots paint first, beneath what
+    /// else it paints there.
     pub(crate) fn render_study(
         context: &RenderContext,
         indicator: &dyn Indicator,
@@ -406,54 +442,63 @@ impl IndicatorRenderer {
         price_scale: &PriceMap,
         coords: &ChartMapping,
     ) {
-        let painter = context.painter.with_clip_rect(context.rect);
-        if indicator.is_overlay() {
-            crate::chart::indicators::plots::paint_overlay_levels(&painter, indicator, price_scale);
-        }
-        #[cfg(feature = "drawings")]
-        if !indicator.drawings().is_empty() {
-            crate::chart::indicators::plots::paint_drawings(
+        for layer in [PlotLayer::Backgrounds, PlotLayer::Foreground] {
+            Self::render_study_layer(
                 context,
                 indicator,
+                bars,
+                bars_start,
                 price_scale,
                 coords,
+                layer,
             );
+        }
+    }
+
+    /// Shared study geometry for one part of its painting order.
+    pub(crate) fn render_study_layer(
+        context: &RenderContext,
+        indicator: &dyn Indicator,
+        bars: &[Bar],
+        bars_start: usize,
+        price_scale: &PriceMap,
+        coords: &ChartMapping,
+        layer: PlotLayer,
+    ) {
+        let painter = context.painter.with_clip_rect(context.rect);
+        if layer == PlotLayer::Foreground {
+            if indicator.is_overlay() {
+                crate::chart::indicators::plots::paint_overlay_levels(
+                    &painter,
+                    indicator,
+                    price_scale,
+                );
+            }
+            #[cfg(feature = "drawings")]
+            if !indicator.drawings().is_empty() {
+                crate::chart::indicators::plots::paint_drawings(
+                    context,
+                    indicator,
+                    price_scale,
+                    coords,
+                );
+            }
         }
         if !indicator.candles().is_empty() {
-            crate::chart::indicators::plots::paint_candles(context, indicator, price_scale, coords);
-            crate::chart::indicators::plots::paint_price_lines(&painter, indicator, price_scale);
+            if layer == PlotLayer::Foreground {
+                crate::chart::indicators::plots::paint_candles(
+                    context,
+                    indicator,
+                    price_scale,
+                    coords,
+                );
+                crate::chart::indicators::plots::paint_price_lines(
+                    &painter,
+                    indicator,
+                    price_scale,
+                );
+            }
             return;
-        }
-        let visible = crate::chart::rendering::volume_profile::profile_range(coords);
-        for plot in indicator.volume_profiles(visible.clone()) {
-            crate::painting::volume_profile::paint_profile(
-                &context.painter.with_clip_rect(context.rect),
-                &plot.profile,
-                plot.config,
-                plot.color,
-                crate::chart::rendering::volume_profile::profile_span(&plot, coords),
-                crate::painting::volume_profile::ProfileStyle::Study {
-                    right_aligned: plot.right_aligned,
-                    strip: plot.strip.is_some(),
-                    walls_visible: if plot.profile.walls.is_some() {
-                        [3, 4].map(|line| indicator.plot_style(line).visible)
-                    } else {
-                        [true; 2]
-                    },
-                    width: plot.width,
-                    volume_decimals: plot.volume_decimals,
-                },
-                &|price| price_scale.price_to_y(price),
-            );
-        }
-        // Levels lie over every profile they cross.
-        for level in indicator.profile_levels(visible) {
-            crate::painting::volume_profile::paint_level(
-                &painter,
-                &level,
-                crate::chart::rendering::volume_profile::level_span(&level, coords),
-                &|price| price_scale.price_to_y(price),
-            );
         }
         let values = indicator.values();
         let painter = context.painter.with_clip_rect(context.rect);
@@ -461,22 +506,69 @@ impl IndicatorRenderer {
             .start_idx
             .min(coords.x_to_idx(context.rect.left()).saturating_sub(1));
         let display_end = coords.x_to_idx(context.rect.right()).saturating_add(2);
-        paint_fills(
-            &painter,
-            indicator,
-            display_start..display_end,
-            price_scale,
-            coords,
-        );
-        gradient::paint(
-            &painter,
-            indicator,
-            display_start..display_end,
-            price_scale,
-            coords,
-        );
-        crate::chart::indicators::plots::paint_zones(&painter, indicator, price_scale, coords);
-        crate::chart::indicators::projection::paint(&painter, indicator, coords, price_scale);
+        let visible = crate::chart::rendering::volume_profile::profile_range(coords);
+        for plot in indicator.volume_profiles(visible.clone()) {
+            use crate::painting::volume_profile::ProfilePass;
+            let pass = if layer == PlotLayer::Backgrounds {
+                if !plot.config.exact_row_opacity {
+                    continue;
+                }
+                ProfilePass::Rows
+            } else if plot.config.exact_row_opacity {
+                ProfilePass::Foreground
+            } else {
+                ProfilePass::All
+            };
+            crate::painting::volume_profile::paint_profile_pass(
+                &context.painter.with_clip_rect(context.rect),
+                &plot.profile,
+                plot.config,
+                plot.color,
+                crate::chart::rendering::volume_profile::profile_span(&plot, coords),
+                (
+                    crate::painting::volume_profile::ProfileStyle::Study {
+                        right_aligned: plot.right_aligned,
+                        strip: plot.strip.is_some(),
+                        walls_visible: if plot.profile.walls.is_some() {
+                            [3, 4].map(|line| indicator.plot_style(line).visible)
+                        } else {
+                            [true; 2]
+                        },
+                        width: plot.width,
+                        volume_decimals: plot.volume_decimals,
+                    },
+                    pass,
+                ),
+                &|price| price_scale.price_to_y(price),
+            );
+        }
+        if layer == PlotLayer::Foreground {
+            // Levels lie over every profile they cross.
+            for level in indicator.profile_levels(visible) {
+                crate::painting::volume_profile::paint_level(
+                    &painter,
+                    &level,
+                    crate::chart::rendering::volume_profile::level_span(&level, coords),
+                    &|price| price_scale.price_to_y(price),
+                );
+            }
+            paint_fills(
+                &painter,
+                indicator,
+                display_start..display_end,
+                price_scale,
+                coords,
+            );
+            gradient::paint(
+                &painter,
+                indicator,
+                display_start..display_end,
+                price_scale,
+                coords,
+            );
+            crate::chart::indicators::plots::paint_zones(&painter, indicator, price_scale, coords);
+            crate::chart::indicators::projection::paint(&painter, indicator, coords, price_scale);
+        }
 
         // Handle multi-line indicators
         let line_count = indicator.line_count();
@@ -498,6 +590,9 @@ impl IndicatorRenderer {
                 continue;
             }
             let mut plot = indicator.plot_style(line_idx);
+            if (plot.plot_type == PlotType::BackgroundColor) != (layer == PlotLayer::Backgrounds) {
+                continue;
+            }
             if matches!(
                 plot.plot_type,
                 PlotType::Columns | PlotType::BackgroundColor
@@ -878,6 +973,9 @@ impl IndicatorRenderer {
                     }
                 }
             }
+        }
+        if layer == PlotLayer::Backgrounds {
+            return;
         }
         let painter = context.painter.with_clip_rect(context.rect);
         for marker in indicator
@@ -2020,18 +2118,114 @@ mod tests {
         }
     }
 
-    /// Overlay rendering consumes ribbon widths/fades and both crossing directions.
+    /// Literal two-plot saves keep their 4 px crossing strokes and 12 px segments.
+    #[test]
+    fn saved_crossing_segments_keep_their_geometry() {
+        use crate::model::BarData;
+        use crate::studies::StudyTemplate;
+        use crate::widget::Chart;
+        let bars: Vec<_> = (0..320)
+            .map(|i| {
+                let close = 100. + (i as f64 * 0.37).sin() * 10. + i as f64 * 0.01;
+                Bar::new(
+                    Utc.timestamp_opt(1_700_000_000 + i * 60, 0).unwrap(),
+                    close - 0.1,
+                    close + 0.5,
+                    close - 0.5,
+                    close,
+                    10.,
+                )
+            })
+            .collect();
+        for literal in [
+            r#"{"inputs":[["cross_first",{"Choice":1}],["cross_second",{"Choice":2}],["period_0",{"Length":9}],["kind_0",{"Choice":1}],["source_0",{"Choice":3}],["period_1",{"Length":26}],["kind_1",{"Choice":1}],["source_1",{"Choice":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"name":"EMA Cross","scale":"Main","settings":{"background":null,"background_visible":true,"fill_between_levels":false,"fills":[],"gradients":[],"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.EMACross.html","hidden_intervals":[],"level_fill_color":[16,7,0,16],"levels":[],"plot_variants":[[],[]],"plots":[{"color":[255,109,0,255],"pattern":"Solid","plot_type":"JoinedLine","visible":true,"width":1.0},{"color":[67,160,71,255],"pattern":"Solid","plot_type":"JoinedLine","visible":true,"width":1.0}],"precision":null,"price_line_plots":[],"show_legend_values":true,"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"untagged_plots":[],"user_edit_enabled":true},"visible":true}"#,
+            r#"{"inputs":[["cross_first",{"Choice":1}],["cross_second",{"Choice":2}],["period_0",{"Length":9}],["kind_0",{"Choice":0}],["source_0",{"Choice":3}],["period_1",{"Length":21}],["kind_1",{"Choice":0}],["source_1",{"Choice":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"name":"MA Cross","scale":"Main","settings":{"background":null,"background_visible":true,"fill_between_levels":false,"fills":[],"gradients":[],"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.MACross.html","hidden_intervals":[],"level_fill_color":[16,7,0,16],"levels":[],"plot_variants":[[],[]],"plots":[{"color":[255,109,0,255],"pattern":"Solid","plot_type":"JoinedLine","visible":true,"width":1.0},{"color":[67,160,71,255],"pattern":"Solid","plot_type":"JoinedLine","visible":true,"width":1.0}],"precision":null,"price_line_plots":[],"show_legend_values":true,"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"untagged_plots":[],"user_edit_enabled":true},"visible":true}"#,
+            r#"{"inputs":[["cross_first",{"Choice":1}],["cross_second",{"Choice":2}],["period_0",{"Length":10}],["kind_0",{"Choice":0}],["source_0",{"Choice":3}],["period_1",{"Length":10}],["kind_1",{"Choice":1}],["source_1",{"Choice":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"name":"SMA/EMA Cross","scale":"Main","settings":{"background":null,"background_visible":true,"fill_between_levels":false,"fills":[],"gradients":[],"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.MixedMACross.html","hidden_intervals":[],"level_fill_color":[16,7,0,16],"levels":[],"plot_variants":[[],[]],"plots":[{"color":[255,109,0,255],"pattern":"Solid","plot_type":"JoinedLine","visible":true,"width":1.0},{"color":[67,160,71,255],"pattern":"Solid","plot_type":"JoinedLine","visible":true,"width":1.0}],"precision":null,"price_line_plots":[],"show_legend_values":true,"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"untagged_plots":[],"user_edit_enabled":true},"visible":true}"#,
+        ] {
+            let original: StudyTemplate = serde_json::from_str(literal).unwrap();
+            let color = if original.name == "MA Cross" {
+                crate::studies::palette::BLUE
+            } else {
+                crate::studies::palette::LIGHT_BLUE
+            };
+            for visible in [[true, true], [true, false], [false, true], [false, false]] {
+                let mut saved = original.clone();
+                for (plot, visible) in saved.settings.plots.iter_mut().zip(visible) {
+                    plot.visible = visible;
+                }
+                for round_trip in [false, true] {
+                    let restored = saved.create().unwrap();
+                    let study = if round_trip {
+                        StudyTemplate::from_study(restored.as_ref())
+                            .create()
+                            .unwrap()
+                    } else {
+                        restored
+                    };
+                    for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+                        let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+                        chart.add_indicator(study.clone_box());
+                        let ctx = Context::default();
+                        crate::theme::apply_to_egui(&ctx, &theme);
+                        let segments: Vec<_> = shapes(&ctx, &mut chart, 0., Vec::new())
+                            .into_iter()
+                            .filter_map(|shape| match shape {
+                                Shape::LineSegment { points, stroke } if stroke.color == color => {
+                                    Some((
+                                        stroke.width,
+                                        points[0].distance(points[1]),
+                                        stroke.color,
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let count = if visible.into_iter().any(|shown| shown) {
+                            28
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            segments,
+                            vec![(4., 12., color); count],
+                            "{} {visible:?} round_trip={round_trip}",
+                            saved.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rendering paints every preset line, ribbon widths/fades and only chosen crossings.
+    /// Alternating closes 1 and 2 keep SMA(14) at 1.5 while SMA(21) alternates around it.
     #[test]
     fn ribbon_styles_and_crossing_markers_are_painted() {
+        use crate::studies::{DoubleMA, InputValue, TripleMA};
+        let mut triple_cross = TripleMA::default();
+        triple_cross
+            .set_input("cross_first", InputValue::Choice(1))
+            .unwrap();
+        triple_cross
+            .set_input("cross_second", InputValue::Choice(2))
+            .unwrap();
         let cross = MACombination::new(vec![
             AverageLine::new(AverageType::Simple, 1, Color32::BLUE),
             AverageLine::new(AverageType::Simple, 2, Color32::RED),
         ])
         .unwrap();
-        for (study, filled, marked) in [
-            (Box::new(MARibbon::new()) as Box<dyn Indicator>, true, false),
-            (Box::new(MARibbon::muted()), false, false),
-            (Box::new(cross.clone()), false, true),
+        for (study, filled, marked, lines) in [
+            (
+                Box::new(MARibbon::exponential()) as Box<dyn Indicator>,
+                true,
+                false,
+                12,
+            ),
+            (Box::new(MARibbon::muted()), false, false, 12),
+            (Box::new(cross.clone()), false, true, 2),
+            (Box::new(TripleMA::default()), false, false, 3),
+            (Box::new(triple_cross), false, true, 3),
+            (Box::new(DoubleMA::default()), false, false, 2),
             (
                 {
                     let mut pane = crate::studies::ConfiguredStudy::new(Box::new(cross));
@@ -2040,14 +2234,28 @@ mod tests {
                 },
                 false,
                 true,
+                2,
             ),
         ] {
+            assert_eq!(study.colors().len(), lines);
             for (_, theme) in crate::theme::presets() {
                 let mut chart = chart(&[0.0], &[1.0, 2.0]);
                 chart.add_indicator(study.clone_box());
                 let ctx = Context::default();
                 crate::theme::apply_to_egui(&ctx, &theme);
                 let shapes = shapes(&ctx, &mut chart, 0.0, Vec::new());
+                for color in study.colors() {
+                    assert!(
+                        shapes.iter().any(|shape| match shape {
+                            Shape::Path(path) =>
+                                path.stroke.color == egui::epaint::ColorMode::Solid(color),
+                            Shape::LineSegment { stroke, .. } => stroke.color == color,
+                            _ => false,
+                        }),
+                        "{} line {color:?}",
+                        study.name()
+                    );
+                }
                 let fading = shapes.iter().any(|shape| matches!(shape,Shape::Mesh(mesh)
                 if mesh.vertices.len()==4 && mesh.vertices[0].color.a()==38 && mesh.vertices[2].color.a()==10));
                 assert_eq!(fading, filled, "bottom fade");
@@ -2061,6 +2269,49 @@ mod tests {
                 ] {
                     let triangle = shapes.iter().any(|shape| matches!(shape,Shape::Path(path) if path.points.len()==3 && path.fill==color));
                     assert_eq!(triangle, marked, "crossing direction {color:?}");
+                }
+            }
+        }
+        // Crossing plots stay visible when both averages are hidden, in either theme.
+        for name in ["EMA Cross", "MA Cross", "SMA/EMA Cross"] {
+            let mut study = crate::studies::ConfiguredStudy::new(
+                crate::studies::IndicatorFactory::new()
+                    .create(name)
+                    .unwrap(),
+            );
+            study.set_input("period_0", InputValue::Length(1)).unwrap();
+            study.set_input("period_1", InputValue::Length(2)).unwrap();
+            let mut settings = study.settings();
+            settings.plots[0].visible = false;
+            settings.plots[1].visible = false;
+            study.apply_settings(&[], settings).unwrap();
+            let color = if name == "MA Cross" {
+                crate::studies::palette::BLUE
+            } else {
+                crate::studies::palette::LIGHT_BLUE
+            };
+            for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+                let mut chart = chart(&[0.0], &[1.0, 2.0]);
+                chart.add_indicator(Box::new(study.clone()));
+                let ctx = Context::default();
+                crate::theme::apply_to_egui(&ctx, &theme);
+                let painted = shapes(&ctx, &mut chart, 0.0, Vec::new());
+                assert!(
+                    painted
+                        .iter()
+                        .any(|s| matches!(s,Shape::LineSegment {stroke,..} if stroke.color==color)),
+                    "{name}"
+                );
+                for color in &study.colors()[..2] {
+                    assert!(
+                        !painted.iter().any(|s| match s {
+                            Shape::LineSegment { stroke, .. } => stroke.color == *color,
+                            Shape::Path(path) =>
+                                path.stroke.color == egui::epaint::ColorMode::Solid(*color),
+                            _ => false,
+                        }),
+                        "{name} hidden {color:?}"
+                    );
                 }
             }
         }
@@ -2697,5 +2948,114 @@ mod tests {
             })
             .collect();
         assert_eq!(widths, [4.0, 4.0], "falling bar widths {widths:?}");
+    }
+    /// Exact opacity moves only profile rows behind candles, retaining foreground levels.
+    #[test]
+    fn exact_row_opacity_paints_rows_beneath_the_bars() {
+        use crate::studies::{InputValue, StudyTemplate, VolProfileVisible};
+        let bars = [Bar::new(
+            Utc.timestamp_opt(0, 0).unwrap(),
+            10.0,
+            12.0,
+            10.0,
+            12.0,
+            10.0,
+        )];
+        let mut ordinary_values = Vec::new();
+        for exact in [false, true] {
+            let mut study = VolProfileVisible::new(2);
+            study
+                .set_input("show_values", InputValue::Toggle(true))
+                .unwrap();
+            study.set_input("display", InputValue::Choice(0)).unwrap();
+            study.set_input("width", InputValue::Number(50.0)).unwrap();
+            study
+                .set_input("exact_opacity", InputValue::Toggle(exact))
+                .unwrap();
+            study.set_colors(vec![Color32::RED; 8]);
+            let template = StudyTemplate::from_study(&study);
+            let mut study = template.create().unwrap();
+            study.calculate(&bars);
+            study.set_visible_range(0..1);
+            assert_eq!(
+                study.volume_profiles(0..1)[0].config.exact_row_opacity,
+                exact
+            );
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 120.0));
+            let price = PriceMap::new(
+                PriceTransform::default(),
+                PriceRange::new(9.0, 13.0),
+                0.0,
+                120.0,
+                false,
+            );
+            let coords = ChartMapping::new(rect, 30.0, 0, 0, 0.0, price);
+            for layer in [PlotLayer::Backgrounds, PlotLayer::Foreground] {
+                let mut output = Context::default().run_ui(RawInput::default(), |ui| {
+                    IndicatorRenderer::render_study_layer(
+                        &RenderContext::new(ui.painter(), rect),
+                        study.as_ref(),
+                        &bars,
+                        0,
+                        &price,
+                        &coords,
+                        layer,
+                    );
+                });
+                let shapes = std::mem::take(&mut output.shapes);
+                output.drop_without_applying_deltas();
+                let mut values = Vec::new();
+                let mut notes = 0;
+                for shape in &shapes {
+                    if let Shape::Text(text) = &shape.shape {
+                        if text.galley.text() == "Estimated from bars" {
+                            notes += 1;
+                            assert_eq!(
+                                text.galley.job.sections[0].format.color,
+                                Color32::from_rgba_unmultiplied(255, 0, 0, 200)
+                            );
+                        } else {
+                            values.push((text.galley.text().to_owned(), text.pos));
+                        }
+                    }
+                }
+                assert_eq!(
+                    notes,
+                    usize::from(layer == PlotLayer::Foreground),
+                    "source note: {exact}, {layer:?}"
+                );
+                if layer == PlotLayer::Foreground {
+                    assert_eq!(values.len(), 2);
+                    if exact {
+                        assert_eq!(values, ordinary_values);
+                    } else {
+                        ordinary_values = values;
+                    }
+                } else {
+                    assert!(values.is_empty());
+                }
+                let rows: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.fill.r() > 0 && r.fill.g() == 0 => Some(r.fill.a()),
+                        _ => None,
+                    })
+                    .collect();
+                if (layer == PlotLayer::Backgrounds) == exact {
+                    assert!(!rows.is_empty(), "{exact}, {layer:?}");
+                    assert!(
+                        rows.iter()
+                            .all(|&alpha| alpha == if exact { 255 } else { 163 })
+                    );
+                } else {
+                    assert!(rows.is_empty());
+                }
+                assert_eq!(
+                    shapes.iter().any(|s| matches!(&s.shape, Shape::Path(path)
+                    if path.stroke.color == egui::epaint::ColorMode::Solid(Color32::RED))),
+                    layer == PlotLayer::Foreground
+                );
+            }
+        }
     }
 }

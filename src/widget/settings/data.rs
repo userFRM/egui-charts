@@ -104,7 +104,7 @@ impl Default for CandleColorConfig {
     }
 }
 
-/// Status line display options. Saved settings without a field take its default.
+/// Status line display options. Saved omissions keep their former display.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -136,12 +136,25 @@ pub struct StatusLineOptions {
     pub show_change: bool,
     /// Whether the legend shows the percentage price change.
     pub show_change_percent: bool,
-    /// Whether the legend shows volume.
+    /// Whether the legend shows volume. Off by default; saved omissions keep it on.
+    #[serde(default = "saved_legend_volume")]
     pub show_volume: bool,
     /// Whether the legend shows the change of the last price from the previous session's close.
     pub show_last_day_change: bool,
+    /// Whether narrow legends show the close alone. New charts show the session change;
+    /// settings saved without the compact fields keep the bar change.
+    pub compact_legend: bool,
+    /// Retain the compact change choice through settings, templates and layouts.
+    #[serde(default)]
+    pub(crate) compact_legend_day_change: bool,
+    /// Whether the study rows' backdrop is shown; off keeps its opacity.
+    pub show_indicator_background: bool,
     /// Opacity of the study rows' backdrop, from 0 to 100 percent.
     pub indicator_background_opacity: u8,
+}
+
+fn saved_legend_volume() -> bool {
+    true
 }
 
 impl Default for StatusLineOptions {
@@ -159,8 +172,11 @@ impl Default for StatusLineOptions {
             show_ohlc: true,
             show_change: true,
             show_change_percent: true,
-            show_volume: true,
+            show_volume: false,
             show_last_day_change: false,
+            compact_legend: true,
+            compact_legend_day_change: true,
+            show_indicator_background: true,
             indicator_background_opacity: 60,
         }
     }
@@ -266,6 +282,26 @@ impl Default for CrosshairVisibility {
             price_label: true,
         }
     }
+}
+
+/// How the main series merges bars too dense to draw apart, as set in the Canvas tab.
+/// This represents [`ChartConfig::conflation_threshold`](crate::config::ChartConfig::conflation_threshold).
+///
+/// ```
+/// use egui_charts::widget::settings::{ChartSettingsState, Conflation};
+///
+/// let mut settings = ChartSettingsState::default();
+/// settings.conflation = Some(Conflation::Off);
+/// settings.conflation = Some(Conflation::Threshold(2.0));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum Conflation {
+    /// Draw every bar separately, with no threshold.
+    Off,
+    /// Merge bars closer than this many physical pixels. Non-finite and non-positive values
+    /// merge as a one-pixel threshold does.
+    Threshold(f32),
 }
 
 /// Canvas tab: Watermark settings
@@ -594,6 +630,10 @@ pub struct TradingSettings {
     /// Show only side, order type, prices and quantity above the send button, with the order's
     /// exits listed one per line. The ticket's More menu switches it.
     pub compact_ticket: bool,
+    /// Show the order ticket as a movable window over the chart, leaving the chart its full
+    /// width. The ticket header switches it. Defaults to false, including for settings saved
+    /// without this field.
+    pub undocked_ticket: bool,
     /// Show current Bid and Ask tags supplied by the quote source.
     pub bid_ask_labels: bool,
     /// Ask the host to play [`execution_sound`](Self::execution_sound) for every fill, through
@@ -645,6 +685,7 @@ impl Default for TradingSettings {
         Self {
             instant_orders: false,
             compact_ticket: false,
+            undocked_ticket: false,
             bid_ask_labels: false,
             play_execution_sound: false,
             execution_sound: String::new(),
@@ -787,8 +828,10 @@ pub struct OrderFlowSettings {
 /// use egui_charts::widget::settings::ChartSettingsState;
 ///
 /// let mut settings = ChartSettingsState::default();
+/// settings.status_line = egui_charts::widget::settings::StatusLineOptions::default();
 /// settings.candle_colors.show_wick = false;
 /// settings.status_line.show_logo = false;
+/// settings.trading = egui_charts::widget::settings::TradingSettings::default();
 /// settings.trading.instant_orders = true;
 /// settings.alerts.sound_volume = 0.5;
 /// settings.session_background = Some(egui_charts::widget::settings::SessionBackgroundSettings::default());
@@ -892,6 +935,9 @@ pub struct ChartSettingsState {
     /// saved without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crosshair_lines: Option<CrosshairVisibility>,
+    /// Data conflation; absent in older settings, which keep the chart's threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflation: Option<Conflation>,
     /// Watermark appearance.
     pub watermark: WatermarkSettings,
     /// Axis appearance.
@@ -978,6 +1024,7 @@ impl Default for ChartSettingsState {
             pane_separator_color: None,
             crosshair: CrosshairSettings::default(),
             crosshair_lines: None,
+            conflation: None,
             watermark: WatermarkSettings::default(),
             scales_appearance: ScalesAppearanceSettings::default(),
             btns: ButtonsSettings::default(),

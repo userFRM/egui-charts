@@ -40,8 +40,9 @@ use ticket::{OrderTicket, order_quantity};
 /// The trading controls of one chart, connected to the host's [`Broker`].
 ///
 /// Call [`poll`](Self::poll) every frame, [`show_ticket`](Self::show_ticket) before laying out
-/// the chart, so the order ticket takes its panel beside it, and [`show`](Self::show) after the
-/// chart. Open the order ticket with [`open_ticket`](Self::open_ticket), for example from the
+/// the chart, so the order ticket takes its panel beside it or floats over it when undocked,
+/// and [`show`](Self::show) after the chart. Open the order ticket with
+/// [`open_ticket`](Self::open_ticket), for example from the
 /// chart menu's [`Order`](crate::ui::context_menu::ContextMenuAction::Order) entries, and route
 /// the chart's Buy and Sell buttons ([`Chart::take_quote_action`](crate::widget::Chart::take_quote_action)) to [`trade`](Self::trade).
 /// Without a two-sided quote the buttons show the last price while a broker is set.
@@ -94,7 +95,7 @@ pub struct Trading {
     /// came back invalid: they are not asked for again when the broker is live again.
     rules_failed: bool,
     /// Confirmed position orders waiting for their symbol's trading rules.
-    placing: Vec<(u64, Position, OrderRequest)>,
+    placing: Vec<(u64, Position, OrderRequest, Purpose)>,
     ticket: OrderTicket,
     /// A change the user asked for on a line, waiting for confirmation.
     pending: Option<TradingLineAction>,
@@ -191,14 +192,120 @@ struct Preview {
     estimate: Option<OrderPreview>,
 }
 
+/// What a placed order does for the user, which decides the permission it needs beside those of
+/// its order type and exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// An order from the ticket, the depth ladder, Buy and Sell, a preview, a projected order or
+    /// a position exit, which its [`position_bracket`](OrderRequest::position_bracket) marks.
+    Order,
+    /// Closes the whole position.
+    Close,
+    /// Closes part of the position.
+    PartialClose,
+    /// Reverses the position.
+    Reverse,
+}
+
 /// An action sent to the broker, or refused locally, awaiting its answer.
 #[derive(Debug)]
 enum Sent {
-    Place(OrderRequest),
+    Place(OrderRequest, Purpose),
     /// The last listed request may be absent if the order ended before confirmation.
     Cancel(OrderId, Option<OrderRequest>),
-    /// Describe the order before the change, which a refusal leaves in place.
-    Modify(OrderRequest),
+    /// The order before the change, which a refusal leaves in place and describes, and the
+    /// change.
+    Modify(OrderRequest, OrderRequest),
+}
+
+impl Sent {
+    /// Why `capabilities` refuse this action, or `None` when they permit it: an order needs its
+    /// order type, its operation and every exit it carries; a change to a working order needs
+    /// [`modify`](Capabilities::modify), a changed order type and every exit it adds, while the
+    /// exits the order already carries stay, moved or not. A cancellation needs nothing more
+    /// than a writable account.
+    fn refused(&self, capabilities: &Capabilities) -> Option<&'static str> {
+        let (request, kept) = match self {
+            Self::Cancel(..) => return None,
+            Self::Place(request, purpose) => {
+                if !capabilities.accepts(&request.order_type) {
+                    return Some(ORDER_TYPE);
+                }
+                let operation = match purpose {
+                    Purpose::Order => None,
+                    Purpose::Close => {
+                        (!capabilities.close).then_some("the account no longer closes positions")
+                    }
+                    Purpose::PartialClose => (!capabilities.close || !capabilities.partial_close)
+                        .then_some("the account no longer closes part of a position"),
+                    Purpose::Reverse => (!capabilities.reverse)
+                        .then_some("the account no longer reverses positions"),
+                };
+                if operation.is_some() {
+                    return operation;
+                }
+                if request.position_bracket.is_some() && !capabilities.position_exits {
+                    return Some("the account no longer accepts position exits");
+                }
+                (request, None)
+            }
+            Self::Modify(old, request) => {
+                if !capabilities.modify {
+                    return Some("the account no longer changes working orders");
+                }
+                if std::mem::discriminant(&old.order_type)
+                    != std::mem::discriminant(&request.order_type)
+                    && !capabilities.accepts(&request.order_type)
+                {
+                    return Some(ORDER_TYPE);
+                }
+                (request, Some(old))
+            }
+        };
+        let had_take_profit =
+            kept.is_some_and(|old| old.take_profit.is_some() || !old.take_profit_levels.is_empty());
+        let had_stop_loss = kept.is_some_and(|old| old.stop_loss.is_some());
+        if !capabilities.brackets
+            && (request.take_profit.is_some() && !had_take_profit
+                || request.stop_loss.is_some() && !had_stop_loss)
+        {
+            return Some(
+                "the account no longer accepts take profits and stop losses with an order",
+            );
+        }
+        let levels = request.take_profit_levels.len();
+        let kept_levels = kept.map_or(&[][..], |old| old.take_profit_levels.as_slice());
+        let adds_levels = levels > kept_levels.len();
+        let mut previous = kept_levels.iter();
+        let adds_level_stop = request.take_profit_levels.iter().any(|level| {
+            // Deletions keep prices; equal prices must also match a stop to a protected level.
+            let old = if levels < kept_levels.len() {
+                previous.find(|old| {
+                    old.price == level.price
+                        && (level.stop_loss.is_none() || old.stop_loss.is_some())
+                })
+            } else {
+                previous.next()
+            };
+            level.stop_loss.is_some() && old.is_none_or(|old| old.stop_loss.is_none())
+        });
+        if (adds_levels || adds_level_stop)
+            && (!capabilities.brackets || !capabilities.take_profit_levels)
+        {
+            return Some("the account no longer accepts several take profits");
+        }
+        if adds_levels
+            && capabilities
+                .max_take_profit_levels
+                .is_some_and(|max| levels > max)
+        {
+            return Some("the order has more take-profit levels than the account accepts");
+        }
+        if adds_level_stop && !capabilities.take_profit_level_stops {
+            return Some("the account no longer accepts a stop loss for each take-profit level");
+        }
+        None
+    }
 }
 
 impl Default for Trading {
@@ -383,8 +490,8 @@ impl Trading {
     /// trading rules stay.
     fn listen(&mut self) {
         // Their rules answers belong to the old stream, whose positions may have changed unseen.
-        for (_, _, order) in std::mem::take(&mut self.placing) {
-            self.refuse(Sent::Place(order), NOT_LIVE);
+        for (_, _, order, purpose) in std::mem::take(&mut self.placing) {
+            self.refuse(Sent::Place(order, purpose), NOT_LIVE);
         }
         self.pending = None;
         self.quoted = None;
@@ -407,6 +514,7 @@ impl Trading {
     }
 
     /// The order types and features the account accepts; none before the broker reports them.
+    /// A read-only account has no effective order permissions, including cancellation.
     pub fn capabilities(&self) -> Capabilities {
         self.account
             .as_ref()
@@ -445,8 +553,11 @@ impl Trading {
         }
     }
 
-    /// Opens the order ticket filled from `request`, for the user to check and submit.
+    /// Opens the order ticket filled from `request`, unless the account is read-only.
     pub fn open_ticket(&mut self, request: OrderRequest) {
+        if self.capabilities().read_only {
+            return;
+        }
         self.load_rules(&request.symbol);
         self.ticket.open(&request);
     }
@@ -472,6 +583,9 @@ impl Trading {
     /// at once with instant orders for a market order the account and symbol take in full,
     /// otherwise in the ticket with the preset applied.
     pub fn trade(&mut self, symbol: String, side: OrderSide) {
+        if self.capabilities().read_only {
+            return;
+        }
         if self.service.is_some() && self.applied_preset().is_some() {
             self.quoted = Some((symbol, side));
         } else {
@@ -497,14 +611,14 @@ impl Trading {
             self.ticket.open = false;
             request.quantity = quantity;
             request.time_in_force = self.rules.time_in_force[0];
-            self.place(request);
+            self.place(request, Purpose::Order);
         } else {
             self.open_ticket(request);
         }
     }
 
-    fn place(&mut self, request: OrderRequest) {
-        if let Some((service, key)) = self.live_service(Sent::Place(request.clone())) {
+    fn place(&mut self, request: OrderRequest, purpose: Purpose) {
+        if let Some((service, key)) = self.live_service(Sent::Place(request.clone(), purpose)) {
             service.place(request, self.inbox.reply(key));
         }
     }
@@ -517,15 +631,24 @@ impl Trading {
         }
     }
 
-    /// Tracks `sent` and returns the live broker with its answer key. While the broker is not
-    /// live, nothing is sent and the next [`poll`](Self::poll) reports that action as refused.
+    /// Tracks a mutation only if the broker is live and the account's current capabilities
+    /// permit it, as [`Sent::refused`] checks. Otherwise the next [`poll`](Self::poll) reports
+    /// it as refused.
     fn live_service(&mut self, sent: Sent) -> Option<(Arc<dyn Broker>, u64)> {
-        let service = self.service.clone()?;
+        let service = self.service.as_ref()?;
         if !self.is_connected() {
             self.refuse(sent, NOT_LIVE);
             return None;
         }
-        Some((service, self.track(sent)))
+        if self.capabilities().read_only {
+            self.refuse(sent, "the account is read-only");
+            return None;
+        }
+        if let Some(reason) = sent.refused(&self.capabilities()) {
+            self.refuse(sent, reason);
+            return None;
+        }
+        Some((service.clone(), self.track(sent)))
     }
 
     /// Allocates an answer key and keeps the action until its answer is read.
@@ -592,6 +715,9 @@ impl Trading {
 
 /// Why an order is refused while the broker is not live.
 const NOT_LIVE: &str = "the broker is not connected";
+
+/// Why an order or a change is refused once the account stops accepting its order type.
+const ORDER_TYPE: &str = "the account no longer accepts this order type";
 
 #[cfg(test)]
 mod tests {
@@ -747,6 +873,7 @@ mod tests {
                 "expiry first",
                 "changed",
                 "withdrawn",
+                "operation withdrawn",
             ] {
                 let broker = Arc::new(Recorder::default());
                 let mut trading = Trading::default();
@@ -798,6 +925,21 @@ mod tests {
                     let event = AccountEvent::Account(account);
                     trading.apply(&egui::Context::default(), event, &mut Toasts::new());
                 }
+                if response == "operation withdrawn" {
+                    // The order type stays accepted: only the operation's own permission goes.
+                    let capabilities = Capabilities {
+                        market: true,
+                        limit: true,
+                        stop: true,
+                        close: operation != "close",
+                        reverse: operation != "reverse",
+                        position_exits: !operation.ends_with("loss")
+                            && !operation.ends_with("profit"),
+                        ..Capabilities::default()
+                    };
+                    let event = AccountEvent::Account(Account::new("USD", 0.0, capabilities));
+                    trading.apply(&egui::Context::default(), event, &mut Toasts::new());
+                }
                 if response == "invalid" {
                     rules.time_in_force.clear();
                 }
@@ -825,6 +967,11 @@ mod tests {
                     "invalid" | "expiry first" => Some("the broker returned invalid trading rules"),
                     "changed" => Some("the position changed before the order was sent"),
                     "withdrawn" => Some("the account no longer accepts this order type"),
+                    "operation withdrawn" => Some(match operation {
+                        "close" => "the account no longer closes positions",
+                        "reverse" => "the account no longer reverses positions",
+                        _ => "the account no longer accepts position exits",
+                    }),
                     _ => None,
                 };
                 let expected_messages: Vec<_> = reason

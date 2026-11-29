@@ -6413,10 +6413,12 @@ fn switching_from_candles_to_range_requests_deferred_executions() {
     assert!(feed.trades.lock().unwrap().is_empty());
 
     chart.set_chart_type(crate::model::ChartType::Range);
-    chart.set_chart_type_params(crate::model::ChartTypeParams {
+    let mut params = crate::model::ChartTypeParams {
         range_size: 4.0,
         ..Default::default()
-    });
+    };
+    params.styles.range.phantom_bars = true;
+    chart.set_chart_type_params(params);
     frames.run(&mut chart);
     assert_eq!(chart.range_bar_source(), Some(OhlcApproximation));
     let tape = [100.0, 96.0, 104.0, 100.0]
@@ -6450,10 +6452,12 @@ fn range_bars_are_built_from_the_held_trades() {
         let feed = Arc::new(Script::default());
         let mut chart = fed(&feed, Some("A"));
         chart.set_chart_type(crate::model::ChartType::Range);
-        chart.set_chart_type_params(crate::model::ChartTypeParams {
+        let mut params = crate::model::ChartTypeParams {
             range_size: 4.0,
             ..Default::default()
-        });
+        };
+        params.styles.range.phantom_bars = true;
+        chart.set_chart_type_params(params);
         let mut frames = Frames::new();
         frames.run(&mut chart);
         feed.resolve().send(Ok(Instrument::new("A")));

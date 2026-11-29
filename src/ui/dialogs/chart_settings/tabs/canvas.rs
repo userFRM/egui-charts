@@ -7,7 +7,9 @@ use crate::model::LineStyle;
 use crate::theme::Theme;
 use crate::theme::ThemeExt;
 use crate::tokens::DESIGN_TOKENS;
-use crate::widget::settings::{BackgroundType, ButtonVisibility, GridLinesMode, WatermarkMode};
+use crate::widget::settings::{
+    BackgroundType, ButtonVisibility, Conflation, GridLinesMode, WatermarkMode,
+};
 use egui::{RichText, Ui};
 
 impl SettingsDialog {
@@ -195,6 +197,51 @@ impl SettingsDialog {
                     if changed {
                         dialog.settings.crosshair_lines = Some(shown);
                     }
+                });
+
+                self.draw_setting_row_with_controls(ui, "Data conflation", theme, |ui, dialog| {
+                    let ctx = ui.ctx().clone();
+                    let label = |choice: Conflation| match choice {
+                        Conflation::Off => l10n::text(&ctx, "Off"),
+                        Conflation::Threshold(pixels) => l10n::format_text(
+                            &ctx,
+                            "Below {pixels} px",
+                            &[("pixels", pixels.to_string())],
+                        ),
+                    };
+                    // What a new chart holds when a host builds settings without the choice.
+                    let chosen = dialog
+                        .settings
+                        .conflation
+                        .unwrap_or(Conflation::Threshold(1.0));
+                    let mut choices = vec![
+                        Conflation::Off,
+                        Conflation::Threshold(1.0),
+                        Conflation::Threshold(2.0),
+                        Conflation::Threshold(4.0),
+                    ];
+                    // Keep a threshold supplied by the host among the choices.
+                    if !choices.contains(&chosen) {
+                        choices.push(chosen);
+                    }
+                    styled_dropdown(
+                        ui,
+                        "conflation",
+                        DESIGN_TOKENS.sizing.settings_dialog.dropdown_width,
+                        theme.ui.text,
+                        &label(chosen),
+                        |ui| {
+                            for choice in choices {
+                                if ui
+                                    .selectable_label(choice == chosen, label(choice))
+                                    .clicked()
+                                {
+                                    dialog.settings.conflation = Some(choice);
+                                }
+                            }
+                        },
+                    )
+                    .accessible_name(l10n::text(&ctx, "Data conflation"));
                 });
 
                 ui.add_space(ui.active_theme().spacing.xxl);

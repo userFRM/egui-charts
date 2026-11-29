@@ -44,7 +44,8 @@ pub(super) fn show_position(
     let label_color = look.and_then(|look| look.label_color).unwrap_or(color);
     let quantity_color = look.and_then(|look| look.quantity_color).unwrap_or(color);
     let button_color = look.and_then(|look| look.button_color).unwrap_or(color);
-    let close = look.and_then(|look| look.close).unwrap_or(options.close);
+    let writable = options.writable();
+    let close = writable && look.and_then(|look| look.close).unwrap_or(options.close);
     let size = position.quantity.abs();
     let entry = position.average_price;
     let y = mapping.price_to_y(entry);
@@ -79,7 +80,10 @@ pub(super) fn show_position(
             options,
         )
     };
-    let exits = offered_exits(options.take_profit, options.stop_loss);
+    let exits = offered_exits(
+        writable && options.take_profit,
+        writable && options.stop_loss,
+    );
     let quantity = layout(
         quantity_text(options.formatter, &position.symbol, size),
         Color32::WHITE,
@@ -400,6 +404,9 @@ fn position_menu(
     closable: bool,
 ) -> Option<TradingLineAction> {
     const FIXED: &str = "The position cannot be closed or reversed on the chart";
+    if capabilities.read_only {
+        return None;
+    }
     if menu_entry(
         ui,
         "Close position",

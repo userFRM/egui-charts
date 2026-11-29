@@ -172,6 +172,14 @@ impl ChartSettingsState {
             price_source: Some(chart.config().price_source),
             events: chart.event_visibility().clone(),
             show_session_breaks: Some(config.show_session_breaks),
+            conflation: Some(match config.conflation_threshold {
+                None => super::Conflation::Off,
+                Some(pixels) if pixels.is_finite() && pixels > 0.0 => {
+                    super::Conflation::Threshold(pixels)
+                }
+                // Other host thresholds draw as one pixel, and NaN cannot round-trip in JSON.
+                Some(_) => super::Conflation::Threshold(1.0),
+            }),
             extended_hours: Some(chart.extended_hours()),
             overnight_hours: Some(chart.overnight_hours()),
             back_adjust_futures: chart.back_adjust_futures,
@@ -297,6 +305,9 @@ impl ChartSettingsState {
         settings.status_line.show_indicator_inputs = config.show_indicator_inputs;
         settings.status_line.show_indicator_values = config.show_indicator_last_val;
         settings.status_line.show_last_day_change = config.show_last_day_change;
+        settings.status_line.compact_legend = config.compact_legend;
+        settings.status_line.compact_legend_day_change = config.compact_legend_day_change;
+        settings.status_line.show_indicator_background = config.show_indicator_backdrop;
         settings.status_line.indicator_background_opacity =
             (config.indicator_backdrop_opacity.clamp(0.0, 1.0) * 100.0).round() as u8;
         settings.scales_and_lines.axis_layout = chart
@@ -525,6 +536,15 @@ impl ChartSettingsState {
     /// merges and splits carried over from the chart, which were made for the old values;
     /// [`Chart::set_chart_type_params`] sets them as given.
     pub fn apply_to_chart(&self, chart: &mut Chart) -> Result<(), ChartSettingsError> {
+        self.apply(chart, false)
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn preview_on_chart(&self, chart: &mut Chart) -> Result<(), ChartSettingsError> {
+        self.apply(chart, true)
+    }
+
+    fn apply(&self, chart: &mut Chart, preview: bool) -> Result<(), ChartSettingsError> {
         let timezone = self.validate()?;
         if let Some(params) = &self.chart_type_params {
             if let Some(error) = params.invalid(chart.chart_type()) {
@@ -541,7 +561,10 @@ impl ChartSettingsState {
             chart.config_mut().price_source = source;
         }
         chart.set_liquidity_heatmap_config(self.order_flow.heatmap);
-        chart.set_depth_retention(self.order_flow.heatmap_retention);
+        // Trimming tiers also changes live sampling, so keep both until acceptance.
+        if !preview {
+            chart.set_depth_retention(self.order_flow.heatmap_retention);
+        }
         chart.set_liquidity_heatmap(self.order_flow.show_heatmap);
         chart.set_order_book_view(self.order_flow.order_book.clone());
         chart.set_order_book_visible(self.order_flow.show_order_book);
@@ -694,6 +717,9 @@ impl ChartSettingsState {
         config.show_legend_badge = self.status_line.show_logo;
         config.show_market_status = self.status_line.show_market_status;
         config.show_last_day_change = self.status_line.show_last_day_change;
+        config.compact_legend = self.status_line.compact_legend;
+        config.compact_legend_day_change = self.status_line.compact_legend_day_change;
+        config.show_indicator_backdrop = self.status_line.show_indicator_background;
         config.indicator_backdrop_opacity =
             f32::from(self.status_line.indicator_background_opacity.min(100)) / 100.0;
         config.show_symbol_labels = self.status_line.show_symbol;
@@ -755,6 +781,13 @@ impl ChartSettingsState {
         }
         if let Some(color) = self.price_target_negative_color {
             config.price_target_negative_color = color;
+        }
+
+        if let Some(conflation) = self.conflation {
+            config.conflation_threshold = match conflation {
+                super::Conflation::Off => None,
+                super::Conflation::Threshold(pixels) => Some(pixels),
+            };
         }
 
         set_unless_resolved(
@@ -849,7 +882,10 @@ impl ChartSettingsState {
         chart.applied_config_scale_mode = mode;
         if mode != chart.state.price_scale().options().mode {
             chart.state.price_scale_mut().reset();
-            chart.state.clear_zoom_history();
+            // A preview can return to the scale mode these zoom steps belong to.
+            if !preview {
+                chart.state.clear_zoom_history();
+            }
         }
         if self.scales_and_lines.auto_scale {
             chart.state.price_scale_mut().reset();
@@ -1972,6 +2008,7 @@ mod tests {
         let before = chart.chart_type_params().clone();
         let mut edited = before.clone();
         edited.tpo_blocks = false;
+        edited.tpo_letters = false;
         edited.tpo_profile_period = TPOProfilePeriod::Week;
         edited.tpo_profile_periods = 3;
         edited.tpo_volume_profile = true;
@@ -2007,6 +2044,14 @@ mod tests {
             .restore(&serde_json::from_str(&saved).unwrap())
             .unwrap();
         assert_eq!(restored.chart_type_params(), &edited);
+        // Display choices saved before Hidden retain their indices and their appearance.
+        let legacy: crate::studies::StudyTemplate = serde_json::from_str(r#"{"name":"Time Price Opportunity","inputs":[["period",{"Length":30}],["row_ticks",{"Length":0}],["value_area",{"Number":70.0}],["split_sessions",{"Toggle":false}],["single_prints",{"Toggle":false}],["midpoint",{"Toggle":false}],["statistics",{"Toggle":false}],["display",{"Choice":0}],["sessions",{"Choice":0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TimePriceOpportunity.html","plots":[],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,16,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let restored = legacy.create().unwrap();
+        assert_eq!(restored.settings(), legacy.settings);
+        assert_eq!(
+            restored.tpo().unwrap().display_mode,
+            crate::model::TPODisplayMode::Letters
+        );
     }
 
     /// A Heikin-Ashi layout without the chart type's style, or without any chart type styles,

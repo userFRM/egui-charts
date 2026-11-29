@@ -2,7 +2,7 @@
 //! reads the trend of its SAR on those bars. A crossing requires a strict inequality now and the
 //! opposite inequality or equality one bar ago.
 
-use super::{StrategyFactory, length, number, number_input, set_input, timeframe};
+use super::{StrategyFactory, number, number_input, set_input, timeframe};
 use crate::model::{Bar, OrderSide, OrderType, PriceSource, StudySource, Timeframe};
 use crate::strategies::{OrderSize, Strategy, StrategyContext};
 use crate::studies::{
@@ -75,7 +75,7 @@ impl StudyStrategy {
         if matches!(rule, Rule::TwoAverages) {
             studies.push(Box::new(SMA::new(26)));
         }
-        let inputs = match rule {
+        let mut inputs = match rule {
             // Indices 0 and 1 keep their meaning for strategies saved with Long or Short.
             Rule::DirectedBollinger => vec![StudyInput::new(
                 "direction",
@@ -89,6 +89,8 @@ impl StudyStrategy {
                 InputValue::Timeframe(None),
                 InputKind::Timeframe,
             )],
+            // Held here, not in the study, so that setting one never moves another.
+            Rule::Sar => ParabolicSAR::default().inputs(),
             Rule::Rsi | Rule::Stochastic => {
                 let (low, high) = if matches!(rule, Rule::Rsi) {
                     (30., 70.)
@@ -102,6 +104,25 @@ impl StudyStrategy {
             }
             _ => Vec::new(),
         };
+        if matches!(rule, Rule::Macd | Rule::Rating) {
+            inputs.push(StudyInput::new(
+                "ema_seed",
+                "EMA seed",
+                InputValue::Choice(0),
+                InputKind::Choice(vec!["Simple average".into(), "First value".into()]),
+            ));
+        }
+        if matches!(rule, Rule::Rating) {
+            inputs.push(StudyInput::new(
+                "rules",
+                "Rule set",
+                InputValue::Choice(0),
+                InputKind::Choice(vec![
+                    "Falling ADX, EMA 13 trend, 25-bar cloud".into(),
+                    "Rising ADX, EMA 50 trend, 26-bar cloud".into(),
+                ]),
+            ));
+        }
         Self {
             rule,
             studies,
@@ -184,6 +205,9 @@ fn crosses(a: &[f64], b: &[f64], at: usize) -> bool {
 
 impl Strategy for StudyStrategy {
     fn study_inputs(&self) -> Vec<StudyInput> {
+        if matches!(self.rule, Rule::Sar) {
+            return self.inputs.clone();
+        }
         let mut inputs = Vec::new();
         for (index, study) in self.studies.iter().enumerate() {
             for mut input in study.inputs() {
@@ -194,6 +218,12 @@ impl Strategy for StudyStrategy {
                 // The signals read only the RSI line, so the study's smoothing, bands and
                 // divergence are not inputs here; `set_input` still passes them to the study.
                 if matches!(self.rule, Rule::Rsi) && input.id != "period" {
+                    continue;
+                }
+                // Average signals read the base line only; keep presentation smoothing out.
+                if matches!(self.rule, Rule::Average | Rule::TwoAverages)
+                    && input.id.starts_with("smoothing")
+                {
                     continue;
                 }
                 if matches!(self.rule, Rule::TwoAverages) {
@@ -217,6 +247,29 @@ impl Strategy for StudyStrategy {
     fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), &'static str> {
         if self.inputs.iter().any(|input| input.id == id) {
             set_input(&mut self.inputs, id, value)?;
+            if matches!(id, "ema_seed" | "rules") {
+                let first = self
+                    .inputs
+                    .iter()
+                    .any(|input| input.id == "ema_seed" && input.value == InputValue::Choice(1));
+                let alternative = self
+                    .inputs
+                    .iter()
+                    .any(|input| input.id == "rules" && input.value == InputValue::Choice(1));
+                let mut fresh: Box<dyn Indicator> = match self.rule {
+                    Rule::Macd => Box::new(MACD::default().seeded_from_first(first)),
+                    Rule::Rating => {
+                        Box::new(TechnicalRatings::default().with_calculation(first, alternative))
+                    }
+                    _ => unreachable!("calculation modes belong to MACD and Technical Ratings"),
+                };
+                for input in self.studies[0].inputs() {
+                    fresh
+                        .set_input(&input.id, input.value)
+                        .map_err(|_| "invalid strategy study input")?;
+                }
+                self.studies[0] = fresh;
+            }
         } else if matches!(self.rule, Rule::TwoAverages) {
             let (prefix, id) = id.split_once('.').ok_or("unknown strategy input")?;
             let index = match prefix {
@@ -241,6 +294,11 @@ impl Strategy for StudyStrategy {
             && number(&self.inputs, "oversold") >= number(&self.inputs, "overbought")
         {
             return Err("oversold must be below overbought");
+        }
+        if matches!(self.rule, Rule::Sar)
+            && number(&self.inputs, "initial_af") > number(&self.inputs, "max_af")
+        {
+            return Err("start must not be above max value");
         }
         if matches!(self.rule, Rule::Rating)
             && let (Some(chart), Some(interval)) =
@@ -281,6 +339,14 @@ impl Strategy for StudyStrategy {
     }
 
     fn prepare(&mut self, bars: &[Bar]) {
+        if matches!(self.rule, Rule::Sar) {
+            let input = |id: &str| number(&self.inputs, id);
+            self.studies[0] = Box::new(ParabolicSAR::new(
+                input("initial_af"),
+                input("af_step"),
+                input("max_af"),
+            ));
+        }
         let calculation = self.calculation_timeframe().is_some();
         for study in &mut self.studies {
             study.calculate(if calculation {
@@ -305,13 +371,7 @@ impl Strategy for StudyStrategy {
         let zero = vec![0.; bars.len()];
         let values = self.studies[0].values();
         let line = |column| values.line(column);
-        // MACD reveals its seeded history only after its whole-run warm-up.
-        // Do not trade those earlier values before a prefix could have exposed them.
         let schema = self.studies[0].inputs();
-        let warmup = match self.rule {
-            Rule::Macd => length(&schema, "slow_period").max(length(&schema, "signal_period")),
-            _ => 1,
-        };
         // Whether the SAR is in an uptrend on each bar, which its one column does not tell.
         let trend = match self.rule {
             Rule::Sar => ParabolicSAR::new(
@@ -322,20 +382,9 @@ impl Strategy for StudyStrategy {
             .trends(bars),
             _ => Vec::new(),
         };
-        let mut usable = 0;
         self.signals = (0..bars.len())
             .map(|i| {
                 let bar = &bars[i];
-                let valid = match self.rule {
-                    Rule::SuperTrend => {
-                        [bar.high, bar.low, bar.close].iter().all(|v| v.is_finite())
-                    }
-                    _ => bar.close.is_finite(),
-                };
-                usable += usize::from(valid);
-                if usable < warmup {
-                    return [None, None];
-                }
                 let previous = i.checked_sub(1);
                 let value = |column| values.value(column, i);
                 let before = |column| previous.and_then(|i| values.value(column, i));

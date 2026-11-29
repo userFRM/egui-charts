@@ -616,7 +616,7 @@ impl Chart {
                 config.height = height;
                 config.show_grid = self.config.show_grid && Some(entry) == first;
                 let mut panel = IndicatorPane::with_config(config);
-                panel.legend_backdrop = self.config.indicator_backdrop_opacity;
+                panel.legend_backdrop = self.config.indicator_backdrop();
                 panel.background = Some((
                     self.background_frame(panel_rect),
                     self.config.background_style,
@@ -737,6 +737,7 @@ impl Chart {
                 .any(|d| d.series_layer.is_some());
             #[cfg(feature = "drawings")]
             let mut marks = vec![None; if layered { members.len() } else { 0 }];
+            let mut title_selected = false;
             for (paint_row, (entry, indicator, mut panel, legend_row_height, assignment)) in
                 panels.into_iter().enumerate()
             {
@@ -1098,40 +1099,30 @@ impl Chart {
                         ),
                     );
                     let toggle_id = ui.scope_id().with((key, "toggle"));
-                    // A maximized pane is drawn alone and expanded: its header has nothing to collapse.
-                    let toggle = ui
-                        .add_enabled_ui(maximized.is_none(), |ui| {
-                            ui.interact(header, toggle_id, Sense::click())
-                        })
-                        .inner
-                        .on_hover_text(l10n::text(
-                            ui.ctx(),
-                            if collapsed {
-                                "Expand pane"
-                            } else {
-                                "Collapse pane"
-                            },
-                        ));
-                    let translated_label = l10n::text(
-                        ui.ctx(),
-                        if collapsed {
-                            "Expand pane"
-                        } else {
-                            "Collapse pane"
-                        },
-                    );
-                    toggle.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Button,
-                            toggle.enabled(),
-                            &translated_label,
-                        )
-                    });
-                    ui.ctx()
-                        .accesskit_node_builder(toggle.id, |node| node.set_expanded(!collapsed));
-                    if toggle.clicked() && !control_clicked && !ui.input(|i| i.modifiers.command) {
-                        pending_pane_collapse = Some((pane_id, !collapsed));
-                        ui.ctx().request_repaint();
+                    let title_response = ui.interact(header, toggle_id, Sense::click());
+                    if collapsed {
+                        let label = l10n::text(ui.ctx(), "Expand pane");
+                        title_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                title_response.enabled(),
+                                &label,
+                            )
+                        });
+                        ui.ctx().accesskit_node_builder(title_response.id, |node| {
+                            node.set_expanded(false)
+                        });
+                        if title_response.clicked()
+                            && !control_clicked
+                            && !ui.input(|i| i.modifiers.command)
+                        {
+                            pending_pane_collapse = Some((pane_id, false));
+                            ui.ctx().request_repaint();
+                        }
+                        title_response.on_hover_text(label);
+                    } else {
+                        // The legend controls receive row clicks too; the title selects below.
+                        pane_response = pane_response.union(title_response);
                     }
                     if self.pane_collapse_click(ui.ctx()) {
                         pane_response.flags.remove(egui::response::Flags::CLICKED);
@@ -1262,7 +1253,6 @@ impl Chart {
                         self.drawings.set_covers(chart_rect, covers);
                     }
                     if !collapsed
-                        && !toggle.clicked()
                         && !control_clicked
                         && pane_response.clicked()
                         && !drawing_tool_active
@@ -1270,9 +1260,22 @@ impl Chart {
                         && !marking
                         && let Some(click_pos) = pane_response.interact_pointer_pos()
                     {
-                        let hit = study_at(click_pos);
-                        if hit.is_some() || pending_pane_selection.is_none() {
-                            pending_pane_selection = Some(hit);
+                        // A title takes precedence over any plot beneath it, including later rows.
+                        let title = id.filter(|_| header.contains(click_pos)).map(|id| {
+                            if study.is_some() {
+                                ChartElementId::Indicator(id)
+                            } else {
+                                ChartElementId::Series(id)
+                            }
+                        });
+                        if title.is_some() {
+                            pending_pane_selection = Some(title);
+                            title_selected = true;
+                        } else if !title_selected {
+                            let hit = study_at(click_pos);
+                            if hit.is_some() || pending_pane_selection.is_none() {
+                                pending_pane_selection = Some(hit);
+                            }
                         }
                         #[cfg(feature = "drawings")]
                         {

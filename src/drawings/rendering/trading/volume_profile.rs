@@ -1,8 +1,8 @@
 //! Volume tools: anchored VWAP and the fixed range and anchored volume profiles
 
 use crate::data::{
-    FootprintBarView, FootprintView, ProfileSource, StudyDataRequest, VolumeProfile,
-    VolumeProfileConfig,
+    FootprintBarView, FootprintView, ProfilePlacement, ProfileSource, StudyDataRequest,
+    VolumeProfile, VolumeProfileConfig,
 };
 use crate::drawings::domain::Drawing;
 use crate::drawings::domain::DrawingToolType;
@@ -415,7 +415,8 @@ impl Drawing {
     }
 
     /// Draws the profile of `bars`, the span that starts at bar `first`, as
-    /// rows beside the first anchor, or at the pane's right edge when anchored,
+    /// rows from either end of the span, as configured, or the pane's right edge when anchored,
+    /// the widest taking the configured share of the span or pane,
     /// with a tint over the measured bars' price and time range and, where its switches show
     /// them, the developing point of control and value area over the bars.
     fn draw_volume_profile(
@@ -432,6 +433,7 @@ impl Drawing {
         let Some(profile) = profile.as_ref() else {
             return;
         };
+        let anchored = self.tool_type == DrawingToolType::AnchoredVolumeProfile;
         crate::painting::volume_profile::paint_profile(
             painter,
             profile,
@@ -439,7 +441,9 @@ impl Drawing {
             self.color,
             left..right,
             ProfileStyle::Drawing {
-                anchored: self.tool_type == DrawingToolType::AnchoredVolumeProfile,
+                anchored,
+                right_aligned: anchored || config.placement == ProfilePlacement::Right,
+                width: f32::from(config.histogram_width.clamp(1, 100)) / 100.0,
                 poc_width: self.stroke_width,
                 volume_decimals: view
                     .instrument
@@ -2079,11 +2083,15 @@ mod tests {
         }
     }
 
-    /// Rows retain their gaps on either scale, leave two thirds of the span clear,
+    /// Rows retain their gaps on either scale and take their configured side and width,
     /// and anchored rows grow left from the pane edge independently of the range tint.
     #[test]
     fn volume_profile_rows_are_drawn_on_either_scale_orientation() {
-        use crate::data::{ProfileDisplay, VolumeProfileConfig};
+        use crate::data::{
+            ProfileDisplay::{Total, UpDown},
+            ProfilePlacement::{Left, Right},
+            VolumeProfileConfig,
+        };
         let bars = sample_bars();
         let upright = |price: f64| (16.0 - price) as f32 * 50.0;
         let inverted = |price: f64| (price - 8.0) as f32 * 50.0;
@@ -2093,19 +2101,36 @@ mod tests {
             DrawingToolType::AnchoredVolumeProfile,
         ] {
             for price_to_y in [&upright as &dyn Fn(f64) -> f32, &inverted] {
-                for (width, row_count, row_height, display, va_lines) in [
-                    (400.0, 24, 11.5, ProfileDisplay::Total, false),
-                    (24.0, 24, 11.5, ProfileDisplay::Total, false),
-                    (24.0, 4, 74.0, ProfileDisplay::UpDown, true),
-                    (1200.0, 24, 11.5, ProfileDisplay::Total, false),
-                    (400.0, 1000, 0.15, ProfileDisplay::Total, false),
-                    (400.0, 4, 74.0, ProfileDisplay::UpDown, false),
-                    (400.0, 4, 74.0, ProfileDisplay::UpDown, true),
+                for (
+                    width,
+                    row_count,
+                    row_height,
+                    display,
+                    va_lines,
+                    placement,
+                    histogram_width,
+                    show_rows,
+                ) in [
+                    (400.0, 24, 11.5, Total, false, Left, 30, true),
+                    (24.0, 24, 11.5, Total, false, Left, 30, true),
+                    (24.0, 4, 74.0, UpDown, true, Left, 30, true),
+                    (1200.0, 24, 11.5, Total, false, Left, 30, true),
+                    (400.0, 1000, 0.15, Total, false, Left, 30, true),
+                    (400.0, 4, 74.0, UpDown, false, Left, 30, true),
+                    (400.0, 4, 74.0, UpDown, true, Left, 30, true),
+                    (400.0, 24, 11.5, Total, false, Right, 30, true),
+                    (400.0, 4, 74.0, UpDown, true, Right, 50, true),
+                    (24.0, 24, 11.5, Total, false, Left, 100, true),
+                    (24.0, 24, 11.5, Total, false, Right, 100, true),
+                    (400.0, 4, 74.0, UpDown, true, Left, 30, false),
                 ] {
                     let mut drawing = Drawing::new(1, tool);
                     let mut config = VolumeProfileConfig::new(row_count, 0.7).unwrap();
                     config.display = display;
                     config.show_value_area_lines = va_lines;
+                    config.show_rows = show_rows;
+                    config.placement = placement;
+                    config.histogram_width = histogram_width;
                     drawing.volume_profile = Some(config);
                     let view = ChartView {
                         price_formatter: None,
@@ -2163,10 +2188,24 @@ mod tests {
                         "range has a faint tint"
                     );
                     let rows = &rects[1..];
-                    let split = display == ProfileDisplay::UpDown;
-                    assert_eq!(rows.len(), row_count * if split { 2 } else { 1 });
+                    let split = display == UpDown;
+                    assert_eq!(
+                        rows.len(),
+                        if show_rows {
+                            row_count * if split { 2 } else { 1 }
+                        } else {
+                            0
+                        }
+                    );
                     let anchored = tool == DrawingToolType::AnchoredVolumeProfile;
-                    let edge = if anchored { 800.0 } else { 100.0 };
+                    let right = anchored || placement == Right;
+                    let edge = if anchored {
+                        800.0
+                    } else if right {
+                        100.0 + width
+                    } else {
+                        100.0
+                    };
                     let mut widest = 0.0_f32;
                     for row in rows.chunks(if split { 2 } else { 1 }) {
                         let mut row_width = 0.0;
@@ -2176,7 +2215,7 @@ mod tests {
                             row_width += segment.rect.width();
                         }
                         assert!(
-                            ((if anchored {
+                            ((if right {
                                 row[0].rect.right()
                             } else {
                                 row[0].rect.left()
@@ -2188,10 +2227,14 @@ mod tests {
                     }
                     let span_width = if anchored { clip.width() } else { width };
                     assert!(
-                        (widest - span_width * 0.3).abs() < 1e-3,
+                        !show_rows
+                            || (widest
+                                - span_width * f32::from(histogram_width.clamp(1, 100)) / 100.0)
+                                .abs()
+                                < 1e-3,
                         "widest row {widest}"
                     );
-                    if split {
+                    if split && show_rows {
                         // Four 1.5-price rows have totals 83 1/3, 350, 619 1/6, 397.5.
                         // 70% of 1450 needs rows 0..=2; row 3 is outside the value area.
                         for side in 0..2 {
@@ -2860,8 +2903,8 @@ mod tests {
     /// multiples of that height, from executions, finer bars and chart bars, and the row count on an
     /// instrument without a tick size. A row count draws the whole ticks per row whose row total
     /// lies closest to it where the instrument has a tick size, as the volume profile studies do,
-    /// and equal rows without one. A price height saved before rows could be set in ticks draws the
-    /// rows it drew then.
+    /// and equal rows without one. A price height saved before rows could be set in ticks keeps
+    /// its fixed height and zero-aligned grid.
     #[test]
     fn profile_rows_follow_ticks_of_the_instrument() {
         use crate::data::{Footprint, ProfileSource};
@@ -3011,9 +3054,9 @@ mod tests {
                 (
                     10.0,
                     0.5,
-                    vec![10.0, 20.0, 10.0, 10.0, 10.0, 0.0],
-                    vec![10.0, 20.0, 10.0, 0.0, 0.0, 0.0],
-                    vec![0.0, 0.0, 0.0, 10.0, 10.0, 0.0],
+                    vec![10.0, 20.0, 10.0, 10.0, 10.0],
+                    vec![10.0, 20.0, 10.0, 0.0, 0.0],
+                    vec![0.0, 0.0, 0.0, 10.0, 10.0],
                 ),
                 (
                     9.875,
@@ -3158,15 +3201,15 @@ mod tests {
                 ),
             ),
             // Over 24 rows they are 4.17 a row: 4 ticks take 25 rows and 5 take 20, so 4, from
-            // 10.00. The high of 11.00 lies on a row edge, which opens an empty row above it.
+            // 10.00 to the high of 11.00 on a row edge.
             (
                 24,
                 (
                     10.0,
                     0.04,
-                    [vec![4.0; 25], vec![0.0]].concat(),
-                    [vec![4.0; 15], vec![0.0; 11]].concat(),
-                    [vec![0.0; 15], vec![4.0; 10], vec![0.0]].concat(),
+                    vec![4.0; 25],
+                    [vec![4.0; 15], vec![0.0; 10]].concat(),
+                    [vec![0.0; 15], vec![4.0; 10]].concat(),
                 ),
                 (
                     9.995,
@@ -3235,12 +3278,110 @@ mod tests {
                         "{at}: {:?}",
                         profile.volume()
                     );
+                    assert!(
+                        close(
+                            &[profile.high()],
+                            &[*low + volume.len() as f64 * *height],
+                            1.0
+                        ),
+                        "{at}: top {}",
+                        profile.high()
+                    );
                     assert!(close(profile.up(), up, scale), "{at}: {:?}", profile.up());
                     assert!(
                         close(profile.down(), down, scale),
                         "{at}: {:?}",
                         profile.down()
                     );
+                }
+            }
+        }
+        // An execution at the upper edge retains its own row and its full volume.
+        flow.push(&Tick::new(bars[1].time, 11.0, 4.0, Some(OrderSide::Buy)))
+            .unwrap();
+        let mut drawing = Drawing::new(1, DrawingToolType::FixedRangeVolumeProfile);
+        drawing.chart_points = vec![ChartPoint::new(0.0, 10.0), ChartPoint::new(1.0, 10.0)];
+        drawing.volume_profile = VolumeProfileConfig::new(24, 0.7);
+        let view = ChartView {
+            price_formatter: None,
+            thousands_sep: None,
+            time_formatter: None,
+            bar_seconds: 0,
+            instrument: Some(&instrument),
+            bars: &bars,
+            revision: 0,
+            bar_to_x: &|x| x,
+            bar_spacing: 1.0,
+            price_to_y: &|price| price as f32,
+            y_to_price: &f64::from,
+            time_axis: true,
+            executions: Some((&flow).into()),
+            timeframe: Some(Timeframe::Min1),
+            finer: &[],
+        };
+        let profile = drawing.volume_profile_of(&view).unwrap();
+        assert!((profile.low() - 9.995).abs() < 1e-9);
+        assert!((profile.row_height() - 0.04).abs() < 1e-9);
+        assert_eq!(
+            profile.volume(),
+            sparse(26, &[(0, 1.0), (7, 2.0), (24, 3.0), (25, 4.0)])
+        );
+        for (high, flat_volume, count, total) in [
+            (11.0, None, 25, 100.0),
+            (11.0_f64.next_down(), None, 25, 100.0),
+            (11.0_f64.next_up(), None, 25, 100.0),
+            (11.0, Some(0.0), 25, 100.0),
+            (11.0, Some(5.0), 26, 105.0),
+        ] {
+            let mut bars = vec![Bar::new(bars[0].time, 10.0, high, 10.0, high, 100.0)];
+            if let Some(volume) = flat_volume {
+                bars.push(Bar::new(
+                    bars[0].time + chrono::TimeDelta::minutes(1),
+                    11.0,
+                    11.0,
+                    11.0,
+                    11.0,
+                    volume,
+                ));
+            }
+            let finer_bars: Vec<_> = bars
+                .iter()
+                .cloned()
+                .map(|mut bar| {
+                    bar.volume *= 2.0;
+                    bar
+                })
+                .collect();
+            let history = [StudyData {
+                request: history[0].request.clone(),
+                bars: &finer_bars,
+                clock: BarClock::new(Timeframe::Sec1),
+                instrument: None,
+                timeframe: Timeframe::Sec1,
+                chart: None,
+            }];
+            for tool in [
+                DrawingToolType::FixedRangeVolumeProfile,
+                DrawingToolType::AnchoredVolumeProfile,
+            ] {
+                drawing.tool_type = tool;
+                drawing.volume_profile = VolumeProfileConfig::new(25, 0.7);
+                for finer in [false, true] {
+                    let view = ChartView {
+                        bars: &bars,
+                        executions: None,
+                        finer: if finer { &history } else { &[] },
+                        ..view
+                    };
+                    let profile = drawing.volume_profile_of(&view).unwrap();
+                    assert_eq!(
+                        profile.volume().len(),
+                        count,
+                        "{tool:?}, high {high}, flat {flat_volume:?}, finer {finer}"
+                    );
+                    assert!((profile.high() - (10.0 + count as f64 * 0.04)).abs() < 1e-9);
+                    let scale = if finer { 2.0 } else { 1.0 };
+                    assert!((profile.volume().iter().sum::<f64>() - total * scale).abs() < 1e-9);
                 }
             }
         }

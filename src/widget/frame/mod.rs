@@ -791,6 +791,11 @@ impl Chart {
                     .filter(|pos| marking && hover_rect.contains(*pos)),
                 marking && ui.input(|input| input.pointer.primary_down()),
             );
+            // The layout changes this chart's rect, so its Alt click must leave no mark there.
+            if self.layout_alt_click.is_some() && self.cursor_modes.alt_clicked(&mark_response) {
+                self.layout_alt_click = Some(true);
+                self.cursor_modes.move_pointer(None);
+            }
         }
         // The gestures that own the pointer wherever they began.
         #[cfg(feature = "drawings")]
@@ -1433,13 +1438,18 @@ impl Chart {
         }
         // The TPO chart type's calendar and settings, with the hours its settings choose: one
         // pair for the fit, the paint, the scale tags and the labels of cropped profiles.
-        let tpo_chart =
-            (self.chart_type == ChartType::TimePriceOpportunity).then(|| self.tpo_chart_division());
+        let tpo_chart = (self.chart_type == ChartType::TimePriceOpportunity).then(|| {
+            (
+                self.tpo_chart_division().0,
+                self.chart_type_params
+                    .tpo_config(self.instrument().and_then(|i| i.tick_size)),
+            )
+        });
         if self.main_series_visible
             && footprint.is_none()
             && self.chart_type == ChartType::TimePriceOpportunity
             && !self.state.price_scale().is_manual()
-            && let Some((clock, config)) = &tpo_chart
+            && let Some((_, config)) = &tpo_chart
         {
             let tick = self
                 .instrument()
@@ -1453,13 +1463,14 @@ impl Chart {
                 let (mut low, mut high) = fitted;
                 let (mut traded_low, mut traded_high) = data_range;
                 let mapping = self.get_chart_mapping().with_rect(price_rect);
+                let source = self.tpo_bars(config);
                 rendering::candles::tpo::visit_profiles(
-                    &self.state.data().bars,
-                    start_idx..end_idx,
-                    self.state.revision(),
-                    (config, tick),
-                    clock,
-                    (price_rect, |i| mapping.idx_to_x(i)),
+                    source.bars,
+                    source.visible(start_idx..end_idx),
+                    self.tpo_revision(),
+                    (&source.config, tick),
+                    &source.clock,
+                    (price_rect, |i| mapping.index_to_x(source.chart_position(i))),
                     |profile, _, anchor, _, _, _| {
                         if anchor >= price_rect.right() {
                             return;
@@ -1862,6 +1873,42 @@ impl Chart {
                 self.state.revision(),
                 &self.chart_type_params,
             );
+        let tpo_request = tpo_chart
+            .as_ref()
+            .and_then(|(_, config)| self.tpo_block_request(config));
+        let tpo_history = self
+            .study_data
+            .data(
+                tpo_request.into_iter().collect(),
+                &self.symbol,
+                self.timeframe,
+                self.replay_time(),
+            )
+            .into_iter()
+            .find(|data| !data.bars.is_empty());
+        let tpo_division = tpo_chart.as_ref().map(|(_, config)| {
+            self.tpo_division_on(
+                config,
+                tpo_history
+                    .as_ref()
+                    .map_or(self.timeframe.unwrap_or_default(), |data| data.timeframe),
+            )
+        });
+        let tpo_source = match tpo_division {
+            Some((clock, config)) => Some(sessions::TpoBars::from_history(
+                &self.state.data().bars,
+                self.bar_clock(),
+                clock,
+                config,
+                tpo_history,
+            )),
+            None => None,
+        };
+        let tpo_index = |i| {
+            tpo_source
+                .as_ref()
+                .map_or(i as f64, |source| source.chart_position(i))
+        };
         let render_ctx = rendering::CandleDataContext {
             price_ctx: &clipped_price_ctx,
             volume_ctx: &clipped_volume_ctx,
@@ -1874,11 +1921,24 @@ impl Chart {
             shows_elements: self.state.shows_elements(),
             range_phantoms: &range_phantoms,
             range_forming,
-            revision: self.state.revision(),
+            revision: if tpo_chart.is_some() {
+                self.tpo_revision()
+            } else {
+                self.state.revision()
+            },
             heikin_ashi: &self.heikin_ashi,
             start_idx,
             clock: &bar_clock,
-            tpo: tpo_chart.as_ref().map(|(_, config)| config),
+            tpo: tpo_source.as_ref().map(|source| &source.config),
+            tpo_bars: tpo_source.as_ref().map(|source| {
+                let visible = source.visible(start_idx..start_idx + visible_data.len());
+                (
+                    source.bars,
+                    &source.clock,
+                    (visible.start, visible.end),
+                    &tpo_index as &dyn Fn(usize) -> f64,
+                )
+            }),
             tick_size: self
                 .instrument()
                 .and_then(|instrument| instrument.tick_size),
@@ -2027,7 +2087,10 @@ impl Chart {
             .rposition(|bar| !bar.is_whitespace())
             .map(|at| last_from + at);
         let last = last_at.map(|at| &last_bars[at]);
-        let last_color = last_at.map(|at| self.main_value_color(last_bars, at));
+        let last_color = last_at.map(|at| {
+            self.range_value_color(style.price_line_source)
+                .unwrap_or_else(|| self.main_value_color(last_bars, at))
+        });
         let heikin_style = self.chart_type_params.styles.heikin.clone();
         let heikin_last = (self.chart_type == ChartType::Heikin && !self.state.data().is_empty())
             .then(|| {
@@ -2296,6 +2359,13 @@ impl Chart {
             .and_then(element_at)
             .map(|(id, _)| id);
         let main_on_top = on_top == Some(super::ChartElementId::Series(super::SeriesId::MAIN));
+        let shown_study = |id: &super::SeriesId| {
+            self.study_ids
+                .iter()
+                .position(|study| study == id)
+                .map(|idx| &studies.indicators()[idx])
+                .filter(|study| self.shows_study(study.as_ref()))
+        };
         let paint_overlay = |id: &super::SeriesId| {
             if let Some(item) = self.main_pane_series().find(|item| item.id == *id) {
                 self.paint_series(
@@ -2306,13 +2376,7 @@ impl Chart {
                 );
                 return;
             }
-            let Some(study) = self
-                .study_ids
-                .iter()
-                .position(|study| study == id)
-                .map(|idx| &studies.indicators()[idx])
-                .filter(|study| self.shows_study(study.as_ref()))
-            else {
+            let Some(study) = shown_study(id) else {
                 return;
             };
             if self.host_events.annotation_target.borrow().is_some()
@@ -2360,18 +2424,18 @@ impl Chart {
                 .tpo()
                 .filter(|_| !self.chart_type.is_time_independent())
             {
-                let (clock, config) = self.tpo_division(config);
+                let source = self.tpo_bars(config);
                 rendering::candles::tpo::render_live_tpo(
                     &clipped_painter,
                     price_rect,
-                    &self.state.data().bars,
-                    start_idx..start_idx + visible_data.len(),
-                    self.state.revision(),
+                    source.bars,
+                    source.visible(start_idx..start_idx + visible_data.len()),
+                    self.tpo_revision(),
                     &price_map,
-                    &config,
+                    &source.config,
                     render_ctx.tick_size,
-                    &clock,
-                    idx_to_coord,
+                    &source.clock,
+                    |i, _| coords.index_to_x(source.chart_position(i)),
                     chart_rect.min.x,
                     colors.bullish,
                     colors.bearish,
@@ -2388,12 +2452,43 @@ impl Chart {
                     }
                 }
             } else if study.is_overlay() {
-                rendering::IndicatorRenderer::render(
+                rendering::IndicatorRenderer::render_overlay(
                     &price_ctx,
-                    std::slice::from_ref(study),
+                    study.as_ref(),
                     visible_data,
                     &price_map,
                     &coords,
+                    rendering::PlotLayer::Foreground,
+                );
+            } else if !study.plots_on_price() {
+                let mapping = rendering::study_mapping(study.as_ref(), &coords);
+                rendering::IndicatorRenderer::render_study_layer(
+                    &price_ctx,
+                    study.as_ref(),
+                    visible_data,
+                    start_idx,
+                    &mapping.price,
+                    &mapping,
+                    rendering::PlotLayer::Foreground,
+                );
+            }
+        };
+        // Background colour plots and tints lie beneath every series, study and drawing of the pane.
+        let paint_backgrounds = |id: &super::SeriesId| {
+            let Some(study) = shown_study(id) else {
+                return;
+            };
+            if self.has_renderer(*id) || (study.is_volume() && !self.chart_type.supports_volume()) {
+                return;
+            }
+            if study.is_overlay() {
+                rendering::IndicatorRenderer::render_overlay(
+                    &price_ctx,
+                    study.as_ref(),
+                    visible_data,
+                    &price_map,
+                    &coords,
+                    rendering::PlotLayer::Backgrounds,
                 );
             } else if !study.plots_on_price() {
                 let mapping = rendering::study_mapping(study.as_ref(), &coords);
@@ -2402,13 +2497,14 @@ impl Chart {
                         .with_clip_rect(price_rect)
                         .rect_filled(price_rect, 0.0, color);
                 }
-                rendering::IndicatorRenderer::render_study(
+                rendering::IndicatorRenderer::render_study_layer(
                     &price_ctx,
                     study.as_ref(),
                     visible_data,
                     start_idx,
                     &mapping.price,
                     &mapping,
+                    rendering::PlotLayer::Backgrounds,
                 );
             }
         };
@@ -2608,6 +2704,26 @@ impl Chart {
                 paint_overlay(id);
             }
         };
+        for id in behind.iter().chain(front) {
+            paint_backgrounds(id);
+        }
+        for study in studies.indicators().iter().filter(|study| {
+            self.shows_study(study.as_ref()) && study.plots_on_price() && !study.is_overlay()
+        }) {
+            let mapping = crate::chart::coords::ChartMapping {
+                price: price_map,
+                ..coords.clone()
+            };
+            rendering::IndicatorRenderer::render_study_layer(
+                &price_ctx,
+                study.as_ref(),
+                visible_data,
+                mapping.start_idx,
+                &mapping.price,
+                &mapping,
+                rendering::PlotLayer::Backgrounds,
+            );
+        }
         #[cfg(feature = "drawings")]
         let mut marks = Vec::new();
         for id in behind {
@@ -2672,13 +2788,14 @@ impl Chart {
                     price: price_map,
                     ..coords.clone()
                 };
-                rendering::IndicatorRenderer::render_study(
+                rendering::IndicatorRenderer::render_study_layer(
                     &price_ctx,
                     study.as_ref(),
                     visible_data,
                     mapping.start_idx,
                     &mapping.price,
                     &mapping,
+                    rendering::PlotLayer::Foreground,
                 );
             }
             crate::chart::indicators::plots::paint_price_segments(
@@ -2930,14 +3047,15 @@ impl Chart {
             && let Some((_, config)) = &tpo_chart
         {
             let tick = render_ctx.tick_size;
+            let source = self.tpo_bars(config);
             pending_values.extend(
                 rendering::candles::tpo::latest_level_tags(
-                    &self.state.data().bars,
-                    start_idx..start_idx + visible_data.len(),
-                    self.state.revision(),
-                    (config, tick),
-                    &bar_clock,
-                    (price_rect, |i| coords.idx_to_x(i)),
+                    source.bars,
+                    source.visible(start_idx..start_idx + visible_data.len()),
+                    self.tpo_revision(),
+                    (&source.config, tick),
+                    &source.clock,
+                    (price_rect, |i| coords.index_to_x(source.chart_position(i))),
                     (&ui.active_theme().chart, colors.bullish, colors.bearish),
                 )
                 .into_iter()
@@ -3787,6 +3905,10 @@ impl Chart {
                     .unwrap_or(shown.len().saturating_sub(1))
             });
             if let Some((bar, previous_close)) = self.readout_bar_at(selected) {
+                let session_close = (self.config.compact_legend
+                    && self.config.compact_legend_day_change)
+                    .then(|| self.readout_session_close(selected, &exchange_session))
+                    .flatten();
                 let timeframe = self.timeframe.map(|tf| tf.as_str()).unwrap_or_default();
                 #[cfg(feature = "ui")]
                 let order_quantity = self.order_quantity.take();
@@ -3802,8 +3924,12 @@ impl Chart {
                 });
                 #[cfg(not(feature = "ui"))]
                 let last_price = None;
+                let show_quote_boxes = self.config.show_quote_boxes;
+                #[cfg(feature = "ui")]
+                let show_quote_boxes =
+                    !std::mem::take(&mut self.trading_read_only) && show_quote_boxes;
                 self.quote_buttons = self.main_series_visible
-                    && self.config.show_quote_boxes
+                    && show_quote_boxes
                     && rendering::quote_prices(self.quote.as_ref(), last_price).is_some();
                 let mut legend = super::Legend::new(&self.symbol, &timeframe, &bar);
                 let statuses: Vec<_> = self
@@ -3832,14 +3958,10 @@ impl Chart {
                 legend.show_logo = self.config.show_legend_badge;
                 legend.statuses = &statuses;
                 legend.quote = self.quote.as_ref().filter(|_| {
-                    self.main_series_visible
-                        && self.config.show_quote_boxes
-                        && !self.config.quote_panel
+                    self.main_series_visible && show_quote_boxes && !self.config.quote_panel
                 });
                 legend.last_price = last_price.filter(|_| {
-                    self.main_series_visible
-                        && self.config.show_quote_boxes
-                        && !self.config.quote_panel
+                    self.main_series_visible && show_quote_boxes && !self.config.quote_panel
                 });
                 legend.show_title = self.main_series_present && self.config.show_symbol_labels;
                 legend.show_market_status = self.config.show_market_status;
@@ -3874,7 +3996,7 @@ impl Chart {
                 legend.show_indicator_values = self.config.show_indicator_last_val;
                 legend.day_change =
                     session_closes.filter(|_| values && self.config.show_last_day_change);
-                legend.study_backdrop = self.config.indicator_backdrop_opacity;
+                legend.study_backdrop = self.config.indicator_backdrop();
                 legend.extended_hours = &extended_hours;
                 let background = |pos: Pos2| self.background_at(rect, pos);
                 legend.background = Some(&background);
@@ -3883,6 +4005,8 @@ impl Chart {
                     .collect();
                 legend.study_inputs = &inputs;
                 legend.previous_close = previous_close;
+                legend.compact = self.config.compact_legend;
+                legend.session_close = session_close;
                 legend.bar_index = selected;
                 legend.studies = self.rendered_studies().indicators();
                 legend.show_volume =
@@ -3914,7 +4038,7 @@ impl Chart {
                         );
                         let panel = (self.config.quote_panel
                             && self.main_series_visible
-                            && self.config.show_quote_boxes)
+                            && show_quote_boxes)
                             .then(|| rendering::quote_prices(self.quote.as_ref(), last_price))
                             .flatten()
                             .map(|prices| {
@@ -4031,13 +4155,14 @@ impl Chart {
             && self.state.price_scale().is_manual()
             && let Some((_, config)) = &tpo_chart
         {
+            let source = self.tpo_bars(config);
             rendering::candles::tpo::visit_profiles(
-                &self.state.data().bars,
-                start_idx..end_idx,
-                self.state.revision(),
-                (config, render_ctx.tick_size),
-                &bar_clock,
-                (price_rect, |i| coords.idx_to_x(i)),
+                source.bars,
+                source.visible(start_idx..end_idx),
+                self.tpo_revision(),
+                (&source.config, render_ctx.tick_size),
+                &source.clock,
+                (price_rect, |i| coords.index_to_x(source.chart_position(i))),
                 |profile, config, anchor, column, _, _| {
                     let cropped = [
                         profile.row_span(profile.profile_low).0,

@@ -471,6 +471,7 @@ impl TextTab {
                         | DrawingToolType::Rect
                         | DrawingToolType::Circle
                         | DrawingToolType::Ellipse
+                        | DrawingToolType::PriceRange
                         | DrawingToolType::DateRange
                         | DrawingToolType::DateAndPriceRange
                         | DrawingToolType::ArrowMarker

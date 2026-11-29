@@ -375,6 +375,7 @@ pub struct DemoApp {
     pub state: DemoAppState,
     pub bars: Vec<Bar>,
     loading_bars: bool,
+    study_events: Vec<marks::StudyEvents>,
     /// The preset and displayed interval, with its load and plot-fitting state.
     range_fit: Option<(DateRange, Timeframe, RangeFit)>,
     pub theme: Theme,
@@ -403,6 +404,8 @@ pub struct DemoApp {
     spreads: Vec<comparison::Spread>,
     storage: Arc<storage::DemoStorage>,
     workspace_recovery: storage::WorkspaceRecovery,
+    /// Storage polls during a settings preview read the committed chart at most once a second.
+    preview_storage_polled_at: Option<f64>,
     settings: Box<egui_charts::services::SettingsStore>,
     /// Changes of the chart arrangement, which autosave counts with the charts' edits.
     grid_edits: u64,
@@ -517,12 +520,24 @@ pub struct DemoApp {
     replay: Option<ReplayController>,
     replay_updated: Option<chrono::DateTime<chrono::Utc>>,
     replay_applied: Option<chrono::DateTime<chrono::Utc>>,
+    /// A shared cursor the active chart has no bar at, and the source bar the replay sits on.
+    replay_cursor: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
     replay_start: ReplayStartPicker,
     replay_selecting: bool,
     replay_interval: Timeframe,
     replay_scope: ReplayScope,
     replay_session: Option<(ReplaySession, Timeframe)>,
+    replay_session_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    /// Whether the saved replay session followed the chart with Automatic updates.
+    replay_session_automatic: bool,
+    /// The market recording the saved replay session played, when it ran on one.
+    replay_session_recording: Option<Arc<replay::ReplayRecording>>,
+    /// Whether the saved replay session played a recording opened from a local file, which
+    /// Resume opens again. Sessions saved without it played the feed's history or capture.
+    replay_session_imported: bool,
     replay_slots: Vec<usize>,
+    /// The recording the market replay plays while one runs.
+    replay_recording: Option<Arc<replay::ReplayRecording>>,
     live_was_paused: bool,
     replay_control: FloatingReplayControl,
     replay_toolbar: bool,
@@ -735,6 +750,7 @@ impl DemoApp {
             },
             bars: Vec::new(),
             loading_bars: false,
+            study_events: Vec::new(),
             range_fit: None,
             theme,
             theme_choice,
@@ -777,6 +793,7 @@ impl DemoApp {
             )),
             storage,
             workspace_recovery: storage::WorkspaceRecovery::default(),
+            preview_storage_polled_at: None,
             grid_edits: 0,
             study_templates: TemplateDialog::new(StoreKind::StudyTemplates),
             // Filled from the chart's bindings each time it opens.
@@ -959,6 +976,7 @@ impl DemoApp {
             replay: None,
             replay_updated: None,
             replay_applied: None,
+            replay_cursor: None,
             replay_start: ReplayStartPicker::default(),
             replay_selecting: false,
             replay_interval: Timeframe::Hour1,
@@ -976,7 +994,25 @@ impl DemoApp {
                 }
                 Some((session, interval))
             }),
+            replay_session_cutoff: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, "replay_session_cutoff"))
+                .flatten(),
+            replay_session_automatic: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, "replay_session_automatic"))
+                .unwrap_or(false),
+            replay_session_recording: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, "replay_session_recording"))
+                .and_then(replay::ReplayRecording::from_saved)
+                .map(Arc::new),
+            replay_session_imported: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, "replay_session_imported"))
+                .unwrap_or(false),
             replay_slots: Vec::new(),
+            replay_recording: None,
             live_was_paused: false,
             replay_control: FloatingReplayControl::new(),
             replay_toolbar: false,
@@ -1128,6 +1164,10 @@ impl DemoApp {
                     .error(format!("Could not restore detectors: {error}")),
             }
         }
+        app.trading.display = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "trading_display"))
+            .unwrap_or_default();
         app.trading.presets = cc
             .storage
             .and_then(|storage| eframe::get_value(storage, "order_presets"))
@@ -1353,6 +1393,7 @@ impl DemoApp {
         self.chart.set_data(SeriesId::MAIN, self.bars.clone());
         self.chart.set_quote(None);
         self.chart.set_events(Vec::new());
+        self.chart.set_time_scale_events(Vec::new());
         self.chart.set_mark_source(None);
         self.chart.set_signal_source(None);
         if !self.live.loading() {
@@ -1440,13 +1481,22 @@ impl DemoApp {
         {
             self.toasts.error(format!("Alert data: {error}"));
         }
-        // Footprint alerts follow the detectors whose rule the active chart sets.
-        let footprint = self.live.detectors().take_footprint_events();
-        if self.replay.is_none() {
-            engine.footprint_events(&footprint, now);
+        // Every chart's detectors read saved intervals and rules; repeated deliveries fire once.
+        let alerts = engine.alerts();
+        let mut read: Vec<Arc<egui_charts::services::OrderFlowDetectors>> = Vec::new();
+        for live in std::iter::once(&self.live).chain(self.extra_charts.iter().map(|s| &s.live)) {
+            let detectors = live.detectors();
+            if read.iter().any(|seen| Arc::ptr_eq(seen, &detectors)) {
+                continue;
+            }
+            detectors.watch_footprint_alerts(&alerts);
+            let footprint = detectors.take_footprint_events();
+            if self.replay.is_none() {
+                engine.footprint_events(&footprint, now);
+            }
+            read.push(detectors);
         }
-        if engine
-            .alerts()
+        if alerts
             .iter()
             .any(|alert| alert.status == egui_charts::model::AlertStatus::Active)
         {
@@ -1592,7 +1642,10 @@ impl DemoApp {
         self.show_templates(ctx);
 
         // Chart settings.
-        match self.settings_dialog.show(ctx, &self.theme) {
+        match self
+            .settings_dialog
+            .show_preview_for_chart(ctx, &self.theme, &mut self.chart)
+        {
             SettingsAction::Apply(state) => self.apply_chart_settings(*state),
             SettingsAction::ApplyToAll(state) => {
                 self.request_layout_copy(LayoutCopy::Settings(state))
@@ -1850,9 +1903,9 @@ impl DemoApp {
         };
         if result.is_confirmed() {
             self.apply_layout_copy(copy);
-        } else if let LayoutCopy::Settings(state) = copy {
-            // The edits came from the dialog, which closed for this prompt; hand them back.
-            self.settings_dialog.open(*state);
+        } else if matches!(copy, LayoutCopy::Settings(_)) {
+            // Resume the pending edits with the baseline from before the dialog opened.
+            self.settings_dialog.is_open = true;
         }
     }
 
@@ -1991,6 +2044,10 @@ impl DemoApp {
 
 impl eframe::App for DemoApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let resume_preview = self
+            .settings_dialog
+            .suspend_preview_for_chart(&mut self.chart);
+        storage.remove_string("replay_session_recording");
         eframe::set_value(
             storage,
             "theme_choice",
@@ -2030,11 +2087,27 @@ impl eframe::App for DemoApp {
         eframe::set_value(storage, "alert_list_options", self.alerts.options());
         // The live account: a replay session trades an account of its own, which is not kept.
         eframe::set_value(storage, "paper_account", &self.paper.save());
+        eframe::set_value(storage, "trading_display", &self.trading.display);
         eframe::set_value(storage, "order_presets", &self.trading.presets);
         eframe::set_value(storage, "paper_connected", &self.trading.has_broker());
         eframe::set_value(storage, "account_panel_height", &self.account_panel_height);
         self.checkpoint_replay();
         eframe::set_value(storage, "replay_session", &self.replay_session);
+        eframe::set_value(
+            storage,
+            "replay_session_cutoff",
+            &self.replay_session_cutoff,
+        );
+        eframe::set_value(
+            storage,
+            "replay_session_automatic",
+            &self.replay_session_automatic,
+        );
+        eframe::set_value(
+            storage,
+            "replay_session_imported",
+            &self.replay_session_imported,
+        );
         self.checkpoint_workspace();
         self.storage.persist(storage);
         eframe::set_value(
@@ -2055,6 +2128,15 @@ impl eframe::App for DemoApp {
             "chart_type_preferences",
             &self.top_toolbar.chart_type_selector.preferences(),
         );
+        // Written last, after its old copy went first, to leave room for other web settings.
+        if let Some(saved) = self
+            .replay_session_recording
+            .as_ref()
+            .and_then(|recording| recording.saved())
+        {
+            eframe::set_value(storage, "replay_session_recording", saved);
+        }
+        resume_preview(&mut self.chart);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2109,14 +2191,22 @@ impl eframe::App for DemoApp {
         if let Some(error) = self.audio.take_error() {
             self.toasts.error(error);
         }
-        self.poll_storage(&ctx);
+        if !self.settings_dialog.is_open {
+            let resume_preview = self
+                .settings_dialog
+                .suspend_preview_for_chart(&mut self.chart);
+            self.poll_storage(&ctx);
+            resume_preview(&mut self.chart);
+        }
 
         // Drive replay before laying out the chart so its window is current.
         self.poll_recording(&ctx);
         self.poll_watchlist_file();
         self.advance_replay();
         if self.replay.is_none() || self.live.loading() {
-            let delay = self.live.advance(chrono::Utc::now());
+            let now = chrono::Utc::now();
+            let delay = self.live.advance(now);
+            self.advance_live_strategy_source(now);
             if !self.live.paused() || delay.is_zero() {
                 ctx.request_repaint_after(delay);
             }
@@ -2124,7 +2214,7 @@ impl eframe::App for DemoApp {
         let detectors = self.live.detectors();
         let mut settings = detectors.settings();
         let before = settings.clone();
-        // Footprint alerts read the imbalances and rows the active chart shows.
+        // Panel markers and alerts without a saved rule follow the active chart's footprint.
         let rows = self.chart.footprint_row_ticks();
         settings
             .footprint
@@ -2247,7 +2337,23 @@ impl eframe::App for DemoApp {
             eframe::set_value(storage, "demo_formatting", &self.formatting);
             storage.flush();
         }
-        self.poll_workspace(&ctx);
+        let now = ctx.input(|input| input.time);
+        if !self.settings_dialog.is_open
+            || self
+                .preview_storage_polled_at
+                .is_none_or(|last| now - last >= 1.0)
+        {
+            let resume_preview = self
+                .settings_dialog
+                .suspend_preview_for_chart(&mut self.chart);
+            if self.settings_dialog.is_open {
+                self.poll_storage(&ctx);
+            }
+            self.poll_workspace(&ctx);
+            resume_preview(&mut self.chart);
+            self.preview_storage_polled_at = Some(now);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
         self.storage.flush(frame.storage_mut());
 
         // Repaint continuously while replay is playing.
@@ -2721,10 +2827,7 @@ impl DemoApp {
                 }
             }
             TopToolbarAction::ApplyBuiltinIndicatorTemplate(id) => {
-                if let Some((_, template)) = StudyTemplateSet::builtin()
-                    .into_iter()
-                    .find(|(name, _)| *name == id)
-                {
+                if let Some(template) = StudyTemplateSet::builtin_named(&id) {
                     self.load_study_template(&template);
                 }
             }
@@ -3851,6 +3954,7 @@ impl DemoApp {
         while cursor < time {
             cursor = (cursor + chrono::Duration::seconds(1)).min(time);
             self.live.advance(cursor);
+            self.advance_live_strategy_source(cursor);
         }
         self.live.set_paused(true);
     }
@@ -4184,7 +4288,12 @@ impl DemoApp {
                 charts.insert(self.layout_slot, &mut self.chart);
                 // Only this symbol's feed prepares footprint rows, so its tape can wait for a reader
                 // and its first footprint page can hold only the bars on view.
-                for chart in &mut charts {
+                self.study_events
+                    .resize_with(charts.len(), Default::default);
+                for (chart, events) in charts.iter_mut().zip(&mut self.study_events) {
+                    if self.own_data.is_none() {
+                        events.refresh(chart);
+                    }
                     let prepared = chart.symbol() == live::PREPARED_FOOTPRINT_SYMBOL;
                     chart.set_trade_history_on_demand(prepared);
                     chart.set_footprint_history_by_view(prepared);
@@ -4327,7 +4436,10 @@ impl DemoApp {
                 points,
                 self.theme.ui.border,
             )));
-        if !self.replay_selecting && self.replay.is_none() {
+        // An all charts replay moves to the chart activated; another waits for its end.
+        if !self.replay_selecting
+            && (self.replay.is_none() || self.replay_slots.contains(&self.layout.active()))
+        {
             self.activate_chart_slot(self.layout.active());
         }
         self.drain_chart_events(ui.ctx());
@@ -4807,10 +4919,8 @@ impl DemoApp {
             return;
         }
         self.replay_control.set_selecting(self.replay_selecting);
-        self.replay_control.set_scope(
-            (self.layout.mode.chart_count() > 1 && !self.recording_files.opened)
-                .then_some(self.replay_scope),
-        );
+        self.replay_control
+            .set_scope((self.layout.mode.chart_count() > 1).then_some(self.replay_scope));
         self.replay_control
             .set_can_resume(self.replay.is_none() && self.replay_session.is_some());
         match self.replay.as_ref() {
@@ -4860,11 +4970,6 @@ impl DemoApp {
             return;
         }
         let play = matches!(action, ReplayControlAction::Play);
-        let endpoint = match action {
-            ReplayControlAction::GoToStart => Some(false),
-            ReplayControlAction::GoToEnd => Some(true),
-            _ => None,
-        };
         let transport = matches!(
             action,
             ReplayControlAction::Play
@@ -4901,13 +5006,7 @@ impl DemoApp {
             ReplayControlAction::None => return,
             _ => {}
         }
-        if let Some(end) = endpoint
-            && let Some(driver) = self.chart.replay_driver().cloned()
-            && let Some((first, last)) = driver.time_range()
-        {
-            driver.seek(if end { last } else { first });
-            self.push_market_replay_window();
-        } else if !transport {
+        if !transport {
             self.push_replay_window_to_chart();
         }
         self.sync_replay_driver(play);
@@ -5373,6 +5472,7 @@ fn load_view(chart: &mut Chart, live: &LiveFeed, session: SessionType, adjusted:
     live.set_price_unit(cents);
     chart.set_conversion(replay::conversion(cents, adjusted));
     chart.reload_feed();
+    chart.set_time_scale_events(Vec::new());
     chart.set_instrument(Some(live.instrument()));
     chart.set_extended_hours(session != SessionType::RTH);
 }
@@ -5730,6 +5830,35 @@ mod tests {
         let story = feeds::news(&query, h.state().live.now()).remove(0);
         h.get_by_role_and_label(egui::Role::Label, &story.headline);
         h.get_by_role_and_label(egui::Role::Button, "Next");
+    }
+
+    #[test]
+    fn demo_opens_older_news_notification_and_keeps_reader_on_hourly_refresh() {
+        use egui_charts::services::{Notification, NotificationTarget};
+
+        let mut h = calendar_news_harness(SidePanel::Notifications);
+        h.run_steps(5);
+        let now = h.state().live.now();
+        let mut query = egui_charts::data::NewsQuery::new(1);
+        query.symbols = vec![h.state().chart.symbol().into()];
+        let story = feeds::news(&query, now - chrono::Duration::hours(1)).remove(0);
+        let mut entry = Notification::new(story.time, "Older publication");
+        entry.target = Some(NotificationTarget::Story(story.id));
+        h.state_mut().notifications.push(entry);
+        h.run_steps(5);
+        h.get_by_label("Open story").click();
+        h.run_steps(5);
+        assert!(h.state().open_panel == Some(SidePanel::News));
+        let publication = format!("{} UTC · Demo Wire", story.time.format("%b %-d, %H:%M"));
+        h.get_by_label(&publication);
+        h.get_by_label(&story.body);
+
+        h.state().live.set_paused(false);
+        h.state().live.advance(now + chrono::Duration::hours(1));
+        h.state().live.set_paused(true);
+        h.run_steps(8);
+        h.get_by_label(&publication);
+        h.get_by_label(&story.body);
     }
 
     /// Guards the demo's chat author menu: Reply answers the message through the demo host, View
@@ -6145,13 +6274,19 @@ mod tests {
         app: &mut DemoApp,
         events: Vec<egui::Event>,
     ) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        draw_sized(ctx, app, egui::vec2(1440.0, 900.0), events)
+    }
+
+    fn draw_sized(
+        ctx: &egui::Context,
+        app: &mut DemoApp,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
         ctx.enable_accesskit();
         let output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1440.0, 900.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             },
@@ -6169,7 +6304,7 @@ mod tests {
     }
 
     /// The control among `nodes` named `label`, by its own name or by the label it is tied to.
-    fn control<'a>(
+    pub(super) fn control<'a>(
         nodes: &'a [(egui::accesskit::NodeId, egui::accesskit::Node)],
         label: &str,
     ) -> &'a (egui::accesskit::NodeId, egui::accesskit::Node) {
@@ -6189,14 +6324,16 @@ mod tests {
             .unwrap_or_else(|| panic!("missing control: {label}"))
     }
 
-    /// The demo's series settings reach the TPO chart type's statistics rows, hours, blocks,
+    /// The demo's series settings reach the TPO chart type's statistics rows, hours, Letters and Blocks,
     /// volume profile settings, profile length and price line, and the study settings the Time
     /// Price Opportunity study's statistics rows, profile period, value area edges and volume
-    /// profile levels.
+    /// profile levels and display.
     #[test]
     fn tpo_settings_reach_the_demo_chart() {
         use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
-        use egui_charts::model::{ChartType, PriceSource, ProfileSession, TPOProfilePeriod};
+        use egui_charts::model::{
+            ChartType, PriceSource, ProfileSession, TPODisplayMode, TPOProfilePeriod, Timeframe,
+        };
         use egui_charts::studies::{IndicatorFactory, InputValue};
         let ctx = egui::Context::default();
         let mut app = DemoApp::new_at(
@@ -6259,7 +6396,9 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         for label in [
+            "Round automatic rows to nearest",
             "Blocks",
+            "Letters",
             "Volume profile",
             "Volume point of control",
             "Volume placement",
@@ -6271,13 +6410,17 @@ mod tests {
         ] {
             click(&mut app, label);
         }
+        set(&mut app, "Initial balance periods (0 = minutes)", 2.0);
         set(&mut app, "Profile length", 2.0);
         set(&mut app, "Line width", 3.0);
         click(&mut app, "Ok");
         assert!(!app.series_settings.is_open);
         let params = app.chart.chart_type_params();
-        assert!(!params.tpo_blocks && params.tpo_volume_profile);
+        assert!(!params.tpo_letters && !params.tpo_blocks && params.tpo_volume_profile);
+        assert_eq!(params.tpo_config(None).display_mode, TPODisplayMode::Hidden);
         assert!(params.tpo_volume.poc && params.tpo_volume.left);
+        assert!(params.tpo_auto_rows_nearest);
+        assert_eq!(params.tpo_initial_balance_periods, 2);
         assert_eq!(
             (params.tpo_profile_period, params.tpo_profile_periods),
             (TPOProfilePeriod::Week, 2)
@@ -6294,6 +6437,8 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         for label in [
+            "IBH label",
+            "Round automatic rows to nearest",
             "Statistics",
             "Total volume",
             "Profile period",
@@ -6301,13 +6446,20 @@ mod tests {
             "Value area high",
             "Volume profile",
             "Volume point of control",
-            "Apply",
+            "Display",
+            "Hidden",
         ] {
             click(&mut app, label);
         }
+        set(&mut app, "Initial balance periods (0 = minutes)", 2.0);
+        click(&mut app, "Apply");
         assert!(!app.indicator_settings.is_open());
         let inputs = app.chart.indicator_mut(id).unwrap().inputs();
         for (input, expected) in [
+            ("label_ibh", InputValue::Toggle(true)),
+            ("auto_rows_nearest", InputValue::Toggle(true)),
+            ("initial_balance_periods", InputValue::Length(2)),
+            ("display", InputValue::Choice(3)),
             ("statistics", InputValue::Toggle(true)),
             ("statistics_total_volume", InputValue::Toggle(true)),
             ("profile_period", InputValue::Choice(1)),
@@ -6320,6 +6472,73 @@ mod tests {
                 "{input}"
             );
         }
+        app.chart.set_timeframe(Timeframe::Hour1);
+        assert!(
+            app.chart
+                .study_data_requests()
+                .iter()
+                .any(|r| r.timeframe == Some(Timeframe::Min1))
+        );
+    }
+
+    /// Profile source and execution presentation controls reach the chart through the dialog.
+    #[test]
+    fn volume_profile_sources_and_sides_reach_the_demo_chart() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::model::Timeframe;
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        app.chart.set_timeframe(Timeframe::Hour1);
+        let id = app.chart.add_indicator(
+            IndicatorFactory::new()
+                .create("Vol Profile Anchored")
+                .unwrap(),
+        );
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        for label in [
+            "Executions by candle direction",
+            "Exact row opacity",
+            "Apply",
+        ] {
+            let nodes = draw(&ctx, &mut app, vec![]);
+            draw(
+                &ctx,
+                &mut app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        }
+        assert!(!app.indicator_settings.is_open());
+        let study = app.chart.indicator_mut(id).unwrap();
+        for id in ["candle_sides", "exact_opacity"] {
+            assert!(
+                study
+                    .inputs()
+                    .iter()
+                    .any(|i| i.id == id && i.value == InputValue::Toggle(true))
+            );
+        }
+        assert_eq!(
+            study
+                .data_requests()
+                .iter()
+                .map(|r| r.timeframe)
+                .collect::<Vec<_>>(),
+            [Some(Timeframe::Min1)]
+        );
     }
 
     /// The demo's series and study settings switch on extensions of TPO levels, which the alert
@@ -6412,13 +6631,14 @@ mod tests {
     }
 
     /// The dialog saves a footprint condition and frequency, then the demo forwards the
-    /// execution that completes its stack exactly once to the alert engine.
+    /// execution that completes its stack exactly once to the alert engine, keeping its interval
+    /// and rule when the chart changes interval and footprint settings.
     #[test]
     fn footprint_alerts_reach_the_demo_alert_dialog() {
         use egui::accesskit::{Action, ActionRequest, TreeId};
         use egui_charts::data::MarketEvent;
         use egui_charts::model::{
-            AlertFrequency, ChartTypeParams, FootprintCondition,
+            AlertFrequency, FootprintCondition,
             OrderSide::{Buy, Sell},
             Tick,
         };
@@ -6465,13 +6685,6 @@ mod tests {
             AlertCondition::Footprint(FootprintCondition::StackedBuyImbalance)
         );
         assert_eq!(saved[0].frequency, AlertFrequency::OncePerBar);
-        let detectors = app.live.detectors();
-        let mut settings = detectors.settings();
-        settings
-            .footprint
-            .rule
-            .follow_chart(&ChartTypeParams::default(), 1);
-        detectors.set_settings(settings);
         assert_eq!(app.chart.timeframe(), Some(Timeframe::Min1));
         let bars = app.chart.bars(SeriesId::MAIN);
         let last = bars.last().unwrap();
@@ -6480,6 +6693,16 @@ mod tests {
         let p = (last.close / tick).round() * tick;
         let symbol = app.chart.symbol().to_owned();
         let fired = engine.triggers().len();
+        app.monitor_alerts(&ctx);
+        app.switch_timeframe(Timeframe::Min5);
+        let mut params = app.chart.chart_type_params().clone();
+        params.footprint_imbalance_ratio = 100.0;
+        params.footprint_stack = 5;
+        app.chart.set_chart_type_params(params);
+        settle(&mut app, &ctx);
+        assert_eq!(app.chart.timeframe(), Some(Timeframe::Min5));
+        let detectors = app.live.detectors();
+        assert_eq!(detectors.settings().footprint.rule.imbalance_ratio, 100.0);
         for (second, row, size, side) in [
             (1, 0.0, 1.0, Sell),
             (2, 1.0, 1.0, Sell),
@@ -6511,6 +6734,156 @@ mod tests {
         );
         app.monitor_alerts(&ctx);
         assert_eq!(app.alert_host.engine().triggers().len(), fired + 1);
+    }
+
+    /// Interval anchors and both optional volume averages are reachable through study settings.
+    #[test]
+    fn volume_studies_offer_anchor_intervals_and_smoothed_averages() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        };
+        for (name, clicks, expected) in [
+            (
+                "Relative Volume at Time",
+                vec!["Anchor", "4h", "Apply"],
+                vec![("anchor", InputValue::Timeframe(Some(Timeframe::Hour4)))],
+            ),
+            (
+                "Volume",
+                vec!["MA type", "Weighted", "Smoothing", "SMA", "Apply"],
+                vec![
+                    ("average", InputValue::Choice(2)),
+                    ("smoothing", InputValue::Choice(1)),
+                    ("smoothing_length", InputValue::Length(9)),
+                ],
+            ),
+        ] {
+            let id = app
+                .chart
+                .add_indicator(IndicatorFactory::new().create(name).unwrap());
+            app.open_indicator_settings(id);
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            for label in clicks {
+                click(&mut app, label);
+            }
+            assert!(!app.indicator_settings.is_open());
+            let inputs = app.chart.indicator_mut(id).unwrap().inputs();
+            for (id, expected) in expected {
+                assert_eq!(
+                    inputs
+                        .iter()
+                        .find(|input| input.id == id)
+                        .map(|input| &input.value),
+                    Some(&expected),
+                    "{name} {id}"
+                );
+            }
+        }
+    }
+
+    /// Footprint totals are named numeric sources without a study, and alert saves keep them
+    /// when the chart changes interval and type.
+    #[test]
+    fn footprint_metric_alerts_reach_the_demo_alert_dialog() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::model::{AlertFrequency, FootprintMetric};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-04T17:30:00Z".parse().unwrap(),
+            false,
+        );
+        app.live.set_paused(true);
+        finish_feed(&app.live);
+        settle(&mut app, &ctx);
+        assert!(
+            !app.chart
+                .alert_sources()
+                .iter()
+                .any(|(source, _)| matches!(source, AlertSource::Footprint(_)))
+        );
+        app.chart.set_chart_type(ChartType::VolumeFootprint);
+        settle(&mut app, &ctx);
+        let names: Vec<_> = app
+            .chart
+            .alert_sources()
+            .into_iter()
+            .filter_map(|(source, name)| {
+                matches!(source, AlertSource::Footprint(_)).then(|| name.to_string())
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Footprint: Total buy volume",
+                "Footprint: Total sell volume",
+                "Footprint: Volume delta"
+            ]
+        );
+        app.open_alert(None);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        for label in [
+            "Source",
+            "Footprint: Volume delta",
+            "Frequency",
+            "Once per bar",
+            "Save alert",
+        ] {
+            let nodes = draw(&ctx, &mut app, vec![]);
+            draw(
+                &ctx,
+                &mut app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        }
+        let saved = app.alert_host.engine().alerts();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].source,
+            AlertSource::Footprint(FootprintMetric::Delta)
+        );
+        assert_eq!(saved[0].frequency, AlertFrequency::OncePerBar);
+        assert_eq!(saved[0].timeframe, app.chart.timeframe());
+        let traded = (0..app.chart.bars(SeriesId::MAIN).len()).find_map(|bar| {
+            let [buy, sell, delta] = FootprintMetric::ALL
+                .map(|metric| app.chart.alert_value(&AlertSource::Footprint(metric), bar));
+            Some((buy?, sell?, delta?)).filter(|(buy, sell, _)| buy + sell > 0.0)
+        });
+        let (buy, sell, delta) = traded.expect("a footprint bar with executions");
+        assert!((buy - sell - delta).abs() <= 1e-9 * (buy + sell));
+        app.switch_timeframe(Timeframe::Min5);
+        app.chart.set_chart_type(ChartType::Candles);
+        settle(&mut app, &ctx);
+        let after = app.alert_host.engine().alerts();
+        assert_eq!(after[0].source, saved[0].source);
+        assert_eq!(after[0].condition, saved[0].condition);
+        assert_eq!(after[0].frequency, saved[0].frequency);
+        assert_eq!(after[0].timeframe, saved[0].timeframe);
     }
 
     /// Study settings use the own-data chart's zones and apply the edited session clock.
@@ -6589,6 +6962,114 @@ mod tests {
         }
     }
 
+    /// Factory studies expose their moving-average settings through the ordinary dialogs.
+    #[test]
+    fn moving_average_settings_reach_the_demo() {
+        use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-03T15:00:00Z".parse().unwrap(),
+            true,
+        );
+        app.chart.set_feed_paused(true);
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        };
+        for (name, edits) in [
+            ("MA Ribbon", vec![]),
+            ("EMA Cross", vec!["Mark touches"]),
+            (
+                "Double MA",
+                vec!["Method", "Weighted", "Weighted starts one bar later"],
+            ),
+            ("SMA", vec!["Smoothing", "SMA + Bollinger Bands"]),
+        ] {
+            let id = app
+                .chart
+                .add_indicator(IndicatorFactory::new().create(name).unwrap());
+            app.open_indicator_settings(id);
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            if name == "MA Ribbon" {
+                let nodes = draw(&ctx, &mut app, vec![]);
+                for length in 1..=4 {
+                    control(&nodes, &format!("Length {length}"));
+                }
+                assert!(
+                    !nodes
+                        .iter()
+                        .any(|(_, node)| node.label() == Some("Length 5"))
+                );
+            }
+            for label in edits {
+                click(&mut app, label);
+            }
+            click(&mut app, "Apply");
+            assert!(!app.indicator_settings.is_open(), "{name}");
+            let study = app.chart.indicator_mut(id).unwrap();
+            match name {
+                "MA Ribbon" => assert_eq!(study.line_count(), 4),
+                "EMA Cross" => assert_eq!(
+                    study
+                        .inputs()
+                        .iter()
+                        .find(|i| i.id == "touch_crosses")
+                        .unwrap()
+                        .value,
+                    InputValue::Toggle(true)
+                ),
+                "Double MA" => {
+                    for input in study.inputs() {
+                        if input.id.starts_with("kind_") {
+                            assert_eq!(input.value, InputValue::Choice(2));
+                        }
+                        if input.id == "weighted_delay" {
+                            assert_eq!(input.value, InputValue::Toggle(true));
+                        }
+                    }
+                }
+                "SMA" => assert_eq!(study.line_count(), 4),
+                _ => unreachable!(),
+            }
+            if name == "EMA Cross" {
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
+                click(&mut app, "Style");
+                let nodes = draw(&ctx, &mut app, vec![]);
+                let mut pickers: Vec<_> = nodes
+                    .iter()
+                    .filter(|(_, node)| {
+                        node.role() == Role::ComboBox && node.label() == Some("Plot type")
+                    })
+                    .collect();
+                pickers.sort_by(|a, b| {
+                    a.1.bounds()
+                        .unwrap()
+                        .y0
+                        .total_cmp(&b.1.bounds().unwrap().y0)
+                });
+                assert_eq!(pickers.len(), 3);
+                assert_eq!(pickers[2].1.value(), Some("Crosses"));
+                click(&mut app, "Apply");
+            }
+        }
+    }
+
     /// The demo reaches delta dashes, the retained custom interval, interval anchors and ticks.
     #[test]
     fn lower_interval_volume_studies_offer_their_new_settings() {
@@ -6598,15 +7079,17 @@ mod tests {
         let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         app.live.set_paused(true);
         app.chart.set_feed_paused(true);
-        let click = |app: &mut DemoApp, node: &egui::accesskit::Node| {
-            let b = node.bounds().unwrap();
-            ui_click(
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            draw(
                 &ctx,
-                egui::vec2(1440.0, 900.0),
-                egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32),
-                |ui| {
-                    app.show_dialogs(ui.ctx());
-                },
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
             );
         };
         let factory = IndicatorFactory::new();
@@ -6617,8 +7100,7 @@ mod tests {
         for _ in 0..3 {
             draw(&ctx, &mut app, vec![]);
         }
-        let nodes = draw(&ctx, &mut app, vec![]);
-        click(&mut app, &control(&nodes, "Style").1);
+        click(&mut app, "Style");
         let nodes = draw(&ctx, &mut app, vec![]);
         let mut pickers: Vec<_> = nodes
             .iter()
@@ -6632,8 +7114,50 @@ mod tests {
         });
         assert_eq!(pickers.len(), 3);
         assert_eq!(pickers[2].1.value(), Some("Dashes"));
-        click(&mut app, &control(&nodes, "Apply").1);
+        click(&mut app, "Apply");
         assert!(!app.indicator_settings.is_open());
+        app.open_indicator_settings(up_down);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        click(&mut app, "Use custom timeframe");
+        click(&mut app, "Apply");
+        let study = app.chart.indicator_mut(up_down).unwrap();
+        for (id, want) in [
+            (
+                "lower_interval",
+                InputValue::Timeframe(Some(Timeframe::Min1)),
+            ),
+            ("custom_interval", InputValue::Toggle(true)),
+        ] {
+            assert_eq!(
+                study.inputs().iter().find(|i| i.id == id).map(|i| &i.value),
+                Some(&want),
+                "{id}"
+            );
+        }
+        let delta = app
+            .chart
+            .add_indicator(factory.create("Volume Delta").unwrap());
+        app.open_indicator_settings(delta);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        click(&mut app, "Data aggregation");
+        click(&mut app, "Ticks");
+        click(&mut app, "Apply");
+        assert!(!app.indicator_settings.is_open());
+        let study = app.chart.indicator_mut(delta).unwrap();
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|i| i.id == "aggregation")
+                .unwrap()
+                .value,
+            InputValue::Choice(1)
+        );
+        assert_eq!(study.order_flow_inputs().len(), 1);
         let cvd = app
             .chart
             .add_indicator(factory.create("Cumulative Volume Delta").unwrap());
@@ -6651,10 +7175,10 @@ mod tests {
                 .iter()
                 .any(|(_, n)| n.label() == Some("Lower interval"))
         );
-        click(&mut app, &control(&nodes, "Use custom timeframe").1);
+        click(&mut app, "Use custom timeframe");
         let nodes = draw(&ctx, &mut app, vec![]);
         control(&nodes, "Lower interval");
-        click(&mut app, &control(&nodes, "Anchor period").1);
+        click(&mut app, "Anchor period");
         let nodes = draw(&ctx, &mut app, vec![]);
         draw(
             &ctx,
@@ -6667,15 +7191,12 @@ mod tests {
             })],
         );
         draw(&ctx, &mut app, vec![]);
-        let nodes = draw(&ctx, &mut app, vec![]);
-        click(&mut app, &control(&nodes, "Interval").1);
+        click(&mut app, "Interval");
         let nodes = draw(&ctx, &mut app, vec![]);
         control(&nodes, "Anchor interval (minutes)");
-        click(&mut app, &control(&nodes, "Data aggregation").1);
-        let nodes = draw(&ctx, &mut app, vec![]);
-        click(&mut app, &control(&nodes, "Ticks").1);
-        let nodes = draw(&ctx, &mut app, vec![]);
-        click(&mut app, &control(&nodes, "Apply").1);
+        click(&mut app, "Data aggregation");
+        click(&mut app, "Ticks");
+        click(&mut app, "Apply");
         assert!(!app.indicator_settings.is_open());
         let study = app.chart.indicator_mut(cvd).unwrap();
         for (id, want) in [
@@ -6690,6 +7211,702 @@ mod tests {
             );
         }
         assert_eq!(study.order_flow_inputs().len(), 1);
+    }
+
+    /// Each study is added from Indicators and edited from its shown legend, including
+    /// independent price sources, host keys, one-sided breadth dates and Performance tooltips.
+    #[test]
+    fn breadth_and_week52_inputs_reach_the_demo() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use egui_charts::model::Instrument;
+        use egui_charts::studies::{InputValue, StudyCell};
+
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+            for theme in [Theme::light(), Theme::dark()] {
+                for name in [
+                    "Cumulative Volume Index",
+                    "Advance/Decline Line",
+                    "Advance/Decline Ratio",
+                    "52W High/Low",
+                    "Performance",
+                    "Higher Interval Candles",
+                ] {
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+                    let mut app = DemoApp::new_at(
+                        &eframe::CreationContext::_new_kittest(ctx.clone()),
+                        "2025-03-02T12:00:00Z".parse().unwrap(),
+                        true,
+                    );
+                    app.live.set_paused(true);
+                    app.theme = theme.clone();
+                    egui_charts::theme::apply_to_egui(&ctx, &theme);
+                    *app.chart = Chart::new(BarData::new());
+                    app.chart.set_symbol("DEMO");
+                    app.chart.set_instrument(Some(
+                        Instrument::new("DEMO").with_description("Demo performance symbol"),
+                    ));
+                    app.chart.set_timeframe(Timeframe::Day1);
+                    let bar = |time: &str, close| {
+                        Bar::new(time.parse().unwrap(), close, close, close, close, 1.0)
+                    };
+                    app.chart.set_data(
+                        SeriesId::MAIN,
+                        vec![
+                            bar("2024-12-31T00:00:00Z", 100.0),
+                            bar("2025-01-01T00:00:00Z", 110.0),
+                            bar("2025-03-01T00:00:00Z", 121.0),
+                        ],
+                    );
+                    if name == "Higher Interval Candles" {
+                        app.chart.set_timeframe("7s".parse().unwrap());
+                        app.chart.set_data(
+                            SeriesId::MAIN,
+                            vec![
+                                bar("2024-03-08T01:59:42Z", 10.0),
+                                bar("2024-03-08T01:59:56Z", 11.0),
+                                bar("2024-03-08T02:00:03Z", 12.0),
+                                bar("2024-03-08T02:00:10Z", 13.0),
+                            ],
+                        );
+                    }
+                    if name == "52W High/Low" {
+                        app.chart.set_data(
+                            SeriesId::MAIN,
+                            vec![
+                                Bar::new(
+                                    "2024-01-01T00:00:00Z".parse().unwrap(),
+                                    10.0,
+                                    20.0,
+                                    5.0,
+                                    12.0,
+                                    1.0,
+                                ),
+                                Bar::new(
+                                    "2024-12-30T00:00:00Z".parse().unwrap(),
+                                    11.0,
+                                    15.0,
+                                    8.0,
+                                    14.0,
+                                    1.0,
+                                ),
+                            ],
+                        );
+                    }
+                    app.chart.fit_content();
+                    let time = std::cell::Cell::new(0.0);
+                    let frame = |app: &mut DemoApp, events| {
+                        time.set(time.get() + 0.2);
+                        let output = ctx.run_ui(
+                            egui::RawInput {
+                                time: Some(time.get()),
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    size,
+                                )),
+                                events,
+                                ..Default::default()
+                            },
+                            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+                        );
+                        let nodes = output
+                            .platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .unwrap()
+                            .nodes
+                            .clone();
+                        let texts: Vec<_> = output
+                            .shapes
+                            .iter()
+                            .filter_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) => Some((
+                                    text.galley.text().to_owned(),
+                                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                                )),
+                                _ => None,
+                            })
+                            .collect();
+                        output.drop_without_applying_deltas();
+                        (nodes, texts)
+                    };
+                    let act = |app: &mut DemoApp, label: &str, action, data| {
+                        let (nodes, _) = frame(app, vec![]);
+                        let target = control(&nodes, label).0;
+                        frame(
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action: Action::ScrollIntoView,
+                                target_tree: TreeId::ROOT,
+                                target_node: target,
+                                data: None,
+                            })],
+                        );
+                        frame(app, vec![]);
+                        let (nodes, _) = frame(app, vec![]);
+                        let bounds = control(&nodes, label).1.bounds().unwrap();
+                        assert!(
+                            bounds.x0 >= 0.0
+                                && bounds.y0 >= 0.0
+                                && bounds.x1 <= f64::from(size.x)
+                                && bounds.y1 <= f64::from(size.y),
+                            "{name} {label} outside {size:?}: {bounds:?}"
+                        );
+                        frame(
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action,
+                                target_tree: TreeId::ROOT,
+                                target_node: control(&nodes, label).0,
+                                data,
+                            })],
+                        );
+                    };
+                    for _ in 0..4 {
+                        frame(&mut app, vec![]);
+                    }
+                    act(&mut app, "Indicators", Action::Click, None);
+                    assert!(app.indicator_dialog.is_open, "Indicators entry");
+                    for _ in 0..3 {
+                        frame(&mut app, vec![]);
+                    }
+                    let row_label = if name == "52W High/Low" {
+                        "52-Week High/Low"
+                    } else {
+                        name
+                    };
+                    let (_, texts) = frame(&mut app, vec![egui::Event::Text(row_label.into())]);
+                    let row = texts
+                        .iter()
+                        .find(|(text, _)| text == row_label)
+                        .unwrap_or_else(|| panic!("missing browser row {row_label}"))
+                        .1;
+                    for pressed in [true, false] {
+                        frame(
+                            &mut app,
+                            vec![
+                                egui::Event::PointerMoved(row.center()),
+                                egui::Event::PointerButton {
+                                    pos: row.center(),
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                    let id = app
+                        .chart
+                        .indicators()
+                        .find(|(_, study)| study.name() == name)
+                        .unwrap_or_else(|| panic!("{name} was not added through its browser row"))
+                        .0;
+                    // Escape first clears the query, then closes the browser.
+                    for _ in 0..2 {
+                        frame(
+                            &mut app,
+                            vec![egui::Event::Key {
+                                key: egui::Key::Escape,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::NONE,
+                            }],
+                        );
+                        frame(
+                            &mut app,
+                            vec![egui::Event::Key {
+                                key: egui::Key::Escape,
+                                physical_key: None,
+                                pressed: false,
+                                repeat: false,
+                                modifiers: egui::Modifiers::NONE,
+                            }],
+                        );
+                    }
+                    assert!(!app.indicator_dialog.is_open);
+                    let open_settings = |app: &mut DemoApp| {
+                        let (nodes, _) = frame(app, vec![]);
+                        let legend = control(&nodes, "Study controls").1.bounds().unwrap();
+                        let point = egui::pos2(
+                            legend.x0 as f32 + 8.0,
+                            ((legend.y0 + legend.y1) / 2.0) as f32,
+                        );
+                        frame(app, vec![egui::Event::PointerMoved(point)]);
+                        frame(app, vec![egui::Event::PointerMoved(point)]);
+                        act(app, "Study settings", Action::Click, None);
+                        for _ in 0..3 {
+                            frame(app, vec![]);
+                        }
+                        assert!(app.indicator_settings.is_open());
+                    };
+                    open_settings(&mut app);
+                    match name {
+                        "Cumulative Volume Index" => {
+                            act(&mut app, "Exchange", Action::Click, None);
+                            act(&mut app, "NASDAQ", Action::Click, None);
+                        }
+                        "Advance/Decline Line" => act(
+                            &mut app,
+                            "Unchanged symbol",
+                            Action::SetValue,
+                            Some(ActionData::Value("CUSTOM_UNCHANGED".into())),
+                        ),
+                        "Advance/Decline Ratio" => {}
+                        "52W High/Low" => {
+                            act(&mut app, "High source", Action::Click, None);
+                            act(&mut app, "High", Action::Click, None);
+                        }
+                        "Performance" => {
+                            act(
+                                &mut app,
+                                "Symbol list",
+                                Action::SetValue,
+                                Some(ActionData::Value(String::new().into())),
+                            );
+                            act(
+                                &mut app,
+                                "Timeframe list",
+                                Action::SetValue,
+                                Some(ActionData::Value("YTD".into())),
+                            );
+                        }
+                        "Higher Interval Candles" => {
+                            let (nodes, _) = frame(&mut app, vec![]);
+                            assert_eq!(
+                                control(&nodes, "Automatic interval").1.toggled(),
+                                Some(egui::accesskit::Toggled::True)
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    act(&mut app, "Apply", Action::Click, None);
+                    assert!(!app.indicator_settings.is_open());
+                    for _ in 0..8 {
+                        frame(&mut app, vec![]);
+                    }
+                    let value = |app: &mut DemoApp, input: &str| {
+                        app.chart
+                            .indicator_mut(id)
+                            .unwrap()
+                            .inputs()
+                            .into_iter()
+                            .find(|i| i.id == input)
+                            .unwrap()
+                            .value
+                    };
+                    let keys = |app: &mut DemoApp| {
+                        app.chart
+                            .indicator_mut(id)
+                            .unwrap()
+                            .data_requests()
+                            .into_iter()
+                            .map(|r| r.symbol)
+                            .collect::<Vec<_>>()
+                    };
+                    match name {
+                        "Cumulative Volume Index" => {
+                            assert_eq!(value(&mut app, "exchange"), InputValue::Choice(1));
+                            assert_eq!(
+                                keys(&mut app),
+                                ["ADVANCING_VOLUME_NASDAQ", "DECLINING_VOLUME_NASDAQ"]
+                            );
+                        }
+                        "Advance/Decline Line" => {
+                            assert_eq!(
+                                value(&mut app, "unchanged_symbol"),
+                                InputValue::Symbol("CUSTOM_UNCHANGED".into())
+                            );
+                            assert_eq!(
+                                keys(&mut app),
+                                ["ADVANCING_ISSUES", "DECLINING_ISSUES", "CUSTOM_UNCHANGED"]
+                            );
+                        }
+                        "Advance/Decline Ratio" => {
+                            let requests = app.chart.indicator_mut(id).unwrap().data_requests();
+                            app.chart.set_study_data(
+                                requests[0].clone(),
+                                vec![bar("2024-12-31T00:00:00Z", 10.0)],
+                                None,
+                            );
+                            app.chart.set_study_data(
+                                requests[1].clone(),
+                                vec![
+                                    bar("2024-12-31T00:00:00Z", 4.0),
+                                    bar("2025-01-01T00:00:00Z", 7.0),
+                                ],
+                                None,
+                            );
+                            for _ in 0..8 {
+                                frame(&mut app, vec![]);
+                            }
+                            assert_eq!(
+                                app.chart.indicator_mut(id).unwrap().values().value(0, 1),
+                                Some(10.0 / 7.0)
+                            );
+                        }
+                        "52W High/Low" => {
+                            assert_eq!(value(&mut app, "high_source"), InputValue::Choice(1));
+                            assert_eq!(value(&mut app, "low_source"), InputValue::Choice(0));
+                            assert_eq!(
+                                app.chart.indicator_mut(id).unwrap().values().value(1, 1),
+                                Some(12.0)
+                            );
+                            open_settings(&mut app);
+                            act(&mut app, "Low source", Action::Click, None);
+                            act(&mut app, "Low", Action::Click, None);
+                            act(&mut app, "Apply", Action::Click, None);
+                            for _ in 0..8 {
+                                frame(&mut app, vec![]);
+                            }
+                            assert_eq!(value(&mut app, "high_source"), InputValue::Choice(1));
+                            assert_eq!(value(&mut app, "low_source"), InputValue::Choice(1));
+                            let study = app.chart.indicator_mut(id).unwrap();
+                            assert_eq!(study.values().value(0, 1), Some(20.0));
+                            assert_eq!(study.values().value(1, 1), Some(5.0));
+                        }
+                        "Performance" => {
+                            let table = app.chart.indicator_mut(id).unwrap().table().unwrap();
+                            assert_eq!(table.rows[0][1], StudyCell::Percent(Some(10.0)));
+                            assert_eq!(
+                                table.cell_tooltips[0],
+                                ["Demo performance symbol", "01 Jan 2025"]
+                            );
+                            let (_, texts) = frame(&mut app, vec![egui::Event::PointerGone]);
+                            assert!(texts.iter().any(|(text, _)| text == "10.00%"));
+                            assert!(
+                                !texts
+                                    .iter()
+                                    .any(|(text, _)| text == "+10.00%" || text == "Symbol")
+                            );
+                            for (needle, tooltip) in [
+                                ("Demo performance symbol", "Demo performance symbol"),
+                                ("10.00%", "01 Jan 2025"),
+                            ] {
+                                let (_, texts) = frame(&mut app, vec![egui::Event::PointerGone]);
+                                let rect = texts
+                                    .iter()
+                                    .rev()
+                                    .find(|(text, _)| text == needle)
+                                    .unwrap_or_else(|| panic!("painted {needle}: {texts:?}"))
+                                    .1;
+                                let before =
+                                    texts.iter().filter(|(text, _)| text == tooltip).count();
+                                let mut hovered = Vec::new();
+                                for _ in 0..5 {
+                                    (_, hovered) = frame(
+                                        &mut app,
+                                        vec![egui::Event::PointerMoved(rect.center())],
+                                    );
+                                }
+                                assert!(
+                                    hovered.iter().filter(|(text, _)| text == tooltip).count()
+                                        > before,
+                                    "hover {needle} shows {tooltip}, {size:?}"
+                                );
+                            }
+                        }
+                        "Higher Interval Candles" => {
+                            let study = app.chart.indicator_mut(id).unwrap();
+                            assert_eq!(study.candles().len(), 2);
+                            assert_eq!(study.candles()[0].bars, 0..2);
+                            assert_eq!(study.candles()[1].bars, 2..4);
+                            assert_eq!(study.candles()[0].bar.close, 11.0);
+                            assert_eq!(study.candles()[1].bar.close, 13.0);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The demo's generic settings bindings apply guides, precision and renamed inputs.
+    #[test]
+    fn study_enhancement_dialog_cases_apply_settings_and_readouts() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Toggled, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+
+        enum Change {
+            Zero,
+            Precision,
+            Inputs(&'static [(&'static str, &'static str, f64)]),
+        }
+        let cases = [
+            ("BBTrend", Change::Zero),
+            ("Bull Bear Power", Change::Zero),
+            ("SMI", Change::Precision),
+            (
+                "Trend Strength Index",
+                Change::Inputs(&[("Length", "period", 7.0)]),
+            ),
+            (
+                "PSAR",
+                Change::Inputs(&[
+                    ("Start", "initial_af", 0.03),
+                    ("Increment", "af_step", 0.04),
+                    ("Max Value", "max_af", 0.3),
+                ]),
+            ),
+        ];
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+            for (name, change) in &cases {
+                let ctx = egui::Context::default();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    "2026-11-03T15:00:00Z".parse().unwrap(),
+                    true,
+                );
+                app.chart.set_feed_paused(true);
+                settle(&mut app, &ctx);
+                let id = app
+                    .chart
+                    .add_indicator(IndicatorFactory::new().create(name).unwrap());
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw_sized(&ctx, &mut app, size, vec![]);
+                }
+                let act = |app: &mut DemoApp, label: &str, action, data| {
+                    let nodes = draw_sized(&ctx, app, size, vec![]);
+                    let target = control(&nodes, label).0;
+                    draw_sized(
+                        &ctx,
+                        app,
+                        size,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: Action::ScrollIntoView,
+                            target_tree: TreeId::ROOT,
+                            target_node: target,
+                            data: None,
+                        })],
+                    );
+                    draw_sized(&ctx, app, size, vec![]);
+                    let nodes = draw_sized(&ctx, app, size, vec![]);
+                    let node = control(&nodes, label);
+                    let bounds = node.1.bounds().unwrap();
+                    assert!(
+                        bounds.x0 >= 0.0
+                            && bounds.x1 <= f64::from(size.x)
+                            && bounds.y0 >= 0.0
+                            && bounds.y1 <= f64::from(size.y),
+                        "{name} {label} outside {size:?}: {bounds:?}"
+                    );
+                    draw_sized(
+                        &ctx,
+                        app,
+                        size,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action,
+                            target_tree: TreeId::ROOT,
+                            target_node: node.0,
+                            data,
+                        })],
+                    );
+                };
+                match change {
+                    Change::Zero => {
+                        act(&mut app, "Style", Action::Click, None);
+                        let nodes = draw_sized(&ctx, &mut app, size, vec![]);
+                        assert_eq!(control(&nodes, "Zero").1.toggled(), Some(Toggled::True));
+                        act(&mut app, "Zero", Action::Click, None);
+                        act(
+                            &mut app,
+                            "Level value",
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(1.5)),
+                        );
+                    }
+                    Change::Precision => {
+                        act(&mut app, "Style", Action::Click, None);
+                        act(&mut app, "Automatic", Action::Click, None);
+                        act(
+                            &mut app,
+                            "Precision",
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(5.0)),
+                        );
+                    }
+                    Change::Inputs(inputs) => {
+                        for (label, _, value) in *inputs {
+                            act(
+                                &mut app,
+                                label,
+                                Action::SetValue,
+                                Some(ActionData::NumericValue(*value)),
+                            );
+                        }
+                    }
+                }
+                act(&mut app, "Apply", Action::Click, None);
+                assert!(!app.indicator_settings.is_open(), "{name} {size:?}");
+                settle(&mut app, &ctx);
+                let study = app.chart.indicator_mut(id).unwrap();
+                match change {
+                    Change::Zero => {
+                        assert!(!study.settings().levels[0].visible, "{name}");
+                        assert_eq!(study.settings().levels[0].value, Some(1.5), "{name}");
+                    }
+                    Change::Precision => {
+                        assert_eq!(study.settings().precision, Some(5));
+                        assert_eq!(study.format_value(12.34567), "12.34567");
+                    }
+                    Change::Inputs(inputs) => {
+                        for (_, id, value) in *inputs {
+                            let want = if *id == "period" {
+                                InputValue::Length(*value as usize)
+                            } else {
+                                InputValue::Number(*value)
+                            };
+                            assert_eq!(
+                                study.inputs().iter().find(|i| i.id == *id).unwrap().value,
+                                want,
+                                "{name} {id}"
+                            );
+                        }
+                    }
+                }
+                let title = study.name().to_owned();
+                let info = app.build_data_window();
+                let reading = info
+                    .studies
+                    .iter()
+                    .find(|row| row.study.starts_with(&title))
+                    .unwrap();
+                assert!(reading.value.is_some(), "{name} must have a reading");
+                let precision = if matches!(change, Change::Precision) {
+                    5
+                } else {
+                    2
+                };
+                assert_eq!(reading.precision, precision, "{name}");
+                let text = reading
+                    .formatted
+                    .as_ref()
+                    .expect("a formatted demo reading");
+                assert_eq!(
+                    text.rsplit_once('.').unwrap().1.len(),
+                    precision,
+                    "{name}: {text}"
+                );
+                if matches!(change, Change::Precision) {
+                    assert_eq!(reading.format, egui_charts::scales::StudyFormat::Price);
+                }
+            }
+        }
+    }
+
+    /// Every corporate anchor chosen through the dialog uses the loaded symbol's demo events.
+    #[test]
+    fn vwap_auto_anchored_starts_at_earnings_in_the_demo() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let now = "2026-11-24T20:55:00Z".parse().unwrap();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            now,
+            true,
+        );
+        app.chart.set_feed_paused(true);
+        settle(&mut app, &ctx);
+        let click = |app: &mut DemoApp, target_node| {
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data: None,
+                })],
+            );
+        };
+        let id = app.chart.add_indicator(
+            IndicatorFactory::new()
+                .create("VWAP Auto Anchored")
+                .unwrap(),
+        );
+        // Latest normal demo events at the fixed clock, in earnings/dividend/split order.
+        for (symbol, timeframe, times) in [
+            (
+                "SAMPLE",
+                Timeframe::Min1,
+                [
+                    "2026-11-24T17:21:00Z",
+                    "2026-11-24T20:01:00Z",
+                    "2026-11-24T20:41:00Z",
+                ],
+            ),
+            (
+                "STOCKA",
+                Timeframe::Day1,
+                [
+                    "2026-10-07T00:00:00Z",
+                    "2025-11-21T00:00:00Z",
+                    "2026-08-28T00:00:00Z",
+                ],
+            ),
+        ] {
+            app.chart.set_symbol(symbol);
+            app.follow_chart_symbol(false);
+            app.switch_timeframe(timeframe);
+            settle(&mut app, &ctx);
+            for ((label, choice), time) in [("Earnings", 11), ("Dividends", 12), ("Splits", 13)]
+                .into_iter()
+                .zip(times)
+            {
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
+                let nodes = draw(&ctx, &mut app, vec![]);
+                click(&mut app, control(&nodes, "Anchor Period").0);
+                let nodes = draw(&ctx, &mut app, vec![]);
+                draw(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::ScrollIntoView,
+                        target_tree: TreeId::ROOT,
+                        target_node: control(&nodes, label).0,
+                        data: None,
+                    })],
+                );
+                draw(&ctx, &mut app, vec![]);
+                let nodes = draw(&ctx, &mut app, vec![]);
+                click(&mut app, control(&nodes, label).0);
+                let nodes = draw(&ctx, &mut app, vec![]);
+                click(&mut app, control(&nodes, "Apply").0);
+                assert!(!app.indicator_settings.is_open());
+                settle(&mut app, &ctx);
+                let bars = app.chart.bars(SeriesId::MAIN);
+                let time: chrono::DateTime<chrono::Utc> = time.parse().unwrap();
+                let anchor = bars
+                    .binary_search_by_key(&time, |bar| bar.time)
+                    .expect("the known demo corporate event has a loaded bar");
+                assert!(anchor > 0, "{symbol} {label} needs a bar before the event");
+                let study = app.chart.indicator_mut(id).unwrap();
+                assert_eq!(
+                    study
+                        .inputs()
+                        .iter()
+                        .find(|input| input.id == "anchor")
+                        .unwrap()
+                        .value,
+                    InputValue::Choice(choice)
+                );
+                assert!(
+                    study.values().value(0, anchor).is_some(),
+                    "{symbol} {label}"
+                );
+                assert_eq!(
+                    study.values().value(0, anchor - 1),
+                    None,
+                    "{symbol} {label}"
+                );
+            }
+        }
     }
 
     /// The Style tab offers a plot the character its study declares, also for a plot saved as
@@ -6785,7 +8002,8 @@ mod tests {
     }
 
     /// The menu actions reach the other chart, which lacks nothing, without a prompt; a chart
-    /// without bars is named first, and the copy waits for the answer.
+    /// without bars is named first, and the copy waits for the answer. Declining a settings copy
+    /// resumes its pending preview, which Cancel still restores without recording an edit.
     #[test]
     fn layout_copy_actions_reach_other_charts_and_prompt_for_what_they_lack() {
         let ctx = egui::Context::default();
@@ -6822,6 +8040,67 @@ mod tests {
         app.chart.set_indicator_source(linked, source).unwrap();
         app.handle_study_context(&ctx, linked, StudyContextMenuAction::AddToLayout);
         assert!(app.layout_copy_prompt.is_none());
+
+        let edits = app.chart.edit_count();
+        app.open_chart_settings_dialog();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+        harness.run();
+        harness.get_by_label("Body").click();
+        harness.run();
+        assert!(
+            !harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        let pending = harness.state().settings_dialog.settings().clone();
+        harness.state_mut().settings_dialog.close();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        harness.state_mut().layout_copy_prompt = Some((
+            LayoutCopy::Settings(Box::new(pending)),
+            "Some charts cannot take these settings.".into(),
+        ));
+        harness.run();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().layout_copy_prompt.is_none());
+        assert!(harness.state().settings_dialog.is_open);
+        assert!(
+            !harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        assert_eq!(harness.state().chart.edit_count(), edits);
     }
 
     pub(super) fn ui_frame(
@@ -9695,6 +10974,127 @@ mod tests {
     #[derive(Default)]
     pub(super) struct AppStorage(std::collections::HashMap<String, String>);
 
+    /// Recovery and exit saves keep accepted settings while a new Body and event edit previews.
+    #[test]
+    fn pending_settings_stay_out_of_workspace_recovery() {
+        use eframe::App;
+        for periodic in [false, true] {
+            let ctx = egui::Context::default();
+            let at = "2026-11-18T15:30:00Z".parse().unwrap();
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                at,
+                true,
+            );
+            for _ in 0..3 {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.chart.show(ui);
+                })
+                .drop_without_applying_deltas();
+            }
+            let mut accepted = ChartSettingsState::from_chart(&app.chart);
+            accepted.candle_colors.show_wick = false;
+            accepted.events.show_news = true;
+            app.apply_chart_settings(accepted);
+            app.capture_layout()
+                .expect("the loaded chart is ready to save");
+            app.open_chart_settings_dialog();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+            harness.run();
+            harness.get_by_label("Body").click();
+            harness.run();
+            harness.get_by_label("Events").click();
+            harness.run();
+            harness.get_by_label("News").click();
+            harness.run();
+            assert!(harness.state().settings_dialog.is_open);
+            assert!(
+                !harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible
+            );
+            assert!(!harness.state().chart.event_visibility().show_news);
+            let edits = harness.state().chart.edit_count();
+            let mut storage = AppStorage::default();
+            if periodic {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        time: Some(10.0),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        harness
+                            .state_mut()
+                            .ui(ui, &mut eframe::Frame::_new_kittest())
+                    },
+                )
+                .drop_without_applying_deltas();
+                harness.state().storage.persist(&mut storage);
+            } else {
+                harness.state_mut().save(&mut storage);
+                let events: egui_charts::model::EventVisibility =
+                    eframe::get_value(&storage, "event_visibility").unwrap();
+                assert!(
+                    events.show_news,
+                    "exit settings must keep the accepted event choice"
+                );
+            }
+            let documents: std::collections::HashMap<String, String> =
+                eframe::get_value(&storage, "templates").unwrap();
+            assert!(
+                documents.contains_key("workspace"),
+                "a valid checkpoint must be written"
+            );
+            assert!(harness.state().settings_dialog.is_open);
+            assert!(
+                !harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible,
+                "saving must leave the preview visible"
+            );
+            assert_eq!(harness.state().chart.edit_count(), edits);
+            harness.get_by_label("Cancel").click();
+            harness.run();
+            assert!(
+                harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible
+            );
+            let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            cc.storage = Some(&storage);
+            let restored = DemoApp::new_at(&cc, at, true);
+            let candles = &restored.chart.chart_type_params().styles.candles;
+            assert!(
+                candles.body_visible,
+                "pending Body must not be recovered ({periodic})"
+            );
+            assert!(
+                !candles.wick_visible,
+                "earlier accepted changes must survive"
+            );
+            assert!(restored.chart.event_visibility().show_news);
+        }
+    }
+
     impl eframe::Storage for AppStorage {
         fn get_string(&self, key: &str) -> Option<String> {
             self.0.get(key).cloned()
@@ -9796,6 +11196,144 @@ mod tests {
         assert!(
             matches!(&app.alert_dialog.alert.condition, AlertCondition::Compare { other, .. } if *other == source)
         );
+    }
+
+    /// Line-end picks reach lines and curves through the demo, each as one undoable edit.
+    #[test]
+    fn selection_toolbar_line_end_marks_the_drawing_and_undoes() {
+        use eframe::App as _;
+        use egui_charts::drawings::{ArrowStyle, ChartPoint, Drawing, DrawingToolType};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-04T17:30:00Z".parse().unwrap(),
+            false,
+        );
+        app.live.set_paused(true);
+        settle(&mut app, &ctx);
+        ctx.enable_accesskit();
+        let id = app
+            .chart
+            .drawings()
+            .drawings
+            .iter()
+            .map(|d| d.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let n = app.bars.len();
+        let price = app.bars.last().unwrap().close;
+        for (offset, tool, first, last, end_price) in [
+            (0, DrawingToolType::TrendLine, n - 20, n - 5, price),
+            (1, DrawingToolType::Curve, n - 30, n - 10, price * 1.01),
+        ] {
+            let mut drawing = Drawing::new(id + offset, tool);
+            drawing.completed = true;
+            drawing.chart_points = vec![
+                ChartPoint::new(first as f32, price),
+                ChartPoint::new(last as f32, end_price),
+            ];
+            app.chart.drawings_mut().drawings.push(drawing);
+        }
+        let draw = |app: &mut DemoApp, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let nodes = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .clone();
+            output.drop_without_applying_deltas();
+            nodes
+        };
+        let click = |app: &mut DemoApp, node: &egui::accesskit::Node| {
+            let rect = node.bounds().unwrap();
+            let pos = egui::pos2(
+                (rect.x0 + rect.x1) as f32 / 2.0,
+                (rect.y0 + rect.y1) as f32 / 2.0,
+            );
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        for selected in [id, id + 1] {
+            app.chart.drawings_mut().select(selected);
+            draw(&mut app, vec![]);
+            let before = draw(&mut app, vec![]);
+            click(&mut app, &control(&before, "Line end").1);
+            let nodes = draw(&mut app, vec![]);
+            let (_, arrow) = nodes
+                .iter()
+                .find(|(id, node)| {
+                    node.label() == Some("Arrow")
+                        && node.role() != egui::accesskit::Role::Label
+                        && !before.iter().any(|(old_id, _)| old_id == id)
+                })
+                .expect("the line-end menu offers Arrow");
+            click(&mut app, arrow);
+            let drawing = app
+                .chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == selected)
+                .unwrap();
+            assert_eq!(drawing.arrow_end_style, ArrowStyle::Arrow);
+            assert_eq!(drawing.arrow_start_style, ArrowStyle::None);
+        }
+        for ends in [
+            [ArrowStyle::Arrow, ArrowStyle::None],
+            [ArrowStyle::None, ArrowStyle::None],
+        ] {
+            ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                    ..Default::default()
+                },
+                |ui| app.handle_keyboard(ui.ctx()),
+            )
+            .drop_without_applying_deltas();
+            for (selected, end) in [id, id + 1].into_iter().zip(ends) {
+                assert_eq!(
+                    app.chart
+                        .drawings()
+                        .drawings
+                        .iter()
+                        .find(|d| d.id == selected)
+                        .unwrap()
+                        .arrow_end_style,
+                    end
+                );
+            }
+        }
     }
 
     #[test]
@@ -10191,20 +11729,89 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = names(&app);
-        let (name, set) = &builtin[3];
-        app.handle_top_toolbar(
-            &ctx,
-            TopToolbarAction::ApplyBuiltinIndicatorTemplate((*name).to_owned()),
+        let before_panes = app.chart.panes();
+        let before_can_undo = app.chart.can_undo();
+        type Row = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static [usize]],
         );
-        assert_eq!(
-            names(&app),
-            set.studies
+        let cases: [Row; 10] = [
+            (
+                "Bill Williams' 3 Lines",
+                &["Volume", "Williams Alligator"],
+                &[&[0, 1]],
+            ),
+            ("Displaced EMA", &["Volume", "EMA"], &[&[0, 1]]),
+            ("MA Exp Ribbon", &["Volume", "MA Ribbon"], &[&[0, 1]]),
+            (
+                "Oscillators",
+                &["Volume", "RSI", "StochRSI", "CCI"],
+                &[&[0], &[1], &[2], &[3]],
+            ),
+            (
+                "Swing Trading",
+                &["Volume", "BB", "MACD", "Stochastic"],
+                &[&[0, 1], &[2], &[3]],
+            ),
+            (
+                "Volume Based",
+                &["Volume", "OBV", "MFI"],
+                &[&[0], &[1], &[2]],
+            ),
+            (
+                "Williams Alligator",
+                &["Volume", "Williams Alligator"],
+                &[&[0, 1]],
+            ),
+            (
+                "Moving average ribbon",
+                &["Volume", "MA Ribbon"],
+                &[&[0, 1]],
+            ),
+            (
+                "Swing trading",
+                &["Volume", "BB", "MACD", "Stochastic"],
+                &[&[0, 1], &[2], &[3]],
+            ),
+            (
+                "Volume analysis",
+                &["Volume", "OBV", "MFI"],
+                &[&[0], &[1], &[2]],
+            ),
+        ];
+        for (name, studies, panes) in cases {
+            app.handle_top_toolbar(
+                &ctx,
+                TopToolbarAction::ApplyBuiltinIndicatorTemplate(name.to_owned()),
+            );
+            assert_eq!(names(&app), studies, "{name}");
+            let ids: Vec<_> = app.chart.indicators().map(|(id, _)| id).collect();
+            let expected: Vec<Vec<_>> = panes
                 .iter()
-                .map(|study| study.name.clone())
-                .collect::<Vec<_>>()
-        );
-        assert!(app.chart.undo());
-        assert_eq!(names(&app), before);
+                .enumerate()
+                .map(|(at, pane)| {
+                    (at == 0)
+                        .then_some(egui_charts::widget::SeriesId::MAIN)
+                        .into_iter()
+                        .chain(pane.iter().map(|&position| ids[position]))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                app.chart
+                    .panes()
+                    .into_iter()
+                    .map(|pane| app.chart.pane_series(pane))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{name}"
+            );
+            assert!(app.chart.undo(), "{name}");
+            assert_eq!(names(&app), before, "{name}");
+            assert_eq!(app.chart.panes(), before_panes, "{name}");
+            assert_eq!(app.chart.can_undo(), before_can_undo, "{name}");
+        }
     }
 
     #[test]
@@ -11114,25 +12721,26 @@ mod tests {
             .find(|(_, study)| study.name() == "Doji")
             .unwrap()
             .0;
-        // Choose the study's visual order before checking that its tint is behind price.
-        assert!(
-            app.chart
-                .reorder_indicator(id, egui_charts::widget::VisualOrder::SendToBack)
-        );
-        for _ in 0..18 {
-            ui_frame(&ctx, size, vec![], |ui| {
-                app.ui(ui, &mut eframe::Frame::_new_kittest())
-            });
-        }
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                ..Default::default()
-            },
-            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
-        );
-        let shapes = std::mem::take(&mut output.shapes);
-        output.drop_without_applying_deltas();
+        // The tint lies behind the candle and the label wherever the study is ordered.
+        let capture = |app: &mut DemoApp| {
+            for _ in 0..18 {
+                ui_frame(&ctx, size, vec![], |ui| {
+                    app.ui(ui, &mut eframe::Frame::_new_kittest())
+                });
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![egui::Event::PointerGone],
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            shapes
+        };
+        let shapes = capture(&mut app);
         assert_eq!(app.chart.bars(SeriesId::MAIN), bars);
         let (_, study) = app
             .chart
@@ -11160,17 +12768,42 @@ mod tests {
             })
             .collect();
         assert_eq!(backgrounds.len(), 1, "one tinted candle column");
-        let (background_at, rect) = backgrounds[0];
+        let (_, rect) = backgrounds[0];
         assert!((rect.center().x - x).abs() < 0.01);
         assert!((rect.width() - map.bar_spacing).abs() < 0.01);
         assert!((rect.top() - map.rect.top()).abs() < 0.01);
         assert!((rect.bottom() - map.rect.bottom()).abs() < 0.01);
-        let candle = egui::pos2(x, map.price.price_to_y(100.03125));
-        let candle_at = shapes.iter().position(|shape| matches!(&shape.shape,
-            egui::Shape::Rect(rect) if rect.fill != color && rect.rect.contains(candle)
-                && rect.rect.width() < map.bar_spacing && rect.rect.height() < map.rect.height()
-        )).expect("the Doji candle body");
-        assert!(background_at < candle_at, "the tint is behind the candle");
+        let check_order = |shapes: &[egui::epaint::ClippedShape]| {
+            let background_at = shapes
+                .iter()
+                .position(|shape| {
+                    matches!(&shape.shape,
+                        egui::Shape::Rect(rect) if rect.fill == color
+                    )
+                })
+                .expect("the formation background");
+            let candle = egui::pos2(x, map.price.price_to_y(100.03125));
+            let candle_at = shapes.iter().position(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.fill != color && rect.rect.contains(candle)
+                    && rect.rect.width() < map.bar_spacing && rect.rect.height() < map.rect.height()
+            )).expect("the Doji candle body");
+            let label_at = shapes
+                .iter()
+                .position(|shape| {
+                    matches!(&shape.shape,
+                        egui::Shape::Text(text) if text.galley.text() == "D"
+                    )
+                })
+                .expect("the Doji label");
+            assert!(background_at < candle_at, "the tint is behind the candle");
+            assert!(background_at < label_at, "the tint is behind the label");
+        };
+        check_order(&shapes);
+        assert!(
+            app.chart
+                .reorder_indicator(id, egui_charts::widget::VisualOrder::SendToBack)
+        );
+        check_order(&capture(&mut app));
     }
 
     /// Quick search executes catalogue entries as well as opening settings.
@@ -11774,28 +13407,105 @@ mod tests {
 
         // With the replay bar shown its keys step and play, and the chart keeps its own: the jump
         // keys, which hold Alt beside the replay's Shift and arrow, and the list keys below.
+        app.switch_timeframe(Timeframe::Min1);
+        settle(&mut app, &ctx);
+        let bars = (0..40)
+            .map(|i| {
+                let time = chrono::DateTime::from_timestamp(1_700_000_000 + i * 60, 0).unwrap();
+                Bar::new(time, 100.0, 101.0, 99.0, 100.5, 1_000.0)
+            })
+            .collect();
+        app.chart.set_data(SeriesId::MAIN, bars);
         app.start_replay();
-        app.handle_replay_control(ReplayControlAction::Pause);
+        app.replay
+            .as_mut()
+            .unwrap()
+            .handle_action(ReplayAction::JumpToBar(5));
+        app.push_replay_window_to_chart();
         settle(&mut app, &ctx);
         let jump = Modifiers::ALT | Modifiers::SHIFT;
-        // The cursor's move, unchecked while the replay plays, and whether it plays afterwards.
-        for (key, modifiers, moved, playing) in [
-            (Key::ArrowRight, Modifiers::NONE, Some(1), false),
-            (Key::ArrowLeft, Modifiers::NONE, Some(-1), false),
-            (Key::ArrowDown, Modifiers::SHIFT, None, true),
-            (Key::ArrowDown, Modifiers::SHIFT, None, false),
-            (Key::ArrowRight, jump, Some(0), false),
-            (Key::ArrowLeft, jump, Some(0), false),
-            (Key::ArrowRight, Modifiers::SHIFT, Some(1), false),
+        // Setup action, key, modifiers, cursor and revealed bars (unchecked during playback), play.
+        for (before, key, modifiers, position, playing) in [
+            (
+                ReplayAction::Play,
+                Key::ArrowRight,
+                Modifiers::SHIFT,
+                Some((6, 7)),
+                false,
+            ),
+            (
+                ReplayAction::Play,
+                Key::ArrowLeft,
+                Modifiers::SHIFT,
+                Some((5, 6)),
+                false,
+            ),
+            (
+                ReplayAction::None,
+                Key::ArrowRight,
+                Modifiers::NONE,
+                Some((6, 7)),
+                false,
+            ),
+            (
+                ReplayAction::None,
+                Key::ArrowLeft,
+                Modifiers::NONE,
+                Some((5, 6)),
+                false,
+            ),
+            (
+                ReplayAction::None,
+                Key::ArrowDown,
+                Modifiers::SHIFT,
+                None,
+                true,
+            ),
+            (
+                ReplayAction::None,
+                Key::ArrowDown,
+                Modifiers::SHIFT,
+                None,
+                false,
+            ),
+            (
+                ReplayAction::JumpToBar(5),
+                Key::ArrowRight,
+                jump,
+                Some((5, 6)),
+                false,
+            ),
+            (
+                ReplayAction::None,
+                Key::ArrowLeft,
+                jump,
+                Some((5, 6)),
+                false,
+            ),
+            (
+                ReplayAction::JumpToStart,
+                Key::ArrowLeft,
+                Modifiers::SHIFT,
+                Some((0, 1)),
+                false,
+            ),
+            (
+                ReplayAction::JumpToEnd,
+                Key::ArrowRight,
+                Modifiers::SHIFT,
+                Some((39, 40)),
+                false,
+            ),
         ] {
-            let before = app.replay.as_ref().unwrap().state.curr_bar;
+            app.replay.as_mut().unwrap().handle_action(before);
+            app.push_replay_window_to_chart();
             press(&mut app, key, modifiers);
             assert_eq!(app.chart.symbol(), "STOCKA");
             let replay = app.replay.as_ref().unwrap();
-            if let Some(moved) = moved {
+            if let Some(position) = position {
                 assert_eq!(
-                    replay.state.curr_bar as isize - before as isize,
-                    moved,
+                    (replay.state.curr_bar, app.chart.bars(SeriesId::MAIN).len()),
+                    position,
                     "{key:?} / {modifiers:?}"
                 );
             }
@@ -11997,6 +13707,67 @@ mod tests {
         assert_eq!(custom.sessions.len(), 2);
     }
 
+    /// Canvas choices preview on the active chart, change dense-bar grouping and persist.
+    #[test]
+    fn chart_settings_conflation_reaches_the_demo_chart() {
+        use egui::accesskit::Role;
+        use egui_charts::widget::settings::Conflation;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        // At 0.25 physical pixels per bar, a 1-pixel group has 4 bars, a 4-pixel group 16.
+        assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 4);
+        app.open_chart_settings_dialog();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+        harness.run();
+        harness.get_by_label("Canvas").click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Data conflation")
+            .click();
+        harness.run();
+        harness.get_by_label("Below 4 px").click();
+        harness.run();
+        assert!(harness.state().settings_dialog.is_open);
+        assert_eq!(
+            harness.state().chart.config().conflation_threshold,
+            Some(4.0)
+        );
+        harness.get_by_label("Ok").click();
+        harness.run();
+        assert_eq!(harness.state_mut().chart.prepare_conflation(0.25, 1.0), 16);
+        harness.state_mut().open_chart_settings_dialog();
+        harness.run();
+        harness.get_by_label("Canvas").click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Data conflation")
+            .click();
+        harness.run();
+        harness.get_by_label("Off").click();
+        harness.run();
+        assert!(harness.state().settings_dialog.is_open);
+        assert_eq!(harness.state().chart.config().conflation_threshold, None);
+        harness.get_by_label("Ok").click();
+        harness.run();
+        let app = harness.state_mut();
+        assert!(!app.settings_dialog.is_open);
+        assert_eq!(app.chart.config().conflation_threshold, None);
+        assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 1);
+        let saved = serde_json::to_string(&ChartSettingsState::from_chart(&app.chart)).unwrap();
+        let restored: ChartSettingsState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.conflation, Some(Conflation::Off));
+        app.chart.config_mut().conflation_threshold = Some(2.0);
+        restored.apply_to_chart(&mut app.chart).unwrap();
+        assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 1);
+    }
+
     /// The demo's chart settings offer the Overnight background switch, and Ok hides the
     /// overnight background of its chart while the post-market stays shaded.
     #[test]
@@ -12053,7 +13824,68 @@ mod tests {
         assert!(!config.shade_overnight && config.shade_postmarket);
     }
 
-    /// The demo exposes the Columns close switch and Range's independent colours and Thin bars.
+    /// The Status line switches are reachable and Ok applies their choices to the demo chart.
+    #[test]
+    fn chart_settings_status_line_switches_reach_the_demo_chart() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.open_chart_settings_dialog();
+        let size = egui::vec2(1440.0, 900.0);
+        let click = |app: &mut DemoApp, text: &str, scroll: bool| {
+            let show = |app: &mut DemoApp, events| {
+                ui_frame(&ctx, size, events, |ui| app.show_dialogs(ui.ctx()))
+            };
+            for _ in 0..20 {
+                for _ in 0..5 {
+                    show(app, vec![]);
+                }
+                if let Some((_, rect)) = show(app, vec![]).into_iter().find(|(label, rect)| {
+                    label == text && (130.0..790.0).contains(&rect.center().y)
+                }) {
+                    ui_click(&ctx, size, rect.center(), |ui| app.show_dialogs(ui.ctx()));
+                    return;
+                }
+                assert!(scroll, "missing {text}");
+                show(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(egui::pos2(900.0, 450.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            source: egui::MouseWheelSource::Wheel,
+                            phase: egui::TouchPhase::Move,
+                            delta: egui::vec2(0.0, -100.0),
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            panic!("missing {text}");
+        };
+        click(&mut app, "Status line", false);
+        click(&mut app, "Volume", true);
+        click(&mut app, "Compact values on narrow charts", false);
+        click(&mut app, "Background", true);
+        let texts = ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()));
+        let ok = texts
+            .iter()
+            .find(|(text, _)| text == "Ok")
+            .unwrap()
+            .1
+            .center();
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        let config = app.chart.config();
+        assert!(config.show_legend_volume);
+        assert!(!config.compact_legend);
+        assert!(!config.show_indicator_backdrop);
+        assert_eq!(config.indicator_backdrop_opacity, 0.6);
+    }
+
+    /// The demo exposes the Columns close switch and Range's colours, Thin bars and Phantom bars.
     #[test]
     fn chart_settings_columns_and_range_rows_reach_the_demo_chart() {
         let ctx = egui::Context::default();
@@ -12075,7 +13907,12 @@ mod tests {
                 labels = show(&mut app, vec![]);
             }
             if kind == ChartType::Range {
-                for label in ["Rising bar colour", "Falling bar colour", "Thin bars"] {
+                for label in [
+                    "Rising bar colour",
+                    "Falling bar colour",
+                    "Thin bars",
+                    "Phantom bars",
+                ] {
                     assert!(
                         labels.iter().any(|(text, _)| text == label),
                         "{label} is offered"
@@ -12280,7 +14117,7 @@ mod tests {
     }
 
     /// The demo opens the footprint colouring rows, hides side shade pickers when unused,
-    /// and applies the accepted choice to its chart.
+    /// previews the choice on its chart and keeps it with Ok.
     #[test]
     fn footprint_colourings_reach_the_chart_through_demo_settings() {
         use egui_charts::model::FootprintColor;
@@ -12341,8 +14178,8 @@ mod tests {
         assert!(scroll_to(&mut app, "Buy shade 1").is_none());
         assert_eq!(
             app.chart.chart_type_params().footprint_color_by,
-            FootprintColor::VolumeSteps,
-            "the choice stays staged until Ok"
+            FootprintColor::LargerSide,
+            "the chart previews the choice"
         );
         let ok = scroll_to(&mut app, "Ok").expect("Ok");
         ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
@@ -13876,6 +15713,18 @@ mod tests {
             );
             frame(&mut app, &ctx, vec![]);
             let texts = frame(&mut app, &ctx, vec![]);
+            if let Some(style) = match tool {
+                Tool::Pitchfork => Some("Original"),
+                Tool::SchiffPitchfork => Some("Schiff"),
+                Tool::ModifiedSchiffPitchfork => Some("Modified Schiff"),
+                Tool::InsidePitchfork => Some("Inside"),
+                _ => None,
+            } {
+                assert!(
+                    texts.iter().any(|(text, _)| text == style),
+                    "{tool:?}: {style}"
+                );
+            }
             let inputs = texts
                 .iter()
                 .find(|(text, _)| text == "Inputs")
@@ -13889,13 +15738,23 @@ mod tests {
                 tool,
                 Tool::FixedRangeVolumeProfile | Tool::AnchoredVolumeProfile
             ) {
+                for label in ["Histogram", "Width (%)"] {
+                    assert!(
+                        texts.iter().any(|(text, _)| text == label),
+                        "{tool:?}: {label}"
+                    );
+                }
+                assert_eq!(
+                    texts.iter().any(|(text, _)| text == "Placement"),
+                    tool == Tool::FixedRangeVolumeProfile
+                );
                 let point = texts
                     .iter()
-                    .find(|(text, _)| text == "VAH")
+                    .find(|(text, _)| text == "Histogram")
                     .unwrap()
                     .1
                     .center();
-                texts = scroll(&mut app, &ctx, point, -160.0);
+                texts = scroll(&mut app, &ctx, point, -240.0);
                 Some(point)
             } else {
                 None
@@ -14044,6 +15903,21 @@ mod tests {
                     .unwrap()
                     .show_labels
             );
+            app.drawing_props.close();
+            frame(&mut app, &ctx, vec![]);
+        }
+        // The price range exposes its readout styling and editable text in the same dialog.
+        {
+            app.chart.drawings_mut().drawings[0].tool_type = Tool::PriceRange;
+            app.open_drawing_props_for(7);
+            frame(&mut app, &ctx, vec![]);
+            let texts = frame(&mut app, &ctx, vec![]);
+            for label in ["Label background", "Price range", "Text"] {
+                assert!(
+                    texts.iter().any(|(text, _)| text == label),
+                    "Price range: {label}"
+                );
+            }
             app.drawing_props.close();
             frame(&mut app, &ctx, vec![]);
         }
@@ -15780,6 +17654,112 @@ mod tests {
             .find_map(|order| order["request"]["order_type"]["Stop"].as_f64())
             .unwrap();
         assert_eq!(((tp - sl) / tick).round(), 30.0);
+    }
+
+    /// Undocking restores the chart's width and keeps the choice in the settings the host saves.
+    #[test]
+    fn the_order_ticket_undocks_into_a_window_and_docks_again() {
+        use egui_charts::model::{OrderRequest, OrderSide, OrderType};
+        use egui_kittest::kittest::NodeT as _;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-12T15:00:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+        let symbol = app.chart.symbol().to_owned();
+        app.trading.open_ticket(OrderRequest::new(
+            &symbol,
+            OrderSide::Buy,
+            1.0,
+            OrderType::Market,
+        ));
+        let harness = |app| {
+            Harness::builder()
+                .with_accessibility_check(false)
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(
+                    |ui, app: &mut Box<DemoApp>| {
+                        eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                    },
+                    app,
+                )
+        };
+        let mut h = harness(app);
+        h.run_steps(3);
+        let docked = h.state().chart.get_chart_mapping().rect.right();
+        h.get_by_label("Undock ticket").click();
+        h.run_steps(3);
+        let display = serde_json::to_value(h.state().chart_settings_state().trading).unwrap();
+        assert_eq!(display["undocked_ticket"], true);
+        assert!(h.state().chart.get_chart_mapping().rect.right() >= docked + 300.0);
+        assert!(
+            h.query_all_by_role(egui::accesskit::Role::Button)
+                .any(|node| {
+                    node.accesskit_node()
+                        .label()
+                        .is_some_and(|label| label.ends_with(&format!(" {symbol} MKT")))
+                })
+        );
+        h.state_mut().trading.display.bid_ask_labels = true;
+        for undocked in [true, false] {
+            if !undocked {
+                h.get_by_label("Dock ticket").click();
+                h.run_steps(3);
+                assert!(!h.state().trading.display.undocked_ticket);
+                assert!((h.state().chart.get_chart_mapping().rect.right() - docked).abs() < 1.0);
+            }
+            let expected = h.state().trading.display.clone();
+            let mut storage = AppStorage::default();
+            eframe::App::save(&mut **h.state_mut(), &mut storage);
+            let fresh = egui::Context::default();
+            let mut cc = eframe::CreationContext::_new_kittest(fresh.clone());
+            cc.storage = Some(&storage);
+            let mut restored = DemoApp::new_at(&cc, "2026-11-12T15:00:00Z".parse().unwrap(), true);
+            assert_eq!(
+                restored.trading.display.undocked_ticket, undocked,
+                "saved ticket presentation must survive restart"
+            );
+            assert_eq!(restored.trading.display, expected);
+            assert_eq!(restored.chart_settings_state().trading, expected);
+            restored.trading.open_ticket(OrderRequest::new(
+                &symbol,
+                OrderSide::Buy,
+                1.0,
+                OrderType::Market,
+            ));
+            settle(&mut restored, &fresh);
+            let mut restarted = harness(restored);
+            restarted.run_steps(3);
+            restarted.get_by_label(if undocked {
+                "Dock ticket"
+            } else {
+                "Undock ticket"
+            });
+            let right = restarted.state().chart.get_chart_mapping().rect.right();
+            if undocked {
+                assert!(right >= docked + 300.0);
+            } else {
+                assert!((right - docked).abs() < 1.0);
+            }
+        }
+
+        let older = AppStorage(std::collections::HashMap::from([
+            ("theme_choice".into(), "\"dark\"".into()),
+            ("paper_connected".into(), "true".into()),
+            ("account_panel_height".into(), "470.0".into()),
+        ]));
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        cc.storage = Some(&older);
+        let restored = DemoApp::new_at(&cc, "2026-11-12T15:00:00Z".parse().unwrap(), true);
+        assert!(!restored.trading.display.undocked_ticket);
+        assert_eq!(restored.theme_choice.as_deref(), Some("dark"));
+        assert!(restored.trading.has_broker());
+        assert_eq!(restored.account_panel_height, 470.0);
     }
 
     /// The paper account attaches exits to open positions, so a position line shows its TP and

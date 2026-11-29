@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OscillatorAverage {
-    /// Alpha 2/(length+1). The Price and Percentage Volume Oscillators and Keltner's middle line
-    /// seed it with the mean of the first `length` values, MACD with the first value.
+    /// Alpha 2/(length+1). The Price and Percentage Volume Oscillators, MACD and Keltner's
+    /// middle line seed it with the mean of the first `length` values.
     Exponential,
     /// Arithmetic mean of the last `length` values.
     Simple,
@@ -37,10 +37,20 @@ pub(super) struct Mean {
 
 impl Mean {
     pub(super) fn next(&mut self, kind: OscillatorAverage, input: f64, length: usize) -> f64 {
+        self.next_seeded(kind, input, length, length)
+    }
+
+    pub(super) fn next_seeded(
+        &mut self,
+        kind: OscillatorAverage,
+        input: f64,
+        length: usize,
+        seed: usize,
+    ) -> f64 {
         match kind {
             OscillatorAverage::Exponential => {
                 self.exponential
-                    .next(input, length, 2.0 / (length as f64 + 1.0))
+                    .next(input, seed, 2.0 / (length as f64 + 1.0))
             }
             OscillatorAverage::Simple => {
                 if !input.is_finite() {

@@ -37,11 +37,14 @@ use crate::model::{Alert, AlertId, AlertTrigger};
 /// trigger time. Outside it, keep observing values for crossings without consuming an occurrence
 /// or disarming an alert that fires once. A [`Position`](crate::model::AlertCondition::Position)
 /// fires on its entry and its first exit and keeps its progress in the condition: push it with
-/// its new progress along with each trigger, also outside the schedule, where progress still moves.
+/// its new progress along with each trigger, also outside the schedule, where progress still
+/// moves, and when an edit of its levels starts it again. Keep its `position_levels` and
+/// `position_restarted_at` too, so restoring it preserves the reached plan and restart baseline.
 ///
 /// A [`StrategyFills`](crate::model::AlertCondition::StrategyFills) alert receives each execution
 /// of a host-named run through `AlertEngine::strategy_fills`, and each alert its strategy raises
-/// through `AlertEngine::strategy_alerts`, with `strategies` and `alert-engine`.
+/// through `AlertEngine::strategy_alerts`, with `strategies` and `alert-engine`, as its
+/// [`strategy_events`](crate::model::Alert::strategy_events) selects.
 /// Its event carries the fill time, execution price and a message such as
 /// "Buy 2 at 187.50, position 4", or the order's alert message. The host supplies bars and
 /// retains the run; delivery outside the application remains the host's responsibility. In the same way a
