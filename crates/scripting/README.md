@@ -380,7 +380,8 @@ account: 0, `na`, `na` and false.
 ## Alerts
 
 `alert(message, condition)` declares an alert condition of the study a script builds, named
-`message`, which the chart's alert dialog offers as a condition of the study, beside its plots:
+`message`, which the chart's alert dialog offers as a condition of the study, beside its plots, and
+`raise_alert(message)` raises one more with a message the script builds as it runs:
 
 ```rust
 use egui_charts::model::Bar;
@@ -388,6 +389,7 @@ use egui_charts::studies::{Calculation, Indicator, IndicatorFactory};
 use egui_charts_scripting::Script;
 
 let source = r#"
+    if close > open { raise_alert("Up to " + close); }
     alert("Close above open", close > open);
     plot("Close", close);
 "#;
@@ -405,11 +407,13 @@ study.calculate(&bars);
 while matches!(study.calculation(), Some(Calculation::Running(_))) {
     study.update(&bars, bars.len());
 }
-assert_eq!(study.alert_conditions(), ["Close above open"]);
+assert_eq!(study.alert_conditions(), ["Close above open", "Any raise_alert call"]);
 // Open 1, close 2; open 2, close 1; open and close 1.
 assert_eq!(study.alert_condition(0, 0), Some(true));
 assert_eq!(study.alert_condition(0, 1), Some(false));
 assert_eq!(study.alert_condition(0, 2), Some(false));
+assert_eq!(study.alert_message(1, 0), Some("Up to 2.0"));
+assert_eq!(study.alert_message(1, 1), None);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -427,10 +431,30 @@ number: add new alerts after the existing ones. On the forming bar a condition f
 so an alert set to fire once per bar may fire while the bar forms; choose "Once per bar close" to
 read closed bars only.
 
+The calls of `raise_alert` raise one condition, "Any raise_alert call", which holds on a bar where a
+call runs and is undecided on the others, like a declared condition on a bar where no call runs. Its
+`message` is any string, so the script can build it from the bar's values: a series is written as
+its value on the bar, as a number is, so `"Up to " + close` reads `Up to 2.0` on a bar that closes
+at 2, and a missing value reads `NaN`. A bar carries the messages of its calls in the order they
+ran, one per line, and an empty message still raises the condition. On the forming bar the message
+is that of the latest update, a bar that fails with a runtime error carries none, and the messages
+count against the memory limit with the drawings. An alert on the condition that `AlertEvaluator`
+evaluates delivers the message of the bar it fires on when its own message is empty, and otherwise
+reads it in its `{{alert_message}}` placeholder; alerts on the declared conditions read none of it.
+
+The raised condition comes after the declared ones wherever the calls are in the script, so adding
+calls of `raise_alert` to a script keeps the numbers of its saved alerts. Because it always comes
+last, a new `alert` declared in a script that already raises takes its number, and a saved alert on
+the raised condition then watches the new declared one; set such an alert again. The condition
+exists only when the script calls `raise_alert(...)` as a function and defines no function of that
+name, which its calls would reach instead; otherwise a call as a method, as `"x".raise_alert()`, or
+through a function pointer is a runtime error. A message that is no string is a runtime error at the
+call, and a declared alert cannot take the name "Any raise_alert call".
+
 `alert` is a function, so the name stays free for a script's own variables, inputs and keys, and a
 script that defines its own function `alert` calls it and declares no condition. Alerts do not
-count as plots: a script still needs one. A strategy script runs and checks its alert calls and
-otherwise ignores them.
+count as plots: a script still needs one. A strategy script runs and checks its `alert` and
+`raise_alert` calls and otherwise ignores them.
 
 ## Colours and drawings
 

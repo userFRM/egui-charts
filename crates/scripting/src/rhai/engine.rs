@@ -725,7 +725,8 @@ pub(crate) const HELPERS: &[Helper] = &[
                  condition: Dynamic|
                  -> Result<()> {
                     let at = runtime::with(|run| {
-                        (run.spec.alerts.iter()).position(|declared| **declared == *message)
+                        (run.spec.declared_alerts().iter())
+                            .position(|declared| **declared == *message)
                     })
                     .flatten();
                     let Some(at) = at else {
@@ -751,6 +752,51 @@ pub(crate) const HELPERS: &[Helper] = &[
                         run.mark(span);
                     });
                     Ok(())
+                },
+            );
+        },
+    },
+    Helper {
+        name: "raise_alert",
+        group: Group::Alerts,
+        signature: "raise_alert(message)",
+        summary: "Raises the study's alert condition \"Any raise_alert call\" on this bar with \
+                  message, a string that can be built from the bar's values, as \"Close \" + \
+                  close. The alert dialog offers the condition after the declared ones; an alert \
+                  on it delivers the messages of the bar's calls, one per line. Ignored in a \
+                  strategy.",
+        register: |engine, name| {
+            engine.register_fn(
+                name,
+                |context: NativeCallContext, message: Dynamic| -> Result<()> {
+                    let Some(message) = message
+                        .read_lock::<ImmutableString>()
+                        .map(|message| message.to_string())
+                    else {
+                        let kind = syntax::type_name(&message);
+                        return Err(refused(
+                            &context,
+                            format!("raise_alert takes a string; got {kind}"),
+                        ));
+                    };
+                    let span = span(context.call_position());
+                    let raised = runtime::with(|run| {
+                        run.mark(span);
+                        // A strategy checks the call and otherwise ignores it, as it does drawings.
+                        (run.spec.raises()).then(|| run.decision.is_none() && run.raise(&message))
+                    })
+                    .flatten();
+                    match raised {
+                        Some(false) => Ok(()),
+                        // The memory limit stopped the run; the stop carries the report.
+                        Some(true) => Err(refused(&context, String::new())),
+                        None => Err(refused(
+                            &context,
+                            "raise_alert raises only when called as raise_alert(...) in a script \
+                             that defines no function raise_alert"
+                                .into(),
+                        )),
+                    }
                 },
             );
         },
@@ -953,6 +999,17 @@ pub(crate) fn engine() -> Engine {
     }
 
     engine.register_type_with_name::<Handle>("series");
+    // A series is written as its value on the bar, as the engine writes that number.
+    for (name, float) in [
+        ("print", "to_string"),
+        ("to_string", "to_string"),
+        ("debug", "to_debug"),
+        ("to_debug", "to_debug"),
+    ] {
+        engine.register_fn(name, move |context: NativeCallContext, series: Handle| {
+            context.call_native_fn::<ImmutableString>(float, (series.value(),))
+        });
+    }
     binary!(series engine, "+", |a: f64, b: f64| a + b);
     binary!(series engine, "-", |a: f64, b: f64| a - b);
     binary!(series engine, "*", |a: f64, b: f64| a * b);

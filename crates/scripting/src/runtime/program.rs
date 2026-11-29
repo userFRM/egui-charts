@@ -135,6 +135,10 @@ pub(crate) struct DrawingCalls {
     pub markers: bool,
 }
 
+/// The name of the alert condition the calls of `raise_alert` raise, which follows the declared
+/// ones in [`ScriptSpec::alerts`]. A declared alert cannot take it.
+pub(crate) const RAISED: &str = "Any raise_alert call";
+
 /// Every declaration and study call of a script, in source order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScriptSpec {
@@ -146,7 +150,8 @@ pub(crate) struct ScriptSpec {
     pub studies: Vec<StudyDecl>,
     pub plots: Vec<PlotDecl>,
     pub fills: Vec<FillDecl>,
-    /// The messages of the script's alert calls, in order of first appearance.
+    /// The messages of the script's alert calls, in order of first appearance, then [`RAISED`]
+    /// when it calls `raise_alert`.
     pub alerts: Vec<String>,
     /// The drawing helpers the script calls, read when it compiles.
     pub calls: DrawingCalls,
@@ -164,5 +169,15 @@ impl ScriptSpec {
     /// coloured by an expression.
     pub fn width(&self) -> usize {
         self.plots.len() + self.alerts.len() + self.coloured()
+    }
+
+    /// Whether the script calls `raise_alert`, whose condition is the last of `alerts`.
+    pub fn raises(&self) -> bool {
+        self.alerts.last().is_some_and(|name| name == RAISED)
+    }
+
+    /// The alert conditions the script declares with `alert`, the first of `alerts`.
+    pub fn declared_alerts(&self) -> &[String] {
+        &self.alerts[..self.alerts.len() - usize::from(self.raises())]
     }
 }
