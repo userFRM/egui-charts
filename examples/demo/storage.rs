@@ -231,11 +231,29 @@ pub(super) struct DemoStorage {
 }
 
 impl DemoStorage {
-    /// The documents eframe kept, with the drawings earlier releases kept under their own key.
+    /// Restores saved documents, including drawings and sample scripts from earlier releases.
     pub fn restore(storage: Option<&dyn eframe::Storage>) -> Self {
         let mut documents: HashMap<String, String> = storage
             .and_then(|storage| eframe::get_value(storage, KEY))
             .unwrap_or_default();
+        let legacy: Vec<_> = documents
+            .keys()
+            .filter_map(|stored| stored.strip_prefix("sample-studies/").map(str::to_owned))
+            .collect();
+        for name in legacy {
+            if let Some(source) = documents.remove(&format!("sample-studies/{name}")) {
+                // The earlier editor stored raw source rather than a versioned document.
+                documents
+                    .entry(key(StoreKind::Scripts, &name))
+                    .or_insert_with(|| {
+                        serde_json::json!({
+                            "version": 1,
+                            "template": { "source": source },
+                        })
+                        .to_string()
+                    });
+            }
+        }
         let drawings: HashMap<String, String> = storage
             .and_then(|storage| eframe::get_value(storage, "drawings"))
             .unwrap_or_default();
@@ -468,6 +486,193 @@ mod tests {
             })
             .drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn legacy_sample_studies_restore_as_script_documents() {
+        use super::super::tests::{ui_click, ui_frame};
+        use egui_charts::ui::dialogs::templates::TemplateStore;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        fn catalog(
+            storage: Arc<DemoStorage>,
+            ctx: &egui::Context,
+        ) -> TemplateStore<serde_json::Value> {
+            let mut store = TemplateStore::new(StoreKind::Scripts);
+            store.set_storage(storage);
+            store.poll(ctx);
+            assert!(store.ready(), "{:?}", store.error);
+            assert!(store.error.is_none(), "{:?}", store.error);
+            store
+        }
+
+        let ctx = egui::Context::default();
+        let sources = [
+            ("Archived sample", "close - close[10]"),
+            ("Empty draft", ""),
+            (" 名前/../x ", " \"quoted\" \\ path\r\nline\r終\n "),
+            ("", "untitled"),
+            ("JSON draft", r#"{"source":"literal text"}"#),
+        ];
+        let current = r#"{ "version": 1, "template": { "source": "plot(\"Current\", close);" }, "future": 7 }"#;
+        let unrelated = [
+            ("sample-studies", "no suffix"),
+            ("sample-studies-backup/Keep", "backup"),
+            ("Sample-studies/Keep", "case-sensitive"),
+            ("Layouts/Keep", r#"{"version":1,"future":7}"#),
+            ("workspace", r#"{"version":1}"#),
+            ("ChartTemplates/Keep", r#"{"version":1,"template":{}}"#),
+            ("StudyTemplates/Keep", r#"{"version":1,"template":[]}"#),
+            ("DrawingTemplates/Keep", r#"{"version":1,"template":{}}"#),
+            ("Drawings/STOCKA", r#"{"version":1,"symbol":"STOCKA"}"#),
+            ("AlertPresets/Keep", r#"{"version":1,"template":{}}"#),
+            ("Settings/settings", "{}"),
+        ];
+        let mut documents: HashMap<String, String> = unrelated
+            .into_iter()
+            .map(|(name, document)| (name.into(), document.into()))
+            .collect();
+        documents.insert("Scripts/Shared".into(), current.into());
+        documents.insert("Scripts/Current only".into(), current.into());
+        let mut expected = documents.clone();
+        documents.insert("sample-studies/Shared".into(), "superseded source".into());
+        let mut expected_sources = BTreeMap::from([
+            ("Shared".to_owned(), "plot(\"Current\", close);".to_owned()),
+            (
+                "Current only".to_owned(),
+                "plot(\"Current\", close);".to_owned(),
+            ),
+        ]);
+        for (name, source) in sources {
+            documents.insert(format!("sample-studies/{name}"), source.into());
+            expected.insert(
+                format!("Scripts/{name}"),
+                serde_json::json!({"version": 1, "template": {"source": source}}).to_string(),
+            );
+            expected_sources.insert(name.into(), source.into());
+        }
+        let current_only = HashMap::from([("Scripts/Shared".into(), current.into())]);
+        for (documents, expected, expected_sources) in [
+            (documents, expected, expected_sources),
+            (HashMap::new(), HashMap::new(), BTreeMap::new()),
+            (
+                current_only.clone(),
+                current_only,
+                BTreeMap::from([("Shared".into(), "plot(\"Current\", close);".into())]),
+            ),
+        ] {
+            let mut saved = AppStorage::default();
+            eframe::set_value(&mut saved, KEY, &documents);
+            for _ in 0..2 {
+                let storage = Arc::new(DemoStorage::restore(Some(&saved)));
+                let mut store = catalog(storage.clone(), &ctx);
+                let restored: BTreeMap<_, _> = store
+                    .entries()
+                    .iter()
+                    .map(|(name, document)| {
+                        (
+                            name.clone(),
+                            document["source"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(restored, expected_sources);
+                // Startup migrations persist even without another document save.
+                storage.persist(&mut saved);
+                let persisted: HashMap<String, String> = eframe::get_value(&saved, KEY).unwrap();
+                assert_eq!(persisted, expected);
+                if expected_sources.contains_key("Archived sample") {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(
+                            &persisted["Scripts/Archived sample"]
+                        )
+                        .unwrap(),
+                        serde_json::json!({
+                            "version": 1,
+                            "template": {"source": "close - close[10]"},
+                        })
+                    );
+                    let mut deleted = AppStorage::default();
+                    store.delete("Archived sample").unwrap();
+                    store.poll(&ctx);
+                    storage.persist(&mut deleted);
+                    let restored = catalog(Arc::new(DemoStorage::restore(Some(&deleted))), &ctx);
+                    assert!(!restored.entries().contains_key("Archived sample"));
+                }
+            }
+        }
+        assert!(
+            catalog(Arc::new(DemoStorage::restore(None)), &ctx)
+                .entries()
+                .is_empty()
+        );
+        assert!(
+            catalog(
+                Arc::new(DemoStorage::restore(Some(&AppStorage::default()))),
+                &ctx
+            )
+            .entries()
+            .is_empty()
+        );
+
+        // Presence alone gives current documents precedence, even if they cannot be read.
+        for current in ["{", r#"{"version":99,"template":{}}"#, ""] {
+            let mut saved = AppStorage::default();
+            eframe::set_value(
+                &mut saved,
+                KEY,
+                &HashMap::from([
+                    ("sample-studies/Shared", "legacy source"),
+                    ("Scripts/Shared", current),
+                ]),
+            );
+            for _ in 0..2 {
+                DemoStorage::restore(Some(&saved)).persist(&mut saved);
+                let persisted: HashMap<String, String> = eframe::get_value(&saved, KEY).unwrap();
+                assert_eq!(
+                    persisted,
+                    HashMap::from([("Scripts/Shared".into(), current.into())])
+                );
+            }
+        }
+
+        // Open through the demo's real ScriptDocument consumer, including obsolete source.
+        const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
+        let mut saved = AppStorage::default();
+        eframe::set_value(
+            &mut saved,
+            KEY,
+            &HashMap::from([
+                ("sample-studies/Archived sample", "close - close[10]"),
+                (OWN_DATA, r#"{"asked":true}"#),
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut app = restart(&ctx, &saved);
+        app.live.set_paused(true);
+        app.execute_search_command(&ctx, "sample-study");
+        for label in ["Open", "Archived sample"] {
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = ui_frame(&ctx, SIZE, vec![], |ui| {
+                    app.ui(ui, &mut eframe::Frame::_new_kittest())
+                });
+            }
+            let point = texts
+                .iter()
+                .find(|(text, rect)| text == label && rect.top() > SIZE.y / 2.0)
+                .unwrap_or_else(|| panic!("missing {label}: {texts:?}"))
+                .1
+                .center();
+            ui_click(&ctx, SIZE, point, |ui| {
+                app.ui(ui, &mut eframe::Frame::_new_kittest())
+            });
+        }
+        let texts = ui_frame(&ctx, SIZE, vec![], |ui| {
+            app.ui(ui, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(texts.iter().any(|(text, _)| text == "close - close[10]"));
     }
 
     #[test]
