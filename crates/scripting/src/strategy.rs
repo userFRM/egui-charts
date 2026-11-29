@@ -1,5 +1,6 @@
 //! A compiled script as a [`Strategy`]: its inputs become the strategy's, and each decision runs
-//! the script on the bar that just closed and places the orders it called.
+//! the script on the bar that just closed, places the orders it called and raises the alerts that
+//! hold on the bar.
 
 use crate::runtime::Request;
 use crate::runtime::limits::{Clock, SLICE, Stop};
@@ -9,7 +10,7 @@ use crate::runtime::worker::Runner;
 use crate::study::{first_change, same_bar};
 use crate::{Script, ScriptError};
 use egui_charts::model::{Bar, OrderType, Timeframe};
-use egui_charts::strategies::{Strategy, StrategyContext};
+use egui_charts::strategies::{Strategy, StrategyAlertFrequency, StrategyContext};
 use egui_charts::studies::{InputValue, StudyInput};
 use std::time::Duration;
 use web_time::Instant;
@@ -19,11 +20,14 @@ use web_time::Instant;
 /// On each decision the script runs on the bar that just closed, with the bars before it as its
 /// history, and its order calls are placed on the context in the order it made them. Every
 /// decision on a bar, such as one after a fill, runs the whole script on that bar again from the
-/// state before it, and the last one sets the states the next bar starts from. A runtime error or
-/// a time or memory limit ends the strategy's orders from that bar until the next run: the
-/// backtester cancels its working orders, so none fills later, and withholds the run's report
-/// with the error as its reason, through [`Strategy::failure`], and [`Script::last_error`]
-/// reports it at its line and column. Natively the script runs on a thread
+/// state before it, and the last one sets the states the next bar starts from. Each alert
+/// condition that holds on the bar, by the last of its calls there, raises a strategy alert with
+/// its message through [`StrategyContext::alert`], at most once per bar, which
+/// [`Backtest::new_alerts`](egui_charts::strategies::Backtest::new_alerts) returns in a live run.
+/// A runtime error or a time or memory limit ends the strategy's orders and alerts from that bar
+/// until the next run: the backtester cancels its working orders, so none fills later, and
+/// withholds the run's report with the error as its reason, through [`Strategy::failure`], and
+/// [`Script::last_error`] reports it at its line and column. Natively the script runs on a thread
 /// of its own, as a study's does; on the web on the caller's.
 pub struct ScriptStrategy {
     script: Script,
@@ -211,6 +215,17 @@ impl Strategy for ScriptStrategy {
                     loss,
                 } => context.exit_relative(id, side, profit, loss),
                 OrderCall::Cancel { id } => context.cancel(&id),
+            }
+        }
+        // The decided bar's row ends the outcome: its plots, then a 1 for each alert condition
+        // whose last call on the bar gave true, 0 for false and NaN where none ran.
+        let spec = &self.script.compiled.spec;
+        if let Some(at) = outcome.rows.len().checked_sub(spec.width()) {
+            let conditions = &outcome.rows[at + spec.plots.len()..][..spec.alerts.len()];
+            for (message, &holds) in spec.alerts.iter().zip(conditions) {
+                if holds == 1.0 {
+                    context.alert(message.as_str(), StrategyAlertFrequency::OncePerBar);
+                }
             }
         }
     }
