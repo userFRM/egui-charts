@@ -350,7 +350,7 @@ impl Indicator for AutoDrawing {
         if self.kind == AutoDrawingKind::FibonacciRetracement {
             "Fibonacci levels on the latest confirmed swing"
         } else {
-            "Drawing anchored on swing extremes"
+            "Drawing anchored on Zig Zag swing extremes"
         }
     }
 
@@ -1250,8 +1250,14 @@ mod tests {
         let check_stream = |study: &mut dyn Indicator, data: &[Bar], expected: &[(usize, f64)]| {
             study.calculate(&[]);
             assert!(study.drawings().is_empty() && study.values().is_empty());
+            let values = |s: &dyn Indicator| {
+                (0..s.values().len())
+                    .map(|i| s.values().value(0, i))
+                    .collect::<Vec<_>>()
+            };
             for end in 1..=data.len() {
                 study.update(&data[..end], end - 1);
+                assert_eq!(study.values().len(), end);
                 let mut fresh = study.clone_box();
                 fresh.calculate(&data[..end]);
                 assert_eq!(points(study), points(fresh.as_ref()), "append {end}");
@@ -1268,6 +1274,7 @@ mod tests {
                 study.update(&live, end - 1);
                 fresh.calculate(&live);
                 assert_eq!(points(study), points(fresh.as_ref()), "live {end}");
+                assert_eq!(values(study), values(fresh.as_ref()), "live values {end}");
                 study.update(&data[..end], end - 1);
             }
             assert_eq!(points(study), expected);
@@ -1283,12 +1290,14 @@ mod tests {
                 points(fresh.as_ref()),
                 "historical correction"
             );
+            assert_eq!(values(study), values(fresh.as_ref()), "corrected values");
             study.update(
                 &data[..data.len().saturating_sub(2)],
                 data.len().saturating_sub(2),
             );
             fresh.calculate(&data[..data.len().saturating_sub(2)]);
             assert_eq!(points(study), points(fresh.as_ref()), "truncate");
+            assert_eq!(values(study), values(fresh.as_ref()), "truncated values");
             study.calculate(&[]);
             study.update(data, 0);
             assert_eq!(points(study), expected, "reuse");
@@ -1340,6 +1349,14 @@ mod tests {
         ] {
             check_stream(create(depth, period, multiple).as_mut(), &base(7.5), &[]);
         }
+        let mut zero_atr = base(7.5);
+        zero_atr[4].high = 8.0;
+        zero_atr[4].low = 8.0;
+        zero_atr[4].close = 8.0;
+        check_stream(create(2, 1, 1.0).as_mut(), &zero_atr, &[]);
+        let mut overflow = base(7.5);
+        overflow[4].close = 0.125;
+        check_stream(create(2, 1, f64::MAX).as_mut(), &overflow, &[]);
         let mut tied = base(7.5);
         tied[2].high = 10.0;
         check_stream(create(2, 1, 1.0).as_mut(), &tied, &[(1, 10.0), (3, 7.5)]);
@@ -1737,6 +1754,20 @@ mod tests {
         use InputValue::{Choice, Color, Length, Number, Text, Toggle};
         let complete: StudyTemplate = serde_json::from_str(LEGACY_FIBONACCI).unwrap();
         let omitted: StudyTemplate = serde_json::from_str(OMITTED_FIBONACCI).unwrap();
+        let history = (0..50)
+            .map(|i| {
+                let t = if i % 20 < 10 { i % 20 } else { 20 - i % 20 };
+                let c = 100.0 + t as f64 / 32.0;
+                Bar::new(
+                    chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                    c,
+                    c + 1.0 / 64.0,
+                    c - 1.0 / 64.0,
+                    c,
+                    1.0,
+                )
+            })
+            .collect::<Vec<_>>();
         let factory = IndicatorFactory::new();
         let input_values = |study: &dyn Indicator| {
             study
@@ -1840,10 +1871,10 @@ mod tests {
                         assert_eq!(get(id), expected(id), "{name} row {row}: {id}");
                     }
                 }
-                restored.calculate(&bars());
+                restored.calculate(&history);
                 let saved_again = StudyTemplate::from_study(restored.as_ref());
                 let mut again = saved_again.create().unwrap();
-                again.calculate(&bars());
+                again.calculate(&history);
                 assert_eq!(input_values(again.as_ref()), inputs);
                 assert_eq!(
                     format!("{:?}", again.drawings()),
@@ -1866,20 +1897,6 @@ mod tests {
                 Length(22)
             );
 
-            let minute = (0..50)
-                .map(|i| {
-                    let t = if i % 20 < 10 { i % 20 } else { 20 - i % 20 };
-                    let c = 100.0 + t as f64 / 32.0;
-                    Bar::new(
-                        chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
-                        c,
-                        c + 1.0 / 64.0,
-                        c - 1.0 / 64.0,
-                        c,
-                        1.0,
-                    )
-                })
-                .collect::<Vec<_>>();
             let (low, high) = (99.984375, 100.328125);
             for (mode, deviation, expected_mode) in [
                 (Some(0), false, 0),
@@ -1909,7 +1926,7 @@ mod tests {
                     save.inputs.push(("deviation_percent".into(), Number(5.0)));
                 }
                 let mut restored = save.create().unwrap();
-                restored.calculate(&minute);
+                restored.calculate(&history);
                 assert_eq!(
                     restored
                         .inputs()
@@ -1942,7 +1959,7 @@ mod tests {
                 let mut again = StudyTemplate::from_study(restored.as_ref())
                     .create()
                     .unwrap();
-                again.calculate(&minute);
+                again.calculate(&history);
                 assert_eq!(anchors(again.as_ref()), expected);
             }
 
