@@ -12676,7 +12676,6 @@ mod tests {
                 app.live.set_paused(true);
                 settle(&mut app, &ctx);
                 app.theme = theme.clone();
-                app.chart.set_theme(&ctx, &app.theme);
                 let bars = (0..52)
                     .map(|i| {
                         let close = match i {
@@ -12696,6 +12695,7 @@ mod tests {
                     })
                     .collect();
                 *app.chart = Chart::new(BarData::from_bars(bars));
+                app.chart.set_theme(&ctx, &app.theme);
                 app.chart.fit_content();
                 app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
                 for _ in 0..3 {

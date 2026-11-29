@@ -1353,9 +1353,10 @@ mod tests {
         zero_atr[4].high = 8.0;
         zero_atr[4].low = 8.0;
         zero_atr[4].close = 8.0;
+        zero_atr[4].open = 8.0;
         check_stream(create(2, 1, 1.0).as_mut(), &zero_atr, &[]);
         let mut overflow = base(7.5);
-        overflow[4].close = 0.125;
+        overflow[4].high = 100.0;
         check_stream(create(2, 1, f64::MAX).as_mut(), &overflow, &[]);
         let mut tied = base(7.5);
         tied[2].high = 10.0;
@@ -1977,7 +1978,12 @@ mod tests {
             let inputs = stored["drawings"][0]["pane"]["studies"][0][1]
                 .as_array_mut()
                 .unwrap();
-            inputs.retain(|i| !i[0].as_str().unwrap().starts_with("fib_") && i[0] != "swing_size");
+            // Without a mode or a saved percentage this identity used the old ATR default.
+            inputs.retain(|i| {
+                !i[0].as_str().unwrap().starts_with("fib_")
+                    && i[0] != "swing_size"
+                    && i[0] != "deviation_percent"
+            });
             let mut destination = Chart::new(BarData::from_bars(data));
             let mut set = StudyTemplateSet::default();
             set.studies.push(omitted_with_name(&omitted, name));
@@ -1991,7 +1997,7 @@ mod tests {
             );
             assert_eq!(
                 destination.drawing_pane(drawing),
-                destination.series_pane(installed)
+                Some(destination.series_pane(installed).unwrap())
             );
             #[cfg(feature = "ui")]
             {
@@ -2003,7 +2009,10 @@ mod tests {
                     .find(|(_, study)| study.name() == name)
                     .unwrap()
                     .0;
-                assert_eq!(layout.drawing_pane(drawing), layout.series_pane(restored));
+                assert_eq!(
+                    layout.drawing_pane(drawing),
+                    Some(layout.series_pane(restored).unwrap())
+                );
             }
             let mut host = IndicatorFactory::new();
             host.register(name, move || {
