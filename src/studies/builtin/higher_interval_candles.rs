@@ -2,7 +2,8 @@
 
 use crate::model::{Bar, BarClock, Instrument, Timeframe};
 use crate::studies::{
-    Indicator, IndicatorValues, InputKind, InputValue, PlotVariant, StudyCandle, StudyInput,
+    Indicator, IndicatorValues, InputKind, InputValue, PlotVariant, StudyCandle, StudyData,
+    StudyDataRequest, StudyInput,
 };
 use egui::Color32;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -23,7 +24,13 @@ use std::ops::Range;
 /// Include extended hours off keeps them to regular hours. Input bars must be chronological.
 /// The last period is rebuilt on every update, including corrections to
 /// its opening bar. Bars longer than a day join the period they open in. Incompatible intervals
-/// have no output. No external data is requested.
+/// have no output.
+///
+/// Use daily-based values takes daily and longer periods from the chart symbol's daily bars,
+/// requested from the feed and passed to [`Indicator::update_data`]. Without that history there
+/// are no candles. Daily values can differ from chart-built periods, for example when they omit
+/// extended hours or include official prices that differ from intraday bars. Include extended
+/// hours does not apply to them; periods shorter than a day ignore the daily-based switch.
 ///
 /// Calculation draws the high-low range, the open-close range, OHLC (an open-close body with a
 /// high-low wick, the default), or True Range, which extends the high-low range to the previous
@@ -42,6 +49,8 @@ pub struct HigherIntervalCandles {
     original_calculation: bool,
     period_box: PeriodBox,
     heikin_ashi: bool,
+    daily_based: bool,
+    daily_start: Option<chrono::DateTime<chrono::Utc>>,
     clock: BarClock,
     instrument: Instrument,
     extended_hours: bool,
@@ -77,6 +86,8 @@ impl HigherIntervalCandles {
             original_calculation: false,
             period_box: PeriodBox::Ohlc,
             heikin_ashi: false,
+            daily_based: false,
+            daily_start: None,
             clock: BarClock::new(Timeframe::Min1),
             instrument: Instrument::new(""),
             extended_hours: true,
@@ -97,20 +108,9 @@ impl HigherIntervalCandles {
         }
         intervals
     }
-    fn calculate_from(&mut self, data: &[Bar], start: usize) {
-        self.values.truncate(start);
-        self.values
-            .resize(data.len(), crate::studies::IndicatorValue::None);
-        self.candles.truncate(
-            self.candles
-                .partition_point(|candle| candle.bars.end <= start),
-        );
-        if start == 0 && !data.is_empty() {
-            self.values.set_value(1, 0, f64::NAN);
-        }
-        let Some(source) = self.clock.timeframe() else {
-            return;
-        };
+    /// The period interval, when the chart has a compatible interval to aggregate.
+    fn period_interval(&self) -> Option<Timeframe> {
+        let source = self.clock.timeframe()?;
         let interval = if self.automatic {
             if self.original_calculation
                 && source.duration_ms() < Timeframe::Min1.duration_ms()
@@ -128,8 +128,49 @@ impl HigherIntervalCandles {
             || interval.duration_ms() <= source.duration_ms()
                 && !(self.automatic && interval == source)
         {
-            return;
+            return None;
         }
+        Some(interval)
+    }
+    fn reads_daily(&self, interval: Timeframe) -> bool {
+        self.daily_based && interval.duration_ms() >= Timeframe::Day1.duration_ms()
+    }
+    fn daily_request() -> StudyDataRequest {
+        StudyDataRequest {
+            symbol: String::new(),
+            timeframe: Some(Timeframe::Day1),
+            metric: None,
+        }
+    }
+    fn restart(&self, data: &[Bar], from: usize) -> usize {
+        self.candles
+            .last()
+            .filter(|candle| {
+                from > 0
+                    && from >= candle.bars.start
+                    && from <= self.values.len()
+                    && candle.bars.start < data.len()
+            })
+            .map_or(0, |candle| candle.bars.start)
+    }
+    fn calculate_from(&mut self, data: &[Bar], start: usize, daily: Option<&StudyData<'_>>) {
+        if start == 0 {
+            self.daily_start = None;
+        }
+        self.values.truncate(start);
+        self.values
+            .resize(data.len(), crate::studies::IndicatorValue::None);
+        self.candles.truncate(
+            self.candles
+                .partition_point(|candle| candle.bars.end <= start),
+        );
+        if start == 0 && !data.is_empty() {
+            self.values.set_value(1, 0, f64::NAN);
+        }
+        let Some(interval) = self.period_interval() else {
+            return;
+        };
+        let source = self.clock.timeframe().unwrap();
         // A bad direct-call input has no value and does not contaminate the rest of its period.
         let indices: Vec<_> = data
             .iter()
@@ -169,11 +210,46 @@ impl HigherIntervalCandles {
         };
         let Some(periods) = periods else {
             if start > 0 {
-                self.calculate_from(data, 0);
+                self.calculate_from(data, 0, daily);
             }
             return;
         };
+        let reads_daily = self.reads_daily(interval);
+        if start == 0 && reads_daily {
+            self.daily_start = periods.first().map(|(_, bar)| bar.time);
+        }
+        let daily_periods = daily.filter(|_| reads_daily).and_then(|daily| {
+            let valid: Vec<_> = daily
+                .bars
+                .iter()
+                .enumerate()
+                .filter(|(_, bar)| crate::data::merge::valid(bar))
+                .map(|(i, _)| i)
+                .collect();
+            let bars: Vec<_> = valid.iter().map(|&i| daily.bars[i].clone()).collect();
+            let periods = calendar_periods(&bars, &daily.clock.for_timeframe(interval))?;
+            Some((valid, periods))
+        });
         for (range, mut bar) in periods {
+            if reads_daily {
+                let Some((valid, periods)) = &daily_periods else {
+                    continue;
+                };
+                let daily = daily.unwrap();
+                let source = indices[range.clone()].iter().find_map(|&i| {
+                    let at = daily.bar_at(data[i].time)?;
+                    let at = valid.binary_search(&at).ok()?;
+                    periods
+                        .iter()
+                        .find(|(range, _)| range.contains(&at))
+                        .map(|(_, bar)| bar)
+                });
+                let Some(source) = source else { continue };
+                bar = Bar {
+                    time: bar.time,
+                    ..source.clone()
+                };
+            }
             if self.heikin_ashi {
                 let mut ha = self
                     .candles
@@ -309,6 +385,13 @@ impl Indicator for HigherIntervalCandles {
             )
             .with_default(InputValue::Toggle(false)),
             StudyInput::new(
+                "daily_based",
+                "Use daily-based values",
+                InputValue::Toggle(self.daily_based),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false)),
+            StudyInput::new(
                 "extended_hours",
                 "Include extended hours",
                 InputValue::Toggle(self.extended_hours),
@@ -334,12 +417,14 @@ impl Indicator for HigherIntervalCandles {
                     .ok_or_else(|| crate::studies::StudyError::invalid_input(id))?;
             }
             ("heikin_ashi", InputValue::Toggle(enabled)) => self.heikin_ashi = enabled,
+            ("daily_based", InputValue::Toggle(enabled)) => self.daily_based = enabled,
             ("auto_interval", InputValue::Toggle(enabled)) => self.automatic = enabled,
             ("extended_hours", InputValue::Toggle(enabled)) => self.extended_hours = enabled,
             _ => return Err(crate::studies::StudyError::rejected(&self.inputs(), id)),
         }
         self.candles.clear();
         self.values.clear();
+        self.daily_start = None;
         Ok(())
     }
     fn set_timeframe(&mut self, timeframe: Timeframe) {
@@ -360,20 +445,39 @@ impl Indicator for HigherIntervalCandles {
         changed
     }
     fn calculate(&mut self, data: &[Bar]) {
-        self.calculate_from(data, 0);
+        self.calculate_from(data, 0, None);
+    }
+    fn data_requests(&self) -> Vec<StudyDataRequest> {
+        match self.period_interval() {
+            Some(interval) if self.reads_daily(interval) => vec![Self::daily_request()],
+            _ => Vec::new(),
+        }
+    }
+    fn data_start(&self, request: &StudyDataRequest) -> Option<chrono::DateTime<chrono::Utc>> {
+        (*request == Self::daily_request())
+            .then_some(self.daily_start)
+            .flatten()
+    }
+    fn requests_allow_other_intervals(&self) -> bool {
+        true
+    }
+    fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
+        let request = self.data_requests().pop();
+        let daily = request.as_ref().and_then(|request| {
+            sources
+                .iter()
+                .find(|source| source.request == *request && !source.bars.is_empty())
+        });
+        // Withdrawing the history must also remove completed periods.
+        let start = if request.is_some() && (from == 0 || daily.is_none()) {
+            0
+        } else {
+            self.restart(data, from)
+        };
+        self.calculate_from(data, start, daily);
     }
     fn update(&mut self, data: &[Bar], from: usize) {
-        let start = self
-            .candles
-            .last()
-            .filter(|candle| {
-                from > 0
-                    && from >= candle.bars.start
-                    && from <= self.values.len()
-                    && candle.bars.start < data.len()
-            })
-            .map_or(0, |candle| candle.bars.start);
-        self.calculate_from(data, start);
+        self.update_data(data, from, &[]);
     }
     fn plot_variants(&self, line: usize) -> Vec<PlotVariant> {
         self.colors.get(line).map_or_else(Vec::new, |color| {
@@ -627,6 +731,7 @@ mod tests {
                 for (id, value) in [
                     ("calculation", InputValue::Choice(2)),
                     ("heikin_ashi", InputValue::Toggle(false)),
+                    ("daily_based", InputValue::Toggle(false)),
                 ] {
                     assert_eq!(
                         inputs.iter().find(|input| input.id == id).unwrap().value,
@@ -635,6 +740,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Daily values are supplied independently of chart prices, including the earlier days of
+    /// a partially loaded week. Missing history never becomes chart-built prices.
+    #[test]
+    fn daily_based_periods_read_the_requested_daily_bars() {
+        use crate::studies::{ConfiguredStudy, StudyChart};
+        let bar = |time: &str, [o, h, l, c]| Bar::new(time.parse().unwrap(), o, h, l, c, 1.0);
+        let data = [
+            bar("2024-03-11T00:00:00Z", [10.0, 14.0, 9.0, 12.0]),
+            bar("2024-03-11T01:00:00Z", [12.0, 13.0, 7.0, 8.0]),
+            bar("2024-03-12T00:00:00Z", [11.0, 15.0, 11.0, 13.0]),
+        ];
+        let daily = [
+            bar("2024-03-08T00:00:00Z", [5.0, 6.0, 4.0, 5.0]),
+            bar("2024-03-11T00:00:00Z", [10.0, 20.0, 5.0, 9.0]),
+            bar("2024-03-12T00:00:00Z", [9.0, 12.0, 8.0, 11.0]),
+        ];
+        let mut study = HigherIntervalCandles::default();
+        study.set_timeframe(Timeframe::Hour1);
+        study
+            .set_input("daily_based", InputValue::Toggle(true))
+            .unwrap();
+        let request = StudyDataRequest {
+            symbol: String::new(),
+            timeframe: Some(Timeframe::Day1),
+            metric: None,
+        };
+        assert_eq!(study.data_requests(), [request.clone()]);
+        let source = StudyData {
+            request: request.clone(),
+            bars: &daily,
+            clock: BarClock::new(Timeframe::Day1),
+            instrument: None,
+            timeframe: Timeframe::Day1,
+            chart: Some(StudyChart {
+                clock: BarClock::new(Timeframe::Hour1),
+                wait_for_close: true,
+            }),
+        };
+        study.update_data(&data, 0, &[]);
+        assert!(study.candles().is_empty());
+        for i in 0..data.len() {
+            for plot in 0..2 {
+                assert_eq!(study.values().value(plot, i), None);
+            }
+        }
+        let check = |study: &HigherIntervalCandles, rows: &[(Range<usize>, [f64; 4])]| {
+            assert_eq!(study.candles().len(), rows.len());
+            for (candle, (range, expected)) in study.candles().iter().zip(rows) {
+                let bar = &candle.bar;
+                assert_eq!([bar.open, bar.high, bar.low, bar.close], *expected);
+                assert_eq!(&candle.bars, range);
+                assert_eq!(candle.plot, usize::from(bar.close < bar.open));
+                for i in range.clone() {
+                    assert_eq!(study.values().value(candle.plot, i), Some(bar.close));
+                    assert_eq!(study.values().value(1 - candle.plot, i), None);
+                }
+            }
+        };
+        study.update_data(&data, 0, std::slice::from_ref(&source));
+        check(
+            &study,
+            &[
+                (0..2, [10.0, 20.0, 5.0, 9.0]),
+                (2..3, [9.0, 12.0, 8.0, 11.0]),
+            ],
+        );
+        assert_eq!(study.candles()[0].bar.time, data[0].time);
+        assert_eq!(study.candles()[1].bar.time, data[2].time);
+        assert_eq!(study.data_start(&request), Some(data[0].time));
+        assert!(
+            ConfiguredStudy::new(Box::new(study.clone()))
+                .inputs()
+                .iter()
+                .any(|i| i.id == "calculation_symbol")
+        );
+        study
+            .set_input("auto_interval", InputValue::Toggle(false))
+            .unwrap();
+        let interval_index = |study: &HigherIntervalCandles, interval: Timeframe| {
+            InputValue::Choice(
+                study
+                    .intervals()
+                    .iter()
+                    .position(|t| *t == interval)
+                    .unwrap(),
+            )
+        };
+        study
+            .set_input("interval", interval_index(&study, Timeframe::Week1))
+            .unwrap();
+        study.update_data(&data, 0, std::slice::from_ref(&source));
+        check(&study, &[(0..3, [10.0, 20.0, 5.0, 11.0])]);
+        assert_eq!(study.data_start(&request), Some(data[0].time));
+        // A chart starting Tuesday still uses Monday's daily open and extremes for its week.
+        study.update_data(&data[2..], 0, std::slice::from_ref(&source));
+        check(&study, &[(0..1, [10.0, 20.0, 5.0, 11.0])]);
+        assert_eq!(study.data_start(&request), Some(data[0].time));
+        // Withdrawal on a tail update removes completed candles as well as the forming one.
+        study
+            .set_input("auto_interval", InputValue::Toggle(true))
+            .unwrap();
+        study.update_data(&data, 0, std::slice::from_ref(&source));
+        let empty = StudyData {
+            bars: &[],
+            ..source
+        };
+        study.update_data(&data, 2, &[empty]);
+        assert!(study.candles().is_empty());
+        study
+            .set_input("auto_interval", InputValue::Toggle(false))
+            .unwrap();
+        study
+            .set_input("interval", interval_index(&study, Timeframe::Hour4))
+            .unwrap();
+        assert!(study.data_requests().is_empty());
+        study.update_data(&data, 0, &[]);
+        check(
+            &study,
+            &[
+                (0..2, [10.0, 14.0, 7.0, 8.0]),
+                (2..3, [11.0, 15.0, 11.0, 13.0]),
+            ],
+        );
     }
 
     /// The default study aggregates into the interval that follows the chart's, across a missing

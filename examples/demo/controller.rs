@@ -7478,6 +7478,10 @@ mod tests {
                                 control(&nodes, "Automatic interval").1.toggled(),
                                 Some(egui::accesskit::Toggled::True)
                             );
+                            act(&mut app, "Calculation", Action::Click, None);
+                            act(&mut app, "True Range", Action::Click, None);
+                            act(&mut app, "Display Heikin Ashi values", Action::Click, None);
+                            act(&mut app, "Use daily-based values", Action::Click, None);
                         }
                         _ => unreachable!(),
                     }
@@ -7612,8 +7616,26 @@ mod tests {
                             assert_eq!(study.candles().len(), 2);
                             assert_eq!(study.candles()[0].bars, 0..2);
                             assert_eq!(study.candles()[1].bars, 2..4);
-                            assert_eq!(study.candles()[0].bar.close, 11.0);
-                            assert_eq!(study.candles()[1].bar.close, 13.0);
+                            for (id, expected) in [
+                                ("calculation", InputValue::Choice(3)),
+                                ("heikin_ashi", InputValue::Toggle(true)),
+                                ("daily_based", InputValue::Toggle(true)),
+                            ] {
+                                assert_eq!(
+                                    study
+                                        .inputs()
+                                        .iter()
+                                        .find(|input| input.id == id)
+                                        .unwrap()
+                                        .value,
+                                    expected
+                                );
+                            }
+                            assert!(study.data_requests().is_empty());
+                            assert_eq!(study.candles()[0].bar.close, 10.5);
+                            assert_eq!(study.candles()[1].bar.close, 12.5);
+                            assert_eq!(study.candle_box(0), Some([11.0, 10.0]));
+                            assert_eq!(study.candle_box(1), Some([13.0, 10.5]));
                         }
                         _ => unreachable!(),
                     }
