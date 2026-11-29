@@ -3051,7 +3051,7 @@ mod tests {
     /// account accepts each exit the change adds, up to the level maximum, and keeps the exits
     /// the order already carries, moved or not. A regression adds a stop loss or take-profit
     /// levels the account no longer accepts, or refuses a change that only moves the order and
-    /// its existing exits.
+    /// its existing exits or removes an earlier level.
     #[test]
     fn a_modification_confirmation_rechecks_the_exits_it_adds() {
         use egui_kittest::{Harness, kittest::Queryable};
@@ -3079,6 +3079,10 @@ mod tests {
             change(&mut request);
             request
         };
+        let three_levels = with(&levels, |r| {
+            r.quantity = 1.5;
+            r.take_profit_levels.push(TakeProfitLevel::new(109.0, 0.5));
+        });
         let brackets = "the account no longer accepts take profits and stop losses with an order";
         let several = "the account no longer accepts several take profits";
         let level_stops = "the account no longer accepts a stop loss for each take-profit level";
@@ -3090,7 +3094,7 @@ mod tests {
             fn(&mut Capabilities),
             Option<&'static str>,
         );
-        let rows: [Row; 13] = [
+        let rows: [Row; 15] = [
             (
                 bare.clone(),
                 with(&bare, |r| r.stop_loss = Some(95.0)),
@@ -3169,8 +3173,29 @@ mod tests {
                 },
                 None,
             ),
+            (
+                three_levels.clone(),
+                with(&three_levels, |r| {
+                    r.take_profit_levels.remove(0);
+                    r.take_profit_levels[0].quantity += 0.5;
+                }),
+                |c| c.take_profit_level_stops = false,
+                None,
+            ),
+            (
+                three_levels.clone(),
+                with(&three_levels, |r| {
+                    r.take_profit_levels.remove(0);
+                    r.take_profit_levels[0].quantity += 0.5;
+                    r.take_profit_levels[0].stop_loss = None;
+                    r.take_profit_levels[1].stop_loss = Some(95.0);
+                }),
+                |c| c.take_profit_level_stops = false,
+                Some(level_stops),
+            ),
         ];
         for (old, change, withdraw, reason) in rows {
+            let quantity = old.quantity;
             let order = Order::new(OrderId::new("7"), old, OrderStatus::Working);
             let broker = Arc::new(Recorder {
                 state: vec![AccountEvent::Order(order.clone())],
@@ -3221,7 +3246,9 @@ mod tests {
                     assert!(modified.is_empty(), "{reason}");
                     assert_eq!(
                         messages,
-                        [format!("Change refused: Buy 1 SYM limit 99.00: {reason}")]
+                        [format!(
+                            "Change refused: Buy {quantity} SYM limit 99.00: {reason}"
+                        )]
                     );
                 }
             }

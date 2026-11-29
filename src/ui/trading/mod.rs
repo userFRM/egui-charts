@@ -274,14 +274,18 @@ impl Sent {
             );
         }
         let levels = request.take_profit_levels.len();
-        let adds_levels = levels > kept.map_or(0, |old| old.take_profit_levels.len());
-        let adds_level_stop =
-            (request.take_profit_levels.iter().enumerate()).any(|(index, level)| {
-                level.stop_loss.is_some()
-                    && kept
-                        .and_then(|old| old.take_profit_levels.get(index))
-                        .is_none_or(|old| old.stop_loss.is_none())
-            });
+        let kept_levels = kept.map_or(&[][..], |old| old.take_profit_levels.as_slice());
+        let adds_levels = levels > kept_levels.len();
+        let mut previous = kept_levels.iter();
+        let adds_level_stop = request.take_profit_levels.iter().any(|level| {
+            // Removing levels shifts indices and merges quantities, but keeps surviving prices.
+            let old = if levels < kept_levels.len() {
+                previous.find(|old| old.price == level.price)
+            } else {
+                previous.next()
+            };
+            level.stop_loss.is_some() && old.is_none_or(|old| old.stop_loss.is_none())
+        });
         if (adds_levels || adds_level_stop)
             && (!capabilities.brackets || !capabilities.take_profit_levels)
         {
