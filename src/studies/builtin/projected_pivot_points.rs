@@ -53,7 +53,7 @@ impl ProjectedPivotPoints {
     /// Traditional pivots, timeframe Auto, for the last 15 periods.
     pub fn new() -> Self {
         Self {
-            pivots: PivotPoints::new(),
+            pivots: PivotPoints::new().without_extension(),
             projections: Vec::new(),
         }
     }

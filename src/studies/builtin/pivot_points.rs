@@ -23,7 +23,8 @@
 //! drawn only for the last [`with_pivots_back`](PivotPoints::with_pivots_back) periods. A line
 //! is not drawn across the change from one period to the next. Each level is labelled with its
 //! name, its price in parentheses, or both, beside its left or right end and centred on the
-//! level.
+//! level. The current period's levels continue past the last bar, in slots of the chart interval,
+//! up to the period's last session close, with Right labels at that end.
 //!
 //! # Example
 //!
@@ -47,6 +48,7 @@ use crate::model::{Bar, Instrument, Timeframe};
 use crate::studies::stepper::Stepper;
 use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, LabelPlacement, StudyDataRequest, StudyLabel,
+    StudySegment,
 };
 use chrono::{Datelike, NaiveDate};
 use egui::Color32;
@@ -223,8 +225,9 @@ pub(super) fn refresh_level_labels(
 /// [`VolumeWeightedAvgPrice`](super::VolumeWeightedAvgPrice) counts them. The chart supplies
 /// its interval for [`PivotTimeframe::Auto`] and the instrument's time zone and session;
 /// direct callers set them with [`Indicator::set_timeframe`] (one minute until then) and
-/// [`Indicator::set_instrument`] (UTC until then). The levels come from the chart's own bars, or
-/// with [`with_daily_bars`](Self::with_daily_bars) from the feed's daily bars. Overlay indicator.
+/// [`Indicator::set_instrument`] (UTC until then). The interval also spaces the current period's
+/// levels past the last bar. The levels come from the chart's own bars, or with
+/// [`with_daily_bars`](Self::with_daily_bars) from the feed's daily bars. Overlay indicator.
 #[derive(Clone, Debug)]
 pub struct PivotPoints {
     method: PivotMethod,
@@ -249,6 +252,11 @@ pub struct PivotPoints {
     /// The feed's daily bars by period, once the host has supplied them.
     daily: Option<Vec<((i32, u32), Bar)>>,
     labels: Vec<StudyLabel>,
+    /// The current period's levels from the last bar to the period's end.
+    segments: Vec<StudySegment>,
+    /// Whether the current period's levels continue to the period's end; Projected Pivot Points
+    /// keeps its projection there instead.
+    extend: bool,
     /// The start `data_start` states, UTC midnight opening the daily-bar group before the oldest
     /// retained period, kept while the chart empties the study to wait for its full recompute.
     held_start: Option<chrono::DateTime<chrono::Utc>>,
@@ -295,6 +303,8 @@ impl PivotPoints {
             label_precision: None,
             daily: None,
             labels: Vec::new(),
+            segments: Vec::new(),
+            extend: true,
             held_start: None,
         }
     }
@@ -347,6 +357,12 @@ impl PivotPoints {
         self
     }
 
+    /// Ends the current period's levels at the last bar.
+    pub(super) fn without_extension(mut self) -> Self {
+        self.extend = false;
+        self
+    }
+
     /// `None` for the periods of several years that [`AnchorPeriod`] does not hold.
     fn period(&self) -> Option<AnchorPeriod> {
         Some(match self.timeframe {
@@ -383,6 +399,76 @@ impl PivotPoints {
             (None, PivotTimeframe::ThreeYears) => (day.year().div_euclid(3), 0),
             (None, _) => (day.year().div_euclid(5), 0),
         }
+    }
+
+    /// The first day of the period after the one holding trading day `day`.
+    fn next_period_day(
+        period: Option<AnchorPeriod>,
+        timeframe: PivotTimeframe,
+        day: NaiveDate,
+    ) -> Option<NaiveDate> {
+        let years = |n: i32| NaiveDate::from_ymd_opt((day.year().div_euclid(n) + 1) * n, 1, 1);
+        let month = NaiveDate::from_ymd_opt(day.year(), day.month(), 1)?;
+        match (period, timeframe) {
+            (Some(AnchorPeriod::Session), _) => day.succ_opt(),
+            (Some(AnchorPeriod::Week), _) => day.checked_add_days(chrono::Days::new(
+                7 - u64::from(day.weekday().num_days_from_monday()),
+            )),
+            (Some(AnchorPeriod::Month), _) => month.checked_add_months(chrono::Months::new(1)),
+            (Some(AnchorPeriod::Quarter), _) => month
+                .with_month(day.month0() / 3 * 3 + 1)?
+                .checked_add_months(chrono::Months::new(3)),
+            (Some(AnchorPeriod::Year), _) => years(1),
+            (Some(AnchorPeriod::Decade), _) => years(10),
+            (Some(AnchorPeriod::Century), _) => years(100),
+            (None, PivotTimeframe::TwoYears) => years(2),
+            (None, PivotTimeframe::ThreeYears) => years(3),
+            (None, _) => years(5),
+        }
+    }
+
+    /// The bar the current period's levels continue to: the last slot of the chart interval
+    /// after the last bar that starts before the period's last session close, the chart's
+    /// whitespace stepping by the interval's duration or, for months, by calendar months. `None`
+    /// when the last bar has no level, no slot starts before that close, or the interval is
+    /// counted in trades rather than time.
+    fn current_end(&self, data: &[Bar]) -> Option<usize> {
+        let last = data.len().checked_sub(1)?;
+        if (0..LEVEL_NAMES.len()).all(|plot| self.values.value(plot, last).is_none()) {
+            return None;
+        }
+        let (bar, daily) = (&data[last], !self.intraday);
+        let next = Self::next_period_day(self.period(), self.timeframe, self.days.day(bar, daily))?;
+        let close = self.days.close_before(next, daily)?;
+        let slots = match self.interval {
+            Timeframe::Month1 | Timeframe::Months(_) => {
+                let step = match self.interval {
+                    Timeframe::Months(count) => count.get(),
+                    _ => 1,
+                };
+                let months = |time: chrono::DateTime<chrono::Utc>| {
+                    i64::from(time.year()) * 12 + i64::from(time.month0())
+                };
+                // The slot in the month of the close may still start at or after it.
+                let mut slots = (months(close) - months(bar.time)) / i64::from(step);
+                while slots > 0
+                    && bar.time.checked_add_months(chrono::Months::new(
+                        u32::try_from(slots).ok()?.checked_mul(step)?,
+                    ))? >= close
+                {
+                    slots -= 1;
+                }
+                slots
+            }
+            interval => {
+                let step = interval
+                    .duration()
+                    .num_nanoseconds()
+                    .filter(|&step| step > 0)?;
+                (close - bar.time - chrono::TimeDelta::nanoseconds(1)).num_nanoseconds()? / step
+            }
+        };
+        last.checked_add(usize::try_from(slots).ok().filter(|&slots| slots > 0)?)
     }
 
     fn usable(method: PivotMethod, bar: &Bar) -> bool {
@@ -591,6 +677,30 @@ impl PivotPoints {
         self.shown_start = start;
         let options = self.label_options();
         refresh_level_labels(&mut self.labels, &self.values, unchanged, options);
+        self.segments.clear();
+        if self.extend
+            && let Some(end) = self.current_end(data)
+        {
+            let last = data.len() - 1;
+            self.segments
+                .extend((0..LEVEL_NAMES.len()).filter_map(|plot| {
+                    let price = self.values.value(plot, last)?;
+                    Some(StudySegment {
+                        start_bar: last,
+                        start_price: price,
+                        end_bar: end,
+                        end_price: price,
+                        plot,
+                    })
+                }));
+            // The labels of the last bar are the latest; a later update rewrites them from there.
+            if self.label_side == PivotLabelSide::Right {
+                let current = self.labels.iter_mut().rev();
+                for label in current.take_while(|label| label.bar == last) {
+                    label.bar = end;
+                }
+            }
+        }
     }
 
     /// The method and the latest period so far: its open, running high and low, latest close,
@@ -810,6 +920,10 @@ impl Indicator for PivotPoints {
         &self.labels
     }
 
+    fn price_segments(&self) -> &[StudySegment] {
+        &self.segments
+    }
+
     fn set_label_precision(&mut self, precision: Option<usize>) {
         self.label_precision = precision;
     }
@@ -966,7 +1080,7 @@ mod tests {
                         .with_labels(true, true)
                         .with_label_side(PivotLabelSide::Right),
                 ),
-                &[3, 4],
+                &[3, 18],
                 LabelPlacement::Right,
                 priced.to_vec(),
             ),
@@ -1034,6 +1148,7 @@ mod tests {
             ),
         ];
         for (name, mut study, bars, placement, texts) in cases {
+            study.set_timeframe(Timeframe::Hour1);
             study.calculate(&three_days());
             let labels = study.labels();
             let per_period = texts.len();
@@ -1046,9 +1161,10 @@ mod tests {
                     (bar, plot, placement),
                     "{name}"
                 );
+                // The current period's Right labels sit past its last bar, bar 4.
                 assert_eq!(
                     label.price,
-                    study.values().value(plot, bar).unwrap(),
+                    study.values().value(plot, bar.min(4)).unwrap(),
                     "{name}"
                 );
             }
@@ -1067,6 +1183,176 @@ mod tests {
             .with_label_side(PivotLabelSide::Right);
         right.calculate(&three_days());
         assert_eq!(right.labels()[11].text, "P (11.67)");
+    }
+
+    /// The current period's levels continue from the last bar, in slots of the chart interval,
+    /// up to the period's last session close, as the chart's whitespace places them.
+    ///
+    /// `three_days` ends on Wednesday 4 March at 09:00 with P 35/3, R1 43/3 and S1 28/3. Without
+    /// a session that day closes at midnight, 15 hours on, so 14 hourly slots start before it;
+    /// with weekday sessions from 08:00 to 17:00 it closes at 17:00, seven slots on, and a bar at
+    /// 17:30 lies past that close. The weekly rows end on Wednesday at 10:00, 110 hours before
+    /// Monday and 55 before Friday's close. Daily bars from 11 March run 20 days to the end of the
+    /// month, and monthly bars from March nine months to December, the tenth starting the next
+    /// year. Those rows take H 12, L 8 and C 11 from the period before: P 31/3, R1 38/3, S1 26/3.
+    /// Trade-based intervals have no time step, and the first period has no levels.
+    #[test]
+    fn current_period_levels_run_to_the_end_of_their_period() {
+        use crate::model::{Session, SessionWindow};
+        use chrono::{NaiveTime, Weekday};
+        let bar = |time: &str, (high, low, close): (f64, f64, f64)| {
+            Bar::new(time.parse().unwrap(), close, high, low, close, 1.0)
+        };
+        // H 12, L 8 and C 11 over two bars, then any later prices.
+        let (first, second, later) = ((10.0, 8.0, 9.0), (12.0, 9.0, 11.0), (11.0, 9.0, 10.0));
+        let mut after_close = three_days();
+        after_close.push(bar("2026-03-04T17:30:00Z", later));
+        let weeks = vec![
+            bar("2026-02-27T10:00:00Z", first),
+            bar("2026-02-27T11:00:00Z", second),
+            bar("2026-03-04T10:00:00Z", later),
+        ];
+        let days = vec![
+            bar("2026-02-10T00:00:00Z", first),
+            bar("2026-02-11T00:00:00Z", second),
+            bar("2026-03-10T00:00:00Z", later),
+            bar("2026-03-11T00:00:00Z", later),
+        ];
+        let months = vec![
+            bar("2025-11-01T00:00:00Z", first),
+            bar("2025-12-01T00:00:00Z", second),
+            bar("2026-01-01T00:00:00Z", later),
+            bar("2026-02-01T00:00:00Z", later),
+            bar("2026-03-01T00:00:00Z", later),
+        ];
+        let hour = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+        let weekdays = Instrument::new("X").with_session(Session::new([SessionWindow::new(
+            [
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+            ],
+            hour(8),
+            hour(17),
+        )]));
+        let previous = [31.0 / 3.0, 38.0 / 3.0, 26.0 / 3.0];
+        let wednesday = [35.0 / 3.0, 43.0 / 3.0, 28.0 / 3.0];
+        let ticks = Timeframe::Ticks(std::num::NonZeroU64::new(100).unwrap());
+        // (name, pivots timeframe, chart interval, instrument, bars, end bar and P, R1, S1)
+        type Row<'a> = (
+            &'a str,
+            PivotTimeframe,
+            Timeframe,
+            Option<&'a Instrument>,
+            Vec<Bar>,
+            Option<(usize, [f64; 3])>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "UTC day",
+                PivotTimeframe::Daily,
+                Timeframe::Hour1,
+                None,
+                three_days(),
+                Some((18, wednesday)),
+            ),
+            (
+                "session close",
+                PivotTimeframe::Daily,
+                Timeframe::Hour1,
+                Some(&weekdays),
+                three_days(),
+                Some((11, wednesday)),
+            ),
+            (
+                "after the close",
+                PivotTimeframe::Daily,
+                Timeframe::Hour1,
+                Some(&weekdays),
+                after_close,
+                None,
+            ),
+            (
+                "week",
+                PivotTimeframe::Weekly,
+                Timeframe::Hour1,
+                None,
+                weeks.clone(),
+                Some((111, previous)),
+            ),
+            (
+                "week of sessions",
+                PivotTimeframe::Weekly,
+                Timeframe::Hour1,
+                Some(&weekdays),
+                weeks,
+                Some((56, previous)),
+            ),
+            (
+                "daily chart",
+                PivotTimeframe::Monthly,
+                Timeframe::Day1,
+                None,
+                days,
+                Some((23, previous)),
+            ),
+            (
+                "monthly chart",
+                PivotTimeframe::Yearly,
+                Timeframe::Month1,
+                None,
+                months,
+                Some((13, previous)),
+            ),
+            (
+                "trade-based",
+                PivotTimeframe::Daily,
+                ticks,
+                None,
+                three_days(),
+                None,
+            ),
+            (
+                "first period",
+                PivotTimeframe::Daily,
+                Timeframe::Hour1,
+                None,
+                three_days()[..2].to_vec(),
+                None,
+            ),
+        ];
+        for (name, timeframe, interval, instrument, bars, expected) in rows {
+            let mut pivots = PivotPoints::new().with_timeframe(timeframe);
+            pivots.set_timeframe(interval);
+            pivots.set_instrument(instrument);
+            pivots.calculate(&bars);
+            let segments = pivots.price_segments();
+            let Some((end, levels)) = expected else {
+                assert!(segments.is_empty(), "{name}: {segments:?}");
+                continue;
+            };
+            let last = bars.len() - 1;
+            assert_eq!(segments.len(), 11, "{name}");
+            for (plot, segment) in segments.iter().enumerate() {
+                let price = pivots.values().value(plot, last).unwrap();
+                let level = StudySegment {
+                    start_bar: last,
+                    start_price: price,
+                    end_bar: end,
+                    end_price: price,
+                    plot,
+                };
+                assert_eq!(*segment, level, "{name}");
+            }
+            for (segment, want) in segments.iter().zip(levels) {
+                assert!(
+                    (segment.start_price - want).abs() < 1e-9,
+                    "{name}: {segment:?}"
+                );
+            }
+        }
     }
 
     /// One bar on 2 January of each year 2014 to 2025, with `k = year - 2014`: high 100 + k, low
