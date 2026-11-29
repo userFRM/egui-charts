@@ -155,8 +155,9 @@ impl DrawingProps {
     /// Validate and apply one undoable edit to the selected drawings that accept user edits.
     /// A value that differs from drawing `id`'s, which these properties were read from, was
     /// edited, and only edited values change the drawings: text only those that show text, tool
-    /// inputs only drawings of the same tool, coordinates only `id`. A loaded `template` first
-    /// gives every selected drawing of its tool that accepts user edits all of its values.
+    /// inputs and a fork's Style choice only drawings of the same tool, coordinates only `id`.
+    /// A loaded `template` first gives every selected drawing of its tool that accepts user
+    /// edits all of its values.
     /// Errors leave all live drawings unchanged.
     pub fn apply_to_chart(&self, id: DrawingId, chart: &mut Chart) -> Result<(), &'static str> {
         let edits = self.edited_drawings(id, chart)?;
@@ -227,8 +228,24 @@ impl DrawingProps {
         if !points.is_empty() && points.len() != target.chart_points.len() && !adds_position_stop {
             return Err("Drawing anchors changed; reopen its properties");
         }
-        // A loaded template gives the drawings all of its values, and edits compare with it.
+        let opened = target.tool_type;
+        // A Style choice converts only built-in forks of the opened tool.
+        let restyled = self
+            .tool_settings
+            .as_ref()
+            .map(|template| template.settings.tool_type)
+            .filter(|&tool| {
+                tool != opened
+                    && target.custom_tool.is_none()
+                    && [tool, opened]
+                        .iter()
+                        .all(|tool| super::tabs::PITCHFORK_STYLES.contains(tool))
+            });
         let mut target = target.clone();
+        if let Some(tool) = restyled {
+            target.tool_type = tool;
+        }
+        // A loaded template gives the drawings all of its values, and edits compare with it.
         if let Some(template) = &self.template {
             template.apply_to(&mut target)?;
         }
@@ -271,6 +288,12 @@ impl DrawingProps {
             })
             .cloned()
         {
+            if let Some(tool) = restyled
+                && drawing.tool_type == opened
+                && drawing.custom_tool.is_none()
+            {
+                drawing.tool_type = tool;
+            }
             if let Some(template) = &self.template {
                 // A drawing of another tool refuses it and takes the edited values only.
                 let _ = template.apply_to(&mut drawing);

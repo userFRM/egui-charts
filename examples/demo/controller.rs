@@ -15217,6 +15217,18 @@ mod tests {
             );
             frame(&mut app, &ctx, vec![]);
             let texts = frame(&mut app, &ctx, vec![]);
+            if let Some(style) = match tool {
+                Tool::Pitchfork => Some("Original"),
+                Tool::SchiffPitchfork => Some("Schiff"),
+                Tool::ModifiedSchiffPitchfork => Some("Modified Schiff"),
+                Tool::InsidePitchfork => Some("Inside"),
+                _ => None,
+            } {
+                assert!(
+                    texts.iter().any(|(text, _)| text == style),
+                    "{tool:?}: {style}"
+                );
+            }
             let inputs = texts
                 .iter()
                 .find(|(text, _)| text == "Inputs")

@@ -20,6 +20,15 @@ use crate::ui_kit::{ColorPicker, ColorPickerState, FormGrid};
 /// Line widths offered as swatches; the stepper next to them takes any width.
 const LINE_WIDTHS: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
 
+/// Fork geometries available on the same three anchors, in the Style choice's order.
+/// The pitchfan keeps its own tool because its rays share the first anchor.
+pub(crate) const PITCHFORK_STYLES: [DrawingToolType; 4] = [
+    DrawingToolType::Pitchfork,
+    DrawingToolType::SchiffPitchfork,
+    DrawingToolType::ModifiedSchiffPitchfork,
+    DrawingToolType::InsidePitchfork,
+];
+
 /// Style tab renderer
 #[derive(Debug)]
 pub struct StyleTab;
@@ -522,15 +531,31 @@ impl StyleTab {
                 });
                 ui.end_row();
             }
+            let mut restyled = None;
             if let Some(template) = &mut props.tool_settings
-                && matches!(
-                    template.settings.tool_type,
-                    DrawingToolType::Pitchfork
-                        | DrawingToolType::SchiffPitchfork
-                        | DrawingToolType::ModifiedSchiffPitchfork
-                        | DrawingToolType::InsidePitchfork
-                )
+                && PITCHFORK_STYLES.contains(&template.settings.tool_type)
             {
+                if template.settings.custom_tool.is_none() {
+                    let label = ui.label(l10n::text(ui.ctx(), "Style"));
+                    let mut style = template.settings.tool_type;
+                    ui.label_inputs_by(label.id, |ui| {
+                        let ctx = ui.ctx().clone();
+                        ui.combo_select("pitchfork_style", &mut style, PITCHFORK_STYLES, |tool| {
+                            l10n::text(
+                                &ctx,
+                                match tool {
+                                    DrawingToolType::SchiffPitchfork => "Schiff",
+                                    DrawingToolType::ModifiedSchiffPitchfork => "Modified Schiff",
+                                    DrawingToolType::InsidePitchfork => "Inside",
+                                    _ => "Original",
+                                },
+                            )
+                        });
+                    });
+                    ui.end_row();
+                    restyled = (style != template.settings.tool_type).then_some(style);
+                    template.settings.tool_type = style;
+                }
                 // A fork saved without levels shows the ones it is drawn with.
                 let mut config = super::pitchfork_shown(&template.settings);
                 let label = ui.label(l10n::text(ui.ctx(), "Extend lines"));
@@ -542,6 +567,10 @@ impl StyleTab {
                     template.settings.pitchfork = Some(config);
                 }
                 ui.end_row();
+            }
+            // Keep a loaded template applicable after changing the fork's tool.
+            if let (Some(style), Some(loaded)) = (restyled, props.template.as_mut()) {
+                loaded.settings.tool_type = style;
             }
             if let Some(template) = &mut props.tool_settings
                 && template.settings.tool_type == DrawingToolType::Highlighter
