@@ -130,6 +130,10 @@ pub enum LabelPlacement {
     Above,
     /// Centred below the point.
     Below,
+    /// Left of the point, ending just before it, centred on its price.
+    Left,
+    /// Right of the point, starting just after it, centred on its price.
+    Right,
 }
 
 /// Text beside a study value, stored once per label instead of per bar.

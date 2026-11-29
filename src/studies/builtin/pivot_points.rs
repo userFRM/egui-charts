@@ -22,7 +22,8 @@
 //! Eleven lines, `[P, R1, S1, R2, S2, R3, S3, R4, S4, R5, S5]`, constant within a period and
 //! drawn only for the last [`with_pivots_back`](PivotPoints::with_pivots_back) periods. A line
 //! is not drawn across the change from one period to the next. Each level is labelled with its
-//! name, and optionally its price, at its left or right end.
+//! name, its price in parentheses, or both, beside its left or right end and centred on the
+//! level.
 //!
 //! # Example
 //!
@@ -133,10 +134,10 @@ impl PivotTimeframe {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum PivotLabelSide {
-    /// At the start of the level, above its line.
+    /// Before the start of the level, centred on its line.
     #[default]
     Left,
-    /// At the end of the level, above its line.
+    /// After the end of the level, centred on its line.
     Right,
 }
 
@@ -170,7 +171,7 @@ impl LevelLabels {
         match (self.names, self.prices) {
             (true, true) => format!("{name} ({})", price()),
             (true, false) => name.to_owned(),
-            _ => price(),
+            _ => format!("({})", price()),
         }
     }
 }
@@ -196,10 +197,10 @@ pub(super) fn refresh_level_labels(
                 continue;
             };
             let (neighbour, placement) = match options.side {
-                PivotLabelSide::Left => (bar.checked_sub(1), LabelPlacement::AboveRight),
+                PivotLabelSide::Left => (bar.checked_sub(1), LabelPlacement::Left),
                 PivotLabelSide::Right => (
                     Some(bar + 1).filter(|&next| next < len),
-                    LabelPlacement::AboveLeft,
+                    LabelPlacement::Right,
                 ),
             };
             if neighbour.and_then(|at| values.value(line, at)) != Some(price) {
@@ -407,8 +408,8 @@ impl PivotPoints {
             return;
         }
         let (bar, placement) = match options.side {
-            PivotLabelSide::Left => (bars.start, LabelPlacement::AboveRight),
-            PivotLabelSide::Right => (bars.end, LabelPlacement::AboveLeft),
+            PivotLabelSide::Left => (bars.start, LabelPlacement::Left),
+            PivotLabelSide::Right => (bars.end, LabelPlacement::Right),
         };
         self.labels.extend(
             levels
@@ -955,7 +956,7 @@ mod tests {
                 "defaults",
                 Box::new(daily()),
                 &[2, 4],
-                LabelPlacement::AboveRight,
+                LabelPlacement::Left,
                 names.to_vec(),
             ),
             (
@@ -966,38 +967,38 @@ mod tests {
                         .with_label_side(PivotLabelSide::Right),
                 ),
                 &[3, 4],
-                LabelPlacement::AboveLeft,
+                LabelPlacement::Right,
                 priced.to_vec(),
             ),
             (
                 "prices only",
                 Box::new(daily().with_labels(false, true)),
                 &[2, 4],
-                LabelPlacement::AboveRight,
+                LabelPlacement::Left,
                 vec![
-                    "10.33", "12.67", "8.67", "14.33", "6.33", "16.67", "4.67", "19.00", "3.00",
-                    "21.33", "1.33",
+                    "(10.33)", "(12.67)", "(8.67)", "(14.33)", "(6.33)", "(16.67)", "(4.67)",
+                    "(19.00)", "(3.00)", "(21.33)", "(1.33)",
                 ],
             ),
             (
                 "seven Fibonacci levels",
                 Box::new(daily().with_method(PivotMethod::Fibonacci)),
                 &[2, 4],
-                LabelPlacement::AboveRight,
+                LabelPlacement::Left,
                 names[..7].to_vec(),
             ),
             (
                 "expired period",
                 Box::new(daily().with_pivots_back(1)),
                 &[4],
-                LabelPlacement::AboveRight,
+                LabelPlacement::Left,
                 names.to_vec(),
             ),
             (
                 "instrument decimals",
                 Box::new(tick),
                 &[2, 4],
-                LabelPlacement::AboveRight,
+                LabelPlacement::Left,
                 vec![
                     "P (10.333)",
                     "R1 (12.667)",
@@ -1016,10 +1017,19 @@ mod tests {
                 "style precision over instrument decimals",
                 Box::new(styled),
                 &[2, 4],
-                LabelPlacement::AboveRight,
+                LabelPlacement::Left,
                 vec![
-                    "10.3333", "12.6667", "8.6667", "14.3333", "6.3333", "16.6667", "4.6667",
-                    "19.0000", "3.0000", "21.3333", "1.3333",
+                    "(10.3333)",
+                    "(12.6667)",
+                    "(8.6667)",
+                    "(14.3333)",
+                    "(6.3333)",
+                    "(16.6667)",
+                    "(4.6667)",
+                    "(19.0000)",
+                    "(3.0000)",
+                    "(21.3333)",
+                    "(1.3333)",
                 ],
             ),
         ];

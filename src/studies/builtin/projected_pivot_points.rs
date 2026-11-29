@@ -257,6 +257,7 @@ impl Indicator for ProjectedPivotPoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::studies::LabelPlacement;
     use chrono::{TimeZone, Utc};
 
     /// Hourly bars of two days, daily periods. The first day has high 12, low 8 and close 11. By
@@ -297,5 +298,25 @@ mod tests {
         pivots.update(&more, 5);
         assert_eq!(pivots.projections()[0].bars, 5.0..9.0);
         assert!((pivots.projections()[0].top - (15.0 + 9.0 + 13.0) / 3.0).abs() < 1e-12);
+        // The confirmed P labels sit beside the first or last bar of the second day, the
+        // projected P beside the start or end of its box, which already reaches past the last
+        // bar, so no confirmed level is continued there.
+        for (side, confirmed, projected, placement) in [
+            (PivotLabelSide::Left, 2, 4, LabelPlacement::Left),
+            (PivotLabelSide::Right, 4, 7, LabelPlacement::Right),
+        ] {
+            let mut pivots = ProjectedPivotPoints::new()
+                .with_timeframe(PivotTimeframe::Daily)
+                .with_label_side(side);
+            pivots.calculate(&data);
+            let at = |price: f64| -> Vec<_> {
+                let labels = pivots.labels().iter();
+                let labels = labels.filter(|label| label.price == price);
+                labels.map(|label| (label.bar, label.placement)).collect()
+            };
+            assert_eq!(at(31.0 / 3.0), [(confirmed, placement)], "{side:?}");
+            assert_eq!(at(12.0), [(projected, placement)], "{side:?}");
+            assert!(pivots.price_segments().is_empty(), "{side:?}");
+        }
     }
 }
