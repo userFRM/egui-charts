@@ -188,6 +188,7 @@ impl Chart {
                 start_idx: start,
                 clock: &clock,
                 tpo: None,
+                tpo_bars: None,
                 tick_size: None,
                 price_formatter: None,
             },
