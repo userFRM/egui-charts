@@ -1191,8 +1191,9 @@ mod tests {
     }
 
     /// The label at the last bar reaches past the plot unless it is moved back, and the axis tags
-    /// start right of the plot. Every bar of the Zig Zag series reverses the last by 9% or 10%, so
-    /// the last pivot is bar 99, a high, and the last final one bar 98, a low.
+    /// start right of the plot. The Zig Zag series has a pivot low of 100 on every bar 1 mod 4 and
+    /// a pivot high of 110 on every bar 3 mod 4: the last confirmed pivot is the low at bar 97, the
+    /// latest bars project the high at bar 99, and the last final pivot is the high at bar 95.
     #[test]
     fn study_labels_stay_in_the_plot_and_provisional_legs_are_dashed() {
         let mut chart = chart(&[100.0, 101.0], &[110.0, 111.0]);
@@ -1217,7 +1218,10 @@ mod tests {
         }
 
         let blue = crate::studies::palette::BLUE;
-        let mut chart = crate::widget::test_frames::chart(&[100.0, 105.0], &[105.0, 110.0]);
+        let mut chart = crate::widget::test_frames::chart(
+            &[104.0, 100.0, 104.0, 106.0],
+            &[106.0, 104.0, 106.0, 110.0],
+        );
         chart.add_indicator(Box::new(
             crate::studies::ZigZag::new(5.0, 1).with_labels(true, None, false),
         ));
@@ -1240,7 +1244,7 @@ mod tests {
             text.len() == 6 && rect.left() >= price.left() && rect.right() <= price.right()
         }));
         let (from, to) = (
-            chart.index_to_x(98.0).unwrap(),
+            chart.index_to_x(95.0).unwrap(),
             chart.index_to_x(99.0).unwrap(),
         );
         assert!(shapes.iter().any(|shape| matches!(

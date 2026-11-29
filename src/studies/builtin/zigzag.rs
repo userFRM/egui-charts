@@ -50,7 +50,8 @@ impl ZigZagChange {
     }
 }
 
-/// One swing extreme in source-bar order. The last pivot is provisional and can move.
+/// One swing pivot in source-bar order. The last confirmed pivot can still give way to a more
+/// extreme one of its side, and a projected pivot after it can move or disappear.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ZigZagPivot {
@@ -62,44 +63,41 @@ pub struct ZigZagPivot {
     pub is_high: bool,
 }
 
-/// Zig Zag: the swings of at least `deviation_percent` (Merrill's filtered waves), drawn
-/// as straight lines between consecutive pivots.
+/// Zig Zag: straight lines between swing pivots whose prices differ by at least
+/// `deviation_percent`.
 ///
-/// - A bar whose prices in the chosen mode are not finite has no value and is not counted in
-///   `depth`, as if it were not in the series. A bar whose prices are not positive is skipped:
-///   it is never a pivot and never confirms one, and a leg is drawn across it. A series with no
-///   positive prices has no values, because the percentage filter needs positive prices.
-/// - Until the first reversal the study tracks the highest high and the lowest low. A rise
-///   of `deviation_percent` from the lowest low confirms that low as the first pivot; a fall
-///   from the highest high confirms that high. When one bar confirms both, the earlier
-///   extreme is the first pivot, and the low when both are on one bar.
-/// - Each bar first extends the current leg (a higher high in an up leg, a lower low in a
-///   down leg) and only otherwise is tested for a reversal. A reversal needs at least
-///   `depth` bars after the extreme it is measured from, so an outside bar, which both
-///   extends the leg and reverses from the old extreme, extends the leg.
-/// - Pivots sit on the swing extremes. When a reversal is confirmed, the new leg starts at
-///   the lowest low (for a down leg) or the highest high (for an up leg) since the pivot it
-///   reverses from, which may be before the confirming bar, and the bars after that extreme
-///   up to the confirming bar are judged against the new leg as if it had started there,
-///   so a reversal they already confirm is drawn too. `depth` is the minimum number of bars
-///   from a pivot to the bar that confirms the next reversal, not the distance between
-///   pivots: two pivots can be fewer than `depth` bars apart, and a swing shorter than
-///   `depth` bars is drawn when a later bar confirms it.
-/// - The last pivot is the extreme of the current leg, which moves while price extends it.
-///   Bars before the first pivot have no value. With the extension to the last bar, on by
-///   default, a last segment runs from the last pivot to the close of the latest bar whose prices
-///   in the chosen mode are finite, straight across the bars between as a leg is. It is no pivot
-///   and has no label, and there is none when that bar is the last pivot's or its close is not
-///   finite. Without it the bars after the last pivot have no value.
-/// - Labels show each pivot's price, its change from the previous pivot as a price difference or
-///   a percentage, and the volume of the leg that ends at it, written with the precision chosen
-///   in the study's settings or else the instrument's volume decimals. The last leg and the
-///   extension, whose ends still move, are drawn dashed.
+/// - A bar whose prices in the chosen mode are not finite has no value and is left out, as if it
+///   were not in the series. A bar whose prices are not positive is never a pivot and is not
+///   counted in the pivot legs, and a leg is drawn across it. A series with no positive prices
+///   has no values, because the percentage filter needs positive prices.
+/// - `depth` is the number of pivot legs: a bar is a pivot high when its high is above the highs
+///   of half that many bars before it, at least 2, and at or above those of as many bars after
+///   it, so the last of those bars confirms it. Pivot lows mirror this. A bar holds one pivot at
+///   most, its high when it is both.
+/// - The first pivot found starts the line. A later pivot of the same side takes the last
+///   pivot's place when it is more extreme, and a pivot of the other side is added when its price
+///   differs from the last pivot's by at least `deviation_percent` of it. Pivots can be fewer
+///   than `depth` bars apart.
+/// - With projected pivots, on by default, the latest bars, too recent to confirm a pivot, can
+///   hold a projected one: the bar of the other side that already beats the bars before it, is
+///   not passed by those after it and differs from the last pivot by the deviation. It moves or
+///   disappears as bars arrive and changes none of the confirmed pivots.
+/// - With the extension to the last bar, on by default, a last segment runs from the last pivot,
+///   projected or not, to the close of the latest bar whose prices in the chosen mode are finite,
+///   straight across the bars between as a leg is. It is no pivot and has no label, and there is
+///   none when that bar is the last pivot's or its close is not finite. Without it the bars after
+///   the last pivot have no value. Bars before the first pivot have no value.
+/// - Labels show each pivot's price and its change from the previous pivot in parentheses, as a
+///   price difference or a percentage, with the volume of the leg that ends at it on a second
+///   line, written with the precision chosen in the study's settings or else the instrument's
+///   volume decimals. The legs whose ends can still move, from the pivot before the last
+///   confirmed one on, are drawn dashed.
 #[derive(Clone, Debug)]
 pub struct ZigZag {
     /// Min percentage change to register a swing
     deviation_percent: f64,
-    /// Min number of bars from a pivot to the bar that confirms the next reversal
+    /// The pivot legs, or for the automatic drawings the bars from an extreme to the bar that
+    /// confirms a reversal from it.
     depth: usize,
     /// Price mode
     mode: ZigZagMode,
@@ -109,6 +107,8 @@ pub struct ZigZag {
     finite: Vec<usize>,
     prices: Vec<(usize, f64, f64)>,
     completed: Vec<((usize, f64), bool)>,
+    /// The reversal detector of the automatic drawings.
+    #[cfg(feature = "drawings")]
     detector: Detector,
     before_last: Checkpoint,
     color: Color32,
@@ -119,6 +119,10 @@ pub struct ZigZag {
     volume_labels: bool,
     /// Whether a last segment runs from the last pivot to the latest close.
     extend_to_last_bar: bool,
+    /// Whether the latest bars may add a projected pivot after the last confirmed one.
+    projected_pivots: bool,
+    /// Whether the last of `pivots` is a projected pivot.
+    projected: bool,
     /// The instrument's price decimals and those of the study's presentation settings.
     precision: Option<usize>,
     label_precision: Option<usize>,
@@ -127,6 +131,7 @@ pub struct ZigZag {
     labels: Vec<StudyLabel>,
 }
 
+#[cfg(feature = "drawings")]
 #[derive(Clone, Copy, Debug, Default)]
 struct Detector {
     extremes: Option<((usize, f64), (usize, f64))>,
@@ -135,10 +140,13 @@ struct Detector {
 
 #[derive(Clone, Debug, Default)]
 struct Checkpoint {
+    #[cfg(feature = "drawings")]
     detector: Detector,
     finite: usize,
     prices: usize,
     completed: usize,
+    /// The last entry of `completed`, which a more extreme pivot of its side can replace.
+    last_completed: Option<((usize, f64), bool)>,
 }
 
 impl ZigZag {
@@ -147,8 +155,10 @@ impl ZigZag {
     /// The largest deviation in percent.
     pub(crate) const MAX_DEVIATION: f64 = 100.0;
 
-    /// `deviation_percent` is clamped into 0.00001 to 100, NaN to 0.00001. Pivots are labelled
-    /// with their price, change and leg volume, and the line extends to the last bar.
+    /// `deviation_percent` is clamped into 0.00001 to 100, NaN to 0.00001. `depth` is the number
+    /// of pivot legs; fewer than 4 look 2 bars to each side, as 4 does. Pivots are labelled with
+    /// their price, change and leg volume, projected pivots are on and the line extends to the
+    /// last bar.
     pub fn new(deviation_percent: f64, depth: usize) -> Self {
         Self {
             deviation_percent: clamp_param(
@@ -164,6 +174,7 @@ impl ZigZag {
             finite: Vec::new(),
             prices: Vec::new(),
             completed: Vec::new(),
+            #[cfg(feature = "drawings")]
             detector: Detector::default(),
             before_last: Checkpoint::default(),
             color: palette::BLUE,
@@ -173,6 +184,8 @@ impl ZigZag {
             change_mode: ZigZagChange::Price,
             volume_labels: true,
             extend_to_last_bar: true,
+            projected_pivots: true,
+            projected: false,
             precision: None,
             label_precision: None,
             volume_decimals: None,
@@ -180,19 +193,27 @@ impl ZigZag {
         }
     }
 
-    /// Swing extremes used to draw the study, in source-bar order.
-    /// All except the last are confirmed; the last follows the current leg.
+    /// The pivots the study draws, in source-bar order: the confirmed ones, then the projected
+    /// one when projected pivots are on and the latest bars hold one. Every pivot before the last
+    /// confirmed one is final.
     pub fn pivots(&self) -> &[ZigZagPivot] {
         &self.pivots
     }
 
-    /// The minimum number of bars from a pivot to the bar that confirms the next reversal.
+    /// The depth as given: the pivot legs of the study, or for the automatic drawings the bars
+    /// from an extreme to the bar that confirms a reversal from it.
     #[cfg(feature = "drawings")]
     pub(super) fn depth(&self) -> usize {
         self.depth
     }
 
-    /// Select high/low, close or typical prices for reversal detection.
+    /// Sets the depth the automatic drawings confirm reversals with, at least 1.
+    #[cfg(feature = "drawings")]
+    pub(super) fn set_depth(&mut self, depth: usize) {
+        self.depth = depth.max(1);
+    }
+
+    /// Select high/low, close or typical prices for the pivots.
     pub fn with_mode(mut self, mode: ZigZagMode) -> Self {
         self.mode = mode;
         self
@@ -206,8 +227,9 @@ impl ZigZag {
 
     /// Labels each pivot, above highs and below lows, with its price, its change from the
     /// previous pivot (`None` leaves it out) and the volume of the leg that ends at it, from the
-    /// bar after the previous pivot through the pivot's bar. A new study shows all three,
-    /// the change as a price difference.
+    /// bar after the previous pivot through the pivot's bar. The price and change share the
+    /// first line, the volume takes the second. A new study shows all three, the change as a
+    /// price difference.
     pub fn with_labels(mut self, price: bool, change: Option<ZigZagChange>, volume: bool) -> Self {
         self.price_labels = price;
         self.change_labels = change.is_some();
@@ -221,6 +243,13 @@ impl ZigZag {
     /// [`pivots`](Self::pivots) nor the labels.
     pub fn with_extend_to_last_bar(mut self, extend: bool) -> Self {
         self.extend_to_last_bar = extend;
+        self
+    }
+
+    /// Whether the latest bars, too recent to confirm a pivot, can add a projected one after the
+    /// last confirmed pivot. It is on by default and changes none of the confirmed pivots.
+    pub fn with_projected_pivots(mut self, project: bool) -> Self {
+        self.projected_pivots = project;
         self
     }
 
@@ -239,21 +268,22 @@ impl ZigZag {
         let precision = self.label_precision.or(self.precision);
         let volume_precision = self.label_precision.or(self.volume_decimals);
         for (k, pivot) in self.pivots.iter().enumerate().skip(fixed) {
+            let mut head = Vec::new();
             let mut lines = Vec::new();
             if self.price_labels {
-                lines.push(StudyFormat::Price.format(pivot.price, precision));
+                head.push(StudyFormat::Price.format(pivot.price, precision));
             }
             if let Some(previous) = k.checked_sub(1).map(|k| self.pivots[k]) {
                 let change = pivot.price - previous.price;
                 let sign = if change > 0.0 { "+" } else { "" };
                 if self.change_labels {
-                    lines.push(match self.change_mode {
+                    head.push(match self.change_mode {
                         ZigZagChange::Price => {
-                            format!("{sign}{}", StudyFormat::Price.format(change, precision))
+                            format!("({sign}{})", StudyFormat::Price.format(change, precision))
                         }
                         ZigZagChange::Percent => {
                             let percent = change / previous.price * 100.0;
-                            format!("{sign}{}", StudyFormat::Percent.format(percent, Some(2)))
+                            format!("({sign}{})", StudyFormat::Percent.format(percent, Some(2)))
                         }
                     });
                 }
@@ -276,6 +306,9 @@ impl ZigZag {
                         _ => StudyFormat::Volume.format(volume, volume_precision),
                     });
                 }
+            }
+            if !head.is_empty() {
+                lines.insert(0, head.join(" "));
             }
             if !lines.is_empty() {
                 self.labels.push(StudyLabel {
@@ -320,37 +353,83 @@ impl ZigZag {
     /// `threshold` gives, for a source bar index, the percentage a reversal confirmed on that
     /// bar must reach, in place of the fixed deviation; a threshold that is not a positive
     /// number confirms no reversal.
+    #[cfg(feature = "drawings")]
     pub(super) fn update_swings(
         &mut self,
         data: &[Bar],
         from: usize,
         threshold: Option<&dyn Fn(usize) -> f64>,
     ) -> usize {
+        let deviation = self.deviation_percent;
+        let fixed_threshold = move |_: usize| deviation;
+        let threshold = threshold.unwrap_or(&fixed_threshold);
+        let fixed = self.resume(data, from, 0, |zigzag, p| zigzag.process(p, threshold));
+        if let Some((up, (point, price))) = self.detector.trend {
+            self.pivots.push(ZigZagPivot {
+                bar_index: self.finite[self.prices[point].0],
+                price,
+                is_high: up,
+            });
+        }
+        fixed
+    }
+
+    /// Resume the study's pivot detection, then add the projected pivot when there is one.
+    fn update_pivots(&mut self, data: &[Bar], from: usize) -> usize {
+        // The last confirmed pivot can still give way to a more extreme one of its side.
+        let fixed = self.resume(data, from, 1, Self::confirm);
+        let projection = self.projected_pivots.then(|| self.projection()).flatten();
+        self.projected = projection.is_some();
+        self.pivots.extend(projection);
+        fixed
+    }
+
+    /// Detects pivots from the bar at `from` on, rolling back to the checkpoint before the last
+    /// bar when that bar changed. `step` takes each bar whose prices are finite and positive by
+    /// its index in `prices`. Of the confirmed pivots, all but the last `open` are final, and the
+    /// rest are listed again. Returns how many pivots are final.
+    fn resume(
+        &mut self,
+        data: &[Bar],
+        from: usize,
+        open: usize,
+        mut step: impl FnMut(&mut Self, usize),
+    ) -> usize {
         let start = self.tail_from(data, from);
         if start == 0 {
             self.finite.clear();
             self.prices.clear();
             self.completed.clear();
-            self.detector = Detector::default();
+            #[cfg(feature = "drawings")]
+            {
+                self.detector = Detector::default();
+            }
             self.before_last = Checkpoint::default();
         } else if start < self.source_len {
             self.finite.truncate(self.before_last.finite);
             self.prices.truncate(self.before_last.prices);
             self.completed.truncate(self.before_last.completed);
-            self.detector = self.before_last.detector;
+            if let (Some(last), Some(saved)) =
+                (self.completed.last_mut(), self.before_last.last_completed)
+            {
+                *last = saved;
+            }
+            #[cfg(feature = "drawings")]
+            {
+                self.detector = self.before_last.detector;
+            }
         }
-        let fixed = self.completed.len();
+        let fixed = self.completed.len().saturating_sub(open);
         self.pivots.truncate(fixed);
-        let deviation = self.deviation_percent;
-        let fixed_threshold = move |_: usize| deviation;
-        let threshold = threshold.unwrap_or(&fixed_threshold);
         for (source, bar) in data.iter().enumerate().skip(start) {
             if source + 1 == data.len() {
                 self.before_last = Checkpoint {
+                    #[cfg(feature = "drawings")]
                     detector: self.detector,
                     finite: self.finite.len(),
                     prices: self.prices.len(),
                     completed: self.completed.len(),
+                    last_completed: self.completed.last().copied(),
                 };
             }
             let (high, low) = (self.get_price(bar, true), self.get_price(bar, false));
@@ -363,7 +442,8 @@ impl ZigZag {
                 continue;
             }
             self.prices.push((sequence, high, low));
-            self.process(self.prices.len() - 1, threshold);
+            let point = self.prices.len() - 1;
+            step(self, point);
         }
         self.pivots.extend(
             self.completed[fixed..]
@@ -374,17 +454,92 @@ impl ZigZag {
                     is_high,
                 }),
         );
-        if let Some((up, (point, price))) = self.detector.trend {
-            self.pivots.push(ZigZagPivot {
-                bar_index: self.finite[self.prices[point].0],
-                price,
-                is_high: up,
-            });
-        }
         self.source_len = data.len();
         fixed
     }
 
+    /// The bars on each side of a pivot: half the pivot legs, at least 2.
+    fn half(&self) -> usize {
+        (self.depth / 2).max(2)
+    }
+
+    /// The price of the bar at `c` in `prices` when it is a pivot of its side among the bars
+    /// through `last`: beyond each of the `half` bars before it and passed by none after it.
+    fn pivot_price(&self, c: usize, half: usize, last: usize, is_high: bool) -> Option<f64> {
+        let price = |q: usize| {
+            if is_high {
+                self.prices[q].1
+            } else {
+                self.prices[q].2
+            }
+        };
+        let pivot = price(c);
+        ((c - half..c).all(|q| beyond(pivot, price(q), is_high))
+            && (c + 1..=last).all(|q| !beyond(price(q), pivot, is_high)))
+        .then_some(pivot)
+    }
+
+    /// Whether a pivot at `price` differs by the deviation from the last pivot, of the other side,
+    /// at `last`: a high must rise that far from the low before it and a low fall that far.
+    fn reaches(&self, price: f64, last: f64, is_high: bool) -> bool {
+        let change = 100.0 * (price - last) / last;
+        if is_high {
+            change >= self.deviation_percent
+        } else {
+            change <= -self.deviation_percent
+        }
+    }
+
+    /// Registers the pivot that the bar at `k` in `prices` confirms, half the pivot legs back.
+    fn confirm(&mut self, k: usize) {
+        let half = self.half();
+        if k < 2 * half {
+            return;
+        }
+        let c = k - half;
+        // A bar that is both a pivot high and a pivot low holds its high.
+        for is_high in [true, false] {
+            let Some(price) = self.pivot_price(c, half, k, is_high) else {
+                continue;
+            };
+            let last = self.completed.last().copied();
+            let same_side = last.is_some_and(|(_, side)| side == is_high);
+            let registers = match last {
+                None => true,
+                // A more extreme pivot of the same side takes the last one's place.
+                Some(((_, previous), _)) if same_side => beyond(price, previous, is_high),
+                Some(((_, previous), _)) => self.reaches(price, previous, is_high),
+            };
+            if registers {
+                if same_side {
+                    self.completed.pop();
+                }
+                self.completed.push(((c, price), is_high));
+                return;
+            }
+        }
+    }
+
+    /// The pivot that the latest bars, too recent to confirm one, project: the bar of the other
+    /// side than the last confirmed pivot that beats the `half` bars before it, is passed by none
+    /// after it and differs from that pivot by the deviation. Of two such bars, fewer than `half`
+    /// apart, the later would beat the earlier, so at most one qualifies.
+    fn projection(&self) -> Option<ZigZagPivot> {
+        let &((_, last), last_high) = self.completed.last()?;
+        let (half, end) = (self.half(), self.prices.len() - 1);
+        let is_high = !last_high;
+        // The bars with `half` bars before them but fewer after; the last pivot comes earlier.
+        ((end + 1).saturating_sub(half).max(half)..=end).find_map(|j| {
+            let price = self.pivot_price(j, half, end, is_high)?;
+            self.reaches(price, last, is_high).then(|| ZigZagPivot {
+                bar_index: self.finite[self.prices[j].0],
+                price,
+                is_high,
+            })
+        })
+    }
+
+    #[cfg(feature = "drawings")]
     fn process(&mut self, mut p: usize, threshold: &dyn Fn(usize) -> f64) {
         let bars = &self.prices;
         let Some((mut top, mut bottom)) = self.detector.extremes else {
@@ -459,6 +614,15 @@ impl ZigZag {
     }
 }
 
+/// Whether `price` is beyond `other` on the side `is_high`: above it for a high, below for a low.
+fn beyond(price: f64, other: f64, is_high: bool) -> bool {
+    if is_high {
+        price > other
+    } else {
+        price < other
+    }
+}
+
 /// Construct with the conventional default parameters.
 impl Default for ZigZag {
     fn default() -> Self {
@@ -476,8 +640,9 @@ impl Indicator for ZigZag {
 
     crate::studies::inputs::study_inputs!(self;
         deviation_percent: number("Deviation percent", Self::MIN_DEVIATION, Self::MAX_DEVIATION),
-        depth: length("Depth", 1, usize::MAX),
+        depth: length("Pivot legs", 2, usize::MAX),
         mode: choice("Mode", [ZigZagMode::HighLow, ZigZagMode::Close, ZigZagMode::Typical]),
+        projected_pivots: toggle("Calculate projected pivots"),
         extend_to_last_bar: toggle("Extend to last bar"),
         price_labels: toggle("Show price"),
         change_labels: toggle("Show change"),
@@ -502,24 +667,22 @@ impl Indicator for ZigZag {
         if start == 0 {
             self.values = IndicatorValues::missing(data.len());
         } else {
-            let fixed = if start < self.source_len {
+            let confirmed = if start < self.source_len {
                 self.before_last.completed
             } else {
                 self.completed.len()
             };
-            if let (Some(first), Some(last)) =
-                (self.pivots.get(fixed.saturating_sub(1)), self.pivots.last())
-                && first.bar_index < last.bar_index
-            {
+            // The legs after the pivot before the last confirmed one can move, up to the latest
+            // bar, which a projection or an extension may have reached.
+            if let Some(first) = self.pivots.get(confirmed.saturating_sub(2)) {
                 let first = self.finite.partition_point(|&bar| bar < first.bar_index);
-                // Up to the latest bar, which an extension may have reached.
                 for &bar in &self.finite[first..] {
                     self.values.set(bar, IndicatorValue::None);
                 }
             }
             self.values.resize(data.len(), IndicatorValue::None);
         }
-        let fixed = self.update_swings(data, from, None);
+        let fixed = self.update_pivots(data, from);
         for leg in self.pivots[fixed.saturating_sub(1)..].windows(2) {
             let first = self.finite.binary_search(&leg[0].bar_index).unwrap();
             let end = self.finite.binary_search(&leg[1].bar_index).unwrap();
@@ -539,7 +702,8 @@ impl Indicator for ZigZag {
             let first = self.finite.binary_search(&pivot.bar_index).unwrap();
             let end = self.finite.len() - 1;
             let close = data[last].close;
-            for position in first + 1..=end {
+            // From the pivot itself, which has no leg into it when it is the only one.
+            for position in first..=end {
                 let t = (position - first) as f64 / (end - first) as f64;
                 self.values.set(
                     self.finite[position],
@@ -575,10 +739,11 @@ impl Indicator for ZigZag {
         self.label_precision = precision;
     }
 
-    /// The last pivot before the leg that still moves.
+    /// The pivot before the last confirmed one: the last confirmed pivot can still give way to a
+    /// more extreme one of its side, and a projection or an extension may follow it.
     fn provisional_after(&self, line: usize) -> Option<usize> {
-        let before_last = self.pivots.len().checked_sub(2)?;
-        (line == 0).then(|| self.pivots[before_last].bar_index)
+        let confirmed = self.pivots.len() - usize::from(self.projected);
+        (line == 0 && confirmed > 0).then(|| self.pivots[confirmed.saturating_sub(2)].bar_index)
     }
 
     fn values(&self) -> &IndicatorValues {
@@ -630,59 +795,68 @@ mod tests {
     use crate::model::Instrument;
     use crate::studies::test_support::make_range_bar as make_bar;
 
-    /// Pivots of the "rises from the first bar" series: a low of 100 on bar 0, a high of 110 on
-    /// bar 3 and a low of 103 on bar 4, the last. The leg to bar 3 holds volumes 1200.25, 300.25
-    /// and 500.25, 2000.75 in all, the leg to bar 4 holds 750.375, and (103 - 110) / 110 = -6.36%.
-    /// Without a chosen precision or volume decimals the volumes read 2.00K and 750; three volume
-    /// decimals give 2.001K and 750.375, and a chosen precision of 1 gives 2.0K and 750.4, with
-    /// prices such as 110.0, whatever the volume decimals.
+    /// The (high, low) bars of the pivot-legs fixture: at 5% and 4 pivot legs, a high of 110 on
+    /// bar 3 (confirmed by bar 5), a low of 99 on bar 5 (confirmed by bar 7) and a projected high
+    /// of 109 on bar 8, which has one bar after it, beats bars 6 and 7, is not passed by bar 9
+    /// and is 10.10% above 99.
+    const LEGS: [(f64, f64); 10] = [
+        (101.0, 100.0),
+        (103.0, 102.0),
+        (106.0, 105.0),
+        (110.0, 109.0),
+        (104.0, 103.0),
+        (103.0, 99.0),
+        (106.0, 104.0),
+        (108.0, 107.0),
+        (109.0, 106.0),
+        (107.0, 105.0),
+    ];
+
+    /// On the `LEGS` bars the leg to bar 5 holds volumes 1200.25 and 800.5, 2000.75 in all, the
+    /// leg to the projected pivot at bar 8 holds 750.375, (99 - 110) / 110 = -10% and
+    /// (109 - 99) / 99 = 10.10%. Without a chosen precision or volume decimals the volumes read
+    /// 2.00K and 750; three volume decimals give 2.001K and 750.375, and a chosen precision of 1
+    /// gives 2.0K and 750.4, with prices such as 110.0, whatever the volume decimals.
     #[test]
     fn pivots_are_labelled_and_the_last_leg_is_provisional() {
-        let data: Vec<Bar> = [
-            (101.0, 100.0, 100.0),
-            (103.0, 102.0, 1200.25),
-            (106.0, 105.0, 300.25),
-            (110.0, 109.0, 500.25),
-            (104.0, 103.0, 750.375),
-            (105.0, 104.0, 40.0),
-        ]
-        .into_iter()
-        .map(|(high, low, volume)| Bar {
-            volume,
-            ..make_bar(high, low, low)
-        })
-        .collect();
-        let study = || ZigZag::new(5.0, 1);
+        let volumes = [
+            100.0, 100.0, 100.0, 100.0, 1200.25, 800.5, 300.125, 200.125, 250.125, 40.0,
+        ];
+        let mut data: Vec<Bar> = LEGS
+            .iter()
+            .zip(volumes)
+            .map(|(&(high, low), volume)| Bar {
+                volume,
+                ..make_bar(high, low, low)
+            })
+            .collect();
+        let study = || ZigZag::new(5.0, 4);
+        let price_change = &[
+            (3, "110.00"),
+            (5, "99.00 (-11.00)\n2.00K"),
+            (8, "109.00 (+10.00)\n750"),
+        ][..];
         // `None` keeps the labels a new study opens with.
         for (shown, want) in [
-            (
-                None,
-                &[
-                    (0, "100.00"),
-                    (3, "110.00\n+10.00\n2.00K"),
-                    (4, "103.00\n-7.00\n750"),
-                ][..],
-            ),
-            (
-                Some((true, Some(ZigZagChange::Price), true)),
-                &[
-                    (0, "100.00"),
-                    (3, "110.00\n+10.00\n2.00K"),
-                    (4, "103.00\n-7.00\n750"),
-                ][..],
-            ),
+            (None, price_change),
+            (Some((true, Some(ZigZagChange::Price), true)), price_change),
             (
                 Some((true, Some(ZigZagChange::Percent), true)),
                 &[
-                    (0, "100.00"),
-                    (3, "110.00\n+10.00%\n2.00K"),
-                    (4, "103.00\n-6.36%\n750"),
+                    (3, "110.00"),
+                    (5, "99.00 (-10.00%)\n2.00K"),
+                    (8, "109.00 (+10.10%)\n750"),
                 ][..],
             ),
             (
-                Some((false, Some(ZigZagChange::Percent), false)),
-                &[(3, "+10.00%"), (4, "-6.36%")][..],
+                Some((true, None, true)),
+                &[(3, "110.00"), (5, "99.00\n2.00K"), (8, "109.00\n750")][..],
             ),
+            (
+                Some((false, Some(ZigZagChange::Percent), false)),
+                &[(5, "(-10.00%)"), (8, "(+10.10%)")][..],
+            ),
+            (Some((false, None, true)), &[(5, "2.00K"), (8, "750")][..]),
             (Some((false, None, false)), &[][..]),
         ] {
             let mut zigzag = match shown {
@@ -697,10 +871,10 @@ mod tests {
                 .collect();
             assert_eq!(got, want);
             for label in zigzag.labels() {
-                let placement = if label.bar == 3 {
-                    LabelPlacement::Above
-                } else {
+                let placement = if label.bar == 5 {
                     LabelPlacement::Below
+                } else {
+                    LabelPlacement::Above
                 };
                 assert_eq!(label.placement, placement);
             }
@@ -714,19 +888,23 @@ mod tests {
                 "volume decimals",
                 Some(&coin),
                 None,
-                ["100.00", "110.00\n+10.00\n2.001K", "103.00\n-7.00\n750.375"],
+                [
+                    "110.00",
+                    "99.00 (-11.00)\n2.001K",
+                    "109.00 (+10.00)\n750.375",
+                ],
             ),
             (
                 "chosen precision",
                 Some(&coin),
                 Some(1),
-                ["100.0", "110.0\n+10.0\n2.0K", "103.0\n-7.0\n750.4"],
+                ["110.0", "99.0 (-11.0)\n2.0K", "109.0 (+10.0)\n750.4"],
             ),
             (
                 "chosen precision without volume decimals",
                 None,
                 Some(1),
-                ["100.0", "110.0\n+10.0\n2.0K", "103.0\n-7.0\n750.4"],
+                ["110.0", "99.0 (-11.0)\n2.0K", "109.0 (+10.0)\n750.4"],
             ),
         ] {
             let mut zigzag = study();
@@ -751,158 +929,117 @@ mod tests {
             [true, false]
         );
 
+        // From the pivot before the last confirmed one on, the legs can still move: bars 5 and 7
+        // confirm the high at bar 3 and the low at bar 5, the latest bars project a high, and bar
+        // 10 confirms the high at bar 8.
         let mut zigzag = study();
-        zigzag.calculate(&data[..4]);
-        assert_eq!(zigzag.provisional_after(0), Some(0));
-        zigzag.update(&data[..5], 4);
+        zigzag.calculate(&data[..5]);
+        assert_eq!(zigzag.provisional_after(0), None);
+        zigzag.update(&data[..8], 5);
         assert_eq!(zigzag.provisional_after(0), Some(3));
-        zigzag.update(&data, 5);
+        zigzag.update(&data, 8);
         assert_eq!(zigzag.provisional_after(0), Some(3));
+        data.push(make_bar(106.0, 104.0, 104.0));
+        zigzag.update(&data, 10);
+        assert_eq!(zigzag.provisional_after(0), Some(5));
         assert_eq!(zigzag.provisional_after(1), None);
     }
 
-    /// The extension follows every tick without changing pivots or labels. At 5% and depth 1,
-    /// the initial pivots are 100 at bar 0, 110 at bar 3 and 103 at bar 4. A low of 102 at bar 7
-    /// extends the down leg; the high of 108 at bar 9 reverses it by 5.88%.
+    /// The extension follows every tick without changing pivots or labels. At 5% and 4 pivot
+    /// legs without projected pivots, the `LEGS` bars, closing at their lows, keep a high of 110
+    /// at bar 3 and a low of 99 at bar 5 throughout: bar 10's high of 110 keeps bar 8 from being
+    /// confirmed.
     #[test]
     fn the_extension_reaches_the_latest_close_on_every_tick() {
         let nan = f64::NAN;
         let bar = |(high, low, close)| make_bar(high, low, close);
-        let mut data: Vec<Bar> = [
-            (101.0, 100.0, 100.5),
-            (103.0, 102.0, 102.5),
-            (106.0, 105.0, 105.5),
-            (110.0, 109.0, 109.5),
-            (104.0, 103.0, 103.5),
-        ]
-        .into_iter()
-        .map(bar)
-        .collect();
-        let mut on = ZigZag::new(5.0, 1);
-        let mut off = ZigZag::new(5.0, 1).with_extend_to_last_bar(false);
+        let mut data: Vec<Bar> = LEGS
+            .iter()
+            .map(|&(high, low)| bar((high, low, low)))
+            .collect();
+        let mut on = ZigZag::new(5.0, 4).with_projected_pivots(false);
+        let mut off = on.clone().with_extend_to_last_bar(false);
         on.calculate(&data);
         off.calculate(&data);
         // (the bar written at `from`, values with the extension from bar 3 on)
         type Step<'a> = (Option<(usize, (f64, f64, f64))>, &'a [Option<f64>]);
         let steps: &[Step] = &[
-            (None, &[Some(110.0), Some(103.0)]),
             (
-                Some((5, (105.0, 104.0, 104.5))),
-                &[Some(110.0), Some(103.0), Some(104.5)],
-            ),
-            (
-                Some((5, (106.0, 104.5, 105.8))),
-                &[Some(110.0), Some(103.0), Some(105.8)],
-            ),
-            (
-                Some((6, (107.0, 106.0, 106.5))),
-                &[Some(110.0), Some(103.0), Some(104.75), Some(106.5)],
-            ),
-            (
-                Some((7, (nan, nan, nan))),
-                &[Some(110.0), Some(103.0), Some(104.75), Some(106.5), None],
-            ),
-            (
-                Some((7, (102.5, 102.0, 102.2))),
+                None,
                 &[
                     Some(110.0),
-                    Some(108.0),
-                    Some(106.0),
-                    Some(104.0),
+                    Some(104.5),
+                    Some(99.0),
+                    Some(100.5),
                     Some(102.0),
-                ],
-            ),
-            (
-                Some((8, (103.0, 102.5, 102.9))),
-                &[
-                    Some(110.0),
-                    Some(108.0),
-                    Some(106.0),
-                    Some(104.0),
-                    Some(102.0),
-                    Some(102.9),
-                ],
-            ),
-            (
-                Some((9, (108.0, 107.0, 107.5))),
-                &[
-                    Some(110.0),
-                    Some(108.0),
-                    Some(106.0),
-                    Some(104.0),
-                    Some(102.0),
+                    Some(103.5),
                     Some(105.0),
-                    Some(108.0),
                 ],
             ),
             (
-                Some((10, (107.5, 106.0, 106.2))),
+                Some((9, (107.0, 105.0, 106.0))),
                 &[
                     Some(110.0),
-                    Some(108.0),
+                    Some(104.5),
+                    Some(99.0),
+                    Some(100.75),
+                    Some(102.5),
+                    Some(104.25),
                     Some(106.0),
-                    Some(104.0),
-                    Some(102.0),
-                    Some(105.0),
-                    Some(108.0),
-                    Some(106.2),
+                ],
+            ),
+            (
+                Some((10, (nan, nan, nan))),
+                &[
+                    Some(110.0),
+                    Some(104.5),
+                    Some(99.0),
+                    Some(100.75),
+                    Some(102.5),
+                    Some(104.25),
+                    Some(106.0),
+                    None,
                 ],
             ),
             // A finite high/low with no close withdraws the extension on this tick.
             (
-                Some((10, (107.5, 106.0, nan))),
+                Some((10, (110.0, 105.0, nan))),
                 &[
                     Some(110.0),
-                    Some(108.0),
-                    Some(106.0),
-                    Some(104.0),
-                    Some(102.0),
-                    Some(105.0),
-                    Some(108.0),
+                    Some(104.5),
+                    Some(99.0),
+                    None,
+                    None,
+                    None,
+                    None,
                     None,
                 ],
             ),
             (
-                Some((10, (107.5, 106.0, 106.2))),
+                Some((10, (110.0, 105.0, 108.0))),
                 &[
                     Some(110.0),
-                    Some(108.0),
-                    Some(106.0),
-                    Some(104.0),
-                    Some(102.0),
-                    Some(105.0),
-                    Some(108.0),
+                    Some(104.5),
+                    Some(99.0),
+                    Some(100.8),
+                    Some(102.6),
+                    Some(104.4),
                     Some(106.2),
-                ],
-            ),
-            (
-                Some((11, (nan, nan, nan))),
-                &[
-                    Some(110.0),
                     Some(108.0),
-                    Some(106.0),
-                    Some(104.0),
-                    Some(102.0),
-                    Some(105.0),
-                    Some(108.0),
-                    Some(106.2),
-                    None,
                 ],
             ),
             // A non-positive high/low cannot be a pivot, but its finite close ends the extension.
-            // Between 108 and 104 the one finite intermediate bar is 106; whitespace stays empty.
             (
-                Some((12, (0.0, 0.0, 104.0))),
+                Some((11, (0.0, 0.0, 104.0))),
                 &[
                     Some(110.0),
-                    Some(108.0),
-                    Some(106.0),
-                    Some(104.0),
-                    Some(102.0),
-                    Some(105.0),
-                    Some(108.0),
-                    Some(106.0),
-                    None,
+                    Some(104.5),
+                    Some(99.0),
+                    Some(99.0 + 5.0 / 6.0),
+                    Some(99.0 + 10.0 / 6.0),
+                    Some(101.5),
+                    Some(99.0 + 20.0 / 6.0),
+                    Some(99.0 + 25.0 / 6.0),
                     Some(104.0),
                 ],
             ),
@@ -949,193 +1086,298 @@ mod tests {
         }
     }
 
-    /// Expected values from an independent percentage-filter reference
-    /// (Merrill's filtered waves, drawn as straight lines between pivots).
+    /// The default study, at 5% and 10 pivot legs, finds 26, 29 and 27 pivots on three seeded
+    /// random walks of 400 bars, as the usual pivot-legs rule does, and none ends in a projected
+    /// pivot.
+    #[test]
+    fn pivot_legs_find_the_usual_pivots_on_random_walks() {
+        let walk = |mut seed: u64| -> Vec<Bar> {
+            let mut unit = move || {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let mut close = 100.0;
+            (0..400)
+                .map(|_| {
+                    let open = close + (unit() - 0.5) * 0.6;
+                    close = open * (1.0 + (unit() - 0.5) * 0.04);
+                    let high = open.max(close) * (1.0 + unit() * 0.01);
+                    let low = open.min(close) * (1.0 - unit() * 0.01);
+                    make_bar(high, low, close)
+                })
+                .collect()
+        };
+        for (seed, count, first, last) in [
+            (
+                1,
+                26,
+                [
+                    (8, true),
+                    (23, false),
+                    (34, true),
+                    (48, false),
+                    (56, true),
+                    (64, false),
+                ],
+                (394, false),
+            ),
+            (
+                2,
+                29,
+                [
+                    (10, true),
+                    (29, false),
+                    (44, true),
+                    (49, false),
+                    (64, true),
+                    (77, false),
+                ],
+                (382, true),
+            ),
+            (
+                3,
+                27,
+                [
+                    (13, true),
+                    (29, false),
+                    (38, true),
+                    (43, false),
+                    (66, true),
+                    (80, false),
+                ],
+                (390, true),
+            ),
+        ] {
+            let mut zigzag = ZigZag::default();
+            zigzag.calculate(&walk(seed));
+            let pivots: Vec<_> = (zigzag.pivots().iter())
+                .map(|pivot| (pivot.bar_index, pivot.is_high))
+                .collect();
+            assert_eq!(pivots.len(), count, "seed {seed}");
+            assert_eq!(pivots[..6], first, "seed {seed}");
+            assert_eq!(pivots.last(), Some(&last), "seed {seed}");
+        }
+    }
+
+    /// Expected pivots and values worked by hand from the pivot-legs rule and checked against an
+    /// independent model of it.
     #[test]
     fn zigzag_draws_lines_between_pivots() {
-        // (name, study, (high, low) per bar, expected value per bar)
-        type Case<'a> = (&'a str, ZigZag, &'a [(f64, f64)], &'a [Option<f64>]);
+        // (name, study, (high, low) per bar, (bar, is_high) per pivot, expected value per bar)
+        type Case<'a> = (
+            &'a str,
+            ZigZag,
+            &'a [(f64, f64)],
+            &'a [(usize, bool)],
+            &'a [Option<f64>],
+        );
         let nan = f64::NAN;
-        let sine: Vec<(f64, f64)> = (0..20)
-            .map(|i| match i {
-                0 => (nan, nan),
-                _ => {
-                    let c = 100.0 + 5.0 * (0.7 * f64::from(i)).sin();
-                    (c + 1.0, c - 1.0)
-                }
-            })
-            .collect();
+        let without_projection = || ZigZag::new(5.0, 4).with_projected_pivots(false);
+        let alone = || without_projection().with_extend_to_last_bar(false);
+        // A low of 100 at bar 2, then a high at bar 4: 105 is exactly 5% above it, 104.99 just
+        // short of that.
+        let reached = [
+            (103.0, 102.0),
+            (102.0, 101.0),
+            (101.0, 100.0),
+            (103.0, 102.0),
+            (105.0, 104.0),
+            (104.0, 103.0),
+            (103.0, 102.0),
+        ];
+        let mut missed = reached;
+        missed[4] = (104.99, 104.0);
+        // A NaN bar before bar 4 has no value, and a bar touching zero before bar 6 a leg value;
+        // neither is counted in the pivot legs.
+        let mut skipped = LEGS.to_vec();
+        skipped.insert(6, (0.5, 0.0));
+        skipped.insert(4, (nan, nan));
+        let confirmed_only = [
+            None,
+            None,
+            None,
+            Some(110.0),
+            Some(104.5),
+            Some(99.0),
+            Some(100.5),
+            Some(102.0),
+            Some(103.5),
+            Some(105.0),
+        ];
         let cases: &[Case] = &[
+            (
+                "pivot legs",
+                ZigZag::new(5.0, 4),
+                &LEGS,
+                &[(3, true), (5, false), (8, true)],
+                &[
+                    None,
+                    None,
+                    None,
+                    Some(110.0),
+                    Some(104.5),
+                    Some(99.0),
+                    Some(99.0 + 10.0 / 3.0),
+                    Some(99.0 + 20.0 / 3.0),
+                    Some(109.0),
+                    Some(105.0),
+                ],
+            ),
+            (
+                "without projected pivots",
+                without_projection(),
+                &LEGS,
+                &[(3, true), (5, false)],
+                &confirmed_only,
+            ),
+            (
+                // One bar each side would confirm the high at bar 8.
+                "two pivot legs look two bars each side",
+                ZigZag::new(5.0, 2).with_projected_pivots(false),
+                &LEGS,
+                &[(3, true), (5, false)],
+                &confirmed_only,
+            ),
+            (
+                "skipped bars",
+                ZigZag::new(5.0, 4),
+                &skipped,
+                &[(3, true), (6, false), (10, true)],
+                &[
+                    None,
+                    None,
+                    None,
+                    Some(110.0),
+                    None,
+                    Some(104.5),
+                    Some(99.0),
+                    Some(101.5),
+                    Some(104.0),
+                    Some(106.5),
+                    Some(109.0),
+                    Some(105.0),
+                ],
+            ),
             (
                 // Closes are the lows here; the highs must not set the pivots.
                 "close mode",
-                ZigZag::new(5.0, 1).with_mode(ZigZagMode::Close),
-                &[(120.0, 100.0), (130.0, 110.0), (120.0, 100.0)],
-                &[Some(100.0), Some(110.0), Some(100.0)],
+                ZigZag::new(5.0, 4).with_mode(ZigZagMode::Close),
+                &LEGS,
+                &[(3, true), (5, false), (7, true)],
+                &[
+                    None,
+                    None,
+                    None,
+                    Some(109.0),
+                    Some(104.0),
+                    Some(99.0),
+                    Some(103.0),
+                    Some(107.0),
+                    Some(106.0),
+                    Some(105.0),
+                ],
             ),
             (
-                // Warm-up bar, NaN bar inside a leg (no value, the leg is drawn as if it were absent),
-                // bars after the last pivot.
-                "swings",
-                ZigZag::new(5.0, 1),
+                // The low of 105 at bar 4 is 4.55% below the high at bar 2 and not drawn; the
+                // high of 112 at bar 6 then takes that high's place.
+                "same-side pivot replaces the last",
+                alone(),
                 &[
-                    (99.0, 98.5),
+                    (101.0, 100.0),
+                    (102.0, 101.0),
+                    (110.0, 108.0),
+                    (108.0, 106.0),
+                    (107.0, 105.0),
+                    (109.0, 107.0),
+                    (112.0, 110.0),
+                    (109.0, 106.0),
+                    (106.0, 95.0),
+                    (98.0, 96.0),
+                    (99.0, 97.0),
                     (100.0, 98.0),
-                    (99.0, 96.0),
-                    (97.0, 94.0),
-                    (96.0, 93.0),
-                    (nan, nan),
-                    (97.0, 94.0),
-                    (99.0, 95.0),
-                    (101.0, 97.0),
-                    (100.0, 96.0),
-                    (98.0, 95.0),
-                    (97.0, 95.5),
-                    (96.0, 95.2),
                 ],
+                &[(6, true), (8, false)],
                 &[
                     None,
-                    Some(100.0),
-                    Some(97.666_666_666_666_67),
-                    Some(95.333_333_333_333_33),
-                    Some(93.0),
                     None,
-                    Some(93.0 + 8.0 / 3.0),
-                    Some(93.0 + 16.0 / 3.0),
-                    Some(101.0),
-                    Some(98.0),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(112.0),
+                    Some(103.5),
                     Some(95.0),
                     None,
                     None,
-                ],
-            ),
-            (
-                "flat",
-                ZigZag::new(5.0, 1),
-                &[(100.0, 100.0); 6],
-                &[None; 6],
-            ),
-            (
-                // Bar 3 confirms both the fall from 110 and the rise from 90: the earlier
-                // extreme is the first pivot. The fall's low is on bar 1, and bar 3 is 2 bars
-                // after it, so it confirms the rise too: the pivots are at bars 0, 1 and 2.
-                "both reversals at once",
-                ZigZag::new(5.0, 2),
-                &[(110.0, 109.0), (95.0, 90.0), (108.0, 105.0), (106.0, 104.0)],
-                &[Some(110.0), Some(90.0), Some(108.0), None],
-            ),
-            (
-                // The fall from 113 bottoms at 100 on bar 5, which is only 2 bars after the top
-                // and so is confirmed on bar 6: the pivot is bar 5, not bar 6.
-                "swing extreme before the confirming bar",
-                ZigZag::new(5.0, 3),
-                &[
-                    (101.0, 100.0),
-                    (105.0, 104.0),
-                    (108.0, 107.0),
-                    (113.0, 112.0),
-                    (110.0, 104.0),
-                    (103.0, 100.0),
-                    (107.0, 106.0),
-                    (110.0, 109.0),
-                    (114.0, 113.0),
-                    (118.0, 117.0),
-                ],
-                &[
-                    Some(100.0),
-                    Some(313.0 / 3.0),
-                    Some(326.0 / 3.0),
-                    Some(113.0),
-                    Some(106.5),
-                    Some(100.0),
-                    Some(104.5),
-                    Some(109.0),
-                    Some(113.5),
-                    Some(118.0),
-                ],
-            ),
-            (
-                // A deviation of 0 is raised to 0.00001, so the 3% rise from bar 0 confirms its low.
-                "deviation 0",
-                ZigZag::new(0.0, 1),
-                &[
-                    (101.0, 100.0),
-                    (103.0, 102.0),
-                    (106.0, 105.0),
-                    (110.0, 109.0),
-                ],
-                &[
-                    Some(100.0),
-                    Some(103.333_333_333_333_33),
-                    Some(106.666_666_666_666_67),
-                    Some(110.0),
-                ],
-            ),
-            (
-                // The first leg starts at the low of bar 0, not at the first high.
-                "rises from the first bar",
-                ZigZag::new(5.0, 1),
-                &[
-                    (101.0, 100.0),
-                    (103.0, 102.0),
-                    (106.0, 105.0),
-                    (110.0, 109.0),
-                    (104.0, 103.0),
-                    (105.0, 104.0),
-                ],
-                &[
-                    Some(100.0),
-                    Some(103.333_333_333_333_33),
-                    Some(106.666_666_666_666_67),
-                    Some(110.0),
-                    Some(103.0),
                     None,
                 ],
             ),
             (
-                // Bar 2 makes a new high and falls 5% from the previous one: it extends the leg.
-                "outside bar",
-                ZigZag::new(5.0, 1),
+                "deviation reached",
+                alone(),
+                &reached,
+                &[(2, false), (4, true)],
                 &[
-                    (101.0, 100.0),
-                    (110.0, 108.0),
-                    (112.0, 104.0),
-                    (111.0, 109.0),
-                    (118.0, 116.0),
-                ],
-                &[
+                    None,
+                    None,
                     Some(100.0),
-                    Some(104.5),
-                    Some(109.0),
-                    Some(113.5),
-                    Some(118.0),
+                    Some(102.5),
+                    Some(105.0),
+                    None,
+                    None,
                 ],
             ),
             (
-                // The highest high, on bar 0, comes before the low that the first reversal confirms.
-                "high before the low",
-                ZigZag::new(5.0, 1),
-                &[(100.0, 99.0), (96.0, 95.1), (99.9, 99.0)],
-                &[None, Some(95.1), Some(99.9)],
+                "deviation missed",
+                alone(),
+                &missed,
+                &[(2, false)],
+                &[None; 7],
             ),
             (
-                // Bar 2 has a low of 0, so it is skipped and the leg is drawn across it.
-                "touches zero",
-                ZigZag::new(5.0, 1),
-                &[(5.0, 4.0), (3.0, 2.0), (1.0, 0.0), (1.02, 0.5)],
-                &[Some(5.0), Some(3.5), Some(2.0), Some(0.5)],
+                // A deviation of 0 is raised to 0.00001, so the 4.99% rise confirms the high.
+                "deviation 0",
+                ZigZag::new(0.0, 4)
+                    .with_projected_pivots(false)
+                    .with_extend_to_last_bar(false),
+                &missed,
+                &[(2, false), (4, true)],
+                &[
+                    None,
+                    None,
+                    Some(100.0),
+                    Some(102.495),
+                    Some(104.99),
+                    None,
+                    None,
+                ],
             ),
             (
-                // The NaN bar is not in the series: it has no value and is not a bar of `depth`,
-                // so bar 3 is 1 bar after the top and does not confirm a fall.
-                "NaN bar inside a leg",
-                ZigZag::new(5.0, 2),
-                &[(100.0, 99.0), (110.0, 109.0), (nan, nan), (104.0, 103.0)],
-                &[Some(99.0), Some(110.0), None, None],
+                // Bar 2 is both a pivot high and a pivot low 18% below it; it holds the high.
+                "one pivot per bar",
+                alone(),
+                &[
+                    (103.0, 101.0),
+                    (104.0, 102.0),
+                    (110.0, 90.0),
+                    (105.0, 95.0),
+                    (104.0, 96.0),
+                ],
+                &[(2, true)],
+                &[None; 5],
+            ),
+            (
+                "flat",
+                ZigZag::new(5.0, 4),
+                &[(100.0, 100.0); 6],
+                &[],
+                &[None; 6],
             ),
             (
                 "negative prices",
-                ZigZag::new(5.0, 1),
+                ZigZag::new(5.0, 4),
                 &[
                     (-1.0, -2.0),
                     (-3.0, -4.0),
@@ -1144,67 +1386,18 @@ mod tests {
                     (3.0, 2.0),
                     (-4.0, -5.0),
                 ],
+                &[],
                 &[None; 6],
             ),
-            (
-                // High and low 1 above and below 100 + 5 sin(0.7 i), NaN on bar 0.
-                "NaN first bar",
-                ZigZag::new(5.0, 1),
-                &sine,
-                &[
-                    None,
-                    None,
-                    Some(105.9272486499423),
-                    Some(103.5593463073295),
-                    Some(101.19144396471671),
-                    Some(98.82354162210393),
-                    Some(96.45563927949114),
-                    Some(94.08773693687834),
-                    Some(97.05101299500501),
-                    Some(100.01428905313168),
-                    Some(102.97756511125833),
-                    Some(105.940841169385),
-                    Some(103.57349520635668),
-                    Some(101.20614924332837),
-                    Some(98.83880328030004),
-                    Some(96.47145731727173),
-                    Some(94.10411135424341),
-                    Some(97.51869050648995),
-                    Some(100.93326965873648),
-                    Some(104.34784881098301),
-                ],
-            ),
         ];
-
-        for (name, zz, bars, expected) in cases {
+        for (name, zz, bars, pivots, expected) in cases {
             let data: Vec<Bar> = bars.iter().map(|&(h, l)| make_bar(h, l, l)).collect();
-            let mut zz = zz.clone().with_extend_to_last_bar(false);
+            let mut zz = zz.clone();
             zz.calculate(&data);
-            let extremes: &[(usize, bool)] = match *name {
-                "close mode" => &[(0, false), (1, true), (2, false)],
-                "swings" => &[(1, true), (4, false), (8, true), (10, false)],
-                "both reversals at once" => &[(0, true), (1, false), (2, true)],
-                "swing extreme before the confirming bar" => {
-                    &[(0, false), (3, true), (5, false), (9, true)]
-                }
-                "rises from the first bar" => &[(0, false), (3, true), (4, false)],
-                "deviation 0" => &[(0, false), (3, true)],
-                "outside bar" => &[(0, false), (4, true)],
-                "high before the low" => &[(1, false), (2, true)],
-                "touches zero" => &[(0, true), (3, false)],
-                "NaN bar inside a leg" => &[(0, false), (1, true)],
-                "NaN first bar" => &[(2, true), (7, false), (11, true), (16, false), (19, true)],
-                "flat" | "negative prices" => &[],
-                _ => unreachable!("case needs its pivot expectations"),
-            };
-            assert_eq!(zz.pivots().len(), extremes.len(), "{name}");
-            for (pivot, &(bar, high)) in zz.pivots().iter().zip(extremes) {
-                assert_eq!((pivot.bar_index, pivot.is_high), (bar, high), "{name}");
-                assert!(
-                    (pivot.price - expected[bar].unwrap()).abs() < 1e-9,
-                    "{name}"
-                );
-            }
+            let got: Vec<_> = (zz.pivots().iter())
+                .map(|pivot| (pivot.bar_index, pivot.is_high))
+                .collect();
+            assert_eq!(got, *pivots, "{name}");
             let got: Vec<Option<f64>> = zz
                 .values()
                 .to_rows()
@@ -1253,5 +1446,15 @@ mod tests {
                 }
             }
         }
+        // Pivot legs start at 2.
+        let mut zz = ZigZag::default();
+        assert!(matches!(
+            zz.set_input("depth", crate::studies::InputValue::Length(1)),
+            Err(crate::studies::StudyError::InvalidInput { .. })
+        ));
+        assert!(
+            zz.set_input("depth", crate::studies::InputValue::Length(2))
+                .is_ok()
+        );
     }
 }
