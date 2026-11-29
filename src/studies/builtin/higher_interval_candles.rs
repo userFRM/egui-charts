@@ -820,6 +820,22 @@ mod tests {
                 .iter()
                 .any(|i| i.id == "calculation_symbol")
         );
+        // HA uses the official daily prices first: A close = 44/4, open = 19/2;
+        // B close = 40/4, open = (9.5 + 11)/2, reversing both plain daily directions.
+        study
+            .set_input("heikin_ashi", InputValue::Toggle(true))
+            .unwrap();
+        study.update_data(&data, 0, std::slice::from_ref(&source));
+        check(
+            &study,
+            &[
+                (0..2, [9.5, 20.0, 5.0, 11.0]),
+                (2..3, [10.25, 12.0, 8.0, 10.0]),
+            ],
+        );
+        study
+            .set_input("heikin_ashi", InputValue::Toggle(false))
+            .unwrap();
         study
             .set_input("auto_interval", InputValue::Toggle(false))
             .unwrap();
