@@ -13394,7 +13394,7 @@ mod tests {
         assert_eq!(config.indicator_backdrop_opacity, 0.6);
     }
 
-    /// The demo exposes the Columns close switch and Range's independent colours and Thin bars.
+    /// The demo exposes the Columns close switch and Range's colours, Thin bars and Phantom bars.
     #[test]
     fn chart_settings_columns_and_range_rows_reach_the_demo_chart() {
         let ctx = egui::Context::default();
@@ -13416,7 +13416,12 @@ mod tests {
                 labels = show(&mut app, vec![]);
             }
             if kind == ChartType::Range {
-                for label in ["Rising bar colour", "Falling bar colour", "Thin bars"] {
+                for label in [
+                    "Rising bar colour",
+                    "Falling bar colour",
+                    "Thin bars",
+                    "Phantom bars",
+                ] {
                     assert!(
                         labels.iter().any(|(text, _)| text == label),
                         "{label} is offered"
