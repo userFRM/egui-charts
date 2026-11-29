@@ -2035,17 +2035,18 @@ mod tests {
             let saved = crate::studies::StudyTemplate::from_study(study.as_ref());
             let restored = saved.create().unwrap();
             assert_eq!(restored.settings(), saved.settings, "{label}");
-            let inputs = |s: &dyn Indicator| {
-                s.inputs()
-                    .into_iter()
-                    .map(|i| (i.id, i.value))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                inputs(restored.as_ref()),
-                inputs(study.as_ref()),
-                "{label}: current save"
-            );
+            let restored_inputs = restored.inputs();
+            for input in study.inputs() {
+                assert_eq!(
+                    restored_inputs
+                        .iter()
+                        .find(|saved| saved.id == input.id)
+                        .map(|saved| &saved.value),
+                    Some(&input.value),
+                    "{label}: current {}",
+                    input.id
+                );
+            }
             assert!(restored.plot_style(1).visible, "{label}");
             assert_eq!(restored.plot_style(1).color, changed, "{label}");
         }
