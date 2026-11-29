@@ -17,9 +17,10 @@
 //!
 //! Each session can be drawn as a box from its high to its low, labelled below it with its name,
 //! range (in ticks of the symbol's tick size, or high minus low without one) and average price
-//! (the mean of its closes), and crossed by lines at its open, close and average price. An
-//! overnight session is one session across midnight, and one lasting the whole day ends at its
-//! start time. Bars with a price that is not finite do not count.
+//! (the mean of its closes), and crossed by lines at its open and close, dashed by default, and at
+//! its average price, dotted by default. An overnight session is one session across midnight, and
+//! one lasting the whole day ends at its start time. Bars with a price that is not finite do not
+//! count.
 //!
 //! # Example
 //! ```
@@ -40,7 +41,7 @@
 //! ```
 
 use crate::model::local_time;
-use crate::model::{Bar, BarClock, TimezoneId};
+use crate::model::{Bar, BarClock, LineStyle, TimezoneId};
 use crate::studies::inputs::{clock, minutes, upgrade_saved_value};
 use crate::studies::palette;
 use crate::studies::stepper::update_window;
@@ -77,6 +78,10 @@ pub struct TradingSessions {
     open_lines: bool,
     close_lines: bool,
     average_lines: bool,
+    /// Patterns of the session open, close and average lines.
+    open_style: LineStyle,
+    close_style: LineStyle,
+    average_style: LineStyle,
     /// The instrument's decimals and those of the study's presentation settings.
     precision: Option<usize>,
     label_precision: Option<usize>,
@@ -126,6 +131,9 @@ const ZONES: [(&str, i32); 3] = [
     ("America/New_York", -5),
 ];
 
+/// Patterns of the session lines, in input order.
+const LINE_STYLES: [LineStyle; 3] = [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted];
+
 /// The time zone named `name` or, without `timezones`, the offset that stands in for the zone
 /// of a default session, so that a template saved with `timezones` loads without it.
 fn zone(name: &str) -> Option<TimezoneId> {
@@ -164,6 +172,9 @@ impl TradingSessions {
             open_lines: false,
             close_lines: false,
             average_lines: false,
+            open_style: LineStyle::Dashed,
+            close_style: LineStyle::Dashed,
+            average_style: LineStyle::Dotted,
             precision: None,
             label_precision: None,
             tick: None,
@@ -221,8 +232,8 @@ impl TradingSessions {
         self
     }
 
-    /// Which lines cross each session: at its open, its close and its average price. Off by
-    /// default.
+    /// Which lines cross each session: at its open, its close and its average price, dashed,
+    /// dashed and dotted unless their style inputs choose another pattern. Off by default.
     pub fn with_lines(mut self, opens: bool, closes: bool, averages: bool) -> Self {
         self.open_lines = opens;
         self.close_lines = closes;
@@ -324,10 +335,11 @@ impl TradingSessions {
             });
         }
         if self.open_lines {
-            self.study_zones.push(line(session.open, plot));
+            self.study_zones.push(line(session.open, 9 + session.slot));
         }
         if self.close_lines {
-            self.study_zones.push(line(session.close, plot));
+            self.study_zones
+                .push(line(session.close, 12 + session.slot));
         }
         if self.average_lines {
             self.study_zones
@@ -492,11 +504,12 @@ impl Indicator for TradingSessions {
     /// that [`TimezoneId::named`] reads, or none to follow the instrument's exchange time zone
     /// (UTC without one). A start or end set as a count of minutes after midnight and a zone set
     /// as text, as studies saved them before, are accepted too. The toggles after them apply to
-    /// every session; its average price is the mean of its closes.
+    /// every session; its average price is the mean of its closes. The line styles, in the Style
+    /// tab, set the pattern of every session's open, close and average lines.
     fn inputs(&self) -> Vec<crate::studies::StudyInput> {
         use crate::studies::{InputKind, InputValue, StudyInput};
         let defaults = Self::default();
-        let mut inputs = Vec::with_capacity(22);
+        let mut inputs = Vec::with_capacity(25);
         for (slot, (lower, upper)) in SLOTS.into_iter().enumerate() {
             let input = |field: &str, label: String, value, default, kind| {
                 StudyInput::new(format!("{field} [{slot}]"), label, value, kind)
@@ -588,6 +601,40 @@ impl Indicator for TradingSessions {
                     .with_default(InputValue::Toggle(default)),
             );
         }
+        let choice = |style: LineStyle| {
+            InputValue::Choice(LINE_STYLES.iter().position(|s| *s == style).unwrap_or(0))
+        };
+        for (id, label, parent, style, default) in [
+            (
+                "open_line_style",
+                "Session open line style",
+                "open_lines",
+                self.open_style,
+                defaults.open_style,
+            ),
+            (
+                "close_line_style",
+                "Session close line style",
+                "close_lines",
+                self.close_style,
+                defaults.close_style,
+            ),
+            (
+                "average_line_style",
+                "Session average line style",
+                "average_lines",
+                self.average_style,
+                defaults.average_style,
+            ),
+        ] {
+            let styles = vec!["Solid".into(), "Dashed".into(), "Dotted".into()];
+            inputs.push(
+                StudyInput::new(id, label, choice(style), InputKind::Choice(styles))
+                    .with_default(choice(default))
+                    .shown_when(parent, [1])
+                    .in_style_tab(),
+            );
+        }
         inputs
     }
 
@@ -605,6 +652,17 @@ impl Indicator for TradingSessions {
         let value = upgrade_saved_value(&schema.kind, value);
         if !schema.accepts(&value) {
             return Err(crate::studies::StudyError::invalid_input(id));
+        }
+        let style = match id {
+            "open_line_style" => Some(&mut self.open_style),
+            "close_line_style" => Some(&mut self.close_style),
+            "average_line_style" => Some(&mut self.average_style),
+            _ => None,
+        };
+        if let (Some(style), InputValue::Choice(choice)) = (style, &value) {
+            // Read when drawing; nothing to calculate.
+            *style = LINE_STYLES[*choice];
+            return Ok(());
         }
         let option = match id {
             "boxes" => Some(&mut self.boxes),
@@ -660,14 +718,20 @@ impl Indicator for TradingSessions {
         "Trading Sessions - Background highlight of the Tokyo, London and New York sessions"
     }
 
-    /// Boxes and session lines use plots 3 to 8, past the three outputs and in their colours at
-    /// full opacity: the highlight's tint would leave a box edge at 15% and its fill near 2%.
+    /// Session boxes use plots 3 to 5, average lines 6 to 8, open lines 9 to 11 and close lines 12
+    /// to 14, past the three outputs and in their colours at full opacity: the highlight's tint
+    /// would leave a box edge at 15% and its fill near 2%.
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
-        if (3..9).contains(&line) {
+        if (3..15).contains(&line) {
             return crate::studies::PlotStyle {
                 color: self.colors[line % 3].to_opaque(),
-                width: if line < 6 { 1.0 } else { 2.0 },
-                pattern: crate::model::LineStyle::Solid,
+                width: if (6..9).contains(&line) { 2.0 } else { 1.0 },
+                pattern: match line / 3 {
+                    2 => self.average_style,
+                    3 => self.open_style,
+                    4 => self.close_style,
+                    _ => LineStyle::Solid,
+                },
                 plot_type: crate::studies::PlotType::Line,
                 visible: true,
             };
@@ -675,7 +739,7 @@ impl Indicator for TradingSessions {
         crate::studies::PlotStyle {
             color: self.colors.get(line).copied().unwrap_or(Color32::WHITE),
             width: 1.0,
-            pattern: crate::model::LineStyle::Solid,
+            pattern: LineStyle::Solid,
             plot_type: crate::studies::PlotType::BackgroundColor,
             visible: true,
         }
@@ -968,8 +1032,8 @@ mod tests {
     fn a_session_draws_its_box_labels_and_lines_each_with_its_own_toggle() {
         let average = 32.5 / 3.0;
         let square = (1..4, 13.0, 8.5, 3);
-        let open = (1..4, 10.0, 10.0, 3);
-        let close = (1..4, 9.0, 9.0, 3);
+        let open = (1..4, 10.0, 10.0, 9);
+        let close = (1..4, 9.0, 9.0, 12);
         let mean = (1..4, average, average, 6);
         let all = || {
             study("Test", 9, 12)
@@ -1114,8 +1178,35 @@ mod tests {
         let mut settings = study.settings();
         settings.plots[0].visible = false;
         study.apply_settings(&[], settings).unwrap();
-        let visible: Vec<_> = (3..9).map(|line| study.plot_style(line).visible).collect();
-        assert_eq!(visible, [false, true, true, false, true, true]);
+        let visible: Vec<_> = (3..15).map(|line| study.plot_style(line).visible).collect();
+        assert_eq!(visible, [[false, true, true]; 4].concat());
+    }
+
+    /// Every session's open and close lines are dashed and its average line dotted until their
+    /// style inputs choose another pattern, at the widths and in the colour of the session.
+    #[test]
+    fn session_lines_take_their_style_inputs() {
+        use crate::model::LineStyle::{Dashed, Dotted, Solid};
+        use crate::studies::InputValue;
+        // The box, average, open and close plots of the first two sessions.
+        let patterns = |sessions: &TradingSessions| {
+            let plots = [[3, 6, 9, 12], [4, 7, 10, 13]];
+            plots.map(|plots| plots.map(|line| sessions.plot_style(line).pattern))
+        };
+        let mut sessions = TradingSessions::new();
+        assert_eq!(patterns(&sessions), [[Solid, Dotted, Dashed, Dashed]; 2]);
+        for (id, choice, expected) in [
+            ("open_line_style", 0, [Solid, Dotted, Solid, Dashed]),
+            ("close_line_style", 2, [Solid, Dotted, Solid, Dotted]),
+            ("average_line_style", 1, [Solid, Dashed, Solid, Dotted]),
+        ] {
+            sessions.set_input(id, InputValue::Choice(choice)).unwrap();
+            assert_eq!(patterns(&sessions), [expected; 2], "{id}");
+        }
+        let widths = [3, 6, 9, 12].map(|line| sessions.plot_style(line).width);
+        assert_eq!(widths, [1.0, 2.0, 1.0, 1.0]);
+        let color = sessions.colors()[0].to_opaque();
+        assert_eq!(sessions.plot_style(12).color, color);
     }
 
     /// Hourly bars from 08:00 on the 15th to 10:00 on the 16th, sessions 08:00 to 16:00 and 14:00
