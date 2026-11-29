@@ -1473,7 +1473,7 @@ pub struct RangeSettings {
     pub percent_change: bool,
     /// Price change in instrument pips, or ticks when pips are not defined.
     pub pip_change: bool,
-    /// Number of bars between the anchors.
+    /// Number of bars between the anchors. A price range shows no span readouts.
     pub bar_count: bool,
     /// Time between the anchors, on a time axis.
     pub elapsed_time: bool,
@@ -1482,17 +1482,19 @@ pub struct RangeSettings {
     /// Colour of the readouts, whose alpha is their opacity; `None` takes the theme's axis text
     /// colour.
     pub text_color: Option<[u8; 4]>,
-    /// Size of the readouts, in points.
+    /// Size of the readouts, in points. A price range uses
+    /// [`Drawing::font_size`](crate::drawings::Drawing::font_size) for both its readouts and text.
     pub font_size: f32,
     /// Whether the readouts sit on a card.
     pub background: bool,
     /// Colour of the card, whose alpha is its opacity; `None` takes the theme's tooltip colour.
     pub background_color: Option<[u8; 4]>,
     /// Colour of the card's shadow, whose alpha is its opacity. Missing saved fields are
-    /// transparent; new range cards start with black at 20% opacity.
+    /// transparent, as on new price ranges. New date ranges and date and price ranges start
+    /// with black at 20% opacity.
     pub shadow_color: [u8; 4],
-    /// Whether the box edges are drawn: at the measured times and, on a date and price range,
-    /// at the measured prices.
+    /// Whether the box edges are drawn: at the measured times on a date range, at the measured
+    /// prices on a price range, and at both on a date and price range.
     pub border: bool,
     /// Colour of the box edges; `None` takes the drawing colour.
     pub border_color: Option<[u8; 4]>,

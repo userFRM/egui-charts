@@ -15410,6 +15410,21 @@ mod tests {
             app.drawing_props.close();
             frame(&mut app, &ctx, vec![]);
         }
+        // The price range exposes its readout styling and editable text in the same dialog.
+        {
+            app.chart.drawings_mut().drawings[0].tool_type = Tool::PriceRange;
+            app.open_drawing_props_for(7);
+            frame(&mut app, &ctx, vec![]);
+            let texts = frame(&mut app, &ctx, vec![]);
+            for label in ["Label background", "Price range", "Text"] {
+                assert!(
+                    texts.iter().any(|(text, _)| text == label),
+                    "Price range: {label}"
+                );
+            }
+            app.drawing_props.close();
+            frame(&mut app, &ctx, vec![]);
+        }
         app.chart.drawings_mut().drawings[0].tool_type = Tool::TrendLine;
         app.open_drawing_props_for(7);
         app.drawing_props.active_tab = PropertiesTab::Coordinates;

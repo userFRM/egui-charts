@@ -588,7 +588,9 @@ impl StyleTab {
             if let Some(template) = &mut props.tool_settings
                 && matches!(
                     template.settings.tool_type,
-                    DrawingToolType::DateRange | DrawingToolType::DateAndPriceRange
+                    DrawingToolType::PriceRange
+                        | DrawingToolType::DateRange
+                        | DrawingToolType::DateAndPriceRange
                 )
             {
                 range_rows(
@@ -782,9 +784,9 @@ fn badge_rows(ui: &mut Ui, props: &mut DrawingProps, pickers: &mut [ColorPickerS
     ui.end_row();
 }
 
-/// Rows for a range's border, readout label and card, and individual readouts, with its edge
-/// extensions while the border is shown. Palette colours keep the current opacity; the custom
-/// editor sets it.
+/// Border, readout and card settings for all three ranges. Date ranges offer their time edge
+/// extensions with the border; a price range shares its text size from the Text tab.
+/// Palette colours retain their opacity; the custom editor sets it.
 fn range_rows(
     ui: &mut Ui,
     tool: DrawingToolType,
@@ -836,7 +838,7 @@ fn range_rows(
         ui.end_row();
     }
     // The switches extend the border's edges, so they show with it.
-    if settings.border {
+    if settings.border && tool != DrawingToolType::PriceRange {
         ui.label(l10n::text(ui.ctx(), "Extend"));
         ui.horizontal(|ui| {
             let gap = ui.active_theme().spacing.xxl - ui.spacing().item_spacing.x;
@@ -861,12 +863,14 @@ fn range_rows(
             settings.text_color =
                 Some(keep_opacity(picked, shown, text_picker.custom_mode).to_srgba_unmultiplied());
         }
-        ui.combo_select(
-            "range_label_font_size",
-            &mut settings.font_size,
-            super::text::FONT_SIZES.iter().copied(),
-            |v| format!("{}px", *v as i32),
-        );
+        if tool != DrawingToolType::PriceRange {
+            ui.combo_select(
+                "range_label_font_size",
+                &mut settings.font_size,
+                super::text::FONT_SIZES.iter().copied(),
+                |v| format!("{}px", *v as i32),
+            );
+        }
     });
     ui.end_row();
     let label = ui.label(l10n::text(ui.ctx(), "Label background"));
@@ -896,6 +900,11 @@ fn range_rows(
             keep_opacity(picked, shown, shadow_picker.custom_mode).to_srgba_unmultiplied();
     }
     ui.end_row();
+    let (skip, count) = match tool {
+        DrawingToolType::DateRange => (3, 3),
+        DrawingToolType::PriceRange => (0, 3),
+        _ => (0, 6),
+    };
     for (label, value) in [
         ("Price range", &mut settings.price_change),
         ("Percent change", &mut settings.percent_change),
@@ -905,11 +914,9 @@ fn range_rows(
         ("Volume", &mut settings.volume),
     ]
     .into_iter()
-    .skip(if tool == DrawingToolType::DateRange {
-        3
-    } else {
-        0
-    }) {
+    .skip(skip)
+    .take(count)
+    {
         ui.label(l10n::text(ui.ctx(), label));
         ui.checkbox(value, l10n::text(ui.ctx(), "Show"))
             .accessible_name(l10n::text(ui.ctx(), label));
@@ -1986,13 +1993,39 @@ mod tests {
                 ][..],
                 &[][..],
             ),
+            (
+                DrawingToolType::PriceRange,
+                &[
+                    "Border",
+                    "Border width",
+                    "Border style",
+                    "Label",
+                    "Label background",
+                    "Label shadow",
+                    "Price range",
+                    "Percent change",
+                    "Change in pips or ticks",
+                    "Left",
+                    "Right",
+                ][..],
+                &[
+                    "Top",
+                    "Bottom",
+                    "Bar range",
+                    "Date and time range",
+                    "Volume",
+                    "12px",
+                ][..],
+            ),
         ] {
             let ctx = Context::default();
             ctx.global_style_mut(|style| style.animation_time = 0.0);
             let mut drawing = Drawing::new(0, tool);
             let range = matches!(
                 tool,
-                DrawingToolType::DateRange | DrawingToolType::DateAndPriceRange
+                DrawingToolType::PriceRange
+                    | DrawingToolType::DateRange
+                    | DrawingToolType::DateAndPriceRange
             );
             if range {
                 drawing.range_settings.border = false;
@@ -2033,7 +2066,12 @@ mod tests {
             if range {
                 frame(vec![]);
                 let shapes = frame(vec![]);
-                for row in ["Left", "Right", "Top", "Bottom", "Border width"] {
+                let hidden: &[&str] = if tool == DrawingToolType::PriceRange {
+                    &["Top", "Bottom", "Border width"]
+                } else {
+                    &["Left", "Right", "Top", "Bottom", "Border width"]
+                };
+                for &row in hidden {
                     assert!(
                         !shapes.iter().any(|shape| matches!(
                             shape,
@@ -2077,7 +2115,7 @@ mod tests {
                 })
                 .expect("the palette shows the swatch");
             frame(click(well));
-            if range {
+            if range && tool != DrawingToolType::PriceRange {
                 // Close the palette before clicking the extension row beneath it.
                 frame(click(Pos2::new(1300.0, 850.0)));
                 let shapes = frame(vec![]);
@@ -2093,7 +2131,7 @@ mod tests {
                 frame(click(top));
             }
             let settings = &props.tool_settings.as_ref().unwrap().settings;
-            if range {
+            if range && tool != DrawingToolType::PriceRange {
                 assert!(
                     settings.range_settings.extend_top,
                     "{tool:?} extends at the top"

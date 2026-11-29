@@ -1136,6 +1136,7 @@ mod tests {
             (Tool::TextLabel, true, true, true),
             (Tool::DateRange, true, true, false),
             (Tool::DateAndPriceRange, true, true, false),
+            (Tool::PriceRange, true, true, false),
             (Tool::XABCDPattern, false, true, false),
         ] {
             let mut drawing = Drawing::new(7, tool);
