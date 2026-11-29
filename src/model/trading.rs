@@ -528,7 +528,8 @@ impl Execution {
         }
     }
 
-    /// Identifies this fill across live reports and history pages.
+    /// Identifies this fill across live reports and history pages. Corrections must still have
+    /// positive quantity: a zero-quantity report is ignored and cannot bust (remove) a fill.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self

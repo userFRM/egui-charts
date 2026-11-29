@@ -35,6 +35,8 @@ pub(super) struct Fills {
     pub(super) executions: Vec<Execution>,
     /// Length of the prefix inserted by pages. Identified fills can be corrected in place there.
     paged: usize,
+    /// The first live execution's originally reported time, used to request older history.
+    stream_start: Option<DateTime<Utc>>,
     working: HashSet<OrderId>,
     filled: HashMap<OrderId, f64>,
     /// Latest fill for each symbol, independent of execution-history eviction.
@@ -60,6 +62,7 @@ impl Fills {
     }
 
     pub(super) fn execution(&mut self, fill: &Execution) {
+        self.stream_start.get_or_insert(fill.time);
         let (repeated, dropped) = if let Some(id) = &fill.id {
             if let Some(at) = self
                 .executions
@@ -179,7 +182,7 @@ fn fill_symbol<'a>(
         .or(fill.symbol.as_deref())
 }
 
-/// A live fill follows existing rows at the same time; an older history page precedes them.
+/// Replaces the cached price on a time tie only when `after_ties` puts this report last.
 fn remember(
     latest: &mut HashMap<String, Execution>,
     symbol: &str,
@@ -777,6 +780,36 @@ mod tests {
             })
             .collect();
         assert_eq!(rows, [(41.25, 1.0), (41.0, 1.0), (41.25, 3.0)]);
+    }
+
+    #[test]
+    fn a_zero_quantity_live_correction_does_not_bust_a_fill() {
+        let mut fill = Execution::new(
+            OrderId::new("order"),
+            DateTime::from_timestamp(1_704_067_200, 0).unwrap(),
+            OrderSide::Buy,
+            45.0,
+            2.0,
+        )
+        .with_id("fill");
+        fill.symbol = Some("SYM".into());
+        let mut trading = Trading::default();
+        trading.set_service(Arc::new(Recorder {
+            state: vec![AccountEvent::Execution(fill.clone())],
+            ..Recorder::default()
+        }));
+        let ctx = egui::Context::default();
+        let mut toasts = Toasts::new();
+        trading.poll(&ctx, &mut toasts);
+        let mut zero = fill.clone();
+        zero.quantity = 0.0;
+        zero.price = 41.0;
+        trading.apply(&ctx, AccountEvent::Execution(zero), &mut toasts);
+
+        let fills = &trading.account_panel.fills;
+        assert_eq!(fills.executions.as_slice(), std::slice::from_ref(&fill));
+        assert_eq!(fills.filled_quantity(&fill.order), 2.0);
+        assert_eq!(fills.price("SYM"), Some(45.0));
     }
 
     #[test]

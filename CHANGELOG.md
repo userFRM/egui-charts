@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
-- Brokers can use `Execution::with_id` to correct a retained fill without adding a second row to account history or its CSV export. Fills without IDs still append. ([#4575](https://github.com/userFRM/egui-charts/issues/4575))
+- Brokers can use `Execution::with_id` to correct a retained fill without adding a second row to account history or its CSV export. Correcting the execution time does not skip unloaded history. Zero quantity cannot bust a fill. Fills without IDs still append and keep their last-price behavior on timestamp ties. ([#4575](https://github.com/userFRM/egui-charts/issues/4575))
 
 - Brokers can set `Capabilities::read_only` to keep a connected account's orders, positions and history visible without allowing order actions. Accounts that do not opt in can still cancel working orders even if they accept no new orders. ([#4553](https://github.com/userFRM/egui-charts/issues/4553))
 

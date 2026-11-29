@@ -17,7 +17,7 @@ const HISTORY_PAGE: u32 = 100;
 /// stream started.
 #[derive(Debug, Default)]
 pub(super) enum Paging {
-    /// No page asked for yet: the first request ends just after the oldest entry listed.
+    /// No page asked for yet: the first request overlaps the start of the stream.
     #[default]
     Idle,
     /// The request under this key waits for its answer.
@@ -133,11 +133,11 @@ impl AccountPanel {
         }
     }
 
-    /// The time of the oldest entry listed of `kind`; for orders and closed positions, the close.
+    /// The boundary for the first page. A corrected execution time is not new stream coverage.
     fn oldest(&self, kind: HistoryKind) -> Option<DateTime<Utc>> {
         match kind {
             HistoryKind::Orders => self.history.first().and_then(|order| order.closed),
-            HistoryKind::Executions => self.fills.executions.first().map(|fill| fill.time),
+            HistoryKind::Executions => self.fills.stream_start,
             HistoryKind::ClosedPositions => self.closed.first().map(|closed| closed.closed),
             HistoryKind::Balance => self.balance.first().map(|change| change.time),
             HistoryKind::Journal => self.journal.first().map(|entry| entry.time),
@@ -187,10 +187,14 @@ impl AccountPanel {
                 let mut older = unlisted(page, &fills.executions, fills.paged, |fill| {
                     fill.id.as_deref()
                 });
-                for fill in older.iter().rev() {
+                // Anonymous fills keep arrival order on a price tie, including within the
+                // page. Identified page fills cannot displace an equally recent live fill.
+                let anonymous = older.iter().filter(|fill| fill.id.is_none());
+                let identified = older.iter().rev().filter(|fill| fill.id.is_some());
+                for fill in anonymous.chain(identified) {
                     *fills.filled.entry(fill.order.clone()).or_default() += fill.quantity;
                     if let Some(symbol) = super::fill_symbol(&fills.orders, fill) {
-                        super::remember(&mut fills.latest, symbol, fill, false);
+                        super::remember(&mut fills.latest, symbol, fill, fill.id.is_none());
                     }
                 }
                 fills.paged += older.len();
@@ -398,6 +402,46 @@ mod tests {
             assert_eq!(panel.fills.filled_quantity(&order), 4.0);
             assert_eq!(panel.fills.price("SYM"), Some(41.25));
         }
+    }
+
+    #[test]
+    fn anonymous_page_fills_keep_the_last_reported_price_at_a_tied_time() {
+        let mut panel = AccountPanel::default();
+        let fill = |price| {
+            let mut fill = Execution::new(OrderId::new("order"), at(0), OrderSide::Buy, price, 1.0);
+            fill.symbol = Some("SYM".into());
+            AccountEvent::Execution(fill)
+        };
+        panel.record(&fill(45.0));
+        let kind = HistoryKind::Executions;
+        panel.ask(kind, 1).unwrap();
+        panel.page(kind, vec![fill(42.0), fill(41.0)], None);
+        assert_eq!(panel.fills.price("SYM"), Some(41.0));
+        assert_eq!(panel.fills.filled_quantity(&OrderId::new("order")), 3.0);
+    }
+
+    #[test]
+    fn moving_a_fill_before_the_stream_start_does_not_skip_unloaded_history() {
+        let mut panel = AccountPanel::default();
+        let order = OrderId::new("order");
+        let fill = |id, seconds| {
+            Execution::new(order.clone(), at(seconds), OrderSide::Buy, 41.0, 1.0).with_id(id)
+        };
+        for report in [fill("a", 20), fill("b", 30), fill("a", 0)] {
+            panel.record(&AccountEvent::Execution(report));
+        }
+        let kind = HistoryKind::Executions;
+        let request = panel.ask(kind, 1).unwrap();
+        let missing = fill("c", 10);
+        let page = [fill("a", 0), missing.clone(), fill("b", 30)]
+            .into_iter()
+            .filter(|fill| request.to.is_none_or(|end| fill.time < end))
+            .map(AccountEvent::Execution)
+            .collect();
+        panel.page(kind, page, None);
+        assert_eq!(request.to, Some(at(21)));
+        assert!(panel.fills.executions.contains(&missing));
+        assert_eq!(panel.fills.filled_quantity(&order), 3.0);
     }
 
     /// Orders are matched by id and other entries one to one by value, so each entry is listed
