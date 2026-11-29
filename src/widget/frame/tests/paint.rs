@@ -763,6 +763,423 @@ fn main_series_legend_actions_preserve_studies_and_comparisons() {
     assert!(chart.series_scale(other).is_some());
 }
 
+/// New charts omit legend volume; saved choices and omissions keep their former display.
+#[test]
+fn new_charts_hide_the_legend_volume_and_saved_settings_keep_it() {
+    use crate::widget::settings::ChartSettingsState;
+    assert!(!ChartSettingsState::default().status_line.show_volume);
+    let ctx = egui::Context::default();
+    let mut chart = chart(&[100.0], &[110.0]);
+    let volume_shown = |painted: &[Shape], right: f32| {
+        painted.iter().any(|shape| matches!(shape, Shape::Text(text)
+            if text.pos.x < right && (text.galley.text() == "Vol" || text.galley.text().starts_with("Vol "))))
+    };
+    frame(&ctx, &mut chart, 0.0, vec![]);
+    let painted = shapes(&ctx, &mut chart, 0.1, vec![]);
+    assert!(!volume_shown(
+        &painted,
+        chart.last_rendered_price_rect.right()
+    ));
+    let settings = ChartSettingsState::from_chart(&chart);
+    assert!(!settings.status_line.show_volume);
+    for (status_line, expected) in [
+        (r#"{"show_volume":true}"#, true),
+        (r#"{"show_volume":false}"#, false),
+        (r#"{}"#, true),
+    ] {
+        let status_line: serde_json::Value = serde_json::from_str(status_line).unwrap();
+        let mut saved = serde_json::to_value(&settings).unwrap();
+        saved["status_line"] = status_line.clone();
+        let restored: ChartSettingsState = serde_json::from_value(saved).unwrap();
+        // Templates store ChartSettingsState; saving again must retain the restored choice.
+        let restored: ChartSettingsState =
+            serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+        restored.apply_to_chart(&mut chart).unwrap();
+        frame(&ctx, &mut chart, 0.2, vec![]);
+        let painted = shapes(&ctx, &mut chart, 0.3, vec![]);
+        assert_eq!(
+            volume_shown(&painted, chart.last_rendered_price_rect.right()),
+            expected,
+            "saved status line: {status_line}"
+        );
+        #[cfg(feature = "ui")]
+        {
+            let mut saved = serde_json::to_value(chart.snapshot().unwrap()).unwrap();
+            saved["config"] = serde_json::Value::Null;
+            saved["settings"]["status_line"] = status_line.clone();
+            let mut restored = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+            restored
+                .restore(&serde_json::from_value(saved).unwrap())
+                .unwrap();
+            frame(&ctx, &mut restored, 0.4, vec![]);
+            let painted = shapes(&ctx, &mut restored, 0.5, vec![]);
+            assert_eq!(
+                volume_shown(&painted, restored.last_rendered_price_rect.right()),
+                expected,
+                "legacy layout status line: {status_line}"
+            );
+        }
+    }
+}
+
+/// The Background switch reaches both legend sites and retains the saved opacity.
+#[cfg(feature = "studies")]
+#[test]
+fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
+    use crate::config::ChartConfig;
+    use crate::widget::settings::ChartSettingsState;
+    let ctx = egui::Context::default();
+    let mut chart = chart(&[100.0], &[110.0]);
+    chart.config_mut().show_volume = false;
+    chart.add_indicator(Box::new(crate::studies::SMA::new(1)));
+    chart.add_indicator(Box::new(crate::studies::RSI::new(2)));
+    let row = chart.config().background_color.gamma_multiply(0.6);
+    assert_eq!(row.a(), 153);
+    let backed = |painted: &[Shape], label: &str| {
+        let bounds = painted
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Text(text) if text.galley.text().starts_with(label) => {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("study legend text");
+        painted.iter().any(|shape| {
+            matches!(shape, Shape::Rect(rect)
+            if rect.fill == row && rect.rect.contains_rect(bounds))
+        })
+    };
+    frame(&ctx, &mut chart, 0.0, vec![]);
+    let painted = shapes(&ctx, &mut chart, 0.1, vec![]);
+    assert!(backed(&painted, "SMA") && backed(&painted, "RSI"));
+    let mut settings = ChartSettingsState::from_chart(&chart);
+    assert!(settings.status_line.show_indicator_background);
+    settings.status_line.show_indicator_background = false;
+    settings.apply_to_chart(&mut chart).unwrap();
+    frame(&ctx, &mut chart, 0.2, vec![]);
+    let painted = shapes(&ctx, &mut chart, 0.3, vec![]);
+    assert!(!backed(&painted, "SMA") && !backed(&painted, "RSI"));
+    assert!(
+        !painted
+            .iter()
+            .any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == row))
+    );
+    assert_eq!(
+        ChartSettingsState::from_chart(&chart).status_line,
+        settings.status_line
+    );
+    assert_eq!(settings.status_line.indicator_background_opacity, 60);
+    assert_eq!(chart.config().indicator_backdrop_opacity, 0.6);
+    // Chart settings templates store this same settings type.
+    let saved = serde_json::to_string(&settings).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ChartSettingsState>(&saved).unwrap(),
+        settings
+    );
+    #[cfg(feature = "ui")]
+    {
+        let saved = serde_json::to_string(&chart.snapshot().unwrap()).unwrap();
+        let mut restored = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        restored
+            .restore(&serde_json::from_str(&saved).unwrap())
+            .unwrap();
+        assert_eq!(
+            ChartSettingsState::from_chart(&restored).status_line,
+            settings.status_line
+        );
+    }
+    let mut saved = serde_json::to_value(&settings).unwrap();
+    saved["status_line"]
+        .as_object_mut()
+        .unwrap()
+        .remove("show_indicator_background");
+    assert!(
+        serde_json::from_value::<ChartSettingsState>(saved)
+            .unwrap()
+            .status_line
+            .show_indicator_background
+    );
+    let mut saved = serde_json::to_value(chart.config()).unwrap();
+    saved
+        .as_object_mut()
+        .unwrap()
+        .remove("show_indicator_backdrop");
+    assert!(
+        serde_json::from_value::<ChartConfig>(saved)
+            .unwrap()
+            .show_indicator_backdrop
+    );
+    settings.status_line.show_indicator_background = true;
+    settings.apply_to_chart(&mut chart).unwrap();
+    frame(&ctx, &mut chart, 0.4, vec![]);
+    let painted = shapes(&ctx, &mut chart, 0.5, vec![]);
+    assert!(backed(&painted, "SMA") && backed(&painted, "RSI"));
+}
+
+/// Narrow charts read the close against its previous trading session, with OHLC available.
+#[test]
+fn compact_legend_shows_the_close_and_day_change_unless_turned_off() {
+    use crate::model::{Bar, BarData, Instrument, Timeframe, TimezoneId};
+    use crate::widget::Chart;
+    let bars = [
+        ("2026-01-05T10:00:00Z", [100.0, 101.0, 99.0, 100.5]),
+        ("2026-01-05T11:00:00Z", [100.5, 101.5, 100.0, 101.0]),
+        ("2026-01-05T12:00:00Z", [101.0, 101.0, 99.5, 100.0]),
+        ("2026-01-06T10:00:00Z", [100.0, 102.0, 100.0, 102.0]),
+        ("2026-01-06T11:00:00Z", [102.0, 102.5, 101.5, 102.5]),
+        ("2026-01-06T12:00:00Z", [102.5, 103.5, 102.0, 103.0]),
+    ]
+    .into_iter()
+    .map(|(time, [open, high, low, close])| {
+        Bar::new(time.parse().unwrap(), open, high, low, close, 1.0)
+    })
+    .collect();
+    let mut chart = Chart::new(BarData::from_bars(bars));
+    chart.set_timeframe(Timeframe::Hour1);
+    chart.config_mut().show_volume = false;
+    chart.set_instrument(Some(
+        Instrument::new("ABC").with_time_zone(TimezoneId::named("UTC").unwrap()),
+    ));
+    let ctx = egui::Context::default();
+    let read = |chart: &mut Chart, width: f32| {
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 400.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| chart.show(ui));
+                },
+            );
+            fn read_text(shape: &Shape, right: f32, texts: &mut Vec<String>) {
+                match shape {
+                    Shape::Vec(shapes) => shapes
+                        .iter()
+                        .for_each(|shape| read_text(shape, right, texts)),
+                    Shape::Text(text) if text.pos.x < right => {
+                        texts.push(text.galley.text().to_owned())
+                    }
+                    _ => {}
+                }
+            }
+            texts.clear();
+            for shape in &output.shapes {
+                read_text(
+                    &shape.shape,
+                    chart.last_rendered_price_rect.right(),
+                    &mut texts,
+                );
+            }
+            output.drop_without_applying_deltas();
+        }
+        texts
+    };
+    // Prior session closes at 100: 103 - 100 = 3, or 3%. The prior bar closes at 102.5.
+    let texts = read(&mut chart, 450.0);
+    for text in ["C 103.00", "+3.00 (+3.00%)"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    for text in ["O 102.50", "+0.50 (+0.49%)"] {
+        assert!(
+            !texts.iter().any(|shown| shown == text),
+            "{text}: {texts:?}"
+        );
+    }
+    // Older settings and layouts keep close alone with the bar change, including after resaving.
+    let original_settings = crate::widget::settings::ChartSettingsState::from_chart(&chart);
+    #[cfg(feature = "ui")]
+    let original_layout = serde_json::to_value(chart.snapshot().unwrap()).unwrap();
+    let legacy_status: serde_json::Value = serde_json::from_str(
+        r#"{"show_ohlc":true,"show_change":true,"show_change_percent":true,"show_volume":false}"#,
+    )
+    .unwrap();
+    let check_legacy = |chart: &mut Chart| {
+        let texts = read(chart, 450.0);
+        for text in ["C 103.00", "+0.50 (+0.49%)"] {
+            assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+        }
+        for text in ["O 102.50", "H 103.50", "L 102.00", "+3.00 (+3.00%)"] {
+            assert!(
+                !texts.iter().any(|shown| shown == text),
+                "{text}: {texts:?}"
+            );
+        }
+        // Matching bar and day changes still keep the separately enabled absolute value.
+        let bars = chart.bars(crate::widget::SeriesId::MAIN).to_vec();
+        chart.config_mut().show_ohlc_change = false;
+        chart.config_mut().show_last_day_change = true;
+        for (timeframe, data, percent, day_change) in [
+            (
+                Timeframe::Day1,
+                vec![bars[2].clone(), bars[5].clone()],
+                "+3.00%",
+                "+3.00 (+3.00%)",
+            ),
+            (
+                Timeframe::Hour1,
+                bars[..4].to_vec(),
+                "+2.00%",
+                "+2.00 (+2.00%)",
+            ),
+        ] {
+            chart.set_data(crate::widget::SeriesId::MAIN, data);
+            chart.set_timeframe(timeframe);
+            for width in [450.0, 800.0] {
+                let texts = read(chart, width);
+                for text in [percent, day_change] {
+                    assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+                }
+            }
+        }
+        chart.set_data(crate::widget::SeriesId::MAIN, bars);
+        chart.set_timeframe(Timeframe::Hour1);
+        chart.config_mut().show_ohlc_change = true;
+        chart.config_mut().show_last_day_change = false;
+    };
+    let mut saved = serde_json::to_value(&original_settings).unwrap();
+    saved["status_line"] = legacy_status.clone();
+    let settings: crate::widget::settings::ChartSettingsState =
+        serde_json::from_value(saved).unwrap();
+    settings.apply_to_chart(&mut chart).unwrap();
+    check_legacy(&mut chart);
+    // Templates use the settings representation, including its compatibility choices.
+    let settings: crate::widget::settings::ChartSettingsState =
+        serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+    settings.apply_to_chart(&mut chart).unwrap();
+    assert_eq!(
+        crate::widget::settings::ChartSettingsState::from_chart(&chart).status_line,
+        settings.status_line
+    );
+    check_legacy(&mut chart);
+    #[cfg(feature = "ui")]
+    for with_config in [false, true] {
+        let mut saved = original_layout.clone();
+        saved["settings"]["status_line"] = legacy_status.clone();
+        for field in ["config", "palette"] {
+            let config = saved[field].as_object_mut().unwrap();
+            config.remove("compact_legend");
+            config.remove("compact_legend_day_change");
+        }
+        if !with_config {
+            saved["config"] = serde_json::Value::Null;
+        }
+        chart
+            .restore(&serde_json::from_value(saved).unwrap())
+            .unwrap();
+        check_legacy(&mut chart);
+        let saved = serde_json::to_string(&chart.snapshot().unwrap()).unwrap();
+        chart
+            .restore(&serde_json::from_str(&saved).unwrap())
+            .unwrap();
+        check_legacy(&mut chart);
+    }
+    original_settings.apply_to_chart(&mut chart).unwrap();
+    // A historical readout uses that bar's session, rather than the last bar's close.
+    let selected = chart.bars(crate::widget::SeriesId::MAIN)[4].time;
+    chart.set_crosshair_position(Some((selected, 102.5)));
+    let texts = read(&mut chart, 450.0);
+    for text in ["C 102.50", "+2.50 (+2.50%)"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    chart.set_crosshair_position(None);
+    // Averaged closes are (101 + 101 + 99.5 + 100)/4 = 100.375 and
+    // (102.5 + 103.5 + 102 + 103)/4 = 102.75: +2.375, or +2.366625...%.
+    chart.set_chart_type(crate::model::ChartType::Heikin);
+    let texts = read(&mut chart, 450.0);
+    for text in ["C 102.75", "+2.38 (+2.37%)"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    chart.set_chart_type(crate::model::ChartType::Candles);
+    let mut settings = crate::widget::settings::ChartSettingsState::from_chart(&chart);
+    assert!(settings.status_line.compact_legend);
+    settings.status_line.compact_legend = false;
+    settings.apply_to_chart(&mut chart).unwrap();
+    assert_eq!(
+        crate::widget::settings::ChartSettingsState::from_chart(&chart).status_line,
+        settings.status_line
+    );
+    let texts = read(&mut chart, 450.0);
+    for text in [
+        "O 102.50",
+        "H 103.50",
+        "L 102.00",
+        "C 103.00",
+        "+0.50 (+0.49%)",
+    ] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    assert!(!texts.iter().any(|shown| shown == "+3.00 (+3.00%)"));
+    // Wide charts keep the bar change and the separately requested day change.
+    chart.config_mut().compact_legend = true;
+    chart.config_mut().show_last_day_change = true;
+    let texts = read(&mut chart, 800.0);
+    for text in ["O 102.50", "+0.50 (+0.49%)", "+3.00 (+3.00%)"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    let texts = read(&mut chart, 450.0);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|shown| *shown == "+3.00 (+3.00%)")
+            .count(),
+        1
+    );
+    // With both ordinary change fields off, Last day change still shows once.
+    chart.config_mut().show_ohlc_change = false;
+    chart.config_mut().show_ohlc_change_percent = false;
+    let texts = read(&mut chart, 450.0);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|shown| *shown == "+3.00 (+3.00%)")
+            .count(),
+        1
+    );
+
+    // On a wide daily chart the two requested changes may coincide; both remain visible.
+    let bars = chart.bars(crate::widget::SeriesId::MAIN);
+    let daily = vec![bars[2].clone(), bars[5].clone()];
+    chart.set_data(crate::widget::SeriesId::MAIN, daily);
+    chart.set_timeframe(Timeframe::Day1);
+    chart.config_mut().show_ohlc_change = true;
+    chart.config_mut().show_ohlc_change_percent = true;
+    let texts = read(&mut chart, 800.0);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|shown| *shown == "+3.00 (+3.00%)")
+            .count(),
+        2
+    );
+    // New compact charts already show the daily change; full OHLC keeps both requests.
+    chart.config_mut().show_ohlc_change = false;
+    let texts = read(&mut chart, 450.0);
+    assert!(texts.iter().any(|shown| shown == "+3.00%"));
+    assert!(!texts.iter().any(|shown| shown == "+3.00 (+3.00%)"));
+    chart.config_mut().compact_legend = false;
+    let texts = read(&mut chart, 450.0);
+    for text in ["+3.00%", "+3.00 (+3.00%)"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    let mut saved = serde_json::to_value(crate::widget::settings::ChartSettingsState::from_chart(
+        &chart,
+    ))
+    .unwrap();
+    saved["status_line"]
+        .as_object_mut()
+        .unwrap()
+        .remove("compact_legend");
+    assert!(
+        serde_json::from_value::<crate::widget::settings::ChartSettingsState>(saved)
+            .unwrap()
+            .status_line
+            .compact_legend
+    );
+}
+
 #[cfg(feature = "studies")]
 #[test]
 fn status_visibility_reaches_the_chart_legend() {
@@ -884,7 +1301,7 @@ fn status_visibility_reaches_the_chart_legend() {
         for (text, visible) in [
             ("Vol 1", hidden == 10),
             ("Vol", !matches!(hidden, 5 | 6 | 10 | 11)),
-            ("SMA 9", !matches!(hidden, 5 | 7 | 10 | 11)),
+            ("SMA 20", !matches!(hidden, 5 | 7 | 10 | 11)),
             ("1", !matches!(hidden, 5 | 8 | 10 | 11)),
         ] {
             assert_eq!(texts.contains(&text), visible, "{text}: hidden={hidden}");
@@ -2826,6 +3243,224 @@ fn drawings_take_their_place_among_the_series_and_studies() {
             assert!(rect < rsi.0, "study covers rectangle");
         } else {
             assert!(rsi.1 < rect, "rectangle covers study");
+        }
+    }
+}
+
+/// A pattern's Background lies beneath its formation candles, mark and label in either theme
+/// and scale direction, at its default place, sent back and brought forward, even opaque (#4443).
+/// Hiding Background leaves the candles, mark and label visible.
+#[cfg(feature = "studies")]
+#[test]
+fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
+    use crate::model::{Bar, BarData};
+    use crate::studies::{IndicatorFactory, InputValue};
+    use crate::theme::Theme;
+    use crate::widget::{Chart, VisualOrder};
+    use chrono::{TimeZone, Utc};
+    use egui::{Color32, Event};
+
+    type Row = (
+        &'static str,
+        &'static str,
+        bool,
+        &'static [(f64, f64, f64, f64)],
+    );
+    #[rustfmt::skip]
+    let rows: [Row; 32] = [
+        ("Dark Cloud Cover - Bearish", "DCC", false, &[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.0, 101.25)]),
+        ("Doji", "D", false, &[(100.0, 102.0, 98.0, 100.0625)]),
+        ("Doji Star - Bearish", "DS", false, &[(100.0, 103.25, 99.75, 103.0), (103.5, 104.5, 102.5, 103.5625)]),
+        ("Doji Star - Bullish", "DS", true, &[(103.0, 103.25, 99.75, 100.0), (99.5, 100.5, 98.5, 99.4375)]),
+        ("Dragonfly Doji - Bullish", "DD", true, &[(100.0, 100.0625, 96.0, 100.0625)]),
+        ("Engulfing - Bearish", "BE", false, &[(100.5, 101.25, 100.25, 101.0), (101.25, 101.5, 99.75, 100.0)]),
+        ("Engulfing - Bullish", "BE", true, &[(101.0, 101.25, 100.25, 100.5), (100.25, 101.75, 100.0, 101.5)]),
+        ("Evening Doji Star - Bearish", "EDS", false, &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.0625), (104.5, 104.75, 101.0, 101.5)]),
+        ("Evening Star - Bearish", "ES", false, &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.5), (104.5, 104.75, 101.0, 101.5)]),
+        ("Falling Three Methods - Bearish", "FTM", true, &[(104.0, 104.5, 99.5, 100.0), (101.0, 101.75, 100.75, 101.5), (101.0, 101.75, 100.75, 101.5),
+                  (101.0, 101.75, 100.75, 101.5), (101.5, 101.75, 98.5, 99.0)]),
+        ("Falling Window - Bearish", "FW", true, &[(101.0, 101.5, 99.5, 100.0), (99.0, 99.25, 98.0, 98.5)]),
+        ("Gravestone Doji - Bearish", "GD", false, &[(100.0, 104.0, 100.0, 100.0625)]),
+        ("Hammer - Bullish", "H", true, &[(100.0, 100.5, 98.0, 100.5)]),
+        ("Hanging Man - Bearish", "HM", false, &[(100.0, 100.5, 98.0, 100.5)]),
+        ("Harami - Bearish", "BH", false, &[(100.0, 104.5, 99.5, 104.0), (102.5, 103.0, 101.5, 102.0)]),
+        ("Harami - Bullish", "BH", true, &[(104.0, 104.5, 99.5, 100.0), (101.5, 103.0, 101.0, 102.0)]),
+        ("Harami Cross - Bearish", "HC", false, &[(100.0, 104.5, 99.5, 104.0), (102.0, 103.0, 101.0, 102.0625)]),
+        ("Harami Cross - Bullish", "HC", true, &[(104.0, 104.5, 99.5, 100.0), (102.0, 103.0, 101.0, 102.0625)]),
+        ("Inverted Hammer - Bullish", "IH", true, &[(100.0, 102.5, 100.0, 100.5)]),
+        ("Kicking - Bearish", "K", false, &[(105.0, 107.0, 105.0, 107.0), (104.0, 104.0, 102.0, 102.0)]),
+        ("Abandoned Baby - Bearish", "AB", false, &[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)]),
+        ("Abandoned Baby - Bullish", "AB", true, &[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)]),
+        ("Rising Window - Bullish", "RW", true, &[(100.0, 101.5, 99.5, 101.0), (102.0, 103.0, 101.75, 102.5)]),
+        ("Shooting Star - Bearish", "SS", false, &[(100.0, 102.5, 100.0, 100.5)]),
+        ("Spinning Top Black", "STB", false, &[(100.5, 102.0, 98.0, 100.0)]),
+        ("Spinning Top White", "STW", false, &[(100.0, 102.0, 98.0, 100.5)]),
+        ("Three Black Crows - Bearish", "3BC", false, &[(104.0, 104.5, 102.0, 102.0), (103.0, 103.5, 101.0, 101.0), (102.0, 102.5, 100.0, 100.0)]),
+        ("Three White Soldiers - Bullish", "3WS", true, &[(100.0, 102.0, 99.5, 102.0), (101.0, 103.0, 100.5, 103.0), (102.0, 104.0, 101.5, 104.0)]),
+        ("Tri-Star - Bearish", "3S", false, &[(100.0, 101.0, 99.0, 100.0), (102.0, 103.0, 101.0, 102.0), (100.0, 101.0, 99.0, 100.0)]),
+        ("Tri-Star - Bullish", "3S", true, &[(100.0, 101.0, 99.0, 100.0), (98.0, 99.0, 97.0, 98.0), (100.0, 101.0, 99.0, 100.0)]),
+        ("Tweezer Bottom - Bullish", "TB", true, &[(103.0, 103.25, 99.5, 100.0), (100.0, 101.5, 99.5, 101.0)]),
+        ("Tweezer Top - Bearish", "TT", false, &[(100.0, 103.5, 99.75, 103.0), (103.0, 103.5, 101.5, 102.0)]),
+    ];
+    for (name, abbr, down, formation) in rows {
+        let mut bars: Vec<_> = (0..14)
+            .map(|i| {
+                let close = if down {
+                    100.0 + f64::from(14 - i)
+                } else {
+                    100.0 - f64::from(14 - i)
+                };
+                let open = close + if down { 1.0 } else { -1.0 };
+                Bar::new(
+                    Utc.timestamp_opt(1_700_000_000 + i64::from(i) * 60, 0)
+                        .unwrap(),
+                    open,
+                    open.max(close) + 0.25,
+                    open.min(close) - 0.25,
+                    close,
+                    1.0,
+                )
+            })
+            .collect();
+        bars.extend(formation.iter().enumerate().map(|(i, &(o, h, l, c))| {
+            Bar::new(
+                Utc.timestamp_opt(1_700_000_000 + (14 + i as i64) * 60, 0)
+                    .unwrap(),
+                o,
+                h,
+                l,
+                c,
+                1.0,
+            )
+        }));
+        for (theme_name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            for inverted in [false, true] {
+                for colour in [None, Some(Color32::from_rgb(1, 2, 3))] {
+                    for visible in [true, false] {
+                        let ctx = egui::Context::default();
+                        let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+                        chart.set_theme(&ctx, &theme);
+                        chart.config_mut().show_volume = false;
+                        chart.price_scale_mut().options_mut().invert_scale = inverted;
+                        let mut study = IndicatorFactory::new().create(name).unwrap();
+                        if study.inputs().iter().any(|input| input.id == "trend") {
+                            study.set_input("trend", InputValue::Choice(2)).unwrap();
+                        }
+                        let id = chart.add_indicator(study);
+                        let study = chart.indicator_mut(id).unwrap();
+                        let mut settings = study.settings();
+                        if let Some(colour) = colour {
+                            settings.plots[1].color = colour;
+                        }
+                        settings.plots[1].visible = visible;
+                        study.apply_settings(&[], settings).unwrap();
+                        let (_, study) = chart.indicators().find(|(key, _)| *key == id).unwrap();
+                        let tint = study.plot_style(1).color;
+                        let mark_colour = study.plot_style(0).color;
+                        chart.fit_content();
+                        for (step, order) in [
+                            None,
+                            Some(VisualOrder::SendToBack),
+                            Some(VisualOrder::BringToFront),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if let Some(order) = order {
+                                assert!(chart.reorder_indicator(id, order));
+                            }
+                            let message = format!(
+                                "{name} {theme_name} inverted={inverted} {colour:?} visible={visible} step={step}"
+                            );
+                            let time = step as f64;
+                            frame(&ctx, &mut chart, time, vec![Event::PointerGone]);
+                            frame(&ctx, &mut chart, time + 0.1, vec![Event::PointerGone]);
+                            let painted =
+                                shapes(&ctx, &mut chart, time + 0.2, vec![Event::PointerGone]);
+                            let map = chart.get_chart_mapping();
+                            let backgrounds: Vec<_> = painted
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, shape)| match shape {
+                                    Shape::Rect(rect)
+                                        if rect.fill == tint
+                                            && (rect.rect.height() - map.rect.height()).abs()
+                                                < 0.1 =>
+                                    {
+                                        Some((i, rect.rect))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            assert_eq!(
+                                backgrounds.len(),
+                                if visible { formation.len() } else { 0 },
+                                "{message}"
+                            );
+                            let mut candles = Vec::new();
+                            for (k, &(o, _, _, c)) in formation.iter().enumerate() {
+                                let x = map.idx_to_x(14 + k);
+                                if visible {
+                                    assert!(
+                                        (backgrounds[k].1.center().x - x).abs() < 0.1,
+                                        "{message}"
+                                    );
+                                    assert!(
+                                        (backgrounds[k].1.width() - map.bar_spacing).abs() < 0.1,
+                                        "{message}"
+                                    );
+                                }
+                                let body = egui::pos2(x, map.price_to_y((o + c) / 2.0));
+                                candles.push(painted.iter().position(|shape| matches!(shape,
+                                Shape::Rect(rect) if rect.fill != tint && rect.rect.contains(body)
+                                    && rect.rect.width() < map.bar_spacing && rect.rect.height() < map.rect.height()
+                            )).unwrap_or_else(|| panic!("candle {k}: {message}")));
+                            }
+                            let label = painted
+                                .iter()
+                                .position(|shape| {
+                                    matches!(shape,
+                                        Shape::Text(text) if text.galley.text() == abbr
+                                    )
+                                })
+                                .unwrap_or_else(|| panic!("label: {message}"));
+                            let x = map.idx_to_x(bars.len() - 1);
+                            let mark = painted
+                                .iter()
+                                .position(|shape| match shape {
+                                    Shape::Circle(circle) => {
+                                        circle.fill == mark_colour
+                                            && (circle.center.x - x).abs() < 0.1
+                                    }
+                                    Shape::Path(path) => {
+                                        path.points.len() == 3
+                                            && path.fill == mark_colour
+                                            && (path.points.iter().map(|p| p.x).sum::<f32>() / 3.0
+                                                - x)
+                                                .abs()
+                                                < 0.1
+                                    }
+                                    _ => false,
+                                })
+                                .unwrap_or_else(|| panic!("mark: {message}"));
+                            if let Some(&(last_background, _)) = backgrounds.last() {
+                                assert!(
+                                    last_background < *candles.iter().min().unwrap(),
+                                    "background before candles: {message}"
+                                );
+                                assert!(
+                                    last_background < label,
+                                    "background before label: {message}"
+                                );
+                                assert!(
+                                    last_background < mark,
+                                    "background before mark: {message}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

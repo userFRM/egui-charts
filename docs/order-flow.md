@@ -191,7 +191,7 @@ empties held columns and heatmap textures, as the tab's Release memory button re
 samples and historical pages within the retention fill it again. Hosts pass the chart's sampling
 with [`SettingsDialog::set_depth_history_config`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/dialogs/chart_settings/struct.SettingsDialog.html#method.set_depth_history_config) when opening the dialog, and handle its
 [`SettingsAction::ClearDepthHistory`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/top_toolbar/components/settings_menu/actions/enum.SettingsAction.html#variant.ClearDepthHistory) by calling `Chart::clear_depth_history`. The dialog stays
-open after that action; edited settings still apply only with Ok. The book is sampled
+open after that action; edited settings stay pending until Ok or Cancel. The book is sampled
 where depth arrives, independently of UI frames. No column covers a period that ends while the
 aggregate or order-level book waits for a snapshot, so merging never averages an outage into the
 sizes beside it. A merged historical column averages size over its span and uses its best
@@ -561,9 +561,16 @@ alert engine, independently of the panel switches. The host drains live conditio
 [`OrderFlowDetectors::take_footprint_events`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/services/struct.OrderFlowDetectors.html#method.take_footprint_events) and passes them to [`AlertEngine::footprint_events`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/services/struct.AlertEngine.html#method.footprint_events).
 Only once fires at the execution that first meets the condition and ends the alert; Once per
 bar does so on each forming bar; Once per bar close fires on each closed bar that meets it.
-The demo's alert dialog offers these conditions and frequencies. They use the same rule's
-ratio, comparison, minimum volume, stack and rows as the panel, and repeated delivery from
-another chart fires nothing more. History and interval rebuilds report no events.
+The demo's alert dialog offers these conditions and frequencies. Each alert reads the bars
+of its own interval with the ratio, comparison, minimum volume, stack and rows saved in
+[`AlertInputs::footprint`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/struct.AlertInputs.html#structfield.footprint)
+when it was created, independently of later chart changes. Call
+[`OrderFlowDetectors::watch_footprint_alerts`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/services/struct.OrderFlowDetectors.html#method.watch_footprint_alerts)
+with the alerts before draining, for example every frame. Repeated delivery from another
+chart fires nothing more, and history and a newly read alert's earlier trades report no events.
+An alert needs a time-based interval; one saved without a footprint rule reads the detectors'
+rule as before. The host supplies and streams each tracked symbol's executions; the demo reads
+all open charts' detectors.
 
 For other conditions and frequencies, such as sell volume below a level at bar close or delta
 leaving a range, add the Buy and Sell Volume study and alert on its outputs.

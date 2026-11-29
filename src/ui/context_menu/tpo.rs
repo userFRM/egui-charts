@@ -35,23 +35,23 @@ pub(super) struct TpoMenu {
 impl TpoMenu {
     pub(super) fn open(chart: &Chart, pos: Pos2) -> Option<Self> {
         let params = chart.chart_type_params().clone();
-        let bars = chart.bars(SeriesId::MAIN);
         let (start, end) = chart.state().visible_range();
         let tick = chart.instrument().and_then(|i| i.tick_size);
         let mapping = chart.get_chart_mapping();
         let hit = |config: &TPOConfig| {
-            let (clock, config) = chart.tpo_division(config);
+            let source = chart.tpo_bars(config);
             let profile = crate::chart::rendering::candles::tpo::profile_at(
-                bars,
-                start..end,
-                chart.state().revision(),
-                &config,
+                source.bars,
+                source.visible(start..end),
+                chart.tpo_revision(),
+                &source.config,
                 tick,
-                &clock,
+                &source.clock,
                 &mapping,
+                |i| source.chart_position(i),
                 pos,
             )?;
-            Some((clock, config, profile))
+            Some((source.clock, source.config, profile))
         };
         let (owner, (clock, config, (open, period))) =
             if chart.chart_type() == ChartType::TimePriceOpportunity {
@@ -94,6 +94,8 @@ impl TpoMenu {
                 split: None,
             });
         }
+        let source = chart.tpo_bars(&config);
+        let bars = source.bars;
         let composite = |time| config.composites.iter().position(|r| r.contains(&time));
         let sessions = clock.sessions();
         // Use the renderer's parts, including hours excluded by the study's session choice.
@@ -245,7 +247,14 @@ impl TpoMenu {
             TpoOwner::ChartType
                 if chart.chart_type() != ChartType::TimePriceOpportunity
                     || chart.chart_type_params() != &self.params
-                    || chart.tpo_chart_division().0 != self.clock =>
+                    || chart
+                        .tpo_bars(
+                            &chart
+                                .chart_type_params()
+                                .tpo_config(chart.instrument().and_then(|i| i.tick_size)),
+                        )
+                        .clock
+                        != self.clock =>
             {
                 return;
             }
@@ -256,8 +265,8 @@ impl TpoMenu {
                     .and_then(|(_, study)| study.tpo());
                 if !chart.indicator_user_edit_enabled(id)
                     || current.is_none_or(|config| {
-                        let (clock, config) = chart.tpo_division(config);
-                        clock != self.clock || config != self.config
+                        let source = chart.tpo_bars(config);
+                        source.clock != self.clock || source.config != self.config
                     })
                 {
                     return;

@@ -64,7 +64,13 @@ monthly and other longer intervals. A custom interval that cannot contain whole 
 size uses one-second intrabars. The Lower interval input, shown as Auto with the interval it
 picks while unset, chooses another interval: one no longer than the chart's is read as chosen,
 also when it does not divide the chart interval, and a longer or trade-based one is not read and
-the study shows a table saying so. Subsecond and tick-count charts have no request. 24-hour
+the study shows a table saying so. The Use custom timeframe switch reads the chosen interval only
+while it is on; off, the study reads the automatic one and keeps the choice. A new Up/Down Volume
+keeps one minute as its chosen interval, so turning the switch on reads one-minute candles.
+Volume Delta and Cumulative Volume Delta can instead add up the chart's executions (Data aggregation Ticks), sided by the feed or
+by the tick rule, and needs no intrabars then. The host supplies historical and live executions
+through its feed or the study's order-flow input. A missing side follows the last price change;
+executions before any price change count for neither side. Subsecond and tick-count charts have no request. 24-hour
 Volume uses the same length-based rule, keeping one hour on whole-day custom charts, only
 where chart bars cannot hold exactly 24 hours: on intervals longer than a day or that do not
 divide one. It sums chart bars until those candles are supplied. Its Units input sums the supplied volume (default) or, for
@@ -109,7 +115,28 @@ keeps paging. A new live bar, a stream reset or a renewed subscription clears th
 error; an outstanding history error takes precedence and keeps its existing retry policy.
 The fixed range and anchored volume profile drawings add the finer interval that
 [`Instrument::profile_resolutions`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/struct.Instrument.html#structfield.profile_resolutions) suggests for their span and dates to these requests. A connected feed
-loads it back to the first bar of the span. A volume profile study asks for each interval its profiles read, each back to the first profile that reads it. Profiles still estimate volume from those bars;
+loads it back to the first bar of the span. A volume profile study asks for each interval its profiles read, each back to the first profile that reads it. While Source interval follows the chart and Feed suggested interval is on, a study without
+profile resolution suggestions and Advertised interval fallback on selects from `supported_timeframes`, or `native_timeframes` when
+supported intervals are unspecified. It reads the coarsest time interval reaching the detail below,
+else the finest interval shorter than the chart's. Suggestions always take precedence, including
+their history dates. Explicit sources, trade-based charts and instruments advertising no shorter
+interval keep their existing source. Older saved studies restore with advertised fallback off,
+preserving their previous source selection while retaining explicit sources and feed suggestions.
+New studies enable this fallback, and saving them retains that choice.
+
+| Chart interval up to | Detail |
+| --- | --- |
+| 10 seconds | 1 second |
+| 15 seconds | 5 seconds |
+| 59 seconds | 15 seconds |
+| 15 minutes | 1 minute |
+| 30 minutes | 5 minutes |
+| 60 minutes | 10 minutes |
+| 120 minutes | 15 minutes |
+| 240 minutes | 30 minutes |
+| Longer intervals | 60 minutes |
+
+Profiles still estimate volume from those bars;
 a chart bar without finer inputs keeps its own estimate.
 A feed that keeps its finer bars for recent dates only states that history with
 [`ProfileResolution::with_history`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/struct.ProfileResolution.html#method.with_history),

@@ -2,8 +2,8 @@
 
 use super::{DemoApp, live::LiveFeed};
 use chrono::{DateTime, Utc};
-use egui_charts::data::{MarketEvent, RecordingWriter, ReplayDriver, ReplayEvent};
-use egui_charts::model::{Bar, BarClock, Timeframe, TimezoneId};
+use egui_charts::data::{MarketEvent, OrderEvent, RecordingWriter, ReplayDriver, ReplayEvent};
+use egui_charts::model::{Bar, BarClock, Tick, Timeframe, TimezoneId};
 use egui_charts::ui::floating_replay_control::ReplayControlAction;
 use egui_charts::ui::replay::{
     ReplayAction, ReplayChart, ReplayController, ReplayScope, ReplayStartAction,
@@ -140,6 +140,29 @@ struct RecordingInstrument {
 }
 
 impl RecordingInstrument {
+    fn new(instrument: &egui_charts::model::Instrument) -> Result<Self, String> {
+        Ok(Self {
+            symbol: instrument.symbol.clone(),
+            description: instrument.description.clone(),
+            exchange: instrument.exchange.clone(),
+            currency: instrument.currency.clone(),
+            unit: instrument.unit.clone(),
+            tick_size: instrument
+                .tick_size
+                .ok_or("Recording requires an instrument tick size")?,
+            price_decimals: instrument.price_decimals,
+            time_zone: instrument.time_zone.clone(),
+            session: instrument.session.clone(),
+        })
+    }
+
+    fn is_valid(&self) -> bool {
+        !self.symbol.is_empty()
+            && self.tick_size.is_finite()
+            && self.tick_size > 0.0
+            && self.price_decimals.is_none_or(|n| n <= 12)
+    }
+
     fn instrument(&self) -> egui_charts::model::Instrument {
         let mut instrument =
             egui_charts::model::Instrument::new(&self.symbol).with_tick_size(self.tick_size);
@@ -166,6 +189,8 @@ struct LoadedRecording {
     driver: Arc<ReplayDriver>,
     instrument: egui_charts::model::Instrument,
     bars: Vec<Bar>,
+    /// The events the driver plays, which a saved replay session keeps.
+    recording: Arc<ReplayRecording>,
 }
 
 impl RecordingImport {
@@ -188,11 +213,7 @@ impl RecordingImport {
                 .ok_or("Truncated recording metadata")?,
         )
         .map_err(|e| format!("Invalid recording metadata: {e}"))?;
-        if instrument.symbol.is_empty()
-            || !instrument.tick_size.is_finite()
-            || instrument.tick_size <= 0.0
-            || instrument.price_decimals.is_some_and(|n| n > 12)
-        {
+        if !instrument.is_valid() {
             return Err("Invalid recording instrument or tick size".into());
         }
         // Validate the binary version before any workspace state can change.
@@ -273,14 +294,7 @@ impl RecordingImport {
             return Err("Recording time is outside the playback range".into());
         }
         let instrument = self.instrument.instrument();
-        let trades: Vec<_> = self
-            .events
-            .iter()
-            .filter_map(|e| match &e.event {
-                MarketEvent::Trade(trade) => Some(trade.clone()),
-                _ => None,
-            })
-            .collect();
+        let trades: Vec<_> = self.events.iter().filter_map(execution).cloned().collect();
         if trades.is_empty() {
             return Err("Recording has no executions to replay".into());
         }
@@ -290,14 +304,34 @@ impl RecordingImport {
             instrument.tick_size,
         )
         .map_err(|e| e.to_string())?;
-        let driver =
-            ReplayDriver::new(self.events, vec![instrument.clone()]).map_err(|e| e.to_string())?;
+        let driver = ReplayDriver::new(self.events.clone(), vec![instrument.clone()])
+            .map_err(|e| e.to_string())?;
         driver.set_checkpoint_budget(REPLAY_CHECKPOINT_BYTES);
         Ok(LoadedRecording {
             driver: Arc::new(driver),
+            recording: Arc::new(ReplayRecording {
+                events: self.events,
+                instruments: vec![instrument.clone()],
+                saved: std::sync::OnceLock::new(),
+            }),
             instrument,
             bars,
         })
+    }
+}
+
+/// The execution `event` carries, as the replay driver counts executions: a trade, or the trade
+/// of an order fill. Cursor positions are one-trade bars of these, so they stay on its stamps.
+fn execution(event: &ReplayEvent) -> Option<&Tick> {
+    match &event.event {
+        MarketEvent::Trade(trade)
+        | MarketEvent::Order {
+            event: OrderEvent::Execute {
+                trade: Some(trade), ..
+            },
+            ..
+        } => Some(trade),
+        _ => None,
     }
 }
 
@@ -305,25 +339,10 @@ fn recording_bytes(
     instrument: &egui_charts::model::Instrument,
     events: &[ReplayEvent],
 ) -> Result<Vec<u8>, String> {
-    if !events
-        .iter()
-        .any(|event| matches!(event.event, MarketEvent::Trade(_)))
-    {
+    if !events.iter().any(|event| execution(event).is_some()) {
         return Err("No captured executions yet; wait for the feed to load".into());
     }
-    let metadata = RecordingInstrument {
-        symbol: instrument.symbol.clone(),
-        description: instrument.description.clone(),
-        exchange: instrument.exchange.clone(),
-        currency: instrument.currency.clone(),
-        unit: instrument.unit.clone(),
-        tick_size: instrument
-            .tick_size
-            .ok_or("Recording requires an instrument tick size")?,
-        price_decimals: instrument.price_decimals,
-        time_zone: instrument.time_zone.clone(),
-        session: instrument.session.clone(),
-    };
+    let metadata = RecordingInstrument::new(instrument)?;
     let metadata = serde_json::to_vec(&metadata).map_err(|e| e.to_string())?;
     if metadata.len() > 4096 {
         return Err("Recording metadata exceeds 4 KiB".into());
@@ -340,6 +359,133 @@ fn recording_bytes(
         return Err("Recording exceeds the 8 MiB event limit".into());
     }
     Ok(bytes)
+}
+
+/// The download limit on desktop; the web leaves room for other settings in local storage.
+const SAVED_RECORDING_BYTES: usize = if cfg!(target_arch = "wasm32") {
+    512 * 1024
+} else {
+    MAX_RECORDING_BYTES
+};
+
+/// The events a market replay plays, with each recorded symbol's instrument. A saved session
+/// keeps this recording so that Resume plays the same executions after a reload.
+pub(super) struct ReplayRecording {
+    events: Vec<ReplayEvent>,
+    instruments: Vec<egui_charts::model::Instrument>,
+    /// Encoded once for autosave, or kept from the load.
+    saved: std::sync::OnceLock<Option<SavedRecording>>,
+}
+
+/// A recording in the demo's settings: instrument metadata and the binary event stream in hex.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedRecording {
+    instruments: Vec<RecordingInstrument>,
+    events: String,
+}
+
+impl ReplayRecording {
+    /// The executions of `symbol` as bars of `clock`, or none when its trades do not aggregate.
+    fn bars(&self, symbol: &str, clock: BarClock) -> Vec<Bar> {
+        let trades: Vec<_> = self
+            .events
+            .iter()
+            .filter(|event| event.symbol == symbol)
+            .filter_map(execution)
+            .cloned()
+            .collect();
+        let tick = self
+            .instruments
+            .iter()
+            .find(|instrument| instrument.symbol == symbol)
+            .and_then(|instrument| instrument.tick_size);
+        egui_charts::data::aggregate_trades_with_tick_size(&trades, clock, tick).unwrap_or_default()
+    }
+
+    fn driver(&self) -> Arc<ReplayDriver> {
+        let driver = ReplayDriver::new(self.events.clone(), self.instruments.clone())
+            .expect("validated market recording");
+        driver.set_checkpoint_budget(REPLAY_CHECKPOINT_BYTES);
+        Arc::new(driver)
+    }
+
+    /// The settings form, or `None` when the recording exceeds [`SAVED_RECORDING_BYTES`].
+    pub(super) fn saved(&self) -> Option<&SavedRecording> {
+        self.saved
+            .get_or_init(|| {
+                let instruments = self
+                    .instruments
+                    .iter()
+                    .map(RecordingInstrument::new)
+                    .collect::<Result<_, _>>()
+                    .ok()?;
+                let mut writer = RecordingWriter::new(Vec::new()).ok()?;
+                for event in &self.events {
+                    writer.write(event).ok()?;
+                }
+                let bytes = writer.finish().ok()?;
+                (bytes.len() <= SAVED_RECORDING_BYTES).then(|| SavedRecording {
+                    instruments,
+                    events: to_hex(&bytes),
+                })
+            })
+            .as_ref()
+    }
+
+    /// A saved recording that a market replay can play, or `None` for a damaged one.
+    pub(super) fn from_saved(saved: SavedRecording) -> Option<Self> {
+        let bytes = from_hex(&saved.events)?;
+        if !saved.instruments.iter().all(RecordingInstrument::is_valid) {
+            return None;
+        }
+        let mut reader = egui_charts::data::RecordingReader::new(bytes.as_slice()).ok()?;
+        let mut events = Vec::new();
+        while let Some(event) = reader.read().ok()? {
+            // Replay cutoffs lie one nanosecond after an event, including merged symbols.
+            event
+                .time
+                .checked_add_signed(chrono::TimeDelta::nanoseconds(1))?;
+            events.push(event);
+        }
+        let instruments: Vec<_> = saved
+            .instruments
+            .iter()
+            .map(RecordingInstrument::instrument)
+            .collect();
+        ReplayDriver::new(events.clone(), instruments.clone()).ok()?;
+        Some(Self {
+            events,
+            instruments,
+            saved: std::sync::OnceLock::from(Some(saved)),
+        })
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|byte| {
+            [
+                DIGITS[usize::from(byte >> 4)],
+                DIGITS[usize::from(byte & 15)],
+            ]
+        })
+        .map(char::from)
+        .collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2)
+        || text.len() / 2 > MAX_RECORDING_BYTES
+        || !text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+        .collect()
 }
 
 impl DemoApp {
@@ -446,13 +592,36 @@ impl DemoApp {
             }
             Ok(true) => match import
                 .finish()
-                .and_then(|loaded| self.open_recording(loaded))
+                .and_then(|loaded| self.open_picked_recording(loaded))
             {
                 Ok(()) => {}
                 Err(error) => self.notify(&error),
             },
             Err(error) => self.notify(&error),
         }
+    }
+
+    /// Opens a picked recording. The file a saved replay waits for, holding its symbol and its
+    /// saved execution, resumes that replay instead, which keeps the saved session until then.
+    fn open_picked_recording(&mut self, loaded: LoadedRecording) -> Result<(), String> {
+        let awaited = self.replay_session_imported
+            && self.replay_session_recording.is_none()
+            && self.replay_session.as_ref().is_some_and(|(session, _)| {
+                session.symbol == loaded.instrument.symbol
+                    && (loaded.bars)
+                        .binary_search_by_key(&session.time, |bar| bar.time)
+                        .is_ok()
+            });
+        if !awaited {
+            return self.open_recording(loaded);
+        }
+        self.replay_session_recording = Some(loaded.recording);
+        self.apply_replay_start(ReplayStartAction::Resume);
+        if !self.recording_files.opened {
+            // Resume said why it failed; the session waits for its file again.
+            self.replay_session_recording = None;
+        }
+        Ok(())
     }
 
     fn open_recording(&mut self, loaded: LoadedRecording) -> Result<(), String> {
@@ -481,7 +650,8 @@ impl DemoApp {
         self.open_replay_account();
         self.replay_interval = Timeframe::Ticks(NonZeroU64::MIN);
         self.recording_files.opened = true;
-        loaded.driver.seek(loaded.bars[0].time);
+        self.replay_recording = Some(loaded.recording);
+        loaded.driver.seek_execution(loaded.bars[0].time);
         self.chart.set_conversion(None);
         self.chart.set_market_replay(Some(loaded.driver));
         self.chart.set_instrument(Some(loaded.instrument));
@@ -936,12 +1106,14 @@ impl DemoApp {
     }
 
     /// Replays the charts of `scope`, keeping a fixed update interval that fits them all or else
-    /// taking their common one.
+    /// taking their common one; an open recording keeps its one-trade steps.
     pub(super) fn set_replay_scope(&mut self, scope: ReplayScope) {
+        self.replay_scope = scope;
         if self.recording_files.opened {
+            // A recording steps one trade at a time and keeps its driver's cursor.
+            self.push_market_replay_window();
             return;
         }
-        self.replay_scope = scope;
         let base = self.replayed_interval();
         let step = self.replay_interval;
         if self.replay_control.uses_automatic_update_interval() {
@@ -1019,6 +1191,7 @@ impl DemoApp {
             }
             self.replay = Some(next);
             self.replay_interval = interval;
+            self.hold_replay_cursor(Some(cutoff));
             for (index, extra) in self.extra_charts.iter_mut().enumerate() {
                 let slot = if index >= self.layout_slot {
                     index + 1
@@ -1036,9 +1209,6 @@ impl DemoApp {
     }
 
     pub(super) fn checkpoint_replay(&mut self) {
-        if self.recording_files.opened {
-            return;
-        }
         if let Some(mut session) = self.replay.as_ref().and_then(|replay| replay.session()) {
             // The chart the replay runs on first, then the other charts it covers in slot order.
             session.charts = vec![ReplayChart::new(
@@ -1061,6 +1231,18 @@ impl DemoApp {
                 }
             }
             self.replay_session = Some((session, self.replay_interval));
+            self.replay_session_automatic = self.replay_control.uses_automatic_update_interval();
+            self.replay_session_imported = self.recording_files.opened;
+            // Another symbol's preceding source bar can be earlier than the shared market cursor,
+            // and a held cursor later than the source bar the session saves.
+            self.replay_session_cutoff = self
+                .chart
+                .replay_time()
+                .filter(|_| self.chart.replay_driver().is_some() || self.replay_cursor.is_some());
+            self.replay_session_recording = self
+                .replay_recording
+                .clone()
+                .filter(|_| self.chart.replay_driver().is_some());
         }
     }
 
@@ -1078,6 +1260,7 @@ impl DemoApp {
                 self.trading.set_service(self.paper.clone());
             }
             self.chart.set_replay_time(None);
+            self.replay_recording = None;
             self.chart.drawings_mut().options.local_placement_folder = None;
             restore_conversion(&mut self.chart, &self.live);
             for extra in &mut self.extra_charts {
@@ -1087,6 +1270,7 @@ impl DemoApp {
             }
             self.replay_updated = None;
             self.replay_applied = None;
+            self.replay_cursor = None;
             self.replay_slots.clear();
             self.chart.set_feed_paused(false);
             self.live.set_paused(self.live_was_paused);
@@ -1102,6 +1286,45 @@ impl DemoApp {
         self.replay_control.hide_control();
     }
 
+    /// Moves an all charts replay to the newly active chart, keeping the cursor, update
+    /// interval, speed and playback while pausing its feed and using its source history, or for
+    /// an open recording the recording's executions.
+    pub(super) fn take_over_replay(&mut self, cutoff: Option<DateTime<Utc>>) {
+        self.replay_selecting = false;
+        self.replay_start.is_open = false;
+        self.replay_prompt.is_open = false;
+        // A held move names a bar of the chart that was active.
+        self.replay_move = None;
+        self.live_was_paused = self.live.paused();
+        self.live.set_paused(true);
+        if !self.recording_files.opened {
+            // A recording keeps its executions, which the chart taking over steps through.
+            self.bars = self.live.snapshot(
+                self.state.timeframe,
+                self.chart.bar_clock(),
+                self.chart.extended_hours(),
+            );
+        }
+        self.replay_control.set_symbol(&self.state.symbol);
+        // One-trade bars of the same symbol belong to the recording the shared driver holds.
+        let same_trades = self.replay_interval.is_trade_based()
+            && self
+                .replay
+                .as_ref()
+                .and_then(|replay| replay.state.symbol.as_deref())
+                == Some(self.state.symbol.as_str());
+        if !same_trades {
+            let automatic = self.replay_control.uses_automatic_update_interval();
+            self.set_replay_interval(self.replay_interval);
+            self.replay_control.set_automatic_update_interval(automatic);
+        }
+        if let Some(cutoff) = cutoff
+            && self.chart.replay_time() != Some(cutoff)
+        {
+            self.apply_replay_window(cutoff);
+        }
+    }
+
     pub(super) fn push_market_replay_window(&mut self) {
         if let Some(driver) = self.chart.replay_driver() {
             if let Some(first) = self
@@ -1110,7 +1333,7 @@ impl DemoApp {
                 .and_then(|replay| replay.visible_bars().first())
                 && driver.time() < first.time
             {
-                driver.seek(first.time);
+                driver.seek_execution(first.time);
             }
             self.apply_replay_window(driver.time() + chrono::TimeDelta::nanoseconds(1));
         }
@@ -1123,10 +1346,37 @@ impl DemoApp {
             return;
         };
         let clock = source_clock(&self.chart, self.replay_interval);
-        let Some(time) = replay.cutoff(&clock) else {
+        let Some(mut time) = replay.cutoff(&clock) else {
             return;
         };
+        match self.replay_cursor {
+            Some((cursor, bar)) if replay.curr_ts() == Some(&bar) => time = cursor,
+            // The replay moved, so its own cutoff applies again.
+            _ => self.replay_cursor = None,
+        }
         self.apply_replay_window(time);
+    }
+
+    /// Keeps `cutoff` as the cursor while the replay stays on its current source bar, when no
+    /// source bar opens from that bar up to the cursor: the active chart has no bar there, as
+    /// outside its session. A bar in progress at the cursor is cut at its close instead.
+    fn hold_replay_cursor(&mut self, cutoff: Option<DateTime<Utc>>) {
+        let clock = source_clock(&self.chart, self.replay_interval);
+        self.replay_cursor = self
+            .replay
+            .as_ref()
+            .zip(cutoff)
+            .and_then(|(replay, cutoff)| {
+                let bar = *replay.curr_ts()?;
+                if replay.cutoff(&clock)? >= cutoff {
+                    return None;
+                }
+                let (source, _) = replay_source(&self.live, self.replay_interval, &self.chart);
+                let next = source.partition_point(|source| source.time <= bar);
+                (source.get(next))
+                    .is_none_or(|next| next.time >= cutoff)
+                    .then_some((cutoff, bar))
+            });
     }
 
     fn apply_replay_window(&mut self, time: DateTime<Utc>) {
@@ -1148,15 +1398,21 @@ impl DemoApp {
             }
         }
         let source = self.layout_slot;
-        // A recording stays on its own chart, independently of the layout replay choice.
-        let scope = if self.recording_files.opened {
-            ReplayScope::ThisChart
-        } else {
-            self.replay_scope
-        };
+        let scope = self.replay_scope;
         let slots: Vec<_> = (0..self.extra_charts.len() + 1)
             .filter(|&slot| scope == ReplayScope::AllCharts || slot == source)
             .collect();
+        // Rejoining charts of a recorded symbol keep the current market source and its cursor;
+        // an imported recording holds the active chart's symbol alone.
+        let driver = self.chart.replay_driver().cloned();
+        let recorded: Vec<String> = match &self.replay_recording {
+            Some(recording) => (recording.instruments.iter())
+                .map(|instrument| instrument.symbol.clone())
+                .collect(),
+            None => vec![self.chart.symbol().to_owned()],
+        };
+        let unit = self.live.instrument().unit;
+        let mut released = Vec::new();
         for (index, extra) in self.extra_charts.iter_mut().enumerate() {
             let slot = if index >= source { index + 1 } else { index };
             if slots.contains(&slot) && !self.replay_slots.contains(&slot) {
@@ -1170,6 +1426,16 @@ impl DemoApp {
                 extra.chart.set_replay_time(Some(time));
                 let (bars, clock) = replay_source(&extra.live, self.replay_interval, &extra.chart);
                 extra.chart.set_replay_source(bars, clock);
+                if let Some(driver) = &driver
+                    && recorded.iter().any(|symbol| symbol == extra.chart.symbol())
+                    && (self.recording_files.opened || extra.live.instrument().unit == unit)
+                {
+                    extra.chart.set_conversion(None);
+                    extra.chart.set_market_replay(Some(driver.clone()));
+                    extra.chart.set_signal_source(None);
+                }
+            } else if !slots.contains(&slot) && extra.chart.replay_driver().is_some() {
+                released.push(index);
             }
         }
         let mut charts: Vec<_> = self
@@ -1190,13 +1456,68 @@ impl DemoApp {
             paper.set_replay_time(Some(bar.time));
             paper.set_price(self.chart.symbol(), bar.close);
         }
+        if !released.is_empty() {
+            // A chart this scope releases from the driver gets its price unit and signals back,
+            // as on exit, while the charts still on it keep live analytics out.
+            for index in released {
+                let extra = &mut self.extra_charts[index];
+                restore_conversion(&mut extra.chart, &extra.live);
+            }
+            self.refresh_strategy_signals();
+            self.chart.set_signal_source(None);
+            for extra in &mut self.extra_charts {
+                if extra.chart.replay_driver().is_some() {
+                    extra.chart.set_signal_source(None);
+                }
+            }
+        }
         if let Some(replay) = &mut self.replay {
             replay.state.scope = scope;
         }
         self.checkpoint_replay();
     }
 
+    /// The feeds' recordings a new market replay plays: the active chart's, then those of
+    /// other replayed charts with its price unit and another symbol, with their instruments.
+    fn market_recording(&self) -> ReplayRecording {
+        let mut events = Vec::new();
+        self.live.read_recording(&mut events);
+        let mut instruments = vec![self.live.instrument()];
+        for (index, extra) in self.extra_charts.iter().enumerate() {
+            let slot = if index >= self.layout_slot {
+                index + 1
+            } else {
+                index
+            };
+            if !self.replay_slots.contains(&slot)
+                || extra.live.instrument().unit != instruments[0].unit
+                || instruments
+                    .iter()
+                    .any(|instrument| instrument.symbol == extra.chart.symbol())
+            {
+                continue;
+            }
+            instruments.push(extra.live.instrument());
+            extra.live.read_recording(&mut events);
+        }
+        ReplayRecording {
+            events,
+            instruments,
+            saved: std::sync::OnceLock::new(),
+        }
+    }
+
     pub(super) fn set_replay_interval(&mut self, interval: Timeframe) {
+        self.set_replay_interval_with(interval, None);
+    }
+
+    /// As [`Self::set_replay_interval`]; a trade interval plays the saved recording when the
+    /// replay has none yet.
+    fn set_replay_interval_with(
+        &mut self,
+        interval: Timeframe,
+        saved: Option<Arc<ReplayRecording>>,
+    ) {
         if self.replay.is_none() || self.recording_files.opened {
             return;
         }
@@ -1209,64 +1530,41 @@ impl DemoApp {
             self.notify("No source history for that update interval");
             return;
         }
-        let market_driver = if interval.is_trade_based() {
-            let instrument = self.live.instrument();
-            let mut merged = Vec::new();
-            self.live.read_recording(&mut merged);
-            let trades: Vec<_> = merged
-                .iter()
-                .filter_map(|event| match &event.event {
-                    MarketEvent::Trade(trade) => Some(trade.clone()),
-                    _ => None,
+        let (market_driver, recording) = if interval.is_trade_based() {
+            let recording = saved
+                .or_else(|| {
+                    self.replay_recording
+                        .clone()
+                        .filter(|_| self.chart.replay_driver().is_some())
                 })
-                .collect();
-            bars = egui_charts::data::aggregate_trades_with_tick_size(
-                &trades,
-                clock.clone(),
-                instrument.tick_size,
-            )
-            .expect("recorded demo executions");
-            if let Some(driver) = self.chart.replay_driver().cloned() {
-                Some(driver)
-            } else {
-                let mut instruments = vec![instrument];
-                for (index, extra) in self.extra_charts.iter().enumerate() {
-                    let slot = if index >= self.layout_slot {
-                        index + 1
-                    } else {
-                        index
-                    };
-                    if !self.replay_slots.contains(&slot)
-                        || extra.live.instrument().unit != instruments[0].unit
-                        || instruments
-                            .iter()
-                            .any(|instrument| instrument.symbol == extra.chart.symbol())
-                    {
-                        continue;
-                    }
-                    instruments.push(extra.live.instrument());
-                    extra.live.read_recording(&mut merged);
-                }
-                let driver = ReplayDriver::new(merged, instruments).expect("captured market data");
-                driver.set_checkpoint_budget(REPLAY_CHECKPOINT_BYTES);
-                Some(Arc::new(driver))
-            }
+                .unwrap_or_else(|| Arc::new(self.market_recording()));
+            bars = recording.bars(&self.state.symbol, clock.clone());
+            let driver = self
+                .chart
+                .replay_driver()
+                .cloned()
+                .unwrap_or_else(|| recording.driver());
+            (Some(driver), Some(recording))
         } else {
-            None
+            (None, None)
         };
         let mut cutoff = self.chart.replay_time();
+        // Only a candle replay holds a cursor; a trade replay's cursor is its driver's time.
+        let held =
+            cutoff.filter(|_| market_driver.is_none() && self.chart.replay_driver().is_none());
         if let Some(driver) = &market_driver {
             let Some((from, to)) = driver.time_range() else {
                 self.notify("No recorded market events available yet");
                 return;
             };
-            bars.retain(|bar| bar.time >= from && bar.time <= to);
             if bars.is_empty() {
                 self.notify("No recorded executions available yet");
                 return;
             }
             let after = chrono::TimeDelta::nanoseconds(1);
-            cutoff = cutoff.map(|time| time.clamp(bars[0].time + after, to + after));
+            // Equal-time executions can be stamped after their recorded time.
+            let last = bars[bars.len() - 1].time.max(to);
+            cutoff = cutoff.map(|time| time.clamp(bars[0].time + after, last + after));
             if self.chart.replay_driver().is_none() {
                 self.notify(format!(
                     "Recorded market replay: {} to {} UTC",
@@ -1277,6 +1575,7 @@ impl DemoApp {
         }
         if !interval.is_trade_based() && self.chart.replay_driver().is_some() {
             self.chart.set_market_replay(None);
+            self.replay_recording = None;
             restore_conversion(&mut self.chart, &self.live);
             self.chart.set_replay_time(cutoff);
             for extra in &mut self.extra_charts {
@@ -1303,13 +1602,15 @@ impl DemoApp {
             }
         }
         self.replay = Some(next);
+        self.replay_recording = recording;
         self.replay_interval = interval;
+        self.hold_replay_cursor(held);
         self.replay_control.set_automatic_update_interval(false);
         self.push_replay_window_to_chart();
         self.chart.set_replay_source(bars, clock);
         if let Some(driver) = market_driver {
             if let Some(time) = self.chart.replay_time() {
-                driver.seek(time - chrono::TimeDelta::nanoseconds(1));
+                driver.seek_execution(time - chrono::TimeDelta::nanoseconds(1));
             }
             if self.chart.replay_driver().is_none() {
                 self.chart.set_conversion(None);
@@ -1402,33 +1703,91 @@ impl DemoApp {
                 let first = self.replay_start_bars().first().map(|bar| bar.time);
                 self.replay_start.open_for_chart(&self.chart, first);
             }
+            ReplayStartAction::Resume if self.synthetic_only("Replay") => {}
             ReplayStartAction::Resume => {
                 if let Some((session, interval)) = self.replay_session.clone() {
+                    let cutoff = self.replay_session_cutoff;
+                    let automatic = self.replay_session_automatic;
                     self.replay_selecting = false;
                     self.restore_replayed_charts(&session.charts);
                     if session.symbol != self.state.symbol {
                         self.switch_symbol(&session.symbol);
                     }
                     let clock = source_clock(&self.chart, interval);
-                    let bars = self
-                        .live
-                        .snapshot(interval, clock, self.chart.extended_hours());
-                    let mut replay = ReplayController::new(bars, Vec::new())
+                    // Use the saved recording, else the feed's capture, and validate the
+                    // execution before starting replay or pausing any live feed.
+                    let saved = self
+                        .replay_session_recording
+                        .clone()
+                        .filter(|_| interval.is_trade_based());
+                    let imported = self.replay_session_imported;
+                    let bars = if let Some(recording) = &saved {
+                        recording.bars(&self.state.symbol, clock)
+                    } else if imported {
+                        // The feed's capture holds other executions than the file did.
+                        Vec::new()
+                    } else if interval.is_trade_based() {
+                        self.market_recording().bars(&self.state.symbol, clock)
+                    } else {
+                        self.live
+                            .snapshot(interval, clock, self.chart.extended_hours())
+                    };
+                    let mut replay = ReplayController::new(bars.clone(), Vec::new())
                         .with_symbol(self.state.symbol.clone());
                     if !replay.restore_session(&session) {
                         self.replay_session = Some((session, interval));
                         self.cancel_replay_selection();
-                        self.notify(
-                            "Saved replay needs source history that is no longer available",
-                        );
+                        self.notify(if imported {
+                            "Saved replay needs its recording file: open it again from Market recording > Open local recording"
+                        } else if interval.is_trade_based() {
+                            "Saved replay needs its market recording, which is no longer available"
+                        } else {
+                            "Saved replay needs source history that is no longer available"
+                        });
                         return;
                     }
                     self.replay_scope = replay.state.scope;
+                    if imported && let Some(recording) = saved {
+                        let loaded = LoadedRecording {
+                            driver: recording.driver(),
+                            // The driver validated an instrument for each recorded symbol.
+                            instrument: (recording.instruments.iter())
+                                .find(|instrument| instrument.symbol == self.state.symbol)
+                                .cloned()
+                                .expect("a recorded instrument"),
+                            bars,
+                            recording,
+                        };
+                        if let Err(error) = self.open_recording(loaded) {
+                            self.cancel_replay_selection();
+                            self.notify(&error);
+                            return;
+                        }
+                        if self.recording_files.opened {
+                            self.replay = Some(replay);
+                            self.replay_control.set_automatic_update_interval(automatic);
+                            self.push_replay_window_to_chart();
+                            if let Some(cutoff) = cutoff {
+                                self.apply_replay_window(cutoff);
+                            }
+                        }
+                        return;
+                    }
                     self.start_replay();
                     self.replay = Some(replay);
                     self.replay_interval = interval;
                     self.push_replay_window_to_chart();
-                    self.set_replay_interval(interval);
+                    self.set_replay_interval_with(interval, saved);
+                    self.replay_control.set_automatic_update_interval(automatic);
+                    if interval.is_trade_based()
+                        && self.chart.replay_driver().is_some()
+                        && let Some(cutoff) = cutoff
+                    {
+                        self.apply_replay_window(cutoff);
+                    } else if self.chart.replay_driver().is_none() {
+                        self.hold_replay_cursor(cutoff);
+                        self.push_replay_window_to_chart();
+                    }
                 }
             }
             choice => {
@@ -1561,18 +1920,16 @@ impl DemoApp {
             return;
         }
         let clock = source_clock(&self.chart, self.replay_interval);
-        let (Some(driver), Some(replay), Some(first)) = (
+        let (Some(driver), Some(replay), Some(first), Some(last)) = (
             self.chart.replay_driver().cloned(),
             self.replay.as_mut(),
             self.bars.first(),
+            self.bars.last(),
         ) else {
             return;
         };
-        let Some((_, last)) = driver.time_range() else {
-            return;
-        };
-        let time = time.clamp(first.time, last);
-        driver.seek(time);
+        let time = time.clamp(first.time, last.time);
+        driver.seek_execution(time);
         replay.handle_action(ReplayAction::Pause);
         replay.seek_cutoff(time + chrono::TimeDelta::nanoseconds(1), &clock);
         self.replay_start.is_open = false;
@@ -2837,23 +3194,17 @@ mod tests {
             assert_eq!(app.chart.replay_time(), cutoff);
         }
 
-        for recording in [true, false] {
-            app.recording_files.opened = recording;
-            if !recording {
-                app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::Single);
-            }
-            click(&mut app, "Replay start");
-            let shown = texts(&mut app);
-            assert!(
-                !shown.iter().any(|(text, _)| matches!(
-                    text.as_str(),
-                    "CHARTS" | "This chart" | "All charts"
-                ))
-            );
-            ui_click(&ctx, size, egui::pos2(1400.0, 400.0), |ui| {
-                replay_test_ui(&mut app, ui)
-            });
-        }
+        app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::Single);
+        click(&mut app, "Replay start");
+        let shown = texts(&mut app);
+        assert!(
+            !shown
+                .iter()
+                .any(|(text, _)| matches!(text.as_str(), "CHARTS" | "This chart" | "All charts"))
+        );
+        ui_click(&ctx, size, egui::pos2(1400.0, 400.0), |ui| {
+            replay_test_ui(&mut app, ui)
+        });
     }
 
     #[test]
@@ -3212,6 +3563,876 @@ mod tests {
         }
     }
 
+    /// Activating every participant keeps the shared cursor and transport, for candle and
+    /// execution updates, and Exit gives each live feed back its pause state.
+    #[test]
+    fn activating_each_chart_keeps_an_all_charts_replay() {
+        use super::super::tests::settle;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-12T15:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
+        app.activate_chart_slot(1);
+        app.switch_timeframe(Timeframe::Min5);
+        app.activate_chart_slot(0);
+        app.switch_timeframe(Timeframe::Min1);
+        app.chart.set_order_book_visible(true);
+        app.extra_charts[0].chart.set_order_book_visible(true);
+        settle(&mut app, &ctx);
+        app.advance_sample_to(app.live.now() + chrono::TimeDelta::seconds(90));
+        settle(&mut app, &ctx);
+        assert_eq!(app.replay_scope, ReplayScope::AllCharts);
+        for interval in [Timeframe::Min1, Timeframe::Ticks(NonZeroU64::MIN)] {
+            let pauses = [app.live.paused(), app.extra_charts[0].live.paused()];
+            app.start_replay_at(app.chart.bars(SeriesId::MAIN).len() - 10);
+            app.handle_replay_control(ReplayControlAction::SetUpdateInterval(interval));
+            let driver = app.chart.replay_driver().cloned();
+            assert_eq!(driver.is_some(), interval.is_trade_based());
+            let cutoff = app.chart.replay_time().unwrap();
+            let cursor = app.replay.as_ref().unwrap().state.curr_bar;
+            settle(&mut app, &ctx);
+            let book = app.chart.order_book(SeriesId::MAIN).cloned();
+            if driver.is_some() {
+                for chart in [&app.chart, &app.extra_charts[0].chart] {
+                    assert!(chart.order_book(SeriesId::MAIN).is_some());
+                }
+                app.checkpoint_replay();
+                assert_eq!(app.replay_session_cutoff, Some(cutoff));
+                app.set_replay_scope(ReplayScope::ThisChart);
+                assert!(app.extra_charts[0].chart.replay_driver().is_none());
+                app.set_replay_scope(ReplayScope::AllCharts);
+            }
+            for slot in [1, 0, 1, 0] {
+                app.layout.set_active(slot);
+                ctx.run_ui(egui::RawInput::default(), |ui| demo(&mut app, ui))
+                    .drop_without_applying_deltas();
+                settle(&mut app, &ctx);
+                assert_eq!(app.layout_slot, slot);
+                assert!(!app.replay.as_ref().unwrap().state.is_playing());
+                assert_eq!(app.replay_interval, interval);
+                assert!(!app.replay_control.uses_automatic_update_interval());
+                assert_eq!(app.replay_slots, [0, 1]);
+                assert_eq!(app.replay_scope, ReplayScope::AllCharts);
+                assert_eq!(
+                    app.replay.as_ref().unwrap().state.scope,
+                    ReplayScope::AllCharts
+                );
+                assert_eq!(app.replay.as_ref().unwrap().state.curr_bar, cursor);
+                for chart in [&app.chart, &app.extra_charts[0].chart] {
+                    assert_eq!(chart.replay_time(), Some(cutoff));
+                    if let Some(driver) = &driver {
+                        assert!(
+                            chart
+                                .replay_driver()
+                                .is_some_and(|shared| Arc::ptr_eq(shared, driver)),
+                            "a rejoined chart must keep the shared market driver after activation"
+                        );
+                        assert_eq!(chart.order_book(SeriesId::MAIN), book.as_ref());
+                        assert_eq!(driver.time() + chrono::TimeDelta::nanoseconds(1), cutoff);
+                    }
+                }
+                if driver.is_some() {
+                    app.checkpoint_replay();
+                    assert_eq!(app.replay_session_cutoff, Some(cutoff));
+                }
+            }
+            app.handle_replay_control(ReplayControlAction::Play);
+            for slot in [1, 0] {
+                app.layout.set_active(slot);
+                ctx.run_ui(egui::RawInput::default(), |ui| demo(&mut app, ui))
+                    .drop_without_applying_deltas();
+                assert_eq!(app.layout_slot, slot);
+                assert!(app.replay.as_ref().unwrap().state.is_playing());
+                assert_eq!(app.replay_interval, interval);
+                assert!(app.chart.replay_time().is_some());
+                assert_eq!(
+                    app.chart.replay_time(),
+                    app.extra_charts[0].chart.replay_time()
+                );
+            }
+            app.handle_replay_control(ReplayControlAction::Stop);
+            assert!(app.replay.is_none());
+            for chart in [&app.chart, &app.extra_charts[0].chart] {
+                assert!(chart.replay_time().is_none());
+                assert!(chart.replay_driver().is_none());
+            }
+            assert_eq!(
+                [app.live.paused(), app.extra_charts[0].live.paused()],
+                pauses
+            );
+        }
+    }
+
+    /// Activating a chart whose exchange is closed at the cursor of a paused All charts replay
+    /// keeps that cursor, the other chart's revealed bars, the speed and the pause over later
+    /// frames, a change of the chart interval and a saved session; the next step goes on from
+    /// the cursor to the chart's first bar after it.
+    #[test]
+    fn activating_a_closed_session_chart_keeps_the_shared_cursor() {
+        use super::super::tests::settle;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut DemoApp| {
+            ctx.run_ui(egui::RawInput::default(), |ui| demo(app, ui))
+                .drop_without_applying_deltas();
+            settle(app, &ctx);
+        };
+        let utc = |time: &str| time.parse::<DateTime<Utc>>().unwrap();
+        let noon = utc("2026-11-12T12:00:00Z");
+        // The second row's interval change replays STOCKA's own minute bars instead of 5 minutes.
+        for (token, cursor, later) in [
+            (Timeframe::Min1, "2026-11-12T12:01:00Z", Timeframe::Min15),
+            (Timeframe::Min5, "2026-11-12T12:05:00Z", Timeframe::Min1),
+        ] {
+            let cursor = utc(cursor);
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                utc("2026-11-12T15:00:00Z"),
+                true,
+            );
+            settle(&mut app, &ctx);
+            app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
+            app.layout.sync.sync_symbol = false;
+            for (slot, symbol, interval) in [(1, "STOCKA", Timeframe::Min5), (0, "TOKENA", token)] {
+                app.activate_chart_slot(slot);
+                app.switch_symbol(symbol);
+                app.switch_timeframe(interval);
+                settle(&mut app, &ctx);
+            }
+            assert_eq!(app.replay_scope, ReplayScope::AllCharts);
+            let start = app
+                .chart
+                .bars(SeriesId::MAIN)
+                .partition_point(|bar| bar.time < noon);
+            app.start_replay_at(start);
+            app.handle_replay_control(ReplayControlAction::SetSpeed(3.0));
+            frame(&mut app);
+            let revealed = app.chart.bars(SeriesId::MAIN).to_vec();
+            assert_eq!(revealed.last().map(|bar| bar.time), Some(noon));
+            let check = |app: &DemoApp, step: &str| {
+                let tokena = match app.layout_slot {
+                    0 => &app.chart,
+                    _ => &app.extra_charts[0].chart,
+                };
+                assert_eq!(tokena.symbol(), "TOKENA", "{token} {step}");
+                for chart in [&app.chart, &app.extra_charts[0].chart] {
+                    assert_eq!(chart.replay_time(), Some(cursor), "{token} {step}");
+                }
+                assert_eq!(tokena.bars(SeriesId::MAIN), revealed, "{token} {step}");
+                let replay = app.replay.as_ref().unwrap();
+                assert!(!replay.state.is_playing(), "{token} {step}");
+                assert_eq!(replay.state.speed.multiplier(), 3.0, "{token} {step}");
+            };
+            for slot in [1, 0, 1] {
+                app.layout.set_active(slot);
+                frame(&mut app);
+                frame(&mut app);
+                assert_eq!(app.layout_slot, slot);
+                check(&app, &format!("activating slot {slot}"));
+            }
+            assert_eq!(app.chart.symbol(), "STOCKA");
+            app.switch_timeframe(later);
+            frame(&mut app);
+            check(&app, &format!("STOCKA at {later}"));
+            app.stop_replay();
+            app.apply_replay_start(ReplayStartAction::Resume);
+            frame(&mut app);
+            check(&app, "resumed");
+            // STOCKA's session opens at 14:30 UTC, and replay steps by its minute bars.
+            app.handle_replay_control(ReplayControlAction::NextBar);
+            frame(&mut app);
+            for chart in [&app.chart, &app.extra_charts[0].chart] {
+                assert_eq!(
+                    chart.replay_time(),
+                    Some(utc("2026-11-12T14:31:00Z")),
+                    "{token}"
+                );
+            }
+        }
+    }
+
+    /// An all charts trade replay of two symbols at different intervals keeps both on the shared
+    /// recording when the scope goes to This chart and back at an unchanged cursor: the other
+    /// symbol shows the same candles and order book, and later steps match a replay that never
+    /// changed scope.
+    #[test]
+    fn expanding_the_scope_rejoins_other_recorded_symbols() {
+        use super::super::tests::settle;
+        let ctx = egui::Context::default();
+        let start = "2026-11-12T15:00:00Z".parse().unwrap();
+        let frame = |app: &mut DemoApp| {
+            ctx.run_ui(egui::RawInput::default(), |ui| demo(app, ui))
+                .drop_without_applying_deltas();
+            settle(app, &ctx);
+        };
+        let shown = |app: &DemoApp| {
+            let other = &app.extra_charts[0].chart;
+            (
+                [app.chart.replay_time(), other.replay_time()],
+                app.chart.bars(SeriesId::MAIN).to_vec(),
+                other.bars(SeriesId::MAIN).to_vec(),
+                other.order_book(SeriesId::MAIN).cloned(),
+            )
+        };
+        let mut runs = Vec::new();
+        for round_trip in [false, true] {
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                start,
+                true,
+            );
+            settle(&mut app, &ctx);
+            app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
+            app.layout.sync.sync_symbol = false;
+            for (slot, symbol, interval) in [
+                (1, "TOKENB", Timeframe::Min5),
+                (0, "TOKENA", Timeframe::Min1),
+            ] {
+                app.activate_chart_slot(slot);
+                app.switch_symbol(symbol);
+                app.switch_timeframe(interval);
+                app.chart.set_order_book_visible(true);
+                settle(&mut app, &ctx);
+            }
+            // Each feed records executions while its chart is active.
+            for slot in [1, 0] {
+                app.activate_chart_slot(slot);
+                app.advance_sample_to(start + chrono::TimeDelta::seconds(90));
+                settle(&mut app, &ctx);
+            }
+            assert_eq!(app.replay_scope, ReplayScope::AllCharts);
+            app.start_replay_at(app.chart.bars(SeriesId::MAIN).len() - 10);
+            app.handle_replay_control(ReplayControlAction::SetUpdateInterval(Timeframe::Ticks(
+                NonZeroU64::MIN,
+            )));
+            let total = app.replay.as_ref().unwrap().state.total_bars;
+            app.replay
+                .as_mut()
+                .unwrap()
+                .handle_action(ReplayAction::JumpToBar(total - 4));
+            app.push_replay_window_to_chart();
+            frame(&mut app);
+            let driver = app.chart.replay_driver().cloned().unwrap();
+            let recorded: Vec<_> = (app.replay_recording.as_ref().unwrap().instruments.iter())
+                .map(|instrument| instrument.symbol.clone())
+                .collect();
+            assert_eq!(recorded, ["TOKENA", "TOKENB"]);
+            let mut steps = vec![shown(&app)];
+            // The cursor is in the 15:00 five-minute bar, the first that TOKENB recorded.
+            let other_times: Vec<_> = steps[0].2.iter().map(|bar| bar.time).collect();
+            assert_eq!(other_times, [start]);
+            assert!(steps[0].3.is_some(), "TOKENB shows its recorded book");
+            if round_trip {
+                app.handle_replay_control(ReplayControlAction::SetScope(ReplayScope::ThisChart));
+                frame(&mut app);
+                assert!(app.extra_charts[0].chart.replay_driver().is_none());
+                app.handle_replay_control(ReplayControlAction::SetScope(ReplayScope::AllCharts));
+                frame(&mut app);
+                assert_eq!(app.extra_charts[0].chart.symbol(), "TOKENB");
+                assert_eq!(
+                    shown(&app),
+                    steps[0],
+                    "TOKENB rejoins at the unchanged cursor"
+                );
+            }
+            for _ in 0..3 {
+                app.handle_replay_control(ReplayControlAction::NextBar);
+                frame(&mut app);
+                for chart in [&app.chart, &app.extra_charts[0].chart] {
+                    assert!(
+                        chart
+                            .replay_driver()
+                            .is_some_and(|shared| Arc::ptr_eq(shared, &driver))
+                    );
+                }
+                steps.push(shown(&app));
+            }
+            app.handle_replay_control(ReplayControlAction::Play);
+            frame(&mut app);
+            assert!(app.replay.as_ref().unwrap().state.is_playing());
+            assert_eq!(
+                app.chart.replay_time(),
+                app.extra_charts[0].chart.replay_time()
+            );
+            runs.push(steps);
+        }
+        assert_eq!(runs[0], runs[1]);
+    }
+
+    /// Resume validates execution sessions against their recording before starting anything:
+    /// the recording saved with the session, or for an older save the feed's capture, keeping
+    /// the saved execution and its next step or reporting the missing recording.
+    #[test]
+    fn resuming_a_trade_replay_needs_its_recording() {
+        use super::super::tests::{AppStorage, settle};
+        let ctx = egui::Context::default();
+        let start = "2026-11-12T15:00:00Z".parse().unwrap();
+        let until = start + chrono::TimeDelta::seconds(90);
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            start,
+            true,
+        );
+        settle(&mut app, &ctx);
+        app.advance_sample_to(until);
+        settle(&mut app, &ctx);
+        app.start_replay_at(app.chart.bars(SeriesId::MAIN).len() - 1);
+        let interval = Timeframe::Ticks(NonZeroU64::MIN);
+        app.set_replay_interval(interval);
+        settle(&mut app, &ctx);
+        assert!(app.chart.replay_driver().is_some());
+        app.handle_replay_control(ReplayControlAction::PreviousBar);
+        app.handle_replay_control(ReplayControlAction::PreviousBar);
+        let saved = app.chart.replay_time();
+        app.handle_replay_control(ReplayControlAction::NextBar);
+        settle(&mut app, &ctx);
+        let next = (
+            app.chart.replay_time(),
+            app.chart.bars(SeriesId::MAIN).to_vec(),
+        );
+        app.handle_replay_control(ReplayControlAction::PreviousBar);
+        assert_eq!(app.chart.replay_time(), saved);
+        app.stop_replay();
+        let session = app.replay_session.clone();
+        let mut storage = AppStorage::default();
+        eframe::App::save(&mut *app, &mut storage);
+        // (recording saved, capture regenerated): a reload an hour later plays the saved
+        // recording; an older save needs the feed's capture, and refuses without it.
+        for (saved_recording, recorded) in [(true, false), (false, true), (false, false)] {
+            if !saved_recording {
+                // Older trade sessions carry neither the recording nor the execution time.
+                eframe::Storage::remove_string(&mut storage, "replay_session_recording");
+                eframe::set_value(
+                    &mut storage,
+                    "replay_session_cutoff",
+                    &None::<DateTime<Utc>>,
+                );
+            }
+            let later = until + chrono::TimeDelta::hours(1);
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&storage);
+            let mut restored = DemoApp::new_at(&cc, if recorded { start } else { later }, true);
+            settle(&mut restored, &ctx);
+            if recorded {
+                restored.advance_sample_to(until);
+                settle(&mut restored, &ctx);
+            }
+            assert_eq!(restored.replay_session, session);
+            restored.apply_replay_start(ReplayStartAction::Resume);
+            if saved_recording || recorded {
+                assert!(restored.chart.replay_driver().is_some());
+                assert_eq!(restored.replay_interval, interval);
+                assert_eq!(restored.chart.replay_time(), saved);
+                let state = &restored.replay.as_ref().unwrap().state;
+                let saved_session = &session.as_ref().unwrap().0;
+                assert!(!state.is_playing());
+                assert_eq!(state.speed.multiplier(), saved_session.speed);
+                assert_eq!(state.scope, saved_session.scope);
+                restored.handle_replay_control(ReplayControlAction::NextBar);
+                settle(&mut restored, &ctx);
+                assert_eq!(
+                    (
+                        restored.chart.replay_time(),
+                        restored.chart.bars(SeriesId::MAIN).to_vec()
+                    ),
+                    next
+                );
+            } else {
+                assert!(restored.replay.is_none());
+                assert!(restored.chart.replay_time().is_none());
+                assert!(restored.chart.replay_driver().is_none());
+                assert_eq!(restored.replay_session, session);
+                assert!(frames(&mut restored, &ctx).iter().any(|text| {
+                    text == "Saved replay needs its market recording, which is no longer available"
+                }));
+            }
+        }
+    }
+
+    /// An imported recording becomes the saved replay session, in place of an older one: after a
+    /// reload Resume opens it again at the saved execution, speed and update interval, with the
+    /// same bars and next step. Without its recording, which the web leaves out when it is too
+    /// large, Resume keeps the session and asks for the file; opening that file resumes it the
+    /// same way.
+    #[test]
+    fn resuming_reopens_an_imported_recording() {
+        use super::super::tests::{AppStorage, settle};
+        let ctx = egui::Context::default();
+        let start = "2026-11-12T15:00:00Z".parse().unwrap();
+        let until = start + chrono::TimeDelta::seconds(90);
+        let at = |app: &DemoApp| {
+            (
+                app.chart.replay_time(),
+                app.replay.as_ref().map(|replay| replay.state.curr_bar),
+                app.chart.bars(SeriesId::MAIN).to_vec(),
+            )
+        };
+        // (an ordinary replay saved before the import, a file above the browser saving budget)
+        for (previous, large) in [(false, false), (true, false), (true, true)] {
+            let kept = !large || !cfg!(target_arch = "wasm32");
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                start,
+                true,
+            );
+            settle(&mut app, &ctx);
+            app.switch_timeframe(Timeframe::Min1);
+            settle(&mut app, &ctx);
+            app.advance_sample_to(until);
+            settle(&mut app, &ctx);
+            let mut events = Vec::new();
+            app.live.read_recording(&mut events);
+            if large {
+                // Ten thousand executions encode to more than the web saving budget.
+                let symbol = app.state.symbol.clone();
+                let book = egui_charts::model::OrderBook {
+                    ts: start,
+                    symbol: symbol.clone(),
+                    bids: vec![],
+                    asks: vec![],
+                };
+                events = vec![ReplayEvent::new(
+                    &symbol,
+                    start,
+                    0,
+                    MarketEvent::DepthSnapshot { sequence: 0, book },
+                )];
+                for i in 0..10_000 {
+                    let time = start + chrono::TimeDelta::milliseconds(i);
+                    let id = i as u64 + 1;
+                    let tick = Tick::new(time, 100.0, 1.0, Some(OrderSide::Buy)).with_id(id);
+                    events.push(ReplayEvent::new(
+                        &symbol,
+                        time,
+                        id,
+                        MarketEvent::Trade(tick),
+                    ));
+                }
+            }
+            let bytes = recording_bytes(&app.live.instrument(), &events).unwrap();
+            if previous {
+                app.start_replay_at(app.chart.bars(SeriesId::MAIN).len() / 2);
+                app.stop_replay();
+                assert_eq!(
+                    app.replay_session.as_ref().map(|(_, interval)| *interval),
+                    Some(Timeframe::Min1)
+                );
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.recording_files.selected = Some(rx);
+            tx.send(Ok(Some(bytes.clone()))).unwrap();
+            for _ in 0..16 {
+                settle(&mut app, &ctx);
+                if app.recording_files.opened {
+                    break;
+                }
+            }
+            assert!(app.recording_files.opened);
+            app.set_replay_scope(ReplayScope::AllCharts);
+            app.handle_replay_control(ReplayControlAction::GoToEnd);
+            app.handle_replay_control(ReplayControlAction::PreviousBar);
+            app.handle_replay_control(ReplayControlAction::SetSpeed(3.0));
+            settle(&mut app, &ctx);
+            let saved = at(&app);
+            if large {
+                assert_eq!(
+                    saved.0,
+                    Some(
+                        start
+                            + chrono::TimeDelta::milliseconds(9998)
+                            + chrono::TimeDelta::nanoseconds(1)
+                    )
+                );
+                assert_eq!(saved.1, Some(9998));
+                assert_eq!(saved.2.last().unwrap().volume, 9999.0);
+            }
+            app.handle_replay_control(ReplayControlAction::NextBar);
+            settle(&mut app, &ctx);
+            let next = at(&app);
+            app.handle_replay_control(ReplayControlAction::PreviousBar);
+            settle(&mut app, &ctx);
+            assert_eq!(at(&app), saved);
+            let mut storage = AppStorage::default();
+            eframe::App::save(&mut *app, &mut storage);
+            // The production browser save omits the large file; desktop retains it.
+            assert_eq!(
+                eframe::Storage::get_string(&storage, "replay_session_recording").is_some(),
+                kept
+            );
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&storage);
+            let mut restored = DemoApp::new_at(&cc, until + chrono::TimeDelta::hours(1), true);
+            settle(&mut restored, &ctx);
+            let paused = restored.live.paused();
+            restored.apply_replay_start(ReplayStartAction::Resume);
+            settle(&mut restored, &ctx);
+            if !kept {
+                assert!(restored.replay.is_none() && !restored.recording_files.opened);
+                assert!(restored.chart.replay_driver().is_none());
+                assert_eq!(restored.live.paused(), paused);
+                assert_eq!(restored.replay_session, app.replay_session);
+                assert!(frames(&mut restored, &ctx).iter().any(|text| {
+                    text == "Saved replay needs its recording file: open it again from Market recording > Open local recording"
+                }));
+                // A file selected before connecting visitor data can arrive afterwards.
+                use super::super::owndata::profile::{History, Interval, Profile};
+                let own = Profile {
+                    name: "Visitor".into(),
+                    symbols: vec!["VISITOR".into(), app.state.symbol.clone()],
+                    intervals: vec![Interval {
+                        chart: Timeframe::Min5,
+                        service: "5m".into(),
+                    }],
+                    history: Some(History {
+                        url: "http://127.0.0.1:9/bars".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                restored.recording_files.selected = Some(rx);
+                restored.connect_own_data(own, super::super::owndata::Secrets::new());
+                let shown = (restored.state.symbol.clone(), restored.state.timeframe);
+                assert_eq!(shown, ("VISITOR".into(), Timeframe::Min5));
+                let pending = restored.replay_session.clone();
+                let cutoff = restored.replay_session_cutoff;
+                let automatic = restored.replay_session_automatic;
+                let paused = (
+                    restored.live.paused(),
+                    restored.own_data.as_ref().unwrap().paused,
+                );
+                tx.send(Ok(Some(bytes.clone()))).unwrap();
+                for _ in 0..64 {
+                    restored.poll_recording(&ctx);
+                }
+                assert_eq!(
+                    (restored.state.symbol.clone(), restored.state.timeframe),
+                    shown,
+                    "a refused replay file must preserve the displayed source"
+                );
+                assert!(restored.replay.is_none());
+                assert!(!restored.recording_files.opened);
+                assert!(restored.chart.replay_driver().is_none());
+                assert!(restored.replay_session_recording.is_none());
+                assert!(restored.replay_session_imported);
+                assert_eq!(restored.replay_session, pending);
+                assert_eq!(restored.replay_session_cutoff, cutoff);
+                assert_eq!(restored.replay_session_automatic, automatic);
+                assert_eq!(
+                    (
+                        restored.live.paused(),
+                        restored.own_data.as_ref().unwrap().paused,
+                    ),
+                    paused
+                );
+                restored.leave_own_data();
+                // Opening the identical file it asks for resumes the saved session.
+                let (tx, rx) = std::sync::mpsc::channel();
+                restored.recording_files.selected = Some(rx);
+                tx.send(Ok(Some(bytes))).unwrap();
+                for _ in 0..64 {
+                    settle(&mut restored, &ctx);
+                    if restored.recording_files.opened {
+                        break;
+                    }
+                }
+                // The chart shows the resumed bars on the frame after the file opened.
+                settle(&mut restored, &ctx);
+            }
+            assert!(restored.recording_files.opened, "previous {previous}");
+            assert!(restored.chart.replay_driver().is_some());
+            assert_eq!(restored.replay_interval, Timeframe::Ticks(NonZeroU64::MIN));
+            let state = &restored.replay.as_ref().unwrap().state;
+            assert!(!state.is_playing());
+            assert_eq!(state.speed.multiplier(), 3.0);
+            assert_eq!(state.scope, ReplayScope::AllCharts);
+            assert_eq!(at(&restored), saved);
+            assert_eq!(restored.replay_scope, app.replay_scope);
+            assert_eq!(restored.state.symbol, app.state.symbol);
+            assert_eq!(restored.state.timeframe, app.state.timeframe);
+            assert_eq!(restored.replay_session, app.replay_session);
+            assert_eq!(restored.replay_session_cutoff, app.replay_session_cutoff);
+            assert_eq!(
+                restored.replay_control.uses_automatic_update_interval(),
+                app.replay_control.uses_automatic_update_interval()
+            );
+            restored.handle_replay_control(ReplayControlAction::NextBar);
+            settle(&mut restored, &ctx);
+            assert_eq!(at(&restored), next);
+        }
+    }
+
+    #[test]
+    fn saved_recording_outside_the_playback_range_refuses_safely() {
+        use super::super::tests::{AppStorage, settle};
+        let ctx = egui::Context::default();
+        let start = "2026-11-12T15:00:00Z".parse().unwrap();
+        let until = start + chrono::TimeDelta::seconds(90);
+        for merged in [true, false] {
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                start,
+                true,
+            );
+            settle(&mut app, &ctx);
+            if merged {
+                app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
+                app.layout.sync.sync_symbol = false;
+                app.activate_chart_slot(1);
+                app.switch_symbol("STOCKA");
+                settle(&mut app, &ctx);
+                app.advance_sample_to(until);
+                settle(&mut app, &ctx);
+                app.activate_chart_slot(0);
+            }
+            app.advance_sample_to(until);
+            settle(&mut app, &ctx);
+            app.start_replay_at(app.chart.bars(SeriesId::MAIN).len() - 1);
+            app.set_replay_interval(Timeframe::Ticks(NonZeroU64::MIN));
+            settle(&mut app, &ctx);
+            app.stop_replay();
+            let session = app.replay_session.clone();
+            let cutoff = app.replay_session_cutoff;
+            let recording = app.replay_session_recording.as_ref().unwrap();
+            let mut events = recording.events.clone();
+            let mut last = events
+                .iter()
+                .find(|event| {
+                    event.symbol == app.state.symbol && matches!(event.event, MarketEvent::Quote(_))
+                })
+                .unwrap()
+                .clone();
+            last.time = DateTime::<Utc>::MAX_UTC;
+            last.sequence = 0;
+            if let MarketEvent::Quote(quote) = &mut last.event {
+                quote.ts = last.time;
+            }
+            // Captures are grouped by symbol, so the latest time need not be the last event.
+            let at = events
+                .iter()
+                .rposition(|event| event.symbol == last.symbol)
+                .unwrap()
+                + 1;
+            events.insert(at, last);
+            assert_eq!(at + 1 < events.len(), merged);
+            app.replay_session_recording = Some(Arc::new(ReplayRecording {
+                events,
+                instruments: recording.instruments.clone(),
+                saved: std::sync::OnceLock::new(),
+            }));
+            let mut storage = AppStorage::default();
+            eframe::App::save(&mut *app, &mut storage);
+            let saved: SavedRecording =
+                eframe::get_value(&storage, "replay_session_recording").unwrap();
+            assert!(saved.events.len() / 2 < SAVED_RECORDING_BYTES);
+            assert!(saved.events.len() / 2 < MAX_RECORDING_BYTES);
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&storage);
+            let mut restored = DemoApp::new_at(&cc, start + chrono::TimeDelta::hours(1), true);
+            settle(&mut restored, &ctx);
+            let paused = restored.live.paused();
+            let extra_paused: Vec<_> = restored
+                .extra_charts
+                .iter()
+                .map(|extra| extra.live.paused())
+                .collect();
+            restored.apply_replay_start(ReplayStartAction::Resume);
+            assert!(restored.replay.is_none());
+            assert!(!restored.state.replay_active);
+            assert!(restored.chart.replay_time().is_none());
+            assert!(restored.chart.replay_driver().is_none());
+            assert!(restored.replay_session_recording.is_none());
+            assert_eq!(restored.replay_session, session);
+            assert_eq!(restored.replay_session_cutoff, cutoff);
+            assert_eq!(restored.state.timeframe, app.state.timeframe);
+            assert_eq!(restored.live.paused(), paused);
+            for (extra, paused) in restored.extra_charts.iter().zip(extra_paused) {
+                assert_eq!(extra.live.paused(), paused);
+                assert!(extra.chart.replay_driver().is_none());
+                assert!(extra.chart.replay_time().is_none());
+            }
+            assert!(frames(&mut restored, &ctx).iter().any(|text| {
+                text == "Saved replay needs its market recording, which is no longer available"
+            }));
+        }
+    }
+
+    /// Resume keeps the saved update policy: Automatic follows later chart interval changes,
+    /// a fixed interval stays, and an older save stays fixed.
+    #[test]
+    fn resuming_keeps_the_update_interval_policy() {
+        use super::super::tests::{AppStorage, settle};
+        let ctx = egui::Context::default();
+        let now = "2026-11-12T15:00:00Z".parse().unwrap();
+        // (Automatic chosen, policy saved, update interval once the chart turns daily)
+        for (automatic, saved, daily) in [
+            (true, true, Timeframe::Day1),
+            (false, true, Timeframe::Hour1),
+            (true, false, Timeframe::Hour1),
+        ] {
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                now,
+                true,
+            );
+            settle(&mut app, &ctx);
+            app.switch_timeframe(Timeframe::Hour1);
+            settle(&mut app, &ctx);
+            app.start_replay_at(10);
+            if automatic {
+                app.set_automatic_replay_interval();
+            }
+            assert_eq!(
+                app.replay_control.uses_automatic_update_interval(),
+                automatic
+            );
+            let mut storage = AppStorage::default();
+            eframe::App::save(&mut *app, &mut storage);
+            if !saved {
+                eframe::Storage::remove_string(&mut storage, "replay_session_automatic");
+            }
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&storage);
+            let mut restored = DemoApp::new_at(&cc, now, true);
+            settle(&mut restored, &ctx);
+            restored.apply_replay_start(ReplayStartAction::Resume);
+            assert_eq!(restored.chart.replay_time(), app.chart.replay_time());
+            assert_eq!(
+                (
+                    restored.replay_interval,
+                    restored.replay_control.uses_automatic_update_interval()
+                ),
+                (Timeframe::Hour1, automatic && saved)
+            );
+            restored.switch_timeframe(Timeframe::Day1);
+            settle(&mut restored, &ctx);
+            assert_eq!(
+                restored.replay_interval, daily,
+                "automatic {automatic}, saved {saved}"
+            );
+        }
+    }
+
+    #[test]
+    fn resuming_after_symbol_activation_keeps_execution_positions() {
+        use super::super::tests::{AppStorage, settle};
+
+        let ctx = egui::Context::default();
+        let start = "2026-11-12T15:00:00Z".parse().unwrap();
+        let until = start + chrono::TimeDelta::seconds(90);
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            start,
+            true,
+        );
+        let record = |app: &mut DemoApp| {
+            settle(app, &ctx);
+            app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
+            app.layout.sync.sync_symbol = false;
+            app.activate_chart_slot(1);
+            app.switch_symbol("STOCKA");
+            app.switch_timeframe(Timeframe::Min5);
+            settle(app, &ctx);
+            app.advance_sample_to(until);
+            settle(app, &ctx);
+            app.activate_chart_slot(0);
+            app.switch_symbol("SAMPLE");
+            app.switch_timeframe(Timeframe::Min1);
+            settle(app, &ctx);
+            app.advance_sample_to(until);
+            settle(app, &ctx);
+        };
+        record(&mut app);
+        assert_eq!(app.replay_scope, ReplayScope::AllCharts);
+        let interval = Timeframe::Ticks(NonZeroU64::MIN);
+        let extra = &app.extra_charts[0];
+        assert_eq!(extra.chart.symbol(), "STOCKA");
+        let other_bars = {
+            let mut events = Vec::new();
+            extra.live.read_recording(&mut events);
+            let ticks: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.event {
+                    MarketEvent::Trade(tick) => Some(tick.clone()),
+                    _ => None,
+                })
+                .collect();
+            egui_charts::data::aggregate_trades_with_tick_size(
+                &ticks,
+                source_clock(&extra.chart, interval),
+                extra.live.instrument().tick_size,
+            )
+            .unwrap()
+        };
+        assert!(other_bars.len() > 10);
+        app.start_replay_at(app.chart.bars(SeriesId::MAIN).len() - 1);
+        app.set_replay_interval(interval);
+        let source = app.replay.as_ref().unwrap().visible_bars();
+        let index = source
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, bar)| {
+                (bar.time > other_bars[0].time
+                    && bar.time < other_bars.last().unwrap().time
+                    && other_bars
+                        .binary_search_by_key(&bar.time, |bar| bar.time)
+                        .is_err())
+                .then_some(index)
+            })
+            .expect("the symbols have distinct executions within their shared recording window");
+        app.replay
+            .as_mut()
+            .unwrap()
+            .handle_action(ReplayAction::JumpToBar(index));
+        app.push_replay_window_to_chart();
+        let cutoff = app.chart.replay_time().unwrap();
+        app.layout.set_active(1);
+        ctx.run_ui(egui::RawInput::default(), |ui| demo(&mut app, ui))
+            .drop_without_applying_deltas();
+        settle(&mut app, &ctx);
+        assert_eq!(app.chart.symbol(), "STOCKA");
+        assert_eq!(app.chart.replay_time(), Some(cutoff));
+        assert!(app.chart.replay_driver().is_some());
+        let prefix = (
+            app.chart.bars(SeriesId::MAIN).to_vec(),
+            app.extra_charts[0].chart.bars(SeriesId::MAIN).to_vec(),
+        );
+        app.stop_replay();
+        let mut storage = AppStorage::default();
+        eframe::App::save(&mut *app, &mut storage);
+        for reload in [false, true] {
+            if reload {
+                let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                cc.storage = Some(&storage);
+                app = DemoApp::new_at(&cc, start, true);
+                record(&mut app);
+            }
+            app.apply_replay_start(ReplayStartAction::Resume);
+            settle(&mut app, &ctx);
+            assert_eq!(app.chart.symbol(), "STOCKA");
+            assert!(app.chart.replay_driver().is_some());
+            assert_eq!(app.chart.replay_time(), Some(cutoff), "reload: {reload}");
+            assert_eq!(
+                (
+                    app.chart.bars(SeriesId::MAIN).to_vec(),
+                    app.extra_charts[0].chart.bars(SeriesId::MAIN).to_vec(),
+                ),
+                prefix,
+                "reload: {reload}"
+            );
+            app.handle_replay_control(ReplayControlAction::NextBar);
+            let next = other_bars.partition_point(|bar| bar.time < cutoff);
+            assert_eq!(
+                app.chart.replay_time(),
+                Some(other_bars[next].time + chrono::TimeDelta::nanoseconds(1))
+            );
+        }
+    }
+
     /// With All charts the update list offers only steps that every replayed chart can use, and
     /// a new replay, a change of scope and a change of the chart interval keep such a step. One
     /// step with each offered interval moves a 5-minute chart by at most one of its bars.
@@ -3404,6 +4625,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recording_transport_keeps_equal_time_execution_positions() {
+        use super::super::tests::settle;
+        use egui_charts::model::{OrderBook, Tick};
+
+        let ctx = egui::Context::default();
+        let time = "2026-11-12T15:00:00Z".parse().unwrap();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            time,
+            true,
+        );
+        settle(&mut app, &ctx);
+        let ticks: Vec<_> = (1..=3)
+            .map(|i| Tick::new(time, 100.0 + i as f64, i as f64, Some(OrderSide::Buy)).with_id(i))
+            .collect();
+        let bars = egui_charts::data::aggregate_trades(
+            &ticks,
+            BarClock::new(Timeframe::Ticks(NonZeroU64::MIN)),
+        )
+        .unwrap();
+        let mut events = vec![ReplayEvent::new(
+            &app.state.symbol,
+            time,
+            0,
+            MarketEvent::DepthSnapshot {
+                sequence: 0,
+                book: OrderBook {
+                    ts: time,
+                    symbol: app.state.symbol.clone(),
+                    bids: Vec::new(),
+                    asks: Vec::new(),
+                },
+            },
+        )];
+        events.extend(ticks.into_iter().enumerate().map(|(i, tick)| {
+            ReplayEvent::new(
+                &app.state.symbol,
+                time,
+                i as u64 + 1,
+                MarketEvent::Trade(tick),
+            )
+        }));
+        let instrument = app.live.instrument();
+        let recording = Arc::new(ReplayRecording {
+            events: events.clone(),
+            instruments: vec![instrument.clone()],
+            saved: std::sync::OnceLock::new(),
+        });
+        let driver = Arc::new(ReplayDriver::new(events, vec![instrument.clone()]).unwrap());
+        app.open_recording(LoadedRecording {
+            driver: driver.clone(),
+            instrument,
+            bars,
+            recording,
+        })
+        .unwrap();
+        settle(&mut app, &ctx);
+        app.handle_replay_control(ReplayControlAction::NextBar);
+        settle(&mut app, &ctx);
+        let position = |app: &DemoApp| {
+            (
+                app.chart.replay_time().unwrap(),
+                app.chart.bars(SeriesId::MAIN).last().unwrap().volume,
+            )
+        };
+        let after = chrono::TimeDelta::nanoseconds(1);
+        assert_eq!(position(&app), (time + after * 2, 3.0));
+        let mut positions = Vec::new();
+        app.handle_replay_control(ReplayControlAction::GoToStart);
+        settle(&mut app, &ctx);
+        positions.push(position(&app));
+        app.handle_replay_control(ReplayControlAction::GoToEnd);
+        settle(&mut app, &ctx);
+        positions.push(position(&app));
+        app.start_replay_at(2);
+        settle(&mut app, &ctx);
+        positions.push(position(&app));
+        assert_eq!(
+            positions,
+            [
+                (time + after, 1.0),
+                (time + after * 3, 6.0),
+                (time + after * 3, 6.0)
+            ]
+        );
+        assert_eq!(driver.time_range(), Some((time, time)));
+        driver.seek(time);
+        settle(&mut app, &ctx);
+        assert_eq!(app.chart.bars(SeriesId::MAIN).last().unwrap().volume, 6.0);
+    }
+
     /// Starts chosen on the replay bar while an imported recording replays stay in that recording
     /// and place its clock at the chosen execution or bar, until Exit replay.
     #[test]
@@ -3459,5 +4772,314 @@ mod tests {
         app.stop_replay();
         assert!(!app.recording_files.opened && app.chart.replay_driver().is_none());
         assert_eq!(app.bars, app.chart.bars(SeriesId::MAIN));
+    }
+
+    /// An imported recording under All charts replays on both charts of its symbol at their own
+    /// intervals, through steps, rewinds and activation; This chart leaves the other one live.
+    #[test]
+    fn imported_recording_keeps_the_all_charts_scope() {
+        use super::super::tests::{settle, ui_click};
+        use egui_charts::model::{OrderBook, Tick};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let time: DateTime<Utc> = "2026-11-12T15:00:00Z".parse().unwrap();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            time,
+            true,
+        );
+        settle(&mut app, &ctx);
+        app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
+        app.activate_chart_slot(1);
+        app.switch_timeframe(Timeframe::Min5);
+        app.activate_chart_slot(0);
+        app.switch_timeframe(Timeframe::Min1);
+        settle(&mut app, &ctx);
+        assert_eq!(app.replay_scope, ReplayScope::AllCharts);
+        // Executions at minutes 0, 1, 4 and 6 of 101 + i at size 1 + i.
+        let times: Vec<_> = [0, 1, 4, 6]
+            .map(|minute| time + chrono::TimeDelta::minutes(minute))
+            .to_vec();
+        let ticks: Vec<_> = (0..4)
+            .map(|i| {
+                Tick::new(
+                    times[i],
+                    101.0 + i as f64,
+                    1.0 + i as f64,
+                    Some(OrderSide::Buy),
+                )
+                .with_id(i as u64 + 1)
+            })
+            .collect();
+        let bars = egui_charts::data::aggregate_trades(
+            &ticks,
+            BarClock::new(Timeframe::Ticks(NonZeroU64::MIN)),
+        )
+        .unwrap();
+        let mut events = vec![ReplayEvent::new(
+            &app.state.symbol,
+            time,
+            0,
+            MarketEvent::DepthSnapshot {
+                sequence: 0,
+                book: OrderBook {
+                    ts: time,
+                    symbol: app.state.symbol.clone(),
+                    bids: Vec::new(),
+                    asks: Vec::new(),
+                },
+            },
+        )];
+        events.extend(ticks.into_iter().enumerate().map(|(i, tick)| {
+            ReplayEvent::new(
+                &app.state.symbol,
+                tick.ts,
+                i as u64 + 1,
+                MarketEvent::Trade(tick),
+            )
+        }));
+        let instrument = app.live.instrument();
+        let recording = Arc::new(ReplayRecording {
+            events: events.clone(),
+            instruments: vec![instrument.clone()],
+            saved: std::sync::OnceLock::new(),
+        });
+        let driver = Arc::new(ReplayDriver::new(events, vec![instrument.clone()]).unwrap());
+        app.open_recording(LoadedRecording {
+            driver: driver.clone(),
+            instrument,
+            bars,
+            recording,
+        })
+        .unwrap();
+        // Hand values per execution: last bar (minute, volume, close) at one and five minutes.
+        let expected = [
+            ((0, 1.0, 101.0), (0, 1.0, 101.0)),
+            ((1, 2.0, 102.0), (0, 3.0, 102.0)),
+            ((4, 3.0, 103.0), (0, 6.0, 103.0)),
+            ((6, 4.0, 104.0), (5, 4.0, 104.0)),
+        ];
+        let check = |app: &mut DemoApp, at: usize, scope: ReplayScope| {
+            settle(app, &ctx);
+            let slots = if scope == ReplayScope::AllCharts {
+                vec![0, 1]
+            } else {
+                vec![app.layout_slot]
+            };
+            assert_eq!(app.replay_slots, slots);
+            assert!(app.recording_files.opened);
+            assert_eq!(app.replay.as_ref().unwrap().state.curr_bar, at);
+            assert_eq!(app.replay.as_ref().unwrap().state.scope, scope);
+            assert_eq!(driver.time(), times[at]);
+            for (active, chart) in [(true, &*app.chart), (false, &*app.extra_charts[0].chart)] {
+                let interval = chart.timeframe();
+                if !active && scope == ReplayScope::ThisChart {
+                    assert_eq!(chart.replay_time(), None, "{interval:?}");
+                    assert!(chart.replay_driver().is_none());
+                    continue;
+                }
+                assert_eq!(
+                    chart.replay_time(),
+                    Some(times[at] + chrono::TimeDelta::nanoseconds(1)),
+                    "{interval:?}"
+                );
+                assert!(Arc::ptr_eq(chart.replay_driver().unwrap(), &driver));
+                let (minute, volume, close) = if interval == Some(Timeframe::Min1) {
+                    expected[at].0
+                } else {
+                    expected[at].1
+                };
+                let last = chart.bars(SeriesId::MAIN).last().unwrap();
+                assert_eq!(
+                    (last.time, last.volume, last.close),
+                    (time + chrono::TimeDelta::minutes(minute), volume, close),
+                    "{interval:?}"
+                );
+            }
+        };
+        check(&mut app, 0, ReplayScope::AllCharts);
+        for (action, at) in [
+            (ReplayControlAction::NextBar, 1),
+            (ReplayControlAction::NextBar, 2),
+            (ReplayControlAction::GoToEnd, 3),
+            (ReplayControlAction::GoToStart, 0),
+            (ReplayControlAction::NextBar, 1),
+        ] {
+            app.handle_replay_control(action);
+            check(&mut app, at, ReplayScope::AllCharts);
+        }
+        // The five-minute chart takes over at the cursor with the recording's four executions.
+        app.activate_chart_slot(1);
+        assert_eq!(
+            (app.layout_slot, app.state.timeframe, app.bars.len()),
+            (1, Timeframe::Min5, 4)
+        );
+        check(&mut app, 1, ReplayScope::AllCharts);
+        app.handle_replay_control(ReplayControlAction::NextBar);
+        check(&mut app, 2, ReplayScope::AllCharts);
+        let size = egui::vec2(1440.0, 900.0);
+        for (scope, label) in [
+            (ReplayScope::ThisChart, "This chart"),
+            (ReplayScope::AllCharts, "All charts"),
+        ] {
+            click_replay_ui(&mut app, &ctx, "Replay start");
+            click_replay_ui(&mut app, &ctx, label);
+            ui_click(&ctx, size, egui::pos2(1400.0, 400.0), |ui| {
+                replay_test_ui(&mut app, ui)
+            });
+            check(&mut app, 2, scope);
+            app.handle_replay_control(ReplayControlAction::NextBar);
+            check(&mut app, 3, scope);
+            app.handle_replay_control(ReplayControlAction::PreviousBar);
+            check(&mut app, 2, scope);
+        }
+        app.handle_replay_control(ReplayControlAction::Stop);
+        assert!(!app.recording_files.opened);
+        for chart in [&app.chart, &app.extra_charts[0].chart] {
+            assert!(chart.replay_time().is_none() && chart.replay_driver().is_none());
+        }
+    }
+
+    /// Every execution the replay driver counts is a cursor position, order fills included: one
+    /// step visits a fill, a step back restores the execution before it, and a recording whose
+    /// executions are all fills exports and imports. A trade id recorded twice is one position,
+    /// and its volume counts once.
+    #[test]
+    fn recorded_order_fills_are_replay_positions() {
+        use super::super::tests::settle;
+        use egui_charts::data::RestingOrder;
+
+        let ctx = egui::Context::default();
+        let start: DateTime<Utc> = "2026-11-12T15:00:00Z".parse().unwrap();
+        let s = |n: i64| start + chrono::TimeDelta::seconds(n);
+        let ns = chrono::TimeDelta::nanoseconds(1);
+        let tick = |time, price, size| Tick::new(time, price, size, Some(OrderSide::Buy));
+        let trade = |time, price, size| (time, MarketEvent::Trade(tick(time, price, size)));
+        let traded = |id, time, price, size| {
+            (
+                time,
+                MarketEvent::Trade(tick(time, price, size).with_id(id)),
+            )
+        };
+        let fill = |sequence, id, time, price, size| {
+            let trade = Some(tick(time, price, size));
+            let event = OrderEvent::Execute { id, size, trade };
+            (time, MarketEvent::Order { sequence, event })
+        };
+        let orders = vec![
+            RestingOrder::new(1, OrderSide::Sell, 101.0, 1.0),
+            RestingOrder::new(2, OrderSide::Sell, 102.0, 2.0),
+        ];
+        // The executions after an order snapshot, and the cursor time, chart volume and close
+        // at each of them.
+        let rows = [
+            (
+                "repeated id",
+                vec![
+                    traded(1, s(1), 101.0, 1.0),
+                    traded(1, s(1), 101.0, 1.0),
+                    traded(2, s(1), 103.0, 2.0),
+                ],
+                vec![(s(1) + ns, 1.0, 101.0), (s(1) + ns * 2, 3.0, 103.0)],
+            ),
+            (
+                "mixed",
+                vec![
+                    trade(s(1), 101.0, 1.0),
+                    fill(1, 2, s(2), 102.0, 2.0),
+                    trade(s(3), 103.0, 4.0),
+                ],
+                vec![
+                    (s(1) + ns, 1.0, 101.0),
+                    (s(2) + ns, 3.0, 102.0),
+                    (s(3) + ns, 7.0, 103.0),
+                ],
+            ),
+            (
+                "equal time",
+                vec![
+                    trade(s(1), 101.0, 1.0),
+                    fill(1, 2, s(1), 102.0, 2.0),
+                    trade(s(1), 103.0, 4.0),
+                ],
+                vec![
+                    (s(1) + ns, 1.0, 101.0),
+                    (s(1) + ns * 2, 3.0, 102.0),
+                    (s(1) + ns * 3, 7.0, 103.0),
+                ],
+            ),
+            (
+                "fills only",
+                vec![fill(1, 1, s(1), 101.0, 1.0), fill(2, 2, s(2), 102.0, 2.0)],
+                vec![(s(1) + ns, 1.0, 101.0), (s(2) + ns, 3.0, 102.0)],
+            ),
+        ];
+        for (name, events, expected) in rows {
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                start,
+                true,
+            );
+            settle(&mut app, &ctx);
+            let symbol = app.state.symbol.clone();
+            let mut capture = Capture::new();
+            let snapshot = MarketEvent::OrderSnapshot {
+                sequence: 0,
+                orders: orders.clone(),
+            };
+            capture.push(&symbol, start, snapshot);
+            for (time, event) in events {
+                capture.push(&symbol, time, event);
+            }
+            let mut recorded = Vec::new();
+            capture.read_into(&mut recorded);
+            let bytes = recording_bytes(&app.live.instrument(), &recorded)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut import = RecordingImport::new(bytes).unwrap();
+            while !import.read_batch().unwrap() {}
+            let loaded = import.finish().unwrap_or_else(|e| panic!("{name}: {e}"));
+            app.open_recording(loaded).unwrap();
+            settle(&mut app, &ctx);
+            let position = |app: &DemoApp| {
+                let bar = app.chart.bars(SeriesId::MAIN).last().unwrap();
+                (
+                    app.chart.replay_time().unwrap(),
+                    bar.volume,
+                    bar.close,
+                    app.chart.replay_driver().unwrap().is_finished(),
+                )
+            };
+            app.handle_replay_control(ReplayControlAction::GoToEnd);
+            settle(&mut app, &ctx);
+            let mut positions = vec![position(&app)];
+            app.handle_replay_control(ReplayControlAction::GoToStart);
+            settle(&mut app, &ctx);
+            positions.push(position(&app));
+            let steps = expected.len() - 1;
+            for action in std::iter::repeat_n(ReplayControlAction::NextBar, steps)
+                .chain(std::iter::repeat_n(ReplayControlAction::PreviousBar, steps))
+            {
+                app.handle_replay_control(action);
+                settle(&mut app, &ctx);
+                positions.push(position(&app));
+            }
+            let &(time, volume, close) = expected.last().unwrap();
+            let mut want = vec![(time, volume, close, true)];
+            want.extend(
+                expected
+                    .iter()
+                    .enumerate()
+                    .map(|(at, &(time, volume, close))| (time, volume, close, at == steps)),
+            );
+            want.extend(
+                expected
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .map(|&(time, volume, close)| (time, volume, close, false)),
+            );
+            assert_eq!(positions, want, "{name}");
+        }
     }
 }

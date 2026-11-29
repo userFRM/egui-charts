@@ -1290,10 +1290,15 @@ pub struct ChartTypeParams {
     /// Columns: the price the columns rise above or fall below; `None` draws them up from the
     /// pane bottom.
     pub columns_base: Option<f64>,
-    /// TPO: minutes per period, raised to the bar interval when shorter.
+    /// TPO: minutes per period. On coarser charts profiles read the coarsest advertised interval
+    /// dividing the period, or the period interval without an advertised list. Until history
+    /// arrives, or without a dividing interval, the chart asks for shorter bars.
     pub tpo_period_minutes: u32,
     /// TPO: minutes from the session open included in the initial balance, 60 by default.
     pub tpo_initial_balance_minutes: u32,
+    /// TPO: initial balance length in periods; zero, the default and in earlier saves, counts
+    /// `tpo_initial_balance_minutes` instead.
+    pub tpo_initial_balance_periods: u32,
     /// TPO: saved by earlier releases for poor highs and lows together; when on, both are marked.
     /// The settings write `tpo_poor_high` and `tpo_poor_low` and turn it off.
     pub tpo_poor_highs_lows: bool,
@@ -1318,8 +1323,12 @@ pub struct ChartTypeParams {
     /// rows from the price range of the latest 300 bars up to the last visible bar, aiming at
     /// about 80 rows: the ticks per row round up to a multiple of 5 below 100 ticks, of 50 below
     /// 1,000, of 500 below 10,000 and so on. Without a tick size the row is a 1, 2, 2.5 or 5
-    /// step. Zooming or scrolling the price scale keeps the rows.
+    /// step. `tpo_auto_rows_nearest` instead rounds to the nearest step. Zooming or scrolling
+    /// the price scale keeps the rows.
     pub tpo_row_ticks: u32,
+    /// TPO: round automatic rows to the nearest step rather than up. Off by default and in
+    /// earlier saves; see [`TPOConfig::auto_rows_nearest`](super::TPOConfig::auto_rows_nearest).
+    pub tpo_auto_rows_nearest: bool,
     /// TPO: share of the TPOs in the value area, in percent.
     pub tpo_value_area: f64,
     /// TPO: saved by earlier releases for a profile of each segment of the day. When on while
@@ -1345,8 +1354,9 @@ pub struct ChartTypeParams {
     #[serde(default)]
     pub tpo_letters: bool,
     /// TPO: paint each period's cell, on by default and in settings saved without the field. With
-    /// `tpo_letters` off it has no effect, since blocks are then the only display; with it off,
-    /// letters are painted alone in their period colours, and as blocks where they do not fit.
+    /// `tpo_letters` off the cells are painted alone, and with both off no letters or cells are
+    /// painted while the levels and overlays still are. With letters on and blocks off, letters
+    /// are painted alone in their period colours, and as blocks where they do not fit.
     pub tpo_blocks: bool,
     /// TPO: draw the session statistics table below each profile.
     pub tpo_statistics: bool,
@@ -1491,6 +1501,7 @@ impl Default for ChartTypeParams {
             columns_base: None,
             tpo_period_minutes: 30,
             tpo_initial_balance_minutes: 60,
+            tpo_initial_balance_periods: 0,
             tpo_poor_highs_lows: false,
             tpo_poor_high: false,
             tpo_poor_low: false,
@@ -1501,6 +1512,7 @@ impl Default for ChartTypeParams {
             tpo_extend_single_prints: false,
             tpo_initial_balance_extensions: false,
             tpo_row_ticks: 0,
+            tpo_auto_rows_nearest: false,
             tpo_value_area: 70.0,
             tpo_split_sessions: false,
             tpo_session: ProfileSession::Chart,
@@ -1546,9 +1558,11 @@ impl ChartTypeParams {
         let session = self.tpo_hours();
         super::TPOConfig {
             // A zero row lets the renderer size the rows from the bars.
+            auto_rows_nearest: self.tpo_auto_rows_nearest,
             tick_size: tick_size.map_or(0.0, |tick| tick * f64::from(self.tpo_row_ticks)),
             period_minutes: self.tpo_period_minutes,
             initial_balance_minutes: self.tpo_initial_balance_minutes,
+            initial_balance_periods: self.tpo_initial_balance_periods,
             show_initial_balance: self.tpo_initial_balance,
             labels: self.tpo_labels,
             show_poc: self.tpo_poc,
@@ -1588,7 +1602,8 @@ impl ChartTypeParams {
             display_mode: match (self.tpo_letters, self.tpo_blocks) {
                 (true, true) => super::TPODisplayMode::Both,
                 (true, false) => super::TPODisplayMode::Letters,
-                (false, _) => super::TPODisplayMode::Blocks,
+                (false, true) => super::TPODisplayMode::Blocks,
+                (false, false) => super::TPODisplayMode::Hidden,
             },
             composites: self.tpo_composites.clone(),
             splits: self.tpo_splits.clone(),
@@ -1974,6 +1989,7 @@ mod tests {
             ] = placeholder;
             older_expected.styles.range.thin_bars = false;
             older_expected.styles.range.blocks = true;
+            older_expected.styles.range.legacy_gap_bars = true;
             [
                 older_expected.styles.range.up_color,
                 older_expected.styles.range.down_color,
@@ -2468,6 +2484,8 @@ mod tests {
             assert!(config.splits.is_empty());
             assert_eq!((config.profile_period, config.profile_periods), (period, 1));
             assert_eq!(config.initial_balance_minutes, minutes);
+            assert_eq!(config.initial_balance_periods, 0);
+            assert!(!config.auto_rows_nearest);
             assert_eq!(config.show_poor_high, enabled);
             assert_eq!(config.show_poor_low, enabled);
             assert_eq!(config.show_single_prints, single_prints);

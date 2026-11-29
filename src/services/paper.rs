@@ -801,6 +801,7 @@ impl State {
             &terms.currency,
             self.balance,
             Capabilities {
+                read_only: false,
                 market: true,
                 limit: true,
                 stop: true,

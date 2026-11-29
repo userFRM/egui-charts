@@ -121,6 +121,10 @@ impl Chart {
                         .collect(),
                 })
                 .collect(),
+            footprint: Some(crate::model::FootprintAlertRule::from_chart(
+                &self.chart_type_params,
+                self.footprint_row_ticks(),
+            )),
         }
     }
 
@@ -133,7 +137,8 @@ impl Chart {
     /// the pane that paints the drawing, an anchored VWAP counting the executions the chart holds, for a
     /// [`Drawing`](AlertSource::Drawing) named as
     /// [`Drawing::alert_source`] does, and the price a [`TPOLevel`](AlertSource::TPOLevel)
-    /// keeps.
+    /// keeps, and the bar's buy volume, sell volume or delta of the executions the chart holds
+    /// for a [`Footprint`](AlertSource::Footprint).
     ///
     /// `None` for an unknown study, output or drawing, a bar the series does not have, and a value
     /// that is not finite.
@@ -144,6 +149,15 @@ impl Chart {
         let value = match source {
             AlertSource::Price => at.close,
             AlertSource::Volume => at.volume,
+            AlertSource::Footprint(metric) => {
+                let executions = self.drawing_executions()?;
+                let bar = executions.bar_at(at.time)?;
+                match metric {
+                    crate::model::FootprintMetric::BuyVolume => bar.ask,
+                    crate::model::FootprintMetric::SellVolume => bar.bid,
+                    crate::model::FootprintMetric::Delta => bar.delta(),
+                }
+            }
             AlertSource::Study { id, output } => self
                 .indicators()
                 .find(|(study, _)| study.0.to_string() == *id)?
@@ -190,7 +204,8 @@ impl Chart {
     /// and each visible TPO study, come the extended levels it draws of completed profiles that no
     /// later bar has reached, at their current prices, named `TPO {session}: {level} {price}` or
     /// after the study, the session written as [`Self::format_time`] writes it; see
-    /// [`TPOLevelSource`].
+    /// [`TPOLevelSource`]. On a volume footprint chart come last the bar's total buy volume,
+    /// total sell volume and volume delta.
     ///
     /// [`Indicator::alert_outputs`]: crate::studies::Indicator::alert_outputs
     pub fn alert_sources(&self) -> Vec<(AlertSource, AlertSourceName)> {
@@ -277,19 +292,28 @@ impl Chart {
         let (start, end) = self.state.visible_range();
         let chart_type = (self.chart_type == ChartType::TimePriceOpportunity
             && self.main_series_visible)
-            .then(|| (self.tpo_chart_division(), None));
+            .then(|| {
+                (
+                    self.tpo_bars(
+                        &self
+                            .chart_type_params
+                            .tpo_config(self.instrument().and_then(|i| i.tick_size)),
+                    ),
+                    None,
+                )
+            });
         let tpo_studies = self
             .indicators()
             .filter(|(_, study)| self.shows_study(*study) && !self.chart_type.is_time_independent())
-            .filter_map(|(_, study)| Some((self.tpo_division(study.tpo()?), Some(study.name()))));
+            .filter_map(|(_, study)| Some((self.tpo_bars(study.tpo()?), Some(study.name()))));
         let mut tpo: Vec<(AlertSource, AlertSourceName)> = Vec::new();
-        for ((clock, config), study) in chart_type.into_iter().chain(tpo_studies) {
+        for (source, study) in chart_type.into_iter().chain(tpo_studies) {
             let levels = crate::chart::rendering::candles::tpo::open_levels(
-                &self.state.data().bars,
-                start..end,
-                self.state.revision(),
-                (&config, self.instrument().and_then(|i| i.tick_size)),
-                &clock,
+                source.bars,
+                source.visible(start..end),
+                self.tpo_revision(),
+                (&source.config, self.instrument().and_then(|i| i.tick_size)),
+                &source.clock,
             );
             for (profile, level, price, text) in levels {
                 let source = AlertSource::TPOLevel(TPOLevelSource::new(profile, level, price));
@@ -312,7 +336,25 @@ impl Chart {
                 tpo.push((source, name));
             }
         }
-        studies.chain(drawings).chain(tpo).collect()
+        let footprint = (self.chart_type == ChartType::VolumeFootprint)
+            .then_some(crate::model::FootprintMetric::ALL)
+            .into_iter()
+            .flatten()
+            .map(|metric| {
+                (
+                    AlertSource::Footprint(metric),
+                    AlertSourceName::new(
+                        "Footprint: {metric}",
+                        &[],
+                        &[("metric", &metric.to_string())],
+                    ),
+                )
+            });
+        studies
+            .chain(drawings)
+            .chain(tpo)
+            .chain(footprint)
+            .collect()
     }
 
     /// The scale mode the levels of drawing `id` resolve with, what they mark and the study that
@@ -408,15 +450,15 @@ mod tests {
             ),
             (
                 Box::new(MACD::new(1, 2, 2)),
-                vec![30., 60., 50., 80.],
+                vec![30., 60., 50., 80., 40.],
                 vec![
                     (
-                        "MACD: Crosses above signal line",
-                        vec![None, Some(0.), Some(0.), Some(1.)],
+                        "MACD: Falling to rising",
+                        vec![None, None, None, Some(1.), Some(0.)],
                     ),
                     (
-                        "MACD: Crosses below signal line",
-                        vec![None, Some(0.), Some(1.), Some(0.)],
+                        "MACD: Rising to falling",
+                        vec![None, None, None, Some(0.), Some(1.)],
                     ),
                 ],
             ),

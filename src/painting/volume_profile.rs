@@ -11,6 +11,7 @@ use std::ops::Range;
 
 /// Strongest opacity of a study's rows, that of its default value area colours, so that saved
 /// opaque colours also leave the price bars beneath them readable.
+/// Exact row opacity instead paints rows beneath price bars without this cap.
 const STUDY_ROW_ALPHA: u8 = 163;
 
 // A wall pennant's depth along its row, its height and its gap to what it points at: small enough
@@ -46,7 +47,12 @@ pub(crate) enum ProfileStyle {
     },
     #[cfg(feature = "drawings")]
     Drawing {
+        /// Rows at the pane's right edge, scaling with the pane, wherever the anchor is.
         anchored: bool,
+        /// Rows grow left from the span's right end, or the pane's when anchored.
+        right_aligned: bool,
+        /// Share of the span, or of the pane when anchored, that the widest row takes.
+        width: f32,
         /// Width of the point of control line, the drawing's line width.
         poc_width: f32,
         /// Decimals of the row values, two without.
@@ -103,6 +109,7 @@ pub(crate) fn paint_level(
     );
 }
 
+#[cfg(any(feature = "drawings", test))]
 pub(crate) fn paint_profile(
     painter: &egui::Painter,
     profile: &VolumeProfile,
@@ -112,43 +119,83 @@ pub(crate) fn paint_profile(
     style: ProfileStyle,
     price_to_y: &dyn Fn(f64) -> f32,
 ) {
+    paint_profile_pass(
+        painter,
+        profile,
+        config,
+        color,
+        span,
+        (style, ProfilePass::All),
+        price_to_y,
+    );
+}
+
+/// A layered study retains its row geometry in both passes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfilePass {
+    All,
+    Rows,
+    Foreground,
+}
+
+pub(crate) fn paint_profile_pass(
+    painter: &egui::Painter,
+    profile: &VolumeProfile,
+    config: VolumeProfileConfig,
+    color: [u8; 4],
+    span: Range<f32>,
+    (style, pass): (ProfileStyle, ProfilePass),
+    price_to_y: &dyn Fn(f64) -> f32,
+) {
     let (left, right) = (span.start, span.end);
     if left >= right {
         return;
     }
     let options = profile.source() == ProfileSource::Options;
-    let (drawing, right_aligned, strip, share, poc_width, walls_visible, volume_decimals) =
-        match style {
-            ProfileStyle::Study {
-                right_aligned,
-                strip,
-                width,
-                walls_visible,
-                volume_decimals,
-            } => (
-                false,
-                right_aligned,
-                strip,
-                width,
-                stroke::THICK,
-                walls_visible,
-                volume_decimals,
-            ),
-            #[cfg(feature = "drawings")]
-            ProfileStyle::Drawing {
-                anchored,
-                poc_width,
-                volume_decimals,
-            } => (
-                true,
-                anchored,
-                false,
-                0.3,
-                poc_width,
-                [true; 2],
-                volume_decimals,
-            ),
-        };
+    let (
+        drawing,
+        right_aligned,
+        strip,
+        share,
+        poc_width,
+        walls_visible,
+        volume_decimals,
+        pane_edge,
+    ) = match style {
+        ProfileStyle::Study {
+            right_aligned,
+            strip,
+            width,
+            walls_visible,
+            volume_decimals,
+        } => (
+            false,
+            right_aligned,
+            strip,
+            width,
+            stroke::THICK,
+            walls_visible,
+            volume_decimals,
+            false,
+        ),
+        #[cfg(feature = "drawings")]
+        ProfileStyle::Drawing {
+            anchored,
+            right_aligned,
+            width,
+            poc_width,
+            volume_decimals,
+        } => (
+            true,
+            right_aligned,
+            false,
+            width,
+            poc_width,
+            [true; 2],
+            volume_decimals,
+            anchored,
+        ),
+    };
     if profile.exposure.is_some() {
         paint_exposure(painter, profile, config, span.clone(), share, price_to_y);
         // The tags clear the bars and the zero line the bars grow from.
@@ -206,7 +253,7 @@ pub(crate) fn paint_profile(
                 .unwrap_or([color[0], color[1], color[2], 15]);
             painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
-        if right_aligned {
+        if pane_edge {
             row_right = painter.clip_rect().right();
             // Rows at the pane's edge scale with the pane, wherever the anchor is.
             width = painter.clip_rect().width();
@@ -242,7 +289,7 @@ pub(crate) fn paint_profile(
             poc_y,
             // An anchored drawing marks the price for the whole pane, its rows being far from
             // the bars they measure.
-            if spans_view || (drawing && right_aligned) {
+            if spans_view || pane_edge {
                 painter.clip_rect().x_range()
             } else {
                 line_rect.x_range()
@@ -262,7 +309,7 @@ pub(crate) fn paint_profile(
         .volume
         .iter()
         .enumerate()
-        .filter(|_| config.show_rows)
+        .filter(|_| config.show_rows && pass != ProfilePass::Foreground)
     {
         // Ordered on screen: the upper row edge is lower down on an inverted scale.
         let (upper, lower) = (y_at_row(row + 1), y_at_row(row));
@@ -301,10 +348,10 @@ pub(crate) fn paint_profile(
         let rgba = |c: [u8; 4]| {
             let alpha = if drawing && !in_value_area {
                 (u16::from(c[3]) * 2 / 3) as u8
-            } else if drawing || options {
+            } else if drawing || options || config.exact_row_opacity {
                 c[3]
             } else {
-                // Studies can sit above price bars, also with opaque colours from saved styles.
+                // Studies above price bars retain the saved-colour readability cap.
                 c[3].min(STUDY_ROW_ALPHA)
             };
             Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha)
@@ -375,6 +422,10 @@ pub(crate) fn paint_profile(
                 );
             }
         }
+    }
+
+    if pass == ProfilePass::Rows {
+        return;
     }
 
     // Past the figures and the key, room for the put wall's pennant and for the call wall's of the
@@ -952,15 +1003,19 @@ mod tests {
         let color = [51, 74, 212, 255];
         let tone = Color32::from_rgb(51, 74, 212);
         // Drawing, row gap, point of control line width and volume display.
-        for (drawing, row_gap, poc_width, display) in [
-            (false, 1.0, 2.0, ProfileDisplay::Total),
-            (false, 1.0, 2.0, ProfileDisplay::UpDown),
-            (false, 1.0, 2.0, ProfileDisplay::Delta),
-            (true, 1.0, 2.0, ProfileDisplay::Total),
-            (true, 1.0, 2.0, ProfileDisplay::UpDown),
-            (true, 1.0, 2.0, ProfileDisplay::Delta),
+        for (drawing, exact, row_gap, poc_width, display) in [
+            (false, false, 1.0, 2.0, ProfileDisplay::Total),
+            (false, true, 1.0, 2.0, ProfileDisplay::Total),
+            (false, false, 1.0, 2.0, ProfileDisplay::UpDown),
+            (false, true, 1.0, 2.0, ProfileDisplay::UpDown),
+            (false, false, 1.0, 2.0, ProfileDisplay::Delta),
+            (false, true, 1.0, 2.0, ProfileDisplay::Delta),
+            (true, false, 1.0, 2.0, ProfileDisplay::Total),
+            (true, false, 1.0, 2.0, ProfileDisplay::UpDown),
+            (true, false, 1.0, 2.0, ProfileDisplay::Delta),
         ] {
             config.display = display;
+            config.exact_row_opacity = exact;
             let ctx = Context::default();
             let text = ctx.active_theme().ui.text;
             let mut output = ctx.run_ui(RawInput::default(), |ui| {
@@ -973,6 +1028,8 @@ mod tests {
                     if drawing {
                         ProfileStyle::Drawing {
                             anchored: false,
+                            right_aligned: false,
+                            width: 0.3,
                             poc_width: crate::styles::stroke::THICK,
                             volume_decimals: None,
                         }
@@ -1000,14 +1057,20 @@ mod tests {
                 })
                 .collect();
             assert!(!rows.is_empty());
-            if !drawing {
+            if !drawing && !exact {
                 assert!(rows.iter().all(|row| row.fill.a() <= 163), "{display:?}");
             } else if display != ProfileDisplay::Total {
                 assert!(rows.iter().any(|row| row.fill.a() == 255), "{display:?}");
             }
             if display != ProfileDisplay::Total {
                 // Studies limit the opaque value area; drawings only thin outside rows.
-                for alpha in if drawing { [59, 255] } else { [89, 163] } {
+                for alpha in if drawing {
+                    [59, 255]
+                } else if exact {
+                    [89, 255]
+                } else {
+                    [89, 163]
+                } {
                     assert!(
                         rows.iter().any(|row| row.fill.a() == alpha),
                         "{display:?}: {alpha}"

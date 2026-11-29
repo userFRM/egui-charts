@@ -254,6 +254,8 @@ pub struct TradingLineOptions<'a> {
     pub order_exits: bool,
     /// The account's capabilities for secondary-click menus on order and position labels.
     /// Unsupported entries are disabled and explain why. `None` offers no menus.
+    /// A read-only account suppresses order actions on the lines as well as in their menus,
+    /// including actions an individual line's appearance would otherwise allow.
     pub menu: Option<Capabilities>,
     /// Individual order appearances, keyed by order id. Unlisted orders keep their defaults.
     pub order_appearance: &'a [(OrderId, TradingLineAppearance)],
@@ -289,6 +291,10 @@ pub struct TradingLineOptions<'a> {
 }
 
 impl<'a> TradingLineOptions<'a> {
+    fn writable(&self) -> bool {
+        self.menu.is_none_or(|caps| !caps.read_only)
+    }
+
     /// Orders and positions with 1-point lines starting at their labels at the right edge,
     /// offering no buttons, drags or menus, with no profit or loss, no coverage marks, no last
     /// price, no host formatter and a
@@ -499,8 +505,9 @@ pub fn render_trading_lines<'a>(
             .find(|(id, _)| id == &order.id)
             .map(|(_, look)| look);
         // Permissions cover the whole order, its exits included.
-        let modify = look.and_then(|look| look.modify).unwrap_or(options.modify);
-        let cancellable = look.and_then(|look| look.cancel) != Some(false);
+        let writable = options.writable();
+        let modify = writable && look.and_then(|look| look.modify).unwrap_or(options.modify);
+        let cancellable = writable && look.and_then(|look| look.cancel) != Some(false);
         let menu_modify = look.and_then(|look| look.modify) != Some(false);
         let entry_color = look
             .and_then(|look| look.color)
@@ -716,7 +723,8 @@ pub fn render_trading_lines<'a>(
                 .then(|| exit_coverage(request)),
                 buttons: if cancel { &[Button::Cancel] } else { &[] },
                 draggable: modify && trailing.is_none(),
-                submit: (options.submit && level == Level::Entry).then_some(request.side),
+                submit: (writable && options.submit && level == Level::Entry)
+                    .then_some(request.side),
                 exits,
                 exit_pnl: &exit_pnl,
                 menu: (options.menu.is_some()
@@ -938,6 +946,9 @@ fn order_menu(
     cancel: bool,
 ) -> Option<TradingLineAction> {
     const FIXED: &str = "The order cannot be changed on the chart";
+    if capabilities.read_only {
+        return None;
+    }
     if menu_entry(
         ui,
         "Modify order",

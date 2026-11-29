@@ -91,7 +91,7 @@ thread_local! {
     static KAGI: RefCell<SpanCache<Built<KagiBuilder>, (f64, PriceBasedSource)>> = const { RefCell::new(SpanCache::new(CACHE_CAPACITY)) };
     static LINE_BREAK: RefCell<SpanCache<Built<LineBreakBuilder>, (usize, PriceBasedSource)>> = const { RefCell::new(SpanCache::new(CACHE_CAPACITY)) };
     static POINT_AND_FIGURE: RefCell<SpanCache<Built<PnfBuilder>, PnfKey>> = const { RefCell::new(SpanCache::new(CACHE_CAPACITY)) };
-    static RANGE: RefCell<SpanCache<Built<RangeBarBuilder>, f64>> = const { RefCell::new(SpanCache::new(CACHE_CAPACITY)) };
+    static RANGE: RefCell<SpanCache<Built<RangeBarBuilder>, (f64, bool)>> = const { RefCell::new(SpanCache::new(CACHE_CAPACITY)) };
 }
 
 /// The build for `full` at `revision`: `fresh` makes an empty builder, `start` picks the first
@@ -277,24 +277,26 @@ pub(super) fn range_bars(
     params: &ChartTypeParams,
 ) -> Rc<Built<RangeBarBuilder>> {
     let size = params.range_size;
+    let style = &params.styles.range;
+    let phantom_bars = style.phantom_bars || style.legacy_gap_bars;
     cached(
         &RANGE,
-        size,
+        (size, phantom_bars),
         full,
         revision,
         range_bar::MAX_BARS,
-        || RangeBarBuilder::new(size),
+        || RangeBarBuilder::new(size, phantom_bars),
         |bars| range_bar::work_start(bars, size),
         range_bar::RangeBar::to_bar,
     )
 }
 
 /// Range bars built from executions, after the range bars the chart's bars approximate before
-/// the first held trade. The executions are built again when they, the range size or the replay
-/// cutoff change, and joined again when the approximated part changes.
+/// the first held trade. The executions are built again when they, the range size, Phantom bars
+/// or the replay cutoff change, and joined again when the approximated part changes.
 #[derive(Default)]
 pub(crate) struct ExecutionRanges {
-    key: Option<(f64, u64, Option<chrono::DateTime<chrono::Utc>>)>,
+    key: Option<(f64, bool, u64, Option<chrono::DateTime<chrono::Utc>>)>,
     /// The range bars of the held trades, whether each closed without a trade in its range,
     /// and the time of the first trade.
     executions: Option<(Vec<Bar>, Vec<bool>, chrono::DateTime<chrono::Utc>)>,
@@ -334,9 +336,11 @@ impl ExecutionRanges {
             *self = Self::default();
             return None;
         }
-        let key = (params.range_size, trades_revision, cutoff);
+        let style = &params.styles.range;
+        let phantom_bars = style.phantom_bars || style.legacy_gap_bars;
+        let key = (params.range_size, phantom_bars, trades_revision, cutoff);
         if self.key != Some(key) {
-            let mut builder = RangeBarBuilder::new(params.range_size);
+            let mut builder = RangeBarBuilder::new(params.range_size, phantom_bars);
             let mut first = None;
             for trade in trades.filter(|t| cutoff.is_none_or(|c| t.ts < c)) {
                 first.get_or_insert(trade.ts);
@@ -859,9 +863,11 @@ mod tests {
     /// The Range, Renko and Line Break styles reach the painter. With a range of 2, the closes 100, 101 and
     /// 99 complete a bar from 100 up to 101 and down to 99, which thin bars draw as a stroke from
     /// 99 to 101 at the wick width with ticks at 100 and 99. With a range of 1, a bar that opens
-    /// at 103.5 after a close at 100 completes the bars 100 to 101, 101 to 102 and 102 to 103 in
-    /// one jump: only the first held a price, so phantom bars outline the second and third. A bar
-    /// that trades from 100 to 103.5 completes them along its path, and none is a gap. With a
+    /// at 103.5 after a close at 100 jumps a gap: with phantom bars it completes the bars 100 to
+    /// 101, 101 to 102 and 102 to 103, only the first holding a price, so the second and third are
+    /// outlined; without them it completes only 100 to 101 and opens the bar in progress at
+    /// 103.5. A bar that trades from 100 to 103.5 completes the three along its path in both
+    /// settings. A study reads as many elements as the chart shows. With a
     /// range of 2, the closes 100 and 102 complete a bar from 100 to 102, and a close at 103 or
     /// 101 reaches neither 104 nor 100: the bar from 102 is in progress, rising or falling, and
     /// takes the forming colour of its direction, bold or thin, while it is in view. Bricks of
@@ -870,7 +876,7 @@ mod tests {
     /// rising body colour at full opacity.
     #[test]
     fn range_and_renko_styles_reach_the_painter() {
-        use crate::model::BarData;
+        use crate::model::{BarData, PriceLineSource};
         use crate::widget::{
             Chart,
             test_frames::{frame, shapes},
@@ -971,10 +977,21 @@ mod tests {
         // The same three bars, completed by one bar that trades from 100 up to 103.5.
         let mut traded = bars(0, &[100.0, 103.5], None);
         (traded[1].open, traded[1].low) = (100.0, 100.0);
-        for (source, phantom_bars, gap) in [
-            (bars(0, &[100.0, 103.5], None), false, "filled"),
-            (bars(0, &[100.0, 103.5], None), true, "outlined"),
-            (traded, true, "filled"),
+        for (source, phantom_bars, expected, count) in [
+            (
+                bars(0, &[100.0, 103.5], None),
+                false,
+                [Some("filled"), Some("forming"), None],
+                2,
+            ),
+            (
+                bars(0, &[100.0, 103.5], None),
+                true,
+                [Some("filled"), Some("outlined"), Some("outlined")],
+                4,
+            ),
+            (traded.clone(), true, [Some("filled"); 3], 4),
+            (traded, false, [Some("filled"); 3], 4),
         ] {
             let mut params = ChartTypeParams::default();
             params.styles.range.phantom_bars = phantom_bars;
@@ -982,7 +999,8 @@ mod tests {
             params.styles.range.blocks = true;
             let (painted, chart) = paint(ChartType::Range, params, source);
             let map = chart.get_chart_mapping();
-            let up = chart.chart_type_params().styles.range.up_color;
+            let style = &chart.chart_type_params().styles.range;
+            let up = style.up_color;
             let drawn: Vec<_> = (0..3)
                 .map(|i| {
                     let x = map.idx_to_x(i);
@@ -992,6 +1010,8 @@ mod tests {
                                 "filled"
                             } else if r.fill == Color32::TRANSPARENT && r.stroke.color == up {
                                 "outlined"
+                            } else if r.fill == style.forming_down {
+                                "forming"
                             } else {
                                 "other"
                             })
@@ -1001,10 +1021,42 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                drawn,
-                [Some("filled"), Some(gap), Some(gap)],
-                "phantom bars {phantom_bars}, gaps {gap}"
+                drawn, expected,
+                "phantom bars {phantom_bars}, expected {expected:?}"
             );
+            assert_eq!(chart.state.shown().len(), count);
+            if count == 2 {
+                assert_eq!(
+                    chart
+                        .state
+                        .shown()
+                        .iter()
+                        .map(|b| (b.open, b.high, b.low, b.close))
+                        .collect::<Vec<_>>(),
+                    [(100.0, 101.0, 100.0, 101.0), (103.5, 103.5, 103.5, 103.5)]
+                );
+            }
+            #[cfg(feature = "studies")]
+            {
+                use crate::studies::{CustomIndicator, IndicatorValue};
+                let mut chart = chart;
+                chart.add_indicator(Box::new(CustomIndicator::new("Count", |bars| {
+                    vec![IndicatorValue::Single(bars.len() as f64); bars.len()]
+                })));
+                let ctx = egui::Context::default();
+                for time in [0.0, 0.1, 0.15] {
+                    frame(&ctx, &mut chart, time, vec![]);
+                }
+                assert_eq!(
+                    chart
+                        .study_values_at(count - 1)
+                        .iter()
+                        .find(|row| row.study == "Count")
+                        .unwrap()
+                        .value,
+                    Some(count as f64)
+                );
+            }
         }
 
         let forming = [Color32::from_rgb(7, 8, 9), Color32::from_rgb(10, 11, 12)];
@@ -1037,10 +1089,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for (thin_bars, closes, side) in [
-            (false, [100.0, 102.0, 103.0], 0),
-            (false, [100.0, 102.0, 101.0], 1),
-            (true, [100.0, 102.0, 103.0], 0),
-            (true, [100.0, 102.0, 101.0], 1),
+            (false, &[100.0, 102.0, 103.0][..], 0),
+            (false, &[100.0, 102.0, 101.0][..], 1),
+            (true, &[100.0, 102.0, 103.0][..], 0),
+            (true, &[100.0, 102.0, 101.0][..], 1),
+            (false, &[100.0, 102.0, 103.0, 102.0][..], 1),
+            (true, &[100.0, 102.0, 103.0, 102.0][..], 1),
         ] {
             let mut params = ChartTypeParams {
                 range_size: 2.0,
@@ -1049,13 +1103,40 @@ mod tests {
             let style = &mut params.styles.range;
             style.thin_bars = thin_bars;
             [style.forming_up, style.forming_down] = forming;
-            let (painted, mut chart) = paint(ChartType::Range, params, bars(0, &closes, None));
+            let (painted, mut chart) = paint(ChartType::Range, params, bars(0, closes, None));
             let up = chart.chart_type_params().styles.range.up_color;
             assert_eq!(
                 slots(&painted, &chart),
                 [vec![up], vec![forming[side]]],
                 "thin bars {thin_bars}, closes {closes:?}"
             );
+            for source in [PriceLineSource::LastBar, PriceLineSource::LastVisible] {
+                assert_eq!(
+                    chart
+                        .series_last_value(crate::widget::SeriesId::MAIN, source)
+                        .unwrap()
+                        .color,
+                    forming[side],
+                    "{source:?}, thin bars {thin_bars}, closes {closes:?}"
+                );
+                chart
+                    .series_style_mut(crate::widget::SeriesId::MAIN)
+                    .unwrap()
+                    .price_line_source = source;
+                let painted = shapes(&egui::Context::default(), &mut chart, 0.3, vec![]);
+                let plot = chart.get_rendered_price_rect();
+                let style = &chart.chart_type_params().styles.range;
+                let known = [style.up_color, style.down_color, forming[0], forming[1]];
+                let tag = painted.iter().find_map(|shape| match shape {
+                    Shape::Rect(r)
+                        if !plot.contains(r.rect.center()) && known.contains(&r.fill) =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                });
+                assert_eq!(tag, Some(forming[side]), "price tag, {source:?}");
+            }
             if thin_bars || side != 0 {
                 continue;
             }
@@ -1066,6 +1147,19 @@ mod tests {
             chart.apply_synced_time_scale(spacing, -1.6);
             let painted = shapes(&ctx, &mut chart, 0.1, vec![]);
             assert_eq!(slots(&painted, &chart), [vec![up], vec![]], "scrolled back");
+            for (source, expected) in [
+                (PriceLineSource::LastBar, forming[0]),
+                (PriceLineSource::LastVisible, up),
+            ] {
+                assert_eq!(
+                    chart
+                        .series_last_value(crate::widget::SeriesId::MAIN, source)
+                        .unwrap()
+                        .color,
+                    expected,
+                    "scrolled back, {source:?}"
+                );
+            }
         }
 
         let (border, wick) = (
@@ -1341,11 +1435,12 @@ mod tests {
         ] {
             for append in [false, true] {
                 for whitespace in [false, true] {
-                    let params = ChartTypeParams {
+                    let mut params = ChartTypeParams {
                         renko_source: source,
                         range_size: 1.0,
                         ..Default::default()
                     };
+                    params.styles.range.phantom_bars = true;
                     let build = |data: &[Bar]| match kind {
                         ChartType::Renko => renko(data, 0, &params).series(),
                         _ => range_bars(data, 0, &params).series(),
@@ -1470,10 +1565,11 @@ mod tests {
                 vec![100.0, 101.0, 102.0, 103.0, 104.0, 105.0],
             ));
         }
-        let params = ChartTypeParams {
+        let mut params = ChartTypeParams {
             range_size: 1.0,
             ..Default::default()
         };
+        params.styles.range.phantom_bars = true;
         for (clock, history, trades, expected) in rows {
             let (bars, _) = ExecutionRanges::default()
                 .bars(&params, &history, 0, &clock, 0, trades.iter(), None)
@@ -1483,43 +1579,73 @@ mod tests {
         }
     }
 
-    /// Phantom marks follow the same history/trade join and retention as the displayed bars.
+    /// Phantom marks follow the displayed history/trade join and retention. Switching Phantom
+    /// bars rebuilds both sources without changing their data revisions.
     #[test]
     fn phantom_marks_follow_approximated_bars_before_the_trades() {
         use crate::model::{BarClock, Tick, Timeframe};
         let start = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
         let at = |minute| start + Duration::minutes(minute);
         let flat = |minute, price| Bar::new(at(minute), price, price, price, price, 0.0);
-        // (history, two trade prices, closes of the two phantom bars, retained bar count)
-        type Row = (Vec<Bar>, [f64; 2], [f64; 2], usize);
-        let rows: [Row; 3] = [
-            (vec![], [100.0, 103.5], [102.0, 103.0], 4),
+        // (phantom bars, legacy gaps, history, two trade prices, phantom closes, retained count)
+        type Row = (bool, bool, Vec<Bar>, [f64; 2], Vec<f64>, usize);
+        let rows: [Row; 7] = [
+            (true, false, vec![], [100.0, 103.5], vec![102.0, 103.0], 4),
             (
+                true,
+                false,
                 vec![flat(0, 100.0), flat(1, 103.5)],
                 [104.0, 105.5],
-                [102.0, 103.0],
+                vec![102.0, 103.0],
                 5,
             ),
             (
+                true,
+                false,
                 vec![
                     flat(0, 0.0),
                     Bar::new(at(1), 0.0, 5000.0, 0.0, 5000.0, 0.0),
                     flat(2, 5003.5),
                 ],
                 [5004.0, 5005.5],
-                [5002.0, 5003.0],
+                vec![5002.0, 5003.0],
                 5000,
             ),
+            (false, false, vec![], [100.0, 103.5], vec![], 2),
+            (
+                false,
+                false,
+                vec![flat(0, 100.0), flat(1, 103.5)],
+                [104.0, 105.5],
+                vec![],
+                3,
+            ),
+            (false, true, vec![], [100.0, 103.5], vec![102.0, 103.0], 4),
+            (
+                false,
+                true,
+                vec![flat(0, 100.0), flat(1, 103.5)],
+                [104.0, 105.5],
+                vec![102.0, 103.0],
+                5,
+            ),
         ];
-        let params = ChartTypeParams {
+        let mut params = ChartTypeParams {
             range_size: 1.0,
             ..Default::default()
         };
-        for (history, prices, expected, len) in rows {
+        for (phantom_bars, legacy_gap_bars, history, prices, expected, len) in rows {
             let first = at(history.len() as i64);
             let trades = prices.map(|price| Tick::new(first, price, 1.0, None));
             let mut ranges = ExecutionRanges::default();
             let clock = BarClock::new(Timeframe::Min1);
+            params.styles.range.legacy_gap_bars = false;
+            params.styles.range.phantom_bars = !(phantom_bars || legacy_gap_bars);
+            ranges
+                .bars(&params, &history, 0, &clock, 0, trades.iter(), None)
+                .unwrap();
+            params.styles.range.phantom_bars = phantom_bars;
+            params.styles.range.legacy_gap_bars = legacy_gap_bars;
             let (bars, _) = ranges
                 .bars(&params, &history, 0, &clock, 0, trades.iter(), None)
                 .unwrap();
@@ -1532,22 +1658,23 @@ mod tests {
                 .collect();
             assert_eq!(
                 (bars.len(), marks.len(), phantom_closes),
-                (len, len, expected.to_vec())
+                (len, len, expected)
             );
         }
     }
 
-    /// With a range of 1, a trade at 103.5 after one at 100 closes the bars to 101, 102 and 103
-    /// and leaves the bar from 103 in progress at 103.5. A trade at 104 closes the bars to 101,
+    /// With phantom bars and a range of 1, a trade at 103.5 after one at 100 closes the bars to
+    /// 101, 102 and 103 and leaves the bar from 103 in progress at 103.5. A trade at 104 closes the bars to 101,
     /// 102, 103 and 104 and ends on that boundary, so the last bar built is complete.
     #[test]
     fn newest_range_bar_is_in_progress_until_a_trade_closes_it() {
         use crate::model::{BarClock, Tick, Timeframe};
         let time = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
-        let params = ChartTypeParams {
+        let mut params = ChartTypeParams {
             range_size: 1.0,
             ..Default::default()
         };
+        params.styles.range.phantom_bars = true;
         for (prices, forming) in [([100.0, 103.5], true), ([100.0, 104.0], false)] {
             let trades = prices.map(|price| Tick::new(time, price, 1.0, None));
             let mut ranges = ExecutionRanges::default();
@@ -1650,7 +1777,10 @@ mod tests {
             (
                 "range bars",
                 ChartType::Range,
-                params(&|p| p.range_size = 1.0 / 32.0),
+                params(&|p| {
+                    p.range_size = 1.0 / 32.0;
+                    p.styles.range.phantom_bars = true;
+                }),
                 tick(&z, None),
                 (643, (100.0, 100.03125), (100.0, 100.0), (1, 6)),
             ),

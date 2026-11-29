@@ -9,6 +9,14 @@ use std::ops::Range;
 use crate::chart::rendering::{RenderContext, StyleColors};
 use crate::model::{Bar, PriceSource};
 
+/// Period history, its calendar, visible source range and fractional chart positions.
+pub type TpoBarMapping<'a> = (
+    &'a [Bar],
+    &'a crate::model::BarClock,
+    (usize, usize),
+    &'a dyn Fn(usize) -> f64,
+);
+
 /// Core rendering contexts and data
 pub struct CandleDataContext<'a> {
     pub price_ctx: &'a RenderContext<'a>,
@@ -45,6 +53,9 @@ pub struct CandleDataContext<'a> {
     /// The TPO chart type's settings with their hours resolved for the chart's instrument.
     /// `None` builds them from the parameters, on the hours of `clock`.
     pub tpo: Option<&'a crate::model::TPOConfig>,
+    /// Period history, its calendar and source-to-chart index mapping on a coarser TPO chart.
+    /// `None` builds profiles from `full_data`.
+    pub tpo_bars: Option<TpoBarMapping<'a>>,
     /// The instrument's minimum price increment, if known.
     pub tick_size: Option<f64>,
     /// Host formatting of the price labels a chart type prints beside its bars.

@@ -40,8 +40,8 @@ impl Trading {
                 }
                 continue;
             }
-            if let Some(index) = self.placing.iter().position(|(id, _, _)| *id == key) {
-                let (_, _, mut order) = self.placing.remove(index);
+            if let Some(index) = self.placing.iter().position(|(id, ..)| *id == key) {
+                let (_, _, mut order, purpose) = self.placing.remove(index);
                 if let Ok(answer) = answer.downcast::<Result<TradingRules, FeedError>>() {
                     match *answer {
                         Ok(rules)
@@ -50,21 +50,27 @@ impl Trading {
                                 && rules.time_in_force[0] != TimeInForce::GoodTillDate =>
                         {
                             order.time_in_force = rules.time_in_force[0];
-                            self.place(order);
+                            self.place(order, purpose);
                         }
-                        Err(FeedError::NotSupported) => self.place(order),
+                        Err(FeedError::NotSupported) => self.place(order, purpose),
                         Err(error) => {
                             let reason = l10n::format_text(
                                 ctx,
                                 "trading rules unavailable: {error}",
                                 &[("error", error.to_string().as_str())],
                             );
-                            self.notify(toasts, self.refusal(ctx, &Sent::Place(order), &reason));
+                            self.notify(
+                                toasts,
+                                self.refusal(ctx, &Sent::Place(order, purpose), &reason),
+                            );
                         }
                         Ok(_) => {
                             let reason =
                                 l10n::text(ctx, "the broker returned invalid trading rules");
-                            self.notify(toasts, self.refusal(ctx, &Sent::Place(order), &reason));
+                            self.notify(
+                                toasts,
+                                self.refusal(ctx, &Sent::Place(order, purpose), &reason),
+                            );
                         }
                     }
                 }
@@ -156,9 +162,27 @@ impl Trading {
         }
     }
 
-    pub(super) fn apply(&mut self, ctx: &egui::Context, event: AccountEvent, toasts: &mut Toasts) {
+    pub(super) fn apply(
+        &mut self,
+        ctx: &egui::Context,
+        mut event: AccountEvent,
+        toasts: &mut Toasts,
+    ) {
         if !valid_event(&event) {
             return;
+        }
+        if let AccountEvent::Account(account) = &mut event
+            && account.capabilities.read_only
+        {
+            // All trading surfaces, including pending edits and orders waiting for rules,
+            // see the same effective permissions. The account stream and its history stay live.
+            account.capabilities = crate::model::Capabilities {
+                read_only: true,
+                ..Default::default()
+            };
+            self.ticket.open = false;
+            self.quoted = None;
+            self.calculator = None;
         }
         // What the broker pushes while connecting or not live restates the account: only what
         // happens on a live stream is news.
@@ -170,15 +194,13 @@ impl Trading {
         self.account_panel.record(&event);
         match event {
             AccountEvent::Account(account) => {
-                let (kept, withdrawn): (Vec<_>, Vec<_>) = std::mem::take(&mut self.placing)
-                    .into_iter()
-                    .partition(|(_, _, order)| account.capabilities.accepts(&order.order_type));
-                self.placing = kept;
-                for (_, _, order) in withdrawn {
-                    self.refuse(
-                        Sent::Place(order),
-                        "the account no longer accepts this order type",
-                    );
+                for (key, position, order, purpose) in std::mem::take(&mut self.placing) {
+                    let sent = Sent::Place(order, purpose);
+                    if let Some(reason) = sent.refused(&account.capabilities) {
+                        self.refuse(sent, reason);
+                    } else if let Sent::Place(order, _) = sent {
+                        self.placing.push((key, position, order, purpose));
+                    }
                 }
                 if !account.capabilities.preview {
                     self.preview = None;
@@ -307,15 +329,15 @@ impl Trading {
             AccountEvent::Position(position) => {
                 let (kept, withdrawn): (Vec<_>, Vec<_>) = std::mem::take(&mut self.placing)
                     .into_iter()
-                    .partition(|(_, old, _)| {
+                    .partition(|(_, old, ..)| {
                         old.symbol != position.symbol
                             || (old.quantity == position.quantity
                                 && old.average_price == position.average_price)
                     });
                 self.placing = kept;
-                for (_, _, order) in withdrawn {
+                for (_, _, order, purpose) in withdrawn {
                     self.refuse(
-                        Sent::Place(order),
+                        Sent::Place(order, purpose),
                         "the position changed before the order was sent",
                     );
                 }
@@ -430,8 +452,8 @@ impl Trading {
                     // Confirmed while the broker was live, these would be sent once their rules
                     // arrive, after it is back: refuse them now instead.
                     (true, false) => {
-                        for (_, _, order) in std::mem::take(&mut self.placing) {
-                            self.refuse(Sent::Place(order), super::NOT_LIVE);
+                        for (_, _, order, purpose) in std::mem::take(&mut self.placing) {
+                            self.refuse(Sent::Place(order, purpose), super::NOT_LIVE);
                         }
                         if !self.restating {
                             self.connection_lost = true;
@@ -519,8 +541,8 @@ impl Trading {
             order_text(ctx, request, &self.numbers(&request.symbol, chart))
         };
         let (english, order) = match sent {
-            Sent::Place(request) => ("Order refused: {order}: {error}", describe(request)),
-            Sent::Modify(request) => ("Change refused: {order}: {error}", describe(request)),
+            Sent::Place(request, _) => ("Order refused: {order}: {error}", describe(request)),
+            Sent::Modify(request, _) => ("Change refused: {order}: {error}", describe(request)),
             Sent::Cancel(id, request) => (
                 "Cancel refused: {order}: {error}",
                 request.as_ref().map_or_else(
@@ -868,9 +890,23 @@ mod tests {
     fn refusals_name_the_action_and_the_order() {
         use crate::data::Reply;
         use crate::services::{Broker, Events};
+        use crate::ui::trading::Purpose;
         struct Closed;
         impl Broker for Closed {
-            fn connect(&self, _: Events<AccountEvent>) {}
+            fn connect(&self, events: Events<AccountEvent>) {
+                let capabilities = crate::model::Capabilities {
+                    market: true,
+                    limit: true,
+                    stop_limit: true,
+                    modify: true,
+                    ..Default::default()
+                };
+                events.push(AccountEvent::Account(crate::model::Account::new(
+                    "USD",
+                    0.0,
+                    capabilities,
+                )));
+            }
             fn place(&self, _: OrderRequest, reply: Reply<OrderId>) {
                 reply.send(Err(FeedError::Other("market closed".into())));
             }
@@ -893,27 +929,26 @@ mod tests {
         let mut messages = Vec::new();
         for row in 0..6 {
             match row {
-                0 => trading.place(OrderRequest::new(
-                    "ES",
-                    OrderSide::Buy,
-                    2.0,
-                    OrderType::Limit(4500.25),
-                )),
-                1 => trading.place(OrderRequest::new(
-                    "ES",
-                    OrderSide::Sell,
-                    3.0,
-                    OrderType::Market,
-                )),
-                2 => trading.place(OrderRequest::new(
-                    "ES",
-                    OrderSide::Buy,
-                    1.0,
-                    OrderType::StopLimit {
-                        stop: 4510.0,
-                        limit: 4512.5,
-                    },
-                )),
+                0 => trading.place(
+                    OrderRequest::new("ES", OrderSide::Buy, 2.0, OrderType::Limit(4500.25)),
+                    Purpose::Order,
+                ),
+                1 => trading.place(
+                    OrderRequest::new("ES", OrderSide::Sell, 3.0, OrderType::Market),
+                    Purpose::Order,
+                ),
+                2 => trading.place(
+                    OrderRequest::new(
+                        "ES",
+                        OrderSide::Buy,
+                        1.0,
+                        OrderType::StopLimit {
+                            stop: 4510.0,
+                            limit: 4512.5,
+                        },
+                    ),
+                    Purpose::Order,
+                ),
                 3 => trading.execute(Some(TradingLineAction::Cancel(listed.clone()))),
                 4 => trading.cancel_order(OrderId::new("9"), None),
                 _ => {

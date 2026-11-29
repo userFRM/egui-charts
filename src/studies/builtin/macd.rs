@@ -22,11 +22,16 @@
 //! - Histogram shrinking toward zero: momentum slowing.
 //! - Divergence between MACD and price: potential reversal.
 //!
+//! Alert conditions fire when the histogram turns: from at or below zero to above it, and from
+//! at or above zero to below it.
+//!
 //! # Averages
 //!
-//! Each exponential average starts at its first value. With simple averages the MACD line starts
-//! once both have a full window; a simple signal is the mean of the last `signal_period` MACD
-//! values, and an exponential one starts at the first MACD value.
+//! Each exponential average starts from the simple average of its first values. The MACD line
+//! starts once both averages have a value, on bar `max(fast, slow) - 1`. The signal, simple or
+//! exponential, averages only MACD values, so it and the histogram start `signal - 1` bars later
+//! (bar 33 with 12, 26 and 9). A bar with a non-finite close has no value and is skipped by the
+//! averages.
 //!
 //! # Default colours
 //!
@@ -64,26 +69,15 @@ pub struct MACD {
     fast_period: usize,
     slow_period: usize,
     signal_period: usize,
+    first_seed: bool,
     /// Formula of the fast and slow averages.
     oscillator_average: OscillatorAverage,
     /// Formula of the signal line.
     signal_average: OscillatorAverage,
     values: IndicatorValues,
-    stepper: Stepper<State>,
+    stepper: Stepper<[Mean; 3]>,
     colors: Vec<Color32>,
     visible: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-struct State {
-    usable: usize,
-    /// Bars with a MACD value.
-    defined: usize,
-    fast: f64,
-    slow: f64,
-    signal: f64,
-    /// The fast, slow and signal simple averages.
-    means: [Mean; 3],
 }
 
 impl MACD {
@@ -98,6 +92,7 @@ impl MACD {
             fast_period: fast_period.max(1),
             slow_period: slow_period.max(1),
             signal_period: signal_period.max(1),
+            first_seed: false,
             oscillator_average: OscillatorAverage::Exponential,
             signal_average: OscillatorAverage::Exponential,
             values: IndicatorValues::new(),
@@ -112,6 +107,11 @@ impl MACD {
             ],
             visible: true,
         }
+    }
+
+    pub(crate) fn seeded_from_first(mut self, first: bool) -> Self {
+        self.first_seed = first;
+        self
     }
 
     /// Choose the formula of the fast and slow averages and of the signal line; both exponential
@@ -187,83 +187,55 @@ impl Indicator for MACD {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
-        let threshold = self.slow_period.max(self.signal_period);
-        // Crossing the whole-series threshold reveals values on earlier bars too.
-        let from = if self.stepper.state().usable < threshold {
-            0
-        } else {
-            from
-        };
-        let fast_mult = 2.0 / (self.fast_period as f64 + 1.0);
-        let slow_mult = 2.0 / (self.slow_period as f64 + 1.0);
-        let signal_mult = 2.0 / (self.signal_period as f64 + 1.0);
+        let seed = |length| if self.first_seed { 1 } else { length };
         self.stepper
-            .run(data, from, &mut self.values, |state, bar| {
+            .run(data, from, &mut self.values, |means, bar| {
                 if !bar.close.is_finite() {
                     return IndicatorValue::None;
                 }
-                let (fast, slow) = match self.oscillator_average {
-                    OscillatorAverage::Exponential => {
-                        if state.usable == 0 {
-                            state.fast = bar.close;
-                            state.slow = bar.close;
-                        } else {
-                            state.fast = (bar.close - state.fast) * fast_mult + state.fast;
-                            state.slow = (bar.close - state.slow) * slow_mult + state.slow;
-                        }
-                        (state.fast, state.slow)
-                    }
-                    OscillatorAverage::Simple => (
-                        state.means[0].next(OscillatorAverage::Simple, bar.close, self.fast_period),
-                        state.means[1].next(OscillatorAverage::Simple, bar.close, self.slow_period),
-                    ),
-                };
-                state.usable += 1;
-                let macd = fast - slow;
-                // A simple average still filling its window.
+                let average = self.oscillator_average;
+                let macd = means[0].next_seeded(
+                    average,
+                    bar.close,
+                    self.fast_period,
+                    seed(self.fast_period),
+                ) - means[1].next_seeded(
+                    average,
+                    bar.close,
+                    self.slow_period,
+                    seed(self.slow_period),
+                );
+                // Either average still filling its window.
                 if !macd.is_finite() {
                     return IndicatorValue::None;
                 }
-                let signal = match self.signal_average {
-                    OscillatorAverage::Exponential => {
-                        state.signal = if state.defined == 0 {
-                            macd
-                        } else {
-                            (macd - state.signal) * signal_mult + state.signal
-                        };
-                        state.signal
-                    }
-                    OscillatorAverage::Simple => {
-                        state.means[2].next(OscillatorAverage::Simple, macd, self.signal_period)
-                    }
-                };
-                state.defined += 1;
+                let signal = means[2].next_seeded(
+                    self.signal_average,
+                    macd,
+                    self.signal_period,
+                    seed(self.signal_period),
+                );
                 IndicatorValue::Multiple(vec![macd, signal, macd - signal])
             });
-        if self.stepper.state().usable < threshold {
-            self.values.fill(IndicatorValue::None);
-        }
     }
 
     fn is_incremental(&self) -> bool {
         true
     }
 
+    /// Histogram turns, keeping the upward condition first so saved alerts keep their direction.
     fn alert_conditions(&self) -> Vec<String> {
-        ["Crosses above signal line", "Crosses below signal line"]
+        ["Falling to rising", "Rising to falling"]
             .map(str::to_owned)
             .into()
     }
 
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
-        let previous = bar.checked_sub(1)?;
-        let macd = self.values.value(0, bar)?;
-        let signal = self.values.value(1, bar)?;
-        let before = self.values.value(0, previous)?;
-        let before_signal = self.values.value(1, previous)?;
+        let histogram = self.values.value(2, bar)?;
+        let before = self.values.value(2, bar.checked_sub(1)?)?;
         match condition {
-            0 => Some(before < before_signal && macd >= signal),
-            1 => Some(before > before_signal && macd <= signal),
+            0 => Some(before <= 0.0 && histogram > 0.0),
+            1 => Some(before >= 0.0 && histogram < 0.0),
             _ => None,
         }
     }
@@ -363,6 +335,46 @@ pub(super) fn histogram_color(
 mod tests {
     use super::*;
     use crate::studies::ConfiguredStudy;
+
+    /// Leaving zero fires a turn; touching it does not. The simple averages give exact
+    /// histograms of missing, missing, 1, 0, 1.
+    #[test]
+    fn alert_conditions_fire_where_the_histogram_turns_through_zero() {
+        let bars = |closes: Vec<f64>| -> Vec<Bar> {
+            closes
+                .into_iter()
+                .map(|close| Bar {
+                    close,
+                    ..crate::studies::test_support::make_range_bar(close + 1.0, close - 1.0, close)
+                })
+                .collect()
+        };
+        let mut study = MACD::default();
+        study.calculate(&bars([100.0; 40].into_iter().chain([99.0]).collect()));
+        assert_eq!(
+            study.alert_conditions(),
+            ["Falling to rising", "Rising to falling"]
+        );
+        for (condition, expected) in [(0, vec![]), (1, vec![40])] {
+            let got: Vec<_> = (0..41)
+                .filter(|&bar| study.alert_condition(condition, bar) == Some(true))
+                .collect();
+            assert_eq!(got, expected, "condition {condition}");
+        }
+        let mut study =
+            MACD::new(1, 2, 2).with_averages(OscillatorAverage::Simple, OscillatorAverage::Simple);
+        study.calculate(&bars(vec![100.0, 100.0, 104.0, 108.0, 116.0]));
+        for (condition, expected) in [
+            (0, [None, None, None, Some(false), Some(true)]),
+            (1, [None, None, None, Some(false), Some(false)]),
+        ] {
+            let got: Vec<_> = (0..5)
+                .map(|bar| study.alert_condition(condition, bar))
+                .collect();
+            assert_eq!(got, expected, "condition {condition}");
+        }
+        assert_eq!(study.alert_condition(2, 4), None);
+    }
 
     #[test]
     fn histogram_palette_survives_edits_and_saved_explicit_colours() {

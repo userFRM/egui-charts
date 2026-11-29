@@ -4,7 +4,10 @@ use crate::{
     strategies::{Commission, OrderSize, StrategyContext},
 };
 use egui::{Role, Vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 
 fn bars() -> Vec<Bar> {
     [100.0, 101.0, 102.0, 103.0, 100.0, 99.0, 98.0, 101.0]
@@ -678,6 +681,86 @@ fn execution_settings_survive_form_edits_undo_saved_state_and_run_properties() {
 }
 
 #[test]
+fn undo_and_redo_restore_finer_fill_edits_and_supersede_their_requests() {
+    let tester = StrategyTester {
+        tab: Tab::Properties,
+        ..Default::default()
+    };
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1440.0, 900.0))
+        .build_ui_state(
+            |ui, (tester, actions): &mut (StrategyTester, Vec<StrategyTesterAction>)| {
+                actions.extend(tester.show(ui, "TEST", Timeframe::Min1, &bars()));
+            },
+            (tester, Vec::new()),
+        );
+    h.run();
+    let fills = |h: &Harness<'_, (StrategyTester, Vec<StrategyTesterAction>)>| {
+        let tester = &h.state().0;
+        (
+            tester.lower,
+            tester.lower_timeframe,
+            tester.settings().initial_capital,
+        )
+    };
+    let click = |h: &mut Harness<'_, (StrategyTester, Vec<StrategyTesterAction>)>, label| {
+        h.get_by_role_and_label(Role::Button, label).click();
+        h.run();
+    };
+    let run = |h: &mut Harness<'_, (StrategyTester, Vec<StrategyTesterAction>)>| {
+        h.state_mut().1.clear();
+        h.get_by_role_and_label(Role::Button, "Run").click();
+        h.run();
+        let [StrategyTesterAction::RequestHistory(request)] = h.state().1.as_slice() else {
+            panic!("one history request, got {:?}", h.state().1);
+        };
+        request.clone()
+    };
+    h.get_by_role_and_label(Role::SpinButton, "Initial capital")
+        .set_value_accesskit(12345.0);
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Lower-interval fills")
+        .click();
+    h.run();
+    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0));
+    click(&mut h, "Undo settings");
+    assert_eq!(fills(&h), (false, Timeframe::Sec1, 12345.0));
+    click(&mut h, "Redo settings");
+    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0));
+    h.get_by_role_and_label(Role::ComboBox, "Fill interval")
+        .click();
+    h.run();
+    h.get_by_label("30s").click();
+    h.run();
+    assert_eq!(fills(&h), (true, Timeframe::Sec30, 12345.0));
+    let edited = run(&mut h);
+    assert_eq!(edited.lower_timeframe, Some(Timeframe::Sec30));
+    click(&mut h, "Undo settings");
+    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0));
+    assert_eq!(
+        h.state_mut().0.set_history(&edited, bars(), bars()),
+        Err("History request is no longer current")
+    );
+    let undone = run(&mut h);
+    assert_eq!(undone.lower_timeframe, Some(Timeframe::Sec1));
+    h.state_mut()
+        .0
+        .set_history(&undone, bars(), bars())
+        .unwrap();
+    h.run();
+    assert!(!h.state().0.is_stale());
+    // A completed run shows the report; reopen the form.
+    h.get_by_role_and_label(Role::Tab, "Backtest settings")
+        .click();
+    h.run();
+    click(&mut h, "Redo settings");
+    assert_eq!(fills(&h), (true, Timeframe::Sec30, 12345.0));
+    assert!(h.state().0.is_stale());
+    assert!(h.state().0.report().is_some());
+    assert_eq!(run(&mut h).lower_timeframe, Some(Timeframe::Sec30));
+}
+
+#[test]
 fn tick_slippage_follows_the_price_increment_until_a_size_is_typed() {
     // Three rising closes buy at market at bar 4's open of 100, two ticks higher.
     for (order, entry) in [
@@ -804,6 +887,132 @@ fn selecting_a_strategy_applies_its_declared_order_size() {
         let tester = StrategyTester::new(factory);
         assert_eq!(tester.strategy(), "A host strategy");
         assert_eq!(tester.settings().order_size, size);
+    }
+}
+
+#[test]
+fn equity_order_sizes_are_shown_and_typed_in_percent() {
+    for dark in [false, true] {
+        for width in [360.0, 1440.0] {
+            let tester = StrategyTester {
+                tab: Tab::Properties,
+                ..StrategyTester::default()
+            };
+            let mut h = Harness::builder()
+                .with_size(Vec2::new(width, 900.0))
+                .with_context_setup(move |ctx| {
+                    ctx.set_visuals(if dark {
+                        egui::Visuals::dark()
+                    } else {
+                        egui::Visuals::light()
+                    });
+                })
+                .build_ui_state(
+                    |ui, tester: &mut StrategyTester| {
+                        tester.show(ui, "TEST", Timeframe::Min1, &trend());
+                    },
+                    tester,
+                );
+            for (name, shown) in [
+                ("SuperTrend", "15.00"),
+                ("Technical Ratings", "5.00"),
+                ("Bar Up/Down", "10.00"),
+                ("Consecutive Up/Down", "1.00"),
+            ] {
+                h.state_mut().select_strategy(name).unwrap();
+                h.run();
+                assert_eq!(
+                    h.get_by_role_and_label(Role::SpinButton, "Order size")
+                        .accesskit_node()
+                        .value()
+                        .as_deref(),
+                    Some(shown),
+                    "{name}"
+                );
+            }
+            for (literal, shown) in [
+                (r#"{"order_size":{"EquityFraction":0.007}}"#, Some("0.70")),
+                (r#"{"order_size":{"EquityFraction":0.29}}"#, Some("29.00")),
+                (r#"{"order_size":{"EquityFraction":1e307}}"#, None),
+                (r#"{"order_size":{"EquityFraction":5e-324}}"#, None),
+            ] {
+                let saved: BacktestSettings = serde_json::from_str(literal).unwrap();
+                h.state_mut().set_settings(saved.clone()).unwrap();
+                let undo_steps = h.state().undo_settings.len();
+                h.run();
+                h.run();
+                assert_eq!(
+                    h.state().settings(),
+                    &saved,
+                    "saved {literal}, dark={dark}, width={width}"
+                );
+                assert_eq!(h.state().undo_settings.len(), undo_steps);
+                if let Some(shown) = shown {
+                    assert_eq!(
+                        h.get_by_role_and_label(Role::SpinButton, "Order size")
+                            .accesskit_node()
+                            .value()
+                            .as_deref(),
+                        Some(shown)
+                    );
+                }
+            }
+            h.state_mut()
+                .select_strategy("Consecutive Up/Down")
+                .unwrap();
+            h.run();
+            h.get_by_role_and_label(Role::ComboBox, "Order size model")
+                .click();
+            h.run();
+            h.get_by_label("% of equity").click();
+            h.run();
+            assert_eq!(
+                h.state().settings().order_size,
+                OrderSize::EquityFraction(0.01)
+            );
+            h.get_by_role_and_label(Role::SpinButton, "Order size")
+                .set_value_accesskit(10.0);
+            h.run();
+            assert_eq!(
+                h.state().settings().order_size,
+                OrderSize::EquityFraction(0.1)
+            );
+            assert_eq!(
+                h.get_by_role_and_label(Role::SpinButton, "Order size")
+                    .accesskit_node()
+                    .value()
+                    .as_deref(),
+                Some("10.00")
+            );
+            h.get_by_role_and_label(Role::Button, "Run").click();
+            h.run();
+            let report = h.state().report().unwrap();
+            assert_eq!(report.trades.len(), 2);
+            // floor(1,000,000 * 10% / 103) = 970. After losing 970 * 4, equity is 996,120.
+            // floor(996,120 * 10% / 99) = 1006; sizing from initial capital would give 1010.
+            assert_eq!(
+                report
+                    .trades
+                    .iter()
+                    .map(|trade| trade.quantity)
+                    .collect::<Vec<_>>(),
+                [970.0, 1006.0]
+            );
+            assert!(
+                report
+                    .properties
+                    .contains(&("Rejected orders".into(), "0".into()))
+            );
+            h.get_by_role_and_label(Role::Tab, "Backtest settings")
+                .click();
+            h.run();
+            h.get_by_role_and_label(Role::ComboBox, "Order size model")
+                .click();
+            h.run();
+            h.get_by_label("Cash").click();
+            h.run();
+            assert_eq!(h.state().settings().order_size, OrderSize::Cash(10.0));
+        }
     }
 }
 
@@ -1339,5 +1548,130 @@ fn zone_levels_run_in_either_order_and_optimisation_skips_refused_pairs() {
             h.state().skipped.is_empty() && h.state().trials.is_empty(),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn sar_strategy_inputs_keep_each_edit_in_either_order() {
+    use crate::strategies::optimise;
+    use InputValue::Number;
+
+    let bars: Vec<_> = [100.0, 110.0, 120.0, 130.0, 130.0, 101.0, 101.0, 102.0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, price)| {
+            Bar::new(
+                DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(index as i64),
+                price,
+                price,
+                price,
+                price,
+                1.0,
+            )
+        })
+        .collect();
+    let backtest = Backtest::new("SAR", "TEST", Timeframe::Min1, 10_000.0);
+    let factory = StrategyFactory::new();
+    let values = |inputs: &[StudyInput]| {
+        ["initial_af", "af_step", "max_af"].map(|id| {
+            match inputs.iter().find(|input| input.id == id).unwrap().value {
+                Number(value) => value,
+                _ => panic!("{id} must be a number"),
+            }
+        })
+    };
+    for (edits, start, max, check) in [
+        (
+            &[("initial_af", 0.005), ("max_af", 0.01)][..],
+            0.005,
+            0.01,
+            Ok(()),
+        ),
+        (
+            &[("max_af", 0.01), ("initial_af", 0.005)][..],
+            0.005,
+            0.01,
+            Ok(()),
+        ),
+        (
+            &[("initial_af", 0.5), ("max_af", 0.1)][..],
+            0.5,
+            0.1,
+            Err("start must not be above max value"),
+        ),
+        (
+            &[("max_af", 0.1), ("initial_af", 0.5)][..],
+            0.5,
+            0.1,
+            Err("start must not be above max value"),
+        ),
+        (
+            &[("initial_af", 0.005), ("max_af", 0.02)][..],
+            0.005,
+            0.02,
+            Ok(()),
+        ),
+    ] {
+        let mut strategy = factory.create("Parabolic SAR").unwrap();
+        let mut tester = StrategyTester::default();
+        tester.select_strategy("Parabolic SAR").unwrap();
+        for &(id, value) in edits {
+            strategy.set_input(id, Number(value)).unwrap();
+            tester.set_input(id, Number(value)).unwrap();
+        }
+        assert_eq!(values(&strategy.study_inputs()), [start, 0.02, max]);
+        assert_eq!(strategy.validate_inputs(), check);
+        assert_eq!(values(&tester.inputs), [start, 0.02, max]);
+        assert_eq!(
+            values(&tester.configured_strategy().unwrap().study_inputs()),
+            values(&tester.inputs)
+        );
+        assert_eq!(tester.check_run(Timeframe::Min1, false), check);
+        for inputs in [strategy.study_inputs(), tester.inputs.clone()] {
+            assert_eq!(
+                inputs
+                    .iter()
+                    .map(|input| &input.default)
+                    .collect::<Vec<_>>(),
+                [&Number(0.02), &Number(0.02), &Number(0.2)]
+            );
+        }
+        let grid: Vec<_> = edits
+            .iter()
+            .map(|&(id, value)| (id.to_owned(), vec![Number(value)]))
+            .collect();
+        let trials: Vec<_> = optimise(
+            || factory.create("Parabolic SAR").unwrap(),
+            &backtest,
+            &bars,
+            &[],
+            &grid,
+        )
+        .collect();
+        if let Err(reason) = check {
+            assert_eq!(trials, [Err(reason)]);
+        } else {
+            assert_eq!(trials.len(), 1);
+            let trial = trials[0].as_ref().unwrap();
+            assert_eq!(
+                trial.inputs,
+                edits
+                    .iter()
+                    .map(|&(id, value)| (id.to_owned(), Number(value)))
+                    .collect::<Vec<_>>()
+            );
+            // At Max 0.01 SAR stays below 101 on bar 5 (100.79302). At Max 0.02 it
+            // reaches 101.57216, reverses and sells at bar 6's 101, before the close of 102.
+            if max == 0.01 {
+                assert_eq!(trial.performance.open_profit, Some(0.0));
+            } else {
+                assert!(
+                    trial
+                        .performance
+                        .open_profit
+                        .is_some_and(|profit| profit < 0.0)
+                );
+            }
+        }
     }
 }

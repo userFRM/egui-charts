@@ -159,6 +159,7 @@ impl DrawingToolType {
                     | Self::Rect
                     | Self::Circle
                     | Self::Ellipse
+                    | Self::PriceRange
                     | Self::DateRange
                     | Self::DateAndPriceRange
                     | Self::Arrow

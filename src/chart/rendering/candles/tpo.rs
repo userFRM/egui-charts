@@ -328,7 +328,7 @@ thread_local! {
 fn same_profiles(old: &TPOConfig, new: &TPOConfig) -> bool {
     old.tick_size.to_bits() == new.tick_size.to_bits()
         && old.period_minutes == new.period_minutes
-        && old.initial_balance_minutes == new.initial_balance_minutes
+        && old.initial_balance_length() == new.initial_balance_length()
         && old.value_area_pct.to_bits() == new.value_area_pct.to_bits()
         && old.show_volume_profile == new.show_volume_profile
         && old.custom_letters == new.custom_letters
@@ -667,6 +667,22 @@ pub fn render_live_tpo(
     bullish_color: Color32,
     bearish_color: Color32,
 ) {
+    // Bars longer than a period cannot be divided into it; name the interval it needs.
+    if !base_config.fits_periods(clock.timeframe()) {
+        let theme = painter.ctx().active_theme();
+        painter.text(
+            price_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            l10n::format_text(
+                painter.ctx(),
+                "Use {minutes} min bars or shorter",
+                &[("minutes", base_config.period_minutes.max(1).to_string())],
+            ),
+            FontId::proportional(theme.text.title),
+            theme.ui.text,
+        );
+        return;
+    }
     let render_config = TpoRenderConfig {
         poc_color: base_config
             .poc_color
@@ -725,6 +741,7 @@ pub fn render_live_tpo(
                 }
             }
         };
+    let mut widest = 0.0_f64;
     visit_profiles(
         full_data,
         visible.clone(),
@@ -733,6 +750,7 @@ pub fn render_live_tpo(
         clock,
         (price_rect, &x),
         |profile, config, anchor_x, column_width, room, label_room| {
+            widest = widest.max(profile.tick_size);
             let (poor, right) = draw_session_profile(
                 painter,
                 price_rect,
@@ -752,6 +770,24 @@ pub fn render_live_tpo(
             }
         },
     );
+    if base_config.tick_size > 0.0
+        && let Some(tick) = instrument_tick.filter(|t| t.is_finite() && *t > 0.0)
+        && widest
+            > crate::model::tpo::whole_ticks(base_config.tick_size, tick) * tick * (1.0 + 1e-9)
+    {
+        let theme = painter.ctx().active_theme();
+        painter.text(
+            price_rect.right_top() + egui::vec2(-8.0, 8.0),
+            egui::Align2::RIGHT_TOP,
+            l10n::format_text(
+                painter.ctx(),
+                "Rows widened to {ticks} ticks to stay within 1,000 rows",
+                &[("ticks", format!("{:.0}", widest / tick))],
+            ),
+            FontId::proportional(crate::styles::typography::XS),
+            theme.ui.text,
+        );
+    }
     if !base_config.extends_levels()
         || base_config.latest_session_only
         || visible.start == 0
@@ -977,7 +1013,8 @@ fn row_config(
     let mut config = base_config.clone();
     config.instrument_tick = instrument_tick;
     if config.tick_size <= 0.0 || !config.tick_size.is_finite() {
-        config.tick_size = crate::model::tpo::auto_row_height(bars, instrument_tick)?;
+        config.tick_size =
+            crate::model::tpo::auto_row_height(bars, instrument_tick, config.auto_rows_nearest)?;
     }
     Some(config)
 }
@@ -1144,6 +1181,7 @@ pub(crate) fn profile_at(
     instrument_tick: Option<f64>,
     clock: &BarClock,
     mapping: &crate::chart::coords::ChartMapping,
+    chart_index: impl Fn(usize) -> f64,
     pos: Pos2,
 ) -> Option<(
     chrono::DateTime<chrono::Utc>,
@@ -1170,7 +1208,7 @@ pub(crate) fn profile_at(
         mapping.rect,
         &config,
         &sessions,
-        |i| mapping.idx_to_x(i),
+        |i| mapping.index_to_x(chart_index(i)),
         |profile, anchor, column, _, label_room| {
             let column = column.min(profile_row_height(profile, &mapping.price));
             let price = mapping.y_to_price(pos.y);
@@ -1266,7 +1304,9 @@ fn draw_session_profile(
     let row_y = |price: f64| row_center_y(coords, profile, price);
     let readable = column_width.min(measured_height) >= LETTER_MIN_COLUMN_PX;
     // `Both` paints the cells of `Blocks` and adds the letters while they stay readable.
-    let use_letters = readable && config.display_mode == TPODisplayMode::Letters;
+    let hidden = config.display_mode == TPODisplayMode::Hidden;
+    // Hidden keeps the levels of letters alone and paints no entries.
+    let use_letters = hidden || (readable && config.display_mode == TPODisplayMode::Letters);
     let letters_in_cells = readable && config.display_mode == TPODisplayMode::Both;
 
     let row_height = measured_height.min(render_config.row_height * 1.5);
@@ -1391,70 +1431,76 @@ fn draw_session_profile(
     let half_tick = profile.instrument_tick * 0.5;
     // The cells, their letters and the profile's lines go to the painter in one call, in paint order.
     let mut shapes = Vec::with_capacity(if use_letters { 4 } else { letters.len() + 4 });
-    for row in letters.chunk_by(|a, b| a.price == b.price) {
-        let price = row[0].price;
-        let y = coords.price_to_y(((price - half_tick) + (price + tick_size - half_tick)) * 0.5);
-        if y < price_rect.top() - row_height || y > price_rect.bottom() + row_height {
-            continue;
-        }
-        let is_poc = config.show_poc && (price - profile.poc_price).abs() < tick_size * 0.5;
-        let single_print = config.show_single_prints && row.len() == 1;
-        let dimmed = !is_poc && dims_outside_value_area && !profile.is_in_value_area(price);
-        let row_tone = if is_poc {
-            Some(poc_color)
-        } else if by_period {
-            None
-        } else {
-            let color = tone(0, price);
-            Some(if dimmed { dim(color) } else { color })
-        };
-        let period_tones = if dimmed { &dimmed_tones } else { &tones };
-        // Rounded once for the row; only the horizontal edges differ between its cells.
-        let top = (y - block_height * 0.5).round_to_pixels(pixels_per_point);
-        let bottom = (y + block_height * 0.5).round_to_pixels(pixels_per_point);
-
-        for (col, letter) in row.iter().enumerate() {
-            let col = starts
-                .as_ref()
-                .map_or(col, |starts| starts.partition_point(|ts| *ts < letter.ts));
-            let x = anchor_x + col as f32 * column_width + column_width * 0.5;
-
-            let color = row_tone.unwrap_or_else(|| period_tones[letter.period_idx]);
-
-            if use_letters {
-                painter.text(
-                    Pos2::new(x, y),
-                    egui::Align2::CENTER_CENTER,
-                    letter.letter.to_string(),
-                    FontId::monospace(render_config.letter_font_size),
-                    color,
-                );
+    if !hidden {
+        for row in letters.chunk_by(|a, b| a.price == b.price) {
+            let price = row[0].price;
+            let y =
+                coords.price_to_y(((price - half_tick) + (price + tick_size - half_tick)) * 0.5);
+            if y < price_rect.top() - row_height || y > price_rect.bottom() + row_height {
+                continue;
+            }
+            let is_poc = config.show_poc && (price - profile.poc_price).abs() < tick_size * 0.5;
+            let single_print = config.show_single_prints && row.len() == 1;
+            let dimmed = !is_poc && dims_outside_value_area && !profile.is_in_value_area(price);
+            let row_tone = if is_poc {
+                Some(poc_color)
+            } else if by_period {
+                None
             } else {
-                let (left, right) = column_edges.get(col).copied().unwrap_or_else(|| edges(col));
-                let cell = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
-                // An opaque cell hides the highlight behind it, so a single print takes the colour
-                // itself: a tint barely shows on a cell dimmed toward a light background. The POC
-                // row keeps its colour, as every row of a one-period profile is a single print.
-                let color = if single_print && !is_poc {
-                    render_config.single_print_color.to_opaque()
+                let color = tone(0, price);
+                Some(if dimmed { dim(color) } else { color })
+            };
+            let period_tones = if dimmed { &dimmed_tones } else { &tones };
+            // Rounded once for the row; only the horizontal edges differ between its cells.
+            let top = (y - block_height * 0.5).round_to_pixels(pixels_per_point);
+            let bottom = (y + block_height * 0.5).round_to_pixels(pixels_per_point);
+
+            for (col, letter) in row.iter().enumerate() {
+                let col = starts
+                    .as_ref()
+                    .map_or(col, |starts| starts.partition_point(|ts| *ts < letter.ts));
+                let x = anchor_x + col as f32 * column_width + column_width * 0.5;
+
+                let color = row_tone.unwrap_or_else(|| period_tones[letter.period_idx]);
+
+                if use_letters {
+                    painter.text(
+                        Pos2::new(x, y),
+                        egui::Align2::CENTER_CENTER,
+                        letter.letter.to_string(),
+                        FontId::monospace(render_config.letter_font_size),
+                        color,
+                    );
                 } else {
-                    color
-                };
-                shapes.push(Shape::rect_filled(cell, 0.0, color));
-                if letters_in_cells {
-                    let letter_tone = config
-                        .letter_color
-                        .unwrap_or_else(|| cell_letter_color(color, &chart));
-                    let mut format =
-                        TextFormat::simple(FontId::proportional(cell_font_size), letter_tone);
-                    format.coords.push("wght", 700.0);
-                    let galley = painter
-                        .layout_job(LayoutJob::single_section(letter.letter.to_string(), format));
-                    let origin = egui::Align2::CENTER_CENTER
-                        .anchor_size(cell.center(), galley.size())
-                        .min;
-                    if !galley.is_empty() {
-                        shapes.push(Shape::galley(origin, galley, letter_tone));
+                    let (left, right) =
+                        column_edges.get(col).copied().unwrap_or_else(|| edges(col));
+                    let cell = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
+                    // An opaque cell hides the highlight behind it, so a single print takes the colour
+                    // itself: a tint barely shows on a cell dimmed toward a light background. The POC
+                    // row keeps its colour, as every row of a one-period profile is a single print.
+                    let color = if single_print && !is_poc {
+                        render_config.single_print_color.to_opaque()
+                    } else {
+                        color
+                    };
+                    shapes.push(Shape::rect_filled(cell, 0.0, color));
+                    if letters_in_cells {
+                        let letter_tone = config
+                            .letter_color
+                            .unwrap_or_else(|| cell_letter_color(color, &chart));
+                        let mut format =
+                            TextFormat::simple(FontId::proportional(cell_font_size), letter_tone);
+                        format.coords.push("wght", 700.0);
+                        let galley = painter.layout_job(LayoutJob::single_section(
+                            letter.letter.to_string(),
+                            format,
+                        ));
+                        let origin = egui::Align2::CENTER_CENTER
+                            .anchor_size(cell.center(), galley.size())
+                            .min;
+                        if !galley.is_empty() {
+                            shapes.push(Shape::galley(origin, galley, letter_tone));
+                        }
                     }
                 }
             }
@@ -3692,14 +3738,14 @@ mod tests {
                 TPOColorMode::ByInitialBalance,
             ] {
                 // The chart type's Letters and Blocks switches, the column width, and whether
-                // letters are painted alone or in cells; the rest paint blocks.
-                for (tpo_letters, tpo_blocks, column, letters, in_cells) in [
-                    (true, false, 12.0, true, false),
-                    (true, false, 3.5, false, false),
-                    (false, true, 12.0, false, false),
-                    (false, false, 12.0, false, false),
-                    (true, true, 12.0, false, true),
-                    (true, true, 3.5, false, false),
+                // letters are painted alone, in cells or hidden; the rest paint blocks.
+                for (tpo_letters, tpo_blocks, column, letters, per_cell) in [
+                    (true, false, 12.0, true, 1),
+                    (true, false, 3.5, false, 1),
+                    (false, true, 12.0, false, 1),
+                    (false, false, 12.0, false, 0),
+                    (true, true, 12.0, false, 2),
+                    (true, true, 3.5, false, 1),
                 ] {
                     let display_mode = crate::model::ChartTypeParams {
                         tpo_letters,
@@ -3708,6 +3754,21 @@ mod tests {
                     }
                     .tpo_config(None)
                     .display_mode;
+                    #[cfg(feature = "studies")]
+                    {
+                        use crate::studies::{Indicator, InputValue, TimePriceOpportunity};
+                        let mut study = TimePriceOpportunity::default();
+                        let choice = match (tpo_letters, tpo_blocks) {
+                            (true, false) => 0,
+                            (false, true) => 1,
+                            (true, true) => 2,
+                            (false, false) => 3,
+                        };
+                        study
+                            .set_input("display", InputValue::Choice(choice))
+                            .unwrap();
+                        assert_eq!(study.tpo().unwrap().display_mode, display_mode);
+                    }
                     for (show_poc, show_value_area) in [(false, false), (false, true), (true, true)]
                     {
                         for density in [1.0, 1.5] {
@@ -3743,14 +3804,25 @@ mod tests {
                                 .iter()
                                 .filter(|s| matches!(s.shape, Shape::Rect(_) | Shape::Text(_)))
                                 .collect();
-                            let shapes_per_cell = if in_cells { 2 } else { 1 };
                             assert_eq!(
                                 painted.len(),
-                                cells.len() * shapes_per_cell,
+                                cells.len() * per_cell,
                                 "letters {tpo_letters}, blocks {tpo_blocks}, column {column}"
                             );
+                            if per_cell == 0 {
+                                let lines = output
+                                    .shapes
+                                    .iter()
+                                    .filter(|s| matches!(s.shape, Shape::LineSegment { .. }))
+                                    .count();
+                                // Nine dashes on each value area edge and one POC underline.
+                                assert_eq!(
+                                    lines,
+                                    usize::from(show_value_area) * 18 + usize::from(show_poc)
+                                );
+                            }
                             for (shapes, (price, period, col)) in
-                                painted.chunks(shapes_per_cell).zip(cells)
+                                painted.chunks(per_cell.max(1)).zip(cells)
                             {
                                 let shape = shapes[0];
                                 let mut color = if letters {
@@ -3795,7 +3867,7 @@ mod tests {
                                         )
                                         .round_to_pixels(density);
                                         assert_eq!(block.rect, expected);
-                                        if in_cells {
+                                        if per_cell == 2 {
                                             let Shape::Text(text) = &shapes[1].shape else {
                                                 panic!("no letter: {:?}", shapes[1].shape);
                                             };
@@ -5495,5 +5567,76 @@ mod tests {
                 && texts.iter().any(|t| t == "60.000"),
             "statistics texts {texts:?}"
         );
+    }
+    /// Manual row widening is visible once per plot, while automatic or unchanged rows are quiet.
+    #[test]
+    fn widened_manual_rows_say_so() {
+        for (high, row, expected) in [
+            (2000.0, 1.0, true),
+            (2000.0, 2.0, false),
+            (2000.0, 0.0, false),
+            (999.0, 1.0, false),
+        ] {
+            let bars = [Bar::new(
+                chrono::DateTime::UNIX_EPOCH,
+                0.0,
+                high,
+                0.0,
+                high,
+                1.0,
+            )];
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+            let map = PriceMap::new(
+                crate::scales::PriceTransform::default(),
+                crate::scales::PriceRange::new(0.0, high),
+                0.0,
+                400.0,
+                false,
+            );
+            let config = TPOConfig {
+                tick_size: row,
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                render_live_tpo(
+                    ui.painter(),
+                    rect,
+                    &bars,
+                    0..1,
+                    0,
+                    &map,
+                    &config,
+                    Some(1.0),
+                    &crate::model::Timeframe::Min30.into(),
+                    |i, _| i as f32 * 30.0,
+                    0.0,
+                    Color32::GREEN,
+                    Color32::RED,
+                )
+            });
+            if expected {
+                let note = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text().starts_with("Rows widened to") => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!((note.pos.x + note.galley.size().x - (rect.right() - 8.0)).abs() < 1.0);
+                assert!((note.pos.y - (rect.top() + 8.0)).abs() < 1.0);
+            }
+            let count = output
+                .shapes
+                .iter()
+                .filter(|s| {
+                    matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == "Rows widened to 2 ticks to stay within 1,000 rows")
+                })
+                .count();
+            output.textures_delta.clear();
+            assert_eq!(count, usize::from(expected), "{high}, {row}");
+        }
     }
 }

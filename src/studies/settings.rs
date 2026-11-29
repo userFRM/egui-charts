@@ -42,6 +42,8 @@ pub enum PlotType {
     Columns,
     /// A plus at each defined value.
     Crosses,
+    /// A short horizontal dash centred on the bar at each defined value, in the plot's width.
+    Dashes,
     /// A line along the values over a fill of its colour at 20% of its opacity down to zero,
     /// joined across missing bars.
     #[serde(rename = "JoinedArea")]
@@ -70,7 +72,7 @@ impl PlotType {
     /// Every plot type any plot can take, in the order a style editor lists them. A
     /// [`Character`](Self::Character) plot is offered for a plot whose study declares one, as
     /// [`Indicator::plot_character`](super::Indicator::plot_character) reports.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Line,
         Self::LineWithBreaks,
         Self::StepLine,
@@ -82,6 +84,7 @@ impl PlotType {
         Self::AreaWithBreaks,
         Self::Circles,
         Self::Crosses,
+        Self::Dashes,
         Self::TriangleUp,
         Self::TriangleDown,
         Self::BarColor,
@@ -102,6 +105,7 @@ impl PlotType {
             Self::AreaWithBreaks => "Area with breaks",
             Self::Circles => "Circles",
             Self::Crosses => "Crosses",
+            Self::Dashes => "Dashes",
             Self::TriangleUp => "Triangle up",
             Self::TriangleDown => "Triangle down",
             Self::BarColor => "Bar colour",
@@ -397,6 +401,8 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             | "Advance/Decline Ratio (Bars)"
             | "Volume Delta"
             | "Cumulative Volume Delta"
+            | "BBTrend"
+            | "Bull Bear Power"
             | "PVO"
     ) && settings.levels.is_empty()
         && levels.len() == 1
@@ -827,6 +833,9 @@ pub struct ConfiguredStudy {
     study: Box<dyn Indicator>,
     /// The stable factory key, independent of the wrapped study's display name.
     registered: String,
+    /// The factory's default-source migration decision when restored through a template.
+    #[cfg(all(feature = "widget", feature = "studies"))]
+    pub(crate) builtin_source: Option<bool>,
     settings: StudySettings,
     timeframe: Option<Timeframe>,
     instrument_precision: Option<u8>,
@@ -892,6 +901,12 @@ impl std::fmt::Debug for ConfiguredStudy {
 }
 
 impl ConfiguredStudy {
+    /// The study before the wrapper adds chart controls and default overrides.
+    #[cfg(all(feature = "widget", feature = "studies"))]
+    pub(crate) fn declared_study(&self) -> &(dyn Indicator + 'static) {
+        self.study.as_ref()
+    }
+
     /// Only main-bar calculations can be regenerated from a trade checkpoint. In particular,
     /// an evicted prefix may have contributed to kept values that no longer follow from the
     /// retained bars alone.
@@ -929,6 +944,8 @@ impl ConfiguredStudy {
         Self {
             study,
             registered: self.registered.clone(),
+            #[cfg(all(feature = "widget", feature = "studies"))]
+            builtin_source: self.builtin_source,
             settings: self.settings.clone(),
             timeframe: self.timeframe,
             instrument_precision: self.instrument_precision,
@@ -987,17 +1004,23 @@ impl ConfiguredStudy {
     /// Retain the study's current colours, widths and calculation parameters.
     pub fn new(study: Box<dyn Indicator>) -> Self {
         let mut settings = study.settings();
-        // The optional average input must not become a permanent style override.
-        if study.is_volume()
-            && let Some(plot) = settings.plots.get_mut(2)
-        {
-            plot.visible = true;
+        // The optional average lines must not become permanent style overrides.
+        if study.is_volume() {
+            for plot in settings.plots.iter_mut().skip(2) {
+                plot.visible = true;
+            }
         }
         match_declared_styles(study.as_ref(), &mut settings);
         let registered = study.registered_name().to_owned();
+        #[cfg(all(feature = "widget", feature = "studies"))]
+        let builtin_source = study
+            .concrete::<Self>()
+            .and_then(|study| study.builtin_source);
         Self {
             study,
             registered,
+            #[cfg(all(feature = "widget", feature = "studies"))]
+            builtin_source,
             settings,
             timeframe: None,
             instrument_precision: None,
@@ -1248,12 +1271,13 @@ impl Indicator for ConfiguredStudy {
     fn source(&self) -> Option<super::StudySource> {
         self.source.or_else(|| self.study.source())
     }
+    fn offset_range(&self) -> std::ops::RangeInclusive<i32> {
+        self.study.offset_range()
+    }
     fn inputs(&self) -> Vec<super::StudyInput> {
         let mut inputs = self.study.inputs();
         if let Some(default) = self.study.source() {
             let own = inputs.iter().find(|input| input.id == "source");
-            // A study that names its source, where only part of it reads the source, keeps that name.
-            let label = own.map_or_else(|| "Source".into(), |input| input.label.clone());
             let initial = own
                 .and_then(|input| match input.default {
                     InputValue::Choice(index) => crate::model::PriceSource::all()
@@ -1264,28 +1288,34 @@ impl Indicator for ConfiguredStudy {
                     _ => None,
                 })
                 .unwrap_or(default);
-            inputs.retain(|input| input.id != "source");
-            inputs.push(
+            // Keep the declared label, tab, condition and prompt while the chart supplies the source.
+            let mut source = own.cloned().unwrap_or_else(|| {
                 super::StudyInput::new(
                     "source",
-                    label,
-                    InputValue::Source(self.source.unwrap_or(default)),
+                    "Source",
+                    InputValue::Source(default),
                     super::InputKind::Source,
                 )
-                .with_default(InputValue::Source(initial)),
-            );
+            });
+            source.kind = super::InputKind::Source;
+            source.value = InputValue::Source(self.source.unwrap_or(default));
+            source.default = InputValue::Source(initial);
+            source.step = None;
+            inputs.retain(|input| input.id != "source");
+            inputs.push(source);
         }
         use super::{InputKind, StudyInput};
         if self.offers_offset() {
-            inputs.push(
+            let range = self.study.offset_range();
+            inputs.push(super::inputs::holding(
                 StudyInput::new(
                     "plot_offset",
                     "Offset",
                     InputValue::Integer(self.offset),
-                    InputKind::Integer(i32::MIN, i32::MAX),
+                    InputKind::Integer(*range.start(), *range.end()),
                 )
                 .with_default(InputValue::Integer(0)),
-            );
+            ));
         }
         if self.runs_on_other_symbol(&inputs) {
             inputs.push(
@@ -1335,6 +1365,13 @@ impl Indicator for ConfiguredStudy {
             let InputValue::Integer(offset) = value else {
                 return Err(crate::studies::StudyError::invalid_input(id));
             };
+            // Only edits are bounded: the current offset and one restored as saved stay.
+            if offset != self.offset
+                && !self.study.offset_range().contains(&offset)
+                && !super::inputs::restores(id, &InputValue::Integer(offset))
+            {
+                return Err(crate::studies::StudyError::invalid_input(id));
+            }
             self.offset = offset;
             self.aligned = None;
             self.kept = None;
@@ -2960,7 +2997,7 @@ mod tests {
             assert_eq!(study.settings().untagged_plots, untagged, "{lines} plots");
         }
 
-        let mut ribbon = ConfiguredStudy::new(Box::new(MARibbon::new()));
+        let mut ribbon = ConfiguredStudy::new(Box::new(MARibbon::exponential()));
         assert_eq!(
             ribbon.settings().untagged_plots,
             (0..12).collect::<Vec<_>>()
@@ -3585,12 +3622,13 @@ mod tests {
                 Timeframe::Month1
             ]
         );
-        let hourly = [10., 12.]
+        let hourly = [10.; 10]
             .into_iter()
+            .chain([12.])
             .enumerate()
             .map(|(i, close)| {
                 Bar::new(
-                    chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::hours(i as i64),
+                    chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::hours(i as i64 - 9),
                     close,
                     close,
                     close,
@@ -3602,7 +3640,7 @@ mod tests {
         let chart = (0..12)
             .map(|i| {
                 Bar::new(
-                    hourly[1].time + chrono::TimeDelta::minutes(i * 5),
+                    hourly[10].time + chrono::TimeDelta::minutes(i * 5),
                     12.,
                     12.,
                     12.,
@@ -3634,7 +3672,7 @@ mod tests {
                 _ => panic!("text cell"),
             })
             .collect();
-        assert_eq!(row, ["1h", "Strong Buy", "N/A", "Strong Buy", "23%"]);
+        assert_eq!(row, ["1h", "Strong Buy", "N/A", "Strong Buy", "12%"]);
         // The table rates the forming hour while the confirmed plot holds the previous hour.
         assert_eq!(study.values().value(2, chart.len() - 1), Some(0.0));
         study
@@ -3652,7 +3690,7 @@ mod tests {
         assert_eq!(study.data_start(&requests[0]), None);
         assert_eq!(
             study.data_start(&requests[1]),
-            Some(hourly[1].time - chrono::TimeDelta::hours(8000))
+            Some(hourly[10].time - chrono::TimeDelta::hours(8000))
         );
         study
             .set_input("calculation_symbol", InputValue::Symbol("X".into()))
@@ -3676,7 +3714,7 @@ mod tests {
         assert_eq!(study.data_start(&other[0]), None);
         assert_eq!(
             study.data_start(&other[1]),
-            Some(hourly[1].time - chrono::TimeDelta::hours(8000))
+            Some(hourly[10].time - chrono::TimeDelta::hours(8000))
         );
         study
             .set_input("calculation_symbol", InputValue::Symbol(String::new()))
@@ -4720,7 +4758,12 @@ mod tests {
         let mut older = template.create().unwrap();
         older.set_timeframe(Timeframe::Min5);
         let restored = crate::studies::StudyTemplate::from_study(older.as_ref());
-        assert_eq!(restored.inputs, template.inputs);
+        let mut inputs = template.inputs.clone();
+        inputs.push(("custom_interval".to_owned(), InputValue::Toggle(false)));
+        inputs.push(("aggregation".to_owned(), InputValue::Choice(0)));
+        assert!(older.order_flow_inputs().is_empty());
+        assert_eq!(older.data_requests()[0].timeframe, Some(Timeframe::Min1));
+        assert_eq!(restored.inputs, inputs);
         let mut expected = template.settings.clone();
         expected.levels = vec![LevelStyle {
             value: None,
@@ -4939,7 +4982,8 @@ mod tests {
     /// Volume Delta, PVO, Choppiness Index and Trend Strength Index open with their usual guides
     /// and bands. Older saves keep their guide styles and leave new guides and fills hidden;
     /// a guide shown since keeps its style through a template. Awesome Oscillator opens as
-    /// columns and keeps a saved histogram; Balance of Power keeps its saved smoothing.
+    /// columns and keeps a saved histogram; Balance of Power keeps its saved smoothing. An older
+    /// SuperTrend keeps its styles with its new body middle and background hidden.
     #[test]
     fn oscillator_guides_open_declared_and_older_saves_restore_as_drawn() {
         use crate::studies::{IndicatorFactory, PlotType, StudyTemplate, palette};
@@ -4956,7 +5000,7 @@ mod tests {
         let (gray, faint) = (palette::MUTED, palette::MUTED.gamma_multiply_u8(128));
         let blue = Color32::from_rgba_unmultiplied(41, 98, 255, 26);
         let (dashed, solid) = (LineStyle::Dashed, LineStyle::Solid);
-        let rows: [Row; 9] = [
+        let rows: [Row; 11] = [
             (
                 "Aroon Oscillator",
                 vec![
@@ -5047,6 +5091,24 @@ mod tests {
             ),
             (
                 "Cumulative Volume Delta",
+                vec![(0.0, palette::GRAY, "Zero", dashed)],
+                false,
+                None,
+                None,
+                Color32::TRANSPARENT,
+                vec![],
+            ),
+            (
+                "BBTrend",
+                vec![(0.0, palette::GRAY, "Zero", dashed)],
+                false,
+                None,
+                None,
+                Color32::TRANSPARENT,
+                vec![],
+            ),
+            (
+                "Bull Bear Power",
                 vec![(0.0, palette::GRAY, "Zero", dashed)],
                 false,
                 None,
@@ -5247,6 +5309,12 @@ mod tests {
         }
         // Literal baseline saves keep their styles, with newly declared guides and fills hidden.
         for text in [
+            // Saved on origin/main 50da7fab2 before the two column studies had a zero guide.
+            r#"{"name":"BBTrend","inputs":[["short_length",{"Length":20}],["long_length",{"Length":50}],["multiplier",{"Number":2.0}],["source",{"Source":{"Price":"Close"}}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.BBTrend.html","plots":[{"color":[6,115,97,191],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,7,6,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Easing above zero","color":[4,77,65,128],"width":1.0},{"name":"Falling below zero","color":[181,40,52,191],"width":1.0},{"name":"Easing below zero","color":[121,27,35,128],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            r#"{"name":"Bull Bear Power","inputs":[["period",{"Length":13}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.BullBearPower.html","plots":[{"color":[8,153,129,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[1,10,8,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Below zero","color":[242,54,69,255],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            r#"{"name":"SMI","inputs":[["period",{"Length":10}],["smoothing",{"Length":3}],["signal_period",{"Length":3}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.StochasticMomentumIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[60,62,67,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[4,10,26,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[{"colors":[[38,88,40,128],[0,0,0,0]],"visible":true},{"colors":[[0,0,0,0],[121,27,35,128]],"visible":true}]},"visible":true,"scale":"Independent"}"#,
+            // SuperTrend saved on origin/main 9544f5b34 before its background and body middle.
+            r#"{"name":"SuperTrend","inputs":[["atr_period",{"Length":10}],["multiplier",{"Number":3.0}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.SuperTrend.html","plots":[{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
             r#"{"name":"MFI","inputs":[["period",{"Length":14}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.MoneyFlowIndex.html","plots":[{"color":[126,87,194,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[13,9,20,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
             r#"{"name":"Aroon Oscillator","inputs":[["period",{"Length":14}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AroonOscillator.html","plots":[{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
             r#"{"name":"AO","inputs":[["fast_period",{"Length":5}],["slow_period",{"Length":34}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AwesomeOscillator.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"Histogram","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Decreasing bars","color":[244,67,54,255],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
@@ -5257,12 +5325,17 @@ mod tests {
             let older = saved.create().unwrap();
             let mut expected = saved.settings.clone();
             match saved.name.as_str() {
+                "BBTrend" | "Bull Bear Power" => expected.levels.push(hidden(
+                    ConfiguredStudy::new(factory.create(&saved.name).unwrap())
+                        .settings()
+                        .levels[0],
+                )),
                 "MFI" => expected.levels.push(LevelStyle {
                     color: faint,
                     visible: false,
                     ..expected.levels[0]
                 }),
-                "Aroon Oscillator" | "%B" => {
+                "Aroon Oscillator" | "%B" | "SuperTrend" => {
                     expected.fills = factory
                         .create(&saved.name)
                         .unwrap()
@@ -5274,6 +5347,12 @@ mod tests {
                             ..FillStyle::new(fill.color)
                         })
                         .collect();
+                    if saved.name == "SuperTrend" {
+                        expected
+                            .plots
+                            .push(crate::studies::SuperTrend::default().plot_style(2));
+                        expected.plot_variants.push(Vec::new());
+                    }
                     if saved.name == "Aroon Oscillator" {
                         expected.plot_variants =
                             vec![vec![PlotVariant::new("Below zero", palette::HISTOGRAM_RED)]];
@@ -5281,12 +5360,7 @@ mod tests {
                 }
                 _ => {}
             }
-            assert_eq!(
-                older.line_count(),
-                saved.settings.plots.len(),
-                "{}",
-                saved.name
-            );
+            assert_eq!(older.line_count(), expected.plots.len(), "{}", saved.name);
             assert_eq!(older.settings(), expected, "{}", saved.name);
             for (id, value) in &saved.inputs {
                 assert_eq!(

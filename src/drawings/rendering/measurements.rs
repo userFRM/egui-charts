@@ -51,19 +51,21 @@ impl Drawing {
         }
     }
 
-    /// Settings used by this range. Price ranges and the measure retain their fixed readouts
-    /// at the drawing's font size.
+    /// Settings used by this range. A price range shares the drawing's font size with its
+    /// custom text; the measure keeps its fixed readouts at that size.
     pub(super) fn drawn_range_settings(&self) -> crate::drawings::RangeSettings {
-        if matches!(
-            self.tool_type,
-            DrawingToolType::DateRange | DrawingToolType::DateAndPriceRange
-        ) {
-            self.range_settings
-        } else {
-            crate::drawings::RangeSettings {
+        match self.tool_type {
+            DrawingToolType::DateRange | DrawingToolType::DateAndPriceRange => self.range_settings,
+            DrawingToolType::PriceRange if self.range_settings.price_range_style => {
+                crate::drawings::RangeSettings {
+                    font_size: self.font_size,
+                    ..self.range_settings
+                }
+            }
+            _ => crate::drawings::RangeSettings {
                 font_size: self.font_size,
                 ..Default::default()
-            }
+            },
         }
     }
 
@@ -160,6 +162,8 @@ impl Drawing {
             );
         }
         if self.tool_type.supports_text()
+            && (self.tool_type != DrawingToolType::PriceRange
+                || self.range_settings.price_range_style)
             && center.is_finite()
             && let Some(galley) = self.text_galley(painter)
         {
@@ -508,8 +512,9 @@ impl Drawing {
     /// Volume takes the instrument's volume decimals, or else two decimals without trailing
     /// zeros. Each anchor counts at its nearest bar: anchors N bars apart
     /// span N bars of time and the volume of the N + 1 bars from one to the other, both included.
-    /// Each date range readout follows its [`RangeSettings`](crate::drawings::RangeSettings)
-    /// switch. A percentage alone has no parentheses; no enabled readouts returns `None`.
+    /// Each readout follows its [`RangeSettings`](crate::drawings::RangeSettings) switch; a
+    /// price range shows only price readouts. A percentage alone has no parentheses; no enabled
+    /// readouts returns `None`.
     pub(crate) fn measurement_label(
         &self,
         ctx: &egui::Context,
@@ -966,49 +971,256 @@ mod tests {
     use crate::drawings::ChartPoint;
     use crate::drawings::rendering::sample_bars;
 
+    fn paint_range(drawing: &Drawing, theme: &crate::theme::Theme) -> Vec<egui::Shape> {
+        use crate::theme::apply_to_egui;
+        use egui::Shape;
+        let pane = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 400.0));
+        let bars = sample_bars();
+        let mut instrument = crate::model::Instrument::new("TEST");
+        instrument.tick_size = Some(0.5);
+        fn flatten(shape: Shape, out: &mut Vec<Shape>) {
+            match shape {
+                Shape::Vec(shapes) => {
+                    for s in shapes {
+                        flatten(s, out);
+                    }
+                }
+                s => out.push(s),
+            }
+        }
+        let ctx = egui::Context::default();
+        apply_to_egui(&ctx, theme);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane),
+                ..Default::default()
+            },
+            |ui| {
+                let view = ChartView {
+                    instrument: Some(&instrument),
+                    price_formatter: None,
+                    thousands_sep: None,
+                    time_formatter: None,
+                    bar_seconds: 60,
+                    bars: &bars,
+                    revision: 0,
+                    bar_to_x: &|b| b * 10.0,
+                    bar_spacing: 10.0,
+                    price_to_y: &|p| 500.0 - p as f32,
+                    y_to_price: &|y| 500.0 - f64::from(y),
+                    time_axis: true,
+                    executions: None,
+                    timeframe: None,
+                    finer: &[],
+                };
+                drawing.render_with_selection(ui.painter(), pane, &view, false);
+            },
+        );
+        let mut shapes = Vec::new();
+        for s in std::mem::take(&mut output.shapes) {
+            flatten(s.shape, &mut shapes);
+        }
+        output.drop_without_applying_deltas();
+        shapes
+    }
+
+    /// Older documents, templates and defaults keep dormant range settings and text hidden.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn legacy_price_ranges_keep_their_appearance_until_edited() {
+        use crate::drawings::DrawingTemplate;
+        use crate::theme::Theme;
+        use crate::ui::dialogs::drawing_properties::{DrawingId, DrawingProps};
+        use egui::Shape;
+
+        const SAVE: &str = r#"{"version":11,"symbol":"","timeframe":null,"drawings":[{"id":"7","points":[{"ts_ms":1700086400000,"price":300.0},{"ts_ms":1700345600000,"price":250.0}],"drawing":{"label":null,"pane":null,"selectable":true,"saveable":true,"listed":true,"user_edit_enabled":true,"group":null,"folder":[],"custom_tool":null,"custom_settings":null,"tool_type":"PriceRange","screen_anchor":null,"color":[41,98,255,255],"stroke_width":2.0,"text":"Saved note","post":null,"line_style":"Solid","fill_color":[41,98,255,38],"locked":false,"visible":true,"font_size":20.0,"font_weight":"Normal","italic":false,"text_color":null,"background":true,"border":true,"border_color":null,"text_wrap":false,"text_wrap_width":200.0,"text_follows_zoom":false,"text_zoom_spacing":null,"note_text_style":null,"extend_left":false,"extend_right":false,"arrow_start_style":"None","arrow_end_style":"None","timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"price_axis_label":true,"time_axis_label":true,"line_measurements":{"persistent":false,"price_change":false,"percent_change":false,"pip_change":false,"bar_count":false,"elapsed_time":false,"length":false,"inclination":false,"midpoint":false,"price_labels":false,"position":"Right","text_horizontal_align":"Center","text_vertical_align":"Bottom","text_orientation":"Vertical","across_panes":false},"range_settings":{"price_change":false,"percent_change":true,"pip_change":true,"bar_count":true,"elapsed_time":true,"volume":true,"text_color":null,"font_size":12.0,"background":false,"background_color":null,"shadow_color":[0,0,0,0],"border":false,"border_color":null,"border_width":null,"border_style":null,"extend_top":false,"extend_bottom":false},"position_size":null,"position_sizing":{"point_value":1.0,"lot_size":1.0,"quantity_step":0.0,"leverage":1.0},"position_readout":{"persistent":false,"condensed":false,"account_currency":null,"conversion_rate":null,"quantity_decimals":null},"position_target_color":null,"position_stop_color":null,"position_style":{"line_color":null,"line_width":1.0,"text_color":null,"font_size":12.0,"label_background":true,"label_color":null,"fill":true,"border":false,"border_color":[102,123,139,255]},"marker":{"show_text":true,"glyph":"🙂","show_glyph":false,"glyph_color":null},"fib_config":null,"volume_profile":null,"regression_trend":null,"vwap":null,"gann":null,"ghost_feed":null,"channel_midline":false,"anchor_price_style":null,"middle_line":{"color":null,"width":1.0,"line_style":"Dashed"},"theme_shade":true,"image":null,"glyph_angle":0.0,"closed":false,"smoothing":0,"pitchfork":null,"elliott_degree":"Minor","elliott_show_wave":true,"bars_pattern":null,"projection":null,"forecast":null,"z_order":0},"created_at":1795918054788,"modified_at":1795918054788,"notes":null}],"metadata":{"created_at":1795918054788,"modified_at":1795918054788,"app_version":null},"saved_by":751011490131228993}"#;
+        const TEMPLATE: &str = r#"{"settings":{"label":null,"pane":null,"selectable":true,"saveable":true,"listed":true,"user_edit_enabled":true,"group":null,"folder":[],"custom_tool":null,"custom_settings":null,"tool_type":"PriceRange","screen_anchor":null,"color":[41,98,255,255],"stroke_width":2.0,"text":"Saved note","post":null,"line_style":"Solid","fill_color":[41,98,255,38],"locked":false,"visible":true,"font_size":20.0,"font_weight":"Normal","italic":false,"text_color":null,"background":true,"border":true,"border_color":null,"text_wrap":false,"text_wrap_width":200.0,"text_follows_zoom":false,"text_zoom_spacing":null,"note_text_style":null,"extend_left":false,"extend_right":false,"arrow_start_style":"None","arrow_end_style":"None","timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"price_axis_label":true,"time_axis_label":true,"line_measurements":{"persistent":false,"price_change":false,"percent_change":false,"pip_change":false,"bar_count":false,"elapsed_time":false,"length":false,"inclination":false,"midpoint":false,"price_labels":false,"position":"Right","text_horizontal_align":"Center","text_vertical_align":"Bottom","text_orientation":"Vertical","across_panes":false},"range_settings":{"price_change":false,"percent_change":true,"pip_change":true,"bar_count":true,"elapsed_time":true,"volume":true,"text_color":null,"font_size":12.0,"background":false,"background_color":null,"shadow_color":[0,0,0,0],"border":false,"border_color":null,"border_width":null,"border_style":null,"extend_top":false,"extend_bottom":false},"position_size":null,"position_sizing":{"point_value":1.0,"lot_size":1.0,"quantity_step":0.0,"leverage":1.0},"position_readout":{"persistent":false,"condensed":false,"account_currency":null,"conversion_rate":null,"quantity_decimals":null},"position_target_color":null,"position_stop_color":null,"position_style":{"line_color":null,"line_width":1.0,"text_color":null,"font_size":12.0,"label_background":true,"label_color":null,"fill":true,"border":false,"border_color":[102,123,139,255]},"marker":{"show_text":true,"glyph":"🙂","show_glyph":false,"glyph_color":null},"fib_config":null,"volume_profile":null,"regression_trend":null,"vwap":null,"gann":null,"ghost_feed":null,"channel_midline":false,"anchor_price_style":null,"middle_line":{"color":null,"width":1.0,"line_style":"Dashed"},"theme_shade":true,"image":null,"glyph_angle":0.0,"closed":false,"smoothing":0,"pitchfork":null,"elliott_degree":"Minor","elliott_show_wave":true,"bars_pattern":null,"projection":null,"forecast":null,"z_order":0}}"#;
+
+        let texts = |shapes: &[Shape]| {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for theme in [Theme::light(), Theme::dark()] {
+            let mut chart = crate::widget::test_frames::chart(&[90.0; 20], &[310.0; 20]);
+            chart.load_drawings(SAVE).unwrap();
+            let document = chart.drawings().drawings[0].clone();
+            let template: DrawingTemplate = serde_json::from_str(TEMPLATE).unwrap();
+            let mut templated = Drawing::new(8, DrawingToolType::PriceRange);
+            template.apply_to(&mut templated).unwrap();
+            chart.drawings_mut().tool_defaults =
+                serde_json::from_str(&format!(r#"{{"PriceRange":{TEMPLATE}}}"#)).unwrap();
+            let defaulted = chart.drawings().new_drawing(9, DrawingToolType::PriceRange);
+            for mut drawing in [document.clone(), templated, defaulted] {
+                drawing.completed = true;
+                drawing.chart_points = document.chart_points.clone();
+                drawing.update_screen_coords(|bar| bar * 10.0, |price| 500.0 - price as f32);
+                let shapes = paint_range(&drawing, &theme);
+                assert_eq!(texts(&shapes), ["-50.0 (-16.67%)  -100 ticks"]);
+                assert!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == theme.chart.bg_tooltip)));
+                for y in [200.0, 250.0] {
+                    assert!(shapes.iter().any(|shape| matches!(shape, Shape::LineSegment { points, stroke } if *points == [Pos2::new(10.0, y), Pos2::new(40.0, y)] && *stroke == drawing.stroke())));
+                }
+                let readout = shapes
+                    .iter()
+                    .find_map(|shape| match shape {
+                        Shape::Text(text) => Some(text),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    readout
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .all(|section| section.format.font_id.size == 20.0
+                            && section.format.color == theme.chart.axis_text)
+                );
+
+                let id = drawing.id;
+                chart.drawings_mut().drawings = vec![drawing.clone()];
+                chart.drawings_mut().deselect();
+                let original = serde_json::to_value(&drawing).unwrap();
+                let props = DrawingProps::from_drawing(&drawing, &chart);
+                // Opening and accepting without an edit retains the dormant saved values too.
+                props.apply_to_chart(DrawingId(id), &mut chart).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&chart.drawings().drawings[0]).unwrap(),
+                    original
+                );
+                let json = chart.save_drawings().unwrap().to_json().unwrap();
+                chart.load_drawings(&json).unwrap();
+                let restored = &mut chart.drawings_mut().drawings[0];
+                restored.update_screen_coords(|bar| bar * 10.0, |price| 500.0 - price as f32);
+                assert_eq!(
+                    texts(&paint_range(restored, &theme)),
+                    ["-50.0 (-16.67%)  -100 ticks"]
+                );
+
+                for (edit_text, edit_style) in [(false, true), (true, false), (true, true)] {
+                    chart.drawings_mut().drawings = vec![drawing.clone()];
+                    let mut props = DrawingProps::from_drawing(&drawing, &chart);
+                    assert!(props.label.is_empty());
+                    let settings = &mut props
+                        .tool_settings
+                        .as_mut()
+                        .unwrap()
+                        .settings
+                        .range_settings;
+                    assert!(settings.price_change && settings.background && settings.border);
+                    if edit_style {
+                        settings.price_change = false;
+                        settings.background = false;
+                        settings.border = false;
+                    }
+                    if edit_text {
+                        props.label = "Edited note".into();
+                    }
+                    props.apply_to_chart(DrawingId(id), &mut chart).unwrap();
+                    let json = chart.save_drawings().unwrap().to_json().unwrap();
+                    chart.load_drawings(&json).unwrap();
+                    let restored = &mut chart.drawings_mut().drawings[0];
+                    restored.update_screen_coords(|bar| bar * 10.0, |price| 500.0 - price as f32);
+                    let shapes = paint_range(restored, &theme);
+                    let mut expected = Vec::new();
+                    if edit_text {
+                        expected.push("Edited note".to_owned());
+                    }
+                    expected.push(
+                        if edit_style {
+                            "-16.67%  -100 ticks"
+                        } else {
+                            "-50.0 (-16.67%)  -100 ticks"
+                        }
+                        .to_owned(),
+                    );
+                    assert_eq!(texts(&shapes), expected);
+                    assert_eq!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == theme.chart.bg_tooltip)), !edit_style);
+                    for y in [200.0, 250.0] {
+                        assert_eq!(shapes.iter().any(|shape| matches!(shape, Shape::LineSegment { points, stroke } if *points == [Pos2::new(10.0, y), Pos2::new(40.0, y)] && *stroke == restored.stroke())), !edit_style);
+                    }
+                    let json =
+                        serde_json::to_string(&DrawingTemplate::from_drawing(restored)).unwrap();
+                    let template: DrawingTemplate = serde_json::from_str(&json).unwrap();
+                    let mut applied = drawing.clone();
+                    template.apply_to(&mut applied).unwrap();
+                    assert_eq!(texts(&paint_range(&applied, &theme)), expected);
+                    chart
+                        .drawings_mut()
+                        .tool_defaults
+                        .insert(DrawingToolType::PriceRange, template);
+                    let mut defaulted = chart
+                        .drawings()
+                        .new_drawing(id, DrawingToolType::PriceRange);
+                    defaulted.chart_points = drawing.chart_points.clone();
+                    defaulted.update_screen_coords(|bar| bar * 10.0, |price| 500.0 - price as f32);
+                    assert_eq!(texts(&paint_range(&defaulted, &theme)), expected);
+                }
+            }
+        }
+    }
+
     /// Every range readout and style reaches the painted shapes; extensions share their hit area.
     #[test]
     fn range_settings_reach_the_card_text_colours_and_edges() {
         use crate::drawings::services::hit_test;
         use crate::drawings::{FontWeight, RangeSettings};
-        use crate::theme::{Theme, apply_to_egui};
+        use crate::theme::Theme;
         use egui::Shape;
         type Edit = fn(&mut RangeSettings);
-        let rows: &[(Edit, Option<&str>, Option<&str>)] = &[
+        type Row = (
+            Edit,
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let rows: &[Row] = &[
             (
                 |_| {},
                 Some("-50.0 (-16.67%)  -100 ticks\n3 bars, 3m\nVol 900"),
                 Some("3 bars, 3m\nVol 900"),
+                Some("-50.0 (-16.67%)  -100 ticks"),
             ),
             (
                 |s| s.price_change = false,
                 Some("-16.67%  -100 ticks\n3 bars, 3m\nVol 900"),
                 Some("3 bars, 3m\nVol 900"),
+                Some("-16.67%  -100 ticks"),
             ),
             (
                 |s| s.percent_change = false,
                 Some("-50.0  -100 ticks\n3 bars, 3m\nVol 900"),
                 Some("3 bars, 3m\nVol 900"),
+                Some("-50.0  -100 ticks"),
             ),
             (
                 |s| s.pip_change = false,
                 Some("-50.0 (-16.67%)\n3 bars, 3m\nVol 900"),
                 Some("3 bars, 3m\nVol 900"),
+                Some("-50.0 (-16.67%)"),
             ),
             (
                 |s| s.bar_count = false,
                 Some("-50.0 (-16.67%)  -100 ticks\n3m\nVol 900"),
                 Some("3m\nVol 900"),
+                Some("-50.0 (-16.67%)  -100 ticks"),
             ),
             (
                 |s| s.elapsed_time = false,
                 Some("-50.0 (-16.67%)  -100 ticks\n3 bars\nVol 900"),
                 Some("3 bars\nVol 900"),
+                Some("-50.0 (-16.67%)  -100 ticks"),
             ),
             (
                 |s| s.volume = false,
                 Some("-50.0 (-16.67%)  -100 ticks\n3 bars, 3m"),
                 Some("3 bars, 3m"),
+                Some("-50.0 (-16.67%)  -100 ticks"),
             ),
             (
                 |s| {
@@ -1018,6 +1230,7 @@ mod tests {
                 },
                 Some("-50.0 (-16.67%)  -100 ticks"),
                 None,
+                Some("-50.0 (-16.67%)  -100 ticks"),
             ),
             (
                 |s| {
@@ -1030,62 +1243,19 @@ mod tests {
                 },
                 None,
                 None,
+                None,
             ),
         ];
-        let pane = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 400.0));
-        let bars = sample_bars();
-        let mut instrument = crate::model::Instrument::new("TEST");
-        instrument.tick_size = Some(0.5);
-        let paint = |drawing: &Drawing, theme: &Theme| {
-            fn flatten(shape: Shape, out: &mut Vec<Shape>) {
-                match shape {
-                    Shape::Vec(shapes) => {
-                        for s in shapes {
-                            flatten(s, out);
-                        }
-                    }
-                    s => out.push(s),
-                }
-            }
-            let ctx = egui::Context::default();
-            apply_to_egui(&ctx, theme);
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(pane),
-                    ..Default::default()
-                },
-                |ui| {
-                    let view = ChartView {
-                        instrument: Some(&instrument),
-                        price_formatter: None,
-                        thousands_sep: None,
-                        time_formatter: None,
-                        bar_seconds: 60,
-                        bars: &bars,
-                        revision: 0,
-                        bar_to_x: &|b| b * 10.0,
-                        bar_spacing: 10.0,
-                        price_to_y: &|p| 500.0 - p as f32,
-                        y_to_price: &|y| 500.0 - f64::from(y),
-                        time_axis: true,
-                        executions: None,
-                        timeframe: None,
-                        finer: &[],
-                    };
-                    drawing.render_with_selection(ui.painter(), pane, &view, false);
-                },
-            );
-            let mut shapes = Vec::new();
-            for s in std::mem::take(&mut output.shapes) {
-                flatten(s.shape, &mut shapes);
-            }
-            output.drop_without_applying_deltas();
-            shapes
+        let paint = paint_range;
+        let defaults = RangeSettings {
+            price_range_style: true,
+            ..Default::default()
         };
         let mut failures = Vec::new();
         for tool in [
             DrawingToolType::DateAndPriceRange,
             DrawingToolType::DateRange,
+            DrawingToolType::PriceRange,
         ] {
             let mut drawing = Drawing::new(1, tool);
             drawing.chart_points = vec![ChartPoint::new(1.0, 300.0), ChartPoint::new(4.0, 250.0)];
@@ -1100,11 +1270,32 @@ mod tests {
                     .as_object_mut()
                     .unwrap()
                     .remove("shadow_color");
-                let mut restored: Drawing = serde_json::from_value(saved).unwrap();
+                // Saved before price ranges exposed their range settings: the drawing size
+                // still sizes its readouts even when the stored range size differs.
+                let mut restored: Drawing = if tool == DrawingToolType::PriceRange {
+                    serde_json::from_str(r#"{"label":null,"pane":null,"selectable":true,"saveable":true,"listed":true,"user_edit_enabled":true,"group":null,"folder":[],"custom_tool":null,"custom_settings":null,"tool_type":"PriceRange","screen_anchor":null,"color":[41,98,255,255],"stroke_width":2.0,"text":null,"post":null,"line_style":"Solid","fill_color":[41,98,255,38],"locked":false,"visible":true,"font_size":20.0,"font_weight":"Normal","italic":false,"text_color":null,"background":true,"border":true,"border_color":null,"text_wrap":false,"text_wrap_width":200.0,"text_follows_zoom":false,"text_zoom_spacing":null,"note_text_style":null,"extend_left":false,"extend_right":false,"arrow_start_style":"None","arrow_end_style":"None","timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"price_axis_label":true,"time_axis_label":true,"line_measurements":{"persistent":false,"price_change":false,"percent_change":false,"pip_change":false,"bar_count":false,"elapsed_time":false,"length":false,"inclination":false,"midpoint":false,"price_labels":false,"position":"Right","text_horizontal_align":"Center","text_vertical_align":"Bottom","text_orientation":"Vertical","across_panes":false},"range_settings":{"price_change":true,"percent_change":true,"pip_change":true,"bar_count":true,"elapsed_time":true,"volume":true,"text_color":null,"font_size":12.0,"background":true,"background_color":null,"shadow_color":[0,0,0,0],"border":true,"border_color":null,"border_width":null,"border_style":null,"extend_top":false,"extend_bottom":false},"position_size":null,"position_sizing":{"point_value":1.0,"lot_size":1.0,"quantity_step":0.0,"leverage":1.0},"position_readout":{"persistent":false,"condensed":false,"account_currency":null,"conversion_rate":null,"quantity_decimals":null},"position_target_color":null,"position_stop_color":null,"position_style":{"line_color":null,"line_width":1.0,"text_color":null,"font_size":12.0,"label_background":true,"label_color":null,"fill":true,"border":false,"border_color":[102,123,139,255]},"marker":{"show_text":true,"glyph":"🙂","show_glyph":false,"glyph_color":null},"fib_config":null,"volume_profile":null,"regression_trend":null,"vwap":null,"gann":null,"ghost_feed":null,"channel_midline":false,"anchor_price_style":null,"middle_line":{"color":null,"width":1.0,"line_style":"Dashed"},"theme_shade":true,"image":null,"glyph_angle":0.0,"closed":false,"smoothing":0,"pitchfork":null,"elliott_degree":"Minor","elliott_show_wave":true,"bars_pattern":null,"projection":null,"forecast":null,"z_order":0}"#).unwrap()
+                } else {
+                    serde_json::from_value(saved).unwrap()
+                };
                 restored.points = drawing.points.clone();
                 restored.chart_points = drawing.chart_points.clone();
-                for (card, shadow) in [(&drawing, true), (&restored, false)] {
+                for (card, shadow) in [
+                    (&drawing, tool != DrawingToolType::PriceRange),
+                    (&restored, false),
+                ] {
                     let shapes = paint(card, &theme);
+                    if tool == DrawingToolType::PriceRange {
+                        let text = shapes
+                            .iter()
+                            .find_map(|shape| match shape {
+                                Shape::Text(text) => Some(text),
+                                _ => None,
+                            })
+                            .unwrap();
+                        for section in &text.galley.job.sections {
+                            assert_eq!(section.format.font_id.size, card.font_size);
+                        }
+                    }
                     let shadow_index = shapes.iter().position(|shape| {
                         matches!(shape, Shape::Rect(rect) if rect.fill == Color32::from_black_alpha(51) && rect.blur_width > 0.0)
                     });
@@ -1117,8 +1308,8 @@ mod tests {
                 }
             }
             // -50 / 300 = -16.666...%; -50 / 0.5 = -100 ticks. Bars 1..=4 sum to 900.
-            for (i, &(edit, price, date)) in rows.iter().enumerate() {
-                drawing.range_settings = RangeSettings::default();
+            for (i, &(edit, price, date, price_only)) in rows.iter().enumerate() {
+                drawing.range_settings = defaults;
                 edit(&mut drawing.range_settings);
                 let shapes = paint(&drawing, &Theme::dark());
                 let texts: Vec<_> = shapes
@@ -1128,10 +1319,10 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                let want = if tool == DrawingToolType::DateRange {
-                    date
-                } else {
-                    price
+                let want = match tool {
+                    DrawingToolType::DateRange => date,
+                    DrawingToolType::PriceRange => price_only,
+                    _ => price,
                 };
                 if texts != want.into_iter().collect::<Vec<_>>()
                     || shapes.iter().any(|s| matches!(s, Shape::Rect(_))) != want.is_some()
@@ -1139,7 +1330,7 @@ mod tests {
                     failures.push(format!("{tool:?} row {i}: {texts:?}, expected {want:?}"));
                 }
             }
-            drawing.range_settings = RangeSettings::default();
+            drawing.range_settings = defaults;
             for theme in [Theme::light(), Theme::dark()] {
                 for (i, edit) in [
                     |_: &mut RangeSettings| {},
@@ -1151,7 +1342,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 {
-                    drawing.range_settings = RangeSettings::default();
+                    drawing.range_settings = defaults;
                     edit(&mut drawing.range_settings);
                     let settings = drawing.range_settings;
                     let shapes = paint(&drawing, &theme);
@@ -1170,7 +1361,12 @@ mod tests {
                             "{tool:?} style {i}"
                         );
                         assert_eq!(
-                            section.format.font_id.size, settings.font_size,
+                            section.format.font_id.size,
+                            if tool == DrawingToolType::PriceRange {
+                                drawing.font_size
+                            } else {
+                                settings.font_size
+                            },
                             "{tool:?} style {i}"
                         );
                     }
@@ -1196,27 +1392,44 @@ mod tests {
                     );
                 }
             }
-            for (top, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
-                for border in [true, false] {
-                    drawing.range_settings = RangeSettings {
-                        extend_top: top,
-                        extend_bottom: bottom,
-                        border,
-                        ..Default::default()
-                    };
-                    let shapes = paint(&drawing, &Theme::dark());
-                    let ymin = if top { 0.0 } else { 200.0 };
-                    let ymax = if bottom { 400.0 } else { 250.0 };
-                    for x in [10.0, 40.0] {
-                        let found=shapes.iter().any(|s|matches!(s,Shape::LineSegment {points,stroke} if *points==[Pos2::new(x,ymin),Pos2::new(x,ymax)] && *stroke==drawing.stroke()));
-                        assert_eq!(found, border, "{tool:?} {top}/{bottom}/{border}");
-                    }
-                    for (y, on) in [(50.0, top), (350.0, bottom)] {
-                        assert_eq!(
-                            hit_test(Pos2::new(10.0, y), std::slice::from_ref(&drawing), "1D"),
-                            (on && border).then_some(1),
-                            "{tool:?} hit {top}/{bottom}/{border}/{y}"
+            if tool == DrawingToolType::PriceRange {
+                drawing.range_settings = defaults;
+                drawing.font_size = 20.0;
+                for shape in paint(&drawing, &Theme::dark()) {
+                    if let Shape::Text(text) = shape {
+                        assert!(
+                            text.galley
+                                .job
+                                .sections
+                                .iter()
+                                .all(|s| s.format.font_id.size == 20.0)
                         );
+                    }
+                }
+                drawing.font_size = 12.0;
+            } else {
+                for (top, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
+                    for border in [true, false] {
+                        drawing.range_settings = RangeSettings {
+                            extend_top: top,
+                            extend_bottom: bottom,
+                            border,
+                            ..defaults
+                        };
+                        let shapes = paint(&drawing, &Theme::dark());
+                        let ymin = if top { 0.0 } else { 200.0 };
+                        let ymax = if bottom { 400.0 } else { 250.0 };
+                        for x in [10.0, 40.0] {
+                            let found=shapes.iter().any(|s|matches!(s,Shape::LineSegment {points,stroke} if *points==[Pos2::new(x,ymin),Pos2::new(x,ymax)] && *stroke==drawing.stroke()));
+                            assert_eq!(found, border, "{tool:?} {top}/{bottom}/{border}");
+                        }
+                        for (y, on) in [(50.0, top), (350.0, bottom)] {
+                            assert_eq!(
+                                hit_test(Pos2::new(10.0, y), std::slice::from_ref(&drawing), "1D"),
+                                (on && border).then_some(1),
+                                "{tool:?} hit {top}/{bottom}/{border}/{y}"
+                            );
+                        }
                     }
                 }
             }
@@ -1230,7 +1443,7 @@ mod tests {
                     border_color: Some([200, 0, 0, 255]),
                     border_width: Some(3.0),
                     border_style: Some(style),
-                    ..Default::default()
+                    ..defaults
                 };
                 let shapes = paint(&drawing, &Theme::dark());
                 let edges: Vec<_> = shapes
@@ -1244,7 +1457,7 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                let count = if tool == DrawingToolType::DateRange {
+                let count = if tool != DrawingToolType::DateAndPriceRange {
                     2
                 } else {
                     4
@@ -1265,12 +1478,14 @@ mod tests {
                         }
                     }
                 }
-                assert!(shapes.iter().any(|s|matches!(s,Shape::LineSegment {points,stroke} if *points==[Pos2::new(10.0,225.0),Pos2::new(40.0,225.0)] && *stroke==drawing.stroke())));
-                if tool == DrawingToolType::DateAndPriceRange {
+                if tool != DrawingToolType::PriceRange {
+                    assert!(shapes.iter().any(|s|matches!(s,Shape::LineSegment {points,stroke} if *points==[Pos2::new(10.0,225.0),Pos2::new(40.0,225.0)] && *stroke==drawing.stroke())));
+                }
+                if tool != DrawingToolType::DateRange {
                     assert!(shapes.iter().any(|s|matches!(s,Shape::LineSegment {points,stroke} if *points==[Pos2::new(25.0,200.0),Pos2::new(25.0,250.0)] && *stroke==drawing.stroke())));
                 }
             }
-            drawing.range_settings = RangeSettings::default();
+            drawing.range_settings = defaults;
             drawing.text = Some("Note".into());
             drawing.text_color = Some([0, 128, 0, 255]);
             drawing.font_size = 16.0;
@@ -1312,7 +1527,14 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(cards.len(), 1);
-                assert_eq!(cards[0].galley.job.sections[0].format.font_id.size, 12.0);
+                assert_eq!(
+                    cards[0].galley.job.sections[0].format.font_id.size,
+                    if tool == DrawingToolType::PriceRange {
+                        drawing.font_size
+                    } else {
+                        12.0
+                    }
+                );
                 assert_eq!(
                     cards[0].galley.job.sections[0].format.color,
                     Theme::dark().chart.axis_text

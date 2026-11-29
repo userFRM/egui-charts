@@ -4,7 +4,7 @@ use chrono::{DateTime, Datelike, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::{Bar, Timeframe, TimezoneId};
+use super::{Bar, ChartTypeParams, Timeframe, TimezoneId};
 
 /// The host's identifier of an alert.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,6 +95,19 @@ pub struct Alert {
     /// clears it when a save changes what the alert watches or its status.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_triggered_at: BTreeMap<String, DateTime<Utc>>,
+    /// The entry, target and stop read when a [`Position`](AlertCondition::Position) alert's
+    /// progress last moved. Hosts keep these with the alert, as they keep `last_triggered_at`.
+    /// Moving any level of a position that entered or reached its exit
+    /// starts it again from [`AwaitingEntry`](AlertPositionProgress::AwaitingEntry).
+    /// `None` before the first move and for other alerts; ignored while waiting for entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_levels: Option<[f64; 3]>,
+    /// When a level edit last restarted a [`Position`](AlertCondition::Position) alert that
+    /// still awaits entry. Hosts keep this with its progress so a restore treats the edit's
+    /// bar as a baseline, without changing the actual `last_triggered_at`. Cleared on entry;
+    /// `None` for other alerts and older saves, which retain their existing restore behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_restarted_at: Option<DateTime<Utc>>,
     /// Draw the threshold across the pane in addition to its marker. Enabled by default.
     #[serde(default = "alert_display_enabled")]
     pub extend_line: bool,
@@ -134,6 +147,10 @@ pub struct Alert {
     pub additional_timeframes: Vec<Option<Timeframe>>,
     /// When the alert fires.
     pub condition: AlertCondition,
+    /// The events of its run a [`StrategyFills`](AlertCondition::StrategyFills) alert receives;
+    /// other conditions ignore it.
+    #[serde(default)]
+    pub strategy_events: StrategyEvents,
     /// Whether the alert fires once or on every occurrence.
     #[serde(default)]
     pub frequency: AlertFrequency,
@@ -289,6 +306,10 @@ pub struct AlertInputs {
     pub logarithmic: bool,
     /// Independent calculation definitions, including study dependencies.
     pub studies: Vec<AlertStudy>,
+    /// How a footprint alert reads imbalances, captured from the chart it was created on.
+    /// `None`, as in records saved without it, reads the order-flow detectors' footprint rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footprint: Option<FootprintAlertRule>,
 }
 
 impl Default for AlertInputs {
@@ -306,6 +327,7 @@ impl Default for AlertInputs {
             visible: None,
             logarithmic: false,
             studies: Vec::new(),
+            footprint: None,
         }
     }
 }
@@ -410,6 +432,8 @@ impl Alert {
             created_at: None,
             last_triggered_at: None,
             member_triggered_at: BTreeMap::new(),
+            position_levels: None,
+            position_restarted_at: None,
             extend_line: true,
             blink_on_trigger: true,
             symbol: symbol.into(),
@@ -428,6 +452,7 @@ impl Alert {
             delivery: AlertDelivery::default(),
             message: String::new(),
             status: AlertStatus::default(),
+            strategy_events: StrategyEvents::default(),
         }
     }
 }
@@ -440,10 +465,12 @@ impl Alert {
         copy.last_triggered_at = other.last_triggered_at;
         copy.member_triggered_at
             .clone_from(&other.member_triggered_at);
+        copy.position_levels = other.position_levels;
+        copy.position_restarted_at = other.position_restarted_at;
         copy.extend_line = other.extend_line;
         copy.blink_on_trigger = other.blink_on_trigger;
         copy.delivery.clone_from(&other.delivery);
-        // A position's progress is what evaluation reports, not what it watches.
+        // A position's progress and the levels it reached are reported state, not what it watches.
         if let (
             AlertCondition::Position { progress, .. },
             AlertCondition::Position {
@@ -533,6 +560,7 @@ impl Alert {
     /// use egui_charts::model::{Alert, AlertCondition, Bar, Timeframe};
     ///
     /// let mut alert = Alert::new("NYSE:IBM", AlertCondition::Above(100.0));
+    /// alert.strategy_events = egui_charts::model::StrategyEvents::Fills;
     /// alert.message = "{{ticker}} on {{exchange}} closed at {{close}} on {{interval}}".into();
     /// let time = chrono::DateTime::from_timestamp(0, 0).unwrap();
     /// let bar = Bar::new(time, 99.0, 102.0, 98.0, 101.5, 1000.0);
@@ -694,6 +722,7 @@ pub enum AlertCondition {
     /// Each fill of the host's uniquely named strategy run. Feed `Backtest::update` results to
     /// `AlertEngine::strategy_fills` with the same run id. Uses the price source, no additional
     /// rules, and frequency `EveryTime` (the constructor default) or `Once`. No bars evaluate it.
+    /// [`Alert::strategy_events`] selects fills, the run's alert calls or both.
     StrategyFills(String),
     /// Each new formation or target of the host's detector named here: every
     /// [`Signal`](super::Signal) of the symbol whose category is this name, once per signal id.
@@ -707,6 +736,10 @@ pub enum AlertCondition {
     CustomEvents(String),
     /// A live footprint condition from the host's order-flow detectors. Feed
     /// `OrderFlowDetectors::take_footprint_events` to `AlertEngine::footprint_events`.
+    /// It reads the bars of the alert's own interval with the rule of its
+    /// `AlertInputs::footprint`, or the detectors' footprint rule when that is `None`; call
+    /// `OrderFlowDetectors::watch_footprint_alerts` with the alerts. An alert without a
+    /// time-based interval does not fire.
     /// At `Once` (the constructor default), fires at the execution that first meets the
     /// condition and ends; at `OncePerBar`, does so on every bar; at `OncePerBarClose`, fires
     /// when a bar closes meeting it. Uses the price source and no additional rules. No bars
@@ -814,9 +847,11 @@ pub enum AlertCondition {
     /// the previous value was; the stop counts first when both are reached, and no exit is
     /// reached while the target equals the entry. The alert fires on the entry and on the exit,
     /// both on one evaluation that passes through the entry to an exit, and ends after the exit
-    /// with status `Triggered`. Each trigger moves `progress` on, also outside the alert's
-    /// schedule, where it is only logged. It takes frequency `Once`, no additional rules and no
-    /// watchlist.
+    /// with status `Triggered`. Moving any level after entry or exit starts it again from
+    /// `AwaitingEntry` with status `Active`: the new entry needs a value observed after the
+    /// edit, and nothing fires for the edit itself. Each trigger moves `progress` on,
+    /// also outside the alert's schedule, where it is only logged. It takes frequency `Once`,
+    /// no additional rules and no watchlist.
     Position {
         /// The entry, the target and the stop, in this order, such as levels 0, 1 and 2 of a
         /// position drawing's `Drawing::alert_source`.
@@ -866,6 +901,9 @@ pub enum AlertSource {
     Drawing(String),
     /// The bar's volume.
     Volume,
+    /// An order-flow total of the bar, from the executions the evaluator or chart received;
+    /// a bar without received executions has no value. Offered on volume footprint charts.
+    Footprint(FootprintMetric),
     /// A level of a completed TPO profile at the price it had when chosen; nothing resolves it.
     TPOLevel(TPOLevelSource),
 }
@@ -1104,7 +1142,8 @@ impl std::fmt::Display for AlertChannelComparison {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AlertPositionProgress {
-    /// Waiting for the value to reach the entry, also after an ended alert is made active again.
+    /// Waiting for the value to reach the entry, also after an ended alert is made active again
+    /// or an edit of its levels starts it again.
     #[default]
     AwaitingEntry,
     /// The entry was reached; waiting for the target or the stop.
@@ -1475,6 +1514,31 @@ impl std::fmt::Display for AlertFrequency {
     }
 }
 
+/// Which events of its strategy run a [`StrategyFills`](AlertCondition::StrategyFills) alert
+/// receives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum StrategyEvents {
+    /// The run's order fills, fed to `AlertEngine::strategy_fills`, and its alert calls, fed to
+    /// `AlertEngine::strategy_alerts`. Alerts saved without a choice receive both.
+    #[default]
+    FillsAndAlerts,
+    /// Order fills only.
+    Fills,
+    /// Alert calls only.
+    Alerts,
+}
+
+impl std::fmt::Display for StrategyEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::FillsAndAlerts => "Order fills and alert calls",
+            Self::Fills => "Order fills only",
+            Self::Alerts => "Alert calls only",
+        })
+    }
+}
+
 impl std::fmt::Display for AlertComparison {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -1524,9 +1588,8 @@ impl CustomAlertEvent {
     }
 }
 
-/// An imbalance on the rows of the host's order-flow detectors, using their footprint rule's
-/// ratio, comparison, minimum volume, stack and row size. `FootprintRule::follow_chart` copies
-/// these settings from a chart for an [`AlertCondition::Footprint`] alert.
+/// An imbalance on the footprint rows an [`AlertCondition::Footprint`] alert reads, with the
+/// ratio, comparison, minimum volume, stack and row size of its [`FootprintAlertRule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum FootprintCondition {
@@ -1561,6 +1624,111 @@ impl std::fmt::Display for FootprintCondition {
     }
 }
 
+/// A per-bar execution total read by [`AlertSource::Footprint`]. As in Buy and Sell Volume,
+/// executions without an aggressor side count for neither side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum FootprintMetric {
+    /// Volume of the bar's buy aggressor executions.
+    BuyVolume,
+    /// Volume of the bar's sell aggressor executions.
+    SellVolume,
+    /// Buy volume minus sell volume.
+    Delta,
+}
+
+impl FootprintMetric {
+    /// Every metric, in the order the alert dialog lists them.
+    pub const ALL: [Self; 3] = [Self::BuyVolume, Self::SellVolume, Self::Delta];
+
+    /// The Buy and Sell Volume output holding this metric.
+    #[cfg(all(feature = "alert-engine", feature = "studies"))]
+    pub(crate) fn output(self) -> usize {
+        self as usize
+    }
+}
+
+impl std::fmt::Display for FootprintMetric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BuyVolume => "Total buy volume",
+            Self::SellVolume => "Total sell volume",
+            Self::Delta => "Volume delta",
+        })
+    }
+}
+
+/// How an [`AlertCondition::Footprint`] alert reads imbalances, saved with the alert so that
+/// chart changes leave its ratio, comparison, minimum volume, stack and row size unchanged.
+/// Defaults match a footprint chart: ratio 3, diagonal comparison, no minimum volume, a stack
+/// of 3 and rows of one tick. Equality compares the ratio and minimum volume bit for bit,
+/// keeping rules with a not-a-number field equal to themselves.
+///
+/// ```
+/// use egui_charts::model::{AlertInputs, ChartTypeParams, FootprintAlertRule};
+///
+/// let mut rule = FootprintAlertRule::from_chart(&ChartTypeParams::default(), 2);
+/// rule.imbalance_ratio = 4.0;
+/// let mut inputs = AlertInputs::default();
+/// inputs.footprint = Some(rule);
+/// assert_eq!(inputs.footprint.map(|rule| rule.row_ticks), Some(2));
+/// ```
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct FootprintAlertRule {
+    /// Dominance multiple of an imbalance, 3 by default. Below 1 or not finite, none.
+    pub imbalance_ratio: f64,
+    /// Compare a side with the opposite side one row away rather than at the same price, by
+    /// default.
+    pub diagonal: bool,
+    /// Inclusive minimum volume of the dominant side, 0 by default. Negative or not finite, none.
+    pub imbalance_min_volume: f64,
+    /// Adjacent imbalances that make a stack; 3 by default, and 0 counts as 1.
+    pub stack: usize,
+    /// Instrument ticks per row, grouped downwards from price zero as the footprint groups them;
+    /// 1 by default, and 0 counts as 1.
+    pub row_ticks: u32,
+}
+
+impl Default for FootprintAlertRule {
+    fn default() -> Self {
+        Self {
+            imbalance_ratio: 3.0,
+            diagonal: true,
+            imbalance_min_volume: 0.0,
+            stack: 3,
+            row_ticks: 1,
+        }
+    }
+}
+
+impl PartialEq for FootprintAlertRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.imbalance_ratio.to_bits() == other.imbalance_ratio.to_bits()
+            && self.diagonal == other.diagonal
+            && self.imbalance_min_volume.to_bits() == other.imbalance_min_volume.to_bits()
+            && self.stack == other.stack
+            && self.row_ticks == other.row_ticks
+    }
+}
+
+impl Eq for FootprintAlertRule {}
+
+impl FootprintAlertRule {
+    /// The rule of the footprint under `params`, such as a chart's `Chart::chart_type_params`,
+    /// with `row_ticks` instrument ticks per row, such as `Chart::footprint_row_ticks`.
+    pub fn from_chart(params: &ChartTypeParams, row_ticks: u32) -> Self {
+        Self {
+            imbalance_ratio: params.footprint_imbalance_ratio,
+            diagonal: params.footprint_diagonal,
+            imbalance_min_volume: params.footprint_imbalance_min_volume,
+            stack: params.footprint_stack,
+            row_ticks,
+        }
+    }
+}
+
 /// A footprint condition met by a live bar, drained by
 /// `OrderFlowDetectors::take_footprint_events` and delivered to [`AlertCondition::Footprint`]
 /// alerts by `AlertEngine::footprint_events`.
@@ -1571,12 +1739,18 @@ pub struct FootprintAlertEvent {
     pub symbol: String,
     /// Its exchange, when the tracked instrument names one.
     pub exchange: Option<String>,
-    /// The detectors' latest subscribed interval of this symbol.
+    /// The interval of the alerts it is for.
     pub timeframe: Timeframe,
+    /// The footprint rule of the alerts it is for, as their `AlertInputs::footprint` holds
+    /// it; `None` for alerts that read the detectors' footprint rule.
+    pub rule: Option<FootprintAlertRule>,
     /// The condition met.
     pub condition: FootprintCondition,
     /// Open time of the bar.
     pub bar: DateTime<Utc>,
+    /// When this bar closes on its detector's session and calendar, independent of delivery
+    /// time. `None` when its close is outside the representable date range.
+    pub bar_end: Option<DateTime<Utc>>,
     /// Whether the closed bar meets the condition; otherwise the forming bar first met it at
     /// the execution at `time` and `price`.
     pub closed: bool,
@@ -1616,13 +1790,22 @@ mod tests {
             "extend_line": true, "blink_on_trigger": false,
             "watchlist": "technology", "source": {"Study": {"id": "rsi", "output": 0}},
             "condition": {"Above": 70.0}, "frequency": "OncePerBarClose",
-            "additional_conditions": [{"source": "Price", "condition": {"EnteringChannel": {"lower": 100.0, "upper": 110.0}}}]
+            "additional_conditions": [
+                {"source": "Price", "condition": {"EnteringChannel": {"lower": 100.0, "upper": 110.0}}},
+                {"source": {"Footprint": "Delta"}, "condition": {"Below": -100.0}}
+            ]
         });
         let alert: Alert = serde_json::from_value(stored.clone()).unwrap();
         let saved = serde_json::to_value(alert).unwrap();
         for (key, value) in stored.as_object().unwrap() {
             assert_eq!(saved.get(key), Some(value), "{key}");
         }
+        // Inputs saved before footprint rules were captured keep the service rule and their
+        // serialized shape, including after being saved again.
+        let stored = r#"{"timezone":"UTC","calendar":null,"sources":[],"extended_hours":false,"overnight_hours":false,"dividend_adjusted":false,"conversion":null,"count":1000,"start":null,"visible":null,"logarithmic":false,"studies":[]}"#;
+        let inputs: AlertInputs = serde_json::from_str(stored).unwrap();
+        assert_eq!(inputs.footprint, None);
+        assert_eq!(serde_json::to_string(&inputs).unwrap(), stored);
     }
 
     #[test]
@@ -2238,6 +2421,8 @@ mod tests {
                 created_at: None,
                 last_triggered_at: None,
                 member_triggered_at: BTreeMap::new(),
+                position_levels: None,
+                position_restarted_at: None,
                 extend_line: true,
                 blink_on_trigger: true,
                 name: String::new(),
@@ -2249,6 +2434,7 @@ mod tests {
                 additional_timeframes: Vec::new(),
                 symbol: "AAPL".into(),
                 condition: AlertCondition::CrossingUp(101.5),
+                strategy_events: StrategyEvents::FillsAndAlerts,
                 frequency: AlertFrequency::Once,
                 starts: None,
                 expires: None,
@@ -2268,6 +2454,7 @@ mod tests {
             AlertCondition::StrategyFills("run-1".into())
         );
         assert!(fills.is_valid());
+        assert_eq!(fills.strategy_events, StrategyEvents::FillsAndAlerts);
     }
 
     #[cfg(feature = "timezones")]

@@ -1131,6 +1131,7 @@ mod tests {
                         start_idx: 0,
                         clock: &BarClock::new(Timeframe::Min1),
                         tpo: None,
+                        tpo_bars: None,
                         tick_size: None,
                         price_formatter: None,
                     },
