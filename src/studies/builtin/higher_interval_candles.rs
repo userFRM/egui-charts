@@ -215,6 +215,7 @@ impl HigherIntervalCandles {
             return;
         };
         let reads_daily = self.reads_daily(interval);
+        let intraday = source.duration_ms() < Timeframe::Day1.duration_ms();
         if start == 0 && reads_daily {
             self.daily_start = periods.first().map(|(_, bar)| bar.time);
         }
@@ -235,13 +236,15 @@ impl HigherIntervalCandles {
                     continue;
                 };
                 let daily = daily.unwrap();
-                let read_clock = daily
-                    .chart
-                    .as_ref()
-                    .map_or(&daily.clock, |chart| &chart.clock);
                 let source = indices[range.clone()].iter().find_map(|&i| {
+                    // Intraday instants join their trading date; longer bars carry date labels.
+                    let daily_open = if intraday {
+                        daily.clock.instant_open(data[i].time)
+                    } else {
+                        daily.clock.bar_open(data[i].time)
+                    };
                     // A weekly or monthly label can fall on a day without a daily bar.
-                    let open = clock.bar_open(daily.slot_on(read_clock, data[i].time));
+                    let open = clock.bar_open(daily_open);
                     periods
                         .iter()
                         .find(|(_, period)| period.time == open)
@@ -915,6 +918,53 @@ mod tests {
             );
             check(&period, &[(0..1, [10.0, 20.0, 5.0, 11.0])]);
             assert_eq!(period.data_start(&request), Some(longer[0].time));
+        }
+        // Sunday 18:00 in New York opens Monday's trading date after the clock change.
+        let zone = TimezoneId::named("America/New_York").unwrap();
+        let session = Session::new([SessionWindow::new(
+            [Weekday::Mon],
+            NaiveTime::from_hms_opt(18, 0, 0).unwrap(),
+            NaiveTime::from_hms_opt(17, 0, 0).unwrap(),
+        )]);
+        let instrument = Instrument::new("OVERNIGHT")
+            .with_time_zone(zone.clone())
+            .with_session(session.clone());
+        let chart_clock =
+            BarClock::new(Timeframe::Hour1).with_session(zone.clone(), session.clone(), true);
+        let night = [bar("2024-03-10T22:00:00Z", [10.0, 14.0, 9.0, 12.0])];
+        let monday = [bar("2024-03-11T00:00:00Z", [10.0, 20.0, 5.0, 9.0])];
+        let mut period = HigherIntervalCandles::default();
+        period.set_instrument(Some(&instrument));
+        period.set_bar_clock(&chart_clock);
+        period
+            .set_input("daily_based", InputValue::Toggle(true))
+            .unwrap();
+        for chart in [
+            Some(StudyChart {
+                clock: chart_clock.clone(),
+                wait_for_close: true,
+            }),
+            None,
+        ] {
+            period.update_data(
+                &night,
+                0,
+                &[StudyData {
+                    request: request.clone(),
+                    bars: &monday,
+                    clock: BarClock::new(Timeframe::Day1).with_session(
+                        zone.clone(),
+                        session.clone(),
+                        true,
+                    ),
+                    instrument: Some(&instrument),
+                    timeframe: Timeframe::Day1,
+                    chart,
+                }],
+            );
+            check(&period, &[(0..1, [10.0, 20.0, 5.0, 9.0])]);
+            assert_eq!(period.candles()[0].bar.time, monday[0].time);
+            assert_eq!(period.data_start(&request), Some(monday[0].time));
         }
     }
 
