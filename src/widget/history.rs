@@ -837,6 +837,21 @@ impl Chart {
         }
     }
 
+    /// Swaps the held preview out for a committed-state read, returning its way back.
+    #[cfg(feature = "ui")]
+    pub(crate) fn suspend_preview(&mut self) -> impl FnOnce(&mut Self) + use<> {
+        let mut preview = self.history.preview.take();
+        if let Some(action) = &mut preview {
+            self.replay(action, false);
+        }
+        move |chart| {
+            if let Some(mut action) = preview {
+                chart.replay(&mut action, true);
+                chart.history.preview = Some(action);
+            }
+        }
+    }
+
     /// Ends the drawing record of the pending action before another symbol's drawings take
     /// over. What it recorded belongs to the old symbol, so it becomes an action of its own.
     #[cfg(feature = "drawings")]

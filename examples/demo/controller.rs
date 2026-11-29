@@ -404,6 +404,8 @@ pub struct DemoApp {
     spreads: Vec<comparison::Spread>,
     storage: Arc<storage::DemoStorage>,
     workspace_recovery: storage::WorkspaceRecovery,
+    /// Storage polls during a settings preview read the committed chart at most once a second.
+    preview_storage_polled_at: Option<f64>,
     settings: Box<egui_charts::services::SettingsStore>,
     /// Changes of the chart arrangement, which autosave counts with the charts' edits.
     grid_edits: u64,
@@ -791,6 +793,7 @@ impl DemoApp {
             )),
             storage,
             workspace_recovery: storage::WorkspaceRecovery::default(),
+            preview_storage_polled_at: None,
             grid_edits: 0,
             study_templates: TemplateDialog::new(StoreKind::StudyTemplates),
             // Filled from the chart's bindings each time it opens.
@@ -2041,6 +2044,9 @@ impl DemoApp {
 
 impl eframe::App for DemoApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let resume_preview = self
+            .settings_dialog
+            .suspend_preview_for_chart(&mut self.chart);
         storage.remove_string("replay_session_recording");
         eframe::set_value(
             storage,
@@ -2130,6 +2136,7 @@ impl eframe::App for DemoApp {
         {
             eframe::set_value(storage, "replay_session_recording", saved);
         }
+        resume_preview(&mut self.chart);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2184,7 +2191,13 @@ impl eframe::App for DemoApp {
         if let Some(error) = self.audio.take_error() {
             self.toasts.error(error);
         }
-        self.poll_storage(&ctx);
+        if !self.settings_dialog.is_open {
+            let resume_preview = self
+                .settings_dialog
+                .suspend_preview_for_chart(&mut self.chart);
+            self.poll_storage(&ctx);
+            resume_preview(&mut self.chart);
+        }
 
         // Drive replay before laying out the chart so its window is current.
         self.poll_recording(&ctx);
@@ -2324,7 +2337,23 @@ impl eframe::App for DemoApp {
             eframe::set_value(storage, "demo_formatting", &self.formatting);
             storage.flush();
         }
-        self.poll_workspace(&ctx);
+        let now = ctx.input(|input| input.time);
+        if !self.settings_dialog.is_open
+            || self
+                .preview_storage_polled_at
+                .is_none_or(|last| now - last >= 1.0)
+        {
+            let resume_preview = self
+                .settings_dialog
+                .suspend_preview_for_chart(&mut self.chart);
+            if self.settings_dialog.is_open {
+                self.poll_storage(&ctx);
+            }
+            self.poll_workspace(&ctx);
+            resume_preview(&mut self.chart);
+            self.preview_storage_polled_at = Some(now);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
         self.storage.flush(frame.storage_mut());
 
         // Repaint continuously while replay is playing.
@@ -10867,6 +10896,127 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct AppStorage(std::collections::HashMap<String, String>);
+
+    /// Recovery and exit saves keep accepted settings while a new Body and event edit previews.
+    #[test]
+    fn pending_settings_stay_out_of_workspace_recovery() {
+        use eframe::App;
+        for periodic in [false, true] {
+            let ctx = egui::Context::default();
+            let at = "2026-11-18T15:30:00Z".parse().unwrap();
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                at,
+                true,
+            );
+            for _ in 0..3 {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.chart.show(ui);
+                })
+                .drop_without_applying_deltas();
+            }
+            let mut accepted = ChartSettingsState::from_chart(&app.chart);
+            accepted.candle_colors.show_wick = false;
+            accepted.events.show_news = true;
+            app.apply_chart_settings(accepted);
+            app.capture_layout()
+                .expect("the loaded chart is ready to save");
+            app.open_chart_settings_dialog();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+            harness.run();
+            harness.get_by_label("Body").click();
+            harness.run();
+            harness.get_by_label("Events").click();
+            harness.run();
+            harness.get_by_label("News").click();
+            harness.run();
+            assert!(harness.state().settings_dialog.is_open);
+            assert!(
+                !harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible
+            );
+            assert!(!harness.state().chart.event_visibility().show_news);
+            let edits = harness.state().chart.edit_count();
+            let mut storage = AppStorage::default();
+            if periodic {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        time: Some(10.0),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        harness
+                            .state_mut()
+                            .ui(ui, &mut eframe::Frame::_new_kittest())
+                    },
+                )
+                .drop_without_applying_deltas();
+                harness.state().storage.persist(&mut storage);
+            } else {
+                harness.state_mut().save(&mut storage);
+                let events: egui_charts::model::EventVisibility =
+                    eframe::get_value(&storage, "event_visibility").unwrap();
+                assert!(
+                    events.show_news,
+                    "exit settings must keep the accepted event choice"
+                );
+            }
+            let documents: std::collections::HashMap<String, String> =
+                eframe::get_value(&storage, "templates").unwrap();
+            assert!(
+                documents.contains_key("workspace"),
+                "a valid checkpoint must be written"
+            );
+            assert!(harness.state().settings_dialog.is_open);
+            assert!(
+                !harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible,
+                "saving must leave the preview visible"
+            );
+            assert_eq!(harness.state().chart.edit_count(), edits);
+            harness.get_by_label("Cancel").click();
+            harness.run();
+            assert!(
+                harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible
+            );
+            let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            cc.storage = Some(&storage);
+            let restored = DemoApp::new_at(&cc, at, true);
+            let candles = &restored.chart.chart_type_params().styles.candles;
+            assert!(
+                candles.body_visible,
+                "pending Body must not be recovered ({periodic})"
+            );
+            assert!(
+                !candles.wick_visible,
+                "earlier accepted changes must survive"
+            );
+            assert!(restored.chart.event_visibility().show_news);
+        }
+    }
 
     impl eframe::Storage for AppStorage {
         fn get_string(&self, key: &str) -> Option<String> {

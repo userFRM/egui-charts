@@ -531,6 +531,23 @@ impl SettingsDialog {
         action
     }
 
+    /// Temporarily restores the chart's committed settings for a save or other read. Call the
+    /// returned function with the same chart immediately after the read to resume the last valid
+    /// preview, including when the current edit is invalid. Neither call records history.
+    /// The chart must not be edited or replaced between these calls.
+    #[must_use]
+    pub fn suspend_preview_for_chart(
+        &self,
+        chart: &mut crate::widget::Chart,
+    ) -> impl FnOnce(&mut crate::widget::Chart) + use<> {
+        let resume = self.previewed.as_ref().map(|_| chart.suspend_preview());
+        move |chart| {
+            if let Some(resume) = resume {
+                resume(chart);
+            }
+        }
+    }
+
     /// Why Ok is disabled, if it is.
     fn edit_error(&self) -> Option<String> {
         self.settings
