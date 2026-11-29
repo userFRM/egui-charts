@@ -205,6 +205,15 @@ pub(crate) fn paint_candles(
     let bar_spacing = coords.bar_spacing_for_width();
     let candles = study.candles();
     let solid = study.solid_candles();
+    let fills: Vec<Option<egui::Color32>> = (0..study.line_count())
+        .map(|plot| {
+            let variant = study.candle_fill_variant(plot)?;
+            study
+                .plot_variants(plot)
+                .get(variant)
+                .map(|state| state.color)
+        })
+        .collect();
     let start = candles
         .partition_point(|c| c.bars.end <= coords.x_to_idx(context.rect.left()).saturating_sub(1));
     for (index, candle) in candles.iter().enumerate().skip(start) {
@@ -232,7 +241,11 @@ pub(crate) fn paint_candles(
             painter.rect(
                 body,
                 0.0,
-                color.gamma_multiply_u8(77),
+                fills
+                    .get(candle.plot)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| color.gamma_multiply_u8(77)),
                 stroke,
                 egui::StrokeKind::Inside,
             );

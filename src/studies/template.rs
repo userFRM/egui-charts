@@ -1592,7 +1592,20 @@ mod tests {
                     .create()
                     .unwrap();
                 for mut study in [initial, again] {
-                    assert_eq!(study.settings(), saved.settings, "{} styles", saved.name);
+                    let mut expected = saved.settings.clone();
+                    if saved.name == "Higher Interval Candles" {
+                        expected.plot_variants = vec![
+                            vec![crate::studies::PlotVariant::new(
+                                "Fill",
+                                Color32::from_rgba_premultiplied(0, 45, 41, 77),
+                            )],
+                            vec![crate::studies::PlotVariant::new(
+                                "Fill",
+                                Color32::from_rgba_premultiplied(74, 20, 16, 77),
+                            )],
+                        ];
+                    }
+                    assert_eq!(study.settings(), expected, "{} styles", saved.name);
                     assert_eq!(Some(study.scale()), saved.scale);
                     study.set_timeframe(Timeframe::Day1);
                     study.set_bar_clock(&BarClock::new(Timeframe::Day1));
@@ -3877,7 +3890,20 @@ mod tests {
         ] {
             let saved: StudyTemplate = serde_json::from_str(saved).unwrap();
             let restored = saved.create().unwrap();
-            assert_eq!(restored.settings(), saved.settings, "{} styles", saved.name);
+            let mut expected = saved.settings.clone();
+            if saved.name == "Higher Interval Candles" {
+                expected.plot_variants = vec![
+                    vec![crate::studies::PlotVariant::new(
+                        "Fill",
+                        Color32::from_rgba_premultiplied(0, 45, 41, 77),
+                    )],
+                    vec![crate::studies::PlotVariant::new(
+                        "Fill",
+                        Color32::from_rgba_premultiplied(74, 20, 16, 77),
+                    )],
+                ];
+            }
+            assert_eq!(restored.settings(), expected, "{} styles", saved.name);
             let inputs = restored.inputs();
             for (id, value) in &saved.inputs {
                 let input = inputs.iter().find(|input| input.id == *id).unwrap();

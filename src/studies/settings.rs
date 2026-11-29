@@ -473,6 +473,10 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             if let Some(plot) = settings.plots.get(line) {
                 for variant in variants.iter_mut() {
                     variant.width = plot.width;
+                    // These candles tinted their inside in the plot colour before separate fills.
+                    if study.name() == "Higher Interval Candles" {
+                        variant.color = plot.color.gamma_multiply_u8(77);
+                    }
                     // These older single-colour styles drew every value in the plot colour.
                     let one_colour = match study.name() {
                         "Trend Strength Index" => true,
@@ -1812,6 +1816,9 @@ impl Indicator for ConfiguredStudy {
         }
         self.study
             .candle_box(*self.aligned_candle_sources.get(index)?)
+    }
+    fn candle_fill_variant(&self, plot: usize) -> Option<usize> {
+        self.study.candle_fill_variant(plot)
     }
     fn solid_candles(&self) -> bool {
         self.study.solid_candles()

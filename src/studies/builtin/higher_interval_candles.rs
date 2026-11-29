@@ -1,7 +1,9 @@
 //! Higher-interval candle ranges built from the chart's bars.
 
 use crate::model::{Bar, BarClock, Instrument, Timeframe};
-use crate::studies::{Indicator, IndicatorValues, InputKind, InputValue, StudyCandle, StudyInput};
+use crate::studies::{
+    Indicator, IndicatorValues, InputKind, InputValue, PlotVariant, StudyCandle, StudyInput,
+};
 use egui::Color32;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Range;
@@ -30,6 +32,7 @@ use std::ops::Range;
 ///
 /// [`Indicator::candles`] exposes period OHLCV and source ranges. The two output columns contain
 /// each period's close on its source bars, in the up or down column; unchanged closes count as up.
+/// Up and Down plot colours draw the outline and wick; each plot's Fill state colours its inside.
 /// Older templates keep daily automatic grouping on seconds intervals that do not divide two
 /// hours through the Original automatic interval input.
 #[derive(Clone, Debug)]
@@ -372,6 +375,14 @@ impl Indicator for HigherIntervalCandles {
             .map_or(0, |candle| candle.bars.start);
         self.calculate_from(data, start);
     }
+    fn plot_variants(&self, line: usize) -> Vec<PlotVariant> {
+        self.colors.get(line).map_or_else(Vec::new, |color| {
+            vec![PlotVariant::new("Fill", color.gamma_multiply_u8(77))]
+        })
+    }
+    fn candle_fill_variant(&self, plot: usize) -> Option<usize> {
+        (plot < 2).then_some(0)
+    }
     fn candle_box(&self, index: usize) -> Option<[f64; 2]> {
         let bar = &self.candles.get(index)?.bar;
         let previous = index.checked_sub(1).map(|at| self.candles[at].bar.close);
@@ -573,6 +584,57 @@ mod tests {
         );
         let range = state.price_scale().range();
         assert!(transform.to_price(range.min) <= 8.0 && transform.to_price(range.max) >= 19.0);
+    }
+
+    /// A save without Fill states retains the old tint, including an edited border colour.
+    #[test]
+    fn saves_without_fill_colours_restore_their_tinted_bodies() {
+        use crate::studies::StudyTemplate;
+        // Saved on origin/main b6346e7a9 with the Up colour edited.
+        let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Higher Interval Candles","inputs":[["auto_interval",{"Toggle":true}],["interval",{"Choice":14}],["extended_hours",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.HigherIntervalCandles.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let restored = vec![saved.create().unwrap()];
+        #[cfg(feature = "widget")]
+        let restored = {
+            let mut restored = restored;
+            let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+            let ids = chart
+                .apply_study_template_set(&crate::studies::StudyTemplateSet {
+                    studies: vec![saved],
+                    ..Default::default()
+                })
+                .unwrap();
+            restored.push(chart.indicator_mut(ids[0]).unwrap().clone_box());
+            restored
+        };
+        for study in restored {
+            let again = StudyTemplate::from_study(study.as_ref()).create().unwrap();
+            for study in [study, again] {
+                // Each premultiplied channel is (channel * 77 + 127) / 255.
+                assert_eq!(
+                    study.settings().plot_variants,
+                    vec![
+                        vec![PlotVariant::new(
+                            "Fill",
+                            Color32::from_rgba_premultiplied(12, 30, 77, 77)
+                        )],
+                        vec![PlotVariant::new(
+                            "Fill",
+                            Color32::from_rgba_premultiplied(74, 20, 16, 77)
+                        )],
+                    ]
+                );
+                let inputs = study.inputs();
+                for (id, value) in [
+                    ("calculation", InputValue::Choice(2)),
+                    ("heikin_ashi", InputValue::Toggle(false)),
+                ] {
+                    assert_eq!(
+                        inputs.iter().find(|input| input.id == id).unwrap().value,
+                        value
+                    );
+                }
+            }
+        }
     }
 
     /// The default study aggregates into the interval that follows the chart's, across a missing
@@ -925,6 +987,7 @@ mod tests {
                 study.calculate(&bars);
                 let mut settings = study.settings();
                 settings.plots[0].color = Color32::BLUE;
+                settings.plot_variants[0][0].color = Color32::RED;
                 study.apply_settings(&[], settings).unwrap();
                 let mut state =
                     crate::studies::ChartState::new(crate::model::BarData::from_bars(bars.clone()));
@@ -970,7 +1033,10 @@ mod tests {
                     );
                 });
                 let body = output.shapes.iter().find_map(|shape| match &shape.shape {
-                    Shape::Rect(body) if body.stroke.color == Color32::BLUE => Some(body.rect),
+                    Shape::Rect(body) if body.stroke.color == Color32::BLUE => {
+                        assert_eq!(body.fill, Color32::RED);
+                        Some(body.rect)
+                    }
                     _ => None,
                 });
                 let wick = output.shapes.iter().find_map(|shape| match &shape.shape {
