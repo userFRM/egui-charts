@@ -69,10 +69,50 @@ impl AutoDrawingKind {
 
     /// The Fibonacci levels and options a study of this kind starts with.
     fn default_fibonacci(self) -> FibonacciConfig {
-        FibonacciConfig {
+        let mut config = FibonacciConfig {
             extend_right: true,
             ..FibonacciConfig::for_tool(self.tool())
+        };
+        if self.fibonacci() {
+            config.levels = [
+                (0.0, 0x787B86),
+                (0.236, 0xF44336),
+                (0.382, 0x81C784),
+                (0.5, 0x4CAF50),
+                (0.618, 0x009688),
+                (0.786, 0x64B5F6),
+                (1.0, 0x787B86),
+                (1.618, 0x2962FF),
+                (2.618, 0xF44336),
+                (3.618, 0x9C27B0),
+                (4.236, 0xE91E63),
+                (0.65, 0x009688),
+                (1.272, 0x81C784),
+                (1.414, 0xF44336),
+                (1.65, 0x2962FF),
+                (2.65, 0xF44336),
+                (3.65, 0x9C27B0),
+                (4.618, 0x81C784),
+                (-0.236, 0xF44336),
+                (-0.382, 0x81C784),
+                (-0.618, 0x009688),
+                (-0.65, 0x009688),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (ratio, rgb))| {
+                let mut level = FibonacciLevel::new(
+                    ratio,
+                    "",
+                    [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255],
+                );
+                level.visible = i < 11;
+                level
+            })
+            .collect();
+            config.background_opacity = 38;
         }
+        config
     }
 
     /// How the catalogue's study of this kind finds its swings.
@@ -212,6 +252,21 @@ impl AutoDrawing {
         let mut study = Self::new(kind, 5.0, 10).with_atr(ATR_MULTIPLE, ATR_PERIOD);
         study.swing_size = kind.default_swing_size();
         study
+    }
+
+    /// Restore the defaults used by Fibonacci saves that omit input fields.
+    pub(crate) fn restore_fibonacci_defaults(&mut self) {
+        if !self.kind.fibonacci() {
+            return;
+        }
+        self.fibonacci = FibonacciConfig {
+            extend_right: true,
+            ..FibonacciConfig::for_tool(self.kind.tool())
+        };
+        self.swing_size = match self.kind {
+            AutoDrawingKind::FibonacciRetracement => SwingSize::Atr,
+            _ => SwingSize::Bars,
+        };
     }
 
     fn fork_config(&self) -> crate::drawings::PitchforkConfig {
@@ -804,7 +859,7 @@ mod tests {
                 }
                 if kind.fibonacci() {
                     let config = drawing.fib_config.as_ref().unwrap();
-                    assert_eq!(config.levels.len(), 24, "{name}: listed levels");
+                    assert_eq!(config.levels.len(), 22, "{name}: listed levels");
                     assert_eq!(
                         config
                             .visible_levels()
@@ -814,8 +869,47 @@ mod tests {
                             0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.618, 2.618, 3.618, 4.236
                         ]
                     );
-                    assert!(config.show_background);
-                    assert_eq!(config.background_opacity, 51);
+                    let expected = [
+                        (0.0, [120, 123, 134, 255]),
+                        (0.236, [244, 67, 54, 255]),
+                        (0.382, [129, 199, 132, 255]),
+                        (0.5, [76, 175, 80, 255]),
+                        (0.618, [0, 150, 136, 255]),
+                        (0.786, [100, 181, 246, 255]),
+                        (1.0, [120, 123, 134, 255]),
+                        (1.618, [41, 98, 255, 255]),
+                        (2.618, [244, 67, 54, 255]),
+                        (3.618, [156, 39, 176, 255]),
+                        (4.236, [233, 30, 99, 255]),
+                        (0.65, [0, 150, 136, 255]),
+                        (1.272, [129, 199, 132, 255]),
+                        (1.414, [244, 67, 54, 255]),
+                        (1.65, [41, 98, 255, 255]),
+                        (2.65, [244, 67, 54, 255]),
+                        (3.65, [156, 39, 176, 255]),
+                        (4.618, [129, 199, 132, 255]),
+                        (-0.236, [244, 67, 54, 255]),
+                        (-0.382, [129, 199, 132, 255]),
+                        (-0.618, [0, 150, 136, 255]),
+                        (-0.65, [0, 150, 136, 255]),
+                    ];
+                    for (i, (level, (ratio, color))) in
+                        config.levels.iter().zip(expected).enumerate()
+                    {
+                        assert_eq!(
+                            (
+                                level.value,
+                                level.color,
+                                level.visible,
+                                level.label.as_str(),
+                                level.show_price
+                            ),
+                            (ratio, color, i < 11, "", true),
+                            "{name} level {i}"
+                        );
+                    }
+                    assert!(config.show_background && config.extend_right);
+                    assert_eq!(config.background_opacity, 38);
                 }
                 if kind == AutoDrawingKind::FibonacciRetracement {
                     let mut drawing = drawing.clone();
@@ -829,6 +923,49 @@ mod tests {
                     assert_eq!(drawing.level_ys[6], expected[0].1 as f32);
                 }
             };
+            if kind.fibonacci() {
+                let preset = study.inputs();
+                for (id, expected) in [
+                    ("fib_level_count", InputValue::Length(22)),
+                    ("fib_background_opacity", InputValue::Length(38)),
+                ] {
+                    let input = preset.iter().find(|i| i.id == id).unwrap();
+                    assert_eq!((&input.value, &input.default), (&expected, &expected));
+                }
+                study
+                    .set_input("fib_level_count", InputValue::Length(24))
+                    .unwrap();
+                study
+                    .set_input("fib_background_opacity", InputValue::Length(200))
+                    .unwrap();
+                study
+                    .set_input("fib_color_2", InputValue::Color(Color32::WHITE))
+                    .unwrap();
+                study
+                    .set_input("fib_ratio_23", InputValue::Number(-2.0))
+                    .unwrap();
+                assert_eq!(
+                    study
+                        .inputs()
+                        .iter()
+                        .find(|i| i.id == "fib_ratio_22")
+                        .unwrap()
+                        .value,
+                    InputValue::Number(1.0)
+                );
+                for input in preset.into_iter().filter(|i| i.id.starts_with("fib_")) {
+                    study.set_input(&input.id, input.default).unwrap();
+                }
+                let manual = Drawing::new(0, tool).fib_config.unwrap();
+                assert_eq!(
+                    (
+                        manual.levels.len(),
+                        manual.background_opacity,
+                        manual.levels[2].color
+                    ),
+                    (24, 51, [255, 152, 0, 255])
+                );
+            }
             study.calculate(&data[..1]);
             assert!(study.drawings().is_empty());
             study.calculate(&data);
@@ -1007,29 +1144,40 @@ mod tests {
             );
         }
 
-        // The study's colours are drawn as its inputs set them on every theme, so a saved study
-        // keeps its look: the 0.382 level stays orange on the light chart.
-        let mut retracement = AutoDrawing::new(AutoDrawingKind::FibonacciRetracement, 5.0, 3);
-        retracement.calculate(&data);
-        let study = ConfiguredStudy::new(Box::new(retracement));
-        let ctx = egui::Context::default();
-        crate::theme::apply_to_egui(&ctx, &crate::theme::Theme::light());
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            IndicatorRenderer::render_study(
-                &RenderContext::new(ui.painter(), rect),
-                &study,
-                &data,
-                0,
-                &price,
-                &coords,
-            );
-        });
-        let orange = egui::Color32::from_rgb(255, 152, 0);
-        let painted = output.shapes.iter().any(|s| {
-            matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == orange)
-        });
-        output.drop_without_applying_deltas();
-        assert!(painted);
+        // Literal study colours survive either theme, including an explicitly saved palette.
+        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+            for (legacy, color) in [
+                (false, Color32::from_rgb(129, 199, 132)),
+                (true, Color32::from_rgb(255, 152, 0)),
+            ] {
+                let mut retracement =
+                    AutoDrawing::new(AutoDrawingKind::FibonacciRetracement, 5.0, 3);
+                if legacy {
+                    retracement = retracement.with_fibonacci_config(FibonacciConfig::for_tool(
+                        DrawingToolType::FibonacciRetracement,
+                    ));
+                }
+                retracement.calculate(&data);
+                let study = ConfiguredStudy::new(Box::new(retracement));
+                let ctx = egui::Context::default();
+                crate::theme::apply_to_egui(&ctx, &theme);
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    IndicatorRenderer::render_study(
+                        &RenderContext::new(ui.painter(), rect),
+                        &study,
+                        &data,
+                        0,
+                        &price,
+                        &coords,
+                    );
+                });
+                let painted = output.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == color)
+                });
+                output.drop_without_applying_deltas();
+                assert!(painted, "legacy palette {legacy}");
+            }
+        }
 
         // Zoom between anchors: the construction still supplies the independent scale's range.
         automatic.drawings[0].visible = true;
@@ -1243,5 +1391,205 @@ mod tests {
                 .set_input("swing_size", InputValue::Choice(2))
                 .is_err()
         );
+    }
+
+    // Literal study saves from the previous defaults.
+    const LEGACY_FIBONACCI: &str = r#"{"name":"Auto Fibonacci Extension","inputs":[["swing_size",{"Choice":0}],["atr_multiple",{"Number":3.0}],["atr_period",{"Length":10}],["deviation_percent",{"Number":5.0}],["depth",{"Length":10}],["fib_show_prices",{"Choice":0}],["fib_show_levels",{"Choice":0}],["fib_levels_as_percent",{"Toggle":false}],["fib_labels_on_left",{"Toggle":true}],["fib_reverse",{"Toggle":false}],["fib_extend_left",{"Toggle":false}],["fib_extend_right",{"Toggle":true}],["fib_background",{"Toggle":true}],["fib_background_opacity",{"Length":51}],["fib_logarithmic",{"Toggle":false}],["fib_level_count",{"Length":24}],["fib_visible_0",{"Toggle":true}],["fib_ratio_0",{"Number":0.0}],["fib_label_0",{"Text":""}],["fib_color_0",{"Color":[128,128,128,255]}],["fib_price_0",{"Toggle":true}],["fib_visible_1",{"Toggle":true}],["fib_ratio_1",{"Number":0.23600000143051147}],["fib_label_1",{"Text":""}],["fib_color_1",{"Color":[242,54,69,255]}],["fib_price_1",{"Toggle":true}],["fib_visible_2",{"Toggle":true}],["fib_ratio_2",{"Number":0.38199999928474426}],["fib_label_2",{"Text":""}],["fib_color_2",{"Color":[255,152,0,255]}],["fib_price_2",{"Toggle":true}],["fib_visible_3",{"Toggle":true}],["fib_ratio_3",{"Number":0.5}],["fib_label_3",{"Text":""}],["fib_color_3",{"Color":[76,175,80,255]}],["fib_price_3",{"Toggle":true}],["fib_visible_4",{"Toggle":true}],["fib_ratio_4",{"Number":0.6179999709129333}],["fib_label_4",{"Text":""}],["fib_color_4",{"Color":[8,153,129,255]}],["fib_price_4",{"Toggle":true}],["fib_visible_5",{"Toggle":true}],["fib_ratio_5",{"Number":0.7860000133514404}],["fib_label_5",{"Text":""}],["fib_color_5",{"Color":[0,188,212,255]}],["fib_price_5",{"Toggle":true}],["fib_visible_6",{"Toggle":true}],["fib_ratio_6",{"Number":1.0}],["fib_label_6",{"Text":""}],["fib_color_6",{"Color":[128,128,128,255]}],["fib_price_6",{"Toggle":true}],["fib_visible_7",{"Toggle":true}],["fib_ratio_7",{"Number":1.6180000305175781}],["fib_label_7",{"Text":""}],["fib_color_7",{"Color":[41,98,255,255]}],["fib_price_7",{"Toggle":true}],["fib_visible_8",{"Toggle":true}],["fib_ratio_8",{"Number":2.618000030517578}],["fib_label_8",{"Text":""}],["fib_color_8",{"Color":[242,54,69,255]}],["fib_price_8",{"Toggle":true}],["fib_visible_9",{"Toggle":true}],["fib_ratio_9",{"Number":3.618000030517578}],["fib_label_9",{"Text":""}],["fib_color_9",{"Color":[156,39,176,255]}],["fib_price_9",{"Toggle":true}],["fib_visible_10",{"Toggle":true}],["fib_ratio_10",{"Number":4.236000061035156}],["fib_label_10",{"Text":""}],["fib_color_10",{"Color":[233,30,99,255]}],["fib_price_10",{"Toggle":true}],["fib_visible_11",{"Toggle":false}],["fib_ratio_11",{"Number":1.2719999551773071}],["fib_label_11",{"Text":""}],["fib_color_11",{"Color":[255,152,0,255]}],["fib_price_11",{"Toggle":true}],["fib_visible_12",{"Toggle":false}],["fib_ratio_12",{"Number":1.4140000343322754}],["fib_label_12",{"Text":""}],["fib_color_12",{"Color":[242,54,69,255]}],["fib_price_12",{"Toggle":true}],["fib_visible_13",{"Toggle":false}],["fib_ratio_13",{"Number":2.2720000743865967}],["fib_label_13",{"Text":""}],["fib_color_13",{"Color":[255,152,0,255]}],["fib_price_13",{"Toggle":true}],["fib_visible_14",{"Toggle":false}],["fib_ratio_14",{"Number":2.4140000343322754}],["fib_label_14",{"Text":""}],["fib_color_14",{"Color":[76,175,80,255]}],["fib_price_14",{"Toggle":true}],["fib_visible_15",{"Toggle":false}],["fib_ratio_15",{"Number":2.0}],["fib_label_15",{"Text":""}],["fib_color_15",{"Color":[8,153,129,255]}],["fib_price_15",{"Toggle":true}],["fib_visible_16",{"Toggle":false}],["fib_ratio_16",{"Number":3.0}],["fib_label_16",{"Text":""}],["fib_color_16",{"Color":[0,188,212,255]}],["fib_price_16",{"Toggle":true}],["fib_visible_17",{"Toggle":false}],["fib_ratio_17",{"Number":3.2720000743865967}],["fib_label_17",{"Text":""}],["fib_color_17",{"Color":[128,128,128,255]}],["fib_price_17",{"Toggle":true}],["fib_visible_18",{"Toggle":false}],["fib_ratio_18",{"Number":3.4140000343322754}],["fib_label_18",{"Text":""}],["fib_color_18",{"Color":[41,98,255,255]}],["fib_price_18",{"Toggle":true}],["fib_visible_19",{"Toggle":false}],["fib_ratio_19",{"Number":4.0}],["fib_label_19",{"Text":""}],["fib_color_19",{"Color":[242,54,69,255]}],["fib_price_19",{"Toggle":true}],["fib_visible_20",{"Toggle":false}],["fib_ratio_20",{"Number":4.271999835968018}],["fib_label_20",{"Text":""}],["fib_color_20",{"Color":[156,39,176,255]}],["fib_price_20",{"Toggle":true}],["fib_visible_21",{"Toggle":false}],["fib_ratio_21",{"Number":4.414000034332275}],["fib_label_21",{"Text":""}],["fib_color_21",{"Color":[233,30,99,255]}],["fib_price_21",{"Toggle":true}],["fib_visible_22",{"Toggle":false}],["fib_ratio_22",{"Number":4.618000030517578}],["fib_label_22",{"Text":""}],["fib_color_22",{"Color":[255,152,0,255]}],["fib_price_22",{"Toggle":true}],["fib_visible_23",{"Toggle":false}],["fib_ratio_23",{"Number":4.763999938964844}],["fib_label_23",{"Text":""}],["fib_color_23",{"Color":[8,153,129,255]}],["fib_price_23",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+    const OMITTED_FIBONACCI: &str = r#"{"name":"Auto Fibonacci Retracement","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+
+    /// Older complete and partial saves retain their levels, options and drawing pane identity.
+    #[test]
+    fn automatic_fibonacci_saves_keep_explicit_and_omitted_inputs() {
+        use crate::studies::{CustomIndicator, StudyTemplate, StudyTemplateSet};
+        use crate::{Chart, model::BarData};
+        use InputValue::{Choice, Color, Length, Number, Text, Toggle};
+        let complete: StudyTemplate = serde_json::from_str(LEGACY_FIBONACCI).unwrap();
+        let omitted: StudyTemplate = serde_json::from_str(OMITTED_FIBONACCI).unwrap();
+        let factory = IndicatorFactory::new();
+        let input_values = |study: &dyn Indicator| {
+            study
+                .inputs()
+                .into_iter()
+                .map(|i| (i.id, i.value))
+                .collect::<Vec<_>>()
+        };
+        for name in ["Auto Fibonacci Retracement", "Auto Fibonacci Extension"] {
+            let mut legacy = complete.clone();
+            legacy.name = name.into();
+            let mut all_omitted = omitted.clone();
+            all_omitted.name = name.into();
+            let mut rows = vec![legacy.clone(), all_omitted];
+            for missing in [
+                vec!["fib_level_count"],
+                vec!["fib_background_opacity", "fib_color_2"],
+            ] {
+                let mut save = legacy.clone();
+                save.inputs
+                    .retain(|(id, _)| !missing.contains(&id.as_str()));
+                // An explicit field after an absent count must be applied after the injected count.
+                save.inputs.push(("fib_ratio_23".into(), Number(-4.5)));
+                save.inputs
+                    .retain(|(id, value)| id != "fib_ratio_23" || *value == Number(-4.5));
+                rows.push(save);
+            }
+            for count in [0, 23, 24] {
+                let mut save = legacy.clone();
+                save.inputs.retain(|(id, _)| !id.starts_with("fib_"));
+                save.inputs.extend([
+                    ("fib_level_count".into(), Length(count)),
+                    ("fib_background_opacity".into(), Length(0)),
+                    ("fib_background".into(), Toggle(false)),
+                    ("fib_reverse".into(), Toggle(true)),
+                    ("fib_extend_right".into(), Toggle(false)),
+                    ("fib_show_prices".into(), Choice(1)),
+                    ("fib_show_levels".into(), Choice(2)),
+                    ("fib_logarithmic".into(), Toggle(true)),
+                ]);
+                if count > 0 {
+                    save.inputs.extend([
+                        (format!("fib_ratio_{}", count - 1), Number(-1.25)),
+                        (
+                            format!("fib_color_{}", count - 1),
+                            Color(Color32::from_rgba_unmultiplied(30, 80, 140, 170)),
+                        ),
+                        (format!("fib_visible_{}", count - 1), Toggle(false)),
+                        (format!("fib_label_{}", count - 1), Text("custom".into())),
+                        (format!("fib_price_{}", count - 1), Toggle(false)),
+                    ]);
+                }
+                rows.push(save);
+            }
+            // Refused deviation repair must compose with omitted-level restoration.
+            let mut repaired = omitted.clone();
+            repaired.name = name.into();
+            repaired
+                .inputs
+                .push(("deviation_percent".into(), Number(0.0)));
+            rows.push(repaired);
+            for (row, save) in rows.iter().enumerate() {
+                let mut restored = save.create().unwrap();
+                let count = save
+                    .inputs
+                    .iter()
+                    .find_map(|(id, v)| match (id.as_str(), v) {
+                        ("fib_level_count", Length(n)) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(24);
+                let inputs = input_values(restored.as_ref());
+                let get = |id: &str| inputs.iter().find(|(key, _)| key == id).unwrap().1.clone();
+                assert_eq!(get("fib_level_count"), Length(count), "{name} row {row}");
+                for (id, value) in &save.inputs {
+                    if id != "deviation_percent" {
+                        assert_eq!(get(id), *value, "{name} row {row}: {id}");
+                    }
+                }
+                let expected = |id: &str| {
+                    save.inputs
+                        .iter()
+                        .find(|(key, _)| key == id)
+                        .or_else(|| legacy.inputs.iter().find(|(key, _)| key == id))
+                        .unwrap()
+                        .1
+                        .clone()
+                };
+                for id in [
+                    "fib_background_opacity",
+                    "fib_color_2",
+                    "fib_ratio_22",
+                    "fib_ratio_23",
+                    "fib_color_23",
+                ] {
+                    if !id.ends_with("_2") || count > 2 {
+                        if id.ends_with("_22") && count <= 22 || id.ends_with("_23") && count <= 23
+                        {
+                            continue;
+                        }
+                        assert_eq!(get(id), expected(id), "{name} row {row}: {id}");
+                    }
+                }
+                restored.calculate(&bars());
+                let saved_again = StudyTemplate::from_study(restored.as_ref());
+                let mut again = saved_again.create().unwrap();
+                again.calculate(&bars());
+                assert_eq!(input_values(again.as_ref()), inputs);
+                assert_eq!(
+                    format!("{:?}", again.drawings()),
+                    format!("{:?}", restored.drawings())
+                );
+            }
+            let fresh = factory.create(name).unwrap();
+            let new_save = StudyTemplate::from_study(fresh.as_ref());
+            assert_eq!(
+                input_values(new_save.create().unwrap().as_ref()),
+                input_values(fresh.as_ref())
+            );
+            assert_eq!(
+                fresh
+                    .inputs()
+                    .iter()
+                    .find(|i| i.id == "fib_level_count")
+                    .unwrap()
+                    .value,
+                Length(22)
+            );
+
+            let mut chart = Chart::new(BarData::from_bars(bars()));
+            let id = chart.add_indicator(omitted_with_name(&omitted, name).create().unwrap());
+            let pane = chart.add_pane();
+            assert!(chart.move_series_to_pane(id, pane));
+            let mut line = Drawing::new(0, DrawingToolType::TrendLine);
+            line.pane = Some(pane.0);
+            let data = bars();
+            let drawing = chart
+                .create_drawing(line, &[(data[3].time, 113.0), (data[5].time, 100.0)])
+                .unwrap();
+            let mut stored = serde_json::to_value(chart.save_drawings().unwrap()).unwrap();
+            let inputs = stored["drawings"][0]["pane"]["studies"][0][1]
+                .as_array_mut()
+                .unwrap();
+            inputs.retain(|i| !i[0].as_str().unwrap().starts_with("fib_") && i[0] != "swing_size");
+            let mut destination = Chart::new(BarData::from_bars(data));
+            let mut set = StudyTemplateSet::default();
+            set.studies.push(omitted_with_name(&omitted, name));
+            set.panes.push(vec![0]);
+            destination.apply_study_template_set(&set).unwrap();
+            assert!(
+                destination
+                    .load_drawings(&stored.to_string())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_ne!(
+                destination.drawing_pane(drawing),
+                Some(destination.main_series_pane())
+            );
+            #[cfg(feature = "ui")]
+            {
+                let snapshot = destination.snapshot().unwrap();
+                let mut layout = Chart::new(BarData::from_bars(bars()));
+                assert!(layout.restore(&snapshot).unwrap().is_empty());
+                assert_ne!(
+                    layout.drawing_pane(drawing),
+                    Some(layout.main_series_pane())
+                );
+            }
+            let mut host = IndicatorFactory::new();
+            host.register(name, move || {
+                Box::new(CustomIndicator::new(name, |bars: &[Bar]| {
+                    vec![IndicatorValue::Single(1.0); bars.len()]
+                }))
+            });
+            let save = StudyTemplate::from_study(host.create(name).unwrap().as_ref());
+            assert_eq!(
+                input_values(save.create_with(&host).unwrap().as_ref()),
+                input_values(host.create(name).unwrap().as_ref())
+            );
+        }
+        fn omitted_with_name(saved: &StudyTemplate, name: &str) -> StudyTemplate {
+            let mut saved = saved.clone();
+            saved.name = name.into();
+            saved
+        }
     }
 }
