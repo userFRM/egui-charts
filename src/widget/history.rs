@@ -833,7 +833,7 @@ impl Chart {
     /// the next preview end it first.
     pub(crate) fn end_preview(&mut self) {
         if let Some(mut action) = self.history.preview.take() {
-            self.replay(&mut action, false);
+            self.replay(&mut action, false, true);
         }
     }
 
@@ -842,11 +842,11 @@ impl Chart {
     pub(crate) fn suspend_preview(&mut self) -> impl FnOnce(&mut Self) + use<> {
         let mut preview = self.history.preview.take();
         if let Some(action) = &mut preview {
-            self.replay(action, false);
+            self.replay(action, false, false);
         }
         move |chart| {
             if let Some(mut action) = preview {
-                chart.replay(&mut action, true);
+                chart.replay(&mut action, true, false);
                 chart.history.preview = Some(action);
             }
         }
@@ -1222,7 +1222,7 @@ impl Chart {
         let Some(mut action) = stack.pop() else {
             return false;
         };
-        if !self.replay(&mut action, redo) {
+        if !self.replay(&mut action, redo, true) {
             if redo {
                 self.history.redo.push(action);
             } else {
@@ -1248,8 +1248,9 @@ impl Chart {
     }
 
     /// Applies a step, swapping its recorded parts with the chart's. A study rejecting its
-    /// recorded settings leaves the chart unchanged and returns false.
-    fn replay(&mut self, action: &mut Action, redo: bool) -> bool {
+    /// recorded settings leaves the chart unchanged and returns false. A committed-state read
+    /// swaps hours without invalidating feed data that the same preview resumes immediately.
+    fn replay(&mut self, action: &mut Action, redo: bool, reload_hours: bool) -> bool {
         #[cfg(not(feature = "drawings"))]
         let _ = redo;
         #[cfg(feature = "drawings")]
@@ -1343,9 +1344,12 @@ impl Chart {
         }
         if let Some(hours) = &mut action.hours {
             let current = (self.extended_hours, self.overnight_hours);
-            // The setters reload history and subscriptions for the restored hours.
-            self.set_extended_hours(hours.0);
-            self.set_overnight_hours(hours.1);
+            if reload_hours {
+                self.set_extended_hours(hours.0);
+                self.set_overnight_hours(hours.1);
+            } else {
+                (self.extended_hours, self.overnight_hours) = *hours;
+            }
             *hours = current;
         }
         // The chart only records these choices: its host reloads the history they ask for.

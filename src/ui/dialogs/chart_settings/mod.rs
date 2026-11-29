@@ -534,6 +534,7 @@ impl SettingsDialog {
     /// Temporarily restores the chart's committed settings for a save or other read. Call the
     /// returned function with the same chart immediately after the read to resume the last valid
     /// preview, including when the current edit is invalid. Neither call records history.
+    /// Suspending and resuming preserve live data and feed subscriptions.
     /// The chart must not be edited or replaced between these calls.
     #[must_use = "call the returned function to resume the chart settings preview"]
     pub fn suspend_preview_for_chart(

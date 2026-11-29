@@ -715,14 +715,20 @@ mod tests {
         }
     }
 
-    /// Accepting a session choice reloads its history and undoes in one step; continuously
-    /// traded instruments have no Session row.
+    /// Checkpointing a settled session preview preserves its live data and subscriptions.
+    /// Accepting and undoing still reload the selected hours; continuous instruments have no row.
     #[test]
     fn session_row_applies_reloads_and_undoes_the_hours() {
-        use crate::model::{Instrument, Session, SessionWindow, Timeframe};
+        use crate::data::DepthHistory;
+        use crate::model::{
+            Instrument, OrderBook, OrderBookLevel, Session, SessionWindow, Tick, Timeframe,
+        };
+        use crate::widget::SeriesId;
         struct Hours {
             overnight_windows: bool,
             requests: std::sync::Mutex<Vec<(bool, bool)>>,
+            subscriptions: std::sync::Mutex<Vec<&'static str>>,
+            sink: std::sync::Mutex<Option<crate::data::Sink>>,
         }
         impl crate::data::Datafeed for Hours {
             fn resolve(&self, symbol: &str, reply: crate::data::Reply<Instrument>) {
@@ -736,7 +742,9 @@ mod tests {
                         at(4),
                     )]);
                 }
-                reply.send(Ok(Instrument::new(symbol).with_session(session)));
+                reply.send(Ok(Instrument::new(symbol)
+                    .with_session(session)
+                    .with_tick_size(1.0)));
             }
             fn history(
                 &self,
@@ -759,15 +767,25 @@ mod tests {
                     true,
                 )));
             }
-            fn subscribe(&self, _: crate::data::Subscription) {}
+            fn subscribe(&self, subscription: crate::data::Subscription) {
+                self.subscriptions.lock().unwrap().push("subscribe");
+                *self.sink.lock().unwrap() = Some(subscription.sink);
+            }
+            fn unsubscribe(&self, _: crate::data::SubscriptionId) {
+                self.subscriptions.lock().unwrap().push("unsubscribe");
+            }
         }
-        for (overnight_windows, label, expected) in [
-            (false, "Extended trading hours", (true, false)),
-            (true, "Overnight trading hours", (true, true)),
+        for (overnight_windows, label, expected, accept) in [
+            (false, "Extended trading hours", (true, false), false),
+            (false, "Extended trading hours", (true, false), true),
+            (true, "Overnight trading hours", (true, true), false),
+            (true, "Overnight trading hours", (true, true), true),
         ] {
             let feed = std::sync::Arc::new(Hours {
                 overnight_windows,
                 requests: Default::default(),
+                subscriptions: Default::default(),
+                sink: Default::default(),
             });
             let mut chart = crate::ChartBuilder::new()
                 .with_feed(feed.clone())
@@ -799,11 +817,93 @@ mod tests {
                 "Regular trading hours",
             );
             click(&ctx, &mut chart, &mut dialog, &theme, label);
-            click(&ctx, &mut chart, &mut dialog, &theme, "Ok");
+            for _ in 0..4 {
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            }
+            assert_eq!(feed.requests.lock().unwrap().last(), Some(&expected));
+            let at = "2026-11-23T10:00:00Z".parse().unwrap();
+            let tick = Tick::new(at, 106.0, 7.0, None);
+            chart.set_depth_history(Some(DepthHistory::new(Default::default()).unwrap()));
+            let sink = feed.sink.lock().unwrap().clone().unwrap();
+            sink.set_server_time(at);
+            sink.push_tick(tick.clone());
+            sink.push_depth_snapshot(
+                1,
+                OrderBook {
+                    ts: at,
+                    symbol: "A".into(),
+                    bids: vec![OrderBookLevel {
+                        price: 100.0,
+                        size: 7.0,
+                        order_cnt: None,
+                    }],
+                    asks: vec![],
+                },
+            );
+            sink.advance_time(at + chrono::TimeDelta::seconds(2));
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            let bars = chart.bars(SeriesId::MAIN).to_vec();
+            let trades: Vec<_> = chart.trades(SeriesId::MAIN).cloned().collect();
+            assert_eq!(trades, [tick]);
+            let columns = |chart: &Chart| {
+                chart
+                    .depth_history(SeriesId::MAIN)
+                    .unwrap()
+                    .columns()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let depth = columns(&chart);
+            assert!(!depth.is_empty());
+            let requests = feed.requests.lock().unwrap().clone();
+            let subscriptions = feed.subscriptions.lock().unwrap().clone();
+            let edits = chart.edit_count();
+            for _ in 0..3 {
+                let resume = dialog.suspend_preview_for_chart(&mut chart);
+                let saved = ChartSettingsState::from_chart(&chart);
+                assert_eq!(
+                    (saved.extended_hours, saved.overnight_hours),
+                    (Some(false), Some(false))
+                );
+                let saved = chart.snapshot().unwrap();
+                assert!(!saved.extended_hours && !saved.overnight_hours);
+                resume(&mut chart);
+                for _ in 0..3 {
+                    frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                }
+                assert_eq!(
+                    *feed.requests.lock().unwrap(),
+                    requests,
+                    "checkpoint history"
+                );
+                assert_eq!(
+                    *feed.subscriptions.lock().unwrap(),
+                    subscriptions,
+                    "checkpoint subscriptions"
+                );
+                assert_eq!(chart.bars(SeriesId::MAIN), bars);
+                assert_eq!(
+                    chart.trades(SeriesId::MAIN).cloned().collect::<Vec<_>>(),
+                    trades
+                );
+                assert_eq!(columns(&chart), depth);
+                assert_eq!((chart.extended_hours(), chart.overnight_hours()), expected);
+                assert_eq!(chart.edit_count(), edits);
+                assert!(!chart.can_undo());
+            }
+            click(
+                &ctx,
+                &mut chart,
+                &mut dialog,
+                &theme,
+                if accept { "Ok" } else { "Cancel" },
+            );
+            let expected = if accept { expected } else { (false, false) };
             assert_eq!((chart.extended_hours(), chart.overnight_hours()), expected);
             frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
             assert_eq!(feed.requests.lock().unwrap().last(), Some(&expected));
-            assert!(chart.undo());
+            assert!(feed.requests.lock().unwrap().len() > requests.len());
+            assert_eq!(chart.undo(), accept);
             frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
             assert_eq!(
                 (chart.extended_hours(), chart.overnight_hours()),
