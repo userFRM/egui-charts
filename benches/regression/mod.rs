@@ -77,6 +77,10 @@ pub fn run(name: &str, frames: usize) {
         depth(frames);
         return;
     }
+    if name == "breadth-update" {
+        breadth_update(frames);
+        return;
+    }
     if name == "bubbles" {
         // One 390 bar session on an exchange clock, whose bar opens are costly to look up.
         let count = 23_400;
@@ -252,6 +256,67 @@ fn profiles(name: &str, frames: usize) {
             black_box(study.values());
         }
     }
+}
+
+/// Live updates of market breadth studies on 20,000 daily bars of each auxiliary series, which
+/// reuse the dates and totals from their full histories: the adjusted line, which also reads
+/// unchanged issues, and the ratio with its original calculation.
+fn breadth_update(frames: usize) {
+    use egui_charts::data::StudyData;
+    use egui_charts::model::{Bar, BarClock, Timeframe};
+    use egui_charts::studies::{AdvanceDeclineLine, AdvanceDeclineRatio, InputValue};
+
+    let bars: Vec<_> = (0..20_000)
+        .map(|i| {
+            Bar::new(
+                chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(i),
+                10.0,
+                10.0,
+                10.0,
+                10.0,
+                1.0,
+            )
+        })
+        .collect();
+    let clock = BarClock::new(Timeframe::Day1);
+    let mut original = AdvanceDeclineRatio::default();
+    original
+        .set_input("original_calculation", InputValue::Toggle(true))
+        .unwrap();
+    let mut studies: [Box<dyn Indicator>; 2] =
+        [Box::new(AdvanceDeclineLine::default()), Box::new(original)];
+    let sources: Vec<Vec<_>> = studies
+        .iter()
+        .map(|study| {
+            study
+                .data_requests()
+                .into_iter()
+                .map(|request| StudyData {
+                    request,
+                    bars: &bars,
+                    clock: clock.clone(),
+                    instrument: None,
+                    timeframe: Timeframe::Day1,
+                    chart: None,
+                })
+                .collect()
+        })
+        .collect();
+    for (study, sources) in studies.iter_mut().zip(&sources) {
+        study.set_bar_clock(&clock);
+        study.update_data(&bars, 0, sources);
+    }
+    // Each update starts at the last bar, as a live update of the chart's last bar does.
+    for _ in 0..frames {
+        for (study, sources) in studies.iter_mut().zip(&sources) {
+            study.update_data(black_box(&bars), bars.len() - 1, sources);
+            black_box(study.values());
+        }
+    }
+    let last = bars.len() - 1;
+    // Equal counts: net advances of zero keep the line at zero, and the ratio is one.
+    assert_eq!(studies[0].values().value(0, last), Some(0.0));
+    assert_eq!(studies[1].values().value(0, last), Some(1.0));
 }
 
 /// Small updates near the touch and a best-first batch that exceeds the book's bound.
