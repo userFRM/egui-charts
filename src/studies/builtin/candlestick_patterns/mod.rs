@@ -1285,7 +1285,7 @@ mod tests {
                             300.,
                             inverted,
                         );
-                        let coords = ChartMapping::new(rect, 15., 20, 46, 0., price.clone());
+                        let coords = ChartMapping::new(rect, 15., 20, 46, 0., price);
                         let output = Context::default().run_ui(RawInput::default(), |ui| {
                             IndicatorRenderer::render_study(
                                 &RenderContext::new(ui.painter(), rect),
