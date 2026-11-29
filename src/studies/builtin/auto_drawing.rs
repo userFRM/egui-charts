@@ -1,4 +1,4 @@
-//! Drawing studies anchored on the shared Zig Zag swings.
+//! Drawing studies anchored on confirmed bar pivots or shared Zig Zag reversals.
 
 use super::swings::Swings;
 use super::{ATR, ZigZag, ZigZagPivot};
@@ -38,13 +38,14 @@ fn level_slot(id: &str) -> Option<usize> {
     }
 }
 
-/// Construction to place on the latest Zig Zag pivots.
+/// Construction to place on the latest swing pivots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AutoDrawingKind {
     /// Last three pivots, with the base through the first and third and the parallel through the second.
     ParallelChannel,
-    /// Last two confirmed pivots; the current, unfinished swing is excluded.
+    /// Latest two symmetric, ATR-filtered confirmed pivots in the catalogue; reversal-based
+    /// modes exclude their current unfinished swing.
     FibonacciRetracement,
     /// Latest three confirmed pivots whose last leg takes back 23.6% to 100% of the leg before
     /// it, stepping back one pivot at a time until three qualify; the levels project the first
@@ -117,10 +118,30 @@ impl AutoDrawingKind {
 
     /// How the catalogue's study of this kind finds its swings.
     fn default_swing_size(self) -> SwingSize {
-        if self == Self::FibonacciExtension {
-            SwingSize::Bars
-        } else {
-            SwingSize::Atr
+        match self {
+            Self::FibonacciRetracement => SwingSize::AtrPivots,
+            Self::FibonacciExtension => SwingSize::Bars,
+            _ => SwingSize::Atr,
+        }
+    }
+
+    /// Saved choice indices retain their meaning for each construction.
+    fn swing_sizes(self) -> &'static [(SwingSize, &'static str)] {
+        match self {
+            Self::FibonacciRetracement => &[
+                (SwingSize::Atr, "ATR multiple"),
+                (SwingSize::Percent, "Percent"),
+                (SwingSize::AtrPivots, "ATR-filtered pivots"),
+            ],
+            Self::FibonacciExtension => &[
+                (SwingSize::Atr, "ATR multiple"),
+                (SwingSize::Percent, "Percent"),
+                (SwingSize::Bars, "Bars"),
+            ],
+            _ => &[
+                (SwingSize::Atr, "ATR multiple"),
+                (SwingSize::Percent, "Percent"),
+            ],
         }
     }
 
@@ -134,8 +155,7 @@ impl AutoDrawingKind {
     }
 }
 
-/// How the swings an automatic drawing is anchored on are found, in the order of the
-/// `swing_size` choices.
+/// How the swings an automatic drawing is anchored on are found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SwingSize {
     /// Zig Zag reversals of a multiple of the average true range, as a percentage of the close.
@@ -145,6 +165,15 @@ enum SwingSize {
     /// Highs and lows found by half the depth of bars on each side, as the pattern studies find
     /// them; offered for the extension only.
     Bars,
+    /// Symmetric confirmed pivots with opposite swings filtered by ATR; retracement only.
+    AtrPivots,
+}
+
+/// Confirmed bar pivots and the next source index, including skipped bars.
+#[derive(Clone, Debug, Default)]
+struct BarSwings {
+    swings: Swings,
+    source: usize,
 }
 
 /// The latest three consecutive alternating pivots, oldest first, whose last leg takes back
@@ -164,16 +193,17 @@ fn extension_anchors(
         })
 }
 
-/// A drawing recalculated from host bars with the same pivots as [`ZigZag`]. Swings use the
-/// fixed Zig Zag percentage unless [`with_atr`](Self::with_atr) sizes them by the average true
-/// range. The catalogue's extension finds its swings by bars instead (`swing_size` choice 2,
-/// "Bars"): a high or low beyond those of the bars within half the depth before it and not
-/// passed by those within half the depth after it, so confirmed half the depth later; of
-/// consecutive ones of a kind, the more extreme counts.
+/// A drawing recalculated from host bars. [`new`](Self::new) uses fixed-percentage Zig Zag
+/// reversals, and [`with_atr`](Self::with_atr) sizes those reversals by volatility. The
+/// catalogue's Fibonacci studies confirm a high or low by half the depth on each side: strict
+/// on the left, inclusive on the right, keeping the more extreme of consecutive same-side
+/// pivots. Retracement's "ATR-filtered pivots" choice also requires opposite pivots to pass
+/// the ATR-sized deviation, then joins the latest two accepted pivots. Extension's "Bars"
+/// choice uses those symmetric pivots without an ATR filter.
 ///
 /// Add through the normal study API or calculate directly and read [`Indicator::drawings`].
 /// No drawing is emitted until enough pivots exist. A channel includes the moving last extreme;
-/// a retracement uses the latest completed swing. An extension uses the latest three confirmed
+/// a retracement uses the latest accepted leg. An extension uses the latest three confirmed
 /// pivots whose last leg takes back 23.6% to 100% of the leg before it, steps back one pivot at a
 /// time until three qualify and draws nothing when none do; its levels project the first leg
 /// from the third pivot. A pitchfork follows the latest three pivots. Updating or replacing bars
@@ -184,7 +214,7 @@ fn extension_anchors(
 pub struct AutoDrawing {
     kind: AutoDrawingKind,
     zigzag: ZigZag,
-    /// How the swings are found: by the average true range, the fixed percentage or bars.
+    /// Reversal-based or symmetric confirmed swings, optionally sized by volatility.
     swing_size: SwingSize,
     atr_multiple: f64,
     atr_period: usize,
@@ -192,8 +222,8 @@ pub struct AutoDrawing {
     fibonacci: FibonacciConfig,
     fork_colors: [Color32; 2],
     fork_transparency: usize,
-    /// The swings found by bars, for [`SwingSize::Bars`].
-    bar_swings: Stepper<Swings>,
+    /// Symmetric pivots for Bars and ATR-filtered pivots.
+    bar_swings: Stepper<BarSwings>,
     /// Source bars whose values hold the drawn anchors.
     anchors: Vec<usize>,
     drawings: Vec<Drawing>,
@@ -203,8 +233,8 @@ pub struct AutoDrawing {
 impl AutoDrawing {
     /// Construct with a fixed Zig Zag deviation in percent and confirmation depth in bars.
     /// Parameters have the same bounds and skipped-bar policy as [`ZigZag::new`].
-    /// [`with_atr`](Self::with_atr) sizes swings by volatility instead, as the study
-    /// catalogue's automatic drawings do.
+    /// [`with_atr`](Self::with_atr) sizes these reversals by volatility instead. Catalogue
+    /// Fibonacci studies use symmetric confirmed pivots.
     pub fn new(kind: AutoDrawingKind, deviation_percent: f64, depth: usize) -> Self {
         Self {
             kind,
@@ -246,8 +276,8 @@ impl AutoDrawing {
         self
     }
 
-    /// The study the catalogue registers: swings of 3 times the 10-bar average true range and a
-    /// depth of 10, and for an extension, swings found by bars over that depth.
+    /// Catalogue defaults: depth 10, ATR multiple 3 and period 10. Fibonacci studies use
+    /// symmetric confirmed pivots, with an ATR deviation filter for retracement only.
     pub(crate) fn catalogue(kind: AutoDrawingKind) -> Self {
         let mut study = Self::new(kind, 5.0, 10).with_atr(ATR_MULTIPLE, ATR_PERIOD);
         study.swing_size = kind.default_swing_size();
@@ -317,26 +347,28 @@ impl Indicator for AutoDrawing {
     }
 
     fn desc(&self) -> &str {
-        "Drawing anchored on Zig Zag swing extremes"
+        if self.kind == AutoDrawingKind::FibonacciRetracement {
+            "Fibonacci levels on the latest confirmed swing"
+        } else {
+            "Drawing anchored on swing extremes"
+        }
     }
 
-    /// The swing size (for an extension also "Bars", which reads only the depth), ATR multiple
-    /// and period, the Zig Zag deviation and depth and, for a Fibonacci construction, its
+    /// Swing detection, including symmetric ATR-filtered pivots for retracement and Bars for
+    /// extension, ATR multiple and period, fixed reversal deviation and depth, and Fibonacci
     /// options, its number of levels and each level's visibility, ratio, label, colour and price
     /// label, or the pitchfork's background transparency.
     fn inputs(&self) -> Vec<StudyInput> {
-        let mut sizes = vec!["ATR multiple".to_owned(), "Percent".to_owned()];
-        if self.kind == AutoDrawingKind::FibonacciExtension {
-            sizes.push("Bars".to_owned());
-        }
+        let sizes = self.kind.swing_sizes();
+        let choice = |size| sizes.iter().position(|&(mode, _)| mode == size).unwrap();
         let mut inputs = vec![
             StudyInput::new(
                 "swing_size",
                 "Swing size",
-                InputValue::Choice(self.swing_size as usize),
-                InputKind::Choice(sizes),
+                InputValue::Choice(choice(self.swing_size)),
+                InputKind::Choice(sizes.iter().map(|&(_, label)| label.to_owned()).collect()),
             )
-            .with_default(InputValue::Choice(self.kind.default_swing_size() as usize)),
+            .with_default(InputValue::Choice(choice(self.kind.default_swing_size()))),
             StudyInput::new(
                 "atr_multiple",
                 "ATR multiple",
@@ -533,7 +565,7 @@ impl Indicator for AutoDrawing {
         let config = &mut self.fibonacci;
         match (id, value) {
             ("swing_size", InputValue::Choice(index)) => {
-                self.swing_size = [SwingSize::Atr, SwingSize::Percent, SwingSize::Bars][index];
+                self.swing_size = self.kind.swing_sizes()[index].0;
             }
             ("fork_transparency", InputValue::Length(transparency)) => {
                 self.fork_transparency = transparency;
@@ -609,12 +641,76 @@ impl Indicator for AutoDrawing {
         }
         self.anchors.clear();
         self.drawings.clear();
-        let recent: Vec<ZigZagPivot> = if self.swing_size == SwingSize::Bars {
+        let recent: Vec<ZigZagPivot> = if self.kind == AutoDrawingKind::FibonacciRetracement
+            && self.swing_size == SwingSize::AtrPivots
+        {
+            self.atr.update(data, from);
+            let half = (self.zigzag.depth() / 2).max(1);
+            let (atr, multiple) = (&self.atr, self.atr_multiple);
+            self.bar_swings
+                .run(data, from, &mut IndicatorValues::new(), |state, bar| {
+                    let source = state.source;
+                    state.source += 1;
+                    let swings = &mut state.swings;
+                    if ![bar.high, bar.low, bar.close]
+                        .iter()
+                        .all(|p| p.is_finite() && *p > 0.0)
+                    {
+                        swings.skip();
+                        return IndicatorValue::None;
+                    }
+                    let previous = swings.pivots.back().copied();
+                    // Keep the old endpoints until an opposite candidate passes the gate.
+                    if swings.push(bar, half, half, 3) {
+                        let candidate = swings.pivots.back().unwrap();
+                        if let Some(previous) = previous
+                            && candidate.high != previous.high
+                        {
+                            let moved = if candidate.high {
+                                candidate.price - previous.price
+                            } else {
+                                previous.price - candidate.price
+                            };
+                            let deviation = moved / previous.price;
+                            let threshold = atr
+                                .values()
+                                .value(0, source)
+                                .map_or(f64::NAN, |a| multiple * (a / bar.close));
+                            if !(moved > 0.0
+                                && deviation.is_finite()
+                                && threshold.is_finite()
+                                && threshold > 0.0
+                                && deviation >= threshold)
+                            {
+                                swings.pivots.pop_back();
+                            }
+                        }
+                        if swings.pivots.len() > 2 {
+                            swings.pivots.pop_front();
+                        }
+                    }
+                    IndicatorValue::None
+                });
+            let pivots = &self.bar_swings.state().swings.pivots;
+            if pivots.len() < 2 {
+                return;
+            }
+            pivots
+                .iter()
+                .map(|pivot| ZigZagPivot {
+                    bar_index: pivot.index,
+                    price: pivot.price,
+                    is_high: pivot.high,
+                })
+                .collect()
+        } else if self.swing_size == SwingSize::Bars {
             let half = (self.zigzag.depth() / 2).max(1);
             // shortcut: the stepper copies every pivot on each update, about 50 bytes a pivot;
             // keep a checkpoint of the newest pivot only if long histories make ticks slow.
             self.bar_swings
-                .run(data, from, &mut IndicatorValues::new(), |swings, bar| {
+                .run(data, from, &mut IndicatorValues::new(), |state, bar| {
+                    state.source += 1;
+                    let swings = &mut state.swings;
                     if bar.high.is_finite() && bar.low.is_finite() {
                         swings.push(bar, half, half, usize::MAX);
                     } else {
@@ -622,7 +718,7 @@ impl Indicator for AutoDrawing {
                     }
                     IndicatorValue::None
                 });
-            let pivots = &self.bar_swings.state().pivots;
+            let pivots = &self.bar_swings.state().swings.pivots;
             let Some(anchors) = extension_anchors(pivots.len(), |i| ZigZagPivot {
                 bar_index: pivots[i].index,
                 price: pivots[i].price,
@@ -1005,10 +1101,9 @@ mod tests {
         }
     }
 
-    /// The catalogue sizes swings by 3 times the 10-bar average true range as a percentage of
-    /// the confirming close, so 0.3% minute swings draw and daily anchors match a hand count,
-    /// calculated at once or bar by bar. Its extension finds the same swings by 5 bars on each
-    /// side, all confirmed: each last leg takes back 100% and 16 / 17 of the one before.
+    /// Confirmed retracement pivots use the confirming ATR percentage and retain the newest
+    /// accepted leg, equally through appends, live replacements, corrections and skipped bars.
+    /// Reversal-based constructions and the extension's unfiltered triples retain their anchors.
     #[test]
     fn automatic_drawings_size_swings_by_average_true_range() {
         let series = |count: usize, seconds: i64, h: f64, mid: &dyn Fn(usize) -> f64| {
@@ -1042,7 +1137,7 @@ mod tests {
                 25,
                 [
                     vec![(20, low), (40, low), (30, high)],
-                    vec![(20, low), (30, high)],
+                    vec![(30, high), (40, low)],
                     vec![(20, low), (30, high), (40, low)],
                     vec![(20, low), (30, high), (40, low)],
                 ],
@@ -1053,7 +1148,7 @@ mod tests {
                 45,
                 [
                     vec![(11, 112.0), (40, 111.0), (26, 95.0)],
-                    vec![(11, 112.0), (26, 95.0)],
+                    vec![(26, 95.0), (40, 111.0)],
                     vec![(11, 112.0), (26, 95.0), (40, 111.0)],
                     vec![(11, 112.0), (26, 95.0), (40, 111.0)],
                 ],
@@ -1074,8 +1169,245 @@ mod tests {
                 study.calculate(&bars[..split]);
                 study.update(&bars, split);
                 assert_eq!(points(study.as_ref()), expected, "{label} {name} updated");
+                if kind == AutoDrawingKind::FibonacciRetracement {
+                    study.calculate(&[]);
+                    for end in 1..=bars.len() {
+                        study.update(&bars[..end], end - 1);
+                        let mut fresh = IndicatorFactory::new().create(&name).unwrap();
+                        fresh.calculate(&bars[..end]);
+                        let anchors = |s: &dyn Indicator| {
+                            s.drawings()
+                                .iter()
+                                .flat_map(|d| &d.chart_points)
+                                .map(|p| (p.bar_idx as usize, p.price))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(
+                            anchors(study.as_ref()),
+                            anchors(fresh.as_ref()),
+                            "{label} prefix {end}"
+                        );
+                        let mut live = bars[..end].to_vec();
+                        live[end - 1].low -= 0.01;
+                        study.update(&live, end - 1);
+                        fresh.calculate(&live);
+                        assert_eq!(
+                            anchors(study.as_ref()),
+                            anchors(fresh.as_ref()),
+                            "{label} live {end}"
+                        );
+                        study.update(&bars[..end], end - 1);
+                    }
+                    assert_eq!(points(study.as_ref()), expected);
+                }
             }
         }
+        let create = |depth, period, multiple| {
+            let mut study = IndicatorFactory::new()
+                .create("Auto Fibonacci Retracement")
+                .unwrap();
+            for (id, value) in [
+                ("depth", InputValue::Length(depth)),
+                ("atr_period", InputValue::Length(period)),
+                ("atr_multiple", InputValue::Number(multiple)),
+            ] {
+                study.set_input(id, value).unwrap();
+            }
+            study
+        };
+        let points = |study: &dyn Indicator| -> Vec<(usize, f64)> {
+            study
+                .drawings()
+                .iter()
+                .flat_map(|d| &d.chart_points)
+                .map(|p| (p.bar_idx as usize, p.price))
+                .collect()
+        };
+        let fixture = |rows: &[(f64, f64, f64)]| {
+            rows.iter()
+                .enumerate()
+                .map(|(i, &(h, l, c))| {
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                        c,
+                        h,
+                        l,
+                        c,
+                        1.0,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let base = |low| {
+            fixture(&[
+                (9.0, 8.0, 8.5),
+                (10.0, 9.0, 9.5),
+                (9.0, 8.0, 8.5),
+                (9.0, low, 8.0),
+                (10.5, 8.5, 10.0),
+            ])
+        };
+        let check_stream = |study: &mut dyn Indicator, data: &[Bar], expected: &[(usize, f64)]| {
+            study.calculate(&[]);
+            assert!(study.drawings().is_empty() && study.values().is_empty());
+            for end in 1..=data.len() {
+                study.update(&data[..end], end - 1);
+                let mut fresh = study.clone_box();
+                fresh.calculate(&data[..end]);
+                assert_eq!(points(study), points(fresh.as_ref()), "append {end}");
+                for i in 0..end {
+                    assert_eq!(
+                        study.values().value(0, i),
+                        points(study).iter().find(|p| p.0 == i).map(|p| p.1),
+                        "anchor value {i} at prefix {end}"
+                    );
+                }
+                let mut live = data[..end].to_vec();
+                live[end - 1].high += 0.125;
+                live[end - 1].low -= 0.125;
+                study.update(&live, end - 1);
+                fresh.calculate(&live);
+                assert_eq!(points(study), points(fresh.as_ref()), "live {end}");
+                study.update(&data[..end], end - 1);
+            }
+            assert_eq!(points(study), expected);
+            let mut corrected = data.to_vec();
+            if let Some(bar) = corrected.get_mut(1) {
+                bar.high += 0.25;
+            }
+            study.update(&corrected, 1);
+            let mut fresh = study.clone_box();
+            fresh.calculate(&corrected);
+            assert_eq!(
+                points(study),
+                points(fresh.as_ref()),
+                "historical correction"
+            );
+            study.update(
+                &data[..data.len().saturating_sub(2)],
+                data.len().saturating_sub(2),
+            );
+            fresh.calculate(&data[..data.len().saturating_sub(2)]);
+            assert_eq!(points(study), points(fresh.as_ref()), "truncate");
+            study.calculate(&[]);
+            study.update(data, 0);
+            assert_eq!(points(study), expected, "reuse");
+        };
+        // Confirming ATR(1) is 2.5 and close is 10: from high 10 the gate is exactly 2.5.
+        for (low, accepted) in [(7.75, false), (7.5, true), (7.25, true)] {
+            for depth in [1, 2, 3] {
+                let data = base(low);
+                let expected = if accepted {
+                    vec![(1, 10.0), (3, low)]
+                } else {
+                    vec![]
+                };
+                check_stream(create(depth, 1, 1.0).as_mut(), &data, &expected);
+            }
+        }
+        // A rejected opposite pivot cannot evict the old leg or prevent same-side replacement.
+        let mut replacement = base(7.75);
+        let more = fixture(&[
+            (9.5, 8.5, 9.0),
+            (10.0, 9.0, 9.5),
+            (9.5, 8.5, 9.0),
+            (10.5, 9.5, 10.0),
+            (10.0, 9.0, 9.5),
+            (12.0, 9.25, 11.0),
+        ]);
+        for (i, mut bar) in more.into_iter().enumerate() {
+            bar.time = chrono::DateTime::from_timestamp((i + 5) as i64 * 60, 0).unwrap();
+            replacement.push(bar);
+        }
+        for (end, expected) in [
+            (6, vec![]),
+            (8, vec![]),
+            (9, vec![(4, 10.5), (7, 8.5)]),
+            (10, vec![(7, 8.5), (8, 10.5)]),
+            (11, vec![(7, 8.5), (8, 10.5)]),
+        ] {
+            let mut study = create(2, 1, 1.0);
+            check_stream(study.as_mut(), &replacement[..end], &expected);
+            if end == 11 {
+                assert_eq!(study.values().value(0, 4), None);
+            }
+        }
+        for (depth, period, multiple) in [
+            (usize::MAX, 1, 1.0),
+            (2, 10, 1.0),
+            (2, 1, 0.0),
+            (2, 1, f64::MAX),
+        ] {
+            check_stream(create(depth, period, multiple).as_mut(), &base(7.5), &[]);
+        }
+        let mut tied = base(7.5);
+        tied[2].high = 10.0;
+        check_stream(create(2, 1, 1.0).as_mut(), &tied, &[(1, 10.0), (3, 7.5)]);
+        for invalid in 0..6 {
+            let mut data = base(7.5);
+            let mut missing = data[3].clone();
+            missing.time += chrono::TimeDelta::seconds(30);
+            match invalid {
+                0 => missing = Bar::whitespace(missing.time),
+                1 => missing.high = f64::NAN,
+                2 => missing.low = f64::INFINITY,
+                3 => missing.close = f64::NEG_INFINITY,
+                4 => missing.high = 0.0,
+                _ => missing.close = 0.0,
+            }
+            data.insert(4, missing);
+            // ATR independently admits a zero close: the next true range is 10.5, so no leg.
+            let expected = if invalid == 5 {
+                vec![]
+            } else {
+                vec![(1, 10.0), (3, 7.5)]
+            };
+            check_stream(create(2, 1, 1.0).as_mut(), &data, &expected);
+        }
+        let mut unused = base(7.5);
+        unused[4].open = f64::NAN;
+        unused[4].volume = f64::INFINITY;
+        check_stream(create(2, 1, 1.0).as_mut(), &unused, &[(1, 10.0), (3, 7.5)]);
+        let gap = fixture(&[
+            (10.0, 9.0, 9.5),
+            (8.0, 7.0, 7.5),
+            (9.0, 8.0, 8.5),
+            (6.0, 5.0, 5.5),
+            (6.5, 4.5, 6.0),
+            (6.0, 5.5, 5.75),
+            (6.25, 5.75, 6.0),
+            (6.0, 5.5, 5.75),
+        ]);
+        let reflected = gap
+            .iter()
+            .map(|bar| {
+                Bar::new(
+                    bar.time,
+                    20.0 - bar.open,
+                    20.0 - bar.low,
+                    20.0 - bar.high,
+                    20.0 - bar.close,
+                    bar.volume,
+                )
+            })
+            .collect::<Vec<_>>();
+        for data in [&gap, &reflected] {
+            check_stream(create(2, 1, 1.0).as_mut(), data, &[]);
+        }
+        let mut study = create(2, 1, 1.0);
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|i| i.id == "swing_size")
+                .map(|i| (&i.value, &i.default)),
+            Some((&InputValue::Choice(2), &InputValue::Choice(2)))
+        );
+        study.calculate(&base(7.5));
+        study
+            .set_input("atr_multiple", InputValue::Number(2.0))
+            .unwrap();
+        assert!(study.drawings().is_empty() && study.values().is_empty());
     }
 
     /// A configured automatic line is painted and selectable through the ordinary study path.
@@ -1534,6 +1866,86 @@ mod tests {
                 Length(22)
             );
 
+            let minute = (0..50)
+                .map(|i| {
+                    let t = if i % 20 < 10 { i % 20 } else { 20 - i % 20 };
+                    let c = 100.0 + t as f64 / 32.0;
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                        c,
+                        c + 1.0 / 64.0,
+                        c - 1.0 / 64.0,
+                        c,
+                        1.0,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let (low, high) = (99.984375, 100.328125);
+            for (mode, deviation, expected_mode) in [
+                (Some(0), false, 0),
+                (Some(1), false, 1),
+                (None, true, 1),
+                (
+                    None,
+                    false,
+                    if name == "Auto Fibonacci Retracement" {
+                        0
+                    } else {
+                        2
+                    },
+                ),
+                (Some(2), false, 2),
+            ] {
+                let mut save = if mode == Some(2) {
+                    new_save.clone()
+                } else {
+                    omitted_with_name(&omitted, name)
+                };
+                save.inputs.retain(|(id, _)| id != "swing_size");
+                if let Some(mode) = mode {
+                    save.inputs.push(("swing_size".into(), Choice(mode)));
+                }
+                if deviation {
+                    save.inputs.push(("deviation_percent".into(), Number(5.0)));
+                }
+                let mut restored = save.create().unwrap();
+                restored.calculate(&minute);
+                assert_eq!(
+                    restored
+                        .inputs()
+                        .iter()
+                        .find(|i| i.id == "swing_size")
+                        .unwrap()
+                        .value,
+                    Choice(expected_mode)
+                );
+                let anchors = |study: &dyn Indicator| {
+                    study
+                        .drawings()
+                        .iter()
+                        .flat_map(|d| &d.chart_points)
+                        .map(|p| (p.bar_idx as usize, p.price))
+                        .collect::<Vec<_>>()
+                };
+                let expected = match (name, expected_mode) {
+                    (_, 1) => vec![],
+                    ("Auto Fibonacci Retracement", 0) => vec![(20, low), (30, high)],
+                    ("Auto Fibonacci Retracement", _) => vec![(30, high), (40, low)],
+                    (_, 0) => vec![(10, high), (20, low), (30, high)],
+                    _ => vec![(20, low), (30, high), (40, low)],
+                };
+                assert_eq!(
+                    anchors(restored.as_ref()),
+                    expected,
+                    "{name} mode {mode:?}, deviation {deviation}"
+                );
+                let mut again = StudyTemplate::from_study(restored.as_ref())
+                    .create()
+                    .unwrap();
+                again.calculate(&minute);
+                assert_eq!(anchors(again.as_ref()), expected);
+            }
+
             let mut chart = Chart::new(BarData::from_bars(bars()));
             let id = chart.add_indicator(omitted_with_name(&omitted, name).create().unwrap());
             let pane = chart.add_pane();
@@ -1576,9 +1988,29 @@ mod tests {
             }
             let mut host = IndicatorFactory::new();
             host.register(name, move || {
-                Box::new(CustomIndicator::new(name, |bars: &[Bar]| {
-                    vec![IndicatorValue::Single(1.0); bars.len()]
-                }))
+                Box::new(
+                    CustomIndicator::new(name, |bars: &[Bar]| {
+                        vec![IndicatorValue::Single(1.0); bars.len()]
+                    })
+                    .with_inputs(
+                        vec![
+                            StudyInput::new(
+                                "fib_level_count",
+                                "Custom count",
+                                Length(4),
+                                InputKind::Length(0, 24),
+                            ),
+                            StudyInput::new(
+                                "swing_size",
+                                "Custom mode",
+                                Choice(1),
+                                InputKind::Choice(vec!["A".into(), "B".into()]),
+                            ),
+                        ],
+                        |bars, _, _, _| vec![IndicatorValue::Single(1.0); bars.len()],
+                    )
+                    .unwrap(),
+                )
             });
             let save = StudyTemplate::from_study(host.create(name).unwrap().as_ref());
             assert_eq!(
