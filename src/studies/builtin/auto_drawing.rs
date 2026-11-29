@@ -1982,26 +1982,28 @@ mod tests {
             let mut set = StudyTemplateSet::default();
             set.studies.push(omitted_with_name(&omitted, name));
             set.panes.push(vec![0]);
-            destination.apply_study_template_set(&set).unwrap();
+            let installed = destination.apply_study_template_set(&set).unwrap()[0];
             assert!(
                 destination
                     .load_drawings(&stored.to_string())
                     .unwrap()
                     .is_empty()
             );
-            assert_ne!(
+            assert_eq!(
                 destination.drawing_pane(drawing),
-                Some(destination.main_series_pane())
+                destination.series_pane(installed)
             );
             #[cfg(feature = "ui")]
             {
                 let snapshot = destination.snapshot().unwrap();
                 let mut layout = Chart::new(BarData::from_bars(bars()));
                 assert!(layout.restore(&snapshot).unwrap().is_empty());
-                assert_ne!(
-                    layout.drawing_pane(drawing),
-                    Some(layout.main_series_pane())
-                );
+                let restored = layout
+                    .indicators()
+                    .find(|(_, study)| study.name() == name)
+                    .unwrap()
+                    .0;
+                assert_eq!(layout.drawing_pane(drawing), layout.series_pane(restored));
             }
             let mut host = IndicatorFactory::new();
             host.register(name, move || {
