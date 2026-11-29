@@ -189,8 +189,8 @@ impl Reference {
             "The registry has no study a script can call.".to_owned()
         } else {
             "Studies a script can never call are left out: those that calculate on their own or \
-             have no line, and those that need histories or order flow a script cannot supply \
-             whatever inputs a call gives."
+             have no line, and those that need order flow a script cannot supply whatever inputs \
+             a call gives."
                 .to_owned()
         });
         for study in studies {
