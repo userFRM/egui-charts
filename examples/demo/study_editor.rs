@@ -1142,6 +1142,19 @@ mod tests {
         let closes: Vec<_> = (app.market_history().iter()).map(|bar| bar.close).collect();
         assert!(last.is_some_and(|last| closes.contains(&last)), "{last:?}");
 
+        // A called study requests its histories from the chart, so it equals the chart's own.
+        let week = "plot(\"1W\", study(\"Performance\", output = \"1W\"));";
+        app.sample_study.editor.open_document("Week", week);
+        click(&mut app, &ctx, "Apply");
+        let performance = IndicatorFactory::new().create("Performance").unwrap();
+        let performance = app.chart.add_indicator(performance);
+        calculated(&mut app, &ctx);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let native = values(&app.chart, performance);
+        assert_eq!(values(&app.chart, study_id(&app.chart, "Week")), native);
+        assert!(native.last().copied().flatten().is_some(), "{native:?}");
+
         // A study call gives the values of the built-in study on the chart's bars.
         let bars = minute_bars((0..40).map(|i| 100.0 + (i % 7) as f64 - (i % 3) as f64));
         *app.chart = egui_charts::Chart::new(BarData::from_bars(bars.clone()));
