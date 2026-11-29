@@ -555,6 +555,16 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
+    /// The message condition `condition` carries at source bar `bar`, which the study wrote when
+    /// it calculated that bar, such as a text naming the values that made the condition hold. An
+    /// alert that `services::AlertEvaluator` evaluates on the condition delivers it in place of an
+    /// empty alert message, and its `{{alert_message}}` placeholder reads it. `None` for an unknown
+    /// condition or bar and where the condition carries none, the default. Like
+    /// [`alert_condition`](Self::alert_condition), it ignores plot displacement.
+    fn alert_message(&self, _condition: usize, _bar: usize) -> Option<&str> {
+        None
+    }
+
     /// Current applied presentation, initialized from the study's own defaults.
     fn settings(&self) -> super::StudySettings {
         super::settings::declared_settings(self)

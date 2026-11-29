@@ -286,6 +286,9 @@ struct Observation {
     /// What the message of the first condition's interval reads on this bar. An update of another
     /// interval, which may fire the alert, cannot read it.
     values: Vec<(AlertSource, Option<f64>)>,
+    /// The message the first rule of this interval whose source carries one gives on this bar,
+    /// see `Indicator::alert_message`; like `values`, only on the first condition's interval.
+    text: Option<String>,
     /// The bar before this one as it ended, or as last observed when the update held only this
     /// one, for a shorter bar that closes with it. Only a longer interval of an alert evaluated at
     /// bar close keeps it.
@@ -466,7 +469,8 @@ impl AlertEngine {
     /// price and volume come from `bars`, and a [`TPOLevel`](AlertSource::TPOLevel) is the price
     /// it keeps. `exchange` is the exchange of `symbol` for the
     /// `{{exchange}}` placeholder, as [`Alert::expand_message`] takes it. Call it each frame with
-    /// the bars of every live chart, but not with a chart in replay.
+    /// the bars of every live chart, but not with a chart in replay. Messages that study conditions
+    /// carry reach only alerts the `AlertEvaluator` evaluates.
     pub fn update(
         &self,
         symbol: &str,
@@ -483,12 +487,14 @@ impl AlertEngine {
             &[(&BarClock::new(timeframe), bars)],
             now,
             |_, source, at| value(source, at),
+            |_, _, _| None,
         );
     }
 
     /// Updates one interval of an alert with its retained source definitions. Other alerts may
     /// refer to different study instances with the same chart-local identifiers. `exchange` is
-    /// the exchange of `symbol`, as [`AlertEngine::update`] takes it.
+    /// the exchange of `symbol`, as [`AlertEngine::update`] takes it. Messages that study
+    /// conditions carry reach only alerts the `AlertEvaluator` evaluates.
     pub fn update_alert(
         &self,
         id: &AlertId,
@@ -506,10 +512,13 @@ impl AlertEngine {
             &[(&BarClock::new(timeframe), bars)],
             now,
             |_, source, at| value(source, at),
+            |_, _, _| None,
         );
     }
 
     /// Updates the active alerts of `symbol`, or only `id`, with one set of interval inputs.
+    /// `text` gives the message a study condition source carries at a bar, see
+    /// `Indicator::alert_message`.
     pub(super) fn update_matching(
         &self,
         id: Option<&AlertId>,
@@ -518,6 +527,7 @@ impl AlertEngine {
         inputs: &[(&BarClock, &[Bar])],
         now: DateTime<Utc>,
         value: impl Fn(Timeframe, &AlertSource, usize) -> Option<f64>,
+        text: impl Fn(Timeframe, &AlertSource, usize) -> Option<String>,
     ) {
         let mut fired = Vec::new();
         let mut state = self.lock();
@@ -584,6 +594,7 @@ impl AlertEngine {
                     bars,
                     now,
                     &|source, at| value(timeframe, source, at),
+                    &|source, at| text(timeframe, source, at),
                 ) {
                     ready = false;
                 }
@@ -1349,6 +1360,7 @@ fn observe(
     bars: &[Bar],
     now: DateTime<Utc>,
     value: &impl Fn(&AlertSource, usize) -> Option<f64>,
+    text: &impl Fn(&AlertSource, usize) -> Option<String>,
 ) -> bool {
     let Some(timeframe) = clock.timeframe() else {
         return false;
@@ -1445,12 +1457,14 @@ fn observe(
         let (holds, still_holds) = (held(traded), held(None));
         // Only the message knows the sources it names, so this expansion collects them.
         let values = std::cell::RefCell::new(Vec::new());
+        let mut message = None;
         if holds && timeframe == alert.timeframe.unwrap_or_default() {
             alert.expand_message(symbol, exchange, timeframe, &bars[at], now, |src| {
                 let found = source(src, at);
                 values.borrow_mut().push((src.clone(), found));
                 found
             });
+            message = rules.iter().find_map(|(src, _)| text(src, at));
         }
         Observation {
             available: true,
@@ -1463,6 +1477,7 @@ fn observe(
             bar: bars[at].clone(),
             next: bars.get(at + 1).map(|bar| bar.time),
             values: values.into_inner(),
+            text: message,
             earlier,
             traded,
         }
@@ -1641,13 +1656,27 @@ fn evaluate(
         .zip(&intervals)
         .find(|(_, interval)| **interval == first)?;
     let message = |alert: &Alert| {
-        alert.expand_message(symbol, exchange, first, &primary.bar, now, |source| {
+        let value = |source: &AlertSource| {
             primary
                 .values
                 .iter()
                 .find(|(kept, _)| kept == source)
                 .and_then(|(_, value)| *value)
-        })
+        };
+        match &primary.text {
+            // A study condition's message stands in for an empty one, as a strategy's does.
+            Some(text) if alert.message.is_empty() => text.clone(),
+            Some(text) => alert.expand_message_with(
+                symbol,
+                exchange,
+                first,
+                &primary.bar,
+                now,
+                value,
+                &[("alert_message", text.clone())],
+            ),
+            None => alert.expand_message(symbol, exchange, first, &primary.bar, now, value),
+        }
     };
     let Some(progress) = position else {
         return Some((bar.clone(), vec![message(alert)], silent));
@@ -4296,6 +4325,7 @@ mod tests {
                 &[(&five, slow), (&one, fast)],
                 time(now),
                 |_, _, _| None,
+                |_, _, _| None,
             );
             host.fired()
         };
@@ -4359,6 +4389,7 @@ mod tests {
                             None,
                             &[(&five, slow), (&one, fast)],
                             time(now),
+                            |_, _, _| None,
                             |_, _, _| None,
                         );
                     } else {
@@ -4426,6 +4457,7 @@ mod tests {
                 &[(&five, &slow[..]), (&one, &fast[..])],
                 time(now),
                 |_, _, _| None,
+                |_, _, _| None,
             );
             fired.extend(host.fired());
         }
@@ -4486,6 +4518,7 @@ mod tests {
                 &[(&one, &fast[..count]), (&five, &slow[..])],
                 fast[count - 1].time + chrono::TimeDelta::seconds(30),
                 |_, _, _| None,
+                |_, _, _| None,
             );
             fired.extend(host.fired());
         }
@@ -4530,6 +4563,7 @@ mod tests {
                 &[(&one, &fast[..]), (&five, &slow[..])],
                 time(now),
                 |_, _, _| None,
+                |_, _, _| None,
             );
             fired.extend(host.fired());
         }
@@ -4568,6 +4602,7 @@ mod tests {
             ],
             at("2024-03-12T09:07:00Z"),
             |_, _, _| None,
+            |_, _, _| None,
         );
         assert_eq!(host.fired(), [100.0], "the bar of 2024-03-12 covers 09:05");
     }
@@ -4601,6 +4636,7 @@ mod tests {
                 &[(&five, &slow[..]), (&one, &fast[..])],
                 time(now),
                 |_, _, _| Some(study),
+                |_, _, _| None,
             );
         }
         let fired: Vec<_> = host

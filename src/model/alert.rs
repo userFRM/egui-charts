@@ -553,7 +553,8 @@ impl Alert {
     /// `{{market_position_size}}`, `{{prev_market_position}}`, `{{prev_market_position_size}}`,
     /// `{{comment}}` (the order id for an order without a comment) and `{{alert_message}}`, and
     /// writes its price without binary rounding digits, as `AlertEngine::strategy_fills`
-    /// describes.
+    /// describes. An alert on a study condition that carries a message, see
+    /// `Indicator::alert_message`, also fills `{{alert_message}}` with it.
     /// A placeholder the alert does not know stays as written.
     ///
     /// ```
