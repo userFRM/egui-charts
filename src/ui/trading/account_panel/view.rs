@@ -76,8 +76,10 @@ impl Trading {
                         .inner_margin(egui::Margin::symmetric(10, 4));
                     tab.show(ui, |ui| {
                         ui.add(icons::CANDLESTICK.as_image_tinted(vec2(20.0, 20.0), theme.ui.text));
-                        let (label, radius) =
-                            (l10n::text(ui.ctx(), "Trade"), ui.active_theme().radius.sm);
+                        let read_only = self.capabilities().read_only;
+                        let label =
+                            l10n::text(ui.ctx(), if read_only { "Read-only" } else { "Trade" });
+                        let radius = ui.active_theme().radius.sm;
                         let trade = || {
                             egui::Button::new(label.clone())
                                 .min_size(vec2(63.0, 25.0))
@@ -117,7 +119,7 @@ impl Trading {
                             };
                         }
                         if ui
-                            .add(trade())
+                            .add_enabled(!read_only, trade())
                             .on_hover_text(l10n::text(ui.ctx(), "Open the order ticket"))
                             .clicked()
                         {
@@ -530,7 +532,7 @@ impl Trading {
                     cells: order_cells(order, false),
                     symbol: Some(order.request.symbol.clone()),
                     edit: capabilities.modify.then(|| RowAction::Order(order.clone())),
-                    close: Some(RowAction::Order(order.clone())),
+                    close: (!capabilities.read_only).then(|| RowAction::Order(order.clone())),
                 })
                 .collect(),
             Tab::History => self

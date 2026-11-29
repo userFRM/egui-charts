@@ -538,7 +538,7 @@ mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
-    use crate::model::OrderSide;
+    use crate::model::{Account, Capabilities, OrderSide};
     use crate::ui::trading::tests::Recorder;
     use crate::ui_kit::notifications::Toasts;
 
@@ -720,6 +720,138 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
                 clip.expand(0.5).contains_rect(bounds),
                 "{expected}: {bounds:?} outside {clip:?}"
             );
+        }
+    }
+
+    fn working_order_account(capabilities: Capabilities) -> (Trading, Arc<Recorder>) {
+        let mut order = Order::new(
+            OrderId::new("working"),
+            OrderRequest::new("SYM", OrderSide::Buy, 4.0, OrderType::Limit(100.0)),
+            OrderStatus::Working,
+        );
+        order.filled = 1.0;
+        let broker = Arc::new(Recorder {
+            state: vec![
+                AccountEvent::Account(Account::new("USD", 1000.0, capabilities)),
+                AccountEvent::Order(order),
+                AccountEvent::Position(Position::new("SYM", 1.0, 100.0)),
+            ],
+            ..Default::default()
+        });
+        let mut trading = Trading::default();
+        trading.set_service(broker.clone());
+        trading.poll(&egui::Context::default(), &mut Toasts::new());
+        (trading, broker)
+    }
+
+    #[test]
+    fn read_only_account_shows_working_rows_and_still_requests_history() {
+        let (trading, broker) = working_order_account(Capabilities {
+            read_only: true,
+            limit: true,
+            modify: true,
+            close: true,
+            ..Default::default()
+        });
+        assert!(trading.is_connected());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 400.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, trading| {
+                    trading.show_account_panel(ui, "SYM");
+                },
+                trading,
+            );
+        h.run();
+        h.get_by_label("Read-only");
+        h.get_by_label("Positions 1");
+        assert!(h.query_by_label("Close position").is_none());
+        h.get_by_label("Orders 1").click();
+        h.run();
+        assert!(
+            h.output()
+                .shapes
+                .iter()
+                .any(|s| { matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "SYM") }),
+            "the working order is still on screen"
+        );
+        for action in ["Cancel order", "Modify order"] {
+            assert!(h.query_by_label(action).is_none(), "{action}");
+        }
+        h.get_by_label("Order History").click();
+        h.run();
+        assert!(
+            broker
+                .histories
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, _)| r.kind == HistoryKind::Orders)
+        );
+    }
+
+    #[test]
+    fn read_only_account_rechecks_an_open_cancel_confirmation() {
+        for withdraw in [false, true] {
+            // No new order types: cancelling a working order is still allowed by default.
+            let (mut trading, broker) = working_order_account(Capabilities::default());
+            trading.account_panel.tab = Tab::Orders;
+            {
+                let mut panel = Harness::builder()
+                    .with_size(egui::vec2(1000.0, 400.0))
+                    .with_context_setup(egui_extras::install_image_loaders)
+                    .build_ui(|ui| {
+                        trading.show_account_panel(ui, "SYM");
+                    });
+                panel.run();
+                panel.get_by_label("Cancel order").click();
+                panel.run();
+            }
+            let mut chart = crate::Chart::new(crate::model::BarData::new());
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1000.0, 700.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(
+                    move |ui, trading| {
+                        trading.poll(ui.ctx(), &mut Toasts::new());
+                        chart.show(ui);
+                        trading.show(ui, &mut chart);
+                    },
+                    trading,
+                );
+            h.run();
+            h.get_by_label("Discard");
+            assert!(broker.cancelled.lock().unwrap().is_empty());
+            if withdraw {
+                let ctx = h.ctx.clone();
+                h.state_mut().apply(
+                    &ctx,
+                    AccountEvent::Account(Account::new(
+                        "USD",
+                        1000.0,
+                        Capabilities {
+                            read_only: true,
+                            ..Default::default()
+                        },
+                    )),
+                    &mut Toasts::new(),
+                );
+                h.run();
+            }
+            h.get_by_role_and_label(egui::Role::Button, "Cancel order")
+                .click();
+            h.run();
+            assert!(h.query_by_label("Discard").is_none());
+            let cancelled = broker.cancelled.lock().unwrap();
+            if withdraw {
+                assert!(
+                    cancelled.is_empty(),
+                    "a stale confirmation reached the broker"
+                );
+            } else {
+                assert_eq!(cancelled.as_slice(), &[OrderId::new("working")]);
+            }
         }
     }
 

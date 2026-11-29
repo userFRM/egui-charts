@@ -580,6 +580,9 @@ pub struct Chart {
     pub(crate) trading_outlined: Vec<usize>,
     #[cfg(feature = "ui")]
     pub(crate) trading_bid_ask: bool,
+    /// Suppress Buy/Sell quote boxes for the next frame without changing the user's settings.
+    #[cfg(feature = "ui")]
+    pub(crate) trading_read_only: bool,
     /// The order quantity the legend shows under the quote buttons' spread, set by trading for
     /// the next frame only, so the box goes when trading stops drawing.
     #[cfg(feature = "ui")]

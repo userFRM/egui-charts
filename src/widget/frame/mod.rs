@@ -3924,8 +3924,12 @@ impl Chart {
                 });
                 #[cfg(not(feature = "ui"))]
                 let last_price = None;
+                let show_quote_boxes = self.config.show_quote_boxes;
+                #[cfg(feature = "ui")]
+                let show_quote_boxes =
+                    !std::mem::take(&mut self.trading_read_only) && show_quote_boxes;
                 self.quote_buttons = self.main_series_visible
-                    && self.config.show_quote_boxes
+                    && show_quote_boxes
                     && rendering::quote_prices(self.quote.as_ref(), last_price).is_some();
                 let mut legend = super::Legend::new(&self.symbol, &timeframe, &bar);
                 let statuses: Vec<_> = self
@@ -3954,14 +3958,10 @@ impl Chart {
                 legend.show_logo = self.config.show_legend_badge;
                 legend.statuses = &statuses;
                 legend.quote = self.quote.as_ref().filter(|_| {
-                    self.main_series_visible
-                        && self.config.show_quote_boxes
-                        && !self.config.quote_panel
+                    self.main_series_visible && show_quote_boxes && !self.config.quote_panel
                 });
                 legend.last_price = last_price.filter(|_| {
-                    self.main_series_visible
-                        && self.config.show_quote_boxes
-                        && !self.config.quote_panel
+                    self.main_series_visible && show_quote_boxes && !self.config.quote_panel
                 });
                 legend.show_title = self.main_series_present && self.config.show_symbol_labels;
                 legend.show_market_status = self.config.show_market_status;
@@ -4038,7 +4038,7 @@ impl Chart {
                         );
                         let panel = (self.config.quote_panel
                             && self.main_series_visible
-                            && self.config.show_quote_boxes)
+                            && show_quote_boxes)
                             .then(|| rendering::quote_prices(self.quote.as_ref(), last_price))
                             .flatten()
                             .map(|prices| {

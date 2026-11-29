@@ -124,6 +124,11 @@ pub trait Broker: MaybeSend + 'static {
     /// [`history`](Self::history) only while the broker is live, and once it is live again it asks
     /// again for those that were on their way when it stopped being live, or that failed meanwhile
     /// or with a [recoverable](FeedError::is_recoverable) error.
+    ///
+    /// To keep a live account visible without allowing trades, push an account with
+    /// [`Capabilities::read_only`](crate::model::Capabilities::read_only) set. Its orders,
+    /// positions and history remain available. The terminal sends no order, change or
+    /// cancellation, even if the user opened its confirmation before the account became read-only.
     fn connect(&self, events: Events<AccountEvent>);
 
     /// Sends `order` to the broker. The terminal calls this only after the user confirmed the
