@@ -215,9 +215,31 @@ pub trait Resume: Send + Sync {
     fn draws_on_other_bars(&self) -> bool {
         true
     }
+
+    /// Histories this calculation needs besides those of
+    /// [`with_data_requests`](CustomIndicator::with_data_requests), which [`CustomIndicator`]
+    /// adds to [`Indicator::data_requests`], each once. They may change with each
+    /// [`resume`](Self::resume) call; the chart supplies them in [`ResumeRun::histories`] from a
+    /// later call on. None by default.
+    fn data_requests(&self) -> Vec<super::StudyDataRequest> {
+        Vec::new()
+    }
+
+    /// The oldest time this calculation reads of `request`, one of its
+    /// [`data_requests`](Self::data_requests), which [`CustomIndicator`] gives as
+    /// [`Indicator::data_start`]. `None`, the default, counts as the chart's first bar.
+    fn data_start(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let _ = request;
+        None
+    }
 }
 
-/// What a [`Resume::resume`] call works on.
+/// What a [`Resume::resume`] call works on. A study run inside another, such as one a
+/// [`ConfiguredStudy`](super::ConfiguredStudy) calculates on another symbol or interval, sees the
+/// context of the bars it runs on.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct ResumeRun<'a> {
@@ -231,6 +253,18 @@ pub struct ResumeRun<'a> {
     pub source: Option<&'a [f64]>,
     /// The histories the study requested, in request order.
     pub histories: &'a [super::StudyData<'a>],
+    /// The chart's interval, as [`Indicator::set_timeframe`] last gave it; `None` until the
+    /// chart gives one.
+    pub timeframe: Option<crate::model::Timeframe>,
+    /// The chart symbol's instrument, as [`Indicator::set_instrument`] last gave it.
+    pub instrument: Option<&'a crate::model::Instrument>,
+    /// The chart's symbol, as [`Indicator::set_chart_symbol`] last gave it; empty until then.
+    pub symbol: &'a str,
+    /// The chart's time-scale events, as [`Indicator::set_time_scale_events`] last gave them.
+    pub events: &'a [crate::model::TimeScaleEvent],
+    /// The boundaries of the chart's bars, as [`Indicator::set_bar_clock`] last gave them;
+    /// `None` until then.
+    pub clock: Option<&'a crate::model::BarClock>,
 }
 
 /// How far a study's calculation has come, for the chart and its legend.
@@ -257,6 +291,11 @@ trait ResumeBox: Send + Sync {
     fn markers_box(&self) -> &[super::IndicatorMarker];
     fn draws_only_plots_box(&self) -> bool;
     fn draws_on_other_bars_box(&self) -> bool;
+    fn data_requests_box(&self) -> Vec<super::StudyDataRequest>;
+    fn data_start_box(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>>;
     fn clone_box(&self) -> Box<dyn ResumeBox>;
 }
 
@@ -290,6 +329,15 @@ impl<R: Resume + Clone + 'static> ResumeBox for R {
     }
     fn draws_on_other_bars_box(&self) -> bool {
         self.draws_on_other_bars()
+    }
+    fn data_requests_box(&self) -> Vec<super::StudyDataRequest> {
+        self.data_requests()
+    }
+    fn data_start_box(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.data_start(request)
     }
     fn clone_box(&self) -> Box<dyn ResumeBox> {
         Box::new(self.clone())
@@ -329,6 +377,13 @@ pub struct CustomIndicator {
     plot_color: Option<PlotColorFn>,
     resume: Option<Box<dyn ResumeBox>>,
     calculation: Option<Calculation>,
+    /// The chart's interval, instrument, symbol, time-scale events and bar clock, as the chart
+    /// last set them, which each [`ResumeRun`] passes on.
+    chart_timeframe: Option<crate::model::Timeframe>,
+    chart_instrument: Option<crate::model::Instrument>,
+    chart_symbol: String,
+    chart_events: Vec<crate::model::TimeScaleEvent>,
+    chart_clock: Option<crate::model::BarClock>,
 }
 
 impl std::fmt::Debug for CustomIndicator {
@@ -374,6 +429,11 @@ impl CustomIndicator {
             plot_color: None,
             resume: None,
             calculation: None,
+            chart_timeframe: None,
+            chart_instrument: None,
+            chart_symbol: String::new(),
+            chart_events: Vec::new(),
+            chart_clock: None,
         }
     }
 
@@ -626,6 +686,11 @@ impl CustomIndicator {
             inputs: &self.inputs,
             source,
             histories,
+            timeframe: self.chart_timeframe,
+            instrument: self.chart_instrument.as_ref(),
+            symbol: &self.chart_symbol,
+            events: &self.chart_events,
+            clock: self.chart_clock.as_ref(),
         };
         self.calculation = Some(resume.resume_box(run, &mut self.values));
         true
@@ -789,9 +854,61 @@ impl Indicator for CustomIndicator {
     }
 
     fn data_requests(&self) -> Vec<super::StudyDataRequest> {
-        self.data_requests
-            .as_ref()
-            .map_or_else(Vec::new, |requests| requests(&self.inputs))
+        let mut requests =
+            (self.data_requests.as_ref()).map_or_else(Vec::new, |requests| requests(&self.inputs));
+        let resumed =
+            (self.resume.as_ref()).map_or_else(Vec::new, |resume| resume.data_requests_box());
+        for request in resumed {
+            if !requests.contains(&request) {
+                requests.push(request);
+            }
+        }
+        requests
+    }
+
+    fn data_start(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.resume.as_ref()?.data_start_box(request)
+    }
+
+    fn set_timeframe(&mut self, timeframe: crate::model::Timeframe) {
+        self.chart_timeframe = Some(timeframe);
+    }
+
+    /// A resumed calculation reads the chart's instrument, symbol, events and bar clock, so a
+    /// change of one recalculates it.
+    fn set_instrument(&mut self, instrument: Option<&crate::model::Instrument>) -> bool {
+        if self.chart_instrument.as_ref() == instrument {
+            return false;
+        }
+        self.chart_instrument = instrument.cloned();
+        self.resume.is_some()
+    }
+
+    fn set_chart_symbol(&mut self, symbol: &str) -> bool {
+        if self.chart_symbol == symbol {
+            return false;
+        }
+        symbol.clone_into(&mut self.chart_symbol);
+        self.resume.is_some()
+    }
+
+    fn set_time_scale_events(&mut self, events: &[crate::model::TimeScaleEvent]) -> bool {
+        if self.chart_events == events {
+            return false;
+        }
+        self.chart_events = events.to_vec();
+        self.resume.is_some()
+    }
+
+    fn set_bar_clock(&mut self, clock: &crate::model::BarClock) -> bool {
+        if self.chart_clock.as_ref() == Some(clock) {
+            return false;
+        }
+        self.chart_clock = Some(clock.clone());
+        self.resume.is_some()
     }
 
     fn offers_wait_for_close(&self) -> bool {
