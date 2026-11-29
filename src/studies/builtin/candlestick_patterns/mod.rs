@@ -1181,10 +1181,212 @@ mod tests {
         assert_eq!(study.plot_text(2, last), None);
     }
 
+    /// With Consecutive candles only on, a bar without finite prices inside a formation prevents
+    /// its mark, label, alert and Background, while adjacent candles still form it; off, as for
+    /// new studies and saves made before the choice, the bar is skipped. Each row holds over a
+    /// full calculation, an appended bar, live and historical corrections, a saved template and a
+    /// chart.
+    #[test]
+    fn formations_can_require_consecutive_candles() {
+        use crate::studies::{IndicatorFactory, InputValue, StudyTemplate};
+
+        // The last bar's alert, mark and label, and the bars that Background tints.
+        type Outcome = (Option<bool>, bool, Option<String>, Vec<usize>);
+        let outcome = |study: &dyn Indicator, len: usize| -> Outcome {
+            let last = len - 1;
+            (
+                study.alert_condition(0, last),
+                study.values().value(0, last).is_some(),
+                study.plot_text(0, last),
+                (0..len)
+                    .filter(|&bar| study.values().value(BACKGROUND, bar).is_some())
+                    .collect(),
+            )
+        };
+        let study = |label: &str, on: bool| {
+            let mut study = IndicatorFactory::new().create(label).unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            if on {
+                study
+                    .set_input("consecutive_candles", InputValue::Toggle(true))
+                    .unwrap();
+            }
+            study
+        };
+        let consecutive = |study: &dyn Indicator| {
+            study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "consecutive_candles")
+                .map(|input| input.value)
+        };
+        let candle = |&(o, h, l, c): &Ohlc| Bar::new(Utc::now(), o, h, l, c, 1.0);
+        // A doji that neither completes nor continues any of the formations below.
+        let doji = candle(&(100.0, 101.0, 99.0, 100.0));
+        let nan_open = Bar {
+            open: f64::NAN,
+            ..doji.clone()
+        };
+        let blank = Bar::whitespace(Utc::now());
+        let flat = walk((0..40).map(|i| 100.0 + f64::from(i % 2)));
+        #[rustfmt::skip]
+        let rows: [(&str, &str, &[Ohlc]); 8] = [
+            ("Abandoned Baby - Bearish", "AB",
+                &[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)]),
+            ("Abandoned Baby - Bullish", "AB",
+                &[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)]),
+            ("Dark Cloud Cover - Bearish", "DCC", &[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.0, 101.25)]),
+            ("Doji Star - Bearish", "DS", &[(100.0, 103.25, 99.75, 103.0), (103.5, 104.5, 102.5, 103.5625)]),
+            ("Doji Star - Bullish", "DS", &[(103.0, 103.25, 99.75, 100.0), (99.5, 100.5, 98.5, 99.4375)]),
+            ("Engulfing - Bearish", "BE", &[(100.5, 101.25, 100.25, 101.0), (101.25, 101.5, 99.75, 100.0)]),
+            ("Engulfing - Bullish", "BE", &[(101.0, 101.25, 100.25, 100.5), (100.25, 101.75, 100.0, 101.5)]),
+            ("Evening Doji Star - Bearish", "EDS",
+                &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.0625), (104.5, 104.75, 101.0, 101.5)]),
+        ];
+        for (label, abbr, formation) in rows {
+            let n = formation.len();
+            let found = |tinted: Vec<usize>| -> Outcome {
+                (Some(true), true, Some(abbr.to_owned()), tinted)
+            };
+            let missing: Outcome = (Some(false), false, None, Vec::new());
+            // Found on the last candle across the gap at 40 + n - 1, which stays untinted.
+            let skip = found((40..40 + n - 1).chain([40 + n]).collect());
+            let mut adjacent = flat.clone();
+            adjacent.extend(formation.iter().map(candle));
+            // The formation with `gap` before its last candle.
+            let with_gap = |gap: &Bar| {
+                let mut data = flat.clone();
+                data.extend(formation[..n - 1].iter().map(candle));
+                data.push(gap.clone());
+                data.push(candle(&formation[n - 1]));
+                data
+            };
+            let gap = 40 + n - 1;
+            assert_eq!(
+                study(label, false).alert_conditions(),
+                ["New pattern detected"],
+                "{label}"
+            );
+            for on in [false, true] {
+                let mode = if on { "on" } else { "off" };
+                let skipped = if on { missing.clone() } else { skip.clone() };
+                let cases = [
+                    ("adjacent", adjacent.clone(), found((40..40 + n).collect())),
+                    ("finite", with_gap(&doji), missing.clone()),
+                    ("non-finite open", with_gap(&nan_open), skipped.clone()),
+                    ("whitespace", with_gap(&blank), skipped.clone()),
+                ];
+                for (case, data, expected) in &cases {
+                    let mut full = study(label, on);
+                    full.calculate(data);
+                    let context = format!("{label}, {mode}, {case}");
+                    assert_eq!(outcome(full.as_ref(), data.len()), *expected, "{context}");
+                    let mut appended = study(label, on);
+                    appended.calculate(&data[..data.len() - 1]);
+                    appended.update(data, data.len() - 1);
+                    let result = outcome(appended.as_ref(), data.len());
+                    assert_eq!(result, *expected, "{context}, appended");
+                }
+
+                // A blank live bar completes the formation, then turns blank again.
+                let mut live = with_gap(&blank);
+                live.pop();
+                let last = live.len() - 1;
+                let mut corrected = study(label, on);
+                corrected.calculate(&live);
+                let result = outcome(corrected.as_ref(), live.len());
+                assert_eq!(result, missing, "{label}, {mode}, live blank");
+                live[last] = candle(&formation[n - 1]);
+                corrected.update(&live, last);
+                let result = outcome(corrected.as_ref(), live.len());
+                assert_eq!(
+                    result,
+                    found((40..40 + n).collect()),
+                    "{label}, {mode}, live"
+                );
+                live[last] = blank.clone();
+                corrected.update(&live, last);
+                let result = outcome(corrected.as_ref(), live.len());
+                assert_eq!(result, missing, "{label}, {mode}, live removal");
+
+                // Filling the blank bar before the last one, then blanking it again.
+                let mut data = with_gap(&blank);
+                let mut corrected = study(label, on);
+                corrected.calculate(&data);
+                data[gap] = doji.clone();
+                corrected.update(&data, gap);
+                let result = outcome(corrected.as_ref(), data.len());
+                assert_eq!(result, missing, "{label}, {mode}, filled");
+                data[gap] = blank.clone();
+                corrected.update(&data, gap);
+                let result = outcome(corrected.as_ref(), data.len());
+                assert_eq!(result, skipped, "{label}, {mode}, blanked");
+
+                // Saved on, the choice restores on; a save without it restores off.
+                if on {
+                    let mut template = StudyTemplate::from_study(study(label, true).as_ref());
+                    let saved = serde_json::to_string(&template).unwrap();
+                    let mut restored = serde_json::from_str::<StudyTemplate>(&saved)
+                        .unwrap()
+                        .create()
+                        .unwrap();
+                    assert_eq!(
+                        consecutive(restored.as_ref()),
+                        Some(InputValue::Toggle(true))
+                    );
+                    restored.calculate(&data);
+                    let result = outcome(restored.as_ref(), data.len());
+                    assert_eq!(result, missing, "{label}, saved");
+                    template
+                        .inputs
+                        .retain(|(id, _)| id != "consecutive_candles");
+                    let mut older = template.create().unwrap();
+                    assert_eq!(consecutive(older.as_ref()), Some(InputValue::Toggle(false)));
+                    older.calculate(&data);
+                    let result = outcome(older.as_ref(), data.len());
+                    assert_eq!(result, skip, "{label}, saved without the choice");
+                }
+
+                // On a chart only whitespace reaches a study; filling the slot breaks the pattern.
+                #[cfg(feature = "widget")]
+                {
+                    use crate::model::BarData;
+                    use crate::widget::{Chart, SeriesId, test_frames::frame};
+                    use chrono::TimeZone;
+
+                    let bars: Vec<Bar> = with_gap(&blank)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, bar)| Bar {
+                            time: Utc.timestamp_opt(1_700_000_000 + 60 * i as i64, 0).unwrap(),
+                            ..bar
+                        })
+                        .collect();
+                    let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+                    let id = chart.add_indicator(study(label, on));
+                    let read = |chart: &Chart| {
+                        let (_, added) = chart.indicators().find(|(at, _)| *at == id).unwrap();
+                        outcome(added, bars.len())
+                    };
+                    assert_eq!(read(&chart), skipped, "{label}, {mode}, chart");
+                    let filled = Bar {
+                        time: bars[gap].time,
+                        ..doji.clone()
+                    };
+                    chart.update(SeriesId::MAIN, filled);
+                    frame(&egui::Context::default(), &mut chart, 0.0, Vec::new());
+                    assert_eq!(read(&chart), missing, "{label}, {mode}, chart filled");
+                }
+            }
+        }
+    }
+
     /// A pattern study starts on SMA50, offers only the trend rule, and restores a changed
     /// rule. Older combined studies keep their trend, side and individual toggles. Kicking -
     /// Bearish and Marubozu White - Bullish saved with the trend rule and three lines restore
-    /// without the rule, with their side's colour, and mark the same bar.
+    /// without the rule, with their side's colour, and mark the same bar. Dark Cloud Cover -
+    /// Bearish saved before Consecutive candles only restores with it off and keeps skipping a
+    /// whitespace bar.
     #[test]
     fn pattern_studies_restore_their_saved_inputs() {
         use crate::studies::{IndicatorFactory, InputValue, StudyTemplate};
@@ -1334,6 +1536,25 @@ mod tests {
                 .collect();
             assert_eq!(marked, [(data.len() - 1, abbr.to_owned())], "{name}");
         }
+
+        // Saved on origin/main b6346e7a9, before Consecutive candles only: Dark Cloud Cover -
+        // Bearish without trend detection restores with the choice off and still finds the
+        // pattern across a whitespace bar.
+        let dark_cloud = r#"{"name":"Dark Cloud Cover - Bearish","inputs":[["trend",{"Choice":2}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[25,6,7,26],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,3,4,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let mut restored = serde_json::from_str::<StudyTemplate>(dark_cloud)
+            .unwrap()
+            .create()
+            .unwrap();
+        let consecutive = restored
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == "consecutive_candles")
+            .map(|input| input.value);
+        assert_eq!(consecutive, Some(InputValue::Toggle(false)));
+        let mut data = with(flat.clone(), &[(100.0, 103.5, 99.5, 103.0)]);
+        data.push(Bar::whitespace(Utc::now()));
+        let data = with(data, &[(104.0, 104.5, 101.0, 101.25)]);
+        assert_eq!(marks(&mut restored, &data, 0).as_deref(), Some("DCC"));
     }
 
     /// Each pattern's own study offers the trend rule only when its rule reads the trend and
