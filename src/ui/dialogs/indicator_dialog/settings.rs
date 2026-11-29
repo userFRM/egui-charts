@@ -128,6 +128,8 @@ fn symbol_search_row(ui: &mut egui::Ui, label: &str, value: &mut String) -> Opti
     };
     let search = ui
         .horizontal(|ui| {
+            // As tall as the clear button, so the rows below stay put when it shows.
+            ui.set_min_height(ButtonSize::SM.pixels());
             // Named for the input, as the other rows are; the symbol it shows is its value.
             let open = ui.button(shown.as_str()).accessible_name(name);
             ui.ctx()
