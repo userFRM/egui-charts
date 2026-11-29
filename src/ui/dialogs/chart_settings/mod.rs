@@ -535,7 +535,7 @@ impl SettingsDialog {
     /// returned function with the same chart immediately after the read to resume the last valid
     /// preview, including when the current edit is invalid. Neither call records history.
     /// The chart must not be edited or replaced between these calls.
-    #[must_use]
+    #[must_use = "call the returned function to resume the chart settings preview"]
     pub fn suspend_preview_for_chart(
         &self,
         chart: &mut crate::widget::Chart,
