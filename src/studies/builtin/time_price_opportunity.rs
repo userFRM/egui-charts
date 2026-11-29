@@ -79,7 +79,7 @@ type ProfileEdits<T> = (Option<MadeFor>, Vec<T>);
 /// the last visible bar, aiming at about 80 rows, with the ticks per row rounded up to a multiple
 /// of 5 below 100 ticks, of 50 below 1,000, of 500 below 10,000 and so on. Without an instrument
 /// tick size the row is a 1, 2, 2.5 or 5 step. Zooming or scrolling the price scale keeps the
-/// rows.
+/// rows. Round automatic rows to nearest selects the nearest step while Ticks per row is 0.
 #[derive(Clone, Debug)]
 pub struct TimePriceOpportunity {
     row_ticks: usize,
@@ -106,7 +106,7 @@ impl TimePriceOpportunity {
     }
 
     /// Profiles of `period_minutes` periods, at least one minute. On bars longer than a period
-    /// the chart draws no profiles and says so.
+    /// the chart requests history that divides the periods, showing profiles once it arrives.
     pub fn new(period_minutes: u32) -> Self {
         Self {
             row_ticks: 0,
@@ -449,6 +449,13 @@ impl Indicator for TimePriceOpportunity {
             )
             .with_default(InputValue::Length(0)),
             StudyInput::new(
+                "auto_rows_nearest",
+                "Round automatic rows to nearest",
+                InputValue::Toggle(self.config.auto_rows_nearest),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false)),
+            StudyInput::new(
                 "value_area",
                 "Value area (%)",
                 InputValue::Number(self.config.value_area_pct * 100.0),
@@ -668,6 +675,13 @@ impl Indicator for TimePriceOpportunity {
             )
             .with_default(InputValue::Length(60)),
             StudyInput::new(
+                "initial_balance_periods",
+                "Initial balance periods (0 = minutes)",
+                InputValue::Length(self.config.initial_balance_periods as usize),
+                InputKind::Length(0, 100),
+            )
+            .with_default(InputValue::Length(0)),
+            StudyInput::new(
                 "initial_balance_extensions",
                 "Initial balance extensions",
                 InputValue::Toggle(self.config.show_initial_balance_extensions),
@@ -688,6 +702,62 @@ impl Indicator for TimePriceOpportunity {
                 InputKind::Toggle,
             )
             .with_default(InputValue::Toggle(defaults.show_closing_price)),
+            StudyInput::new(
+                "label_open",
+                "Open label",
+                InputValue::Toggle(self.config.labels.opening_price),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("open_price", [1]),
+            StudyInput::new(
+                "label_close",
+                "Close label",
+                InputValue::Toggle(self.config.labels.closing_price),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("close_price", [1]),
+            StudyInput::new(
+                "label_poor_high",
+                "PH label",
+                InputValue::Toggle(self.config.labels.poor_high),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("poor_high", [1]),
+            StudyInput::new(
+                "label_poor_low",
+                "PL label",
+                InputValue::Toggle(self.config.labels.poor_low),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("poor_low", [1]),
+            StudyInput::new(
+                "label_single_prints",
+                "SP label",
+                InputValue::Toggle(self.config.labels.single_prints),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("single_prints", [1]),
+            StudyInput::new(
+                "label_ibh",
+                "IBH label",
+                InputValue::Toggle(self.config.labels.initial_balance_high),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("initial_balance", [1]),
+            StudyInput::new(
+                "label_ibl",
+                "IBL label",
+                InputValue::Toggle(self.config.labels.initial_balance_low),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("initial_balance", [1]),
             StudyInput::new(
                 "poor_high",
                 "Poor high",
@@ -920,6 +990,14 @@ impl Indicator for TimePriceOpportunity {
                 self.row_ticks = ticks;
                 self.update_tick_size();
             }
+            ("label_open", InputValue::Toggle(v)) => self.config.labels.opening_price = v,
+            ("label_close", InputValue::Toggle(v)) => self.config.labels.closing_price = v,
+            ("label_poor_high", InputValue::Toggle(v)) => self.config.labels.poor_high = v,
+            ("label_poor_low", InputValue::Toggle(v)) => self.config.labels.poor_low = v,
+            ("label_single_prints", InputValue::Toggle(v)) => self.config.labels.single_prints = v,
+            ("label_ibh", InputValue::Toggle(v)) => self.config.labels.initial_balance_high = v,
+            ("label_ibl", InputValue::Toggle(v)) => self.config.labels.initial_balance_low = v,
+            ("auto_rows_nearest", InputValue::Toggle(v)) => self.config.auto_rows_nearest = v,
             ("value_area", InputValue::Number(percent)) if (1.0..=100.0).contains(&percent) => {
                 self.config.value_area_pct = percent / 100.0
             }
@@ -962,6 +1040,9 @@ impl Indicator for TimePriceOpportunity {
             ("block_color", InputValue::Color(color)) => self.config.solid_color = color,
             ("outside_value_area_opacity", InputValue::Length(percent @ 0..=100)) => {
                 self.config.outside_value_area_opacity = percent as f32 / 100.0
+            }
+            ("initial_balance_periods", InputValue::Length(n @ 0..=100)) => {
+                self.config.initial_balance_periods = n as u32
             }
             ("initial_balance_minutes", InputValue::Length(minutes @ 1..=1440)) => {
                 self.config.initial_balance_minutes = minutes as u32
@@ -1085,5 +1166,112 @@ impl Indicator for TimePriceOpportunity {
 
     fn clone_box(&self) -> Box<dyn Indicator> {
         Box::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studies::StudyTemplate;
+
+    /// Caption switches survive templates; omitted fields retain the older caption choices.
+    #[test]
+    fn caption_switches_reach_the_profile_and_restore() {
+        let mut study = TimePriceOpportunity::default();
+        for id in [
+            "label_open",
+            "label_close",
+            "label_poor_high",
+            "label_poor_low",
+            "label_single_prints",
+            "label_ibh",
+            "label_ibl",
+        ] {
+            study.set_input(id, InputValue::Toggle(true)).unwrap();
+            assert!(
+                study
+                    .inputs()
+                    .iter()
+                    .any(|i| i.id == id && i.value == InputValue::Toggle(true))
+            );
+        }
+        let restored = StudyTemplate::from_study(&study).create().unwrap();
+        let labels = restored.tpo().unwrap().labels;
+        assert!(
+            [
+                labels.opening_price,
+                labels.closing_price,
+                labels.poor_high,
+                labels.poor_low,
+                labels.single_prints,
+                labels.initial_balance_high,
+                labels.initial_balance_low
+            ]
+            .into_iter()
+            .all(|v| v)
+        );
+        let legacy: StudyTemplate = serde_json::from_str(r#"{"name":"Time Price Opportunity","inputs":[["period",{"Length":30}],["row_ticks",{"Length":0}],["value_area",{"Number":70.0}],["split_sessions",{"Toggle":false}],["single_prints",{"Toggle":false}],["midpoint",{"Toggle":false}],["statistics",{"Toggle":false}],["display",{"Choice":0}],["sessions",{"Choice":0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TimePriceOpportunity.html","plots":[],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,16,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let restored = legacy.create().unwrap();
+        let config = restored.tpo().unwrap();
+        assert!(!config.auto_rows_nearest);
+        assert_eq!(config.initial_balance_periods, 0);
+        let labels = config.labels;
+        assert!(
+            [
+                labels.opening_price,
+                labels.closing_price,
+                labels.poor_high,
+                labels.poor_low,
+                labels.single_prints,
+                labels.initial_balance_high,
+                labels.initial_balance_low
+            ]
+            .into_iter()
+            .all(|v| !v)
+        );
+        #[cfg(feature = "widget")]
+        {
+            let bars = [Bar::new(
+                DateTime::UNIX_EPOCH,
+                100.0,
+                102.0,
+                99.0,
+                101.0,
+                1.0,
+            )];
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+            let price = crate::scales::PriceMap::new(
+                crate::scales::PriceTransform::default(),
+                crate::scales::PriceRange::new(95.0, 110.0),
+                0.0,
+                400.0,
+                false,
+            );
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::chart::rendering::candles::tpo::render_live_tpo(
+                    ui.painter(),
+                    rect,
+                    &bars,
+                    0..1,
+                    0,
+                    &price,
+                    study.tpo().unwrap(),
+                    Some(1.0),
+                    &crate::model::Timeframe::Min30.into(),
+                    |_, _| 30.0,
+                    0.0,
+                    Color32::GREEN,
+                    Color32::RED,
+                );
+            });
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "IBH"))
+            );
+            output.textures_delta.clear();
+        }
     }
 }
