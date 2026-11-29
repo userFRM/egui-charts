@@ -100,6 +100,7 @@ impl IndicatorInfo {
             "Average Daily Range" => &["ADR"],
             "BBW" => &["Bollinger BandWidth"],
             "Booker Reversal" => &["Rob Booker Reversal", "Rob Booker - Reversal"],
+            "Bull Bear Power" => &["BBP"],
             "C2C Vol" => &["Volatility Close-to-Close"],
             "Connors RSI" => &["CRSI"],
             "DEMA" => &["Double EMA"],
