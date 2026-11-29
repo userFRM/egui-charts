@@ -174,8 +174,8 @@ pub struct StudyEditor {
     /// The text and visuals the highlighter last ran for, with its ranges clamped and sorted.
     colours: Option<(String, Visuals, Colours)>,
     completion: Option<Open>,
-    /// List keys pressed after an edit in the same frame, which act in the next frame on the list
-    /// as it follows the edit.
+    /// List keys pressed after a text or selection operation in the same frame, which act in the
+    /// next frame on the list as it follows that operation.
     pending_completion_keys: Vec<Key>,
     /// Whether the title's edit state, with its cursor and undo history, was started afresh for
     /// the open document.
@@ -500,15 +500,15 @@ impl StudyEditor {
     }
 
     /// Takes the keys of the open completion list before the text sees them, while the text has
-    /// the focus, and acts on them; whether a completion was written. A key that follows an edit
-    /// or a cursor move in its frame acts in the next frame, on the list as it follows the edit.
+    /// the focus, and acts on them; whether a completion was written. A key that follows a read or
+    /// change of the text or selection acts in the next frame, on the list after that event.
     fn completion_keys(&mut self, ui: &mut Ui, editor: Id) -> bool {
         let mut keys = std::mem::take(&mut self.pending_completion_keys);
         if self.completion.is_some() && ui.memory(|memory| memory.has_focus(editor)) {
             ui.input_mut(|input| {
                 let dragging = input.pointer.any_down();
-                // Whether an earlier event of the frame may change the text or the cursor.
-                let mut edited = false;
+                // Whether an earlier event of the frame may read or change the text or selection.
+                let mut text_event = false;
                 input.events.retain(|event| match event {
                     Event::Key {
                         key:
@@ -517,7 +517,7 @@ impl StudyEditor {
                         modifiers,
                         ..
                     } if modifiers.is_none() => {
-                        if edited {
+                        if text_event {
                             self.pending_completion_keys.push(*key);
                         } else {
                             keys.push(*key);
@@ -526,17 +526,18 @@ impl StudyEditor {
                     }
                     Event::Text(_)
                     | Event::Paste(_)
+                    | Event::Copy
                     | Event::Cut
                     | Event::Ime(_)
                     | Event::MiddleClickPaste { .. }
                     | Event::AccessKitActionRequest(_)
                     | Event::PointerButton { .. }
                     | Event::Key { pressed: true, .. } => {
-                        edited = true;
+                        text_event = true;
                         true
                     }
                     Event::PointerMoved(_) => {
-                        edited |= dragging;
+                        text_event |= dragging;
                         true
                     }
                     _ => true,
@@ -959,18 +960,25 @@ mod tests {
         };
         let text = |typed: &str| Event::Text(typed.into());
         let paste = |pasted: &str| Event::Paste(pasted.into());
-        // The text typed first, the events of one frame and the text they leave.
+        // The text typed first, the events of one frame, the text they leave and any copy.
         let rows = [
-            ("é = cl", vec![text("o"), key(Tab)], "é = close"),
-            ("cl", vec![paste("o"), key(Enter)], "close"),
-            ("clo", vec![key(Backspace), key(Tab)], "close"),
-            ("cl", vec![text("o"), key(ArrowDown), key(Tab)], "clock"),
+            ("é = cl", vec![text("o"), key(Tab)], "é = close", None),
+            ("cl", vec![paste("o"), key(Enter)], "close", None),
+            ("clo", vec![key(Backspace), key(Tab)], "close", None),
+            (
+                "cl",
+                vec![text("o"), key(ArrowDown), key(Tab)],
+                "clock",
+                None,
+            ),
             // A key pressed before the edit still acts before it.
-            ("cl", vec![key(Tab), text("o")], "closeo"),
+            ("cl", vec![key(Tab), text("o")], "closeo", None),
             // A key that waited writes nothing once the edit has closed the list.
-            ("cl", vec![text("x"), key(Tab)], "clx"),
+            ("cl", vec![text("x"), key(Tab)], "clx", None),
+            ("cl", vec![Event::Copy], "cl", Some("cl")),
+            ("cl", vec![Event::Copy, key(Tab)], "close", Some("cl")),
         ];
-        for (row, (typed, events, done)) in rows.into_iter().enumerate() {
+        for (row, (typed, events, done, copied)) in rows.into_iter().enumerate() {
             let mut editor = StudyEditor::new();
             editor.set_completer(Arc::new(|text: &str, cursor: usize| {
                 let word = text[..cursor].rsplit(|c: char| !c.is_alphanumeric()).next();
@@ -987,8 +995,26 @@ mod tests {
             h.event(text(typed));
             h.run();
             assert_eq!(list_rows(&h), 2, "row {row}");
+            if copied.is_some() {
+                // Select in an earlier frame so only Copy can make the list key wait.
+                h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+                h.run();
+                assert_eq!(list_rows(&h), 2, "row {row}");
+            }
             // Every event in one frame: the harness gives each queued event a frame of its own.
             h.input_mut().events.extend(events);
+            h.step();
+            let copies: Vec<_> = h
+                .output()
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(copies, copied.into_iter().collect::<Vec<_>>(), "row {row}");
             h.run();
             assert_eq!(h.state().text(), done, "row {row}");
         }
