@@ -20,9 +20,13 @@
 //! or after the last bar's interval, and a phase of a bar without finite prices, is not marked; a
 //! phase in a gap between bars, such as a weekend, belongs to the bar before it. A bar of more
 //! than a lunar half-month holds only its first phase of each kind. Lines, in order: new moon,
-//! at the low of its bar, and full moon, at the high of its bar. Because a value is a function of
-//! the bar times alone, paging more history in, scrolling or restoring the study never repeats or
-//! moves a phase.
+//! at the low of its bar, full moon, at the high of its bar, then Waxing Moon and Waning Moon, two
+//! background colour plots that tint each bar's column of the pane. A bar takes the state after
+//! the last phase before the end of its interval, waxing after a new moon and waning after a full
+//! moon, with its close as the value; a bar whose interval ends after 2100-01-01 or before the
+//! first phase of 1900 is not tinted. Because which bars are marked and tinted depends on the bar
+//! times alone, paging more history in, scrolling or restoring the study never repeats or moves a
+//! phase.
 //!
 //! # Example
 //! ```
@@ -71,6 +75,14 @@ pub struct LunarPhase {
 const UNIX_EPOCH_JD: f64 = 2_440_587.5;
 /// Mean length of the Gregorian year in days, which locates a date among the lunations.
 const GREGORIAN_YEAR_DAYS: f64 = 365.2425;
+/// Longer than any interval between a new and a full moon, under 15 days 15 hours over the
+/// supported range, so the phases from this long before a bar include the last one before it.
+const PHASE_GAP: chrono::TimeDelta = chrono::TimeDelta::days(16);
+
+/// The end of the range [`lunar_phases`] answers for, 2100-01-01 UTC, itself excluded.
+fn range_end() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap()
+}
 
 /// ΔT, dynamical time minus UT in seconds, at the decimal `year`: the polynomials of Espenak and
 /// Meeus for 1900 to 2150.
@@ -193,7 +205,7 @@ fn phase_jd(k: f64) -> f64 {
 /// module documentation for the time basis and accuracy.
 pub fn lunar_phases(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<LunarPhase> {
     let from = from.max(Utc.with_ymd_and_hms(1900, 1, 1, 0, 0, 0).unwrap());
-    let to = to.min(Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap());
+    let to = to.min(range_end());
     // A lunation near a `from` beyond the range could fall outside the representable times.
     if from >= to {
         return Vec::new();
@@ -222,12 +234,14 @@ pub fn lunar_phases(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<LunarPhase> {
 }
 
 /// Lunar phases: a marker at the low of the bar holding each new moon and at the high of the bar
-/// holding each full moon.
+/// holding each full moon, and each bar tinted as the moon waxes or wanes.
 #[derive(Clone, Debug)]
 pub struct LunarPhases {
     values: IndicatorValues,
     new_color: Color32,
     full_color: Color32,
+    waxing_color: Color32,
+    waning_color: Color32,
     visible: bool,
 }
 
@@ -238,6 +252,9 @@ impl LunarPhases {
             values: IndicatorValues::new(),
             new_color: palette::BLUE.gamma_multiply_u8(128),
             full_color: palette::WHITE.gamma_multiply_u8(128),
+            // Faint tints in the colours of the circles that start them.
+            waxing_color: palette::BLUE.gamma_multiply_u8(13),
+            waning_color: palette::WHITE.gamma_multiply_u8(13),
             visible: true,
         }
     }
@@ -246,14 +263,16 @@ impl LunarPhases {
     fn compute(data: &[Bar]) -> IndicatorValues {
         let mut values = IndicatorValues::missing(data.len());
         if !data.is_empty() {
-            // Both columns exist, so a bar with one phase still has a value per line.
-            values.set_value(1, 0, f64::NAN);
+            // All four columns exist, so a bar with one phase still has a value per line.
+            values.set_value(3, 0, f64::NAN);
         }
         let [.., before, last] = data else {
             return values;
         };
         let end = last.time + (last.time - before.time);
-        for LunarPhase { phase, time } in lunar_phases(data[0].time, end) {
+        let first = data[0].time;
+        let phases = lunar_phases(first.checked_sub_signed(PHASE_GAP).unwrap_or(first), end);
+        for &LunarPhase { phase, time } in phases.iter().filter(|p| p.time >= first) {
             let bar = data.partition_point(|b| b.time <= time) - 1;
             let (line, price) = match phase {
                 MoonPhase::New => (0, data[bar].low),
@@ -261,6 +280,23 @@ impl LunarPhases {
             };
             if values.value(line, bar).is_none() {
                 values.set_value(line, bar, price);
+            }
+        }
+        // A bar takes the state after the last phase before the end of its interval, which past
+        // the supported range is unknown.
+        let (mut seen, supported) = (0, range_end());
+        for (bar, b) in data.iter().enumerate() {
+            let until = data.get(bar + 1).map_or(end, |next| next.time);
+            if until > supported {
+                break;
+            }
+            seen += phases[seen..].iter().take_while(|p| p.time < until).count();
+            if let Some(latest) = seen.checked_sub(1).map(|i| phases[i].phase) {
+                let line = match latest {
+                    MoonPhase::New => 2,
+                    MoonPhase::Full => 3,
+                };
+                values.set_value(line, bar, b.close);
             }
         }
         values
@@ -279,7 +315,8 @@ impl Indicator for LunarPhases {
     }
 
     fn desc(&self) -> &str {
-        "Lunar Phases - New and full moons marked on the bars that hold them"
+        "Lunar Phases - New and full moons marked on the bars that hold them, and each bar tinted \
+         as the moon waxes or wanes"
     }
 
     fn calculate(&mut self, data: &[Bar]) {
@@ -303,23 +340,34 @@ impl Indicator for LunarPhases {
     }
 
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
+        use crate::studies::PlotType::{BackgroundColor, Circles};
+        let (color, width, plot_type) = match line {
+            0 => (self.new_color, 2.0, Circles),
+            1 => (self.full_color, 2.0, Circles),
+            2 => (self.waxing_color, 1.0, BackgroundColor),
+            _ => (self.waning_color, 1.0, BackgroundColor),
+        };
         crate::studies::PlotStyle {
-            color: if line == 0 {
-                self.new_color
-            } else {
-                self.full_color
-            },
-            width: 2.0,
+            color,
+            width,
             pattern: crate::model::LineStyle::Solid,
-            plot_type: crate::studies::PlotType::Circles,
+            plot_type,
             visible: true,
         }
     }
 
+    fn plot_color_only(&self, line: usize) -> bool {
+        // A tint has only a colour to choose.
+        line >= 2
+    }
+
     fn plot_text(&self, line: usize, bar: usize) -> Option<String> {
-        self.values
-            .value(line, bar)
-            .map(|_| if line == 0 { "New" } else { "Full" }.to_owned())
+        let text = match line {
+            0 => "New",
+            1 => "Full",
+            _ => return None,
+        };
+        self.values.value(line, bar).map(|_| text.to_owned())
     }
 
     fn values(&self) -> &IndicatorValues {
@@ -327,15 +375,23 @@ impl Indicator for LunarPhases {
     }
 
     fn colors(&self) -> Vec<Color32> {
-        vec![self.new_color, self.full_color]
+        vec![
+            self.new_color,
+            self.full_color,
+            self.waxing_color,
+            self.waning_color,
+        ]
     }
 
     fn set_colors(&mut self, colors: Vec<Color32>) {
-        if let Some(&color) = colors.first() {
-            self.new_color = color;
-        }
-        if let Some(&color) = colors.get(1) {
-            self.full_color = color;
+        let own = [
+            &mut self.new_color,
+            &mut self.full_color,
+            &mut self.waxing_color,
+            &mut self.waning_color,
+        ];
+        for (own, color) in own.into_iter().zip(colors) {
+            *own = color;
         }
     }
 
@@ -352,7 +408,19 @@ impl Indicator for LunarPhases {
     }
 
     fn line_names(&self) -> Vec<String> {
-        vec!["New Moon".to_string(), "Full Moon".to_string()]
+        ["New Moon", "Full Moon", "Waxing Moon", "Waning Moon"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    fn legend_lines(&self) -> Vec<usize> {
+        // The tints hold the close, which the legend would only repeat.
+        vec![0, 1]
+    }
+
+    fn alert_outputs(&self) -> Vec<(usize, String)> {
+        // The tints only colour the background.
+        self.line_names().into_iter().take(2).enumerate().collect()
     }
 }
 
@@ -408,12 +476,15 @@ mod tests {
     }
 
     /// The study marks a phase on the bar holding it, new moons at the low and full moons at the
-    /// high, and a series with earlier bars loaded in front or later bars cut off marks the same
-    /// bars, once each.
+    /// high, and tints the bars waxing from the bar holding a new moon to the bar before the one
+    /// holding the next full moon and waning from there, the bars before the first phase in the
+    /// state of the phase before them. A series with earlier bars loaded in front or later bars
+    /// cut off marks and tints the same bars, once each, and each tint can be recoloured.
     #[test]
-    fn study_marks_the_bar_holding_each_phase_once() {
+    fn study_marks_each_phase_once_and_tints_the_bars_between() {
         // Weekday bars from 2024-01-08; the new moon of Thursday 11 January at 11:57 and the full
-        // moon of Thursday 25 January at 17:54 fall on their own bars.
+        // moon of Thursday 25 January at 17:54 fall on their own bars, after the full moon of
+        // 27 December 2023 at 00:33 and before the new moon of 9 February at 22:59.
         let bars: Vec<Bar> = (0..24)
             .map(|i| utc(2024, 1, 8, 0, 0) + chrono::Duration::days(i))
             .filter(|t| t.weekday().number_from_monday() <= 5)
@@ -430,11 +501,27 @@ mod tests {
             };
         assert_eq!(marked(&study, &bars, 0), [(utc(2024, 1, 11, 0, 0), 8.0)]);
         assert_eq!(marked(&study, &bars, 1), [(utc(2024, 1, 25, 0, 0), 12.0)]);
+        // A bar's interval ends at the next bar, so 24 January ends before the full moon and
+        // 31 January before the new moon; the tints hold the close.
+        let coloured =
+            |first: usize, last: usize| bars[first..=last].iter().map(|b| (b.time, 11.0));
+        assert_eq!(
+            marked(&study, &bars, 2),
+            coloured(3, 12).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            marked(&study, &bars, 3),
+            coloured(0, 2).chain(coloured(13, 17)).collect::<Vec<_>>()
+        );
         assert_eq!(study.plot_text(1, 13).as_deref(), Some("Full"));
+        assert_eq!(study.plot_text(2, 3), None);
         let mut tail = LunarPhases::new();
         tail.calculate(&bars[2..]);
-        for line in 0..2 {
-            assert_eq!(marked(&tail, &bars[2..], line), marked(&study, &bars, line));
+        for line in 0..4 {
+            // Its first bar, 10 January, still follows the full moon of 27 December.
+            let mut expected = marked(&study, &bars, line);
+            expected.retain(|&(time, _)| time >= bars[2].time);
+            assert_eq!(marked(&tail, &bars[2..], line), expected);
         }
         // A later bar moves the end of the last bar's interval, not the marks.
         let mut longer = bars.clone();
@@ -442,8 +529,21 @@ mod tests {
         study.update(&longer, bars.len());
         let mut fresh = LunarPhases::new();
         fresh.calculate(&longer);
-        for line in 0..2 {
+        for line in 0..4 {
             assert_eq!(marked(&study, &longer, line), marked(&fresh, &longer, line));
         }
+        let tint = |color| crate::studies::PlotStyle {
+            color,
+            width: 1.0,
+            pattern: crate::model::LineStyle::Solid,
+            plot_type: crate::studies::PlotType::BackgroundColor,
+            visible: true,
+        };
+        study.set_color(2, Color32::from_rgb(1, 2, 3));
+        assert_eq!(study.plot_style(2), tint(Color32::from_rgb(1, 2, 3)));
+        assert_eq!(
+            study.plot_style(3),
+            tint(palette::WHITE.gamma_multiply_u8(13))
+        );
     }
 }
