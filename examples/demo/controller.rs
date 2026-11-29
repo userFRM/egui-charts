@@ -6962,6 +6962,57 @@ mod tests {
         }
     }
 
+    /// Trading Sessions settings let a session follow the exchange time zone, and the Style tab
+    /// sets the pattern of a shown session line, dashed until then.
+    #[test]
+    fn trading_sessions_offer_exchange_time_and_line_styles() {
+        use egui_charts::studies::{InputValue, TradingSessions};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        let study = TradingSessions::new().with_lines(true, false, false);
+        let id = app.chart.add_indicator(Box::new(study));
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        for label in [
+            "First session time zone",
+            "Exchange time",
+            "Style",
+            "Session open line style",
+            "Dotted",
+            "Apply",
+        ] {
+            let nodes = draw(&ctx, &mut app, vec![]);
+            let (_, node) = control(&nodes, label);
+            if label == "Session open line style" {
+                assert_eq!(node.value(), Some("Dashed"));
+            }
+            let bounds = node.bounds().unwrap();
+            let at = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ui_click(&ctx, egui::vec2(1440.0, 900.0), at, |ui| {
+                app.show_dialogs(ui.ctx());
+            });
+        }
+        assert!(!app.indicator_settings.is_open());
+        let inputs = app.chart.indicator_mut(id).unwrap().inputs();
+        for (input, expected) in [
+            ("zone [0]", InputValue::TimeZone(String::new())),
+            ("open_line_style", InputValue::Choice(2)),
+        ] {
+            assert_eq!(
+                inputs.iter().find(|i| i.id == input).map(|i| &i.value),
+                Some(&expected),
+                "{input}"
+            );
+        }
+    }
+
     /// Factory studies expose their moving-average settings through the ordinary dialogs.
     #[test]
     fn moving_average_settings_reach_the_demo() {
