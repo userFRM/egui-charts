@@ -15713,6 +15713,18 @@ mod tests {
             );
             frame(&mut app, &ctx, vec![]);
             let texts = frame(&mut app, &ctx, vec![]);
+            if let Some(style) = match tool {
+                Tool::Pitchfork => Some("Original"),
+                Tool::SchiffPitchfork => Some("Schiff"),
+                Tool::ModifiedSchiffPitchfork => Some("Modified Schiff"),
+                Tool::InsidePitchfork => Some("Inside"),
+                _ => None,
+            } {
+                assert!(
+                    texts.iter().any(|(text, _)| text == style),
+                    "{tool:?}: {style}"
+                );
+            }
             let inputs = texts
                 .iter()
                 .find(|(text, _)| text == "Inputs")
@@ -15891,6 +15903,21 @@ mod tests {
                     .unwrap()
                     .show_labels
             );
+            app.drawing_props.close();
+            frame(&mut app, &ctx, vec![]);
+        }
+        // The price range exposes its readout styling and editable text in the same dialog.
+        {
+            app.chart.drawings_mut().drawings[0].tool_type = Tool::PriceRange;
+            app.open_drawing_props_for(7);
+            frame(&mut app, &ctx, vec![]);
+            let texts = frame(&mut app, &ctx, vec![]);
+            for label in ["Label background", "Price range", "Text"] {
+                assert!(
+                    texts.iter().any(|(text, _)| text == label),
+                    "Price range: {label}"
+                );
+            }
             app.drawing_props.close();
             frame(&mut app, &ctx, vec![]);
         }

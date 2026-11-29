@@ -1521,6 +1521,7 @@ mod tests {
             glyph_color: Some([21, 22, 23, 24]),
         };
         d.range_settings = crate::drawings::RangeSettings {
+            price_range_style: true,
             price_change: false,
             percent_change: false,
             pip_change: false,

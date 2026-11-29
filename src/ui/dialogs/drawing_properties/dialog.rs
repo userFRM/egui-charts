@@ -234,10 +234,14 @@ impl DrawingPropertiesDialog {
                 .collect();
             if let Some(drawing) = chart.drawings_mut().drawings.iter_mut().find(|d| {
                 d.id == original.drawing.id
-                    && d.tool_type == original.drawing.tool_type
+                    && (d.tool_type == original.drawing.tool_type
+                        || [d.tool_type, original.drawing.tool_type]
+                            .iter()
+                            .all(|tool| super::tabs::PITCHFORK_STYLES.contains(tool)))
                     && d.stored_id == original.drawing.stored_id
             }) {
                 let old = original.drawing;
+                drawing.tool_type = old.tool_type;
                 drawing.color = old.color;
                 drawing.stroke_width = old.stroke_width;
                 drawing.line_style = old.line_style;
@@ -352,6 +356,7 @@ impl DrawingPropertiesDialog {
         }) {
             return;
         }
+        DrawingProps::prepare_price_range(&mut template.settings);
         // A tool without text keeps its own picture, sticker or icon, as Ok does: the Style tab
         // offers what that one paints.
         if let Some(current) = &self.props.tool_settings
@@ -968,6 +973,202 @@ mod tests {
         }
     }
 
+    /// A fork's Style choice keeps its anchors and settings through preview, Cancel, undo and storage.
+    #[test]
+    fn fork_style_choice_previews_cancels_and_commits() {
+        use crate::drawings::{PitchforkConfig, TimeframeVisibility};
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let harness = |chart, dialog| {
+            Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_accessibility_check(false)
+                .allow_missing_glyphs()
+                .build_ui_state(
+                    |ui, (chart, dialog): &mut (Chart, DrawingPropertiesDialog)| {
+                        dialog.show_and_apply(ui.ctx(), chart);
+                    },
+                    (chart, dialog),
+                )
+        };
+        for (tool, custom, value) in [
+            (Tool::Pitchfork, false, Some("Original")),
+            (Tool::SchiffPitchfork, false, Some("Schiff")),
+            (
+                Tool::ModifiedSchiffPitchfork,
+                false,
+                Some("Modified Schiff"),
+            ),
+            (Tool::InsidePitchfork, false, Some("Inside")),
+            (Tool::Pitchfan, false, None),
+            (Tool::Pitchfork, true, None),
+        ] {
+            let mut chart = crate::widget::test_frames::chart(&[90.0; 20], &[210.0; 20]);
+            let mut drawing = Drawing::new(7, tool);
+            drawing.custom_tool = custom.then(|| "host-fork".into());
+            chart.drawings_mut().drawings.push(drawing);
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            let mut h = harness(chart, dialog);
+            h.run();
+            let choice = h.query_by_role_and_label(egui::Role::ComboBox, "Style");
+            assert_eq!(
+                choice.is_some(),
+                value.is_some(),
+                "{tool:?}, custom {custom}"
+            );
+            if let Some(value) = value {
+                assert_eq!(choice.unwrap().value().as_deref(), Some(value));
+            }
+        }
+
+        let median = |chart: &Chart| {
+            let drawing = chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == 7)
+                .unwrap();
+            chart.alert_value(&drawing.alert_source(0), 3).unwrap()
+        };
+        for (loaded, confirm) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut chart = crate::widget::test_frames::chart(&[90.0; 20], &[210.0; 20]);
+            for (id, tool) in [
+                (7, Tool::Pitchfork),
+                (8, Tool::Pitchfork),
+                (9, Tool::SchiffPitchfork),
+                (10, Tool::InsidePitchfork),
+            ] {
+                let mut drawing = Drawing::new(id, tool);
+                drawing.completed = true;
+                drawing.stored_id = Some(format!("fork{id}"));
+                drawing.chart_points = vec![
+                    ChartPoint::new(0.0, 100.0),
+                    ChartPoint::new(1.0, 200.0),
+                    ChartPoint::new(2.0, 50.0),
+                ];
+                drawing.pitchfork = Some(PitchforkConfig {
+                    background_opacity: if id == 10 { 99 } else { 51 },
+                    extend_lines: true,
+                    ..Default::default()
+                });
+                drawing.extend_left = true;
+                drawing.timeframe_visibility = TimeframeVisibility::specific(&["1h"]);
+                if id == 10 {
+                    let config = drawing.pitchfork.as_mut().unwrap();
+                    config.show_background = false;
+                    config.levels[1].value = 0.3;
+                    config.levels[0].color = [12, 34, 56, 200];
+                    config.levels[0].line_style = crate::model::LineStyle::Dashed;
+                    config.levels[0].width = Some(3.0);
+                }
+                chart.drawings_mut().drawings.push(drawing);
+            }
+            chart.drawings_mut().select_drawings([7, 8, 9, 10]);
+            let original = chart.drawings().drawings[0].clone();
+            let destination = chart.drawings().drawings[3].clone();
+            let check_destination = |chart: &Chart| {
+                let drawing = &chart.drawings().drawings[3];
+                assert_eq!(drawing.tool_type, destination.tool_type);
+                assert_eq!(
+                    drawing.pitchfork, destination.pitchfork,
+                    "loaded {loaded}, confirm {confirm}"
+                );
+                assert_eq!(drawing.chart_points, destination.chart_points);
+                assert_eq!(drawing.extend_left, destination.extend_left);
+                assert_eq!(drawing.extend_right, destination.extend_right);
+            };
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            if loaded {
+                dialog.load_template(DrawingTemplate::from_drawing(&original));
+            }
+            let mut h = harness(chart, dialog);
+            h.run();
+            h.get_by_role_and_label(egui::Role::ComboBox, "Style")
+                .click();
+            h.run();
+            h.get_by_label("Inside").click();
+            h.run();
+            if !loaded {
+                h.state_mut()
+                    .1
+                    .props
+                    .tool_settings
+                    .as_mut()
+                    .unwrap()
+                    .settings
+                    .pitchfork
+                    .as_mut()
+                    .unwrap()
+                    .background_opacity = 75;
+                h.run();
+            }
+            let (chart, dialog) = h.state();
+            assert_eq!(dialog.error, None);
+            assert!(!chart.can_undo());
+            check_destination(chart);
+            let mut expected = original.pitchfork.clone();
+            if !loaded {
+                expected.as_mut().unwrap().background_opacity = 75;
+            }
+            for drawing in &chart.drawings().drawings[..2] {
+                assert_eq!(drawing.tool_type, Tool::InsidePitchfork);
+                assert_eq!(drawing.pitchfork, expected);
+                assert_eq!(drawing.extend_left, original.extend_left);
+                assert_eq!(drawing.extend_right, original.extend_right);
+                assert_eq!(drawing.timeframe_visibility, original.timeframe_visibility);
+                assert_eq!(drawing.visible, original.visible);
+                assert_eq!(drawing.locked, original.locked);
+                assert_eq!(drawing.chart_points, original.chart_points);
+            }
+            assert_eq!(
+                chart.drawings().drawings[2].tool_type,
+                Tool::SchiffPitchfork
+            );
+            // Inside: (1.5, 125) + t * (1.5, -100); bar 3 gives t = 1 and price 25.
+            assert!((median(chart) - 25.0).abs() < 1e-9);
+            if confirm {
+                h.get_by_role_and_label(egui::Role::Button, "Ok").click();
+                h.run();
+                let chart = &mut h.state_mut().0;
+                check_destination(chart);
+                assert_eq!(chart.drawings().drawings[0].pitchfork, expected);
+                assert!(chart.undo());
+                assert!(!chart.can_undo());
+            } else {
+                h.state_mut().1.close();
+                h.run();
+            }
+            let chart = &mut h.state_mut().0;
+            check_destination(chart);
+            assert_eq!(chart.drawings().drawings[0].pitchfork, original.pitchfork);
+            assert!(
+                chart.drawings().drawings[..2]
+                    .iter()
+                    .all(|d| d.tool_type == Tool::Pitchfork)
+            );
+            // Original: (0, 100) + t * (1.5, 25); bar 3 gives t = 2 and price 150.
+            assert!((median(chart) - 150.0).abs() < 1e-9);
+            assert!(!chart.can_undo());
+            if confirm {
+                assert!(chart.redo());
+                let json = chart.save_drawings().unwrap().to_json().unwrap();
+                chart.load_drawings(&json).unwrap();
+                check_destination(chart);
+                for drawing in &chart.drawings().drawings[..2] {
+                    assert_eq!(drawing.tool_type, Tool::InsidePitchfork);
+                    assert_eq!(drawing.pitchfork, expected);
+                    assert_eq!(drawing.chart_points, original.chart_points);
+                }
+                assert_eq!(
+                    chart.drawings().drawings[2].tool_type,
+                    Tool::SchiffPitchfork
+                );
+            }
+        }
+    }
+
     /// A trend angle's or chart pattern's Text tab styles its own labels: it has no text to write,
     /// align or box. Text also offers to follow the zoom and to wrap.
     #[test]
@@ -981,6 +1182,7 @@ mod tests {
             (Tool::TextLabel, true, true, true),
             (Tool::DateRange, true, true, false),
             (Tool::DateAndPriceRange, true, true, false),
+            (Tool::PriceRange, true, true, false),
             (Tool::XABCDPattern, false, true, false),
         ] {
             let mut drawing = Drawing::new(7, tool);
