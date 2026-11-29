@@ -53,11 +53,15 @@ impl LineSize {
 /// Lines join consecutive lows (support) or consecutive highs (resistance) of a swing sequence.
 /// Small swings join pivots with 5 bars on each side and a swing above 2 times the 14-bar
 /// average true range at the swing's first pivot; large swings 25 bars and 5 times. Line size
-/// chooses Small, Large or Both. A line crossed by a close between its pivots is dropped. Of
-/// two lines of one kind that run within a touch band of each other, half the average true
-/// range at their pivots wide, for more than 30% of the shorter base, the one with more
-/// touches by 3-bar pivots is kept, then the longer, then the one whose second pivot is the
-/// larger, then the steeper.
+/// chooses Small, Large or Both. A line's base runs between its pivots, and its touch band
+/// reaches half the average true range at its pivots to either side of it. A line is dropped
+/// when a close crosses its base, or when a low (support) or high (resistance) inside its base
+/// lies within its touch band and is a pivot with at least as many bars on each side as its
+/// second pivot. With Both, a small line whose base lies within the base and touch band of a
+/// large line of its kind is dropped too. Of two remaining lines of one kind that run within a
+/// touch band of each other for more than 30% of the shorter base, the one with more touches
+/// by 3-bar pivots is kept, then the longer, then the one whose second pivot is the larger,
+/// then the steeper.
 ///
 /// A kept line runs to its breakout, the bar of the last of Bars to breakout consecutive closes
 /// beyond it, and one not broken runs on to the right, as long as that extension is at most
@@ -260,6 +264,18 @@ impl Line {
         };
         length > OVERLAP * self.base().min(other.base()) as f64
     }
+
+    /// Whether this base is wholly inside a same-kind line's base and touch band.
+    fn base_inside_band(&self, other: &Self) -> bool {
+        let zone = other.zone();
+        self.support == other.support
+            && self.a.k >= other.a.k
+            && self.b.k <= other.b.k
+            && zone.is_finite()
+            && [self.a, self.b]
+                .iter()
+                .all(|pivot| (pivot.price - other.at(pivot.k)).abs() <= zone)
+    }
 }
 
 impl Indicator for AutoTrendLines {
@@ -310,9 +326,10 @@ impl Indicator for AutoTrendLines {
             .iter()
             .map(|&i| self.atr.values().value(0, i).unwrap_or(f64::NAN))
             .collect();
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<Line> = Vec::new();
         for &(size, multiple) in self.line_size.swings() {
             let pivots = swings(&highs, &neg_lows, &atr, size, multiple);
+            let mut lines = Vec::new();
             for support in [true, false] {
                 let points: Vec<_> = pivots.iter().filter(|p| p.high != support).collect();
                 let extremes = if support { &neg_lows } else { &highs };
@@ -328,7 +345,16 @@ impl Indicator for AutoTrendLines {
                         touches: 0,
                         strength: reach(extremes, b.k, usize::MAX),
                     };
-                    if (a.k + 1..b.k).any(|k| line.beyond(k, closes[k])) {
+                    // Drop the line for a close beyond its base, or for a pivot on its base at
+                    // least as large as its second pivot.
+                    let zone = line.zone();
+                    if (a.k + 1..b.k).any(|k| {
+                        let price = if support { -neg_lows[k] } else { highs[k] };
+                        line.beyond(k, closes[k])
+                            || (zone.is_finite()
+                                && (price - line.at(k)).abs() <= zone
+                                && reach(extremes, k, line.strength) == line.strength)
+                    }) {
                         continue;
                     }
                     let limit = MAX_EXTENSION * line.base();
@@ -362,9 +388,12 @@ impl Indicator for AutoTrendLines {
                                 }
                         })
                         .count();
-                    candidates.push(line);
+                    lines.push(line);
                 }
             }
+            // Scales run small first, so the candidates so far are the smaller lines.
+            candidates.retain(|small| !lines.iter().any(|large| small.base_inside_band(large)));
+            candidates.extend(lines);
         }
         candidates.sort_by(|a, b| {
             b.touches
@@ -557,6 +586,17 @@ mod tests {
         (92, 92.0),
         (104, 100.0),
     ];
+    /// With `narrow` bars, the support from the low at 20 to the low at 80, a pivot over the 12
+    /// bars after it, runs through the low at 40 (100.5), a pivot over 13 bars.
+    const TOUCHED: &[(usize, f64)] = &[
+        (0, 110.0),
+        (20, 100.0),
+        (30, 101.5),
+        (40, 101.0),
+        (60, 115.0),
+        (80, 103.0),
+        (92, 110.0),
+    ];
 
     /// Linear closes move at most 1 per bar, with high/low 1 away: every true range is 2,
     /// ATR14 is 2 from bar 13, the small/large swing thresholds are 4/10 and touch bands are 1.
@@ -578,19 +618,30 @@ mod tests {
             .collect()
     }
 
+    /// `path` bars 0.5 on each side of their close: true ranges are 1, then 1.2 and 1.1 after
+    /// the low at 40 of `TOUCHED`, so its support has a touch band of about 0.53.
+    fn narrow(turns: &[(usize, f64)]) -> Vec<Bar> {
+        let mut bars = path(turns);
+        for bar in &mut bars {
+            bar.high -= 0.5;
+            bar.low += 0.5;
+        }
+        bars
+    }
+
     type ExpectedLine = (usize, (usize, f64), (usize, f64), bool);
 
     fn check_lines(
         study: &dyn Indicator,
         expected: &[ExpectedLine],
         label: &str,
-        support_only: bool,
+        plot: Option<usize>,
     ) {
         let drawings: Vec<_> = study
             .drawings()
             .iter()
             .enumerate()
-            .filter(|&(i, _)| !support_only || study.drawing_plot(i) == Some(0))
+            .filter(|&(i, _)| plot.is_none_or(|plot| study.drawing_plot(i) == Some(plot)))
             .collect();
         assert_eq!(drawings.len(), expected.len(), "{label}");
         for ((i, drawing), &(plot, a, b, ray)) in drawings.into_iter().zip(expected) {
@@ -617,7 +668,6 @@ mod tests {
         use InputValue::{Choice, Length, Toggle};
         let f1 = path(F1);
         let a = path(A);
-        let b = path(B);
         let crossed = path(CROSSED);
         let mut turns = F1.to_vec();
         turns.push((5050, 106.0));
@@ -644,76 +694,35 @@ mod tests {
         let mut no_breakout = normal(85);
         no_breakout[1] = (0, (34, 99.0), (56, 101.0), true);
         let rows = [
-            (false, "F1 default", &f1, vec![], normal(85)),
+            ("F1 default", &f1, vec![], normal(85)),
             (
-                false,
                 "F1 five closes",
                 &f1,
                 vec![("bars_to_breakout", Length(5))],
                 normal(87),
             ),
             (
-                false,
                 "F1 extension limit",
                 &f1,
                 vec![("bars_to_breakout", Length(30))],
                 no_breakout,
             ),
+            ("F1 small", &f1, vec![("line_size", Choice(0))], normal(85)),
+            ("F1 large", &f1, vec![("line_size", Choice(1))], vec![]),
             (
-                false,
-                "F1 small",
-                &f1,
-                vec![("line_size", Choice(0))],
-                normal(85),
-            ),
-            (
-                false,
-                "F1 large",
-                &f1,
-                vec![("line_size", Choice(1))],
-                vec![],
-            ),
-            (
-                false,
                 "A both ranks length",
                 &a,
                 vec![],
                 vec![(0, (40, 99.0), (114, 98.6), true), a_small[1], a_small[3]],
             ),
+            ("A small", &a, vec![("line_size", Choice(0))], a_small),
             (
-                false,
-                "A small",
-                &a,
-                vec![("line_size", Choice(0))],
-                a_small,
-            ),
-            (
-                false,
                 "A large",
                 &a,
                 vec![("line_size", Choice(1))],
                 vec![(0, (40, 99.0), (114, 98.6), true)],
             ),
             (
-                true,
-                "B both ranks touches",
-                &b,
-                vec![],
-                vec![
-                    (0, (40, 99.0), (122, 99.0 + 0.5 * 82.0 / 60.0), false),
-                    (0, (100, 99.5), (121, 99.5 + 0.7 * 21.0 / 12.0), false),
-                    (0, (112, 100.2), (120, 98.6), false),
-                ],
-            ),
-            (
-                true,
-                "B large",
-                &b,
-                vec![("line_size", Choice(1))],
-                vec![(0, (40, 99.0), (120, 98.6), true)],
-            ),
-            (
-                false,
                 "crossed base",
                 &crossed,
                 vec![],
@@ -723,7 +732,6 @@ mod tests {
                 ],
             ),
             (
-                false,
                 "W last 5000",
                 &window,
                 vec![],
@@ -733,13 +741,13 @@ mod tests {
                 ],
             ),
         ];
-        for (support_only, label, bars, inputs, expected) in rows {
+        for (label, bars, inputs, expected) in rows {
             let mut study = IndicatorFactory::new().create("Auto Trend Line").unwrap();
             for (id, value) in inputs {
                 study.set_input(id, value).unwrap();
             }
             study.calculate(bars);
-            check_lines(study.as_ref(), &expected, label, support_only);
+            check_lines(study.as_ref(), &expected, label, None);
             assert_eq!(study.values().len(), bars.len());
             assert!(
                 study
@@ -762,7 +770,7 @@ mod tests {
         }
         study.set_input("show_pivots", Toggle(true)).unwrap();
         study.calculate(&f1);
-        check_lines(study.as_ref(), &normal(85), "F1 pivots", false);
+        check_lines(study.as_ref(), &normal(85), "F1 pivots", None);
         for bar in 0..f1.len() {
             for (plot, points) in [
                 (0, &[(34, 99.0), (56, 101.0), (90, 95.0)][..]),
@@ -815,6 +823,189 @@ mod tests {
             assert_eq!(line.extend_right, ray);
             assert_eq!(line.chart_points[1].bar_idx, end as f32);
             assert!((line.chart_points[1].price - price).abs() < 1e-9);
+        }
+    }
+
+    /// A low (support) or high (resistance, the prices mirrored) inside a base that lies within
+    /// its touch band and is a pivot over at least as many bars as the second pivot drops the
+    /// line; a weaker pivot or one beyond the band does not. Appended bars that enlarge the
+    /// second pivot, and a revised inner pivot, restore and withdraw the line and its marks.
+    #[test]
+    fn auto_trend_lines_reject_bases_touching_equal_or_stronger_pivots() {
+        let turns = |mid30, mid40| {
+            let mut turns = TOUCHED.to_vec();
+            turns[2].1 = mid30;
+            turns[3].1 = mid40;
+            turns
+        };
+        let check_marks = |study: &AutoTrendLines, expected: &[ExpectedLine], label: &str| {
+            for bar in 0..study.values().len() {
+                for plot in 0..2 {
+                    let mark = expected
+                        .iter()
+                        .flat_map(|&(line_plot, a, b, _)| [(line_plot, a), (line_plot, b)])
+                        .find(|&(line_plot, (k, _))| line_plot == plot && k == bar)
+                        .map(|(_, (_, price))| price);
+                    let value = study.values().value(plot, bar).filter(|v| v.is_finite());
+                    assert_eq!(value, mark, "{label}: plot {plot} bar {bar}");
+                }
+            }
+        };
+        // The narrow lows at 40 are pivots over 13, 12 and 11 bars, on the support and 0.1 and
+        // 0.2 above it; the wide ones over 13 and 12 bars, on and beyond its band's edge of 1.
+        let rows = [
+            ("stronger pivot", turns(101.5, 101.0), false, None),
+            ("equal pivot", turns(101.5, 101.1), false, None),
+            (
+                "weaker pivot",
+                turns(101.5, 101.2),
+                false,
+                Some([(20, 99.5), (80, 102.5)]),
+            ),
+            ("pivot on the band edge", turns(103.0, 102.0), true, None),
+            (
+                "pivot beyond the band",
+                turns(103.0, 102.1),
+                true,
+                Some([(20, 99.0), (80, 102.0)]),
+            ),
+        ];
+        for (label, turns, wide, line) in rows {
+            for plot in 0..2 {
+                let flip =
+                    |(k, price): (usize, f64)| (k, if plot == 0 { price } else { 220.0 - price });
+                let turns: Vec<_> = turns.iter().copied().map(flip).collect();
+                let bars = if wide { path(&turns) } else { narrow(&turns) };
+                let expected: Vec<ExpectedLine> = line
+                    .iter()
+                    .map(|&[a, b]| (plot, flip(a), flip(b), true))
+                    .collect();
+                let mut study = AutoTrendLines::new().with_pivots(true);
+                study.calculate(&bars);
+                let label = format!("{label}, plot {plot}");
+                check_lines(&study, &expected, &label, None);
+                check_marks(&study, &expected, &label);
+            }
+        }
+        // Appended bars enlarge the second pivot: over 13 bars it ties the low at 40, over 14 it
+        // is larger.
+        let mut grown = TOUCHED.to_vec();
+        grown.push((94, 111.0));
+        let grown = narrow(&grown);
+        // A low of 100.3 at 40 is a pivot over 14 bars, 0.2 below the support.
+        let mut revised = grown.clone();
+        revised[40] = Bar::new(grown[40].time, 100.8, 101.3, 100.3, 100.8, 1.0);
+        let kept = [(0, (20, 99.5), (80, 102.5), true)];
+        let mut study = AutoTrendLines::new().with_pivots(true);
+        for (label, data, from, expected) in [
+            ("second pivot over 13 bars", &grown[..94], 0, &[][..]),
+            ("second pivot over 14 bars", &grown[..], 94, &kept[..]),
+            ("pivot at 40 revised to 14 bars", &revised[..], 40, &[][..]),
+            ("pivot at 40 revised back", &grown[..], 40, &kept[..]),
+        ] {
+            study.update(data, from);
+            check_lines(&study, expected, label, None);
+            check_marks(&study, expected, label);
+        }
+    }
+
+    /// A small line whose base lies within a large line's base and touch band, its edge
+    /// included, is dropped before overlapping lines are ranked, though it has more touches,
+    /// while a small line reaching beyond that band stays, as support and mirrored as
+    /// resistance. Small lines alone keep all three, as they do while the large line's second
+    /// pivot is unconfirmed.
+    #[test]
+    fn auto_trend_lines_drop_small_bases_inside_large_bands_before_ranking() {
+        use InputValue::Choice;
+        let small = [
+            (0, (40, 99.0), (122, 99.0 + 0.5 * 82.0 / 60.0), false),
+            (0, (100, 99.5), (121, 99.5 + 0.7 * 21.0 / 12.0), false),
+            (0, (112, 100.2), (120, 98.6), false),
+        ];
+        let both = [
+            (0, (40, 99.0), (120, 98.6), true),
+            (0, (100, 99.5), (121, 99.5 + 0.7 * 21.0 / 12.0), false),
+        ];
+        // The low at 100 lies on the edge of the large support's band, then a millionth beyond.
+        let mut edge = B.to_vec();
+        edge[4].1 = 100.625;
+        edge[8].1 = 99.5;
+        edge[9].1 = 99.5;
+        let mut beyond = edge.clone();
+        beyond[4].1 = 100.625001;
+        let mirrored: Vec<_> = B.iter().map(|&(k, price)| (k, 220.0 - price)).collect();
+        let rows = [
+            ("B both", path(B), vec![], 0, both.to_vec()),
+            (
+                "B small",
+                path(B),
+                vec![("line_size", Choice(0))],
+                0,
+                small.to_vec(),
+            ),
+            (
+                "B large",
+                path(B),
+                vec![("line_size", Choice(1))],
+                0,
+                both[..1].to_vec(),
+            ),
+            (
+                "B mirrored",
+                path(&mirrored),
+                vec![],
+                1,
+                vec![
+                    (1, (40, 121.0), (120, 121.4), true),
+                    (1, (100, 120.5), (121, 120.5 - 0.7 * 21.0 / 12.0), false),
+                ],
+            ),
+            (
+                "band edge",
+                path(&edge),
+                vec![],
+                0,
+                vec![
+                    (0, (40, 99.0), (120, 98.5), true),
+                    (0, (100, 99.625), (121, 99.625 + 0.575 * 21.0 / 12.0), false),
+                ],
+            ),
+            (
+                "beyond the band edge",
+                path(&beyond),
+                vec![],
+                0,
+                vec![
+                    (0, (40, 99.0), (122, 99.0 + 0.625001 * 82.0 / 60.0), false),
+                    (
+                        0,
+                        (100, 99.625001),
+                        (121, 99.625001 + 0.574999 * 21.0 / 12.0),
+                        false,
+                    ),
+                    (0, (112, 100.2), (120, 98.5), false),
+                ],
+            ),
+        ];
+        for (label, bars, inputs, plot, expected) in rows {
+            let mut study = IndicatorFactory::new().create("Auto Trend Line").unwrap();
+            for (id, value) in inputs {
+                study.set_input(id, value).unwrap();
+            }
+            study.calculate(&bars);
+            check_lines(study.as_ref(), &expected, label, Some(plot));
+        }
+        // The 25th bar after the low at 120, bar 145, makes it a large pivot.
+        let b = path(B);
+        let mut study = AutoTrendLines::new();
+        let steps = [
+            (145, 0, &small[..]),
+            (146, 145, &both[..]),
+            (145, 145, &small[..]),
+        ];
+        for (len, from, expected) in steps {
+            study.update(&b[..len], from);
+            check_lines(&study, expected, &format!("B {len} bars"), Some(0));
         }
     }
 }
