@@ -942,7 +942,8 @@ pub trait Indicator: Send + ConcreteStudy {
 
     /// Candle bodies and wicks, rendered in place of line plots when nonempty.
     /// Each candle takes its plot's colour, or [`candle_color`](Self::candle_color) when
-    /// that returns one. Source ranges and OHLCV remain available to hosts for per-bar readouts.
+    /// that returns one, for its outline and wick. [`candle_box`](Self::candle_box) can replace
+    /// the body and wick with a box. Source ranges and OHLCV remain available for readouts.
     fn candles(&self) -> &[super::StudyCandle] {
         &[]
     }
@@ -953,6 +954,14 @@ pub trait Indicator: Send + ConcreteStudy {
     fn candle_color(&self, index: usize) -> Option<Color32> {
         let candle = self.candles().get(index)?;
         self.plot_color(candle.plot, candle.bars.start)
+    }
+
+    /// Prices spanned by the box of the candle at `index` in [`candles`](Self::candles), higher
+    /// first. A box replaces its open-close body and high-low wick, and the price scale fits it.
+    /// `None`, the default, retains the body and wick.
+    fn candle_box(&self, index: usize) -> Option<[f64; 2]> {
+        let _ = index;
+        None
     }
 
     /// Whether each of [`candles`](Self::candles) is painted as a block filled in its plot

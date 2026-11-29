@@ -129,17 +129,26 @@ where
         return indicator
             .candles()
             .iter()
-            .filter(|candle| candle.plot == line_idx)
-            .find_map(|candle| {
-                let (body, wick) = candle_geometry(candle, coords, bar_spacing, &value_to_y)?;
+            .enumerate()
+            .filter(|(_, candle)| candle.plot == line_idx)
+            .find_map(|(index, candle)| {
+                let (body, wick) = candle_geometry(
+                    candle,
+                    indicator.candle_box(index),
+                    coords,
+                    bar_spacing,
+                    &value_to_y,
+                )?;
                 (body.expand(HIT_TOLERANCE).contains(click_pos)
-                    || point_to_segment_distance(click_pos, wick[0], wick[1])
-                        <= HIT_TOLERANCE + plot.width * 0.5)
-                    .then_some(
-                        coords
-                            .x_to_idx(click_pos.x)
-                            .clamp(candle.bars.start, candle.bars.end - 1),
-                    )
+                    || wick.is_some_and(|wick| {
+                        point_to_segment_distance(click_pos, wick[0], wick[1])
+                            <= HIT_TOLERANCE + plot.width * 0.5
+                    }))
+                .then_some(
+                    coords
+                        .x_to_idx(click_pos.x)
+                        .clamp(candle.bars.start, candle.bars.end - 1),
+                )
             });
     }
     if let Some(zone) = indicator
@@ -488,7 +497,7 @@ mod tests {
                 study.set_timeframe(crate::model::Timeframe::Hour1);
                 study.set_overlay(overlay);
                 let start: chrono::DateTime<chrono::Utc> = "2024-03-11T00:00:00Z".parse().unwrap();
-                study.calculate(&[
+                let bars = [
                     crate::model::Bar::new(start, 30.0, 80.0, 10.0, 50.0, 1.0),
                     crate::model::Bar::new(
                         start + chrono::TimeDelta::hours(1),
@@ -498,28 +507,39 @@ mod tests {
                         50.0,
                         1.0,
                     ),
-                ]);
-                for visible in [true, false] {
-                    let mut settings = study.settings();
-                    settings.plots[0].visible = visible;
-                    study.apply_settings(&[], settings).unwrap();
-                    for (point, expected) in [
-                        (Pos2::new(99.0, 60.0), true),
-                        (Pos2::new(99.0, 20.0), true),
-                        (Pos2::new(49.0, 20.0), false),
-                    ] {
-                        let found = if overlay {
-                            hit_test_indicator(point, &study, 3, 0..2, &coords, |v| {
-                                100.0 - v as f32
-                            })
-                        } else {
-                            hit_test_pane_indicator(point, &study, 3, 0..2, rect, &coords)
-                        };
-                        assert_eq!(
-                            found.is_some(),
-                            expected && visible,
-                            "candle, overlay {overlay}, {point:?}"
-                        );
+                ];
+                for calculation in [2, 0] {
+                    study
+                        .set_input(
+                            "calculation",
+                            crate::studies::InputValue::Choice(calculation),
+                        )
+                        .unwrap();
+                    study.calculate(&bars);
+                    for visible in [true, false] {
+                        let mut settings = study.settings();
+                        settings.plots[0].visible = visible;
+                        study.apply_settings(&[], settings).unwrap();
+                        for (point, expected) in [
+                            (Pos2::new(99.0, 60.0), true),
+                            (Pos2::new(99.0, 20.0), true),
+                            (Pos2::new(49.0, 20.0), false),
+                            (Pos2::new(60.0, 20.0), calculation == 0),
+                            (Pos2::new(60.0, 98.0), false),
+                        ] {
+                            let found = if overlay {
+                                hit_test_indicator(point, &study, 3, 0..2, &coords, |v| {
+                                    100.0 - v as f32
+                                })
+                            } else {
+                                hit_test_pane_indicator(point, &study, 3, 0..2, rect, &coords)
+                            };
+                            assert_eq!(
+                                found.is_some(),
+                                expected && visible,
+                                "candle, overlay {overlay}, {point:?}"
+                            );
+                        }
                     }
                 }
             }

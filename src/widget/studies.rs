@@ -2233,7 +2233,7 @@ mod tests {
             ("Vol Profile Session", "24 70 Up / down Trading day"),
             ("Time Weighted Average Price", "Session"),
             ("Trend Strength Index", "14 close"),
-            ("Higher Interval Candles", "1D"),
+            ("Higher Interval Candles", "1D OHLC"),
             ("Accelerator Oscillator", "hl2"),
             // Its legend names its moving average instead.
             ("Volume", ""),
