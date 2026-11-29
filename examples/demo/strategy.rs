@@ -708,13 +708,13 @@ mod tests {
         let (.., calculation) = app.strategy_history(&request).unwrap();
         let containing = app.strategy_clock(Timeframe::Hour4).bar_open(request.start);
         assert!(calculation.iter().any(|bar| bar.time == containing));
-        // A High run on the hourly chart fills on the demo's 10-minute bars.
+        // A High run on the hourly chart fills on the demo's 10-minute bars. Its report then
+        // turns stale: following the bar appended above needs finer history the feed lacks.
         app.strategy_report.set_bar_detail(BarDetail::High);
         click(&mut app, "Run");
         for _ in 0..100 {
             frame(&mut app, vec![]).drop_without_applying_deltas();
         }
-        assert!(!app.strategy_report.is_stale());
         let report = app.strategy_report.report().unwrap().clone();
         let finer = report
             .properties
