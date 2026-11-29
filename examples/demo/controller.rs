@@ -10983,6 +10983,144 @@ mod tests {
         );
     }
 
+    /// Line-end picks reach lines and curves through the demo, each as one undoable edit.
+    #[test]
+    fn selection_toolbar_line_end_marks_the_drawing_and_undoes() {
+        use eframe::App as _;
+        use egui_charts::drawings::{ArrowStyle, ChartPoint, Drawing, DrawingToolType};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-04T17:30:00Z".parse().unwrap(),
+            false,
+        );
+        app.live.set_paused(true);
+        settle(&mut app, &ctx);
+        ctx.enable_accesskit();
+        let id = app
+            .chart
+            .drawings()
+            .drawings
+            .iter()
+            .map(|d| d.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let n = app.bars.len();
+        let price = app.bars.last().unwrap().close;
+        for (offset, tool, first, last, end_price) in [
+            (0, DrawingToolType::TrendLine, n - 20, n - 5, price),
+            (1, DrawingToolType::Curve, n - 30, n - 10, price * 1.01),
+        ] {
+            let mut drawing = Drawing::new(id + offset, tool);
+            drawing.completed = true;
+            drawing.chart_points = vec![
+                ChartPoint::new(first as f32, price),
+                ChartPoint::new(last as f32, end_price),
+            ];
+            app.chart.drawings_mut().drawings.push(drawing);
+        }
+        let draw = |app: &mut DemoApp, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let nodes = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .clone();
+            output.drop_without_applying_deltas();
+            nodes
+        };
+        let click = |app: &mut DemoApp, node: &egui::accesskit::Node| {
+            let rect = node.bounds().unwrap();
+            let pos = egui::pos2(
+                (rect.x0 + rect.x1) as f32 / 2.0,
+                (rect.y0 + rect.y1) as f32 / 2.0,
+            );
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        for selected in [id, id + 1] {
+            app.chart.drawings_mut().select(selected);
+            draw(&mut app, vec![]);
+            let before = draw(&mut app, vec![]);
+            click(&mut app, &control(&before, "Line end").1);
+            let nodes = draw(&mut app, vec![]);
+            let (_, arrow) = nodes
+                .iter()
+                .find(|(id, node)| {
+                    node.label() == Some("Arrow")
+                        && node.role() != egui::accesskit::Role::Label
+                        && !before.iter().any(|(old_id, _)| old_id == id)
+                })
+                .expect("the line-end menu offers Arrow");
+            click(&mut app, arrow);
+            let drawing = app
+                .chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == selected)
+                .unwrap();
+            assert_eq!(drawing.arrow_end_style, ArrowStyle::Arrow);
+            assert_eq!(drawing.arrow_start_style, ArrowStyle::None);
+        }
+        for ends in [
+            [ArrowStyle::Arrow, ArrowStyle::None],
+            [ArrowStyle::None, ArrowStyle::None],
+        ] {
+            ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                    ..Default::default()
+                },
+                |ui| app.handle_keyboard(ui.ctx()),
+            )
+            .drop_without_applying_deltas();
+            for (selected, end) in [id, id + 1].into_iter().zip(ends) {
+                assert_eq!(
+                    app.chart
+                        .drawings()
+                        .drawings
+                        .iter()
+                        .find(|d| d.id == selected)
+                        .unwrap()
+                        .arrow_end_style,
+                    end
+                );
+            }
+        }
+    }
+
     #[test]
     fn depth_menu_requires_a_declaration_and_restores_its_view() {
         use eframe::App;
