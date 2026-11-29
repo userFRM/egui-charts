@@ -1340,6 +1340,12 @@ impl StudyTemplate {
                 | "Vol Profile Auto Anchored"
         ) && declares("show_rows")
         {
+            if declares("advertised_source") && !has("advertised_source") {
+                template
+                    .inputs
+                    .push(("advertised_source".to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
             if declares("whole_tick_rows") && !has("whole_tick_rows") {
                 template
                     .inputs
@@ -1934,6 +1940,8 @@ mod tests {
             tick_size: 0.0,
             period_minutes: 30,
             initial_balance_minutes: 60,
+            initial_balance_periods: 0,
+            auto_rows_nearest: false,
             value_area_pct: 0.70,
             display_mode: crate::model::TPODisplayMode::Letters,
             split_periods: false,
@@ -3463,7 +3471,127 @@ mod tests {
             r#"{"name":"Vol Profile Anchored","inputs":[["row_count",{"Length":30}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["start_time",{"Text":""}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfileAnchored.html","plots":[],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[4,16,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
         )
         .unwrap();
+        // Literal saves keep their source selection after advertised history arrives.
+        for name in [
+            "Vol Profile VR",
+            "Vol Profile FR",
+            "Vol Profile Session",
+            "Vol Profile Session HD",
+            "Vol Profile Periodic",
+            "Vol Profile Anchored",
+            "Vol Profile Auto Anchored",
+        ] {
+            use crate::model::{Bar, BarClock, Instrument, ProfileResolution, Timeframe};
+            use crate::studies::{StudyData, StudyDataRequest};
+            let mut legacy = saved.clone();
+            legacy.name = name.into();
+            legacy.inputs.retain(|(id, _)| {
+                id != "start_time" || name == "Vol Profile Anchored" || name == "Vol Profile FR"
+            });
+            if name == "Vol Profile Session HD" {
+                legacy
+                    .inputs
+                    .retain(|(id, _)| !matches!(id.as_str(), "row_count" | "row_size"));
+            }
+            let at = chrono::DateTime::UNIX_EPOCH;
+            let bars = [
+                Bar::new(at, 100.0, 110.0, 100.0, 105.0, 100.0),
+                Bar::new(
+                    at + chrono::TimeDelta::hours(1),
+                    100.0,
+                    110.0,
+                    100.0,
+                    105.0,
+                    100.0,
+                ),
+            ];
+            let fine = [
+                Bar::new(at, 100.0, 100.9, 100.0, 100.5, 70.0),
+                Bar::new(
+                    at + chrono::TimeDelta::minutes(30),
+                    109.5,
+                    110.0,
+                    109.1,
+                    109.5,
+                    30.0,
+                ),
+            ];
+            let request = StudyDataRequest {
+                symbol: String::new(),
+                timeframe: Some(Timeframe::Min30),
+                metric: None,
+            };
+            for mode in [0, 1, 2] {
+                let mut record = legacy.clone();
+                if mode == 1 {
+                    record.inputs.push((
+                        "source_interval".into(),
+                        InputValue::Timeframe(Some(Timeframe::Min30)),
+                    ));
+                }
+                let mut study = record.create().unwrap();
+                study.set_timeframe(Timeframe::Hour1);
+                let mut instrument =
+                    Instrument::new("X").with_supported_timeframes([Timeframe::Min30]);
+                if mode == 2 {
+                    instrument = instrument
+                        .with_profile_resolutions([ProfileResolution::new(Timeframe::Min30, None)]);
+                }
+                study.set_instrument(Some(&instrument));
+                study.calculate(&bars);
+                study.set_visible_range(0..2);
+                let before = study.volume_profiles(0..2)[0].profile.volume().to_vec();
+                study.update_data(
+                    &bars,
+                    0,
+                    &[StudyData {
+                        request: request.clone(),
+                        bars: &fine,
+                        clock: BarClock::new(Timeframe::Min30),
+                        instrument: None,
+                        timeframe: Timeframe::Min30,
+                        chart: None,
+                    }],
+                );
+                let after = study.volume_profiles(0..2)[0].profile.volume().to_vec();
+                if mode == 0 {
+                    assert_eq!(after, before, "saved source: {name}");
+                    let saved_again = StudyTemplate::from_study(study.as_ref());
+                    assert_eq!(
+                        StudyTemplate::from_study(saved_again.create().unwrap().as_ref()).inputs,
+                        saved_again.inputs
+                    );
+                } else {
+                    assert_ne!(
+                        after, before,
+                        "explicit or suggested source: {name}, {mode}"
+                    );
+                }
+            }
+            let fresh = crate::studies::IndicatorFactory::default()
+                .create(name)
+                .unwrap();
+            let mut restored = StudyTemplate::from_study(fresh.as_ref()).create().unwrap();
+            restored.set_timeframe(Timeframe::Hour1);
+            restored.set_instrument(Some(
+                &Instrument::new("X").with_supported_timeframes([Timeframe::Min30]),
+            ));
+            restored.calculate(&bars);
+            restored.set_visible_range(0..2);
+            assert_eq!(restored.data_requests(), [request], "new source: {name}");
+        }
         let study = saved.create().unwrap();
+        for id in ["candle_sides", "exact_opacity"] {
+            assert_eq!(
+                study
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == id)
+                    .map(|input| &input.value),
+                Some(&InputValue::Toggle(false)),
+                "older profile save: {id}"
+            );
+        }
         let mut expected_settings = saved.settings.clone();
         expected_settings.plots = (0..3)
             .map(|line| crate::studies::VolProfileSession::default().plot_style(line))
