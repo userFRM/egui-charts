@@ -15,10 +15,11 @@
 //! highlight. Like any session highlight it needs intraday bars: on intervals of a day or
 //! longer the study has no value.
 //!
-//! Each session can be drawn as a box from its high to its low, labelled with its name, range and
-//! average price (the mean of its closes), and crossed by lines at its open, close and average
-//! price. An overnight session is one session across midnight, and one lasting the whole day
-//! ends at its start time. Bars with a price that is not finite do not count.
+//! Each session can be drawn as a box from its high to its low, labelled below it with its name,
+//! range (in ticks of the symbol's tick size, or high minus low without one) and average price
+//! (the mean of its closes), and crossed by lines at its open, close and average price. An
+//! overnight session is one session across midnight, and one lasting the whole day ends at its
+//! start time. Bars with a price that is not finite do not count.
 //!
 //! # Example
 //! ```
@@ -79,9 +80,12 @@ pub struct TradingSessions {
     /// The instrument's decimals and those of the study's presentation settings.
     precision: Option<usize>,
     label_precision: Option<usize>,
-    /// Sorted by first bar, then slot, as `study_zones` and `labels` are.
+    /// The instrument's tick size, positive and finite, that session ranges are counted in.
+    tick: Option<f64>,
+    /// Sorted by first bar, then slot, as `study_zones` is.
     sessions: Vec<SessionSummary>,
     study_zones: Vec<StudyZone>,
+    /// Sorted by bar, then plot, as `Indicator::labels` requires.
     labels: Vec<StudyLabel>,
     /// The session each slot was building before the last of `source_len` bars, when known.
     before_last: Option<[Option<SessionSummary>; 3]>,
@@ -100,6 +104,18 @@ struct SessionSummary {
     close: f64,
     close_sum: f64,
     closes: usize,
+}
+
+impl SessionSummary {
+    /// The mean of its closes.
+    fn average(&self) -> f64 {
+        self.close_sum / self.closes as f64
+    }
+
+    /// The bar its label is centred on: the middle one, or the first of the two middle ones.
+    fn middle(&self) -> usize {
+        self.bars.start + (self.bars.len() - 1) / 2
+    }
 }
 
 /// The exchange time zones of the default sessions, each with the standard-time offset in hours
@@ -150,6 +166,7 @@ impl TradingSessions {
             average_lines: false,
             precision: None,
             label_precision: None,
+            tick: None,
             sessions: Vec::new(),
             study_zones: Vec::new(),
             labels: Vec::new(),
@@ -194,8 +211,9 @@ impl TradingSessions {
         self
     }
 
-    /// Which labels each session carries above its box: its name (on by default), its range
-    /// (high minus low) and its average price, the mean of its closes.
+    /// Which labels each session carries below its box: its name (on by default), its range
+    /// (its height in ticks of the instrument's tick size, or high minus low without one) and its
+    /// average price, the mean of its closes.
     pub fn with_labels(mut self, names: bool, ranges: bool, averages: bool) -> Self {
         self.name_labels = names;
         self.range_labels = ranges;
@@ -288,9 +306,8 @@ impl TradingSessions {
         before_last
     }
 
-    /// Writes the zones and label of `session`.
-    fn emit(&mut self, session: &SessionSummary) {
-        let average = session.close_sum / session.closes as f64;
+    /// Writes the zones of `session`.
+    fn emit_zones(&mut self, session: &SessionSummary) {
         let plot = 3 + session.slot;
         let line = |price: f64, plot: usize| StudyZone {
             bars: session.bars.clone(),
@@ -313,8 +330,13 @@ impl TradingSessions {
             self.study_zones.push(line(session.close, plot));
         }
         if self.average_lines {
-            self.study_zones.push(line(average, 6 + session.slot));
+            self.study_zones
+                .push(line(session.average(), 6 + session.slot));
         }
+    }
+
+    /// The label of `session`, centred below its box, unless it has no text.
+    fn label(&self, session: &SessionSummary) -> Option<StudyLabel> {
         let precision = self.label_precision.or(self.precision);
         let price = |value: f64| crate::scales::StudyFormat::Price.format(value, precision);
         let mut lines = Vec::new();
@@ -322,20 +344,25 @@ impl TradingSessions {
             lines.push(self.names[session.slot].clone());
         }
         if self.range_labels {
-            lines.push(format!("Range: {}", price(session.high - session.low)));
-        }
-        if self.average_labels {
-            lines.push(format!("Avg: {}", price(average)));
-        }
-        if !lines.is_empty() {
-            self.labels.push(StudyLabel {
-                bar: session.bars.start,
-                price: session.high,
-                text: lines.join("\n"),
-                placement: LabelPlacement::AboveRight,
-                plot: session.slot,
+            let range = session.high - session.low;
+            // Adding 0 writes the -0 that a malformed bar can round to as 0.
+            let ticks = self.tick.map(|tick| (range / tick).round() + 0.0);
+            lines.push(match ticks.filter(|ticks| ticks.is_finite()) {
+                Some(1.0) => "Range: 1 tick".to_owned(),
+                Some(ticks) => format!("Range: {ticks:.0} ticks"),
+                None => format!("Range: {}", price(range)),
             });
         }
+        if self.average_labels {
+            lines.push(format!("Avg: {}", price(session.average())));
+        }
+        (!lines.is_empty()).then(|| StudyLabel {
+            bar: session.middle(),
+            price: session.low,
+            text: lines.join("\n"),
+            placement: LabelPlacement::Below,
+            plot: session.slot,
+        })
     }
 
     /// Brings the sessions up to date. Each slot resumes the session its bars before `from` were
@@ -414,8 +441,18 @@ impl TradingSessions {
         self.before_last = (from < data.len()).then_some(before_last);
         tail.sort_by_key(|session| (session.bars.start, session.slot));
         for session in &tail {
-            self.emit(session);
+            self.emit_zones(session);
         }
+        // A kept session centred at or after `first` lost its label to the cut above.
+        let mut labels: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|session| session.middle() >= first)
+            .chain(&tail)
+            .filter_map(|session| self.label(session))
+            .collect();
+        labels.sort_by_key(|label| (label.bar, label.plot));
+        self.labels.append(&mut labels);
         self.sessions.append(&mut tail);
     }
 
@@ -687,13 +724,18 @@ impl Indicator for TradingSessions {
         let precision = instrument
             .and_then(crate::scales::instrument_price_precision)
             .map(usize::from);
+        let tick = instrument
+            .and_then(|instrument| instrument.tick_size)
+            .filter(|tick| tick.is_finite() && *tick > 0.0);
         let exchange = instrument
             .and_then(|instrument| instrument.time_zone.clone())
             .unwrap_or_else(TimezoneId::utc);
         // Only sessions without a time zone of their own move with the exchange.
         let changed = precision != self.precision
+            || tick != self.tick
             || (exchange != self.exchange && self.zones.iter().any(Option::is_none));
         self.precision = precision;
+        self.tick = tick;
         self.exchange = exchange;
         changed
     }
@@ -937,6 +979,9 @@ mod tests {
         let mut tick = all();
         let instrument = crate::model::Instrument::new("X").with_tick_size(0.001);
         tick.set_instrument(Some(&instrument));
+        let mut one_tick = all();
+        let instrument = crate::model::Instrument::new("X").with_tick_size(4.5);
+        one_tick.set_instrument(Some(&instrument));
         // The style tab's default of 0 decimals for the study's own values keeps the prices.
         let mut styled = crate::studies::ConfiguredStudy::new(Box::new(all()));
         styled.apply_settings(&[], styled.settings()).unwrap();
@@ -995,10 +1040,16 @@ mod tests {
                 Some(all_text),
             ),
             (
-                "instrument decimals",
+                "instrument tick",
                 Box::new(tick),
                 all_zones.clone(),
-                Some("Test\nRange: 4.500\nAvg: 10.833"),
+                Some("Test\nRange: 4500 ticks\nAvg: 10.833"),
+            ),
+            (
+                "one tick",
+                Box::new(one_tick),
+                all_zones.clone(),
+                Some("Test\nRange: 1 tick\nAvg: 10.8"),
             ),
             (
                 "default style precision",
@@ -1021,9 +1072,10 @@ mod tests {
             assert_eq!(labels.first().map(|l| l.text.as_str()), want_text, "{name}");
             if let Some(label) = labels.first() {
                 assert_eq!(labels.len(), 1, "{name}");
+                // Centred below the box, under the middle of its three bars.
                 assert_eq!(
                     (label.bar, label.price, label.placement, label.plot),
-                    (1, 13.0, LabelPlacement::AboveRight, 0),
+                    (2, 8.5, LabelPlacement::Below, 0),
                     "{name}"
                 );
             }
@@ -1092,6 +1144,31 @@ mod tests {
                 (24..27, 2.0, 1.0, 3)
             ]
         );
+    }
+
+    /// Hourly bars from 00:00 on the 15th to 03:00 on the 16th, a whole-day session and one from
+    /// 06:00 to 07:00. The labels keep bar order, as the chart reads them: the first day's, centred
+    /// on bar 11, follows the shorter session's at bar 6, and survives an update of the last bar,
+    /// which reads the shorter session again.
+    #[test]
+    fn centred_labels_stay_in_bar_order_through_updates() {
+        let time = |hour| NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+        let hours: Vec<Row> = (0..28)
+            .map(|hour| (15 + hour / 24, hour % 24, 1.0, 1.0, 1.0, 1.0))
+            .collect();
+        let mut data = bars(&hours);
+        let mut sessions = study("Day", 0, 0)
+            .with_session(1, "Short", time(6), time(7), TimezoneId::utc())
+            .with_shown(1, true);
+        let order = |sessions: &TradingSessions| -> Vec<_> {
+            let labels = sessions.labels().iter();
+            labels.map(|label| (label.bar, label.plot)).collect()
+        };
+        sessions.calculate(&data);
+        assert_eq!(order(&sessions), [(6, 1), (11, 0), (25, 0)]);
+        data[27].high = 2.0;
+        sessions.update(&data, 27);
+        assert_eq!(order(&sessions), [(6, 1), (11, 0), (25, 0)]);
     }
 
     /// A bar that does not count does not split a session, even when it is the newest when the
