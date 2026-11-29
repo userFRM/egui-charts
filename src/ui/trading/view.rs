@@ -6,7 +6,7 @@ use super::format::Numbers;
 use super::ticket::{
     self, Action, Market, OrderPreset, OrderTicket, QuantityLimit, order_quantity,
 };
-use super::{NOT_LIVE, Preview, Sent, Trading, executions};
+use super::{NOT_LIVE, Preview, Purpose, Sent, Trading, executions};
 use crate::chart::selection::SeriesId;
 use crate::chart::{
     TradingLineAction, TradingLineOptions, exit_request, held_exits, render_trading_lines,
@@ -143,7 +143,7 @@ impl Trading {
             };
             if let Some(request) = placed {
                 self.ticket.open = false;
-                self.place(request);
+                self.place(request, Purpose::Order);
                 return;
             }
         }
@@ -256,7 +256,7 @@ impl Trading {
     /// Sends what the ticket asked for.
     fn perform(&mut self, action: Option<Action>) {
         match action {
-            Some(Action::Place(request)) => self.place(request),
+            Some(Action::Place(request)) => self.place(request, Purpose::Order),
             Some(Action::Preview(request)) => {
                 if let Some(service) = self
                     .service
@@ -569,7 +569,7 @@ impl Trading {
             .show(ui.ctx(), &mut open);
             if result.is_confirmed() {
                 if let Some(preview) = self.preview.take() {
-                    self.place(preview.request);
+                    self.place(preview.request, Purpose::Order);
                 }
             } else if result.is_cancelled() || !open {
                 self.preview = None;
@@ -715,7 +715,7 @@ impl Trading {
             }
             if let Some(request) = lines.submitted {
                 self.ticket.open = false;
-                self.place(request);
+                self.place(request, Purpose::Order);
             }
         }
     }
@@ -829,25 +829,20 @@ impl Trading {
             return;
         }
         let reverse = matches!(action, Some(TradingLineAction::Reverse(_)));
-        let (position, mut order) = match action {
+        let (position, mut order, purpose) = match action {
             Some(TradingLineAction::Cancel(order)) => {
                 return self.cancel_order(order.id, Some(order.request));
             }
             Some(TradingLineAction::Modify(order, request)) => {
-                if let Some((service, key)) = self.live_service(Sent::Modify(order.request)) {
+                let sent = Sent::Modify(order.request, request.clone());
+                if let Some((service, key)) = self.live_service(sent) {
                     service.modify(order.id, request, self.inbox.reply(key));
                 }
                 return;
             }
-            Some(TradingLineAction::Exit(position, exit)) => (position, exit),
+            Some(TradingLineAction::Exit(position, exit)) => (position, exit, Purpose::Order),
             Some(TradingLineAction::Close(position) | TradingLineAction::Reverse(position))
-                if position.quantity != 0.0
-                    && if reverse {
-                        self.capabilities().reverse
-                    } else {
-                        self.capabilities().close
-                            && (part.is_none() || self.capabilities().partial_close)
-                    } =>
+                if position.quantity != 0.0 =>
             {
                 let side = if position.quantity > 0.0 {
                     OrderSide::Sell
@@ -855,25 +850,26 @@ impl Trading {
                     OrderSide::Buy
                 };
                 let size = position.quantity.abs();
-                let quantity = if reverse {
-                    size * 2.0
-                } else {
-                    part.unwrap_or(size)
+                let (quantity, purpose) = match part {
+                    _ if reverse => (size * 2.0, Purpose::Reverse),
+                    Some(part) if part < size => (part, Purpose::PartialClose),
+                    _ => (size, Purpose::Close),
                 };
                 let order = OrderRequest::new(&position.symbol, side, quantity, OrderType::Market);
-                (position, order)
+                (position, order, purpose)
             }
             _ => return,
         };
         if self.rules_ready && self.rules.symbol == order.symbol {
             order.time_in_force = self.rules.time_in_force[0];
-            self.place(order);
+            self.place(order, purpose);
         } else if !self.is_connected() {
-            self.refuse(Sent::Place(order), NOT_LIVE);
+            self.refuse(Sent::Place(order, purpose), NOT_LIVE);
         } else if let Some(service) = self.service.clone() {
             self.request_key += 2;
             service.rules(&order.symbol, self.inbox.reply(self.request_key));
-            self.placing.push((self.request_key, position, order));
+            self.placing
+                .push((self.request_key, position, order, purpose));
         }
     }
 }
@@ -2856,6 +2852,366 @@ mod tests {
                 .any(|t| t.message.contains("preview"))
         );
         assert!(broker.placed.lock().unwrap().is_empty());
+    }
+
+    /// Guards the preview confirmation against capabilities withdrawn while it is open: with
+    /// preview still offered, Place order sends the previewed request only while the account
+    /// accepts its order type and every exit it carries, up to the level maximum, and otherwise
+    /// refuses it with the reason and sends nothing. A regression places an order the account
+    /// no longer accepts.
+    #[test]
+    fn a_preview_confirmation_rechecks_the_order_against_the_account() {
+        use crate::model::TrailDistance;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let all = Capabilities {
+            market: true,
+            limit: true,
+            stop: true,
+            stop_limit: true,
+            trailing_stop: true,
+            brackets: true,
+            take_profit_levels: true,
+            take_profit_level_stops: true,
+            preview: true,
+            ..Capabilities::default()
+        };
+        let order = |order_type| OrderRequest::new("SYM", OrderSide::Buy, 1.0, order_type);
+        let limit = order(OrderType::Limit(99.0));
+        let with = |change: fn(&mut OrderRequest)| {
+            let mut request = limit.clone();
+            change(&mut request);
+            request
+        };
+        let levels = |request: &mut OrderRequest| {
+            request.take_profit_levels = vec![
+                TakeProfitLevel::new(105.0, 0.5),
+                TakeProfitLevel::new(107.0, 0.5),
+            ];
+        };
+        let order_type = "the account no longer accepts this order type";
+        let brackets = "the account no longer accepts take profits and stop losses with an order";
+        let several = "the account no longer accepts several take profits";
+        let level_stops = "the account no longer accepts a stop loss for each take-profit level";
+        let too_many = "the order has more take-profit levels than the account accepts";
+        let on_limit = "Buy 1 SYM limit 99.00";
+        // (previewed request, capability withdrawn after the estimate, refusal reason, order text)
+        type Row = (
+            OrderRequest,
+            fn(&mut Capabilities),
+            Option<&'static str>,
+            &'static str,
+        );
+        let rows: [Row; 12] = [
+            (
+                with(|r| {
+                    r.take_profit = Some(105.0);
+                    r.stop_loss = Some(95.0);
+                }),
+                |_| {},
+                None,
+                on_limit,
+            ),
+            (
+                order(OrderType::Market),
+                |c| c.market = false,
+                Some(order_type),
+                "Buy 1 SYM at market",
+            ),
+            (
+                limit.clone(),
+                |c| c.limit = false,
+                Some(order_type),
+                on_limit,
+            ),
+            (
+                order(OrderType::Stop(101.0)),
+                |c| c.stop = false,
+                Some(order_type),
+                "Buy 1 SYM stop 101.00",
+            ),
+            (
+                order(OrderType::StopLimit {
+                    stop: 101.0,
+                    limit: 101.5,
+                }),
+                |c| c.stop_limit = false,
+                Some(order_type),
+                "Buy 1 SYM stop 101.00 limit 101.50",
+            ),
+            (
+                order(OrderType::TrailingStop {
+                    distance: TrailDistance::Ticks {
+                        ticks: 4,
+                        tick_size: 0.25,
+                    },
+                    activation: None,
+                }),
+                |c| c.trailing_stop = false,
+                Some(order_type),
+                "Buy 1 SYM trailing stop 4 ticks",
+            ),
+            (
+                with(|r| r.take_profit = Some(105.0)),
+                |c| c.brackets = false,
+                Some(brackets),
+                on_limit,
+            ),
+            (
+                with(|r| r.stop_loss = Some(95.0)),
+                |c| c.brackets = false,
+                Some(brackets),
+                on_limit,
+            ),
+            (
+                with(levels),
+                |c| c.take_profit_levels = false,
+                Some(several),
+                on_limit,
+            ),
+            (
+                with(|r| {
+                    r.take_profit_levels = vec![
+                        TakeProfitLevel::new(105.0, 0.5),
+                        TakeProfitLevel::new(107.0, 0.5),
+                    ];
+                    r.take_profit_levels[1].stop_loss = Some(96.0);
+                }),
+                |c| c.take_profit_level_stops = false,
+                Some(level_stops),
+                on_limit,
+            ),
+            (
+                with(levels),
+                |c| c.max_take_profit_levels = Some(1),
+                Some(too_many),
+                on_limit,
+            ),
+            (
+                with(levels),
+                |c| c.max_take_profit_levels = Some(2),
+                None,
+                on_limit,
+            ),
+        ];
+        for (request, withdraw, reason, text) in rows {
+            let broker = Arc::new(Recorder::default());
+            let mut trading = Trading::default();
+            trading.set_service(broker.clone());
+            let ctx = egui::Context::default();
+            trading.poll(&ctx, &mut Toasts::new());
+            let account =
+                |capabilities| AccountEvent::Account(Account::new("USD", 0.0, capabilities));
+            trading.apply(&ctx, account(all), &mut Toasts::new());
+            trading.perform(Some(Action::Preview(request.clone())));
+            let (asked, reply) = broker.previews.lock().unwrap().pop().unwrap();
+            assert_eq!(asked, request);
+            reply.send(Ok(OrderPreview::default()));
+            trading.poll(&ctx, &mut Toasts::new());
+            let mut withdrawn = all;
+            withdraw(&mut withdrawn);
+            trading.apply(&ctx, account(withdrawn), &mut Toasts::new());
+            let mut chart = Chart::new(crate::model::BarData::new());
+            chart.symbol = "SYM".into();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1000.0, 600.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(
+                    |ui, (trading, chart, toasts): &mut (Trading, Chart, Toasts)| {
+                        trading.poll(ui.ctx(), toasts);
+                        chart.show(ui);
+                        trading.show(ui, chart);
+                    },
+                    (trading, chart, Toasts::new()),
+                );
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Place order")
+                .click();
+            harness.run();
+            assert!(harness.query_by_label("Order preview").is_none(), "{text}");
+            let placed = std::mem::take(&mut *broker.placed.lock().unwrap());
+            let messages: Vec<_> = (harness.state().2.toasts().iter())
+                .map(|toast| toast.message.clone())
+                .collect();
+            match reason {
+                None => {
+                    assert_eq!(placed, [request], "{text}");
+                    assert!(messages.is_empty(), "{messages:?}");
+                }
+                Some(reason) => {
+                    assert!(placed.is_empty(), "{text}: {reason}");
+                    assert_eq!(messages, [format!("Order refused: {text}: {reason}")]);
+                }
+            }
+        }
+    }
+
+    /// Guards a staged change to a working order against capabilities withdrawn before its
+    /// confirmation: with modify still allowed, Modify order sends the change only while the
+    /// account accepts each exit the change adds, up to the level maximum, and keeps the exits
+    /// the order already carries, moved or not. A regression adds a stop loss or take-profit
+    /// levels the account no longer accepts, or refuses a change that only moves the order and
+    /// its existing exits.
+    #[test]
+    fn a_modification_confirmation_rechecks_the_exits_it_adds() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let all = Capabilities {
+            limit: true,
+            modify: true,
+            brackets: true,
+            take_profit_levels: true,
+            take_profit_level_stops: true,
+            ..Capabilities::default()
+        };
+        let bare = OrderRequest::new("SYM", OrderSide::Buy, 1.0, OrderType::Limit(99.0));
+        let mut protected = bare.clone();
+        protected.take_profit = Some(105.0);
+        protected.stop_loss = Some(95.0);
+        let mut levels = bare.clone();
+        levels.take_profit_levels = vec![
+            TakeProfitLevel::new(105.0, 0.5),
+            TakeProfitLevel::new(107.0, 0.5),
+        ];
+        levels.take_profit_levels[1].stop_loss = Some(96.0);
+        let with = |request: &OrderRequest, change: fn(&mut OrderRequest)| {
+            let mut request = request.clone();
+            change(&mut request);
+            request
+        };
+        let brackets = "the account no longer accepts take profits and stop losses with an order";
+        let several = "the account no longer accepts several take profits";
+        let level_stops = "the account no longer accepts a stop loss for each take-profit level";
+        let too_many = "the order has more take-profit levels than the account accepts";
+        // (working order, its change, capability withdrawn before confirmation, refusal reason)
+        type Row = (
+            OrderRequest,
+            OrderRequest,
+            fn(&mut Capabilities),
+            Option<&'static str>,
+        );
+        let rows: [Row; 11] = [
+            (
+                bare.clone(),
+                with(&bare, |r| r.stop_loss = Some(95.0)),
+                |_| {},
+                None,
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| r.stop_loss = Some(95.0)),
+                |c| c.brackets = false,
+                Some(brackets),
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| r.take_profit = Some(105.0)),
+                |c| c.brackets = false,
+                Some(brackets),
+            ),
+            (bare.clone(), levels.clone(), |_| {}, None),
+            (
+                bare.clone(),
+                levels.clone(),
+                |c| c.brackets = false,
+                Some(several),
+            ),
+            (
+                bare.clone(),
+                levels.clone(),
+                |c| c.take_profit_levels = false,
+                Some(several),
+            ),
+            (
+                bare.clone(),
+                levels.clone(),
+                |c| c.take_profit_level_stops = false,
+                Some(level_stops),
+            ),
+            (
+                bare.clone(),
+                levels.clone(),
+                |c| c.max_take_profit_levels = Some(1),
+                Some(too_many),
+            ),
+            (
+                protected.clone(),
+                with(&protected, |r| r.order_type = OrderType::Limit(98.5)),
+                |c| c.brackets = false,
+                None,
+            ),
+            (
+                protected.clone(),
+                with(&protected, |r| r.stop_loss = Some(94.0)),
+                |c| c.brackets = false,
+                None,
+            ),
+            (
+                levels.clone(),
+                with(&levels, |r| r.take_profit_levels[1].stop_loss = Some(97.0)),
+                |c| {
+                    c.take_profit_levels = false;
+                    c.take_profit_level_stops = false;
+                    c.max_take_profit_levels = Some(1);
+                },
+                None,
+            ),
+        ];
+        for (old, change, withdraw, reason) in rows {
+            let order = Order::new(OrderId::new("7"), old, OrderStatus::Working);
+            let broker = Arc::new(Recorder {
+                state: vec![AccountEvent::Order(order.clone())],
+                ..Recorder::default()
+            });
+            let mut trading = Trading::default();
+            trading.set_service(broker.clone());
+            let ctx = egui::Context::default();
+            trading.poll(&ctx, &mut Toasts::new());
+            let account =
+                |capabilities| AccountEvent::Account(Account::new("USD", 0.0, capabilities));
+            trading.apply(&ctx, account(all), &mut Toasts::new());
+            // The chart's rules: loading another symbol's would discard the confirmation.
+            trading.load_rules("SYM");
+            trading.ask(TradingLineAction::Modify(order, change.clone()), false);
+            let mut withdrawn = all;
+            withdraw(&mut withdrawn);
+            trading.apply(&ctx, account(withdrawn), &mut Toasts::new());
+            let mut chart = Chart::new(crate::model::BarData::new());
+            chart.symbol = "SYM".into();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1000.0, 600.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(
+                    |ui, (trading, chart, toasts): &mut (Trading, Chart, Toasts)| {
+                        trading.poll(ui.ctx(), toasts);
+                        chart.show(ui);
+                        trading.show(ui, chart);
+                    },
+                    (trading, chart, Toasts::new()),
+                );
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Modify order")
+                .click();
+            harness.run();
+            assert!(harness.state().0.pending.is_none());
+            let modified = std::mem::take(&mut *broker.modified.lock().unwrap());
+            let messages: Vec<_> = (harness.state().2.toasts().iter())
+                .map(|toast| toast.message.clone())
+                .collect();
+            match reason {
+                None => {
+                    assert_eq!(modified, [(OrderId::new("7"), change)]);
+                    assert!(messages.is_empty(), "{messages:?}");
+                }
+                Some(reason) => {
+                    assert!(modified.is_empty(), "{reason}");
+                    assert_eq!(
+                        messages,
+                        [format!("Change refused: Buy 1 SYM limit 99.00: {reason}")]
+                    );
+                }
+            }
+        }
     }
 
     /// Guards the quantity a partial close sends. With `Capabilities::partial_close` the account
