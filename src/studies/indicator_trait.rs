@@ -9,7 +9,7 @@ use crate::studies::IndicatorValues;
 use egui::Color32;
 
 // All existing Indicator implementations (including borrowed and unsized ones) receive
-// this private supertrait. Only chart-owned 'static instances are inspected. Erasing the
+// this private supertrait. Only owned 'static instances are inspected. Erasing the
 // *conversion function*, rather than coercing an arbitrary ?Sized self into dyn Any, keeps
 // that blanket implementation unconstrained. No study can override its concrete identity.
 pub(crate) trait ConcreteStudy {
@@ -17,7 +17,7 @@ pub(crate) trait ConcreteStudy {
     fn concrete_study(&self, cast: &dyn std::any::Any) -> Option<&dyn std::any::Any>
     where
         Self: 'static;
-    #[cfg(feature = "widget")]
+    #[cfg(any(feature = "widget", feature = "studies"))]
     fn concrete_study_mut(&mut self, cast: &dyn std::any::Any) -> Option<&mut dyn std::any::Any>
     where
         Self: 'static;
@@ -32,7 +32,7 @@ impl<T: ?Sized> ConcreteStudy for T {
         cast.downcast_ref::<fn(&T) -> &dyn std::any::Any>()
             .map(|cast| cast(self))
     }
-    #[cfg(feature = "widget")]
+    #[cfg(any(feature = "widget", feature = "studies"))]
     fn concrete_study_mut(&mut self, cast: &dyn std::any::Any) -> Option<&mut dyn std::any::Any>
     where
         Self: 'static,
@@ -219,6 +219,17 @@ pub trait Indicator: Send + ConcreteStudy {
     /// Sparse projected price bands, with fractional endpoints in future whitespace.
     fn projections(&self) -> &[super::StudyProjection] {
         &[]
+    }
+
+    /// Optional caption inside a projected band. The painter omits it when the visible
+    /// band cannot fit the text. Keep captions from the last calculation.
+    fn projection_text(&self, _projection: &super::StudyProjection) -> Option<&str> {
+        None
+    }
+
+    /// Close the left edge of projected bands. False preserves the open-left outline.
+    fn projections_closed(&self) -> bool {
+        false
     }
 
     /// A labelled table of the latest study statistics, drawn independently of the plots.
@@ -1223,9 +1234,9 @@ pub trait Indicator: Send + ConcreteStudy {
     }
 }
 
-#[cfg(feature = "widget")]
+#[cfg(any(feature = "widget", feature = "studies"))]
 impl dyn Indicator {
-    #[cfg(feature = "studies")]
+    #[cfg(all(feature = "widget", feature = "studies"))]
     pub(crate) fn concrete<T: 'static>(&self) -> Option<&T> {
         let cast: fn(&T) -> &dyn std::any::Any = |value| value;
         ConcreteStudy::concrete_study(self, &cast)?.downcast_ref()
