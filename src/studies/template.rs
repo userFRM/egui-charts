@@ -1439,6 +1439,12 @@ impl StudyTemplate {
                 template.inputs.retain(|(id, _)| id != "trend");
                 changed = true;
             }
+            // Single patterns saved before the seed choice keep the 14-candle body mean.
+            let id = crate::studies::CandlestickPatterns::BODY_AVERAGE_ID;
+            if declares(id) && !has(id) {
+                template.inputs.push((id.to_owned(), InputValue::Choice(1)));
+                changed = true;
+            }
             if self.settings.plots.len() == 3 {
                 let settings = &mut template.settings;
                 settings.plots = vec![self.settings.plots[line]];
