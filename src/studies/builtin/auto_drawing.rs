@@ -2043,7 +2043,7 @@ mod tests {
             let save = StudyTemplate::from_study(host.create(name).unwrap().as_ref());
             assert_eq!(
                 input_values(save.create_with(&host).unwrap().as_ref()),
-                input_values(host.create(name).unwrap().as_ref())
+                input_values(&ConfiguredStudy::new(host.create(name).unwrap()))
             );
         }
         fn omitted_with_name(saved: &StudyTemplate, name: &str) -> StudyTemplate {
