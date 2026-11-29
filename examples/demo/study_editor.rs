@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// The native sample study, still registered so that charts saved with it open.
 const TITLE: &str = "Sample close difference";
-const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"message\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
+const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
     pub open: bool,
@@ -691,6 +691,34 @@ mod tests {
         );
     }
 
+    /// Clicks the control named `label` through AccessKit, as assistive technology does, which
+    /// reaches a list entry scrolled out of view too.
+    fn activate(app: &mut DemoApp, ctx: &egui::Context, label: &str) {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        ctx.enable_accesskit();
+        let output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let update = output.platform_output.accesskit_update.as_ref();
+        let nodes = update.expect("an AccessKit update").nodes.clone();
+        output.drop_without_applying_deltas();
+        let (target_node, _) = *super::super::tests::control(&nodes, label);
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: None,
+        };
+        render(app, ctx, vec![Event::AccessKitActionRequest(request)]);
+    }
+
     fn edit(app: &mut DemoApp, ctx: &egui::Context, old: &str, new: &str) {
         click(app, ctx, old);
         render(
@@ -1044,8 +1072,9 @@ mod tests {
         );
     }
 
-    /// An applied script's alert call is a condition of its study: Add alert offers it, the
-    /// alert fires on it, and it is still there after a restart.
+    /// An applied script's alert call is a condition of its study: Add alert offers it, choosing
+    /// it fills its message in, the alert fires on it with that message, and it is still there
+    /// after a restart.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
         use egui_charts::model::{AlertCondition, AlertSource};
@@ -1062,30 +1091,43 @@ mod tests {
         app.execute_search_command(&ctx, "sample-study");
         app.sample_study.editor.open_document(
             "Positive close",
-            "alert(\"Close above zero\", close > 0.0);\nplot(\"Close\", close);",
+            "alert(\"Close above zero\", close > 0.0, \"{{ticker}} closed above zero\");\n\
+             plot(\"Close\", close);",
         );
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
 
         app.open_alert(None);
-        let (source, _) = (app.alert_dialog.sources.iter())
-            .find(|(_, name)| name.to_string() == "Positive close: Close above zero")
+        // The script's condition is the only one, so "Study condition" chooses it.
+        let conditions: Vec<_> = (app.alert_dialog.sources.iter())
+            .filter(|(source, _)| matches!(source, AlertSource::StudyCondition { .. }))
             .cloned()
-            .expect("the dialog offers the script's condition");
+            .collect();
+        let [(source, name)] = conditions.as_slice() else {
+            panic!("{conditions:?}");
+        };
         assert!(matches!(
             source,
             AlertSource::StudyCondition { condition: 0, .. }
         ));
-        app.alert_dialog.alert.source = source.clone();
-        app.alert_dialog.alert.condition = AlertCondition::Holds;
-        let created = app.alert_host.engine().alerts().len();
+        assert_eq!(name.to_string(), "Positive close: Close above zero");
+        assert_eq!(name.default_message(), Some("{{ticker}} closed above zero"));
+        let source = source.clone();
         // The modal places its controls from its second frame on.
         render(&mut app, &ctx, Vec::new());
+        activate(&mut app, &ctx, "Condition");
+        activate(&mut app, &ctx, "Study condition");
+        let chosen = &app.alert_dialog.alert;
+        assert_eq!(chosen.source, source);
+        assert_eq!(chosen.condition, AlertCondition::Holds);
+        assert_eq!(chosen.message, "{{ticker}} closed above zero");
+        let created = app.alert_host.engine().alerts().len();
         click(&mut app, &ctx, "Save alert");
         let alerts = app.alert_host.engine().alerts();
         assert_eq!(alerts.len(), created + 1);
         let alert = alerts.last().unwrap().clone();
         assert_eq!(alert.source, source);
+        assert_eq!(alert.message, "{{ticker}} closed above zero");
 
         // Every close of the generated feed is above zero, so the alert fires once.
         let fired = app.alerts.log().len();
@@ -1102,10 +1144,9 @@ mod tests {
             app.poll_alerts(&ctx);
         }
         assert_eq!(app.alerts.log().len(), fired + 1);
-        assert_eq!(
-            Some(&app.alerts.log().back().unwrap().id),
-            alert.id.as_ref()
-        );
+        let delivered = app.alerts.log().back().unwrap();
+        assert_eq!(Some(&delivered.id), alert.id.as_ref());
+        assert_eq!(delivered.message, "SAMPLE closed above zero");
 
         // The restarted application keeps the alert and the study its condition belongs to.
         let answered = super::super::owndata::store::Saved {
