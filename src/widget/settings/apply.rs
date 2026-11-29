@@ -172,6 +172,14 @@ impl ChartSettingsState {
             price_source: Some(chart.config().price_source),
             events: chart.event_visibility().clone(),
             show_session_breaks: Some(config.show_session_breaks),
+            conflation: Some(match config.conflation_threshold {
+                None => super::Conflation::Off,
+                Some(pixels) if pixels.is_finite() && pixels > 0.0 => {
+                    super::Conflation::Threshold(pixels)
+                }
+                // Other host thresholds draw as one pixel, and NaN cannot round-trip in JSON.
+                Some(_) => super::Conflation::Threshold(1.0),
+            }),
             extended_hours: Some(chart.extended_hours()),
             overnight_hours: Some(chart.overnight_hours()),
             back_adjust_futures: chart.back_adjust_futures,
@@ -528,6 +536,15 @@ impl ChartSettingsState {
     /// merges and splits carried over from the chart, which were made for the old values;
     /// [`Chart::set_chart_type_params`] sets them as given.
     pub fn apply_to_chart(&self, chart: &mut Chart) -> Result<(), ChartSettingsError> {
+        self.apply(chart, false)
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn preview_on_chart(&self, chart: &mut Chart) -> Result<(), ChartSettingsError> {
+        self.apply(chart, true)
+    }
+
+    fn apply(&self, chart: &mut Chart, preview: bool) -> Result<(), ChartSettingsError> {
         let timezone = self.validate()?;
         if let Some(params) = &self.chart_type_params {
             if let Some(error) = params.invalid(chart.chart_type()) {
@@ -544,7 +561,10 @@ impl ChartSettingsState {
             chart.config_mut().price_source = source;
         }
         chart.set_liquidity_heatmap_config(self.order_flow.heatmap);
-        chart.set_depth_retention(self.order_flow.heatmap_retention);
+        // Trimming tiers also changes live sampling, so keep both until acceptance.
+        if !preview {
+            chart.set_depth_retention(self.order_flow.heatmap_retention);
+        }
         chart.set_liquidity_heatmap(self.order_flow.show_heatmap);
         chart.set_order_book_view(self.order_flow.order_book.clone());
         chart.set_order_book_visible(self.order_flow.show_order_book);
@@ -763,6 +783,13 @@ impl ChartSettingsState {
             config.price_target_negative_color = color;
         }
 
+        if let Some(conflation) = self.conflation {
+            config.conflation_threshold = match conflation {
+                super::Conflation::Off => None,
+                super::Conflation::Threshold(pixels) => Some(pixels),
+            };
+        }
+
         set_unless_resolved(
             &mut config.vertical_grid_color,
             config.grid_color,
@@ -855,7 +882,10 @@ impl ChartSettingsState {
         chart.applied_config_scale_mode = mode;
         if mode != chart.state.price_scale().options().mode {
             chart.state.price_scale_mut().reset();
-            chart.state.clear_zoom_history();
+            // A preview can return to the scale mode these zoom steps belong to.
+            if !preview {
+                chart.state.clear_zoom_history();
+            }
         }
         if self.scales_and_lines.auto_scale {
             chart.state.price_scale_mut().reset();

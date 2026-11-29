@@ -404,6 +404,8 @@ pub struct DemoApp {
     spreads: Vec<comparison::Spread>,
     storage: Arc<storage::DemoStorage>,
     workspace_recovery: storage::WorkspaceRecovery,
+    /// Storage polls during a settings preview read the committed chart at most once a second.
+    preview_storage_polled_at: Option<f64>,
     settings: Box<egui_charts::services::SettingsStore>,
     /// Changes of the chart arrangement, which autosave counts with the charts' edits.
     grid_edits: u64,
@@ -791,6 +793,7 @@ impl DemoApp {
             )),
             storage,
             workspace_recovery: storage::WorkspaceRecovery::default(),
+            preview_storage_polled_at: None,
             grid_edits: 0,
             study_templates: TemplateDialog::new(StoreKind::StudyTemplates),
             // Filled from the chart's bindings each time it opens.
@@ -1639,7 +1642,10 @@ impl DemoApp {
         self.show_templates(ctx);
 
         // Chart settings.
-        match self.settings_dialog.show(ctx, &self.theme) {
+        match self
+            .settings_dialog
+            .show_preview_for_chart(ctx, &self.theme, &mut self.chart)
+        {
             SettingsAction::Apply(state) => self.apply_chart_settings(*state),
             SettingsAction::ApplyToAll(state) => {
                 self.request_layout_copy(LayoutCopy::Settings(state))
@@ -1897,9 +1903,9 @@ impl DemoApp {
         };
         if result.is_confirmed() {
             self.apply_layout_copy(copy);
-        } else if let LayoutCopy::Settings(state) = copy {
-            // The edits came from the dialog, which closed for this prompt; hand them back.
-            self.settings_dialog.open(*state);
+        } else if matches!(copy, LayoutCopy::Settings(_)) {
+            // Resume the pending edits with the baseline from before the dialog opened.
+            self.settings_dialog.is_open = true;
         }
     }
 
@@ -2038,6 +2044,9 @@ impl DemoApp {
 
 impl eframe::App for DemoApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let resume_preview = self
+            .settings_dialog
+            .suspend_preview_for_chart(&mut self.chart);
         storage.remove_string("replay_session_recording");
         eframe::set_value(
             storage,
@@ -2127,6 +2136,7 @@ impl eframe::App for DemoApp {
         {
             eframe::set_value(storage, "replay_session_recording", saved);
         }
+        resume_preview(&mut self.chart);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2181,7 +2191,13 @@ impl eframe::App for DemoApp {
         if let Some(error) = self.audio.take_error() {
             self.toasts.error(error);
         }
-        self.poll_storage(&ctx);
+        if !self.settings_dialog.is_open {
+            let resume_preview = self
+                .settings_dialog
+                .suspend_preview_for_chart(&mut self.chart);
+            self.poll_storage(&ctx);
+            resume_preview(&mut self.chart);
+        }
 
         // Drive replay before laying out the chart so its window is current.
         self.poll_recording(&ctx);
@@ -2321,7 +2337,23 @@ impl eframe::App for DemoApp {
             eframe::set_value(storage, "demo_formatting", &self.formatting);
             storage.flush();
         }
-        self.poll_workspace(&ctx);
+        let now = ctx.input(|input| input.time);
+        if !self.settings_dialog.is_open
+            || self
+                .preview_storage_polled_at
+                .is_none_or(|last| now - last >= 1.0)
+        {
+            let resume_preview = self
+                .settings_dialog
+                .suspend_preview_for_chart(&mut self.chart);
+            if self.settings_dialog.is_open {
+                self.poll_storage(&ctx);
+            }
+            self.poll_workspace(&ctx);
+            resume_preview(&mut self.chart);
+            self.preview_storage_polled_at = Some(now);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
         self.storage.flush(frame.storage_mut());
 
         // Repaint continuously while replay is playing.
@@ -7970,7 +8002,8 @@ mod tests {
     }
 
     /// The menu actions reach the other chart, which lacks nothing, without a prompt; a chart
-    /// without bars is named first, and the copy waits for the answer.
+    /// without bars is named first, and the copy waits for the answer. Declining a settings copy
+    /// resumes its pending preview, which Cancel still restores without recording an edit.
     #[test]
     fn layout_copy_actions_reach_other_charts_and_prompt_for_what_they_lack() {
         let ctx = egui::Context::default();
@@ -8007,6 +8040,67 @@ mod tests {
         app.chart.set_indicator_source(linked, source).unwrap();
         app.handle_study_context(&ctx, linked, StudyContextMenuAction::AddToLayout);
         assert!(app.layout_copy_prompt.is_none());
+
+        let edits = app.chart.edit_count();
+        app.open_chart_settings_dialog();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+        harness.run();
+        harness.get_by_label("Body").click();
+        harness.run();
+        assert!(
+            !harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        let pending = harness.state().settings_dialog.settings().clone();
+        harness.state_mut().settings_dialog.close();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        harness.state_mut().layout_copy_prompt = Some((
+            LayoutCopy::Settings(Box::new(pending)),
+            "Some charts cannot take these settings.".into(),
+        ));
+        harness.run();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().layout_copy_prompt.is_none());
+        assert!(harness.state().settings_dialog.is_open);
+        assert!(
+            !harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .chart
+                .chart_type_params()
+                .styles
+                .candles
+                .body_visible
+        );
+        assert_eq!(harness.state().chart.edit_count(), edits);
     }
 
     pub(super) fn ui_frame(
@@ -10880,6 +10974,127 @@ mod tests {
     #[derive(Default)]
     pub(super) struct AppStorage(std::collections::HashMap<String, String>);
 
+    /// Recovery and exit saves keep accepted settings while a new Body and event edit previews.
+    #[test]
+    fn pending_settings_stay_out_of_workspace_recovery() {
+        use eframe::App;
+        for periodic in [false, true] {
+            let ctx = egui::Context::default();
+            let at = "2026-11-18T15:30:00Z".parse().unwrap();
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                at,
+                true,
+            );
+            for _ in 0..3 {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.chart.show(ui);
+                })
+                .drop_without_applying_deltas();
+            }
+            let mut accepted = ChartSettingsState::from_chart(&app.chart);
+            accepted.candle_colors.show_wick = false;
+            accepted.events.show_news = true;
+            app.apply_chart_settings(accepted);
+            app.capture_layout()
+                .expect("the loaded chart is ready to save");
+            app.open_chart_settings_dialog();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+            harness.run();
+            harness.get_by_label("Body").click();
+            harness.run();
+            harness.get_by_label("Events").click();
+            harness.run();
+            harness.get_by_label("News").click();
+            harness.run();
+            assert!(harness.state().settings_dialog.is_open);
+            assert!(
+                !harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible
+            );
+            assert!(!harness.state().chart.event_visibility().show_news);
+            let edits = harness.state().chart.edit_count();
+            let mut storage = AppStorage::default();
+            if periodic {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        time: Some(10.0),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        harness
+                            .state_mut()
+                            .ui(ui, &mut eframe::Frame::_new_kittest())
+                    },
+                )
+                .drop_without_applying_deltas();
+                harness.state().storage.persist(&mut storage);
+            } else {
+                harness.state_mut().save(&mut storage);
+                let events: egui_charts::model::EventVisibility =
+                    eframe::get_value(&storage, "event_visibility").unwrap();
+                assert!(
+                    events.show_news,
+                    "exit settings must keep the accepted event choice"
+                );
+            }
+            let documents: std::collections::HashMap<String, String> =
+                eframe::get_value(&storage, "templates").unwrap();
+            assert!(
+                documents.contains_key("workspace"),
+                "a valid checkpoint must be written"
+            );
+            assert!(harness.state().settings_dialog.is_open);
+            assert!(
+                !harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible,
+                "saving must leave the preview visible"
+            );
+            assert_eq!(harness.state().chart.edit_count(), edits);
+            harness.get_by_label("Cancel").click();
+            harness.run();
+            assert!(
+                harness
+                    .state()
+                    .chart
+                    .chart_type_params()
+                    .styles
+                    .candles
+                    .body_visible
+            );
+            let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            cc.storage = Some(&storage);
+            let restored = DemoApp::new_at(&cc, at, true);
+            let candles = &restored.chart.chart_type_params().styles.candles;
+            assert!(
+                candles.body_visible,
+                "pending Body must not be recovered ({periodic})"
+            );
+            assert!(
+                !candles.wick_visible,
+                "earlier accepted changes must survive"
+            );
+            assert!(restored.chart.event_visibility().show_news);
+        }
+    }
+
     impl eframe::Storage for AppStorage {
         fn get_string(&self, key: &str) -> Option<String> {
             self.0.get(key).cloned()
@@ -13492,6 +13707,67 @@ mod tests {
         assert_eq!(custom.sessions.len(), 2);
     }
 
+    /// Canvas choices preview on the active chart, change dense-bar grouping and persist.
+    #[test]
+    fn chart_settings_conflation_reaches_the_demo_chart() {
+        use egui::accesskit::Role;
+        use egui_charts::widget::settings::Conflation;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        // At 0.25 physical pixels per bar, a 1-pixel group has 4 bars, a 4-pixel group 16.
+        assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 4);
+        app.open_chart_settings_dialog();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut Box<DemoApp>| app.show_dialogs(ui.ctx()), app);
+        harness.run();
+        harness.get_by_label("Canvas").click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Data conflation")
+            .click();
+        harness.run();
+        harness.get_by_label("Below 4 px").click();
+        harness.run();
+        assert!(harness.state().settings_dialog.is_open);
+        assert_eq!(
+            harness.state().chart.config().conflation_threshold,
+            Some(4.0)
+        );
+        harness.get_by_label("Ok").click();
+        harness.run();
+        assert_eq!(harness.state_mut().chart.prepare_conflation(0.25, 1.0), 16);
+        harness.state_mut().open_chart_settings_dialog();
+        harness.run();
+        harness.get_by_label("Canvas").click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Data conflation")
+            .click();
+        harness.run();
+        harness.get_by_label("Off").click();
+        harness.run();
+        assert!(harness.state().settings_dialog.is_open);
+        assert_eq!(harness.state().chart.config().conflation_threshold, None);
+        harness.get_by_label("Ok").click();
+        harness.run();
+        let app = harness.state_mut();
+        assert!(!app.settings_dialog.is_open);
+        assert_eq!(app.chart.config().conflation_threshold, None);
+        assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 1);
+        let saved = serde_json::to_string(&ChartSettingsState::from_chart(&app.chart)).unwrap();
+        let restored: ChartSettingsState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.conflation, Some(Conflation::Off));
+        app.chart.config_mut().conflation_threshold = Some(2.0);
+        restored.apply_to_chart(&mut app.chart).unwrap();
+        assert_eq!(app.chart.prepare_conflation(0.25, 1.0), 1);
+    }
+
     /// The demo's chart settings offer the Overnight background switch, and Ok hides the
     /// overnight background of its chart while the post-market stays shaded.
     #[test]
@@ -13841,7 +14117,7 @@ mod tests {
     }
 
     /// The demo opens the footprint colouring rows, hides side shade pickers when unused,
-    /// and applies the accepted choice to its chart.
+    /// previews the choice on its chart and keeps it with Ok.
     #[test]
     fn footprint_colourings_reach_the_chart_through_demo_settings() {
         use egui_charts::model::FootprintColor;
@@ -13902,8 +14178,8 @@ mod tests {
         assert!(scroll_to(&mut app, "Buy shade 1").is_none());
         assert_eq!(
             app.chart.chart_type_params().footprint_color_by,
-            FootprintColor::VolumeSteps,
-            "the choice stays staged until Ok"
+            FootprintColor::LargerSide,
+            "the chart previews the choice"
         );
         let ok = scroll_to(&mut app, "Ok").expect("Ok");
         ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
