@@ -1546,7 +1546,7 @@ fn high_detail(chart: Timeframe) -> Option<Timeframe> {
     if chart.is_trade_based() {
         return None;
     }
-    let minutes = |count| Timeframe::Custom(NonZeroU64::new(count * 60).expect("nonzero"));
+    let minutes = |count: u64| Timeframe::Custom(NonZeroU64::new(count * 60).expect("nonzero"));
     // From each chart interval in seconds, the finer interval used up to the next row.
     let rows = [
         (1, Timeframe::Sec1),

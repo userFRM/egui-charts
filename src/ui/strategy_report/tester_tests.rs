@@ -1246,7 +1246,7 @@ fn requested_history_is_scoped_and_superseded_by_edits_and_chart_changes() {
 
 #[test]
 fn high_bar_detail_requests_finer_history_from_the_chart_interval() {
-    let minutes = |count| Timeframe::Custom(NonZeroU64::new(count * 60).unwrap());
+    let minutes = |count: u64| Timeframe::Custom(NonZeroU64::new(count * 60).unwrap());
     let mut tester = StrategyTester::default();
     tester.set_bar_detail(BarDetail::High);
     // Each Run reads the chart interval. Two minutes divide neither 15 nor 25 minutes.
