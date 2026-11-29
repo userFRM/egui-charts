@@ -6,6 +6,7 @@
 //! in the study's settings, and with two decimals when neither is known. These values only place
 //! the marks and their labels: the legend lists neither, and the price scale starts without their
 //! tags.
+//! High and low label text colours are independent Style inputs, both defaulting to `#363A45`.
 //!
 //! # Rule
 //!
@@ -41,8 +42,10 @@ use super::over_finite_bars;
 use crate::model::Bar;
 use crate::studies::palette;
 use crate::studies::stepper::{rolling_max, update_window, usable_behind};
-use crate::studies::{Indicator, IndicatorValues};
+use crate::studies::{Indicator, IndicatorValues, InputKind, InputValue, StudyError, StudyInput};
 use egui::Color32;
+
+const LABEL_TEXT_COLOR: Color32 = Color32::from_rgb(54, 58, 69);
 
 /// Whether each value is a pivot: at least each of the `left` values before it and above each
 /// of the `right` values after it, every value of that window finite. `high` false finds
@@ -118,6 +121,8 @@ pub struct PivotPointsHighLow {
     values: IndicatorValues,
     high_color: Color32,
     low_color: Color32,
+    high_text_color: Color32,
+    low_text_color: Color32,
     visible: bool,
     /// The instrument's price decimals and those of the study's presentation settings.
     precision: Option<usize>,
@@ -136,6 +141,8 @@ impl PivotPointsHighLow {
             values: IndicatorValues::new(),
             high_color: palette::WHITE,
             low_color: palette::WHITE,
+            high_text_color: LABEL_TEXT_COLOR,
+            low_text_color: LABEL_TEXT_COLOR,
             visible: true,
             precision: None,
             label_precision: None,
@@ -176,12 +183,66 @@ impl Default for PivotPointsHighLow {
 }
 
 impl Indicator for PivotPointsHighLow {
-    crate::studies::inputs::study_inputs!(self;
-        high_left: length("Pivot high left bars", 1, usize::MAX),
-        high_right: length("Pivot high right bars", 1, usize::MAX),
-        low_left: length("Pivot low left bars", 1, usize::MAX),
-        low_right: length("Pivot low right bars", 1, usize::MAX)
-    ; {});
+    fn inputs(&self) -> Vec<StudyInput> {
+        let mut inputs = Vec::with_capacity(6);
+        for (id, label, value) in [
+            ("high_left", "Pivot high left bars", self.high_left),
+            ("high_right", "Pivot high right bars", self.high_right),
+            ("low_left", "Pivot low left bars", self.low_left),
+            ("low_right", "Pivot low right bars", self.low_right),
+        ] {
+            inputs.push(
+                StudyInput::new(
+                    id,
+                    label,
+                    InputValue::Length(value),
+                    InputKind::Length(1, usize::MAX),
+                )
+                .with_default(InputValue::Length(10)),
+            );
+        }
+        for (id, label, value) in [
+            (
+                "high_text_color",
+                "Pivot high text colour",
+                self.high_text_color,
+            ),
+            (
+                "low_text_color",
+                "Pivot low text colour",
+                self.low_text_color,
+            ),
+        ] {
+            inputs.push(
+                StudyInput::new(id, label, InputValue::Color(value), InputKind::Color)
+                    .with_default(InputValue::Color(LABEL_TEXT_COLOR))
+                    .in_style_tab(),
+            );
+        }
+        inputs
+    }
+
+    fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), StudyError> {
+        let input = self
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == id)
+            .ok_or_else(|| StudyError::UnknownInput(id.into()))?;
+        if !input.accepts(&value) {
+            return Err(StudyError::invalid_input(id));
+        }
+        match (id, value) {
+            ("high_left", InputValue::Length(value)) => self.high_left = value,
+            ("high_right", InputValue::Length(value)) => self.high_right = value,
+            ("low_left", InputValue::Length(value)) => self.low_left = value,
+            ("low_right", InputValue::Length(value)) => self.low_right = value,
+            ("high_text_color", InputValue::Color(value)) => self.high_text_color = value,
+            ("low_text_color", InputValue::Color(value)) => self.low_text_color = value,
+            _ => unreachable!(),
+        }
+        self.calculate(&[]);
+        Ok(())
+    }
 
     fn name(&self) -> &str {
         "Pivot Points High Low"
@@ -252,14 +313,11 @@ impl Indicator for PivotPointsHighLow {
     }
 
     fn plot_label_colors(&self, line: usize) -> Option<(Color32, Color32)> {
-        Some((
-            if line == 0 {
-                self.high_color
-            } else {
-                self.low_color
-            },
-            Color32::from_rgb(54, 58, 69),
-        ))
+        Some(if line == 0 {
+            (self.high_color, self.high_text_color)
+        } else {
+            (self.low_color, self.low_text_color)
+        })
     }
 
     fn set_instrument(&mut self, instrument: Option<&crate::model::Instrument>) -> bool {
@@ -329,6 +387,339 @@ impl Indicator for PivotPointsHighLow {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+
+    use crate::studies::{InputKind, InputValue, StudyError, StudyTemplate};
+
+    const HIGH_FILL: Color32 = Color32::from_rgb(17, 31, 47);
+    const LOW_FILL: Color32 = Color32::from_rgb(61, 23, 43);
+    const HIGH_TEXT: Color32 = Color32::from_rgb(211, 173, 37);
+    const LOW_TEXT: Color32 = Color32::from_rgb(41, 197, 223);
+    const OLD_TEXT: Color32 = Color32::from_rgb(54, 58, 69);
+
+    fn label_bars() -> Vec<Bar> {
+        [1.0, 3.0, 2.0, 0.0, 1.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                Bar::new(
+                    Utc.timestamp_opt(i as i64 * 60, 0).unwrap(),
+                    p,
+                    p,
+                    p,
+                    p,
+                    1.0,
+                )
+            })
+            .collect()
+    }
+
+    /// Text edits keep each side and its fill independent, reject invalid values atomically,
+    /// and retain the four length declarations when adding Style inputs.
+    #[test]
+    fn pivot_label_text_colours_are_independent() {
+        let mut study = PivotPointsHighLow::new(1, 1, 1, 1);
+        for fresh in [&study, &PivotPointsHighLow::default()] {
+            for line in 0..2 {
+                assert_eq!(
+                    fresh.plot_label_colors(line),
+                    Some((palette::WHITE, OLD_TEXT))
+                );
+            }
+        }
+        study
+            .set_input("high_text_color", InputValue::Color(HIGH_TEXT))
+            .unwrap();
+        assert_eq!(
+            study.plot_label_colors(0),
+            Some((palette::WHITE, HIGH_TEXT))
+        );
+        assert_eq!(study.plot_label_colors(1), Some((palette::WHITE, OLD_TEXT)));
+        study
+            .set_input("low_text_color", InputValue::Color(LOW_TEXT))
+            .unwrap();
+        study.set_colors(vec![HIGH_FILL]);
+        study.set_colors(vec![HIGH_FILL, LOW_FILL]);
+        assert_eq!(study.colors(), [HIGH_FILL, LOW_FILL]);
+        assert_eq!(study.plot_label_colors(0), Some((HIGH_FILL, HIGH_TEXT)));
+        assert_eq!(study.plot_label_colors(1), Some((LOW_FILL, LOW_TEXT)));
+        assert_eq!(study.plot_label_colors(2), study.plot_label_colors(1));
+        let inputs = study.inputs();
+        assert_eq!(
+            inputs.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [
+                "high_left",
+                "high_right",
+                "low_left",
+                "low_right",
+                "high_text_color",
+                "low_text_color",
+            ]
+        );
+        let clamped = PivotPointsHighLow::new(0, 0, 0, 0);
+        for (index, input) in inputs.iter().enumerate() {
+            if index < 4 {
+                assert!(matches!(input.kind, InputKind::Length(1, usize::MAX)));
+                assert_eq!(input.value, InputValue::Length(1));
+                assert_eq!(input.default, InputValue::Length(10));
+                assert!(!input.style);
+                assert_eq!(clamped.inputs()[index].value, InputValue::Length(1));
+            } else {
+                assert!(matches!(input.kind, InputKind::Color));
+                assert_eq!(
+                    input.value,
+                    InputValue::Color([HIGH_TEXT, LOW_TEXT][index - 4])
+                );
+                assert_eq!(input.default, InputValue::Color(OLD_TEXT));
+                assert!(input.style);
+            }
+        }
+        for (id, line) in [("high_text_color", 0), ("low_text_color", 1)] {
+            let other = study.plot_label_colors(1 - line);
+            study
+                .set_input(id, InputValue::Color(Color32::TRANSPARENT))
+                .unwrap();
+            assert_eq!(
+                study.plot_label_colors(line).unwrap().1,
+                Color32::TRANSPARENT
+            );
+            assert_eq!(study.plot_label_colors(1 - line), other);
+        }
+        study.calculate(&label_bars());
+        study
+            .set_input("high_text_color", InputValue::Color(HIGH_TEXT))
+            .unwrap();
+        assert_eq!(study.values().len(), 0);
+        study.calculate(&label_bars());
+        // 3 is above both neighbours; 0 is below both neighbours. No other bar qualifies.
+        for (line, want) in [
+            [None, Some(3.0), None, None, None],
+            [None, None, None, Some(0.0), None],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                (0..5)
+                    .map(|bar| study.values().value(line, bar))
+                    .collect::<Vec<_>>(),
+                want
+            );
+        }
+        assert_eq!(study.plot_text(0, 1).as_deref(), Some("3.00"));
+        assert_eq!(study.plot_text(1, 3).as_deref(), Some("0.00"));
+        let before = serde_json::to_string(&StudyTemplate::from_study(&study)).unwrap();
+        for input in inputs {
+            for wrong in if input.style {
+                vec![InputValue::Length(1)]
+            } else {
+                vec![InputValue::Length(0), InputValue::Color(HIGH_TEXT)]
+            } {
+                assert!(
+                    matches!(study.set_input(&input.id, wrong), Err(StudyError::InvalidInput { id, .. }) if id == input.id)
+                );
+            }
+            assert_eq!(
+                serde_json::to_string(&StudyTemplate::from_study(&study)).unwrap(),
+                before
+            );
+            assert_eq!(study.values().value(0, 1), Some(3.0));
+            assert_eq!(study.values().value(1, 3), Some(0.0));
+        }
+        assert!(
+            matches!(study.set_input("unknown", InputValue::Color(HIGH_TEXT)), Err(StudyError::UnknownInput(id)) if id == "unknown")
+        );
+        assert_eq!(study.values().value(0, 1), Some(3.0));
+    }
+
+    /// A literal study saved before text inputs existed retains its appearance; partial input
+    /// lists, edited colours and alpha survive templates, settings snapshots and layouts.
+    #[test]
+    fn pivot_label_text_colours_survive_saved_settings() {
+        const LEGACY: &str = r#"{
+            "name":"Pivot Points High Low",
+            "inputs":[["high_left",{"Length":1}],["high_right",{"Length":1}],
+                      ["low_left",{"Length":1}],["low_right",{"Length":1}]],
+            "settings":{"plots":[
+                {"color":[17,31,47,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},
+                {"color":[61,23,43,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false}
+            ],"precision":3,"hidden_intervals":[]},"visible":false
+        }"#;
+        fn check(study: &dyn Indicator, text: [Color32; 2]) {
+            for (line, fill) in [HIGH_FILL, LOW_FILL].into_iter().enumerate() {
+                assert_eq!(study.plot_label_colors(line), Some((fill, text[line])));
+                let input = study
+                    .inputs()
+                    .into_iter()
+                    .find(|i| i.id == ["high_text_color", "low_text_color"][line])
+                    .unwrap();
+                assert_eq!(input.value, InputValue::Color(text[line]));
+                assert_eq!(input.default, InputValue::Color(OLD_TEXT));
+            }
+            let settings = study.settings();
+            assert_eq!(
+                settings.plots[0].plot_type,
+                crate::studies::PlotType::TriangleDown
+            );
+            assert_eq!(
+                settings.plots[1].plot_type,
+                crate::studies::PlotType::TriangleUp
+            );
+            assert_eq!(settings.plots[0].width, 1.0);
+            assert_eq!(settings.plots[1].width, 2.0);
+            assert!(settings.plots[0].visible);
+            assert!(!settings.plots[1].visible);
+            assert_eq!(settings.precision, Some(3));
+            assert!(!study.user_visible());
+            for id in ["high_left", "high_right", "low_left", "low_right"] {
+                assert_eq!(
+                    study
+                        .inputs()
+                        .into_iter()
+                        .find(|i| i.id == id)
+                        .unwrap()
+                        .value,
+                    InputValue::Length(1)
+                );
+            }
+        }
+        for supplied in [
+            [None, None],
+            [Some(HIGH_TEXT), None],
+            [None, Some(LOW_TEXT)],
+            [Some(HIGH_TEXT), Some(LOW_TEXT)],
+            [Some(Color32::TRANSPARENT), Some(LOW_TEXT)],
+        ] {
+            let mut template: StudyTemplate = serde_json::from_str(LEGACY).unwrap();
+            for (id, color) in ["high_text_color", "low_text_color"]
+                .into_iter()
+                .zip(supplied)
+            {
+                if let Some(color) = color {
+                    template.inputs.push((id.into(), InputValue::Color(color)));
+                }
+            }
+            let expected = supplied.map(|color| color.unwrap_or(OLD_TEXT));
+            let mut study = template.create().unwrap();
+            check(study.as_ref(), expected);
+            let saved = serde_json::to_string(&StudyTemplate::from_study(study.as_ref())).unwrap();
+            let restored: StudyTemplate = serde_json::from_str(&saved).unwrap();
+            check(restored.create().unwrap().as_ref(), expected);
+            let snapshot = study.snapshot_settings();
+            let mut settings = study.settings();
+            settings.plots[0].color = Color32::BLACK;
+            study
+                .apply_settings(
+                    &[
+                        ("high_text_color".into(), InputValue::Color(Color32::RED)),
+                        ("low_text_color".into(), InputValue::Color(Color32::GREEN)),
+                    ],
+                    settings,
+                )
+                .unwrap();
+            study.restore_settings(&snapshot).unwrap();
+            check(study.as_ref(), expected);
+
+            #[cfg(feature = "ui")]
+            {
+                use crate::model::BarData;
+                use crate::widget::{Chart, ChartLayoutMode, SavedLayout};
+                let mut chart = Chart::new(BarData::from_bars(label_bars()));
+                chart.add_indicator(study);
+                let mut snapshot = chart.snapshot().unwrap();
+                // Keep omissions in the layout document too, rather than resaving defaults.
+                snapshot.studies[0].study.inputs = template.inputs;
+                let layout = SavedLayout::new(ChartLayoutMode::Single, vec![snapshot]);
+                let saved = SavedLayout::from_json(&layout.to_json().unwrap()).unwrap();
+                let mut chart = Chart::new(BarData::from_bars(label_bars()));
+                let mut existing = PivotPointsHighLow::default();
+                existing.set_colors(vec![Color32::RED, Color32::GREEN]);
+                existing
+                    .set_input("high_text_color", InputValue::Color(Color32::RED))
+                    .unwrap();
+                existing
+                    .set_input("low_text_color", InputValue::Color(Color32::GREEN))
+                    .unwrap();
+                chart.add_indicator(Box::new(existing));
+                chart.restore(&saved.charts[0]).unwrap();
+                let restored = chart
+                    .indicators()
+                    .find(|(_, s)| s.name() == "Pivot Points High Low")
+                    .unwrap()
+                    .1;
+                check(restored, expected);
+                assert_eq!(chart.indicators().count(), 1);
+            }
+        }
+    }
+
+    /// The configured wrapper and painter keep selected text and fill colours in either theme
+    /// and scale direction, including the original appearance with omitted inputs.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn pivot_label_text_colours_reach_the_painted_labels() {
+        use crate::model::BarData;
+        use crate::theme::Theme;
+        use crate::widget::{Chart, test_frames::shapes};
+        for theme in [Theme::light(), Theme::dark()] {
+            for inverted in [false, true] {
+                for edited in [false, true] {
+                    let mut chart = Chart::new(BarData::from_bars(label_bars()));
+                    chart.price_scale_mut().options_mut().invert_scale = inverted;
+                    let id = chart.add_indicator(Box::new(PivotPointsHighLow::new(1, 1, 1, 1)));
+                    let study = chart.indicator_mut(id).unwrap();
+                    let mut settings = study.settings();
+                    settings.plots[0].color = HIGH_FILL;
+                    settings.plots[1].color = LOW_FILL;
+                    let inputs = if edited {
+                        vec![
+                            ("high_text_color".into(), InputValue::Color(HIGH_TEXT)),
+                            ("low_text_color".into(), InputValue::Color(LOW_TEXT)),
+                        ]
+                    } else {
+                        vec![]
+                    };
+                    study.apply_settings(&inputs, settings).unwrap();
+                    chart.fit_content();
+                    let ctx = egui::Context::default();
+                    chart.set_theme(&ctx, &theme);
+                    shapes(&ctx, &mut chart, 0.0, vec![]);
+                    let painted = shapes(&ctx, &mut chart, 1.0, vec![]);
+                    for (caption, foreground, fill) in [
+                        ("3.00", if edited { HIGH_TEXT } else { OLD_TEXT }, HIGH_FILL),
+                        ("0.00", if edited { LOW_TEXT } else { OLD_TEXT }, LOW_FILL),
+                    ] {
+                        let text = painted
+                            .iter()
+                            .find_map(|shape| match shape {
+                                egui::Shape::Text(text)
+                                    if text.galley.job.text == caption
+                                        && text
+                                            .galley
+                                            .job
+                                            .sections
+                                            .iter()
+                                            .all(|s| s.format.color == foreground) =>
+                                {
+                                    Some(text)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| {
+                                panic!("missing {caption} in {foreground:?}, inverted={inverted}")
+                            });
+                        let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                        assert!(
+                            painted
+                                .iter()
+                                .any(|shape| matches!(shape, egui::Shape::Rect(rect)
+                            if rect.fill == fill && rect.rect.contains_rect(bounds))),
+                            "missing fill behind {caption}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// A stream of bars confirms exactly the pivots of the batch rule over its finite bars, each
     /// `right` finite bars later, skipping a bar without a price. The PivotsHL rows in
