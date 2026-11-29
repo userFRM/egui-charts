@@ -1209,6 +1209,58 @@ mod tests {
         assert_eq!(app.chart.indicator_inputs(id), Some("5 close SMA 14"));
     }
 
+    /// The Style tab's inputs switch hides a study's inputs as one undoable edit and reopens with
+    /// the saved choice.
+    #[test]
+    fn study_inputs_switch_reaches_the_demo_status_line_and_undoes() {
+        use super::super::tests::{ui_click, ui_frame};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        let id = app
+            .chart
+            .add_indicator(Box::new(egui_charts::studies::SMA::new(7)));
+        let size = egui::vec2(1440.0, 900.0);
+        // The study's inputs and values switches as saved.
+        let saved = |app: &DemoApp| {
+            let (_, study) = app.chart.indicators().find(|(at, _)| *at == id).unwrap();
+            let settings = serde_json::to_value(study.settings()).unwrap();
+            [
+                settings["show_legend_inputs"].clone(),
+                settings["show_legend_values"].clone(),
+            ]
+        };
+        for shown in [false, true] {
+            app.open_indicator_settings(id);
+            for _ in 0..3 {
+                ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()));
+            }
+            for label in ["Style", "Show inputs in status line", "Apply"] {
+                let texts = ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()));
+                let (_, rect) = texts
+                    .iter()
+                    .find(|(text, _)| text == label)
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                // Inside the control whichever way the text is aligned.
+                let point = rect.left_center() - egui::vec2(2.0, 0.0);
+                ui_click(&ctx, size, point, |ui| app.show_dialogs(ui.ctx()));
+            }
+            assert!(!app.indicator_settings.is_open());
+            assert_eq!(saved(&app), [shown, true].map(serde_json::Value::from));
+            if !shown {
+                assert_eq!(app.chart.indicator_inputs(id), Some("7 close"));
+                assert!(app.chart.undo());
+                assert_eq!(saved(&app)[0], true);
+                assert!(app.chart.redo());
+                assert_eq!(saved(&app)[0], false);
+            }
+        }
+    }
+
     #[test]
     fn compact_demo_keeps_hidden_rail_panels_reachable_without_a_single_layout_strip() {
         for width in [393.0, 599.0, 600.0, 1440.0] {
