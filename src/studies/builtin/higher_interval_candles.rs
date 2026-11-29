@@ -219,29 +219,32 @@ impl HigherIntervalCandles {
             self.daily_start = periods.first().map(|(_, bar)| bar.time);
         }
         let daily_periods = daily.filter(|_| reads_daily).and_then(|daily| {
-            let valid: Vec<_> = daily
+            let bars: Vec<_> = daily
                 .bars
                 .iter()
-                .enumerate()
-                .filter(|(_, bar)| crate::data::merge::valid(bar))
-                .map(|(i, _)| i)
+                .filter(|bar| crate::data::merge::valid(bar))
+                .cloned()
                 .collect();
-            let bars: Vec<_> = valid.iter().map(|&i| daily.bars[i].clone()).collect();
-            let periods = calendar_periods(&bars, &daily.clock.for_timeframe(interval))?;
-            Some((valid, periods))
+            let clock = daily.clock.for_timeframe(interval);
+            let periods = calendar_periods(&bars, &clock)?;
+            Some((clock, periods))
         });
         for (range, mut bar) in periods {
             if reads_daily {
-                let Some((valid, periods)) = &daily_periods else {
+                let Some((clock, periods)) = &daily_periods else {
                     continue;
                 };
                 let daily = daily.unwrap();
+                let read_clock = daily
+                    .chart
+                    .as_ref()
+                    .map_or(&daily.clock, |chart| &chart.clock);
                 let source = indices[range.clone()].iter().find_map(|&i| {
-                    let at = daily.bar_at(data[i].time)?;
-                    let at = valid.binary_search(&at).ok()?;
+                    // A weekly or monthly label can fall on a day without a daily bar.
+                    let open = clock.bar_open(daily.slot_on(read_clock, data[i].time));
                     periods
                         .iter()
-                        .find(|(range, _)| range.contains(&at))
+                        .find(|(_, period)| period.time == open)
                         .map(|(_, bar)| bar)
                 });
                 let Some(source) = source else { continue };
@@ -865,6 +868,36 @@ mod tests {
                 (2..3, [11.0, 15.0, 11.0, 13.0]),
             ],
         );
+        // New Year's Day labels a weekly/monthly chart bar, but its daily history starts later.
+        let longer = [bar("2024-01-01T00:00:00Z", [10.0, 14.0, 7.0, 8.0])];
+        let trading_days = [
+            bar("2024-01-02T00:00:00Z", [10.0, 20.0, 5.0, 9.0]),
+            bar("2024-01-03T00:00:00Z", [9.0, 12.0, 8.0, 11.0]),
+        ];
+        for timeframe in [Timeframe::Week1, Timeframe::Month1] {
+            let mut period = HigherIntervalCandles::default();
+            period.set_timeframe(timeframe);
+            period
+                .set_input("daily_based", InputValue::Toggle(true))
+                .unwrap();
+            period.update_data(
+                &longer,
+                0,
+                &[StudyData {
+                    request: request.clone(),
+                    bars: &trading_days,
+                    clock: BarClock::new(Timeframe::Day1),
+                    instrument: None,
+                    timeframe: Timeframe::Day1,
+                    chart: Some(StudyChart {
+                        clock: BarClock::new(timeframe),
+                        wait_for_close: true,
+                    }),
+                }],
+            );
+            check(&period, &[(0..1, [10.0, 20.0, 5.0, 11.0])]);
+            assert_eq!(period.data_start(&request), Some(longer[0].time));
+        }
     }
 
     /// The default study aggregates into the interval that follows the chart's, across a missing
