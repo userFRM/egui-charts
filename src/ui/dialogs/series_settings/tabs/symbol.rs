@@ -260,7 +260,9 @@ impl SymbolTab {
                         // Changing the switch ends the block look of a style saved before bold bars.
                         style.blocks = false;
                     }
-                    Self::switch(ui, "Phantom bars", &mut style.phantom_bars);
+                    if Self::switch(ui, "Phantom bars", &mut style.phantom_bars) {
+                        style.legacy_gap_bars = false;
+                    }
                     Self::own_color_rows(
                         ui,
                         [

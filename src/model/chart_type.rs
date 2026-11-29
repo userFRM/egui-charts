@@ -1989,6 +1989,7 @@ mod tests {
             ] = placeholder;
             older_expected.styles.range.thin_bars = false;
             older_expected.styles.range.blocks = true;
+            older_expected.styles.range.legacy_gap_bars = true;
             [
                 older_expected.styles.range.up_color,
                 older_expected.styles.range.down_color,
