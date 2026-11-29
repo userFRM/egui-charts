@@ -3083,6 +3083,7 @@ mod tests {
             r.quantity = 1.5;
             r.take_profit_levels.push(TakeProfitLevel::new(109.0, 0.5));
         });
+        let equal_prices = with(&three_levels, |r| r.take_profit_levels[0].price = 107.0);
         let brackets = "the account no longer accepts take profits and stop losses with an order";
         let several = "the account no longer accepts several take profits";
         let level_stops = "the account no longer accepts a stop loss for each take-profit level";
@@ -3094,7 +3095,7 @@ mod tests {
             fn(&mut Capabilities),
             Option<&'static str>,
         );
-        let rows: [Row; 15] = [
+        let rows: [Row; 16] = [
             (
                 bare.clone(),
                 with(&bare, |r| r.stop_loss = Some(95.0)),
@@ -3171,6 +3172,15 @@ mod tests {
                     c.take_profit_level_stops = false;
                     c.max_take_profit_levels = Some(1);
                 },
+                None,
+            ),
+            (
+                equal_prices.clone(),
+                with(&equal_prices, |r| {
+                    r.take_profit_levels.remove(0);
+                    r.take_profit_levels[0].quantity += 0.5;
+                }),
+                |c| c.take_profit_level_stops = false,
                 None,
             ),
             (
