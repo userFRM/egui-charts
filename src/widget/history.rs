@@ -17,6 +17,8 @@ pub(super) struct ChartHistory {
     undo: Vec<Action>,
     redo: Vec<Action>,
     pending: Option<Pending>,
+    /// The way back from a settings preview, held outside both stacks.
+    preview: Option<Box<Action>>,
     view_restore: Option<ViewRestore>,
     /// Expires when the press on a divider or its drag ends, or its layout is dropped.
     pub(super) resizing: std::sync::Weak<()>,
@@ -372,6 +374,7 @@ impl ChartHistory {
         *self = Self {
             edits: self.edits,
             drawing_edits: self.drawing_edits,
+            preview: self.preview.take(),
             // Already undone or redone; the layout still has to apply them.
             size_steps: std::mem::take(&mut self.size_steps),
             link_steps: std::mem::take(&mut self.link_steps),
@@ -804,6 +807,51 @@ impl Chart {
         }
     }
 
+    /// Runs an edit as a user action but holds its undo step outside history. A previous
+    /// preview ends first; the stacks, edit counts and history notification stay unchanged.
+    /// Returns `None` without editing while a user action or a drag holds history.
+    #[cfg(feature = "ui")]
+    pub(crate) fn preview_action<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if self.history_blocked() {
+            return None;
+        }
+        self.end_preview();
+        let undo = std::mem::take(&mut self.history.undo);
+        let redo = std::mem::take(&mut self.history.redo);
+        let edits = (self.history.edits, self.history.drawing_edits);
+        let result = self.user_action(edit);
+        // A settings edit keeps the symbol, so it records one step at most.
+        self.history.preview = self.history.undo.pop().map(Box::new);
+        debug_assert!(self.history.undo.is_empty());
+        self.history.undo = undo;
+        self.history.redo = redo;
+        (self.history.edits, self.history.drawing_edits) = edits;
+        Some(result)
+    }
+
+    /// Restores the state before the held preview without changing history. Undo, redo and
+    /// the next preview end it first.
+    pub(crate) fn end_preview(&mut self) {
+        if let Some(mut action) = self.history.preview.take() {
+            self.replay(&mut action, false, true);
+        }
+    }
+
+    /// Swaps the held preview out for a committed-state read, returning its way back.
+    #[cfg(feature = "ui")]
+    pub(crate) fn suspend_preview(&mut self) -> impl FnOnce(&mut Self) + use<> {
+        let mut preview = self.history.preview.take();
+        if let Some(action) = &mut preview {
+            self.replay(action, false, false);
+        }
+        move |chart| {
+            if let Some(mut action) = preview {
+                chart.replay(&mut action, true, false);
+                chart.history.preview = Some(action);
+            }
+        }
+    }
+
     /// Ends the drawing record of the pending action before another symbol's drawings take
     /// over. What it recorded belongs to the old symbol, so it becomes an action of its own.
     #[cfg(feature = "drawings")]
@@ -1085,6 +1133,7 @@ impl Chart {
     }
 
     /// Undo the most recent chart user action, across drawings, studies and settings.
+    /// A chart settings preview a dialog shows ends first.
     /// A drawing being placed is cancelled when the step takes away the pane that draws it.
     /// Returns false while a user action or a drawing drag is in progress, or a layout divider
     /// is pressed or dragged; finish it first.
@@ -1164,8 +1213,7 @@ impl Chart {
         if self.history_blocked() || !self.can_step_chart_history(redo) {
             return false;
         }
-        #[cfg(feature = "drawings")]
-        let placed = self.placement_pane();
+        self.end_preview();
         let stack = if redo {
             &mut self.history.redo
         } else {
@@ -1174,6 +1222,39 @@ impl Chart {
         let Some(mut action) = stack.pop() else {
             return false;
         };
+        if !self.replay(&mut action, redo, true) {
+            if redo {
+                self.history.redo.push(action);
+            } else {
+                self.history.undo.push(action);
+            }
+            return false;
+        }
+        self.history.edits += 1;
+        #[cfg(feature = "drawings")]
+        if action.drawings.can_undo() || action.drawings.can_redo() {
+            self.history.drawing_edits += 1;
+        }
+        if let Some(edit) = &action.layout_edit {
+            edit.request(redo);
+        }
+        if redo {
+            self.history.undo.push(action);
+        } else {
+            self.history.redo.push(action);
+        }
+        self.history.changed = true;
+        true
+    }
+
+    /// Applies a step, swapping its recorded parts with the chart's. A study rejecting its
+    /// recorded settings leaves the chart unchanged and returns false. A committed-state read
+    /// swaps hours without invalidating feed data that the same preview resumes immediately.
+    fn replay(&mut self, action: &mut Action, redo: bool, reload_hours: bool) -> bool {
+        #[cfg(not(feature = "drawings"))]
+        let _ = redo;
+        #[cfg(feature = "drawings")]
+        let placed = self.placement_pane();
         // Validate on temporary calculations before changing chart state. A host study may
         // reject a previously accepted input; failed replay leaves both history stacks intact.
         let restore: Option<Vec<_>> = action
@@ -1211,11 +1292,6 @@ impl Chart {
             })
             .collect();
         let Some(mut restore) = restore else {
-            if redo {
-                self.history.redo.push(action);
-            } else {
-                self.history.undo.push(action);
-            }
             return false;
         };
         let current_view = self
@@ -1268,9 +1344,12 @@ impl Chart {
         }
         if let Some(hours) = &mut action.hours {
             let current = (self.extended_hours, self.overnight_hours);
-            // The setters reload history and subscriptions for the restored hours.
-            self.set_extended_hours(hours.0);
-            self.set_overnight_hours(hours.1);
+            if reload_hours {
+                self.set_extended_hours(hours.0);
+                self.set_overnight_hours(hours.1);
+            } else {
+                (self.extended_hours, self.overnight_hours) = *hours;
+            }
             *hours = current;
         }
         // The chart only records these choices: its host reloads the history they ask for.
@@ -1464,25 +1543,11 @@ impl Chart {
             }
             self.keep_placement_in(placed);
         }
-        self.history.edits += 1;
-        #[cfg(feature = "drawings")]
-        if action.drawings.can_undo() || action.drawings.can_redo() {
-            self.history.drawing_edits += 1;
-        }
-        if let Some(edit) = &action.layout_edit {
-            edit.request(redo);
-        }
         // The configuration brought back gives the forecast studies their colours.
         #[cfg(feature = "studies")]
         {
             self.price_target_colors = None;
         }
-        if redo {
-            self.history.undo.push(action);
-        } else {
-            self.history.redo.push(action);
-        }
-        self.history.changed = true;
         true
     }
 }
