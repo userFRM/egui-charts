@@ -3,7 +3,8 @@
 //! Highlights the bars that open within each of up to three trading sessions, by default the
 //! regular hours of the Tokyo, London and New York stock exchanges, the Asian, European and
 //! North American sessions, each in its own exchange time zone so daylight saving shifts the
-//! highlight with the session.
+//! highlight with the session. A session without a time zone follows the time zone of the
+//! symbol's exchange, or UTC without one.
 //!
 //! # Calculation
 //! A bar belongs to a session when its open time, read in the session's time zone, lies in
@@ -59,7 +60,10 @@ pub struct TradingSessions {
     start: [usize; 3],
     /// Session end, in minutes after midnight in the session's time zone.
     end: [usize; 3],
-    zones: [TimezoneId; 3],
+    /// Each session's time zone; `None` follows `exchange`.
+    zones: [Option<TimezoneId>; 3],
+    /// The instrument's exchange time zone from `set_instrument`, UTC without one.
+    exchange: TimezoneId,
     /// Whether the chart interval is a day or longer.
     daily: bool,
     values: IndicatorValues,
@@ -127,7 +131,8 @@ impl TradingSessions {
             show: [true; 3],
             start: [9 * 60, 8 * 60 + 30, 9 * 60 + 30],
             end: [15 * 60, 16 * 60 + 30, 16 * 60],
-            zones: ZONES.map(|(name, _)| zone(name).unwrap()),
+            zones: ZONES.map(|(name, _)| zone(name)),
+            exchange: TimezoneId::utc(),
             daily: false,
             values: IndicatorValues::new(),
             colors: [
@@ -169,7 +174,7 @@ impl TradingSessions {
             self.names[slot] = name.replace(char::is_control, " ").trim().to_owned();
             self.start[slot] = minutes(start);
             self.end[slot] = minutes(end);
-            self.zones[slot] = zone;
+            self.zones[slot] = Some(zone);
         }
         self
     }
@@ -209,6 +214,11 @@ impl TradingSessions {
 }
 
 impl TradingSessions {
+    /// The time zone session `slot` is read in.
+    fn session_zone(&self, slot: usize) -> &TimezoneId {
+        self.zones[slot].as_ref().unwrap_or(&self.exchange)
+    }
+
     /// Whether a time of day, in seconds after midnight, lies in session `slot`.
     fn inside(&self, slot: usize, second: u32) -> bool {
         let (start, end) = (self.start[slot] as u32 * 60, self.end[slot] as u32 * 60);
@@ -242,7 +252,7 @@ impl TradingSessions {
             {
                 continue;
             }
-            let local = local_time(self.zones[slot].clone(), bar.time);
+            let local = local_time(self.session_zone(slot).clone(), bar.time);
             if !self.inside(slot, local.num_seconds_from_midnight()) {
                 continue;
             }
@@ -419,7 +429,7 @@ impl TradingSessions {
             return values;
         }
         for slot in (0..3).filter(|&slot| self.show[slot]) {
-            let zone = &self.zones[slot];
+            let zone = self.session_zone(slot);
             for (i, bar) in data.iter().enumerate() {
                 let second = local_time(zone.clone(), bar.time).num_seconds_from_midnight();
                 if self.inside(slot, second) {
@@ -442,9 +452,10 @@ const SLOTS: [(&str, &str); 3] = [("first", "First"), ("second", "Second"), ("th
 
 impl Indicator for TradingSessions {
     /// Each session shows or not, and has a name, a start and an end time of day and a time zone
-    /// that [`TimezoneId::named`] reads. A start or end set as a count of minutes after midnight
-    /// and a zone set as text, as studies saved them before, are accepted too. The toggles after
-    /// them apply to every session; its average price is the mean of its closes.
+    /// that [`TimezoneId::named`] reads, or none to follow the instrument's exchange time zone
+    /// (UTC without one). A start or end set as a count of minutes after midnight and a zone set
+    /// as text, as studies saved them before, are accepted too. The toggles after them apply to
+    /// every session; its average price is the mean of its closes.
     fn inputs(&self) -> Vec<crate::studies::StudyInput> {
         use crate::studies::{InputKind, InputValue, StudyInput};
         let defaults = Self::default();
@@ -453,6 +464,10 @@ impl Indicator for TradingSessions {
             let input = |field: &str, label: String, value, default, kind| {
                 StudyInput::new(format!("{field} [{slot}]"), label, value, kind)
                     .with_default(default)
+            };
+            // An empty name follows the exchange.
+            let zone_value = |zones: &[Option<TimezoneId>; 3]| {
+                InputValue::TimeZone(zones[slot].as_ref().map_or("", TimezoneId::name).into())
             };
             inputs.extend([
                 input(
@@ -486,9 +501,9 @@ impl Indicator for TradingSessions {
                 input(
                     "zone",
                     format!("{upper} session time zone"),
-                    InputValue::TimeZone(self.zones[slot].name().to_owned()),
-                    InputValue::TimeZone(defaults.zones[slot].name().to_owned()),
-                    InputKind::TimeZone { exchange: false },
+                    zone_value(&self.zones),
+                    zone_value(&defaults.zones),
+                    InputKind::TimeZone { exchange: true },
                 ),
             ]);
         }
@@ -583,11 +598,16 @@ impl Indicator for TradingSessions {
             ("start", InputValue::TimeOfDay(time)) => self.start[slot] = minutes(time),
             ("end", InputValue::TimeOfDay(time)) => self.end[slot] = minutes(time),
             ("zone", InputValue::TimeZone(name)) => {
-                self.zones[slot] =
-                    zone(&name).ok_or_else(|| crate::studies::StudyError::InvalidInput {
-                        id: id.into(),
-                        reason: "names no known time zone".into(),
-                    })?;
+                self.zones[slot] = if name.is_empty() {
+                    None
+                } else {
+                    Some(
+                        zone(&name).ok_or_else(|| crate::studies::StudyError::InvalidInput {
+                            id: id.into(),
+                            reason: "names no known time zone".into(),
+                        })?,
+                    )
+                };
             }
             _ => return Err(crate::studies::StudyError::UnknownInput(id.into())),
         }
@@ -667,8 +687,14 @@ impl Indicator for TradingSessions {
         let precision = instrument
             .and_then(crate::scales::instrument_price_precision)
             .map(usize::from);
-        let changed = precision != self.precision;
+        let exchange = instrument
+            .and_then(|instrument| instrument.time_zone.clone())
+            .unwrap_or_else(TimezoneId::utc);
+        // Only sessions without a time zone of their own move with the exchange.
+        let changed = precision != self.precision
+            || (exchange != self.exchange && self.zones.iter().any(Option::is_none));
         self.precision = precision;
+        self.exchange = exchange;
         changed
     }
 
@@ -834,13 +860,56 @@ mod tests {
                         matches!(
                             (&input.kind, *field),
                             (InputKind::TimeOfDay, "start" | "end")
-                                | (InputKind::TimeZone { exchange: false }, "zone")
+                                | (InputKind::TimeZone { exchange: true }, "zone")
                         ),
                         "{field} [{slot}]"
                     );
                 }
             }
         }
+    }
+
+    /// A session without a time zone reads it as empty and follows the instrument's exchange:
+    /// 09:00 to 12:00 is 04:00 to 07:00 UTC at +05:00, and 09:00 to 12:00 UTC without a zone. A
+    /// session in a time zone of its own stays where it is.
+    #[test]
+    fn a_blank_zone_follows_the_exchange_time_zone() {
+        use crate::model::Instrument;
+        use crate::studies::InputValue;
+        let day: Vec<Row> = (0..24).map(|hour| (15, hour, 1.0, 1.0, 1.0, 1.0)).collect();
+        let data = bars(&day);
+        let highlighted = |sessions: &TradingSessions| -> Vec<u32> {
+            (0..data.len())
+                .filter(|&i| sessions.values().value(0, i) == Some(1.0))
+                .map(|i| data[i].time.hour())
+                .collect()
+        };
+        let mut sessions = study("Test", 9, 12);
+        sessions
+            .set_input("zone [0]", InputValue::TimeZone(String::new()))
+            .unwrap();
+        let inputs = sessions.inputs();
+        let zone = inputs.iter().find(|input| input.id == "zone [0]").unwrap();
+        assert_eq!(zone.value, InputValue::TimeZone(String::new()));
+        sessions.calculate(&data);
+        assert_eq!(highlighted(&sessions), [9, 10, 11]);
+        let exchange =
+            Instrument::new("X").with_time_zone(TimezoneId::fixed_offset(5 * 3600).unwrap());
+        let unzoned = Instrument::new("X");
+        for (instrument, changed, hours) in [
+            (&exchange, true, [4, 5, 6]),
+            (&exchange, false, [4, 5, 6]),
+            (&unzoned, true, [9, 10, 11]),
+        ] {
+            assert_eq!(sessions.set_instrument(Some(instrument)), changed);
+            sessions.calculate(&data);
+            assert_eq!(highlighted(&sessions), hours, "{:?}", instrument.time_zone);
+        }
+
+        let mut named = study("Test", 9, 12);
+        assert!(!named.set_instrument(Some(&exchange)));
+        named.calculate(&data);
+        assert_eq!(highlighted(&named), [9, 10, 11]);
     }
 
     /// Session bars 1, 2 and 3, 12:00 being past its end: high 13, low 8.5, range 4.5, open 10,
