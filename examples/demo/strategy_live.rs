@@ -902,6 +902,8 @@ mod tests {
     /// a new sample backtest leave the alert runs running.
     #[test]
     fn saved_strategy_alerts_keep_their_own_runs_and_a_cancelled_one_stops_alone() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
         let notices = |navigate: bool| {
             let ctx = egui::Context::default();
             let start = "2026-10-27T19:29:50Z".parse().unwrap();
@@ -971,6 +973,64 @@ mod tests {
                 "a cancelled dialog stops only its own run"
             );
 
+            let select_run = |app: &mut DemoApp, name: &str| {
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(1440.0, 900.0))
+                    .build_ui_state(|ui, app: &mut &mut DemoApp| app.show_dialogs(ui.ctx()), app);
+                harness.run();
+                harness.get_by_label("Strategy run").click();
+                harness.run();
+                harness.get_by_label(name).click();
+                harness.run();
+            };
+            let mut reused_alerts = Vec::new();
+            for (symbol, timeframe) in [("SAMPLE", Timeframe::Min5), ("TOKENA", Timeframe::Min1)] {
+                app.switch_symbol(symbol);
+                app.switch_timeframe(timeframe);
+                draw_chart(&mut app, &ctx);
+                let tentative = add_alert(&mut app);
+                select_run(&mut app, name);
+                assert_eq!(
+                    app.alert_dialog.alert.condition,
+                    AlertCondition::StrategyFills(a.clone())
+                );
+                click(&mut app, &ctx, "Save alert");
+                assert_eq!(
+                    ids(runs(&mut app)),
+                    [a.clone(), b.clone()],
+                    "selecting an existing run stops only the unused run {tentative}"
+                );
+                reused_alerts.push(app.alert_host.engine().alerts().last().unwrap().clone());
+            }
+            assert_eq!(
+                reused_alerts
+                    .iter()
+                    .map(|alert| (alert.symbol.as_str(), alert.timeframe, alert.status))
+                    .collect::<Vec<_>>(),
+                [("SAMPLE", Some(Timeframe::Min1), AlertStatus::Active); 2],
+                "saved context belongs to the selected run, regardless of the chart"
+            );
+            // Editing uses the same save path and must follow a newly selected run too.
+            app.edit_alert(reused_alerts[0].clone());
+            select_run(&mut app, &format!("{name} 2"));
+            click(&mut app, &ctx, "Save alert");
+            let edited = app.alert_host.engine().alerts()[2].clone();
+            assert_eq!(edited.id, reused_alerts[0].id);
+            assert_eq!(edited.condition, AlertCondition::StrategyFills(b.clone()));
+            assert_eq!(edited.symbol, "SAMPLE");
+            assert_eq!(edited.timeframe, Some(Timeframe::Min5));
+            app.edit_alert(edited);
+            select_run(&mut app, name);
+            click(&mut app, &ctx, "Save alert");
+            let edited = app.alert_host.engine().alerts()[2].clone();
+            assert_eq!(edited.id, reused_alerts[0].id);
+            assert_eq!(edited.condition, AlertCondition::StrategyFills(a.clone()));
+            assert_eq!(edited.symbol, "SAMPLE");
+            assert_eq!(edited.timeframe, Some(Timeframe::Min1));
+            app.switch_symbol("SAMPLE");
+            app.switch_timeframe(Timeframe::Min5);
+            draw_chart(&mut app, &ctx);
+
             for second in (30..=1800).step_by(30) {
                 app.advance_sample_to(start + chrono::TimeDelta::seconds(second));
                 if navigate && second == 900 {
@@ -990,7 +1050,7 @@ mod tests {
             app.run_sample_backtest();
             assert_eq!(ids(runs(&mut app)), [a.clone(), b.clone()]);
             let alerts = app.alert_host.engine().alerts();
-            assert_eq!(alerts.len(), 4);
+            assert_eq!(alerts.len(), 6);
             for alert in &alerts {
                 let watches_forward = match &alert.condition {
                     AlertCondition::StrategyFills(run) => *run == forward,
@@ -1004,10 +1064,7 @@ mod tests {
                 };
                 assert_eq!(alert.status, expected, "{:?}", alert.condition);
             }
-            let log = |run: &str| {
-                let alert = (alerts.iter())
-                    .find(|alert| alert.condition == AlertCondition::StrategyFills(run.into()))
-                    .unwrap();
+            let alert_log = |alert: &Alert| {
                 (app.alerts.log().iter())
                     .filter(|trigger| Some(&trigger.id) == alert.id.as_ref())
                     .map(|trigger| {
@@ -1020,6 +1077,19 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
+            let log = |run: &str| {
+                let alert = (alerts.iter())
+                    .find(|alert| alert.condition == AlertCondition::StrategyFills(run.into()))
+                    .unwrap();
+                alert_log(alert)
+            };
+            for alert in &reused_alerts {
+                assert_eq!(
+                    alert_log(alert),
+                    log(&a),
+                    "every alert watching the original run receives its later fills"
+                );
+            }
             (log(&a), log(&b))
         };
         let still = notices(false);

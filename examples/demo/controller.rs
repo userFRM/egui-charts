@@ -1723,6 +1723,12 @@ impl DemoApp {
         // Alert creation.
         match self.alert_dialog.show(ctx) {
             AlertDialogAction::Create(mut alert) => {
+                if let AlertCondition::StrategyFills(run) = &alert.condition
+                    && let Some(live) = self.live_strategies.iter().find(|live| &live.id == run)
+                {
+                    alert.symbol = live.run.symbol.clone();
+                    alert.timeframe = Some(live.run.timeframe);
+                }
                 self.chart.prepare_alert(&mut alert);
                 self.strategy_alert_closed(Some(&alert.condition));
                 self.alerts.save(*alert);
