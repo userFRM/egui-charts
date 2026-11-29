@@ -1449,7 +1449,7 @@ thread_local! {
     static RANGE_SETTINGS_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Readouts, readout card, box border and vertical reach of a date range and a date and price
+/// Readouts, card and border of a price range, date range or date and price
 /// range; other tools ignore these settings. Missing saved fields keep the readouts on a card
 /// in the theme's tooltip colours and the box edges in the drawing's line colour, width and
 /// pattern. New drawings start from [`Self::for_tool`].
