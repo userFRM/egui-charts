@@ -101,12 +101,15 @@ pub enum DrawingPropertiesAction {
 impl DrawingProps {
     /// Read every editable property without changing the drawing or its selection.
     pub fn from_drawing(drawing: &Drawing, chart: &Chart) -> Self {
+        let mut template = DrawingTemplate::from_drawing(drawing);
+        Self::prepare_price_range(&mut template.settings);
+        let label = template.settings.text.clone().unwrap_or_default();
         Self {
             symbol: Some(chart.symbol().to_owned()),
             tick_size: chart
                 .instrument()
                 .and_then(|instrument| instrument.tick_size),
-            tool_settings: Some(Box::new(DrawingTemplate::from_drawing(drawing))),
+            tool_settings: Some(Box::new(template)),
             coordinates: CoordinatesState::from_drawing(drawing, chart),
             color: drawing.color32(),
             line_width: drawing.stroke_width,
@@ -117,8 +120,19 @@ impl DrawingProps {
             extend_right: drawing.extend_right,
             font_size: drawing.font_size,
             timeframe_visibility: drawing.timeframe_visibility.clone(),
-            label: drawing.text.clone().unwrap_or_default(),
+            label,
             ..Self::default()
+        }
+    }
+
+    /// Start an older price range's edits from its visible appearance, keeping dormant saved
+    /// values intact until the user edits the range or loads a template.
+    pub(super) fn prepare_price_range(drawing: &mut Drawing) {
+        if drawing.tool_type == DrawingToolType::PriceRange
+            && !drawing.range_settings.price_range_style
+        {
+            drawing.range_settings = crate::drawings::RangeSettings::for_tool(drawing.tool_type);
+            drawing.text = None;
         }
     }
 
@@ -242,11 +256,16 @@ impl DrawingProps {
                         .all(|tool| super::tabs::PITCHFORK_STYLES.contains(tool))
             });
         let mut target = target.clone();
+        Self::prepare_price_range(&mut target);
         if let Some(tool) = restyled {
             target.tool_type = tool;
         }
         // A loaded template gives the drawings all of its values, and edits compare with it.
-        if let Some(template) = &self.template {
+        let loaded = self.template.as_deref().cloned().map(|mut template| {
+            Self::prepare_price_range(&mut template.settings);
+            template
+        });
+        if let Some(template) = &loaded {
             template.apply_to(&mut target)?;
         }
         let selected = chart.drawings().is_selected(id.0);
@@ -296,11 +315,22 @@ impl DrawingProps {
             {
                 drawing.tool_type = tool;
             }
-            if let Some(template) = &self.template
+            if let Some(template) = &loaded
                 && same_tool
             {
                 // A drawing of another tool refuses it and takes the edited values only.
                 let _ = template.apply_to(&mut drawing);
+            }
+            if drawing.tool_type == DrawingToolType::PriceRange
+                && (self.label != target.text.as_deref().unwrap_or_default()
+                    || (same_tool
+                        && self.tool_settings.as_ref().is_some_and(|template| {
+                            template.settings.tool_type == drawing.tool_type
+                                && template.settings.custom_tool == drawing.custom_tool
+                                && template.settings.range_settings != target.range_settings
+                        })))
+            {
+                Self::prepare_price_range(&mut drawing);
             }
             // The dialog opened with the target's values: one that differs from them was edited,
             // and only edited values are written, so each drawing keeps the rest of its own.

@@ -1467,6 +1467,10 @@ thread_local! {
 #[serde(default)]
 #[non_exhaustive]
 pub struct RangeSettings {
+    /// Whether a price range uses these settings and shows its custom text. Older saves and
+    /// [`Default`] keep fixed readouts and hide dormant text; [`Self::for_tool`] enables edits
+    /// for a new price range. Other range tools ignore this switch.
+    pub price_range_style: bool,
     /// Price change from the first anchor to the second. A date range shows no price readouts.
     pub price_change: bool,
     /// Price change as a percentage of the first anchor's price.
@@ -1513,6 +1517,7 @@ pub struct RangeSettings {
 impl Default for RangeSettings {
     fn default() -> Self {
         Self {
+            price_range_style: false,
             price_change: true,
             percent_change: true,
             pip_change: true,
@@ -1538,7 +1543,10 @@ impl RangeSettings {
     /// Settings for a new range, with a black card shadow at 20% opacity. A date and price
     /// range starts without box edges; enabling them draws a 1 px border in the line colour.
     pub fn for_tool(tool: super::DrawingToolType) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self {
+            price_range_style: tool == super::DrawingToolType::PriceRange,
+            ..Self::default()
+        };
         if matches!(
             tool,
             super::DrawingToolType::DateRange | super::DrawingToolType::DateAndPriceRange

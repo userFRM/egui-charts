@@ -356,6 +356,7 @@ impl DrawingPropertiesDialog {
         }) {
             return;
         }
+        DrawingProps::prepare_price_range(&mut template.settings);
         // A tool without text keeps its own picture, sticker or icon, as Ok does: the Style tab
         // offers what that one paints.
         if let Some(current) = &self.props.tool_settings
