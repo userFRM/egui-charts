@@ -1030,12 +1030,13 @@ mod tests {
                 .unwrap();
             chart.alert_value(&drawing.alert_source(0), 3).unwrap()
         };
-        for confirm in [false, true] {
+        for (loaded, confirm) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut chart = crate::widget::test_frames::chart(&[90.0; 20], &[210.0; 20]);
             for (id, tool) in [
                 (7, Tool::Pitchfork),
                 (8, Tool::Pitchfork),
                 (9, Tool::SchiffPitchfork),
+                (10, Tool::InsidePitchfork),
             ] {
                 let mut drawing = Drawing::new(id, tool);
                 drawing.completed = true;
@@ -1046,19 +1047,39 @@ mod tests {
                     ChartPoint::new(2.0, 50.0),
                 ];
                 drawing.pitchfork = Some(PitchforkConfig {
-                    background_opacity: 75,
+                    background_opacity: if id == 10 { 99 } else { 51 },
                     extend_lines: true,
                     ..Default::default()
                 });
                 drawing.extend_left = true;
                 drawing.timeframe_visibility = TimeframeVisibility::specific(&["1h"]);
+                if id == 10 {
+                    let config = drawing.pitchfork.as_mut().unwrap();
+                    config.show_background = false;
+                    config.levels[1].value = 0.3;
+                    config.levels[0].color = [12, 34, 56, 200];
+                    config.levels[0].line_style = crate::model::LineStyle::Dashed;
+                    config.levels[0].width = Some(3.0);
+                }
                 chart.drawings_mut().drawings.push(drawing);
             }
-            chart.drawings_mut().select_drawings([7, 8, 9]);
+            chart.drawings_mut().select_drawings([7, 8, 9, 10]);
             let original = chart.drawings().drawings[0].clone();
+            let destination = chart.drawings().drawings[3].clone();
+            let check_destination = |chart: &Chart| {
+                let drawing = &chart.drawings().drawings[3];
+                assert_eq!(drawing.tool_type, destination.tool_type);
+                assert_eq!(
+                    drawing.pitchfork, destination.pitchfork,
+                    "loaded {loaded}, confirm {confirm}"
+                );
+                assert_eq!(drawing.chart_points, destination.chart_points);
+                assert_eq!(drawing.extend_left, destination.extend_left);
+                assert_eq!(drawing.extend_right, destination.extend_right);
+            };
             let mut dialog = DrawingPropertiesDialog::new();
             dialog.open_for_chart(&chart, DrawingId(7));
-            if !confirm {
+            if loaded {
                 dialog.load_template(DrawingTemplate::from_drawing(&original));
             }
             let mut h = harness(chart, dialog);
@@ -1068,12 +1089,31 @@ mod tests {
             h.run();
             h.get_by_label("Inside").click();
             h.run();
+            if !loaded {
+                h.state_mut()
+                    .1
+                    .props
+                    .tool_settings
+                    .as_mut()
+                    .unwrap()
+                    .settings
+                    .pitchfork
+                    .as_mut()
+                    .unwrap()
+                    .background_opacity = 75;
+                h.run();
+            }
             let (chart, dialog) = h.state();
             assert_eq!(dialog.error, None);
             assert!(!chart.can_undo());
+            check_destination(chart);
+            let mut expected = original.pitchfork.clone();
+            if !loaded {
+                expected.as_mut().unwrap().background_opacity = 75;
+            }
             for drawing in &chart.drawings().drawings[..2] {
                 assert_eq!(drawing.tool_type, Tool::InsidePitchfork);
-                assert_eq!(drawing.pitchfork, original.pitchfork);
+                assert_eq!(drawing.pitchfork, expected);
                 assert_eq!(drawing.extend_left, original.extend_left);
                 assert_eq!(drawing.extend_right, original.extend_right);
                 assert_eq!(drawing.timeframe_visibility, original.timeframe_visibility);
@@ -1091,6 +1131,8 @@ mod tests {
                 h.get_by_role_and_label(egui::Role::Button, "Ok").click();
                 h.run();
                 let chart = &mut h.state_mut().0;
+                check_destination(chart);
+                assert_eq!(chart.drawings().drawings[0].pitchfork, expected);
                 assert!(chart.undo());
                 assert!(!chart.can_undo());
             } else {
@@ -1098,6 +1140,8 @@ mod tests {
                 h.run();
             }
             let chart = &mut h.state_mut().0;
+            check_destination(chart);
+            assert_eq!(chart.drawings().drawings[0].pitchfork, original.pitchfork);
             assert!(
                 chart.drawings().drawings[..2]
                     .iter()
@@ -1110,9 +1154,10 @@ mod tests {
                 assert!(chart.redo());
                 let json = chart.save_drawings().unwrap().to_json().unwrap();
                 chart.load_drawings(&json).unwrap();
+                check_destination(chart);
                 for drawing in &chart.drawings().drawings[..2] {
                     assert_eq!(drawing.tool_type, Tool::InsidePitchfork);
-                    assert_eq!(drawing.pitchfork, original.pitchfork);
+                    assert_eq!(drawing.pitchfork, expected);
                     assert_eq!(drawing.chart_points, original.chart_points);
                 }
                 assert_eq!(

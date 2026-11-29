@@ -288,13 +288,17 @@ impl DrawingProps {
             })
             .cloned()
         {
+            // Match before conversion so an existing destination fork keeps its own settings.
+            let same_tool = drawing.tool_type == opened;
             if let Some(tool) = restyled
-                && drawing.tool_type == opened
+                && same_tool
                 && drawing.custom_tool.is_none()
             {
                 drawing.tool_type = tool;
             }
-            if let Some(template) = &self.template {
+            if let Some(template) = &self.template
+                && same_tool
+            {
                 // A drawing of another tool refuses it and takes the edited values only.
                 let _ = template.apply_to(&mut drawing);
             }
@@ -352,6 +356,7 @@ impl DrawingProps {
                 drawing.timeframe_visibility = self.timeframe_visibility.clone();
             }
             if let Some(template) = &self.tool_settings
+                && same_tool
                 && template.settings.tool_type == drawing.tool_type
                 && template.settings.custom_tool == drawing.custom_tool
             {
