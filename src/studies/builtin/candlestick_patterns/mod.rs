@@ -92,7 +92,10 @@
 //! its own line even when a bearish pattern completes on the same bar. A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
 //! offers Body average: From the first candle (the default) or From the first 14 candles.
-//! Studies saved before the choice retain the 14-candle seed.
+//! Studies saved before the choice retain the 14-candle seed. Single-study marks, labels and
+//! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
+//! candles give ATR(30), and at the candle edge before then. The Style tab's label offset
+//! switch keeps the edge position when off, as studies saved before the choice do.
 //!
 //! Each single study declares "New pattern detected" as an alert condition. The combined study
 //! declares one per pattern in the toggle order; disabled patterns and excluded sides read false.
@@ -201,6 +204,9 @@ const ON_BY_DEFAULT: [&str; 7] = [
 
 /// The line of a single pattern study that tints the pattern's candles.
 const BACKGROUND: usize = 1;
+/// ATR period and multiple used to place single-pattern marks.
+const MARK_ATR: usize = 30;
+const MARK_OFFSET: f64 = 0.6;
 
 /// Patterns whose rules do not read the body average.
 const AVERAGE_FREE: [&str; 11] = [
@@ -245,6 +251,8 @@ pub struct CandlestickPatterns {
     background: Color32,
     /// Start the single study's body average at its first usable candle.
     first_body: bool,
+    /// Place single-pattern marks beyond the completing candle using ATR(30).
+    atr_marks: bool,
     values: IndicatorValues,
     stepper: Stepper<State>,
     colors: [Color32; 3],
@@ -260,12 +268,17 @@ struct State {
     closes: std::collections::VecDeque<f64>,
     bodies: std::collections::VecDeque<f64>,
     average: Option<f64>,
+    ranges: usize,
+    range_sum: f64,
+    atr: Option<f64>,
     candles: std::collections::VecDeque<Candle>,
 }
 
 impl CandlestickPatterns {
     /// Saved input id of a single study's body-average seed.
     pub(crate) const BODY_AVERAGE_ID: &str = "body_average";
+    /// Saved input id of the single study's volatility-based label position.
+    pub(crate) const LABEL_OFFSET_ID: &str = "label_offset";
 
     /// Detect every pattern with the given trend rule.
     pub fn new(trend: PatternTrend) -> Self {
@@ -278,6 +291,7 @@ impl CandlestickPatterns {
             spans: Vec::new(),
             background: Color32::TRANSPARENT,
             first_body: false,
+            atr_marks: false,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
             colors: [palette::BLUE, palette::RED, palette::GRAY],
@@ -296,6 +310,7 @@ impl CandlestickPatterns {
         Self {
             only: Some(index),
             first_body: true,
+            atr_marks: true,
             background: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
             ..Self::new(PatternTrend::Sma50).with_patterns(|pattern| pattern == label)
         }
@@ -424,6 +439,16 @@ impl Indicator for CandlestickPatterns {
                     .with_default(InputValue::Choice(0)),
                 );
             }
+            inputs.push(
+                StudyInput::new(
+                    Self::LABEL_OFFSET_ID,
+                    "Labels 0.6 ATR(30) beyond the candle",
+                    InputValue::Toggle(self.atr_marks),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(true))
+                .in_style_tab(),
+            );
         } else {
             // The single study always marks its pattern, whatever its side.
             inputs.push(
@@ -472,6 +497,7 @@ impl Indicator for CandlestickPatterns {
             ("trend", InputValue::Choice(k)) => self.trend = TRENDS[k],
             ("pattern_type", InputValue::Choice(k)) => self.pattern_type = TYPES[k],
             (Self::BODY_AVERAGE_ID, InputValue::Choice(k)) => self.first_body = k == 0,
+            (Self::LABEL_OFFSET_ID, InputValue::Toggle(on)) => self.atr_marks = on,
             (_, InputValue::Toggle(on)) => {
                 let k = id
                     .strip_prefix("patterns [")
@@ -588,6 +614,23 @@ impl Indicator for CandlestickPatterns {
                     return IndicatorValue::None;
                 }
                 state.closes.push_back(bar.close);
+                let previous_close = state.closes.len().checked_sub(2).map(|i| state.closes[i]);
+                let range = bar.high - bar.low;
+                let true_range = previous_close.map_or(range, |close| {
+                    range
+                        .max((bar.high - close).abs())
+                        .max((bar.low - close).abs())
+                });
+                state.atr = match state.atr {
+                    Some(atr) => {
+                        Some(true_range / MARK_ATR as f64 + (1.0 - 1.0 / MARK_ATR as f64) * atr)
+                    }
+                    None => {
+                        state.ranges += 1;
+                        state.range_sum += true_range;
+                        (state.ranges == MARK_ATR).then(|| state.range_sum / MARK_ATR as f64)
+                    }
+                };
                 if state.closes.len() > 200 {
                     state.closes.pop_front();
                 }
@@ -692,11 +735,29 @@ impl Indicator for CandlestickPatterns {
                         .any(|(bit, pattern)| bits >> bit & 1 == 1 && pattern.side == side)
                 };
                 let (bull, bear, neutral) = (found(Bullish), found(Bearish), found(Neutral));
+                let offset = state
+                    .atr
+                    .filter(|_| self.atr_marks)
+                    .map(|atr| MARK_OFFSET * atr);
+                let beyond = |edge: f64, sign: f64| {
+                    offset
+                        .map(|o| edge + sign * o)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(edge)
+                };
                 let marks = [
-                    if bull { bar.low } else { f64::NAN },
-                    if bear { bar.high } else { f64::NAN },
+                    if bull {
+                        beyond(bar.low, -1.0)
+                    } else {
+                        f64::NAN
+                    },
+                    if bear {
+                        beyond(bar.high, 1.0)
+                    } else {
+                        f64::NAN
+                    },
                     if neutral && !bull && !bear {
-                        bar.low
+                        beyond(bar.low, -1.0)
                     } else {
                         f64::NAN
                     },
@@ -1122,6 +1183,173 @@ mod tests {
         }
     }
 
+    /// Price anchors include the current true range, seeded from 30 usable candles.
+    #[test]
+    fn single_pattern_marks_sit_beyond_the_candle_by_atr() {
+        use crate::studies::IndicatorFactory;
+        let factory = IndicatorFactory::new();
+        #[rustfmt::skip]
+        let anchors = [
+            ("Doji", 97.05),
+            ("Falling Window - Bearish",100.16966666666667),
+            ("Gravestone Doji - Bearish",104.95),
+            ("Hammer - Bullish",97.07),
+            ("Hanging Man - Bearish",101.43),
+            ("Harami - Bearish",103.98766666666667),
+            ("Harami - Bullish",100.00233333333333),
+            ("Harami Cross - Bearish",103.99766666666666),
+            ("Harami Cross - Bullish",100.00233333333333),
+            ("Inverted Hammer - Bullish",99.08),
+            ("Kicking - Bearish",105.057),
+            ("Kicking - Bullish",104.001),
+            ("Long Lower Shadow - Bullish",95.03),
+            ("Long Upper Shadow - Bearish",104.96),
+            ("Marubozu Black - Bearish",102.91),
+            ("Marubozu White - Bullish",99.09),
+            ("Morning Doji Star - Bullish",98.22551666666666),
+            ("Morning Star - Bullish",98.22426666666667),
+            ("On Neck - Bearish",100.95783333333333),
+            ("Piercing - Bullish",97.51166666666667),
+            ("Rising Three Methods - Bullish",101.27337158024691),
+            ("Abandoned Baby - Bearish",104.25796111111111),
+            ("Abandoned Baby - Bullish",98.24453888888889),
+        ];
+        for (name, anchor) in anchors {
+            let formation = CASES.iter().find(|r| r.0 == name).unwrap().3;
+            let mut data = walk((0..40).map(|i| 100. + f64::from(i % 2)));
+            data.extend(
+                formation
+                    .iter()
+                    .map(|&(o, h, l, c)| Bar::new(Utc::now(), o, h, l, c, 1.)),
+            );
+            let mut study = factory.create(name).unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            study.calculate(&data);
+            let actual = study.values().value(0, data.len() - 1).unwrap();
+            assert!(
+                (actual - anchor).abs() < 1e-9,
+                "{name}: {actual} != {anchor}"
+            );
+            #[cfg(feature = "widget")]
+            if name.starts_with("Abandoned Baby") {
+                use crate::chart::indicators::hit_test_indicator;
+                use crate::chart::rendering::{
+                    ChartMapping, RenderContext, indicator::IndicatorRenderer,
+                };
+                use crate::scales::{PriceMap, PriceRange, PriceTransform};
+                use egui::{Context, Pos2, RawInput, Rect, Shape};
+                let last = data.len() - 1;
+                let bullish = name.ends_with("Bullish");
+                let (edge, other) = if bullish {
+                    (data[last].low, data[last].high)
+                } else {
+                    (data[last].high, data[last].low)
+                };
+                for inverted in [false, true] {
+                    for (low, high) in [(90., 110.), (95., 105.)] {
+                        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400., 300.));
+                        let price = PriceMap::new(
+                            PriceTransform::default(),
+                            PriceRange::new(low, high),
+                            0.,
+                            300.,
+                            inverted,
+                        );
+                        let coords = ChartMapping::new(rect, 15., 20, 46, 0., price.clone());
+                        let output = Context::default().run_ui(RawInput::default(), |ui| {
+                            IndicatorRenderer::render_study(
+                                &RenderContext::new(ui.painter(), rect),
+                                study.as_ref(),
+                                &data,
+                                0,
+                                &price,
+                                &coords,
+                            );
+                        });
+                        let triangle = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                Shape::Path(path)
+                                    if path.points.len() == 3
+                                        && path.fill == study.plot_style(0).color =>
+                                {
+                                    Some(&path.points)
+                                }
+                                _ => None,
+                            })
+                            .expect("pattern triangle");
+                        let direction = (price.price_to_y(edge) - price.price_to_y(other)).signum();
+                        let distance = |y| (y - price.price_to_y(anchor)) * direction;
+                        let near = triangle
+                            .iter()
+                            .map(|p| distance(p.y))
+                            .min_by(f32::total_cmp)
+                            .unwrap();
+                        assert!(
+                            (near - 2.).abs() < 0.01,
+                            "{name} inverted={inverted}: tip {near}"
+                        );
+                        let centre = Pos2::new(
+                            triangle.iter().map(|p| p.x).sum::<f32>() / 3.,
+                            triangle.iter().map(|p| p.y).sum::<f32>() / 3.,
+                        );
+                        assert!((centre.x - coords.idx_to_x(last)).abs() < 0.01);
+                        let hit = hit_test_indicator(
+                            centre,
+                            study.as_ref(),
+                            7,
+                            20..data.len(),
+                            &coords,
+                            |p| price.price_to_y(p),
+                        )
+                        .unwrap();
+                        assert_eq!((hit.indicator_idx, hit.bar_idx), (7, last));
+                        let text = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                Shape::Text(text) if text.galley.text() == "AB" => Some(text),
+                                _ => None,
+                            })
+                            .expect("pattern label");
+                        let far = triangle
+                            .iter()
+                            .map(|p| distance(p.y))
+                            .max_by(f32::total_cmp)
+                            .unwrap();
+                        let near_text =
+                            distance(text.pos.y).min(distance(text.pos.y + text.galley.size().y));
+                        assert!(
+                            near_text > far,
+                            "{name} inverted={inverted}: label past triangle"
+                        );
+                        output.drop_without_applying_deltas();
+                    }
+                }
+            }
+        }
+        for (bars, whitespace, offset, expected) in [
+            (40, false, true, 97.07),
+            (40, true, true, 97.07),
+            (14, false, true, 98.),
+            (40, false, false, 98.),
+        ] {
+            let mut data = walk((0..bars).map(|i| 100. + f64::from(i % 2)));
+            if whitespace {
+                data.insert(20, Bar::whitespace(Utc::now()));
+            }
+            data.push(Bar::new(Utc::now(), 100., 100.5, 98., 100.5, 1.));
+            let mut study = factory.create("Hammer - Bullish").unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            study
+                .set_input("label_offset", InputValue::Toggle(offset))
+                .unwrap();
+            study.calculate(&data);
+            assert!((study.values().value(0, data.len() - 1).unwrap() - expected).abs() < 1e-9);
+        }
+    }
+
     /// Each pattern's own study, after bars of body 1 that set the body average and without
     /// a trend filter, marks its abbreviation on its own line and rejects each near miss.
     #[test]
@@ -1382,7 +1610,7 @@ mod tests {
 
         let mut study = IndicatorFactory::new().create("Hammer - Bullish").unwrap();
         let ids: Vec<String> = study.inputs().into_iter().map(|input| input.id).collect();
-        assert_eq!(ids, ["trend", "body_average"]);
+        assert_eq!(ids, ["trend", "body_average", "label_offset"]);
         // Close 89.5 < SMA(50) 113.51, but SMA(50) > SMA(200) 92.5925.
         assert_eq!(marks(&mut study, &turned, 0).as_deref(), Some("H"));
         // After a rise SMA(50) is 75.29, below the hammer's close.
@@ -1459,6 +1687,16 @@ mod tests {
             let name = template.name.as_str();
             let mut restored = template.create().unwrap();
             assert_eq!(restored.registered_name(), name);
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "label_offset")
+                    .unwrap()
+                    .value,
+                InputValue::Toggle(false),
+                "{name}"
+            );
             if let Some(input) = restored
                 .inputs()
                 .iter()
@@ -1563,6 +1801,7 @@ mod tests {
             if !average_free.contains(&label) {
                 expected.push("body_average");
             }
+            expected.push("label_offset");
             assert_eq!(ids, expected, "{label}");
             let (side, color, shape) = if label.ends_with(" - Bullish") {
                 ("Bullish", palette::BLUE, PlotType::TriangleUp)

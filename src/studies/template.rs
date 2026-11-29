@@ -1445,6 +1445,14 @@ impl StudyTemplate {
                 template.inputs.push((id.to_owned(), InputValue::Choice(1)));
                 changed = true;
             }
+            // Earlier single-pattern marks sat at the completing candle's edge.
+            let id = crate::studies::CandlestickPatterns::LABEL_OFFSET_ID;
+            if declares(id) && !has(id) {
+                template
+                    .inputs
+                    .push((id.to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
             if self.settings.plots.len() == 3 {
                 let settings = &mut template.settings;
                 settings.plots = vec![self.settings.plots[line]];
