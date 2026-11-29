@@ -1439,19 +1439,24 @@ impl StudyTemplate {
                 template.inputs.retain(|(id, _)| id != "trend");
                 changed = true;
             }
-            // Single patterns saved before the seed choice keep the 14-candle body mean.
-            let id = crate::studies::CandlestickPatterns::BODY_AVERAGE_ID;
-            if declares(id) && !has(id) {
-                template.inputs.push((id.to_owned(), InputValue::Choice(1)));
-                changed = true;
-            }
-            // Earlier single-pattern marks sat at the completing candle's edge.
-            let id = crate::studies::CandlestickPatterns::LABEL_OFFSET_ID;
-            if declares(id) && !has(id) {
-                template
-                    .inputs
-                    .push((id.to_owned(), InputValue::Toggle(false)));
-                changed = true;
+            // Earlier single patterns used the 14-candle seed, candle-edge marks and an
+            // immediate full-formation Background.
+            use crate::studies::CandlestickPatterns;
+            for (id, earlier) in [
+                (CandlestickPatterns::BODY_AVERAGE_ID, InputValue::Choice(1)),
+                (
+                    CandlestickPatterns::LABEL_OFFSET_ID,
+                    InputValue::Toggle(false),
+                ),
+                (
+                    CandlestickPatterns::BACKGROUND_REVEAL_ID,
+                    InputValue::Toggle(false),
+                ),
+            ] {
+                if declares(id) && !has(id) {
+                    template.inputs.push((id.to_owned(), earlier));
+                    changed = true;
+                }
             }
             if self.settings.plots.len() == 3 {
                 let settings = &mut template.settings;

@@ -87,7 +87,10 @@
 //! Each pattern also has its own study, registered under its label, such as "Doji" or
 //! "Engulfing - Bearish". It draws two lines: its marks, named and styled as its side's line
 //! above, and Background, which tints every candle of each pattern it finds in the side colour
-//! at 90% transparency. A live bar that stops completing a pattern removes its tint. The marks
+//! at 90% transparency. At completion only the formation's first candle is tinted; each
+//! following bar reveals its next candle. Tint candles as later bars arrive, on by default,
+//! can instead tint the whole span immediately, as older saves do. A live bar that stops
+//! completing a pattern removes its tint. The marks
 //! carry only that pattern's abbreviation and hover text. A neutral pattern keeps
 //! its own line even when a bearish pattern completes on the same bar. A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
@@ -253,6 +256,8 @@ pub struct CandlestickPatterns {
     first_body: bool,
     /// Place single-pattern marks beyond the completing candle using ATR(30).
     atr_marks: bool,
+    /// Reveal later formation candles as following source bars arrive.
+    trailing_tint: bool,
     values: IndicatorValues,
     stepper: Stepper<State>,
     colors: [Color32; 3],
@@ -279,6 +284,8 @@ impl CandlestickPatterns {
     pub(crate) const BODY_AVERAGE_ID: &str = "body_average";
     /// Saved input id of the single study's volatility-based label position.
     pub(crate) const LABEL_OFFSET_ID: &str = "label_offset";
+    /// Saved input id of the single study's Background reveal timing.
+    pub(crate) const BACKGROUND_REVEAL_ID: &str = "background_reveal";
 
     /// Detect every pattern with the given trend rule.
     pub fn new(trend: PatternTrend) -> Self {
@@ -292,6 +299,7 @@ impl CandlestickPatterns {
             background: Color32::TRANSPARENT,
             first_body: false,
             atr_marks: false,
+            trailing_tint: false,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
             colors: [palette::BLUE, palette::RED, palette::GRAY],
@@ -311,6 +319,7 @@ impl CandlestickPatterns {
             only: Some(index),
             first_body: true,
             atr_marks: true,
+            trailing_tint: true,
             background: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
             ..Self::new(PatternTrend::Sma50).with_patterns(|pattern| pattern == label)
         }
@@ -449,6 +458,18 @@ impl Indicator for CandlestickPatterns {
                 .with_default(InputValue::Toggle(true))
                 .in_style_tab(),
             );
+            if PATTERNS[k].bars > 1 {
+                inputs.push(
+                    StudyInput::new(
+                        Self::BACKGROUND_REVEAL_ID,
+                        "Tint candles as later bars arrive",
+                        InputValue::Toggle(self.trailing_tint),
+                        InputKind::Toggle,
+                    )
+                    .with_default(InputValue::Toggle(true))
+                    .in_style_tab(),
+                );
+            }
         } else {
             // The single study always marks its pattern, whatever its side.
             inputs.push(
@@ -498,6 +519,7 @@ impl Indicator for CandlestickPatterns {
             ("pattern_type", InputValue::Choice(k)) => self.pattern_type = TYPES[k],
             (Self::BODY_AVERAGE_ID, InputValue::Choice(k)) => self.first_body = k == 0,
             (Self::LABEL_OFFSET_ID, InputValue::Toggle(on)) => self.atr_marks = on,
+            (Self::BACKGROUND_REVEAL_ID, InputValue::Toggle(on)) => self.trailing_tint = on,
             (_, InputValue::Toggle(on)) => {
                 let k = id
                     .strip_prefix("patterns [")
@@ -768,21 +790,28 @@ impl Indicator for CandlestickPatterns {
                     None => IndicatorValue::Multiple(marks.to_vec()),
                 }
             });
-        if self.only.is_some() {
-            // Bars tinted by a pattern found from `start` on, before or after this run.
+        if let Some(k) = self.only {
+            let reveal = if self.trailing_tint {
+                PATTERNS[k].bars - 1
+            } else {
+                0
+            };
+            // Bars a later bar can reveal, and bars tinted by a pattern found from `start` on.
             let from = self.spans[start..]
                 .iter()
                 .flatten()
                 .copied()
                 .chain(dropped)
                 .min()
-                .map_or(start, |first| first.min(start));
+                .map_or(start, |first| first.min(start))
+                .min(start.saturating_sub(reveal));
             for bar in from..start {
                 self.values.set_value(BACKGROUND, bar, f64::NAN);
             }
+            let shown = data.len().saturating_sub(reveal);
             for end in from..self.spans.len() {
                 if let Some(first) = self.spans[end] {
-                    for bar in (first..=end).filter(|&bar| usable(&data[bar])) {
+                    for bar in (first..=end).filter(|&bar| bar < shown && usable(&data[bar])) {
                         self.values.set_value(BACKGROUND, bar, data[bar].close);
                     }
                 }
@@ -1350,6 +1379,125 @@ mod tests {
         }
     }
 
+    /// Completing a formation reveals its first column; following bars reveal its rest.
+    #[test]
+    fn single_pattern_backgrounds_follow_the_bars_after_a_formation() {
+        use crate::studies::{IndicatorFactory, StudyTemplate};
+        let names = [
+            "Falling Window - Bearish",
+            "Harami - Bearish",
+            "Harami - Bullish",
+            "Harami Cross - Bearish",
+            "Harami Cross - Bullish",
+            "Kicking - Bearish",
+            "Kicking - Bullish",
+            "Morning Star - Bullish",
+            "Morning Doji Star - Bullish",
+            "Abandoned Baby - Bearish",
+            "Abandoned Baby - Bullish",
+            "On Neck - Bearish",
+            "Piercing - Bullish",
+            "Rising Three Methods - Bullish",
+        ];
+        let factory = IndicatorFactory::new();
+        let tinted = |study: &dyn Indicator, data: &[Bar]| {
+            (0..data.len())
+                .filter(|&i| study.values().value(1, i).is_some())
+                .collect::<Vec<_>>()
+        };
+        let same = |a: &dyn Indicator, b: &dyn Indicator, data: &[Bar]| {
+            for line in 0..2 {
+                for bar in 0..data.len() {
+                    assert_eq!(
+                        a.values().value(line, bar).map(f64::to_bits),
+                        b.values().value(line, bar).map(f64::to_bits),
+                        "{} line {line} bar {bar}",
+                        a.name()
+                    );
+                }
+            }
+        };
+        for name in names {
+            let row = CASES.iter().find(|r| r.0 == name).unwrap();
+            let formation = row.3;
+            let mut data = walk((0..40).map(|i| 100. + f64::from(i % 2)));
+            data.extend(
+                formation
+                    .iter()
+                    .map(|&(o, h, l, c)| Bar::new(Utc::now(), o, h, l, c, 1.)),
+            );
+            let completion = data.clone();
+            let mut study = factory.create(name).unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            study.calculate(&data);
+            for following in 0..formation.len() {
+                if following > 0 {
+                    let len = data.len();
+                    let close = data.last().unwrap().close;
+                    data.push(Bar::new(Utc::now(), close, close, close, close, 1.));
+                    study.update(&data, len);
+                }
+                assert_eq!(
+                    tinted(study.as_ref(), &data),
+                    (40..=40 + following).collect::<Vec<_>>(),
+                    "{name}: {following}"
+                );
+                assert_eq!(study.alert_condition(0, completion.len() - 1), Some(true));
+                let mut fresh = factory.create(name).unwrap();
+                fresh.set_input("trend", InputValue::Choice(2)).unwrap();
+                fresh.calculate(&data);
+                same(study.as_ref(), fresh.as_ref(), &data);
+                if following == 1 {
+                    let mut restored = StudyTemplate::from_study(study.as_ref()).create().unwrap();
+                    restored.calculate(&data);
+                    same(study.as_ref(), restored.as_ref(), &data);
+                }
+            }
+            study
+                .set_input("background_reveal", InputValue::Toggle(false))
+                .unwrap();
+            study.calculate(&completion);
+            assert_eq!(
+                tinted(study.as_ref(), &completion),
+                (40..completion.len()).collect::<Vec<_>>(),
+                "{name}: immediate"
+            );
+            if [
+                "Falling Window - Bearish",
+                "Morning Star - Bullish",
+                "Rising Three Methods - Bullish",
+            ]
+            .contains(&name)
+            {
+                study
+                    .set_input("background_reveal", InputValue::Toggle(true))
+                    .unwrap();
+                study.calculate(&data);
+                study.update(&completion, completion.len());
+                assert_eq!(
+                    tinted(study.as_ref(), &completion),
+                    [40],
+                    "{name}: truncation"
+                );
+                let mut corrected = completion.clone();
+                let last = corrected.len() - 1;
+                let (o, h, l, c) = row.4[0][formation.len() - 1];
+                corrected[last] = Bar::new(Utc::now(), o, h, l, c, 1.);
+                study.update(&corrected, last);
+                assert!(
+                    tinted(study.as_ref(), &corrected).is_empty(),
+                    "{name}: live withdrawal"
+                );
+                data[10].close += 0.25;
+                study.update(&data, 10);
+                let mut fresh = factory.create(name).unwrap();
+                fresh.set_input("trend", InputValue::Choice(2)).unwrap();
+                fresh.calculate(&data);
+                same(study.as_ref(), fresh.as_ref(), &data);
+            }
+        }
+    }
+
     /// Each pattern's own study, after bars of body 1 that set the body average and without
     /// a trend filter, marks its abbreviation on its own line and rejects each near miss.
     #[test]
@@ -1404,7 +1552,7 @@ mod tests {
                             .filter(|&bar| study.values().value(1, bar).is_some())
                             .collect();
                         let expected_bars: Vec<_> = if expected {
-                            (flat.len()..data.len()).collect()
+                            vec![flat.len()]
                         } else {
                             Vec::new()
                         };
@@ -1687,6 +1835,13 @@ mod tests {
             let name = template.name.as_str();
             let mut restored = template.create().unwrap();
             assert_eq!(restored.registered_name(), name);
+            if let Some(input) = restored
+                .inputs()
+                .iter()
+                .find(|input| input.id == "background_reveal")
+            {
+                assert_eq!(input.value, InputValue::Toggle(false), "{name}");
+            }
             assert_eq!(
                 restored
                     .inputs()
@@ -1731,6 +1886,12 @@ mod tests {
                 .filter_map(|bar| Some((bar, restored.plot_text(0, bar)?)))
                 .collect();
             assert_eq!(marked, [(data.len() - 1, abbr.to_owned())], "{name}");
+            if name == "Kicking - Bearish" {
+                let tinted: Vec<_> = (0..data.len())
+                    .filter(|&i| restored.values().value(1, i).is_some())
+                    .collect();
+                assert_eq!(tinted, (flat.len()..data.len()).collect::<Vec<_>>());
+            }
             if name == "Hammer - Bullish" {
                 assert_eq!(restored.settings(), template.settings);
                 let long = with(walk((0..40).map(|i| 100.0 + f64::from(i % 2))), bars);
@@ -1802,6 +1963,24 @@ mod tests {
                 expected.push("body_average");
             }
             expected.push("label_offset");
+            let one_candle = [
+                "Doji",
+                "Dragonfly Doji - Bullish",
+                "Gravestone Doji - Bearish",
+                "Hammer - Bullish",
+                "Hanging Man - Bearish",
+                "Inverted Hammer - Bullish",
+                "Long Lower Shadow - Bullish",
+                "Long Upper Shadow - Bearish",
+                "Marubozu Black - Bearish",
+                "Marubozu White - Bullish",
+                "Shooting Star - Bearish",
+                "Spinning Top Black",
+                "Spinning Top White",
+            ];
+            if !one_candle.contains(&label) {
+                expected.push("background_reveal");
+            }
             assert_eq!(ids, expected, "{label}");
             let (side, color, shape) = if label.ends_with(" - Bullish") {
                 ("Bullish", palette::BLUE, PlotType::TriangleUp)

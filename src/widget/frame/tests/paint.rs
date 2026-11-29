@@ -3346,6 +3346,15 @@ fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
                         if study.inputs().iter().any(|input| input.id == "trend") {
                             study.set_input("trend", InputValue::Choice(2)).unwrap();
                         }
+                        if study
+                            .inputs()
+                            .iter()
+                            .any(|input| input.id == "background_reveal")
+                        {
+                            study
+                                .set_input("background_reveal", InputValue::Toggle(false))
+                                .unwrap();
+                        }
                         let id = chart.add_indicator(study);
                         let study = chart.indicator_mut(id).unwrap();
                         let mut settings = study.settings();
