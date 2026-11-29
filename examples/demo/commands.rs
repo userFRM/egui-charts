@@ -1809,6 +1809,31 @@ mod tests {
                 "{name}"
             );
         }
+        let targets = app.chart.price_targets().unwrap();
+        let end = targets
+            .published
+            .succ_opt()
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let bars = app.chart.bars(egui_charts::widget::SeriesId::MAIN);
+        let (index, bar) = bars
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, bar)| bar.time < end && !bar.is_whitespace())
+            .or_else(|| {
+                bars.iter()
+                    .enumerate()
+                    .find(|(_, bar)| !bar.is_whitespace())
+            })
+            .unwrap();
+        let mapping = app.chart.get_chart_mapping();
+        let origin = egui::pos2(mapping.idx_to_x(index), mapping.price.price_to_y(bar.close));
+        assert_eq!(output.shapes.iter().filter(|shape| matches!(&shape.shape,
+            egui::Shape::Circle(circle) if circle.radius == 3.0
+                && circle.center.distance(origin) < 0.5 && circle.fill == app.theme.ui.text_secondary)).count(), 1);
         output.drop_without_applying_deltas();
         let horizon = app.chart.price_targets().unwrap().horizon;
         let horizon = horizon.and_hms_opt(0, 0, 0).unwrap().and_utc();
@@ -1816,6 +1841,43 @@ mod tests {
             f64::from(app.chart.visible_logical_range().unwrap().right)
                 >= app.chart.time_to_index(horizon).unwrap()
         );
+        ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut analysts = false;
+        for _ in 0..3 {
+            let output = frame(&mut app, &ctx, vec![egui::Event::PointerMoved(origin)]);
+            analysts = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text().contains("24 analysts"))
+            });
+            output.drop_without_applying_deltas();
+        }
+        assert!(analysts, "the demo exposes the publication tooltip");
+        app.switch_symbol("TOKENA");
+        let mut notice = false;
+        for _ in 0..3 {
+            let output = frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
+            notice = output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == "No analyst price targets for this symbol"));
+            output.drop_without_applying_deltas();
+        }
+        assert!(notice, "the enabled forecast reports unavailable coverage");
+        app.switch_symbol("SAMPLE");
+        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+        app.execute_search_command(&ctx, "targets");
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "No analyst price targets for this symbol")));
+        for name in ["High ", "Average ", "Low "] {
+            assert!(
+                output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text().starts_with(name))),
+                "{name}"
+            );
+        }
+        output.drop_without_applying_deltas();
     }
 
     #[test]
