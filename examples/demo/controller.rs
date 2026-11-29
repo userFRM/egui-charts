@@ -438,7 +438,8 @@ pub struct DemoApp {
     strategy_report: Box<egui_charts::ui::strategy_report::StrategyTester>,
     /// Whether the tester shows before it has a report, as after a strategy script is applied.
     strategy_open: bool,
-    live_strategy: Option<strategy_live::LiveStrategy>,
+    /// Live runs in the order they started, each under its own id.
+    live_strategies: Vec<strategy_live::LiveStrategy>,
     strategy_trade: Option<usize>,
     strategy_session: SessionType,
     /// The symbol and tick size the tester's price increment last followed.
@@ -828,7 +829,7 @@ impl DemoApp {
             date_picker: DatePicker::new(),
             strategy_report,
             strategy_open: false,
-            live_strategy: None,
+            live_strategies: Vec::new(),
             strategy_trade: None,
             strategy_session: SessionType::Full24x7,
             strategy_instrument: None,
@@ -1434,7 +1435,7 @@ impl DemoApp {
             .collect();
         self.alert_dialog.footprint_conditions = true;
         self.alert_dialog.strategy_runs = self
-            .live_strategy
+            .live_strategies
             .iter()
             .map(|live| (live.id.clone(), live.run.name.clone()))
             .collect();
@@ -1723,10 +1724,10 @@ impl DemoApp {
         match self.alert_dialog.show(ctx) {
             AlertDialogAction::Create(mut alert) => {
                 self.chart.prepare_alert(&mut alert);
+                self.strategy_alert_closed(Some(&alert.condition));
                 self.alerts.save(*alert);
-                self.strategy_alert_closed(true);
             }
-            AlertDialogAction::Cancel => self.strategy_alert_closed(false),
+            AlertDialogAction::Cancel => self.strategy_alert_closed(None),
             AlertDialogAction::None => {}
             _ => {}
         }
@@ -11503,7 +11504,7 @@ mod tests {
                         && !events.show_news
                         && !events.show_ideas
                 );
-                assert!(app.live_strategy.is_none());
+                assert!(app.live_strategies.is_empty());
                 for second in 0..=60 {
                     app.advance_sample_to(now + chrono::TimeDelta::seconds(second));
                     ctx.run_ui(

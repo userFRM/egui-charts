@@ -1,8 +1,9 @@
-//! A host-owned live run, fed by the displayed chart, or by its own copy of the synthetic source
-//! while the chart shows another symbol, interval or session, and delivered through the alert service.
+//! Host-owned live runs, one for each saved strategy alert and one for the Forward test. Each is
+//! fed by the displayed chart, or by its own copy of the synthetic source while the chart shows
+//! another symbol, interval or session, and delivers through the alert service.
 
 use super::live::LiveFeed;
-use super::{DemoApp, SeriesId};
+use super::{DemoApp, SeriesId, SessionType};
 use egui_charts::model::{
     Alert, AlertCondition, AlertFrequency, AlertId, AlertStatus, BarClock, CustomAlertEvent,
     OrderSide, OrderType,
@@ -55,27 +56,43 @@ pub(super) struct LiveStrategy {
     /// The run's own copy of the synthetic source, in the view the chart had when the run
     /// started. It feeds the run while the chart shows another symbol, interval or session.
     feed: LiveFeed,
-    /// The bar clock and extended-hours flag of the chart when the run started.
+    /// The bar clock, extended-hours flag and session of the chart when the run started.
     clock: BarClock,
     extended_hours: bool,
-    /// Cancelling the pending Add alert dialog stops this run.
+    session: SessionType,
+    /// The tester's Forward test, whose report the tester shows while it runs. At most one.
+    forward_test: bool,
+    /// Cancelling the pending Add alert dialog stops this run. At most one run awaits.
     awaiting_alert: bool,
 }
 
+/// `base`, or the first of `"{base} 2"`, `"{base} 3"` and so on that is not `taken`.
+fn unique(base: String, taken: impl Fn(&str) -> bool) -> String {
+    let mut name = base.clone();
+    let mut n = 1;
+    while taken(&name) {
+        n += 1;
+        name = format!("{base} {n}");
+    }
+    name
+}
+
 impl DemoApp {
-    /// Runs the demo's momentum strategy with the tester's settings and its own two alerts.
+    /// Runs the demo's momentum strategy as the Forward test, with the tester's settings and its
+    /// own two alerts, replacing an earlier Forward test.
     pub(super) fn start_live_strategy(&mut self) {
-        let id = format!("Live momentum {}", chrono::Utc::now().to_rfc3339());
+        self.stop_forward_test();
         let settings = self.strategy_report.settings().clone();
-        if !self.start_live_run(
-            id.clone(),
-            "Live momentum (synthetic data)",
+        let Some(id) = self.start_live_run(
+            format!("Live momentum {}", chrono::Utc::now().to_rfc3339()),
+            "Live momentum (synthetic data)".into(),
             settings,
             Box::new(Momentum),
-        ) {
+            true,
+        ) else {
             return;
-        }
-        let (symbol, timeframe) = match &self.live_strategy {
+        };
+        let (symbol, timeframe) = match self.live_strategies.last() {
             Some(live) => (live.run.symbol.clone(), live.run.timeframe),
             None => return,
         };
@@ -106,22 +123,30 @@ impl DemoApp {
         }
     }
 
-    /// Primes on the latest 121 chart bars and continues without an end, replacing any live run.
-    /// Returns false when the chart has no bars.
+    /// Primes on the latest 121 chart bars and continues without an end, beside the other live
+    /// runs. Numbers the id and the name when another run has them, and returns the id, or `None`
+    /// when the chart has no bars.
     fn start_live_run(
         &mut self,
         id: String,
-        name: &str,
+        name: String,
         settings: BacktestSettings,
         mut script: Box<dyn Strategy>,
-    ) -> bool {
-        self.stop_live_strategy();
+        forward_test: bool,
+    ) -> Option<String> {
         let bars = self.chart.bars(SeriesId::MAIN);
-        let Some(first) = bars.get(bars.len().saturating_sub(121)) else {
-            return false;
-        };
+        let first = bars.get(bars.len().saturating_sub(121))?;
+        // The alert dialog lists runs by name, and alerts find their run by id.
+        let id = unique(id, |id| {
+            self.live_strategies.iter().any(|live| live.id == id)
+        });
+        let name = unique(name, |name| {
+            self.live_strategies
+                .iter()
+                .any(|live| live.run.name == name)
+        });
         let mut run = Backtest::new(
-            name,
+            &name,
             self.chart.symbol(),
             self.state.timeframe,
             settings.initial_capital,
@@ -138,19 +163,24 @@ impl DemoApp {
         let source = &bars[bars.partition_point(|bar| bar.time < first.time)..];
         // Prime history before any alert watches the run, so only subsequent executions notify.
         run.update(script.as_mut(), source, &[]);
-        self.strategy_session = self.timeframe_toolbar.state.session_type;
-        self.strategy_trade = None;
-        self.live_strategy = Some(LiveStrategy {
+        let session = self.timeframe_toolbar.state.session_type;
+        if forward_test {
+            self.strategy_session = session;
+            self.strategy_trade = None;
+        }
+        self.live_strategies.push(LiveStrategy {
             run,
-            id,
+            id: id.clone(),
             script,
             feed: self.live.detached(&self.chart),
             clock: self.chart.bar_clock(),
             extended_hours: self.chart.extended_hours(),
+            session,
+            forward_test,
             awaiting_alert: false,
         });
         self.update_live_strategy();
-        true
+        Some(id)
     }
 
     /// Runs the tester's strategy live and opens its fill-alert dialog; Cancel stops the run.
@@ -174,45 +204,92 @@ impl DemoApp {
                 return;
             }
         }
-        let id = format!("{strategy} {}", chrono::Utc::now().to_rfc3339());
-        if !self.start_live_run(id.clone(), &format!("{strategy} live"), settings, script) {
+        // The run of a dialog this one replaces never got its alert.
+        self.strategy_alert_closed(None);
+        let Some(id) = self.start_live_run(
+            format!("{strategy} {}", chrono::Utc::now().to_rfc3339()),
+            format!("{strategy} live"),
+            settings,
+            script,
+            false,
+        ) else {
             return;
-        }
+        };
         self.open_alert(None);
         if !self.alert_dialog.is_open {
-            self.stop_live_strategy();
+            self.stop_live_run(&id);
             return;
         }
-        self.alert_dialog.alert.condition = AlertCondition::StrategyFills(id);
+        self.alert_dialog.alert.condition = AlertCondition::StrategyFills(id.clone());
         self.alert_dialog.alert.frequency = AlertFrequency::EveryTime;
-        if let Some(live) = &mut self.live_strategy {
+        if let Some(live) = self.live_strategies.iter_mut().find(|live| live.id == id) {
             live.awaiting_alert = true;
         }
     }
 
-    /// Stops only a run whose pending Add alert dialog was cancelled.
-    pub(super) fn strategy_alert_closed(&mut self, saved: bool) {
+    /// Ends the pending Add alert dialog's wait, stopping its run unless the alert `saved` from
+    /// that dialog watches the run. A run whose dialog was cancelled, or whose alert was switched
+    /// to another source, has no alert to deliver to.
+    pub(super) fn strategy_alert_closed(&mut self, saved: Option<&AlertCondition>) {
         let Some(live) = self
-            .live_strategy
-            .as_mut()
-            .filter(|live| live.awaiting_alert)
+            .live_strategies
+            .iter_mut()
+            .find(|live| live.awaiting_alert)
         else {
             return;
         };
         live.awaiting_alert = false;
-        if !saved {
-            self.stop_live_strategy();
+        let id = live.id.clone();
+        if !matches!(saved, Some(AlertCondition::StrategyFills(run)) if *run == id) {
+            self.stop_live_run(&id);
         }
     }
 
+    /// Stops every live run and disables their alerts.
     pub(super) fn stop_live_strategy(&mut self) {
-        let Some(LiveStrategy { id, .. }) = self.live_strategy.take() else {
+        let ids: Vec<_> = self
+            .live_strategies
+            .iter()
+            .map(|live| live.id.clone())
+            .collect();
+        for id in ids {
+            self.stop_live_run(&id);
+        }
+    }
+
+    /// Stops the Forward test, if one runs, and disables its alerts. Alert runs keep running.
+    pub(super) fn stop_forward_test(&mut self) {
+        if let Some(id) = (self.live_strategies.iter())
+            .find(|live| live.forward_test)
+            .map(|live| live.id.clone())
+        {
+            self.stop_live_run(&id);
+        }
+    }
+
+    /// Whether the tester's Forward test is running.
+    pub(super) fn forward_testing(&self) -> bool {
+        self.live_strategies.iter().any(|live| live.forward_test)
+    }
+
+    /// Stops the run `id` and disables the alerts that watch its fills or turns.
+    fn stop_live_run(&mut self, id: &str) {
+        let Some(index) = self.live_strategies.iter().position(|live| live.id == id) else {
             return;
         };
+        self.live_strategies.remove(index);
+        let turns = format!("{id}{TURNS}");
         for mut alert in self.alert_host.engine().alerts() {
-            if alert.id.as_ref().is_some_and(|key| key.0.starts_with(&id))
-                || matches!(&alert.condition, AlertCondition::StrategyFills(run) if *run == id)
-            {
+            let watches = alert
+                .id
+                .as_ref()
+                .is_some_and(|key| key.0 == id || key.0 == turns)
+                || match &alert.condition {
+                    AlertCondition::StrategyFills(run) => run == id,
+                    AlertCondition::CustomEvents(source) => *source == turns,
+                    _ => false,
+                };
+            if watches {
                 alert.status = AlertStatus::Disabled;
                 self.alerts.save(alert);
             }
@@ -248,94 +325,100 @@ impl DemoApp {
         }
     }
 
-    /// Advances a live run's own source in the steps and pause of the displayed feed, so it
+    /// Advances each live run's own source in the steps and pause of the displayed feed, so it
     /// generates the executions its chart would have shown.
     pub(super) fn advance_live_strategy_source(&self, now: chrono::DateTime<chrono::Utc>) {
-        if let Some(live) = &self.live_strategy {
+        for live in &self.live_strategies {
             live.feed.set_paused(self.live.paused());
             live.feed.advance(now);
         }
     }
 
     pub(super) fn update_live_strategy(&mut self) {
-        let Some(LiveStrategy {
-            run,
-            id,
-            script,
-            feed,
-            clock,
-            extended_hours,
-            ..
-        }) = &mut self.live_strategy
-        else {
-            return;
-        };
         if self.replay.is_some() {
             return;
         }
-        let shown = self.chart.symbol() == run.symbol
-            && self.chart.timeframe() == Some(run.timeframe)
-            && self.timeframe_toolbar.state.session_type == self.strategy_session;
-        // Away from its chart, the run continues on its own source in the view it started on.
-        // shortcut: resamples that history every frame while away; cache it by the source's clock
-        // if a profile shows the cost.
-        let own;
-        let (bars, exchange) = if shown {
-            (
-                self.chart.bars(SeriesId::MAIN),
-                self.chart
-                    .instrument()
-                    .and_then(|instrument| instrument.exchange.clone()),
-            )
-        } else {
-            own = feed.snapshot(run.timeframe, clock.clone(), *extended_hours);
-            (own.as_slice(), feed.instrument().exchange)
-        };
-        let source = &bars[bars.partition_point(|bar| {
-            run.settings
-                .start_time
-                .is_some_and(|start| bar.time < start)
-        })..];
-        let fills = run.update(script.as_mut(), source, &[]);
-        let exchange = exchange.as_deref();
-        let now = chrono::Utc::now();
-        let engine = self.alert_host.engine();
-        engine.strategy_fills(id, &run.symbol, exchange, run.timeframe, &fills, now);
-        engine.strategy_alerts(
-            id,
-            &run.symbol,
-            exchange,
-            run.timeframe,
-            run.new_alerts(),
-            now,
-        );
-        let turns: Vec<_> = fills
-            .iter()
-            .filter_map(|fill| {
-                let before = fill.position
-                    - match fill.side {
-                        OrderSide::Buy => fill.quantity,
-                        OrderSide::Sell => -fill.quantity,
+        let mut report_changed = false;
+        for live in &mut self.live_strategies {
+            let LiveStrategy {
+                run,
+                id,
+                script,
+                feed,
+                clock,
+                extended_hours,
+                session,
+                forward_test,
+                ..
+            } = live;
+            let shown = self.chart.symbol() == run.symbol
+                && self.chart.timeframe() == Some(run.timeframe)
+                && self.timeframe_toolbar.state.session_type == *session;
+            // Away from its chart, the run continues on its own source in the view it started on.
+            // shortcut: resamples that history every frame while away, once per run; cache it by
+            // the source's clock if a profile shows the cost.
+            let own;
+            let (bars, exchange) = if shown {
+                (
+                    self.chart.bars(SeriesId::MAIN),
+                    self.chart
+                        .instrument()
+                        .and_then(|instrument| instrument.exchange.clone()),
+                )
+            } else {
+                own = feed.snapshot(run.timeframe, clock.clone(), *extended_hours);
+                (own.as_slice(), feed.instrument().exchange)
+            };
+            let source = &bars[bars.partition_point(|bar| {
+                run.settings
+                    .start_time
+                    .is_some_and(|start| bar.time < start)
+            })..];
+            let fills = run.update(script.as_mut(), source, &[]);
+            let exchange = exchange.as_deref();
+            let now = chrono::Utc::now();
+            let engine = self.alert_host.engine();
+            engine.strategy_fills(id, &run.symbol, exchange, run.timeframe, &fills, now);
+            engine.strategy_alerts(
+                id,
+                &run.symbol,
+                exchange,
+                run.timeframe,
+                run.new_alerts(),
+                now,
+            );
+            let turns: Vec<_> = fills
+                .iter()
+                .filter_map(|fill| {
+                    let before = fill.position
+                        - match fill.side {
+                            OrderSide::Buy => fill.quantity,
+                            OrderSide::Sell => -fill.quantity,
+                        };
+                    let side = match fill.position {
+                        position if position > 0.0 && before <= 0.0 => "long",
+                        position if position < 0.0 && before >= 0.0 => "short",
+                        _ => return None,
                     };
-                let side = match fill.position {
-                    position if position > 0.0 && before <= 0.0 => "long",
-                    position if position < 0.0 && before >= 0.0 => "short",
-                    _ => return None,
-                };
-                let mut event = CustomAlertEvent::new(
-                    fill.sequence,
-                    fill.time,
-                    format!("Momentum turned {side} at {}", fill.price_text()),
-                );
-                event.price = Some(fill.price);
-                Some(event)
-            })
-            .collect();
-        let raised = format!("{id}{TURNS}");
-        engine.custom_events(&raised, &run.symbol, exchange, run.timeframe, &turns, now);
-        if self.strategy_report.report() != run.report() {
-            self.strategy_report
-                .set_report(run.report().cloned(), source);
+                    let mut event = CustomAlertEvent::new(
+                        fill.sequence,
+                        fill.time,
+                        format!("Momentum turned {side} at {}", fill.price_text()),
+                    );
+                    event.price = Some(fill.price);
+                    Some(event)
+                })
+                .collect();
+            let raised = format!("{id}{TURNS}");
+            engine.custom_events(&raised, &run.symbol, exchange, run.timeframe, &turns, now);
+            // Only the Forward test reports in the tester; alert runs deliver through their alerts.
+            if *forward_test && self.strategy_report.report() != run.report() {
+                self.strategy_report
+                    .set_report(run.report().cloned(), source);
+                report_changed = true;
+            }
+        }
+        if report_changed {
             self.refresh_strategy_signals();
         }
     }
@@ -367,6 +450,27 @@ mod tests {
             panic!("{label}: {found:?}");
         };
         ui_click(ctx, size, rect.center(), &mut draw);
+    }
+
+    /// Draws four frames of the chart with every pending feed update applied, as the running demo
+    /// does between two steps of the synthetic clock.
+    fn draw_chart(app: &mut DemoApp, ctx: &egui::Context) {
+        for _ in 0..4 {
+            super::super::tests::finish_feed(&app.live);
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.chart.show(ui);
+                },
+            )
+            .drop_without_applying_deltas();
+        }
     }
 
     /// Saves `app` and starts the demo again from what it saved.
@@ -414,7 +518,7 @@ mod tests {
             !app.alert_dialog.is_open,
             "replay cannot start a live strategy alert"
         );
-        assert!(app.live_strategy.is_none());
+        assert!(app.live_strategies.is_empty());
         assert!(app.alert_host.engine().alerts().is_empty());
         app.stop_replay();
         app.chart.set_data(SeriesId::MAIN, snapshot(&app));
@@ -422,17 +526,17 @@ mod tests {
 
         click(&mut app, &ctx, "Add alert");
         assert!(app.alert_dialog.is_open, "Add alert opens the alert dialog");
-        assert!(app.live_strategy.is_some());
+        assert_eq!(app.live_strategies.len(), 1);
         click(&mut app, &ctx, "Cancel");
         assert!(!app.alert_dialog.is_open);
         assert!(
-            app.live_strategy.is_none(),
+            app.live_strategies.is_empty(),
             "a cancelled dialog stops the run"
         );
         assert!(app.alert_host.engine().alerts().is_empty());
 
         click(&mut app, &ctx, "Add alert");
-        let id = app.live_strategy.as_ref().expect("a live run").id.clone();
+        let id = app.live_strategies[0].id.clone();
         assert_eq!(
             app.alert_dialog.strategy_runs,
             vec![(id.clone(), "Consecutive Up/Down live".to_owned())]
@@ -446,13 +550,13 @@ mod tests {
         click(&mut app, &ctx, "Order fills only");
         click(&mut app, &ctx, "Save alert");
         assert!(!app.alert_dialog.is_open);
-        assert!(app.live_strategy.is_some(), "a saved alert keeps its run");
+        assert_eq!(app.live_strategies.len(), 1, "a saved alert keeps its run");
         let [saved] = <[Alert; 1]>::try_from(app.alert_host.engine().alerts()).unwrap();
         assert_eq!(saved.condition, AlertCondition::StrategyFills(id.clone()));
         assert_eq!(saved.strategy_events, StrategyEvents::Fills);
         assert_eq!(saved.status, AlertStatus::Active);
 
-        let run = &app.live_strategy.as_ref().unwrap().run;
+        let run = &app.live_strategies[0].run;
         settings.start_time = run.settings.start_time;
         settings.end_time = None;
         assert_eq!(run.settings, settings);
@@ -550,7 +654,7 @@ mod tests {
         settings.recalculate_on_every_update = true;
         app.strategy_report.set_settings(settings).unwrap();
         app.start_live_strategy();
-        let id = app.live_strategy.as_ref().unwrap().id.clone();
+        let id = app.live_strategies[0].id.clone();
         app.chart.set_feed_paused(true);
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -563,7 +667,7 @@ mod tests {
             app.alerts.log().is_empty(),
             "priming history does not notify"
         );
-        let mut reference = app.live_strategy.as_ref().unwrap().run.clone();
+        let mut reference = app.live_strategies[0].run.clone();
         let mut expected = 0;
         for second in 1..=180 {
             app.advance_sample_to(start + chrono::TimeDelta::seconds(second));
@@ -609,9 +713,9 @@ mod tests {
             vec![(id.clone(), "Live momentum (synthetic data)".to_owned())]
         );
         click(&mut app, &ctx, "Cancel");
-        assert!(app.live_strategy.is_some());
+        assert_eq!(app.live_strategies.len(), 1);
         app.stop_live_strategy();
-        assert!(app.live_strategy.is_none());
+        assert!(app.live_strategies.is_empty());
         let alerts = app.alert_host.engine().alerts();
         assert_eq!(alerts.len(), 2);
         assert!(alerts.iter().all(|a| a.status == AlertStatus::Disabled));
@@ -620,7 +724,7 @@ mod tests {
         settings.currency = Some("EUR".into());
         app.strategy_report.set_settings(settings).unwrap();
         app.start_live_strategy();
-        let run = &app.live_strategy.as_ref().unwrap().run;
+        let run = &app.live_strategies[0].run;
         let report = run.report().unwrap();
         assert_eq!(run.instrument_currency.as_deref(), Some("USD"));
         assert_eq!(report.currency.as_deref(), Some("EUR"));
@@ -667,7 +771,7 @@ mod tests {
         // The second bar rises, so priming places the long entry without notifying.
         app.chart.set_data(SeriesId::MAIN, bars[..3].to_vec());
         app.start_live_strategy();
-        let id = app.live_strategy.as_ref().unwrap().id.clone();
+        let id = app.live_strategies[0].id.clone();
         // The entry fills as the third bar opens, and the fourth closes where the third did.
         app.chart.set_data(SeriesId::MAIN, bars.clone());
         app.update_live_strategy();
@@ -709,26 +813,8 @@ mod tests {
             settings.stop_runs.enabled = stop_runs;
             app.live.detectors().set_settings(settings);
             app.switch_timeframe(Timeframe::Min1);
-            let shown = |app: &mut DemoApp| {
-                for _ in 0..4 {
-                    super::super::tests::finish_feed(&app.live);
-                    ctx.run_ui(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(1440.0, 900.0),
-                            )),
-                            ..Default::default()
-                        },
-                        |ui| {
-                            app.chart.show(ui);
-                        },
-                    )
-                    .drop_without_applying_deltas();
-                }
-            };
             app.chart.set_feed_paused(false);
-            shown(&mut app);
+            draw_chart(&mut app, &ctx);
             app.run_sample_backtest();
             app.strategy_report
                 .set_input("length", InputValue::Length(1))
@@ -736,7 +822,7 @@ mod tests {
             click(&mut app, &ctx, "Add alert");
             click(&mut app, &ctx, "Save alert");
             let [saved] = <[Alert; 1]>::try_from(app.alert_host.engine().alerts()).unwrap();
-            let settings = app.live_strategy.as_ref().unwrap().run.settings.clone();
+            let settings = app.live_strategies[0].run.settings.clone();
             let context = |app: &DemoApp| {
                 (
                     app.chart.symbol().to_owned(),
@@ -749,7 +835,7 @@ mod tests {
             let changed = context(&app) != before;
             for second in (10..=600).step_by(10) {
                 app.advance_sample_to(start + chrono::TimeDelta::seconds(second));
-                shown(&mut app);
+                draw_chart(&mut app, &ctx);
                 app.update_live_strategy();
                 app.alerts.poll(&ctx, &mut app.toasts);
             }
@@ -757,7 +843,7 @@ mod tests {
             assert_eq!(alert.id, saved.id);
             assert_eq!(alert.status, AlertStatus::Active);
             assert_eq!(alert.condition, saved.condition);
-            let run = &app.live_strategy.as_ref().unwrap().run;
+            let run = &app.live_strategies[0].run;
             assert_eq!(run.symbol, symbol);
             assert_eq!(run.timeframe, Timeframe::Min1);
             assert_eq!(run.settings, settings);
@@ -808,5 +894,143 @@ mod tests {
                 assert_eq!(actual, unchanged, "{symbol} {name}");
             }
         }
+    }
+
+    /// Alerts saved from the tester keep a run each, on the interval each was added on, while the
+    /// chart moves between those intervals. Add alert stays available after a save, cancelling
+    /// another alert's dialog stops only the run it started, and the Forward test, stopping it and
+    /// a new sample backtest leave the alert runs running.
+    #[test]
+    fn saved_strategy_alerts_keep_their_own_runs_and_a_cancelled_one_stops_alone() {
+        let notices = |navigate: bool| {
+            let ctx = egui::Context::default();
+            let start = "2026-10-27T19:29:50Z".parse().unwrap();
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                start,
+                true,
+            );
+            app.switch_timeframe(Timeframe::Min1);
+            app.chart.set_feed_paused(false);
+            draw_chart(&mut app, &ctx);
+            app.run_sample_backtest();
+            let add_alert = |app: &mut DemoApp| {
+                click(app, &ctx, "Add alert");
+                match &app.alert_dialog.alert.condition {
+                    AlertCondition::StrategyFills(id) => id.clone(),
+                    condition => panic!("{condition:?}"),
+                }
+            };
+            // The runs the alert dialog offers, as `(id, name)`.
+            let runs = |app: &mut DemoApp| {
+                app.open_alert(None);
+                let runs = app.alert_dialog.strategy_runs.clone();
+                click(app, &ctx, "Cancel");
+                runs
+            };
+            app.strategy_report
+                .set_input("length", InputValue::Length(1))
+                .unwrap();
+            let a = add_alert(&mut app);
+            click(&mut app, &ctx, "Save alert");
+            app.switch_timeframe(Timeframe::Min5);
+            draw_chart(&mut app, &ctx);
+            let b = add_alert(&mut app);
+            let name = "Consecutive Up/Down live";
+            assert_eq!(
+                app.alert_dialog.strategy_runs,
+                [(a.clone(), name.into()), (b.clone(), format!("{name} 2"))]
+            );
+            click(&mut app, &ctx, "Save alert");
+            add_alert(&mut app);
+            click(&mut app, &ctx, "Cancel");
+            let alerts = app.alert_host.engine().alerts();
+            assert_eq!(
+                (alerts.iter())
+                    .map(|alert| (&alert.condition, alert.status, alert.timeframe))
+                    .collect::<Vec<_>>(),
+                [
+                    (
+                        &AlertCondition::StrategyFills(a.clone()),
+                        AlertStatus::Active,
+                        Some(Timeframe::Min1)
+                    ),
+                    (
+                        &AlertCondition::StrategyFills(b.clone()),
+                        AlertStatus::Active,
+                        Some(Timeframe::Min5)
+                    ),
+                ]
+            );
+            let ids = |runs: Vec<(String, String)>| -> Vec<String> {
+                runs.into_iter().map(|(id, _)| id).collect()
+            };
+            assert_eq!(
+                ids(runs(&mut app)),
+                [a.clone(), b.clone()],
+                "a cancelled dialog stops only its own run"
+            );
+
+            for second in (30..=1800).step_by(30) {
+                app.advance_sample_to(start + chrono::TimeDelta::seconds(second));
+                if navigate && second == 900 {
+                    app.switch_timeframe(Timeframe::Min1);
+                }
+                draw_chart(&mut app, &ctx);
+                app.update_live_strategy();
+                app.alerts.poll(&ctx, &mut app.toasts);
+            }
+
+            click(&mut app, &ctx, "Forward test");
+            let listed = runs(&mut app);
+            let (forward, forward_name) = listed.last().cloned().unwrap();
+            assert_eq!(forward_name, "Live momentum (synthetic data)");
+            assert_eq!(ids(listed), [a.clone(), b.clone(), forward.clone()]);
+            click(&mut app, &ctx, "Stop forward test");
+            app.run_sample_backtest();
+            assert_eq!(ids(runs(&mut app)), [a.clone(), b.clone()]);
+            let alerts = app.alert_host.engine().alerts();
+            assert_eq!(alerts.len(), 4);
+            for alert in &alerts {
+                let watches_forward = match &alert.condition {
+                    AlertCondition::StrategyFills(run) => *run == forward,
+                    AlertCondition::CustomEvents(source) => *source == format!("{forward}{TURNS}"),
+                    _ => false,
+                };
+                let expected = if watches_forward {
+                    AlertStatus::Disabled
+                } else {
+                    AlertStatus::Active
+                };
+                assert_eq!(alert.status, expected, "{:?}", alert.condition);
+            }
+            let log = |run: &str| {
+                let alert = (alerts.iter())
+                    .find(|alert| alert.condition == AlertCondition::StrategyFills(run.into()))
+                    .unwrap();
+                (app.alerts.log().iter())
+                    .filter(|trigger| Some(&trigger.id) == alert.id.as_ref())
+                    .map(|trigger| {
+                        (
+                            trigger.time,
+                            trigger.price,
+                            trigger.symbol.clone(),
+                            trigger.message.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (log(&a), log(&b))
+        };
+        let still = notices(false);
+        assert!(
+            !still.0.is_empty() && !still.1.is_empty(),
+            "half an hour of bars must fill orders on both intervals: {still:?}"
+        );
+        assert_eq!(
+            notices(true),
+            still,
+            "each run keeps its own view while the chart moves"
+        );
     }
 }
