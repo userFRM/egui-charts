@@ -680,6 +680,8 @@ mod tests {
         let mut state = crate::studies::ChartState::new(crate::model::BarData::from_bars(bars));
         state.time_scale_mut().set_width(40.0);
         state.time_scale_mut().set_bar_spacing(40.0);
+        state.time_scale_mut().set_right_offset(0.0);
+        assert_eq!(state.visible_range(), (1, 2));
         let (transform, _) = state.fit_price_scale_with_series(
             [&study as &dyn Indicator],
             None,
@@ -1272,6 +1274,8 @@ mod tests {
                     crate::studies::ChartState::new(crate::model::BarData::from_bars(bars.clone()));
                 state.time_scale_mut().set_width(40.0);
                 state.time_scale_mut().set_bar_spacing(40.0);
+                state.time_scale_mut().set_right_offset(0.0);
+                assert_eq!(state.visible_range(), (2, 3));
                 state.price_scale_mut().options_mut().mode = mode;
                 let (transform, _) = state.fit_price_scale_with_series(
                     [&study as &dyn Indicator],
