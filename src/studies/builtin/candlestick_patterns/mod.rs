@@ -302,7 +302,7 @@ impl CandlestickPatterns {
             trailing_tint: false,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
-            colors: [palette::BLUE, palette::RED, palette::GRAY],
+            colors: [palette::LIGHT_BLUE, palette::RED, palette::GRAY],
             visible: true,
         }
     }
@@ -314,7 +314,7 @@ impl CandlestickPatterns {
     /// under its label with the default trend rule.
     pub(crate) fn only(index: usize) -> Self {
         let label = PATTERNS[index].label;
-        let color = [palette::BLUE, palette::RED, palette::GRAY][PATTERNS[index].side.line()];
+        let color = [palette::LIGHT_BLUE, palette::RED, palette::GRAY][PATTERNS[index].side.line()];
         Self {
             only: Some(index),
             first_body: true,
@@ -1921,6 +1921,10 @@ mod tests {
     fn single_studies_offer_only_the_settings_they_use() {
         use crate::studies::{IndicatorFactory, PlotType};
 
+        assert_eq!(
+            CandlestickPatterns::default().plot_style(0).color,
+            palette::LIGHT_BLUE
+        );
         // The rules without a trend condition in the definitions above.
         let trendless = [
             "Doji",
@@ -1983,7 +1987,7 @@ mod tests {
             }
             assert_eq!(ids, expected, "{label}");
             let (side, color, shape) = if label.ends_with(" - Bullish") {
-                ("Bullish", palette::BLUE, PlotType::TriangleUp)
+                ("Bullish", palette::LIGHT_BLUE, PlotType::TriangleUp)
             } else if label.ends_with(" - Bearish") {
                 ("Bearish", palette::RED, PlotType::TriangleDown)
             } else {
@@ -1994,7 +1998,7 @@ mod tests {
             assert_eq!(background.plot_type, PlotType::BackgroundColor, "{label}");
             assert!(background.visible && study.plot_color_only(1), "{label}");
             let (r, g, b) = match side {
-                "Bullish" => (41, 98, 255),
+                "Bullish" => (33, 150, 243),
                 "Bearish" => (242, 54, 69),
                 _ => (120, 123, 134),
             };
