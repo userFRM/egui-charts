@@ -491,14 +491,25 @@ mod tests {
 
     /// A chart of the closes 100, 102 and 101.5 with the colours `up` and `down` as its candle
     /// body colours and no last price line: one thin Kagi line from 100 to 102, or one column of
-    /// Xs from 100 to 102.
+    /// Xs from 100 to 102. The second bar trades from 100 to 102, so Range colours do not rely
+    /// on filling a price gap.
     fn price_based_chart(kind: ChartType, [up, down]: [egui::Color32; 2]) -> crate::Chart {
         use crate::model::{Bar, BarData};
         let time = chrono::DateTime::UNIX_EPOCH;
         let bars = [100.0, 102.0, 101.5]
             .into_iter()
             .enumerate()
-            .map(|(i, c)| Bar::new(time + chrono::Duration::days(i as i64), c, c, c, c, 0.0))
+            .map(|(i, c)| {
+                let open = if i == 1 { 100.0_f64 } else { c };
+                Bar::new(
+                    time + chrono::Duration::days(i as i64),
+                    open,
+                    c,
+                    open.min(c),
+                    c,
+                    0.0,
+                )
+            })
             .collect();
         let mut chart = crate::Chart::new(BarData::from_bars(bars));
         chart.config_mut().show_volume = false;
@@ -612,12 +623,14 @@ mod tests {
         }
     }
 
-    /// With the default range of 1, the closes 100, 102 and 101.5 complete the rising bars 100 to
+    /// With the default range of 1, a bar trading from 100 to 102 completes the rising bars 100 to
     /// 101 and 101 to 102, and 101.5 reaches neither 103 nor 101: the bar from 102 falling to
     /// 101.5 is in progress and takes the light red forming colour of new charts. New charts
     /// draw thin OHLC bars; older styles keep their blocks and candle colours. A layout or
     /// template saved before the forming bar colours, with its Range entry as then saved, without
     /// one, or without chart type styles, draws it in its falling body colour, as it was drawn.
+    /// A gap from 100 to 103.5 keeps all four filled elements and their study inputs on restore;
+    /// a new chart with Phantom bars off omits the two elements inside the gap.
     #[test]
     fn range_bar_in_progress_keeps_the_look_of_layouts_saved_before_its_colours() {
         let candles = [
@@ -632,6 +645,37 @@ mod tests {
             let (bodies, _) = painted_candles(chart, known);
             bodies.into_iter().map(|(fill, _)| fill).collect::<Vec<_>>()
         };
+        let make_chart = |gapped, colors| {
+            let mut chart = price_based_chart(ChartType::Range, colors);
+            if gapped {
+                chart.set_data(
+                    SeriesId::MAIN,
+                    [100.0, 103.5]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, price)| {
+                            crate::model::Bar::new(
+                                chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(i as i64),
+                                price,
+                                price,
+                                price,
+                                price,
+                                0.0,
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            chart
+        };
+        let elements = |chart: &crate::Chart| {
+            chart
+                .state
+                .shown()
+                .iter()
+                .map(|bar| (bar.open, bar.high, bar.low, bar.close))
+                .collect::<Vec<_>>()
+        };
         let forming_down = egui::Color32::from_rgb(245, 166, 174);
         let mut chart = price_based_chart(ChartType::Range, candles);
         let known = [candles[0], candles[1], forming_down];
@@ -643,9 +687,29 @@ mod tests {
         assert!(strokes.contains(&crate::model::RangeStyle::default().up_color));
         assert!(strokes.contains(&forming_down));
 
+        let mut new_gap = make_chart(true, candles);
+        fills(&mut new_gap, &known);
+        assert_eq!(
+            elements(&new_gap),
+            [(100.0, 101.0, 100.0, 101.0), (103.5, 103.5, 103.5, 103.5)]
+        );
+        let snapshot = serde_json::to_string(&new_gap.snapshot().unwrap()).unwrap();
+        new_gap
+            .restore(&serde_json::from_str(&snapshot).unwrap())
+            .unwrap();
+        fills(&mut new_gap, &known);
+        assert_eq!(
+            elements(&new_gap).len(),
+            2,
+            "new off setting survives a save"
+        );
+
         let former: serde_json::Value =
             serde_json::from_str(r#"{"thin_bars":false,"phantom_bars":false}"#).unwrap();
-        for what in ["range", "no range", "no styles"] {
+        for (gapped, what) in [false, true]
+            .into_iter()
+            .flat_map(|gapped| ["range", "no range", "no styles"].map(|what| (gapped, what)))
+        {
             // The chart type parameters as such a document holds them.
             let strip = |params: &mut serde_json::Value| {
                 let params = params.as_object_mut().unwrap();
@@ -661,8 +725,16 @@ mod tests {
                 }
             };
             for template in [false, true] {
-                let saved_chart = price_based_chart(ChartType::Range, saved);
-                let mut restored = price_based_chart(ChartType::Range, candles);
+                #[allow(unused_mut)]
+                let mut saved_chart = make_chart(gapped, saved);
+                let mut restored = make_chart(gapped, candles);
+                #[cfg(feature = "studies")]
+                {
+                    saved_chart.add_indicator(Box::new(crate::studies::SMA::new(2)));
+                    if template {
+                        restored.add_indicator(Box::new(crate::studies::SMA::new(2)));
+                    }
+                }
                 if template {
                     let state =
                         crate::widget::settings::ChartSettingsState::from_chart(&saved_chart);
@@ -670,6 +742,8 @@ mod tests {
                     strip(&mut json["chart_type_params"]);
                     let state: crate::widget::settings::ChartSettingsState =
                         serde_json::from_value(json).unwrap();
+                    let state: crate::widget::settings::ChartSettingsState =
+                        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
                     state.apply_to_chart(&mut restored).unwrap();
                 } else {
                     let snapshot = saved_chart.snapshot().unwrap();
@@ -679,13 +753,61 @@ mod tests {
                     }
                     let snapshot: crate::widget::ChartSnapshot =
                         serde_json::from_value(json).unwrap();
+                    let snapshot: crate::widget::ChartSnapshot =
+                        serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
                     restored.restore(&snapshot).unwrap();
                 }
+                let painted = fills(&mut restored, &saved);
+                let expected = if gapped {
+                    vec![
+                        (100.0, 101.0, 100.0, 101.0),
+                        (101.0, 102.0, 101.0, 102.0),
+                        (102.0, 103.0, 102.0, 103.0),
+                        (103.0, 103.5, 103.0, 103.5),
+                    ]
+                } else {
+                    vec![
+                        (100.0, 101.0, 100.0, 101.0),
+                        (101.0, 102.0, 101.0, 102.0),
+                        (102.0, 102.0, 101.5, 101.5),
+                    ]
+                };
+                assert_eq!(elements(&restored), expected, "{what}, template {template}");
                 assert_eq!(
-                    fills(&mut restored, &saved),
-                    [saved[0], saved[0], saved[1]],
+                    painted,
+                    if gapped {
+                        vec![saved[0]; 4]
+                    } else {
+                        vec![saved[0], saved[0], saved[1]]
+                    },
                     "{what}, template {template}"
                 );
+                #[cfg(feature = "studies")]
+                {
+                    let ctx = Context::default();
+                    for time in [0.0, 0.1, 0.15] {
+                        crate::widget::test_frames::frame(&ctx, &mut restored, time, vec![]);
+                    }
+                    let values: Vec<_> = (0..expected.len())
+                        .map(|at| {
+                            restored
+                                .study_values_at(at)
+                                .into_iter()
+                                .find(|row| row.study == "SMA")
+                                .unwrap()
+                                .value
+                        })
+                        .collect();
+                    assert_eq!(
+                        values,
+                        if gapped {
+                            vec![None, Some(101.5), Some(102.5), Some(103.25)]
+                        } else {
+                            vec![None, Some(101.5), Some(101.75)]
+                        },
+                        "{what}, template {template}"
+                    );
+                }
             }
         }
     }
@@ -779,16 +901,23 @@ mod tests {
     }
 
     /// A saved block style stays until Thin bars changes: once draws thin OHLC bars, twice bold.
+    /// Only a Phantom bars edit ends the saved gap construction, including an on then off edit.
     #[test]
     fn range_thin_bars_switch_ends_the_saved_block_look() {
         use egui::accesskit::Role;
         use egui_kittest::{Harness, kittest::Queryable};
-        for (clicks, thin_bars, blocks) in [(0, false, true), (1, true, false), (2, false, false)] {
+        for (label, clicks, expected) in [
+            ("Thin bars", 0, (false, true, false, true)),
+            ("Thin bars", 1, (true, false, false, true)),
+            ("Thin bars", 2, (false, false, false, true)),
+            ("Phantom bars", 1, (false, true, true, false)),
+            ("Phantom bars", 2, (false, true, false, false)),
+        ] {
             let mut chart =
                 price_based_chart(ChartType::Range, [egui::Color32::GREEN, egui::Color32::RED]);
             let mut params = chart.chart_type_params().clone();
-            params.styles.range.thin_bars = false;
-            params.styles.range.blocks = true;
+            params.styles.range =
+                serde_json::from_str(r#"{"thin_bars":false,"phantom_bars":false}"#).unwrap();
             chart.set_chart_type_params(params);
             let mut dialog = SeriesSettingsDialog::new();
             dialog.open(SeriesId::MAIN, chart.series_settings());
@@ -808,17 +937,25 @@ mod tests {
                 );
             h.run();
             for _ in 0..clicks {
-                h.get_by_role_and_label(Role::CheckBox, "Thin bars").click();
+                h.get_by_role_and_label(Role::CheckBox, label).click();
                 h.run();
             }
             h.get_by_label("Ok").click();
             h.run();
             let style = &h.state().1.chart_type_params().styles.range;
             assert_eq!(
-                (style.thin_bars, style.blocks),
-                (thin_bars, blocks),
-                "{clicks} changes"
+                (
+                    style.thin_bars,
+                    style.blocks,
+                    style.phantom_bars,
+                    style.legacy_gap_bars
+                ),
+                expected,
+                "{label}, {clicks} changes"
             );
+            let read: crate::model::RangeStyle =
+                serde_json::from_value(serde_json::to_value(style).unwrap()).unwrap();
+            assert_eq!(&read, style, "the accepted choice survives a save");
         }
     }
 
