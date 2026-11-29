@@ -480,17 +480,34 @@ pub fn render_chart_type(
                     &built
                 }
             };
+            let identity = |i: usize| i as f64;
+            let (bars, clock, visible, index) = match &ctx.tpo_bars {
+                Some((bars, clock, visible, index)) => {
+                    (*bars, *clock, visible.0..visible.1, *index)
+                }
+                None => (
+                    ctx.full_data,
+                    ctx.clock,
+                    ctx.start_idx..ctx.start_idx + ctx.visible_data.len(),
+                    &identity as &dyn Fn(usize) -> f64,
+                ),
+            };
             tpo::render_live_tpo(
                 painter,
                 price_rect,
-                ctx.full_data,
-                ctx.start_idx..ctx.start_idx + ctx.visible_data.len(),
+                bars,
+                visible,
                 ctx.revision,
                 ctx.price_scale,
                 tpo_config,
                 ctx.tick_size,
-                ctx.clock,
-                &idx_to_coord,
+                clock,
+                |i, min_x| {
+                    let position = index(i);
+                    let whole = position.floor() as usize;
+                    let x = idx_to_coord(whole, min_x);
+                    x + position.fract() as f32 * (idx_to_coord(whole.saturating_add(1), min_x) - x)
+                },
                 params.chart_rect_min_x(),
                 params.bullish_color(),
                 params.bearish_color(),

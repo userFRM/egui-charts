@@ -1,6 +1,213 @@
 use super::Chart;
 use std::borrow::Cow;
 
+/// Chart bars, or the period history read for TPO profiles on a coarser chart, with its calendar.
+pub(crate) struct TpoBars<'a> {
+    pub(crate) bars: &'a [crate::model::Bar],
+    pub(crate) clock: crate::model::BarClock,
+    pub(crate) config: crate::model::TPOConfig,
+    chart: Option<&'a [crate::model::Bar]>,
+    chart_clock: crate::model::BarClock,
+    chart_clocks: Vec<crate::model::BarClock>,
+}
+
+/// Date bars keep the hours selected by their TPO consumer, including unclipped custom windows.
+fn tpo_chart_clocks(
+    chart_clock: &crate::model::BarClock,
+    clock: &crate::model::BarClock,
+    config: &crate::model::TPOConfig,
+) -> Vec<crate::model::BarClock> {
+    use crate::model::{ProfileSession, Session, SessionWindow, Timeframe, TimezoneId};
+    use chrono::Weekday::*;
+    if chart_clock.timeframe().unwrap_or_default().duration_ms() < Timeframe::Day1.duration_ms() {
+        return vec![chart_clock.clone()];
+    }
+    // The primary clock owns date groups; these calendars only locate each date's selected hours.
+    let timeframe = Timeframe::Day1;
+    if let ProfileSession::Custom(custom) = &config.session {
+        if let Some(regular) = config
+            .regular_hours
+            .as_ref()
+            .filter(|_| custom.trading_hours_only)
+        {
+            return vec![regular.for_timeframe(timeframe)];
+        }
+        if !custom.sessions.is_empty() {
+            return custom
+                .sessions
+                .iter()
+                .take(crate::model::CustomProfileSessions::MAX)
+                .map(|session| {
+                    chart_clock.for_timeframe(timeframe).with_session(
+                        session.zone.clone().unwrap_or_else(TimezoneId::utc),
+                        Session::new([SessionWindow::new(
+                            [Mon, Tue, Wed, Thu, Fri, Sat, Sun],
+                            session.start,
+                            session.end,
+                        )]),
+                        false,
+                    )
+                })
+                .collect();
+        }
+    }
+    vec![clock.for_timeframe(timeframe)]
+}
+
+fn tpo_bar_start(
+    chart_clock: &crate::model::BarClock,
+    clocks: &[crate::model::BarClock],
+    time: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let date = chart_clock
+        .timeframe()
+        .filter(|tf| tf.duration_ms() >= crate::model::Timeframe::Day1.duration_ms())
+        .map(|_| chart_clock.sessions().trading_date(time));
+    clocks
+        .iter()
+        .map(|clock| {
+            let open = date
+                .and_then(|date| clock.open_on_date(date))
+                .unwrap_or(time);
+            clock.bar_start(open)
+        })
+        .min()
+        .unwrap_or(time)
+}
+
+fn tpo_bar_close(
+    chart_clock: &crate::model::BarClock,
+    clocks: &[crate::model::BarClock],
+    time: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use crate::model::Timeframe;
+    let date = if chart_clock.timeframe()?.duration_ms() >= Timeframe::Day1.duration_ms() {
+        let next = chart_clock.next_open(time)?;
+        let last = chart_clock
+            .for_timeframe(Timeframe::Day1)
+            .bar_open(next.checked_sub_signed(chrono::TimeDelta::nanoseconds(1))?);
+        Some(chart_clock.sessions().trading_date(last))
+    } else {
+        None
+    };
+    clocks
+        .iter()
+        .filter_map(|clock| {
+            let Some(mut date) = date else {
+                return clock.bar_close(time);
+            };
+            let first = chart_clock.sessions().trading_date(time);
+            let sessions = clock.sessions();
+            loop {
+                let open = clock.open_on_date(date)?;
+                let close = if clock.has_session() {
+                    sessions
+                        .bar_session_close(open, Timeframe::Day1, true)
+                        .or_else(|| {
+                            // Continuous dates have no explicit window; closed dates keep searching.
+                            let start = clock.bar_start(open);
+                            (sessions.trading_date(start) == date)
+                                .then(|| sessions.session_close(start, true))
+                                .flatten()
+                        })
+                } else {
+                    clock.bar_close(open)
+                };
+                if close.is_some() || date <= first {
+                    return close;
+                }
+                date = date.pred_opt()?;
+            }
+        })
+        .max()
+}
+
+impl<'a> TpoBars<'a> {
+    /// Keep the chart and history borrows separate from the chart's mutable frame state.
+    pub(crate) fn from_history(
+        chart: &'a [crate::model::Bar],
+        chart_clock: crate::model::BarClock,
+        clock: crate::model::BarClock,
+        config: crate::model::TPOConfig,
+        history: Option<crate::studies::StudyData<'a>>,
+    ) -> Self {
+        let chart_clocks = tpo_chart_clocks(&chart_clock, &clock, &config);
+        if let Some(data) = history.filter(|data| !data.bars.is_empty()) {
+            let from = chart.first().map_or(data.bars.len(), |first| {
+                let start = tpo_bar_start(&chart_clock, &chart_clocks, first.time);
+                data.bars.partition_point(|b| b.time < start)
+            });
+            Self {
+                bars: &data.bars[from..],
+                clock: clock.for_timeframe(data.timeframe),
+                config,
+                chart: Some(chart),
+                chart_clock,
+                chart_clocks,
+            }
+        } else {
+            Self {
+                bars: chart,
+                clock,
+                config,
+                chart: None,
+                chart_clock,
+                chart_clocks,
+            }
+        }
+    }
+
+    /// Chart index of a source bar; the endpoint maps just past the chart's last bar.
+    pub(crate) fn chart_index(&self, i: usize) -> usize {
+        self.chart.map_or(i, |chart| {
+            self.bars.get(i).map_or(chart.len(), |bar| {
+                chart
+                    .partition_point(|b| {
+                        tpo_bar_start(&self.chart_clock, &self.chart_clocks, b.time) <= bar.time
+                    })
+                    .saturating_sub(1)
+            })
+        })
+    }
+
+    /// Preserve each period's offset inside its containing chart bar.
+    pub(crate) fn chart_position(&self, i: usize) -> f64 {
+        let index = self.chart_index(i);
+        let Some(chart) = self.chart else {
+            return index as f64;
+        };
+        let Some((source, bar)) = self.bars.get(i).zip(chart.get(index)) else {
+            return index as f64;
+        };
+        let start = tpo_bar_start(&self.chart_clock, &self.chart_clocks, bar.time);
+        let Some(end) = tpo_bar_close(&self.chart_clock, &self.chart_clocks, bar.time)
+            .filter(|end| *end > start)
+        else {
+            return index as f64;
+        };
+        let offset = (source.time - start).num_milliseconds() as f64
+            / (end - start).num_milliseconds() as f64;
+        index as f64 + offset.clamp(0.0, 1.0)
+    }
+
+    /// Source indices for the chart bars in `visible`.
+    pub(crate) fn visible(&self, visible: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let Some(chart) = self.chart else {
+            return visible;
+        };
+        let Some(start) = chart.get(visible.start).filter(|_| !visible.is_empty()) else {
+            return self.bars.len()..self.bars.len();
+        };
+        let start = tpo_bar_start(&self.chart_clock, &self.chart_clocks, start.time);
+        let from = self.bars.partition_point(|b| b.time < start);
+        let end = chart.get(visible.end).map_or(self.bars.len(), |end| {
+            let end = tpo_bar_start(&self.chart_clock, &self.chart_clocks, end.time);
+            self.bars.partition_point(|b| b.time < end)
+        });
+        from..end
+    }
+}
+
 impl Chart {
     /// The session break dividers in the chart's colour, width and pattern.
     pub(in crate::widget) fn session_break_renderer(
@@ -71,12 +278,23 @@ impl Chart {
         crate::model::BarClock,
         Cow<'a, crate::model::ProfileSession>,
     ) {
+        self.profile_hours_on(selection, self.timeframe.unwrap_or_default())
+    }
+
+    /// Resolve hours on the interval supplying a profile's bars, including finer TPO history.
+    fn profile_hours_on<'a>(
+        &self,
+        selection: &'a crate::model::ProfileSession,
+        timeframe: crate::model::Timeframe,
+    ) -> (
+        crate::model::BarClock,
+        Cow<'a, crate::model::ProfileSession>,
+    ) {
         use crate::model::{ProfileSession, Timeframe, TimezoneId};
-        let mut clock = self.bar_clock();
+        let mut clock = self.bar_clock().for_timeframe(timeframe);
         let instrument = self.instrument();
         // Daily and longer bars carry a trading date rather than a time of day to divide or re-zone.
-        let intraday =
-            self.timeframe.unwrap_or_default().duration_ms() < Timeframe::Day1.duration_ms();
+        let intraday = timeframe.duration_ms() < Timeframe::Day1.duration_ms();
         let zone = instrument
             .and_then(|i| i.time_zone.clone())
             .unwrap_or_else(TimezoneId::utc);
@@ -137,13 +355,94 @@ impl Chart {
         &self,
         config: &crate::model::TPOConfig,
     ) -> (crate::model::BarClock, crate::model::TPOConfig) {
-        let (clock, session) = self.profile_hours(&config.session);
+        self.tpo_division_on(config, self.timeframe.unwrap_or_default())
+    }
+
+    /// Resolve TPO hours on the bars that build its profiles.
+    pub(super) fn tpo_division_on(
+        &self,
+        config: &crate::model::TPOConfig,
+        timeframe: crate::model::Timeframe,
+    ) -> (crate::model::BarClock, crate::model::TPOConfig) {
+        let (clock, session) = if timeframe == self.timeframe.unwrap_or_default() {
+            self.profile_hours(&config.session)
+        } else {
+            self.profile_hours_on(&config.session, timeframe)
+        };
         let config = crate::model::TPOConfig {
             session: session.into_owned(),
-            regular_hours: self.regular_hours_clock(),
+            regular_hours: self
+                .regular_hours_clock()
+                .map(|clock| clock.for_timeframe(timeframe)),
             ..config.clone()
         };
         (clock, config)
+    }
+
+    /// The history needed when chart bars cannot fit the requested periods.
+    pub(crate) fn tpo_block_request(
+        &self,
+        config: &crate::model::TPOConfig,
+    ) -> Option<crate::studies::StudyDataRequest> {
+        let advertised = self.instrument().and_then(|i| {
+            i.supported_timeframes
+                .as_deref()
+                .or(i.native_timeframes.as_deref())
+        });
+        config
+            .block_interval(self.timeframe(), advertised)
+            .map(|timeframe| crate::studies::StudyDataRequest {
+                symbol: String::new(),
+                timeframe: Some(timeframe),
+                metric: None,
+            })
+    }
+
+    /// The first selected TPO instant belonging to the chart's oldest trading date.
+    pub(crate) fn tpo_history_start(
+        &self,
+        config: &crate::model::TPOConfig,
+        timeframe: crate::model::Timeframe,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let first = self.state.data().bars.first()?;
+        let (clock, config) = self.tpo_division_on(config, timeframe);
+        let chart_clock = self.bar_clock();
+        Some(tpo_bar_start(
+            &chart_clock,
+            &tpo_chart_clocks(&chart_clock, &clock, &config),
+            first.time,
+        ))
+    }
+
+    /// Profiles use the period history once it holds bars, otherwise the chart's bars.
+    pub(crate) fn tpo_bars(&self, config: &crate::model::TPOConfig) -> TpoBars<'_> {
+        let history = self.tpo_block_request(config).and_then(|request| {
+            self.study_data
+                .data(
+                    vec![request],
+                    self.symbol(),
+                    self.timeframe(),
+                    self.replay_time(),
+                )
+                .into_iter()
+                .find(|data| !data.bars.is_empty())
+        });
+        let timeframe = history
+            .as_ref()
+            .map_or(self.timeframe.unwrap_or_default(), |data| data.timeframe);
+        let (clock, config) = self.tpo_division_on(config, timeframe);
+        TpoBars::from_history(
+            &self.state.data().bars,
+            self.bar_clock(),
+            clock,
+            config,
+            history,
+        )
+    }
+
+    /// Profile caches must also rebuild after corrections inside their period history.
+    pub(crate) fn tpo_revision(&self) -> u64 {
+        self.state.revision().max(self.readout_revision)
     }
 
     /// The calendar and settings the TPO chart type draws with: its parameters at the

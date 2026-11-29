@@ -6300,7 +6300,7 @@ mod tests {
     fn tpo_settings_reach_the_demo_chart() {
         use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
         use egui_charts::model::{
-            ChartType, PriceSource, ProfileSession, TPODisplayMode, TPOProfilePeriod,
+            ChartType, PriceSource, ProfileSession, TPODisplayMode, TPOProfilePeriod, Timeframe,
         };
         use egui_charts::studies::{IndicatorFactory, InputValue};
         let ctx = egui::Context::default();
@@ -6364,6 +6364,7 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         for label in [
+            "Round automatic rows to nearest",
             "Blocks",
             "Letters",
             "Volume profile",
@@ -6377,6 +6378,7 @@ mod tests {
         ] {
             click(&mut app, label);
         }
+        set(&mut app, "Initial balance periods (0 = minutes)", 2.0);
         set(&mut app, "Profile length", 2.0);
         set(&mut app, "Line width", 3.0);
         click(&mut app, "Ok");
@@ -6385,6 +6387,8 @@ mod tests {
         assert!(!params.tpo_letters && !params.tpo_blocks && params.tpo_volume_profile);
         assert_eq!(params.tpo_config(None).display_mode, TPODisplayMode::Hidden);
         assert!(params.tpo_volume.poc && params.tpo_volume.left);
+        assert!(params.tpo_auto_rows_nearest);
+        assert_eq!(params.tpo_initial_balance_periods, 2);
         assert_eq!(
             (params.tpo_profile_period, params.tpo_profile_periods),
             (TPOProfilePeriod::Week, 2)
@@ -6401,6 +6405,8 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         for label in [
+            "IBH label",
+            "Round automatic rows to nearest",
             "Statistics",
             "Total volume",
             "Profile period",
@@ -6410,13 +6416,17 @@ mod tests {
             "Volume point of control",
             "Display",
             "Hidden",
-            "Apply",
         ] {
             click(&mut app, label);
         }
+        set(&mut app, "Initial balance periods (0 = minutes)", 2.0);
+        click(&mut app, "Apply");
         assert!(!app.indicator_settings.is_open());
         let inputs = app.chart.indicator_mut(id).unwrap().inputs();
         for (input, expected) in [
+            ("label_ibh", InputValue::Toggle(true)),
+            ("auto_rows_nearest", InputValue::Toggle(true)),
+            ("initial_balance_periods", InputValue::Length(2)),
             ("display", InputValue::Choice(3)),
             ("statistics", InputValue::Toggle(true)),
             ("statistics_total_volume", InputValue::Toggle(true)),
@@ -6430,6 +6440,73 @@ mod tests {
                 "{input}"
             );
         }
+        app.chart.set_timeframe(Timeframe::Hour1);
+        assert!(
+            app.chart
+                .study_data_requests()
+                .iter()
+                .any(|r| r.timeframe == Some(Timeframe::Min1))
+        );
+    }
+
+    /// Profile source and execution presentation controls reach the chart through the dialog.
+    #[test]
+    fn volume_profile_sources_and_sides_reach_the_demo_chart() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::model::Timeframe;
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        app.chart.set_timeframe(Timeframe::Hour1);
+        let id = app.chart.add_indicator(
+            IndicatorFactory::new()
+                .create("Vol Profile Anchored")
+                .unwrap(),
+        );
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        for label in [
+            "Executions by candle direction",
+            "Exact row opacity",
+            "Apply",
+        ] {
+            let nodes = draw(&ctx, &mut app, vec![]);
+            draw(
+                &ctx,
+                &mut app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        }
+        assert!(!app.indicator_settings.is_open());
+        let study = app.chart.indicator_mut(id).unwrap();
+        for id in ["candle_sides", "exact_opacity"] {
+            assert!(
+                study
+                    .inputs()
+                    .iter()
+                    .any(|i| i.id == id && i.value == InputValue::Toggle(true))
+            );
+        }
+        assert_eq!(
+            study
+                .data_requests()
+                .iter()
+                .map(|r| r.timeframe)
+                .collect::<Vec<_>>(),
+            [Some(Timeframe::Min1)]
+        );
     }
 
     /// The demo's series and study settings switch on extensions of TPO levels, which the alert
