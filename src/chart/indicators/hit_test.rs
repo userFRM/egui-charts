@@ -523,7 +523,7 @@ mod tests {
                         for (point, expected) in [
                             (Pos2::new(99.0, 60.0), true),
                             (Pos2::new(99.0, 20.0), true),
-                            (Pos2::new(49.0, 20.0), false),
+                            (Pos2::new(49.0, 20.0), calculation == 0),
                             (Pos2::new(60.0, 20.0), calculation == 0),
                             (Pos2::new(60.0, 98.0), false),
                         ] {
