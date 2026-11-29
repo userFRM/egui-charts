@@ -292,6 +292,8 @@ impl Chart {
             #[cfg(feature = "ui")]
             trading_bid_ask: false,
             #[cfg(feature = "ui")]
+            trading_read_only: false,
+            #[cfg(feature = "ui")]
             order_quantity: None,
             #[cfg(feature = "ui")]
             order_quantity_text: None,

@@ -692,6 +692,9 @@ impl JournalEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Capabilities {
+    /// The account streams data but permits no order actions, even if other flags are set.
+    /// Defaults to `false`: an account accepting no new orders may still cancel working orders.
+    pub read_only: bool,
     /// Accepts market orders.
     pub market: bool,
     /// Accepts limit orders.
@@ -744,6 +747,9 @@ pub struct Capabilities {
 impl Capabilities {
     /// Whether the account accepts orders of this type.
     pub fn accepts(&self, order_type: &OrderType) -> bool {
+        if self.read_only {
+            return false;
+        }
         match order_type {
             OrderType::Market => self.market,
             OrderType::Limit(_) => self.limit,

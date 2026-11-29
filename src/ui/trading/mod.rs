@@ -408,6 +408,7 @@ impl Trading {
     }
 
     /// The order types and features the account accepts; none before the broker reports them.
+    /// A read-only account has no effective order permissions, including cancellation.
     pub fn capabilities(&self) -> Capabilities {
         self.account
             .as_ref()
@@ -446,8 +447,11 @@ impl Trading {
         }
     }
 
-    /// Opens the order ticket filled from `request`, for the user to check and submit.
+    /// Opens the order ticket filled from `request`, unless the account is read-only.
     pub fn open_ticket(&mut self, request: OrderRequest) {
+        if self.capabilities().read_only {
+            return;
+        }
         self.load_rules(&request.symbol);
         self.ticket.open(&request);
     }
@@ -473,6 +477,9 @@ impl Trading {
     /// at once with instant orders for a market order the account and symbol take in full,
     /// otherwise in the ticket with the preset applied.
     pub fn trade(&mut self, symbol: String, side: OrderSide) {
+        if self.capabilities().read_only {
+            return;
+        }
         if self.service.is_some() && self.applied_preset().is_some() {
             self.quoted = Some((symbol, side));
         } else {
@@ -518,15 +525,19 @@ impl Trading {
         }
     }
 
-    /// Tracks `sent` and returns the live broker with its answer key. While the broker is not
-    /// live, nothing is sent and the next [`poll`](Self::poll) reports that action as refused.
+    /// Tracks a mutation only if the broker is live and the account still permits writes.
+    /// Otherwise the next [`poll`](Self::poll) reports it as refused.
     fn live_service(&mut self, sent: Sent) -> Option<(Arc<dyn Broker>, u64)> {
-        let service = self.service.clone()?;
+        let service = self.service.as_ref()?;
         if !self.is_connected() {
             self.refuse(sent, NOT_LIVE);
             return None;
         }
-        Some((service, self.track(sent)))
+        if self.capabilities().read_only {
+            self.refuse(sent, "the account is read-only");
+            return None;
+        }
+        Some((service.clone(), self.track(sent)))
     }
 
     /// Allocates an answer key and keeps the action until its answer is read.

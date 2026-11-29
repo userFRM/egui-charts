@@ -156,9 +156,27 @@ impl Trading {
         }
     }
 
-    pub(super) fn apply(&mut self, ctx: &egui::Context, event: AccountEvent, toasts: &mut Toasts) {
+    pub(super) fn apply(
+        &mut self,
+        ctx: &egui::Context,
+        mut event: AccountEvent,
+        toasts: &mut Toasts,
+    ) {
         if !valid_event(&event) {
             return;
+        }
+        if let AccountEvent::Account(account) = &mut event
+            && account.capabilities.read_only
+        {
+            // All trading surfaces, including pending edits and orders waiting for rules,
+            // see the same effective permissions. The account stream and its history stay live.
+            account.capabilities = crate::model::Capabilities {
+                read_only: true,
+                ..Default::default()
+            };
+            self.ticket.open = false;
+            self.quoted = None;
+            self.calculator = None;
         }
         // What the broker pushes while connecting or not live restates the account: only what
         // happens on a live stream is news.

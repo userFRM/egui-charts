@@ -576,6 +576,13 @@ impl Trading {
             }
         }
 
+        chart.trading_read_only = self.capabilities().read_only;
+        if chart.trading_read_only {
+            chart.preset_chosen = None;
+            chart.quantity_clicked = None;
+            return;
+        }
+
         if let Some(choice) = chart.preset_chosen.take()
             && let Some(saved) = self.presets.get_mut(&self.account_id)
         {
