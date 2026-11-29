@@ -8,6 +8,7 @@ use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, InputKind, InputValue, Stepper, StudyInput,
 };
 use egui::Color32;
+use std::collections::VecDeque;
 
 /// The study catalogue's swing size: a multiple of the average true range over a period.
 const ATR_MULTIPLE: f64 = 3.0;
@@ -165,14 +166,17 @@ enum SwingSize {
     /// Highs and lows found by half the depth of bars on each side, as the pattern studies find
     /// them; offered for the extension only.
     Bars,
-    /// Symmetric confirmed pivots with opposite swings filtered by ATR; retracement only.
+    /// Highs and lows found by half the depth of bars, at least two, on each side, where a bar can
+    /// be both, with opposite swings filtered by ATR; offered for the retracement only.
     AtrPivots,
 }
 
-/// Confirmed bar pivots and the next source index, including skipped bars.
+/// The retracement's latest usable bars, as source index, high and low, its latest two accepted
+/// pivots and the next source index, including skipped bars.
 #[derive(Clone, Debug, Default)]
-struct BarSwings {
-    swings: Swings,
+struct Legs {
+    window: VecDeque<(usize, f64, f64)>,
+    pivots: Vec<ZigZagPivot>,
     source: usize,
 }
 
@@ -197,9 +201,11 @@ fn extension_anchors(
 /// reversals, and [`with_atr`](Self::with_atr) sizes those reversals by volatility. The
 /// catalogue's Fibonacci studies confirm a high or low by half the depth on each side: strict
 /// on the left, inclusive on the right, keeping the more extreme of consecutive same-side
-/// pivots. Retracement's "ATR-filtered pivots" choice also requires opposite pivots to pass
-/// the ATR-sized deviation, then joins the latest two accepted pivots. Extension's "Bars"
-/// choice uses those symmetric pivots without an ATR filter.
+/// pivots. Retracement's "ATR-filtered pivots" choice takes at least two bars on each side and
+/// lets one bar confirm a high and then a low. It accepts an opposite pivot when the move from
+/// the last accepted one, as a percentage of that pivot, is at least the ATR multiple times the
+/// confirming bar's average true range as a percentage of its close, and joins the latest two
+/// accepted pivots. Extension's "Bars" choice uses symmetric pivots without an ATR filter.
 ///
 /// Add through the normal study API or calculate directly and read [`Indicator::drawings`].
 /// No drawing is emitted until enough pivots exist. A channel includes the moving last extreme;
@@ -222,8 +228,10 @@ pub struct AutoDrawing {
     fibonacci: FibonacciConfig,
     fork_colors: [Color32; 2],
     fork_transparency: usize,
-    /// Symmetric pivots for Bars and ATR-filtered pivots.
-    bar_swings: Stepper<BarSwings>,
+    /// The swings found by bars, for [`SwingSize::Bars`].
+    bar_swings: Stepper<Swings>,
+    /// The accepted pivots for [`SwingSize::AtrPivots`].
+    legs: Stepper<Legs>,
     /// Source bars whose values hold the drawn anchors.
     anchors: Vec<usize>,
     drawings: Vec<Drawing>,
@@ -256,6 +264,7 @@ impl AutoDrawing {
             ],
             fork_transparency: 85,
             bar_swings: Stepper::default(),
+            legs: Stepper::default(),
             anchors: Vec::new(),
             drawings: Vec::new(),
             values: IndicatorValues::new(),
@@ -645,72 +654,89 @@ impl Indicator for AutoDrawing {
             && self.swing_size == SwingSize::AtrPivots
         {
             self.atr.update(data, from);
-            let half = (self.zigzag.depth() / 2).max(1);
+            let half = (self.zigzag.depth() / 2).max(2);
             let (atr, multiple) = (&self.atr, self.atr_multiple);
-            self.bar_swings
-                .run(data, from, &mut IndicatorValues::new(), |state, bar| {
-                    let source = state.source;
-                    state.source += 1;
-                    let swings = &mut state.swings;
+            self.legs
+                .run(data, from, &mut IndicatorValues::new(), |legs, bar| {
+                    let source = legs.source;
+                    legs.source += 1;
                     if ![bar.high, bar.low, bar.close]
                         .iter()
                         .all(|p| p.is_finite() && *p > 0.0)
                     {
-                        swings.skip();
                         return IndicatorValue::None;
                     }
-                    let previous = swings.pivots.back().copied();
-                    // Keep the old endpoints until an opposite candidate passes the gate.
-                    if swings.push(bar, half, half, 3) {
-                        let candidate = swings.pivots.back().unwrap();
-                        if let Some(previous) = previous
-                            && candidate.high != previous.high
+                    legs.window.push_back((source, bar.high, bar.low));
+                    if legs.window.len() > 2 * half + 1 {
+                        legs.window.pop_front();
+                    }
+                    if legs.window.len() <= 2 * half {
+                        return IndicatorValue::None;
+                    }
+                    let (index, high, low) = legs.window[half];
+                    // The average true range as a percentage of the confirming close.
+                    let threshold = atr
+                        .values()
+                        .value(0, source)
+                        .map_or(f64::NAN, |a| a / bar.close * 100.0 * multiple);
+                    // A high above the bars before it and not below those after it, then a low
+                    // the other way round, so that one bar can confirm both.
+                    for (is_high, price) in [(true, high), (false, low)] {
+                        let level = |&(_, h, l): &(usize, f64, f64)| if is_high { h } else { -l };
+                        let extreme = if is_high { price } else { -price };
+                        if legs.window.range(..half).any(|b| level(b) >= extreme)
+                            || legs.window.range(half + 1..).any(|b| level(b) > extreme)
                         {
-                            let moved = if candidate.high {
-                                candidate.price - previous.price
-                            } else {
-                                previous.price - candidate.price
-                            };
-                            let deviation = moved / previous.price;
-                            let threshold = atr
-                                .values()
-                                .value(0, source)
-                                .map_or(f64::NAN, |a| multiple * (a / bar.close));
-                            if !(moved > 0.0
-                                && deviation.is_finite()
-                                && threshold.is_finite()
-                                && threshold > 0.0
-                                && deviation >= threshold)
-                            {
-                                swings.pivots.pop_back();
-                            }
+                            continue;
                         }
-                        if swings.pivots.len() > 2 {
-                            swings.pivots.pop_front();
+                        let accepted = match legs.pivots.last().copied() {
+                            None => true,
+                            // Of two in a row of a kind, the more extreme replaces the other.
+                            Some(last) if last.is_high == is_high => {
+                                let further = if is_high {
+                                    price > last.price
+                                } else {
+                                    price < last.price
+                                };
+                                if further {
+                                    legs.pivots.pop();
+                                }
+                                further
+                            }
+                            // The move in percent of the last pivot, in the pivot's direction.
+                            Some(last) => {
+                                let deviation = 100.0 * (price - last.price) / last.price;
+                                if is_high {
+                                    deviation >= threshold
+                                } else {
+                                    deviation <= -threshold
+                                }
+                            }
+                        };
+                        if accepted {
+                            legs.pivots.push(ZigZagPivot {
+                                bar_index: index,
+                                price,
+                                is_high,
+                            });
+                            if legs.pivots.len() > 2 {
+                                legs.pivots.remove(0);
+                            }
                         }
                     }
                     IndicatorValue::None
                 });
-            let pivots = &self.bar_swings.state().swings.pivots;
+            let pivots = &self.legs.state().pivots;
             if pivots.len() < 2 {
                 return;
             }
-            pivots
-                .iter()
-                .map(|pivot| ZigZagPivot {
-                    bar_index: pivot.index,
-                    price: pivot.price,
-                    is_high: pivot.high,
-                })
-                .collect()
+            pivots.clone()
         } else if self.swing_size == SwingSize::Bars {
             let half = (self.zigzag.depth() / 2).max(1);
             // shortcut: the stepper copies every pivot on each update, about 50 bytes a pivot;
             // keep a checkpoint of the newest pivot only if long histories make ticks slow.
             self.bar_swings
-                .run(data, from, &mut IndicatorValues::new(), |state, bar| {
-                    state.source += 1;
-                    let swings = &mut state.swings;
+                .run(data, from, &mut IndicatorValues::new(), |swings, bar| {
                     if bar.high.is_finite() && bar.low.is_finite() {
                         swings.push(bar, half, half, usize::MAX);
                     } else {
@@ -718,7 +744,7 @@ impl Indicator for AutoDrawing {
                     }
                     IndicatorValue::None
                 });
-            let pivots = &self.bar_swings.state().swings.pivots;
+            let pivots = &self.bar_swings.state().pivots;
             let Some(anchors) = extension_anchors(pivots.len(), |i| ZigZagPivot {
                 bar_index: pivots[i].index,
                 price: pivots[i].price,
@@ -1101,9 +1127,10 @@ mod tests {
         }
     }
 
-    /// Confirmed retracement pivots use the confirming ATR percentage and retain the newest
-    /// accepted leg, equally through appends, live replacements, corrections and skipped bars.
-    /// Reversal-based constructions and the extension's unfiltered triples retain their anchors.
+    /// Confirmed retracement pivots take at least two bars on each side, let one bar confirm a
+    /// high and then a low, use the confirming ATR percentage and retain the newest accepted leg,
+    /// equally through appends, live replacements, corrections and skipped bars. Reversal-based
+    /// constructions and the extension's unfiltered triples retain their anchors.
     #[test]
     fn automatic_drawings_size_swings_by_average_true_range() {
         let series = |count: usize, seconds: i64, h: f64, mid: &dyn Fn(usize) -> f64| {
@@ -1238,12 +1265,16 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        // High 10 at bar 2 is confirmed by bar 4 and the low at bar 4 by bar 6, whose ATR(1) of 2.5
+        // against its close of 10 asks for a 25% fall from 10.
         let base = |low| {
             fixture(&[
                 (9.0, 8.0, 8.5),
+                (9.5, 8.5, 9.0),
                 (10.0, 9.0, 9.5),
-                (9.0, 8.0, 8.5),
+                (9.5, 8.5, 9.0),
                 (9.0, low, 8.0),
+                (8.5, 7.875, 8.0),
                 (10.5, 8.5, 10.0),
             ])
         };
@@ -1262,9 +1293,16 @@ mod tests {
                 fresh.calculate(&data[..end]);
                 assert_eq!(points(study), points(fresh.as_ref()), "append {end}");
                 for i in 0..end {
-                    assert_eq!(
-                        study.values().value(0, i),
-                        points(study).iter().find(|p| p.0 == i).map(|p| p.1),
+                    let at: Vec<f64> = points(study)
+                        .into_iter()
+                        .filter(|p| p.0 == i)
+                        .map(|p| p.1)
+                        .collect();
+                    assert!(
+                        study
+                            .values()
+                            .value(0, i)
+                            .map_or(at.is_empty(), |v| at.contains(&v)),
                         "anchor value {i} at prefix {end}"
                     );
                 }
@@ -1302,68 +1340,73 @@ mod tests {
             study.update(data, 0);
             assert_eq!(points(study), expected, "reuse");
         };
-        // Confirming ATR(1) is 2.5 and close is 10: from high 10 the gate is exactly 2.5.
+        // A 22.5% fall is rejected and 25% is enough; depths below 4 still take two bars a side.
         for (low, accepted) in [(7.75, false), (7.5, true), (7.25, true)] {
-            for depth in [1, 2, 3] {
-                let data = base(low);
+            for depth in 1..=5 {
                 let expected = if accepted {
-                    vec![(1, 10.0), (3, low)]
+                    vec![(2, 10.0), (4, low)]
                 } else {
                     vec![]
                 };
-                check_stream(create(depth, 1, 1.0).as_mut(), &data, &expected);
+                check_stream(create(depth, 1, 1.0).as_mut(), &base(low), &expected);
             }
         }
-        // A rejected opposite pivot cannot evict the old leg or prevent same-side replacement.
+        // A rejected opposite pivot cannot evict the old leg or prevent same-side replacement:
+        // high 6 replaces high 2 after the rejected low 4 and the weaker high 9 changes nothing;
+        // low 12 and high 15 are accepted, and low 17 (12.5% against 16.7%) is rejected.
         let mut replacement = base(7.75);
         let more = fixture(&[
-            (9.5, 8.5, 9.0),
+            (9.5, 8.75, 9.0),
+            (9.0, 8.5, 8.75),
             (10.0, 9.0, 9.5),
-            (9.5, 8.5, 9.0),
-            (10.5, 9.5, 10.0),
-            (10.0, 9.0, 9.5),
-            (12.0, 9.25, 11.0),
+            (9.5, 8.75, 9.0),
+            (9.0, 8.25, 8.5),
+            (8.75, 8.0, 8.25),
+            (9.0, 8.25, 8.75),
+            (9.5, 8.5, 9.25),
+            (10.0, 9.0, 9.75),
+            (9.75, 9.0, 9.25),
+            (9.5, 8.75, 9.0),
+            (9.5, 9.0, 9.25),
+            (11.0, 9.25, 10.5),
         ]);
         for (i, mut bar) in more.into_iter().enumerate() {
-            bar.time = chrono::DateTime::from_timestamp((i + 5) as i64 * 60, 0).unwrap();
+            bar.time = chrono::DateTime::from_timestamp((i + 7) as i64 * 60, 0).unwrap();
             replacement.push(bar);
         }
         for (end, expected) in [
-            (6, vec![]),
-            (8, vec![]),
-            (9, vec![(4, 10.5), (7, 8.5)]),
-            (10, vec![(7, 8.5), (8, 10.5)]),
-            (11, vec![(7, 8.5), (8, 10.5)]),
+            (15, vec![(6, 10.5), (12, 8.0)]),
+            (18, vec![(12, 8.0), (15, 10.0)]),
+            (20, vec![(12, 8.0), (15, 10.0)]),
         ] {
-            let mut study = create(2, 1, 1.0);
+            let mut study = create(4, 1, 1.0);
             check_stream(study.as_mut(), &replacement[..end], &expected);
-            if end == 11 {
-                assert_eq!(study.values().value(0, 4), None);
+            if end == 20 {
+                assert_eq!(study.values().value(0, 6), None);
             }
         }
-        for (depth, period, multiple) in [
-            (usize::MAX, 1, 1.0),
-            (2, 10, 1.0),
-            (2, 1, 0.0),
-            (2, 1, f64::MAX),
+        // No deviation, or a flat confirming bar, accepts any opposite pivot in its direction; a
+        // huge depth, the ATR warm-up or an overflowing multiple accepts none.
+        let mut flat = base(7.75);
+        flat[6] = Bar::new(flat[6].time, 8.0, 8.0, 8.0, 8.0, 1.0);
+        for (depth, period, multiple, data, expected) in [
+            (4, 1, 0.0, base(7.75), vec![(2, 10.0), (4, 7.75)]),
+            (4, 1, 1.0, flat, vec![(2, 10.0), (4, 7.75)]),
+            (usize::MAX, 1, 1.0, base(7.5), vec![]),
+            (4, 10, 1.0, base(7.5), vec![]),
+            (4, 1, f64::MAX, base(7.5), vec![]),
         ] {
-            check_stream(create(depth, period, multiple).as_mut(), &base(7.5), &[]);
+            check_stream(create(depth, period, multiple).as_mut(), &data, &expected);
         }
-        let mut zero_atr = base(7.5);
-        zero_atr[4].high = 8.0;
-        zero_atr[4].low = 8.0;
-        zero_atr[4].close = 8.0;
-        zero_atr[4].open = 8.0;
-        check_stream(create(2, 1, 1.0).as_mut(), &zero_atr, &[]);
-        let mut overflow = base(7.5);
-        overflow[4].high = 100.0;
-        check_stream(create(2, 1, f64::MAX).as_mut(), &overflow, &[]);
-        let mut tied = base(7.5);
-        tied[2].high = 10.0;
-        check_stream(create(2, 1, 1.0).as_mut(), &tied, &[(1, 10.0), (3, 7.5)]);
+        // An equal high after the pivot leaves it a pivot; one before it does not.
+        for (bar, expected) in [(3, vec![(2, 10.0), (4, 7.5)]), (1, vec![])] {
+            let mut tied = base(7.5);
+            tied[bar].high = 10.0;
+            check_stream(create(4, 1, 1.0).as_mut(), &tied, &expected);
+        }
         for invalid in 0..6 {
             let mut data = base(7.5);
-            let mut missing = data[3].clone();
+            let mut missing = data[5].clone();
             missing.time += chrono::TimeDelta::seconds(30);
             match invalid {
                 0 => missing = Bar::whitespace(missing.time),
@@ -1373,28 +1416,50 @@ mod tests {
                 4 => missing.high = 0.0,
                 _ => missing.close = 0.0,
             }
-            data.insert(4, missing);
+            data.insert(6, missing);
             // ATR independently admits a zero close: the next true range is 10.5, so no leg.
             let expected = if invalid == 5 {
                 vec![]
             } else {
-                vec![(1, 10.0), (3, 7.5)]
+                vec![(2, 10.0), (4, 7.5)]
             };
-            check_stream(create(2, 1, 1.0).as_mut(), &data, &expected);
+            check_stream(create(4, 1, 1.0).as_mut(), &data, &expected);
         }
         let mut unused = base(7.5);
-        unused[4].open = f64::NAN;
-        unused[4].volume = f64::INFINITY;
-        check_stream(create(2, 1, 1.0).as_mut(), &unused, &[(1, 10.0), (3, 7.5)]);
-        let gap = fixture(&[
-            (10.0, 9.0, 9.5),
-            (8.0, 7.0, 7.5),
+        unused[6].open = f64::NAN;
+        unused[6].volume = f64::INFINITY;
+        check_stream(create(4, 1, 1.0).as_mut(), &unused, &[(2, 10.0), (4, 7.5)]);
+        // Bar 6 is both a high and a low: its high is accepted from low 2 (57% against 30%), then
+        // its low from that high (34%).
+        let outside = fixture(&[
+            (9.5, 8.5, 9.0),
             (9.0, 8.0, 8.5),
+            (8.5, 7.0, 7.5),
+            (9.0, 7.5, 8.5),
+            (9.5, 8.0, 9.0),
+            (9.25, 7.75, 8.5),
+            (11.0, 7.25, 8.0),
+            (10.0, 8.0, 9.0),
+            (10.5, 7.5, 10.0),
+        ]);
+        check_stream(
+            create(4, 1, 1.0).as_mut(),
+            &outside,
+            &[(6, 11.0), (6, 7.25)],
+        );
+        // After a gap, high 7 lies below the accepted low 2: its 7.1% distance exceeds the 5.4%
+        // threshold, but in the wrong direction. The reflected series gaps up.
+        let gap = fixture(&[
+            (10.0, 9.5, 9.75),
+            (9.75, 9.25, 9.5),
+            (9.0, 7.0, 8.0),
+            (8.0, 7.5, 7.75),
+            (7.75, 7.25, 7.5),
             (6.0, 5.0, 5.5),
-            (6.5, 4.5, 6.0),
-            (6.0, 5.5, 5.75),
-            (6.25, 5.75, 6.0),
-            (6.0, 5.5, 5.75),
+            (6.25, 4.875, 5.75),
+            (6.5, 4.75, 6.0),
+            (5.0, 4.625, 4.75),
+            (4.75, 4.5, 4.625),
         ]);
         let reflected = gap
             .iter()
@@ -1410,9 +1475,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         for data in [&gap, &reflected] {
-            check_stream(create(2, 1, 1.0).as_mut(), data, &[]);
+            check_stream(create(4, 1, 1.0).as_mut(), data, &[]);
         }
-        let mut study = create(2, 1, 1.0);
+        let mut study = create(4, 1, 1.0);
         assert_eq!(
             study
                 .inputs()
