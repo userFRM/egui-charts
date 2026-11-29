@@ -174,6 +174,14 @@ pub struct StudyEditor {
     /// The text and visuals the highlighter last ran for, with its ranges clamped and sorted.
     colours: Option<(String, Visuals, Colours)>,
     completion: Option<Open>,
+    /// List keys pressed after an edit in the same frame, which act in the next frame on the list
+    /// as it follows the edit.
+    pending_completion_keys: Vec<Key>,
+    /// Whether the title's edit state, with its cursor and undo history, was started afresh for
+    /// the open document.
+    title_state_ready: bool,
+    /// Whether the text's edit state was started afresh for the open document.
+    source_state_ready: bool,
 }
 
 impl std::fmt::Debug for StudyEditor {
@@ -195,7 +203,8 @@ impl StudyEditor {
     }
 
     /// Replaces the document, clearing diagnostics, line notes and status and the modified
-    /// state.
+    /// state. The title and the text start with fresh cursors and undo histories, so undo cannot
+    /// bring back the previous document, even when the new one has the same text.
     pub fn open_document(&mut self, title: impl Into<String>, text: impl Into<String>) {
         self.title = title.into();
         self.text = text.into();
@@ -205,6 +214,8 @@ impl StudyEditor {
         self.reveal = None;
         self.notes.clear();
         self.completion = None;
+        self.title_state_ready = false;
+        self.source_state_ready = false;
     }
 
     /// The document title.
@@ -313,10 +324,14 @@ impl StudyEditor {
         let mut action = StudyEditorAction::None;
         let mut example = None;
         let weak = ui.visuals().weak_text_color();
+        let title_editor = ui.make_persistent_id("study_editor_title");
+        if !std::mem::replace(&mut self.title_state_ready, true) {
+            TextEditState::default().store(ui.ctx(), title_editor);
+        }
         ui.horizontal(|ui| {
             let label = ui.label(RichText::new(l10n::text(ui.ctx(), "Title")).color(weak));
-            ui.add(TextEdit::singleline(&mut self.title).desired_width(220.0))
-                .labelled_by(label.id);
+            let title = TextEdit::singleline(&mut self.title).id(title_editor);
+            ui.add(title.desired_width(220.0)).labelled_by(label.id);
             if self.is_modified() {
                 ui.label(RichText::new(l10n::text(ui.ctx(), "Unsaved changes")).color(weak));
             }
@@ -361,6 +376,9 @@ impl StudyEditor {
             None => {}
         }
         let editor = ui.make_persistent_id("study_editor_text");
+        if !std::mem::replace(&mut self.source_state_ready, true) {
+            TextEditState::default().store(ui.ctx(), editor);
+        }
         let list = editor.with("completion");
         let height = (ui.available_height() - self.diagnostics_height(ui)).max(80.0);
         let reveal = self.reveal.take().map(|span| self.char_range(&span));
@@ -482,11 +500,15 @@ impl StudyEditor {
     }
 
     /// Takes the keys of the open completion list before the text sees them, while the text has
-    /// the focus, and acts on them; whether a completion was written.
+    /// the focus, and acts on them; whether a completion was written. A key that follows an edit
+    /// or a cursor move in its frame acts in the next frame, on the list as it follows the edit.
     fn completion_keys(&mut self, ui: &mut Ui, editor: Id) -> bool {
-        let mut keys = Vec::new();
+        let mut keys = std::mem::take(&mut self.pending_completion_keys);
         if self.completion.is_some() && ui.memory(|memory| memory.has_focus(editor)) {
             ui.input_mut(|input| {
+                let dragging = input.pointer.any_down();
+                // Whether an earlier event of the frame may change the text or the cursor.
+                let mut edited = false;
                 input.events.retain(|event| match event {
                     Event::Key {
                         key:
@@ -495,8 +517,27 @@ impl StudyEditor {
                         modifiers,
                         ..
                     } if modifiers.is_none() => {
-                        keys.push(*key);
+                        if edited {
+                            self.pending_completion_keys.push(*key);
+                        } else {
+                            keys.push(*key);
+                        }
                         false
+                    }
+                    Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::Cut
+                    | Event::Ime(_)
+                    | Event::MiddleClickPaste { .. }
+                    | Event::AccessKitActionRequest(_)
+                    | Event::PointerButton { .. }
+                    | Event::Key { pressed: true, .. } => {
+                        edited = true;
+                        true
+                    }
+                    Event::PointerMoved(_) => {
+                        edited |= dragging;
+                        true
                     }
                     _ => true,
                 });
@@ -786,6 +827,14 @@ mod tests {
             .collect()
     }
 
+    /// The rows of the open completion list, each drawing its detail `listed`.
+    fn list_rows(h: &egui_kittest::Harness<'_, StudyEditor>) -> usize {
+        let shapes = texts(h.output());
+        (shapes.iter())
+            .filter(|shape| shape.galley.text() == "listed")
+            .count()
+    }
+
     #[test]
     fn hooks_colour_underline_and_annotate_the_text() {
         use egui::accesskit::Role;
@@ -859,13 +908,6 @@ mod tests {
         let mut h = harness(editor);
         h.get_by_role(Role::MultilineTextInput).focus();
         h.run();
-        // Each row of the open list draws its detail.
-        let rows = |h: &egui_kittest::Harness<'_, StudyEditor>| {
-            let shapes = texts(h.output());
-            (shapes.iter())
-                .filter(|shape| shape.galley.text() == "listed")
-                .count()
-        };
         let type_text = |h: &mut egui_kittest::Harness<'_, StudyEditor>, text: &str| {
             h.event(Event::Text(text.into()));
             h.run();
@@ -878,28 +920,157 @@ mod tests {
         };
 
         type_text(&mut h, "pl");
-        assert_eq!(rows(&h), 2);
+        assert_eq!(list_rows(&h), 2);
         press(&mut h, &[Key::ArrowDown, Key::Tab]);
-        assert_eq!((h.state().text(), rows(&h)), ("plots", 0));
+        assert_eq!((h.state().text(), list_rows(&h)), ("plots", 0));
         type_text(&mut h, " pl");
-        assert_eq!(rows(&h), 2);
+        assert_eq!(list_rows(&h), 2);
         press(&mut h, &[Key::ArrowDown, Key::ArrowUp, Key::Enter]);
-        assert_eq!((h.state().text(), rows(&h)), ("plots plot", 0));
+        assert_eq!((h.state().text(), list_rows(&h)), ("plots plot", 0));
         // Escape closes the list and keeps the focus, and the keys edit the text again.
         type_text(&mut h, " pl");
         press(&mut h, &[Key::Escape]);
-        assert_eq!((h.state().text(), rows(&h)), ("plots plot pl", 0));
+        assert_eq!((h.state().text(), list_rows(&h)), ("plots plot pl", 0));
         press(&mut h, &[Key::Enter]);
         assert_eq!(h.state().text(), "plots plot pl\n");
         type_text(&mut h, "pl");
-        assert_eq!(rows(&h), 2);
+        assert_eq!(list_rows(&h), 2);
         press(&mut h, &[Key::ArrowLeft]);
-        assert_eq!((h.state().text(), rows(&h)), ("plots plot pl\npl", 0));
+        assert_eq!((h.state().text(), list_rows(&h)), ("plots plot pl\npl", 0));
         // A name with spaces replaces what was typed of it, not only the last word.
         h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
         type_text(&mut h, "study(\"RSI Di");
-        assert_eq!(rows(&h), 1);
+        assert_eq!(list_rows(&h), 1);
         press(&mut h, &[Key::Enter]);
         assert_eq!(h.state().text(), "study(\"RSI Divergence Indicator");
+    }
+
+    #[test]
+    fn completion_waits_for_earlier_text_in_the_frame() {
+        use egui::Key::{ArrowDown, Backspace, Enter, Tab};
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = |typed: &str| Event::Text(typed.into());
+        let paste = |pasted: &str| Event::Paste(pasted.into());
+        // The text typed first, the events of one frame and the text they leave.
+        let rows = [
+            ("é = cl", vec![text("o"), key(Tab)], "é = close"),
+            ("cl", vec![paste("o"), key(Enter)], "close"),
+            ("clo", vec![key(Backspace), key(Tab)], "close"),
+            ("cl", vec![text("o"), key(ArrowDown), key(Tab)], "clock"),
+            // A key pressed before the edit still acts before it.
+            ("cl", vec![key(Tab), text("o")], "closeo"),
+            // A key that waited writes nothing once the edit has closed the list.
+            ("cl", vec![text("x"), key(Tab)], "clx"),
+        ];
+        for (row, (typed, events, done)) in rows.into_iter().enumerate() {
+            let mut editor = StudyEditor::new();
+            editor.set_completer(Arc::new(|text: &str, cursor: usize| {
+                let word = text[..cursor].rsplit(|c: char| !c.is_alphanumeric()).next();
+                let word = word.filter(|word| !word.is_empty());
+                ["close", "clock"]
+                    .into_iter()
+                    .filter(|name| word.is_some_and(|word| name.starts_with(word)))
+                    .map(|name| Completion::new(name, name, "listed"))
+                    .collect()
+            }));
+            let mut h = harness(editor);
+            h.get_by_role(Role::MultilineTextInput).focus();
+            h.run();
+            h.event(text(typed));
+            h.run();
+            assert_eq!(list_rows(&h), 2, "row {row}");
+            // Every event in one frame: the harness gives each queued event a frame of its own.
+            h.input_mut().events.extend(events);
+            h.run();
+            assert_eq!(h.state().text(), done, "row {row}");
+        }
+    }
+
+    #[test]
+    fn opening_a_document_clears_its_fields_undo_and_redo() {
+        use egui::Modifiers;
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        // How the second document replaces the first.
+        #[derive(Clone, Copy, Debug)]
+        enum Open {
+            Host(&'static str, &'static str),
+            Example,
+            NewEditor,
+        }
+        let (undo, redo) = (Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT);
+        let press_z = |h: &mut egui_kittest::Harness<'_, StudyEditor>, modifiers| {
+            h.key_press_modifiers(modifiers, Key::Z);
+            h.run();
+        };
+        let rows = [
+            (Role::MultilineTextInput, Open::Host("two", "second")),
+            (Role::TextInput, Open::Host("two", "second")),
+            // Opening the text the editor already holds still starts a new document.
+            (Role::MultilineTextInput, Open::Host("one", "first-edit")),
+            // The menu opens its document after the title is drawn.
+            (Role::TextInput, Open::Example),
+            // A new editor shown in place of the old one.
+            (Role::MultilineTextInput, Open::NewEditor),
+        ];
+        for (role, open) in rows {
+            let in_title = role == Role::TextInput;
+            let field = |h: &egui_kittest::Harness<'_, StudyEditor>| {
+                let (title, text) = (h.state().title(), h.state().text());
+                (if in_title { title } else { text }).to_owned()
+            };
+            let mut editor = StudyEditor::new();
+            editor.set_examples(vec![("two".into(), "second".into())]);
+            editor.open_document("one", "first");
+            let mut h = harness(editor);
+            h.get_by_role(role).focus();
+            h.run();
+            h.get_by_role(role).type_text("-edit");
+            h.run();
+            let edited = if in_title { "one-edit" } else { "first-edit" };
+            assert_eq!(field(&h), edited, "{open:?}");
+            let document = match open {
+                Open::Host(title, text) => {
+                    h.state_mut().open_document(title, text);
+                    (title, text)
+                }
+                Open::Example => {
+                    h.get_by_label("Examples").click();
+                    h.run();
+                    h.get_by_label("two").click();
+                    ("two", "second")
+                }
+                Open::NewEditor => {
+                    *h.state_mut() = StudyEditor::new();
+                    ("", "")
+                }
+            };
+            h.run();
+            h.get_by_role(role).focus();
+            h.run();
+            for modifiers in [undo, redo] {
+                press_z(&mut h, modifiers);
+                let editor = h.state();
+                let shown = (editor.title(), editor.text(), editor.is_modified());
+                assert_eq!(shown, (document.0, document.1, false), "{role:?} {open:?}");
+            }
+            // The new document keeps its own history.
+            let opened = if in_title { document.0 } else { document.1 };
+            h.get_by_role(role).type_text("X");
+            h.run();
+            assert_eq!(field(&h), format!("{opened}X"), "{open:?}");
+            press_z(&mut h, undo);
+            assert_eq!(field(&h), opened, "{open:?}");
+            press_z(&mut h, redo);
+            assert_eq!(field(&h), format!("{opened}X"), "{open:?}");
+        }
     }
 }
