@@ -561,7 +561,10 @@ impl ChartSettingsState {
             chart.config_mut().price_source = source;
         }
         chart.set_liquidity_heatmap_config(self.order_flow.heatmap);
-        chart.set_depth_retention(self.order_flow.heatmap_retention);
+        // Trimming tiers also changes live sampling, so keep both until acceptance.
+        if !preview {
+            chart.set_depth_retention(self.order_flow.heatmap_retention);
+        }
         chart.set_liquidity_heatmap(self.order_flow.show_heatmap);
         chart.set_order_book_view(self.order_flow.order_book.clone());
         chart.set_order_book_visible(self.order_flow.show_order_book);

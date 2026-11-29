@@ -491,7 +491,8 @@ impl SettingsDialog {
     ///
     /// Hours changes reload history while previewing and again when restored. Host-owned
     /// Trading and Alerts groups, dividend adjustment and the history needed for futures data
-    /// choices apply on Ok only. Call every frame from opening until closing with the same
+    /// choices apply on Ok only. Depth retention also applies on Ok, preserving held columns
+    /// and live sampling while editing. Call every frame from opening until closing with the same
     /// chart; after [`Self::close`] the next call restores it.
     pub fn show_preview_for_chart(
         &mut self,

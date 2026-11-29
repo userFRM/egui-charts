@@ -960,6 +960,131 @@ mod tests {
         }
     }
 
+    /// Retention previews keep held resolution and sampling, including live columns received
+    /// while open. Only acceptance trims the history.
+    #[test]
+    fn settings_previews_keep_depth_history_until_acceptance() {
+        use crate::data::{
+            Datafeed, DepthColumn, DepthHistory, DepthHistoryConfig, HistoryPage, HistoryRequest,
+            Reply, Sink, Subscription,
+        };
+        use crate::model::{Instrument, OrderBook, OrderBookLevel};
+        use crate::widget::SeriesId;
+        use chrono::{DateTime, TimeDelta};
+
+        #[derive(Default)]
+        struct Feed(std::sync::Mutex<Option<Sink>>);
+        impl Datafeed for Feed {
+            fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
+                reply.send(Ok(Instrument::new(symbol).with_tick_size(1.0)));
+            }
+            fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::new(
+                    vec![Bar::new(
+                        DateTime::UNIX_EPOCH,
+                        100.0,
+                        120.0,
+                        90.0,
+                        110.0,
+                        1.0,
+                    )],
+                    true,
+                )));
+            }
+            fn subscribe(&self, subscription: Subscription) {
+                *self.0.lock().unwrap() = Some(subscription.sink);
+            }
+        }
+
+        for dismissal in ["Cancel", "Escape", "Close", "Decline copy", "Ok"] {
+            let ctx = Context::default();
+            let theme = Theme::dark();
+            let feed = std::sync::Arc::new(Feed::default());
+            let mut chart = crate::ChartBuilder::new()
+                .with_feed(feed.clone())
+                .with_symbol("A")
+                .build();
+            let mut dialog = SettingsDialog::new();
+            for _ in 0..3 {
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            }
+            let config = DepthHistoryConfig {
+                cadence: TimeDelta::seconds(2),
+                rows: 3,
+                ticks_per_row: 2,
+                columns: 80,
+                ..Default::default()
+            };
+            let mut history = DepthHistory::new(config.clone()).unwrap();
+            let before: Vec<_> = (0..10)
+                .map(|i| DepthColumn {
+                    time: DateTime::UNIX_EPOCH + TimeDelta::minutes(i * 15),
+                    span: config.cadence,
+                    bids: vec![(100, 1.0)],
+                    ..Default::default()
+                })
+                .collect();
+            history.merge_page(before.clone()).unwrap();
+            chart.set_depth_history(Some(history));
+            dialog.open(ChartSettingsState::from_chart(&chart));
+            dialog.settings.order_flow.heatmap_retention = Some(TimeDelta::minutes(15));
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            let at = DateTime::UNIX_EPOCH + TimeDelta::minutes(136);
+            let sink = feed.0.lock().unwrap().clone().unwrap();
+            sink.set_server_time(at);
+            sink.push_depth_snapshot(
+                1,
+                OrderBook {
+                    ts: at,
+                    symbol: "A".into(),
+                    bids: vec![OrderBookLevel {
+                        price: 100.0,
+                        size: 7.0,
+                        order_cnt: None,
+                    }],
+                    asks: vec![OrderBookLevel {
+                        price: 102.0,
+                        size: 9.0,
+                        order_cnt: None,
+                    }],
+                },
+            );
+            sink.advance_time(at + TimeDelta::seconds(4));
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            // Replacing the preview must preserve incoming samples too.
+            dialog.settings.candle_colors.show_body = false;
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            dismiss_preview(&ctx, &mut chart, &mut dialog, &theme, dismissal);
+            let history = chart.depth_history(SeriesId::MAIN).unwrap();
+            let columns: Vec<_> = history.columns().cloned().collect();
+            if dismissal == "Ok" {
+                assert_eq!(
+                    history.config(),
+                    &config.with_retention(Some(TimeDelta::minutes(15)))
+                );
+                assert!(
+                    columns
+                        .iter()
+                        .all(|c| c.time >= at - TimeDelta::minutes(15))
+                );
+            } else {
+                assert_eq!(history.config(), &config, "{dismissal}");
+                assert_eq!(
+                    &columns[..before.len().min(columns.len())],
+                    &before,
+                    "{dismissal}"
+                );
+                assert!(!chart.can_undo());
+            }
+            assert!(
+                columns
+                    .iter()
+                    .any(|c| c.time >= at && c.bids == [(50, 7.0)]),
+                "live columns survive {dismissal}: {columns:?}"
+            );
+        }
+    }
+
     /// Real pointer edits preview on the chart; Cancel restores the original component and scale
     /// settings without history, and Ok records one undo step in both themes. Templates saved
     /// before Ok retain each chart type's independent previous-close rule.
