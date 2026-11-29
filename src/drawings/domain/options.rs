@@ -1449,7 +1449,7 @@ thread_local! {
     static RANGE_SETTINGS_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Readouts, readout card, box border and vertical reach of a date range and a date and price
+/// Readouts, card and border of a price range, date range or date and price
 /// range; other tools ignore these settings. Missing saved fields keep the readouts on a card
 /// in the theme's tooltip colours and the box edges in the drawing's line colour, width and
 /// pattern. New drawings start from [`Self::for_tool`].
@@ -1467,13 +1467,17 @@ thread_local! {
 #[serde(default)]
 #[non_exhaustive]
 pub struct RangeSettings {
+    /// Whether a price range uses these settings and shows its custom text. Older saves and
+    /// [`Default`] keep fixed readouts and hide dormant text; [`Self::for_tool`] enables edits
+    /// for a new price range. Other range tools ignore this switch.
+    pub price_range_style: bool,
     /// Price change from the first anchor to the second. A date range shows no price readouts.
     pub price_change: bool,
     /// Price change as a percentage of the first anchor's price.
     pub percent_change: bool,
     /// Price change in instrument pips, or ticks when pips are not defined.
     pub pip_change: bool,
-    /// Number of bars between the anchors.
+    /// Number of bars between the anchors. A price range shows no span readouts.
     pub bar_count: bool,
     /// Time between the anchors, on a time axis.
     pub elapsed_time: bool,
@@ -1482,17 +1486,19 @@ pub struct RangeSettings {
     /// Colour of the readouts, whose alpha is their opacity; `None` takes the theme's axis text
     /// colour.
     pub text_color: Option<[u8; 4]>,
-    /// Size of the readouts, in points.
+    /// Size of the readouts, in points. A price range uses
+    /// [`Drawing::font_size`](crate::drawings::Drawing::font_size) for both its readouts and text.
     pub font_size: f32,
     /// Whether the readouts sit on a card.
     pub background: bool,
     /// Colour of the card, whose alpha is its opacity; `None` takes the theme's tooltip colour.
     pub background_color: Option<[u8; 4]>,
     /// Colour of the card's shadow, whose alpha is its opacity. Missing saved fields are
-    /// transparent; new range cards start with black at 20% opacity.
+    /// transparent, as on new price ranges. New date ranges and date and price ranges start
+    /// with black at 20% opacity.
     pub shadow_color: [u8; 4],
-    /// Whether the box edges are drawn: at the measured times and, on a date and price range,
-    /// at the measured prices.
+    /// Whether the box edges are drawn: at the measured times on a date range, at the measured
+    /// prices on a price range, and at both on a date and price range.
     pub border: bool,
     /// Colour of the box edges; `None` takes the drawing colour.
     pub border_color: Option<[u8; 4]>,
@@ -1511,6 +1517,7 @@ pub struct RangeSettings {
 impl Default for RangeSettings {
     fn default() -> Self {
         Self {
+            price_range_style: false,
             price_change: true,
             percent_change: true,
             pip_change: true,
@@ -1536,7 +1543,10 @@ impl RangeSettings {
     /// Settings for a new range, with a black card shadow at 20% opacity. A date and price
     /// range starts without box edges; enabling them draws a 1 px border in the line colour.
     pub fn for_tool(tool: super::DrawingToolType) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self {
+            price_range_style: tool == super::DrawingToolType::PriceRange,
+            ..Self::default()
+        };
         if matches!(
             tool,
             super::DrawingToolType::DateRange | super::DrawingToolType::DateAndPriceRange

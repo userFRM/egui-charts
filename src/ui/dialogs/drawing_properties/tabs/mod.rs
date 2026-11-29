@@ -7,6 +7,7 @@ mod text;
 mod visibility;
 
 pub use coordinates::{CoordinatePoint, CoordinatesState, CoordinatesTab};
+pub(super) use style::PITCHFORK_STYLES;
 pub use style::StyleTab;
 pub use text::TextTab;
 pub(super) use text::has_text_box;
