@@ -1510,6 +1510,30 @@ impl Indicator for ConfiguredStudy {
             .find(|(_, made)| made == request)
             .and_then(|(own, _)| self.study.data_start(&own))
     }
+    fn set_history_complete(
+        &mut self,
+        request: Option<&super::StudyDataRequest>,
+        complete: bool,
+    ) -> bool {
+        if self.calculation_symbol.is_empty() && self.calculation_timeframe.is_none() {
+            return self.study.set_history_complete(request, complete);
+        }
+        // On another symbol or interval the chart's own bars are not read: the calculation bars
+        // are the study's own, and each other history keeps its original request.
+        let Some(request) = request else {
+            return false;
+        };
+        let mut changed = false;
+        if *request == self.calculation_request() {
+            changed |= self.study.set_history_complete(None, complete);
+        }
+        for (own, made) in self.requests_on_other_bars() {
+            if made == *request {
+                changed |= self.study.set_history_complete(Some(&own), complete);
+            }
+        }
+        changed
+    }
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[super::StudyData<'_>]) {
         self.kept = None;
         if self.calculation_symbol.is_empty() && self.calculation_timeframe.is_none() {
@@ -2740,6 +2764,61 @@ mod tests {
                 "added on {added_on:?}, dialog {dialog}"
             );
         }
+    }
+
+    /// On another symbol the study is told the end of its calculation bars as that of its own
+    /// bars, and nothing of the chart's, which it does not read.
+    #[test]
+    fn configured_study_passes_history_ends_to_the_bars_it_reads() {
+        use crate::model::BarClock;
+        use chrono::TimeZone;
+        // From 1 March 2025: 80 on the first day, 100 after and 120 on 30 March.
+        let bars: Vec<_> = (1..=30)
+            .map(|day| {
+                let close = match day {
+                    1 => 80.0,
+                    30 => 120.0,
+                    _ => 100.0,
+                };
+                let time = chrono::Utc.with_ymd_and_hms(2025, 3, day, 0, 0, 0).unwrap();
+                Bar::new(time, close, close, close, close, 1.0)
+            })
+            .collect();
+        let mut inner = performance_alone();
+        inner
+            .set_input("periods", InputValue::Text("12M".into()))
+            .unwrap();
+        let mut study = ConfiguredStudy::new(Box::new(inner));
+        study.set_timeframe(Timeframe::Day1);
+        study
+            .set_input("calculation_symbol", InputValue::Symbol("NEW".into()))
+            .unwrap();
+        let calculation = study.data_requests().remove(0);
+        let year = |study: &mut ConfiguredStudy| {
+            let source = super::super::StudyData {
+                request: calculation.clone(),
+                bars: &bars,
+                clock: BarClock::new(Timeframe::Day1),
+                instrument: None,
+                timeframe: Timeframe::Day1,
+                chart: None,
+            };
+            study.update_data(&bars, 0, &[source]);
+            let table = study.table().unwrap();
+            (table.rows[0][1].clone(), table.cell_tooltips[0][1].clone())
+        };
+        let missing = super::super::StudyCell::Text("No data".into());
+        assert_eq!(year(&mut study), (missing, String::new()));
+        assert!(!study.set_history_complete(None, true));
+        assert!(study.set_history_complete(Some(&calculation), true));
+        // From the first close: 100 * (120 - 80) / 80 = 50.
+        assert_eq!(
+            year(&mut study),
+            (
+                super::super::StudyCell::Percent(Some(50.0)),
+                "01 Mar 2025".to_owned()
+            )
+        );
     }
 
     /// A study on a daily chart keeps the Interval it accepted once it has run on those bars,

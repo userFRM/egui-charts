@@ -701,6 +701,23 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
+    /// Whether no history older than the bars supplied remains: of the chart's own bars when
+    /// `request` is `None`, otherwise of that one of [`data_requests`](Indicator::data_requests),
+    /// as declared. The chart and alerts call this before calculating, with the end their
+    /// connected feed reports; a history the host supplies counts as possibly longer. A host that
+    /// calls [`update_data`](Indicator::update_data) itself calls this for the histories it knows
+    /// to be whole. Until called, every history counts as possibly longer. Returns `true` if the
+    /// caller must recalculate from bar 0. Studies that read nothing from a history's oldest bar
+    /// keep the default.
+    fn set_history_complete(
+        &mut self,
+        request: Option<&super::StudyDataRequest>,
+        complete: bool,
+    ) -> bool {
+        let _ = (request, complete);
+        false
+    }
+
     /// Update with requested histories. Studies using only chart bars keep the default.
     /// Pass 0 when a requested history changes; nonzero `from` retains the same requested
     /// histories and follows [`update`](Indicator::update)'s unchanged-prefix contract.
