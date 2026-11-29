@@ -43,20 +43,24 @@ const TRIGGER_HISTORY: usize = 5_000;
 /// follow it unless `additional_timeframes` supplies an override. Unused intervals are ignored.
 ///
 /// *Synchronization.* Each interval evaluates its own newest forming bar, including its own
-/// lookbacks and preceding source values. For `OncePerBarClose`, the shortest interval uses its
-/// newest completed bar; other intervals keep their live observations. Each completed occurrence
-/// is evaluated once after compatible observations arrive. The shortest interval supplies the
-/// occurrence bar. Other observations must cover its open, wherever inside its period the feed
-/// stamped their bar. A longer bar closes together with the last shorter bar of its period, so
-/// for `OncePerBarClose` each other interval also keeps the bar before its newest, which that
-/// shorter bar joins when the next longer bar has arrived, a session has ended or trading has
-/// paused. Observations from later windows cannot satisfy an earlier event, nor can expired
-/// observations satisfy a newer one. Each direct update evaluates the latest overlapping
-/// observations; `AlertEvaluator` gathers a complete poll before evaluating. Missing or non-finite
-/// sources make their conditions false. Price and volume come from each interval's own bars.
-/// Messages are filled when the alert fires, with its firing time and the first condition's
-/// interval, bar and source values in the joined observations. Hosts feeding the engine
-/// directly use UTC windows; the evaluator retains feed calendars.
+/// lookbacks and preceding source values. For `OncePerBarClose`, the shortest interval uses each
+/// bar completed since its previous evaluation, oldest first, from the newest bar completed in
+/// the first update of the symbol; earlier bars are history. Other intervals keep their live
+/// observations and the bars those completed bars fall in. Each completed occurrence is evaluated
+/// once after compatible observations arrive, whether its conditions hold or not; while an
+/// interval is unavailable or has not reached it, it and the bars after it wait. The shortest
+/// interval supplies the occurrence bar. Other observations must cover its open, wherever inside
+/// its period the feed stamped their bar. A longer bar closes together with the last shorter bar
+/// of its period, so for `OncePerBarClose` each other interval reads the bar before its newest
+/// again as it ended, which that shorter bar joins when the next longer bar has arrived, a
+/// session has ended or trading has paused. Observations from later windows cannot satisfy an
+/// earlier event, nor can expired observations satisfy a newer one, and a completed bar that
+/// another interval passed without a bar covering it is not evaluated. Each direct update
+/// evaluates the latest overlapping observations; `AlertEvaluator` gathers a complete poll
+/// before evaluating. Missing or non-finite sources make their conditions false. Price and volume
+/// come from each interval's own bars. Messages are filled when the alert fires, with its firing
+/// time and the first condition's interval, bar and source values in the joined observations.
+/// Hosts feeding the engine directly use UTC windows; the evaluator retains feed calendars.
 ///
 /// *Change.* An update whose evaluated bar, its close and volume and the value of every source
 /// equal those of the previous update does nothing, unless a per-minute alert enters a new
@@ -93,7 +97,8 @@ const TRIGGER_HISTORY: usize = 5_000;
 /// every member of its list has fired, also when [`set_watchlist`](Self::set_watchlist) leaves
 /// only members that fired. [`EveryTime`](AlertFrequency::EveryTime) fires on every evaluation that
 /// holds, [`OncePerBar`](AlertFrequency::OncePerBar) at most once per bar open time, and
-/// [`OncePerBarClose`](AlertFrequency::OncePerBarClose) evaluates each completed bar once.
+/// [`OncePerBarClose`](AlertFrequency::OncePerBarClose) evaluates each completed bar once, also
+/// when several completed between two updates.
 /// [`OncePerMinute`](AlertFrequency::OncePerMinute) fires at most once per minute of the update
 /// time `now`; moving the clock backwards does not repeat a minute.
 ///
@@ -103,8 +108,10 @@ const TRIGGER_HISTORY: usize = 5_000;
 /// minute. When the evaluated bar opened at or before that time, or for an alert at bar close
 /// the bar after it did, a once-per-bar or once-per-bar-close alert does not fire on that bar,
 /// and a crossing, entering or exiting rule needs a new transition, since this evaluation only
-/// records the values. A save that changes what the alert watches or its status ends this, so
-/// it starts afresh; display and delivery edits keep its restart handling.
+/// records the values. An alert at bar close tests each bar it evaluates in this way, against
+/// the last firing saved when it first evaluated the symbol, not its firings since. A save that
+/// changes what the alert watches or its status ends this, so it starts afresh; display and
+/// delivery edits keep its restart handling.
 ///
 /// *Schedule.* An alert's `schedule` restricts notifications. Outside it the engine keeps
 /// observing values for crossings and records each trigger as a silent
@@ -230,7 +237,12 @@ struct State {
 /// What the engine remembers of one alert on one symbol.
 #[derive(Default)]
 struct Run {
-    intervals: HashMap<Timeframe, Observation>,
+    /// The observations of each interval, oldest first: its newest one, and for an alert at bar
+    /// close also the completed bars of the shortest interval it has still to evaluate and the
+    /// bars of the other intervals those need.
+    intervals: HashMap<Timeframe, VecDeque<Observation>>,
+    /// The closed bars of an alert at bar close.
+    close: Option<CloseCursor>,
     /// Inputs of the most recent synchronized evaluation.
     joined: Vec<Seen>,
     /// The occurrence the alert last fired on: the open time of a bar, or the minute for a
@@ -252,6 +264,16 @@ struct Run {
     history: Option<DateTime<Utc>>,
 }
 
+/// The initialization boundary and progress of one alert's closed bars on one symbol.
+struct CloseCursor {
+    /// The first eligible bar from the initial shortest-interval snapshot.
+    first: DateTime<Utc>,
+    /// The newest bar evaluated with every required interval, including false conditions.
+    evaluated: Option<DateTime<Utc>>,
+    /// The saved firing time at initialization, never a firing made during catch-up.
+    restored_at: Option<DateTime<Utc>>,
+}
+
 /// One firing of an alert on host events: the event's time and price, and the message a trigger
 /// shows when the alert has none.
 struct Occurrence {
@@ -265,7 +287,7 @@ struct Occurrence {
     fields: Vec<(&'static str, String)>,
 }
 
-/// The latest observation for conditions sharing one calculation interval.
+/// An observation of one bar for conditions sharing one calculation interval.
 struct Observation {
     available: bool,
     seen: Seen,
@@ -286,10 +308,6 @@ struct Observation {
     /// What the message of the first condition's interval reads on this bar. An update of another
     /// interval, which may fire the alert, cannot read it.
     values: Vec<(AlertSource, Option<f64>)>,
-    /// The bar before this one as it ended, or as last observed when the update held only this
-    /// one, for a shorter bar that closes with it. Only a longer interval of an alert evaluated at
-    /// bar close keeps it.
-    earlier: Option<Box<Observation>>,
     /// The lowest and highest price known to have traded since the alert's previous evaluation
     /// of this interval, see [`traded_since`], which its price rules read on the first evaluation
     /// that reads this observation. `None` before the alert's first evaluation and for an alert
@@ -539,13 +557,7 @@ impl AlertEngine {
                 && id.is_none_or(|id| alert.id.as_ref() == Some(id))
         }) {
             let Some(id) = alert.id.clone() else { continue };
-            let subject = match &alert.watchlist {
-                Some(list) => watchlists
-                    .get(list)
-                    .is_some_and(|members| members.iter().any(|member| member == symbol)),
-                None => alert.symbol == symbol,
-            };
-            if !subject {
+            if !watches(alert, watchlists, symbol) {
                 continue;
             }
             if alert.timeframe.is_none()
@@ -572,7 +584,17 @@ impl AlertEngine {
                     done,
                     ..Run::default()
                 });
-            for (clock, bars) in inputs {
+            let shortest =
+                |(clock, _): &&(&BarClock, &[Bar])| clock.timeframe() == Some(intervals[0]);
+            if let Some((_, bars)) = inputs.iter().find(shortest) {
+                run.start_closed(alert, symbol, bars, restored.contains(&id));
+            }
+            // The shortest interval first, so the others know the bars it has still to evaluate.
+            for (clock, bars) in inputs
+                .iter()
+                .filter(shortest)
+                .chain(inputs.iter().filter(|input| !shortest(input)))
+            {
                 let Some(timeframe) = clock.timeframe().filter(|tf| intervals.contains(tf)) else {
                     continue;
                 };
@@ -601,77 +623,84 @@ impl AlertEngine {
             if alert.status != AlertStatus::Active {
                 continue;
             }
-            let Some((bar, messages, silent)) =
-                evaluate(alert, run, symbol, exchange, now, restored.contains(&id))
-            else {
-                continue;
-            };
-            let price = bar.close.is_finite().then_some(bar.close);
-            let position = matches!(alert.condition, AlertCondition::Position { .. });
-            if silent {
-                for message in &messages {
-                    let event = AlertEvent::SilentTriggered {
+            // Other frequencies evaluate once; an alert at bar close evaluates each completed bar
+            // in turn, until one cannot be evaluated yet.
+            let mut more = true;
+            while more {
+                let evaluated = run.close.as_ref().and_then(|close| close.evaluated);
+                let result = evaluate(alert, run, symbol, exchange, now, restored.contains(&id));
+                more = run.close.as_ref().and_then(|close| close.evaluated) != evaluated;
+                let Some((bar, messages, silent)) = result else {
+                    continue;
+                };
+                let price = bar.close.is_finite().then_some(bar.close);
+                let position = matches!(alert.condition, AlertCondition::Position { .. });
+                if silent {
+                    for message in &messages {
+                        let event = AlertEvent::SilentTriggered {
+                            id: id.clone(),
+                            symbol: symbol.to_owned(),
+                            time: now,
+                            price,
+                            message: message.clone(),
+                        };
+                        remember(triggers, alert, &event);
+                        if let Some(events) = events {
+                            events.push(event);
+                        }
+                    }
+                    // A position alert moves on outside its schedule too.
+                    if !position {
+                        continue;
+                    }
+                } else {
+                    alert.last_triggered_at =
+                        Some(alert.last_triggered_at.map_or(now, |old| old.max(now)));
+                    record_member(alert, symbol, now);
+                }
+                // An entered position keeps watching for its exit.
+                let open = matches!(
+                    alert.condition,
+                    AlertCondition::Position {
+                        progress: AlertPositionProgress::Entered,
+                        ..
+                    }
+                );
+                let once = alert.frequency == AlertFrequency::Once;
+                if once && !open {
+                    run.done = true;
+                    if alert.watchlist.is_none() || finished(alert, watchlists) {
+                        alert.status = AlertStatus::Triggered;
+                    }
+                }
+                run.fired = Some(occurrence(alert.frequency, &bar, now));
+                // A once alert on a list reports each member it fired for.
+                if let Some(events) = events
+                    && (alert.status != AlertStatus::Active
+                        || position
+                        || (once && alert.watchlist.is_some()))
+                {
+                    events.push(AlertEvent::Upsert(Box::new(alert.clone())));
+                }
+                if silent {
+                    continue;
+                }
+                for message in messages {
+                    let event = AlertEvent::TriggeredForSymbol {
                         id: id.clone(),
                         symbol: symbol.to_owned(),
                         time: now,
                         price,
-                        message: message.clone(),
+                        message,
                     };
                     remember(triggers, alert, &event);
                     if let Some(events) = events {
-                        events.push(event);
+                        events.push(event.clone());
                     }
-                }
-                // A position alert moves on outside its schedule too.
-                if !position {
-                    continue;
-                }
-            } else {
-                alert.last_triggered_at =
-                    Some(alert.last_triggered_at.map_or(now, |old| old.max(now)));
-                record_member(alert, symbol, now);
-            }
-            // An entered position keeps watching for its exit.
-            let open = matches!(
-                alert.condition,
-                AlertCondition::Position {
-                    progress: AlertPositionProgress::Entered,
-                    ..
-                }
-            );
-            let once = alert.frequency == AlertFrequency::Once;
-            if once && !open {
-                run.done = true;
-                if alert.watchlist.is_none() || finished(alert, watchlists) {
-                    alert.status = AlertStatus::Triggered;
+                    fired.push((alert.clone(), event));
                 }
             }
-            run.fired = Some(occurrence(alert.frequency, &bar, now));
-            // A once alert on a list reports each member it fired for.
-            if let Some(events) = events
-                && (alert.status != AlertStatus::Active
-                    || position
-                    || (once && alert.watchlist.is_some()))
-            {
-                events.push(AlertEvent::Upsert(Box::new(alert.clone())));
-            }
-            if silent {
-                continue;
-            }
-            for message in messages {
-                let event = AlertEvent::TriggeredForSymbol {
-                    id: id.clone(),
-                    symbol: symbol.to_owned(),
-                    time: now,
-                    price,
-                    message,
-                };
-                remember(triggers, alert, &event);
-                if let Some(events) = events {
-                    events.push(event.clone());
-                }
-                fired.push((alert.clone(), event));
-            }
+            run.prune(&intervals);
         }
         // An alert on host events keeps what it received while paused, so resuming it replays
         // nothing.
@@ -687,6 +716,46 @@ impl AlertEngine {
                 deliver.deliver(alert, event);
             }
         }
+    }
+
+    /// Starts alert `id` at bar close on `symbol` from `bars`, which `clock` dates, if `clock` has
+    /// the alert's shortest interval. The evaluator calls it before the alert's studies are ready,
+    /// so bars that complete while they load or calculate are evaluated then, not taken as history.
+    #[cfg(feature = "studies")]
+    pub(super) fn initialize_closed(
+        &self,
+        id: &AlertId,
+        symbol: &str,
+        clock: &BarClock,
+        bars: &[Bar],
+        now: DateTime<Utc>,
+    ) {
+        let mut state = self.lock();
+        let State {
+            alerts,
+            watchlists,
+            runs,
+            restored,
+            ..
+        } = &mut *state;
+        let Some(alert) = alerts.iter().find(|alert| {
+            alert.id.as_ref() == Some(id)
+                && alert.frequency == AlertFrequency::OncePerBarClose
+                && alert.status == AlertStatus::Active
+                && alert.is_valid()
+                && alert.starts.is_none_or(|starts| starts <= now)
+                && !alert.condition.is_event()
+                && watches(alert, watchlists, symbol)
+                && clock.timeframe() == alert.timeframes().first().copied()
+        }) else {
+            return;
+        };
+        runs.entry((id.clone(), symbol.to_owned()))
+            .or_insert_with(|| Run {
+                done: member_done(alert, symbol),
+                ..Run::default()
+            })
+            .start_closed(alert, symbol, bars, restored.contains(id));
     }
 
     /// Delivers each new fill of `run` to the strategy-fill alerts of that run whose
@@ -1287,6 +1356,82 @@ impl State {
     }
 }
 
+impl Run {
+    /// Marks the newest observation of `interval` as available or not.
+    fn set_available(&mut self, interval: Timeframe, available: bool) {
+        if let Some(newest) = self
+            .intervals
+            .get_mut(&interval)
+            .and_then(VecDeque::back_mut)
+        {
+            newest.available = available;
+        }
+    }
+
+    /// Starts an alert at bar close on `symbol` from `bars`, the first bars of its shortest
+    /// interval: it evaluates the newest completed bar and those after it, or with a single bar,
+    /// that bar once it completes. Earlier bars are history, and later calls change nothing.
+    /// `restored` tells whether the alert was restored, see [`State::restored`].
+    fn start_closed(&mut self, alert: &Alert, symbol: &str, bars: &[Bar], restored: bool) {
+        if self.close.is_some() || alert.frequency != AlertFrequency::OncePerBarClose {
+            return;
+        }
+        let first = match bars {
+            [] => return,
+            [only] => only.time,
+            [.., completed, _] => completed.time,
+        };
+        // A watchlist member reads its own time: another member may have set the alert's.
+        let last = match &alert.watchlist {
+            Some(_) => alert.member_triggered_at.get(symbol).copied(),
+            None => alert.last_triggered_at,
+        };
+        self.close = Some(CloseCursor {
+            first,
+            evaluated: None,
+            restored_at: last.filter(|_| restored),
+        });
+    }
+
+    /// For an alert at bar close, the open time of the oldest completed bar of `shortest` it has
+    /// still to evaluate, or of the newest it evaluated: no bar it evaluates later opens before.
+    fn floor(&self, shortest: Timeframe) -> Option<DateTime<Utc>> {
+        let close = self.close.as_ref()?;
+        let kept = self.intervals.get(&shortest)?;
+        kept.iter()
+            .find(|bar| close.evaluated.is_none_or(|time| bar.seen.time > time))
+            .or(kept.back())
+            .map(|bar| bar.event)
+    }
+
+    /// Drops what an alert at bar close no longer needs: the bars it evaluated but the newest,
+    /// and the bars of other intervals before the one covering the next bar it evaluates.
+    fn prune(&mut self, intervals: &[Timeframe]) {
+        let Some(close) = &self.close else {
+            return;
+        };
+        if let Some(kept) = self.intervals.get_mut(&intervals[0]) {
+            while kept
+                .get(1)
+                .zip(close.evaluated)
+                .is_some_and(|(next, evaluated)| next.seen.time <= evaluated)
+            {
+                kept.pop_front();
+            }
+        }
+        let Some(floor) = self.floor(intervals[0]) else {
+            return;
+        };
+        for interval in &intervals[1..] {
+            if let Some(kept) = self.intervals.get_mut(interval) {
+                while kept.get(1).is_some_and(|next| next.event <= floor) {
+                    kept.pop_front();
+                }
+            }
+        }
+    }
+}
+
 impl Alerts for AlertEngine {
     fn engine(&self) -> Option<&AlertEngine> {
         Some(self)
@@ -1354,23 +1499,19 @@ fn observe(
         return false;
     };
     let intervals = alert.timeframes();
-    let closed = alert.frequency == AlertFrequency::OncePerBarClose
-        && timeframe.as_str() == intervals[0].as_str();
+    let at_close = alert.frequency == AlertFrequency::OncePerBarClose;
+    let closed = at_close && timeframe.as_str() == intervals[0].as_str();
     let Some(index) = bars.len().checked_sub(if closed { 2 } else { 1 }) else {
-        if let Some(observation) = run.intervals.get_mut(&timeframe) {
-            observation.available = false;
-        }
+        run.set_available(timeframe, false);
         return false;
     };
     let bar = &bars[index];
-    let previous = run.intervals.get(&timeframe);
+    let previous = run.intervals.get(&timeframe).and_then(VecDeque::back);
     if previous.is_some_and(|previous| bar.time < previous.seen.time) {
         return false;
     }
     if closed && previous.is_some_and(|previous| bar.time == previous.seen.time) {
-        if let Some(previous) = run.intervals.get_mut(&timeframe) {
-            previous.available = true;
-        }
+        run.set_available(timeframe, true);
         return true;
     }
     let source = |source: &AlertSource, at: usize| -> Option<f64> {
@@ -1410,9 +1551,30 @@ fn observe(
     };
     let seen = seen_at(index);
     if previous.is_some_and(|previous| previous.seen == seen) {
-        if let Some(previous) = run.intervals.get_mut(&timeframe) {
-            previous.available = true;
+        run.set_available(timeframe, true);
+        return true;
+    }
+    // An alert at bar close keeps each completed bar of its shortest interval it has still to
+    // evaluate, and each bar of another interval those may need.
+    let from = match previous {
+        _ if !at_close => index,
+        // Completed bars do not change.
+        Some(previous) if closed => {
+            bars[..index].partition_point(|bar| bar.time <= previous.seen.time)
         }
+        // The newest bar observed is read again if a newer one completed it.
+        Some(previous) => bars[..index].partition_point(|bar| bar.time < previous.seen.time),
+        None if timeframe == intervals[0] => run.close.as_ref().map_or(index, |close| {
+            bars[..=index].partition_point(|bar| bar.time < close.first)
+        }),
+        // From the bar covering the next one the shortest interval evaluates, once it is known.
+        None => run.floor(intervals[0]).map_or(0, |floor| {
+            bars[..=index]
+                .partition_point(|bar| clock.bar_open(bar.time) <= floor)
+                .saturating_sub(1)
+        }),
+    };
+    if from > index {
         return true;
     }
     let traded = intervals
@@ -1421,7 +1583,7 @@ fn observe(
         .and_then(|position| run.joined.get(position))
         .filter(|_| alert.frequency != AlertFrequency::OncePerBarClose)
         .map(|last| traded_since(bars, index, last));
-    let observed = |at: usize, seen: Seen, before, event, earlier| {
+    let observed = |at: usize, seen: Seen, before, event| {
         let traded = traded.filter(|_| at == index);
         let held = |traded| {
             rules
@@ -1463,38 +1625,37 @@ fn observe(
             bar: bars[at].clone(),
             next: bars.get(at + 1).map(|bar| bar.time),
             values: values.into_inner(),
-            earlier,
             traded,
         }
     };
     let event = |at: usize| clock.bar_open(bars[at].time);
-    let newest = match run.intervals.remove(&timeframe) {
-        Some(old) if old.seen.time == bar.time => {
-            observed(index, seen, old.before, old.event, old.earlier)
+    let kept = run.intervals.entry(timeframe).or_default();
+    for at in from..index {
+        // A newer bar completed this one, so it is read again as it ended.
+        if kept
+            .back()
+            .is_some_and(|old| old.seen.time == bars[at].time)
+        {
+            kept.pop_back();
         }
+        kept.push_back(observed(
+            at,
+            seen_at(at),
+            read(at.checked_sub(1)),
+            event(at),
+        ));
+    }
+    let newest = match kept.pop_back() {
+        Some(old) if old.seen.time == bar.time => observed(index, seen, old.before, old.event),
         old => {
-            let earlier = match index.checked_sub(1) {
-                _ if alert.frequency != AlertFrequency::OncePerBarClose || closed => None,
-                Some(at) => {
-                    let before = read(at.checked_sub(1));
-                    Some(Box::new(observed(at, seen_at(at), before, event(at), None)))
-                }
-                // The update holds only the newest bar, so keep the one before as last observed.
-                None => old.map(|mut old| {
-                    old.earlier = None;
-                    Box::new(old)
-                }),
-            };
-            observed(
-                index,
-                seen,
-                read(index.checked_sub(1)),
-                event(index),
-                earlier,
-            )
+            kept.extend(old);
+            observed(index, seen, read(index.checked_sub(1)), event(index))
         }
     };
-    run.intervals.insert(timeframe, newest);
+    if !at_close {
+        kept.clear();
+    }
+    kept.push_back(newest);
     true
 }
 
@@ -1511,29 +1672,41 @@ fn evaluate(
     restored: bool,
 ) -> Option<(Bar, Vec<String>, bool)> {
     let intervals = alert.timeframes();
-    let anchor = run.intervals.get(&intervals[0])?;
-    if alert.frequency == AlertFrequency::OncePerBarClose
-        && run
-            .joined
-            .first()
-            .is_some_and(|seen| seen.time == anchor.seen.time)
-    {
-        return None;
-    }
+    let kept = run.intervals.get(&intervals[0])?;
+    // An alert at bar close evaluates the oldest completed bar it has not evaluated.
+    let anchor = match &run.close {
+        Some(close) => kept
+            .iter()
+            .find(|bar| close.evaluated.is_none_or(|time| bar.seen.time > time))?,
+        None => kept.back()?,
+    };
+    let mut passed = false;
     let joined: Option<Vec<_>> = intervals
         .iter()
         .map(|interval| {
-            let newest = run.intervals.get(interval)?;
-            std::iter::once(newest)
-                .chain(newest.earlier.as_deref())
-                .find(|observation| {
-                    newest.available
-                        && observation.event <= anchor.event
-                        && (intervals.len() == 1
-                            || observation.clock.same_bar(observation.event, anchor.event))
-                })
+            let kept = run.intervals.get(interval)?;
+            let newest = kept.back().filter(|newest| newest.available)?;
+            if *interval == intervals[0] {
+                return Some(anchor);
+            }
+            // The newest observation from before the anchor, if its bar covers it.
+            let observation = kept
+                .partition_point(|observation| observation.event <= anchor.event)
+                .checked_sub(1)
+                .and_then(|at| kept.get(at))
+                .filter(|observation| observation.clock.same_bar(observation.event, anchor.event));
+            // Bars arrive in order, so an interval past the anchor without the bar covering it
+            // never observes that bar.
+            passed |= observation.is_none() && newest.event > anchor.event;
+            observation
         })
         .collect();
+    // A complete join consumes the bar, whether it fires or not, as does a bar it can never have.
+    if let Some(close) = &mut run.close
+        && (joined.is_some() || passed)
+    {
+        close.evaluated = Some(anchor.seen.time);
+    }
     let joined = joined?;
     if joined
         .iter()
@@ -1542,14 +1715,17 @@ fn evaluate(
     {
         return None;
     }
-    // A watchlist member reads its own time: another member may have set the alert's.
-    let last = match &alert.watchlist {
+    // A watchlist member reads its own time: another member may have set the alert's. An alert
+    // at bar close reads the time saved when it started, which its own firings since leave.
+    let last = match (&run.close, &alert.watchlist) {
         _ if !restored => None,
-        Some(_) => alert.member_triggered_at.get(symbol).copied(),
-        None => alert.last_triggered_at.max(alert.position_restarted_at),
+        (Some(close), _) => close.restored_at,
+        (None, Some(_)) => alert.member_triggered_at.get(symbol).copied(),
+        (None, None) => alert.last_triggered_at.max(alert.position_restarted_at),
     };
-    // A restored alert takes its saved last firing or position restart on its first evaluation.
-    if run.joined.is_empty()
+    // A restored alert takes its saved last firing or position restart on its first evaluation,
+    // and an alert at bar close on every bar it evaluates.
+    if (run.joined.is_empty() || run.close.is_some())
         && let Some(last) = last
     {
         if alert.frequency == AlertFrequency::OncePerMinute {
@@ -1763,7 +1939,11 @@ fn restart_position(alert: &mut Alert, run: &mut Run, now: DateTime<Utc>) -> boo
     let AlertCondition::Position { progress, .. } = &mut alert.condition else {
         return false;
     };
-    let Some(newest) = run.intervals.get(&alert.timeframe.unwrap_or_default()) else {
+    let Some(newest) = run
+        .intervals
+        .get(&alert.timeframe.unwrap_or_default())
+        .and_then(VecDeque::back)
+    else {
         return false;
     };
     // A position has one rule: the value and its entry, target and stop.
@@ -1790,6 +1970,16 @@ fn restart_position(alert: &mut Alert, run: &mut Run, now: DateTime<Utc>) -> boo
         run.done = false;
     }
     moved
+}
+
+/// Whether `alert` watches `symbol`, as its symbol or a member of its watchlist.
+fn watches(alert: &Alert, watchlists: &HashMap<String, Vec<String>>, symbol: &str) -> bool {
+    match &alert.watchlist {
+        Some(list) => watchlists
+            .get(list)
+            .is_some_and(|members| members.iter().any(|member| member == symbol)),
+        None => alert.symbol == symbol,
+    }
 }
 
 /// Whether `alert`, a once alert on a watchlist, fired for `symbol` before, as its saved member
@@ -2880,6 +3070,45 @@ mod tests {
                 assert_eq!(host.fired(), fired, "row {row}, step {step}");
             }
         }
+        // At bar close, each bar evaluated counts the firing saved at 00:02, not the alert's own
+        // firings since: the bars to 00:01 completed before it.
+        let close = |host: &Host, symbol: &str, closes: &[f64], now: i64| {
+            let bars: Vec<_> = (0..)
+                .zip(closes)
+                .map(|(minute, &price)| bar(minute, price, 1.0))
+                .collect();
+            host.engine
+                .update(symbol, None, Timeframe::Min1, &bars, time(now), |_, _| None);
+            host.fired()
+        };
+        let (first, batch) = (
+            [100.0, 101.0].as_slice(),
+            [100.0, 101.0, 102.0, 103.0, 104.0, 105.0].as_slice(),
+        );
+        let mut closing = alert(Above(99.0), OncePerBarClose);
+        closing.id = Some(AlertId("1".into()));
+        closing.last_triggered_at = Some(time(120));
+        let host = Host::new(vec![closing.clone()]);
+        assert!(close(&host, "SYM", first, 61).is_empty());
+        assert_eq!(close(&host, "SYM", batch, 301), [102.0, 103.0, 104.0]);
+        assert!(close(&host, "SYM", batch, 302).is_empty());
+        let host = Host::new(host.engine.alerts());
+        assert!(
+            close(&host, "SYM", batch, 303).is_empty(),
+            "after a restart"
+        );
+        // A member saved at 00:03 also skips the 00:02 bar, whichever member fired first.
+        closing.symbol = String::new();
+        closing.watchlist = Some("tech".into());
+        closing.member_triggered_at.insert("SYM".into(), time(120));
+        closing.member_triggered_at.insert("B".into(), time(180));
+        let host = Host::new(vec![closing]);
+        host.engine
+            .set_watchlist("tech", vec!["SYM".into(), "B".into()]);
+        assert!(close(&host, "SYM", first, 61).is_empty());
+        assert_eq!(close(&host, "SYM", batch, 301), [102.0, 103.0, 104.0]);
+        assert!(close(&host, "B", first, 301).is_empty());
+        assert_eq!(close(&host, "B", batch, 302), [103.0, 104.0]);
         // A display-only save before the first evaluation keeps the saved last firing.
         for list in [false, true] {
             let mut saved = restored(Above(100.0), OncePerBar);
@@ -3631,6 +3860,80 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(host.fired().len(), 1);
+
+        // Minutes completed between updates join the 5-minute bar covering each, whichever
+        // interval arrives first, or after the other was unavailable: those to 00:04 the 00:00
+        // bar, those to 00:09 the failing 00:05 bar, and 00:10 the forming 00:10 bar.
+        let (min1, min5) = (
+            BarClock::new(Timeframe::Min1),
+            BarClock::new(Timeframe::Min5),
+        );
+        let fast_seed = [bar(-1, 99.0, 1.0), bar(0, 99.0, 1.0)];
+        let slow_seed = [bar(-5, 101.0, 1.0), bar(0, 101.0, 1.0)];
+        let fast: Vec<_> = (0..12)
+            .map(|minute| bar(minute, 110.0 + minute as f64, 1.0))
+            .collect();
+        let slow = [bar(0, 101.0, 1.0), bar(5, 90.0, 1.0), bar(10, 102.0, 1.0)];
+        let prices = [110.0, 111.0, 112.0, 113.0, 114.0, 120.0];
+        // The message names the close of the first condition's interval.
+        for (primary, other, messages) in [
+            ("Min1", "Min5", ["110", "111", "112", "113", "114", "120"]),
+            ("Min5", "Min1", ["101", "101", "101", "101", "101", "102"]),
+        ] {
+            for order in ["fast first", "slow first", "together", "slow missing"] {
+                let host = Host::new(vec![
+                    serde_json::from_value(serde_json::json!({
+                        "symbol":"SYM", "timeframe":primary, "condition":{"Above":100.0},
+                        "frequency":"OncePerBarClose", "message":"{{close}}",
+                        "additional_timeframes":[other],
+                        "additional_conditions":[{"source":"Price","condition":{"Above":100.0}}]
+                    }))
+                    .unwrap(),
+                ]);
+                host.events();
+                let update = |fast: &[Bar], slow: &[Bar]| {
+                    let mut inputs = vec![(&min1, fast), (&min5, slow)];
+                    if order != "fast first" {
+                        inputs.reverse();
+                    }
+                    if order == "together" {
+                        host.engine.update_matching(
+                            None,
+                            "SYM",
+                            None,
+                            &inputs,
+                            time(1000),
+                            |_, _, _| None,
+                        );
+                    } else {
+                        for input in inputs {
+                            host.engine.update_matching(
+                                None,
+                                "SYM",
+                                None,
+                                &[input],
+                                time(1000),
+                                |_, _, _| None,
+                            );
+                        }
+                    }
+                };
+                update(&fast_seed, &slow_seed);
+                assert!(triggers(&host).is_empty(), "{primary}, {order}");
+                if order == "slow missing" {
+                    update(&fast, &[]);
+                    assert!(triggers(&host).is_empty(), "{primary}, {order}");
+                }
+                update(&fast, &slow);
+                update(&fast, &slow);
+                let fired: Vec<_> = triggers(&host)
+                    .into_iter()
+                    .map(|(_, _, price, message)| (price.unwrap(), message))
+                    .collect();
+                let expected: Vec<_> = prices.into_iter().zip(messages.map(String::from)).collect();
+                assert_eq!(fired, expected, "{primary}, {order}");
+            }
+        }
     }
 
     #[test]
@@ -3671,6 +3974,164 @@ mod tests {
             }
             assert_eq!(fired, expected, "{frequency}");
             assert_eq!(host.engine.alerts()[0].status, status, "{frequency}");
+        }
+    }
+
+    /// An alert at bar close evaluates each bar completed since its previous update, oldest
+    /// first and once, starting from the newest bar completed at its first update.
+    #[test]
+    fn closed_bar_catchup_covers_delayed_service_updates() {
+        use crate::model::{NotificationSchedule, NotificationWindow, TimezoneId};
+        use chrono::{NaiveTime, Weekday};
+        // The bars of one update, their study values, the time and the messages it reports.
+        type Step = (Vec<Bar>, i64, Vec<&'static str>);
+        type Case = (&'static str, Alert, Vec<f64>, Vec<Step>);
+        let bars = |first: i64, closes: &[f64]| -> Vec<Bar> {
+            (first..)
+                .zip(closes)
+                .map(|(minute, &close)| bar(minute, close, 1.0))
+                .collect()
+        };
+        let watching = |condition, message: &str| {
+            let mut watching = alert(condition, AlertFrequency::OncePerBarClose);
+            watching.message = message.into();
+            watching
+        };
+        // Minutes -3 to 0, then to 4 and to 5, closing at 7 and one more each minute.
+        let seed = bars(-3, &[7.0, 8.0, 9.0, 10.0]);
+        let batch = bars(-3, &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0]);
+        let next = bars(-3, &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
+        let mut study = watching(AlertCondition::Above(100.0), "{{close}} {{value}}");
+        study.source = AlertSource::Study {
+            id: "s".into(),
+            output: 0,
+        };
+        let mut scheduled = watching(AlertCondition::Above(0.0), "{{close}}");
+        scheduled.schedule = Some(Box::new(NotificationSchedule {
+            timezone: TimezoneId::utc(),
+            days: vec![Weekday::Thu],
+            windows: vec![NotificationWindow {
+                start: NaiveTime::from_hms_opt(0, 5, 0).unwrap(),
+                end: NaiveTime::from_hms_opt(0, 6, 0).unwrap(),
+            }],
+        }));
+        let cases: Vec<Case> = vec![
+            // Minute 4 is still forming; the same batch and an older slice evaluate nothing.
+            (
+                "batch",
+                watching(AlertCondition::Above(0.0), "{{close}}"),
+                vec![],
+                vec![
+                    (seed.clone(), 30, vec!["9"]),
+                    (batch.clone(), 270, vec!["10", "11", "12", "13"]),
+                    (batch.clone(), 280, vec![]),
+                    (seed.clone(), 290, vec![]),
+                ],
+            ),
+            // A single bar completes nothing yet but is the first evaluated; equal closes of
+            // different bars are different occurrences.
+            (
+                "single bar",
+                watching(AlertCondition::Above(100.0), "{{close}}"),
+                vec![],
+                vec![
+                    (vec![], 10, vec![]),
+                    (bars(0, &[101.0]), 20, vec![]),
+                    (
+                        bars(0, &[101.0, 101.0, 101.0, 101.0]),
+                        230,
+                        vec!["101", "101", "101"],
+                    ),
+                ],
+            ),
+            // Each completed bar crosses from the one before it.
+            (
+                "crossing",
+                watching(AlertCondition::CrossingUp(100.0), "{{close}}"),
+                vec![],
+                vec![
+                    (bars(-1, &[99.0, 99.0]), 30, vec![]),
+                    (
+                        bars(-1, &[99.0, 101.0, 99.0, 101.0, 100.0]),
+                        230,
+                        vec!["101", "101"],
+                    ),
+                ],
+            ),
+            // Each bar reads the study value at its own index; values that are not finite do
+            // not hold, and the forming bar's 103 is not read.
+            (
+                "study",
+                study,
+                vec![0.0, 0.0, 0.0, 101.0, f64::NAN, 102.0, f64::INFINITY, 103.0],
+                vec![
+                    (seed.clone(), 30, vec![]),
+                    (batch.clone(), 270, vec!["10 101", "12 102"]),
+                ],
+            ),
+            // Outside the 00:05 to 00:06 window each bar is only logged, and the window opening
+            // delivers only a bar completed since.
+            (
+                "schedule",
+                scheduled,
+                vec![],
+                vec![
+                    (seed, 1, vec!["silent 9"]),
+                    (
+                        batch.clone(),
+                        241,
+                        vec!["silent 10", "silent 11", "silent 12", "silent 13"],
+                    ),
+                    (batch, 301, vec![]),
+                    (next, 302, vec!["14"]),
+                ],
+            ),
+        ];
+        for (name, watching, values, steps) in cases {
+            let host = Host::new(vec![watching]);
+            host.events();
+            let mut reported = Vec::new();
+            for (n, (bars, now, expected)) in steps.into_iter().enumerate() {
+                feed(&host, &bars, &values, now);
+                let messages: Vec<_> = host
+                    .events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        AlertEvent::TriggeredForSymbol { message, .. } => Some(message),
+                        AlertEvent::SilentTriggered { message, .. } => {
+                            Some(format!("silent {message}"))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(messages, expected, "{name}, update {n}");
+                reported.extend(messages);
+            }
+            let logged: Vec<_> = host
+                .engine
+                .triggers()
+                .into_iter()
+                .map(|trigger| {
+                    if trigger.silent {
+                        format!("silent {}", trigger.message)
+                    } else {
+                        trigger.message
+                    }
+                })
+                .collect();
+            assert_eq!(logged, reported, "{name}");
+            let delivered: Vec<_> = host
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, event)| match event {
+                    AlertEvent::TriggeredForSymbol { message, .. } => message.clone(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            reported.retain(|message| !message.starts_with("silent"));
+            assert_eq!(delivered, reported, "{name}");
         }
     }
 
