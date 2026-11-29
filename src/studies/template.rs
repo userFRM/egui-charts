@@ -2148,6 +2148,25 @@ mod tests {
         study.calculate(&bars);
         assert_eq!(shown(restored.as_ref()), shown(&study));
 
+        // Session names saved with spaces around them, or spaces alone, restore as saved.
+        let mut sessions = StudyTemplate::from_study(&TradingSessions::new());
+        let names = [("name [0]", " Tokyo "), ("name [1]", "   ")];
+        for (id, name) in names {
+            let saved = sessions.inputs.iter_mut().find(|(saved, _)| saved == id);
+            saved.unwrap().1 = InputValue::Text(name.to_owned());
+        }
+        let json = serde_json::to_string(&sessions).unwrap();
+        let restored = serde_json::from_str::<StudyTemplate>(&json)
+            .unwrap()
+            .create()
+            .unwrap();
+        let inputs = restored.inputs();
+        for (id, name) in names {
+            let value = inputs.iter().find(|input| input.id == id);
+            let value = value.map(|input| &input.value);
+            assert_eq!(value, Some(&InputValue::Text(name.to_owned())), "{id}");
+        }
+
         // Automatic drawings keep their swing inputs, and those saved before swings could be
         // sized by volatility restore on the fixed percentage with their saved deviation.
         #[cfg(feature = "drawings")]
