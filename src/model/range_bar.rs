@@ -79,7 +79,8 @@ pub struct RangeBar {
     /// Number of trades in this bar, or of source bars in one approximated from OHLC bars. Zero
     /// for a bar that closed without a trade in its range: a trade beyond a price gap, or an
     /// OHLC bar that opens beyond one, closes a bar at each boundary on the way, and only the
-    /// first of them holds a trade.
+    /// first of them holds a trade. Without phantom bars (`RangeStyle::phantom_bars` off on a
+    /// new chart), a move across a gap closes only the bar in progress, so every bar holds a trade.
     pub tick_cnt: usize,
 }
 
@@ -145,7 +146,7 @@ pub enum RangeBarSource {
 /// # Safety Limits
 /// - At most the newest 5,000 range bars
 pub fn to_range_bars_from_ticks(ticks: &[Tick], config: &RangeBarConfig) -> Vec<RangeBar> {
-    let mut builder = RangeBarBuilder::new(config.range_size);
+    let mut builder = RangeBarBuilder::new(config.range_size, true);
     for tick in ticks {
         builder.push_tick(tick);
     }
@@ -173,7 +174,7 @@ pub fn to_range_bars_from_ohlc(data: &[Bar], config: &RangeBarConfig) -> Vec<Ran
     if data.is_empty() || !(range_size > 0.0 && range_size.is_finite()) {
         return Vec::new();
     }
-    let mut builder = RangeBarBuilder::new(range_size);
+    let mut builder = RangeBarBuilder::new(range_size, true);
     for bar in data[work_start(data, range_size)..]
         .iter()
         .filter(|bar| !bar.is_whitespace())
@@ -187,9 +188,12 @@ pub(crate) const MAX_BARS: usize = 5_000;
 
 /// Builds range bars from OHLC bars one at a time; `range_size` must be a positive finite
 /// number. The range bar in progress is kept apart from the closed bars and added by `elements`.
+/// Without `phantom_bars`, no bar stands for a range no trade reached.
 #[derive(Clone)]
 pub(crate) struct RangeBarBuilder {
     range_size: f64,
+    /// Whether a jump closes phantom bars at each skipped boundary, or opens beyond the gap.
+    phantom_bars: bool,
     /// The range bar in progress; `None` until the first bar.
     curr_bar: Option<RangeBar>,
     /// The first OHLC bar while it is the only one: `curr_bar` shows it whole, and its path is
@@ -203,9 +207,10 @@ pub(crate) struct RangeBarBuilder {
 }
 
 impl RangeBarBuilder {
-    pub(crate) fn new(range_size: f64) -> Self {
+    pub(crate) fn new(range_size: f64, phantom_bars: bool) -> Self {
         Self {
             range_size,
+            phantom_bars,
             curr_bar: None,
             seed: None,
             anchor: 0.0,
@@ -218,7 +223,8 @@ impl RangeBarBuilder {
     /// ranges closes one bar per range; a range of 0 or less closes none. A trade closes at most
     /// 100 bars, which bounds the work for one bad print, and the rest of its move is dropped;
     /// raise it if gaps that large must chart in full. The bar that follows a close holds the
-    /// trade only when it lies beyond the close.
+    /// trade only when it lies beyond the close. Without phantom bars such a trade closes only
+    /// the bar in progress, and when it reaches the next boundary too, the next bar opens at it.
     pub(crate) fn push_tick(&mut self, tick: &Tick) {
         let range_size = self.range_size;
         let Some(mut curr_bar) = self.curr_bar.take() else {
@@ -241,8 +247,8 @@ impl RangeBarBuilder {
         curr_bar.tick_cnt += 1;
 
         const MAX_CLOSES: usize = 100;
-        if self.advance(&mut curr_bar, tick.price, tick.ts, MAX_CLOSES, 0) {
-            curr_bar.tick_cnt = usize::from(curr_bar.close != curr_bar.open);
+        if let Some(close) = self.advance(&mut curr_bar, tick.price, tick.ts, MAX_CLOSES, 0) {
+            curr_bar.tick_cnt = usize::from(curr_bar.close != close);
         }
         self.curr_bar = Some(curr_bar);
     }
@@ -250,7 +256,9 @@ impl RangeBarBuilder {
     /// Moves the bar in progress to `price`, closing at most `max_closes` bars, one at every
     /// boundary the move reaches; a move that would close more stops at the last close. Each bar
     /// the move opens starts with `traded` ticks: 0 for a jump, 1 for a move taken to trade on
-    /// the way. Returns whether a bar closed.
+    /// the way. Without phantom bars a jump closes at most the bar in progress, at its limit;
+    /// when it reaches the next limit too, the next bar opens at `price`. Returns the last
+    /// closed bar's close, or `None` when none closed.
     fn advance(
         &mut self,
         curr_bar: &mut RangeBar,
@@ -258,9 +266,10 @@ impl RangeBarBuilder {
         time: DateTime<Utc>,
         max_closes: usize,
         traded: usize,
-    ) -> bool {
+    ) -> Option<f64> {
         let range_size = self.range_size;
         let mut closes = 0;
+        let mut last_close = None;
         loop {
             // A price within rounding of the open is on it, as the price that closed the bar
             // before is.
@@ -291,11 +300,18 @@ impl RangeBarBuilder {
             if close == far || range_size <= 0.0 {
                 break;
             }
+            // A second close on a jump would add a bar without a trade in its range.
+            if closes > 0 && traded == 0 && !self.phantom_bars {
+                (curr_bar.open, curr_bar.high, curr_bar.low) = (price, price, price);
+                (self.anchor, self.steps) = (price, 0.0);
+                break;
+            }
             if closes == max_closes {
                 price = curr_bar.open;
                 break;
             }
             closes += 1;
+            last_close = Some(close);
             curr_bar.close = close;
             curr_bar.high = far.max(close);
             curr_bar.low = far.min(close);
@@ -324,7 +340,7 @@ impl RangeBarBuilder {
         curr_bar.high = curr_bar.high.max(price);
         curr_bar.low = curr_bar.low.min(price);
         curr_bar.close = price;
-        closes > 0
+        last_close
     }
 
     /// Takes the bar in progress along the price path of `bar`, closing a range bar wherever the
