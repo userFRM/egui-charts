@@ -701,6 +701,7 @@ fn undo_and_redo_restore_finer_fill_edits_and_supersede_their_requests() {
             tester.lower,
             tester.lower_timeframe,
             tester.settings().initial_capital,
+            tester.bar_detail(),
         )
     };
     let click = |h: &mut Harness<'_, (StrategyTester, Vec<StrategyTesterAction>)>, label| {
@@ -719,24 +720,51 @@ fn undo_and_redo_restore_finer_fill_edits_and_supersede_their_requests() {
     h.get_by_role_and_label(Role::SpinButton, "Initial capital")
         .set_value_accesskit(12345.0);
     h.run();
+    h.get_by_role_and_label(Role::ComboBox, "Bar detail")
+        .click();
+    h.run();
+    h.get_by_label("High").click();
+    h.run();
+    let high = (false, Timeframe::Sec1, 12345.0, BarDetail::High);
+    assert_eq!(fills(&h), high);
+    let request = run(&mut h);
+    assert_eq!(
+        (request.lower_timeframe, request.bar_detail),
+        (Some(Timeframe::Sec10), BarDetail::High)
+    );
+    click(&mut h, "Undo settings");
+    assert_eq!(fills(&h).3, BarDetail::Default);
+    click(&mut h, "Redo settings");
+    assert_eq!(fills(&h), high);
     h.get_by_role_and_label(Role::CheckBox, "Lower-interval fills")
         .click();
     h.run();
-    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0));
+    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0, BarDetail::High));
+    assert!(
+        h.get_by_role_and_label(Role::ComboBox, "Bar detail")
+            .accesskit_node()
+            .is_disabled()
+    );
     click(&mut h, "Undo settings");
-    assert_eq!(fills(&h), (false, Timeframe::Sec1, 12345.0));
+    assert_eq!(fills(&h), high);
     click(&mut h, "Redo settings");
-    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0));
+    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0, BarDetail::High));
     h.get_by_role_and_label(Role::ComboBox, "Fill interval")
         .click();
     h.run();
     h.get_by_label("30s").click();
     h.run();
-    assert_eq!(fills(&h), (true, Timeframe::Sec30, 12345.0));
+    assert_eq!(
+        fills(&h),
+        (true, Timeframe::Sec30, 12345.0, BarDetail::High)
+    );
     let edited = run(&mut h);
-    assert_eq!(edited.lower_timeframe, Some(Timeframe::Sec30));
+    assert_eq!(
+        (edited.lower_timeframe, edited.bar_detail),
+        (Some(Timeframe::Sec30), BarDetail::Default)
+    );
     click(&mut h, "Undo settings");
-    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0));
+    assert_eq!(fills(&h), (true, Timeframe::Sec1, 12345.0, BarDetail::High));
     assert_eq!(
         h.state_mut().0.set_history(&edited, bars(), bars()),
         Err("History request is no longer current")
@@ -754,7 +782,10 @@ fn undo_and_redo_restore_finer_fill_edits_and_supersede_their_requests() {
         .click();
     h.run();
     click(&mut h, "Redo settings");
-    assert_eq!(fills(&h), (true, Timeframe::Sec30, 12345.0));
+    assert_eq!(
+        fills(&h),
+        (true, Timeframe::Sec30, 12345.0, BarDetail::High)
+    );
     assert!(h.state().0.is_stale());
     assert!(h.state().0.report().is_some());
     assert_eq!(run(&mut h).lower_timeframe, Some(Timeframe::Sec30));
@@ -1211,6 +1242,76 @@ fn requested_history_is_scoped_and_superseded_by_edits_and_chart_changes() {
             .properties
             .contains(&("End time".into(), "1970-01-01T00:06:00+00:00".into()))
     );
+}
+
+#[test]
+fn high_bar_detail_requests_finer_history_from_the_chart_interval() {
+    let minutes = |count| Timeframe::Custom(NonZeroU64::new(count * 60).unwrap());
+    let mut tester = StrategyTester::default();
+    tester.set_bar_detail(BarDetail::High);
+    // Each Run reads the chart interval. Two minutes divide neither 15 nor 25 minutes.
+    for (chart, finer) in [
+        (Timeframe::Min1, Some(Timeframe::Sec10)),
+        (Timeframe::Min5, Some(Timeframe::Sec30)),
+        (Timeframe::Hour1, Some(minutes(10))),
+        (Timeframe::Day1, Some(Timeframe::Hour1)),
+        (Timeframe::Min15, Some(Timeframe::Min1)),
+        (minutes(25), Some(Timeframe::Min1)),
+        (Timeframe::Week1, Some(Timeframe::Day1)),
+        (Timeframe::Sec1, None),
+        (Timeframe::Ticks(NonZeroU64::new(100).unwrap()), None),
+    ] {
+        let requested = match tester.request_run("TEST", chart, &bars(), false).unwrap() {
+            Some(StrategyTesterAction::RequestHistory(request)) => {
+                Some((request.lower_timeframe, request.bar_detail))
+            }
+            _ => None,
+        };
+        let expected = finer.map(|finer| (Some(finer), BarDetail::High));
+        assert_eq!(requested, expected, "{chart}");
+    }
+}
+
+#[test]
+fn high_bar_detail_runs_and_continues_on_chart_bars_without_finer_history() {
+    let source = trend();
+    let mut tester = StrategyTester::default();
+    tester.select_strategy("Consecutive Up/Down").unwrap();
+    tester.set_bar_detail(BarDetail::High);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1440.0, 900.0))
+        .with_max_steps(32)
+        .build_ui_state(
+            |ui,
+             (tester, bars, actions): &mut (
+                StrategyTester,
+                Vec<Bar>,
+                Vec<StrategyTesterAction>,
+            )| {
+                actions.extend(tester.show(ui, "TEST", Timeframe::Min1, bars));
+            },
+            (tester, source[..100].to_vec(), Vec::new()),
+        );
+    h.get_by_role_and_label(Role::Button, "Run").click();
+    // The Run, then the continuation after one more closed bar.
+    for bars in [&source[..100], &source[..101]] {
+        h.state_mut().1 = bars.to_vec();
+        h.run();
+        let Some(StrategyTesterAction::RequestHistory(request)) = h.state_mut().2.pop() else {
+            panic!("missing history request");
+        };
+        assert_eq!(request.bar_detail, BarDetail::High);
+        h.state_mut()
+            .0
+            .set_history(&request, bars.to_vec(), Vec::new())
+            .unwrap();
+        h.run();
+        let tester = &h.state().0;
+        assert!(!tester.is_stale());
+        let expected = fresh(tester, bars, &[]).trades;
+        assert!(!expected.is_empty());
+        assert_eq!(tester.report().unwrap().trades, expected);
+    }
 }
 
 /// A different trade-based interval has no scheduled close for a time-based chart.

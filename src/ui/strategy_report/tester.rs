@@ -3,6 +3,7 @@
 use std::{
     cell::Cell,
     future::Future,
+    num::NonZeroU64,
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -11,6 +12,7 @@ use std::{
 
 use chrono::{DateTime, NaiveDate, Utc};
 use egui::Ui;
+use serde::{Deserialize, Serialize};
 
 use super::{
     StrategyReportAction, StrategyReportPanel,
@@ -45,6 +47,10 @@ pub struct StrategyHistoryRequest {
     pub end: Option<DateTime<Utc>>,
     /// Finer fill interval, or `None` for chart-bar fills.
     pub lower_timeframe: Option<Timeframe>,
+    /// [`BarDetail::High`] when the tester chose `lower_timeframe` from the chart interval:
+    /// supply the finer bars available, which may start after `start` or be none, and chart
+    /// bars without them fill on their own path. Otherwise finer history must cover the run.
+    pub bar_detail: BarDetail,
     /// The interval the strategy calculates on besides the chart's, or `None`. Supply the
     /// instrument's own bars from the one containing `start`, or earlier for warm-up, through
     /// [`StrategyTester::set_history_with_calculation`].
@@ -64,13 +70,14 @@ impl StrategyHistoryRequest {
     ///
     /// ```
     /// use egui_charts::model::Timeframe;
-    /// use egui_charts::ui::strategy_report::StrategyHistoryRequest;
+    /// use egui_charts::ui::strategy_report::{BarDetail, StrategyHistoryRequest};
     ///
     /// let start = "2026-01-05T00:00:00Z".parse()?;
     /// let mut request = StrategyHistoryRequest::new(1, "AAPL", Timeframe::Day1, start);
     /// request.end = Some("2026-02-02T00:00:00Z".parse()?);
     /// request.lower_timeframe = Some(Timeframe::Hour1);
     /// assert_eq!(request.exchange_rate, None);
+    /// assert_eq!(request.bar_detail, BarDetail::Default);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(
@@ -86,10 +93,55 @@ impl StrategyHistoryRequest {
             start,
             end: None,
             lower_timeframe: None,
+            bar_detail: BarDetail::Default,
             calculation_timeframe: None,
             exchange_rate: None,
         }
     }
+
+    /// Whether a reply without finer bars is refused.
+    fn requires_lower(&self) -> bool {
+        self.lower_timeframe.is_some() && self.bar_detail != BarDetail::High
+    }
+}
+
+/// How finely tester runs fill orders inside chart bars while Lower-interval fills are off.
+///
+/// [`High`](Self::High) requests finer history chosen from the chart interval when Run is
+/// pressed, so it follows interval changes. Each row applies from its chart interval up to the
+/// next row:
+///
+/// | Chart interval from | High fills on |
+/// | --- | --- |
+/// | 1s | 1s |
+/// | 30s | 5s |
+/// | 1min | 10s |
+/// | 5min | 30s |
+/// | 10min | 1min |
+/// | 15min | 2min |
+/// | 30min | 5min |
+/// | 1h | 10min |
+/// | 4h | 30min |
+/// | 1D | 1h |
+/// | 3D | 4h |
+/// | 1W and longer | 1D |
+///
+/// A chart interval the row's finer interval does not divide uses the next finer row that
+/// does, so no finer bar spans two chart bars: 15-minute charts fill on 1min, as do 25-minute
+/// ones. Subsecond, one-second and trade-based charts have no finer interval: High runs them
+/// on chart bars without requesting finer history. With Lower-interval fills on, their Fill
+/// interval is used instead and this choice is kept. Saved as its variant name, such as
+/// `"High"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum BarDetail {
+    /// Fill on chart bars alone, along each bar's path from the open through the nearer
+    /// extreme and the other one to the close.
+    #[default]
+    Default,
+    /// Fill on finer bars chosen from the chart interval. Chart bars the host has no finer
+    /// bars for fill on their own path.
+    High,
 }
 
 /// Host intents from the tester. Replace the previous run's markers when a run completes or continues.
@@ -169,9 +221,10 @@ struct Continuation {
     /// Retained execution state and the strategy that produced it.
     engine: Backtest,
     strategy: Box<dyn Strategy>,
-    /// Finer fill history and its requested interval, if used.
+    /// Finer fill history and its requested interval and detail, if used.
     lower: Vec<Bar>,
     lower_timeframe: Option<Timeframe>,
+    bar_detail: BarDetail,
     /// Host history first, then chart bars, oldest first.
     bars: Vec<Bar>,
     /// Leading bars supplied through `set_history`.
@@ -201,6 +254,7 @@ impl std::fmt::Debug for Continuation {
             .field("chart", &self.chart.len())
             .field("lower", &self.lower.len())
             .field("lower_timeframe", &self.lower_timeframe)
+            .field("bar_detail", &self.bar_detail)
             .finish_non_exhaustive()
     }
 }
@@ -238,12 +292,14 @@ fn skip(skipped: &mut Vec<(&'static str, usize)>, reason: &'static str) {
     }
 }
 
-/// The account and execution settings and the finer-fill choice restored by Undo and Redo.
+/// The account and execution settings, bar detail and finer-fill choice restored by Undo and
+/// Redo.
 #[derive(Clone, Debug, PartialEq)]
 struct SettingsStep {
     settings: BacktestSettings,
     lower: bool,
     lower_timeframe: Timeframe,
+    bar_detail: BarDetail,
 }
 
 /// A factory-backed strategy tester, available with `ui` and `strategies`.
@@ -262,10 +318,11 @@ struct SettingsStep {
 /// Runs using finer fills, exchange rates or calculation bars request those data for new bars
 /// and stay stale until answered through [`Self::set_history`], [`Self::set_history_with_rates`]
 /// or [`Self::set_history_with_calculation`]. Only the reply's finer bars, rates and calculation
-/// bars are used. Optimisation results do not continue. Form edits, a scope
-/// change, Run and [`Self::set_report`] end continuation; optimisation ranges and requests leave
-/// it running. Continued reports keep the report tab, comparison toggle and selected entry when
-/// it remains, as [`Self::selected_trade`] reports.
+/// bars are used. [`BarDetail::High`] chooses the finer interval from the chart interval at each
+/// Run and accepts finer history that starts late or is missing. Optimisation results do not
+/// continue. Form edits, a scope change, Run and [`Self::set_report`] end continuation;
+/// optimisation ranges and requests leave it running. Continued reports keep the report tab,
+/// comparison toggle and selected entry when it remains, as [`Self::selected_trade`] reports.
 ///
 /// An optimisation skips combinations the strategy refuses as a whole, and runs that lack exchange
 /// rates, and shows how many, with the reason. Pass the chart instrument's currency to
@@ -285,6 +342,7 @@ pub struct StrategyTester {
     end: String,
     lower: bool,
     lower_timeframe: Timeframe,
+    bar_detail: BarDetail,
     tab: Tab,
     report: StrategyReportPanel,
     stale: bool,
@@ -323,6 +381,7 @@ impl std::fmt::Debug for StrategyTester {
             .field("end", &self.end)
             .field("lower", &self.lower)
             .field("lower_timeframe", &self.lower_timeframe)
+            .field("bar_detail", &self.bar_detail)
             .field("tab", &self.tab)
             .field("report", &self.report)
             .field("stale", &self.stale)
@@ -382,6 +441,7 @@ impl StrategyTester {
             end: String::new(),
             lower: false,
             lower_timeframe: Timeframe::Sec1,
+            bar_detail: BarDetail::Default,
             tab: Tab::Report,
             report: StrategyReportPanel::default(),
             stale: true,
@@ -486,6 +546,33 @@ impl StrategyTester {
         Ok(())
     }
 
+    /// Bar detail of the next run, [`BarDetail::Default`] initially.
+    pub fn bar_detail(&self) -> BarDetail {
+        self.bar_detail
+    }
+
+    /// Choose the bar detail, as a host restoring saved settings does. A change is one
+    /// settings step, which [`Self::undo_settings`] reverts, and makes the report stale.
+    ///
+    /// ```
+    /// use egui_charts::ui::strategy_report::{BarDetail, StrategyTester};
+    ///
+    /// let saved = serde_json::to_string(&BarDetail::High)?;
+    /// assert_eq!(saved, r#""High""#);
+    /// let mut tester = StrategyTester::default();
+    /// tester.set_bar_detail(serde_json::from_str(&saved)?);
+    /// assert_eq!(tester.bar_detail(), BarDetail::High);
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    pub fn set_bar_detail(&mut self, detail: BarDetail) {
+        if self.bar_detail != detail {
+            self.undo_settings.push(self.settings_step());
+            self.redo_settings.clear();
+            self.bar_detail = detail;
+            self.changed();
+        }
+    }
+
     /// Set the currency of the chart instrument's prices, such as
     /// [`Instrument::currency`](crate::model::Instrument::currency). Runs report in it when
     /// the settings name no currency, and request exchange rates when they name another. A
@@ -507,8 +594,8 @@ impl StrategyTester {
         }
     }
 
-    /// Restore the previous account and execution settings, with the Lower-interval fills
-    /// choice and Fill interval, retaining the report as stale.
+    /// Restore the previous account and execution settings, with the bar detail, the
+    /// Lower-interval fills choice and Fill interval, retaining the report as stale.
     pub fn undo_settings(&mut self) -> bool {
         let Some(step) = self.undo_settings.pop() else {
             return false;
@@ -533,6 +620,7 @@ impl StrategyTester {
             settings: self.settings.clone(),
             lower: self.lower,
             lower_timeframe: self.lower_timeframe,
+            bar_detail: self.bar_detail,
         }
     }
 
@@ -542,6 +630,7 @@ impl StrategyTester {
             settings: std::mem::replace(&mut self.settings, step.settings),
             lower: std::mem::replace(&mut self.lower, step.lower),
             lower_timeframe: std::mem::replace(&mut self.lower_timeframe, step.lower_timeframe),
+            bar_detail: std::mem::replace(&mut self.bar_detail, step.bar_detail),
         };
         self.end = self
             .settings
@@ -586,7 +675,8 @@ impl StrategyTester {
     }
 
     /// Supply both histories for the exact pending request. A superseded reply is rejected.
-    /// Empty finer history is refused rather than silently using chart-bar fills.
+    /// Empty finer history is refused rather than silently using chart-bar fills, except for
+    /// [`BarDetail::High`] requests, which fill chart bars without finer bars on their own path.
     /// A request naming exchange rates then reports them unavailable. A continuation uses only
     /// `lower` from the reply and the chart bars received by [`Self::show`]. A request naming a
     /// calculation interval needs [`Self::set_history_with_calculation`].
@@ -633,7 +723,7 @@ impl StrategyTester {
             .is_some_and(|(pending, ..)| pending == request)
         {
             if bars.is_empty()
-                || (request.lower_timeframe.is_some() && lower.is_empty())
+                || (request.requires_lower() && lower.is_empty())
                 || (request.calculation_timeframe.is_some() && calculation.is_empty())
             {
                 return Err("Requested history is empty");
@@ -671,7 +761,7 @@ impl StrategyTester {
             return Err("History request is no longer current");
         }
         if bars.is_empty()
-            || (request.lower_timeframe.is_some() && lower.is_empty())
+            || (request.requires_lower() && lower.is_empty())
             || (request.calculation_timeframe.is_some() && calculation.is_empty())
         {
             return Err("Requested history is empty");
@@ -683,7 +773,7 @@ impl StrategyTester {
         if request.calculation_timeframe.is_some() {
             engine.calculation_bars = calculation;
         }
-        self.start_job(engine, bars, lower, optimise, Some(request.lower_timeframe))
+        self.start_job(engine, bars, lower, optimise, Some(request))
     }
 
     /// Show the host's failure for the exact pending request. Returns false for a late failure.
@@ -769,7 +859,7 @@ impl StrategyTester {
         bars: Vec<Bar>,
         lower: Vec<Bar>,
         optimise: bool,
-        request: Option<Option<Timeframe>>,
+        request: Option<&StrategyHistoryRequest>,
     ) -> Result<(), &'static str> {
         let timeframe = engine.timeframe;
         super::properties::validate(&self.settings)?;
@@ -785,7 +875,8 @@ impl StrategyTester {
                 bars: Vec::new(),
                 chart: Vec::new(),
                 lower: Vec::new(),
-                lower_timeframe: request.flatten(),
+                lower_timeframe: request.and_then(|request| request.lower_timeframe),
+                bar_detail: request.map_or(BarDetail::Default, |request| request.bar_detail),
             });
             self.total = 1;
             self.completed = Rc::new(Cell::new(0));
@@ -876,6 +967,13 @@ impl StrategyTester {
         {
             return Err("Choose a fill interval shorter than the chart interval");
         }
+        let lower = if self.lower {
+            Some(self.lower_timeframe)
+        } else if self.bar_detail == BarDetail::High {
+            high_detail(timeframe)
+        } else {
+            None
+        };
         super::properties::validate(&self.settings)?;
         self.check_run(timeframe, optimise)?;
         if optimise {
@@ -893,7 +991,7 @@ impl StrategyTester {
         };
         let exchange_rate = self.engine(symbol, timeframe).exchange_rate_request();
         if self.settings.start_time.is_some()
-            || self.lower
+            || lower.is_some()
             || exchange_rate.is_some()
             || calculation.is_some()
         {
@@ -907,7 +1005,12 @@ impl StrategyTester {
                     .ok_or("Supply a start date")?,
             );
             request.end = self.settings.end_time;
-            request.lower_timeframe = self.lower.then_some(self.lower_timeframe);
+            request.lower_timeframe = lower;
+            request.bar_detail = if self.lower {
+                BarDetail::Default
+            } else {
+                self.bar_detail
+            };
             request.calculation_timeframe = calculation;
             request.exchange_rate = exchange_rate;
             self.pending = Some((request.clone(), optimise));
@@ -1094,6 +1197,7 @@ impl StrategyTester {
                                 &mut self.end,
                                 &mut self.lower,
                                 &mut self.lower_timeframe,
+                                &mut self.bar_detail,
                             );
                             if changed {
                                 edited = true;
@@ -1323,6 +1427,7 @@ impl StrategyTester {
             );
             request.end = self.settings.end_time;
             request.lower_timeframe = follow.lower_timeframe;
+            request.bar_detail = follow.bar_detail;
             request.calculation_timeframe = calculation;
             request.exchange_rate = exchange_rate;
             self.stale = true;
@@ -1434,6 +1539,36 @@ fn strategy_order_size(strategy: &dyn Strategy) -> OrderSize {
             .is_ok()
         })
         .unwrap_or(default.order_size)
+}
+
+/// The finer interval [`BarDetail::High`] fills `chart` bars on, or `None` without one.
+fn high_detail(chart: Timeframe) -> Option<Timeframe> {
+    if chart.is_trade_based() {
+        return None;
+    }
+    let minutes = |count| Timeframe::Custom(NonZeroU64::new(count * 60).expect("nonzero"));
+    // From each chart interval in seconds, the finer interval used up to the next row.
+    let rows = [
+        (1, Timeframe::Sec1),
+        (30, Timeframe::Sec5),
+        (60, Timeframe::Sec10),
+        (300, Timeframe::Sec30),
+        (600, Timeframe::Min1),
+        (900, minutes(2)),
+        (1_800, Timeframe::Min5),
+        (3_600, minutes(10)),
+        (14_400, Timeframe::Min30),
+        (86_400, Timeframe::Hour1),
+        (259_200, Timeframe::Hour4),
+        (604_800, Timeframe::Day1),
+    ];
+    let chart_ms = chart.duration_ms();
+    rows.into_iter()
+        .rev()
+        .skip_while(|&(from, _)| from * 1000 > chart_ms)
+        .map(|(_, finer)| finer)
+        .find(|finer| chart_ms % finer.duration_ms() == 0)
+        .filter(|finer| finer.duration_ms() < chart_ms)
 }
 
 #[cfg(test)]
