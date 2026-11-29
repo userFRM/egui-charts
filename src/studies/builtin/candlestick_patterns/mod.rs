@@ -88,8 +88,11 @@
 //! at 90% transparency. A live bar that stops completing a pattern removes its tint. The marks
 //! carry only that pattern's abbreviation and hover text. A neutral pattern keeps
 //! its own line even when a bearish pattern completes on the same bar. A pattern whose rule
-//! reads the trend offers the trend rule as its only input, SMA50 by default; the twelve
-//! without a trend condition, such as Doji or Kicking, offer none.
+//! reads the trend offers the trend rule, SMA50 by default; the twelve without a trend
+//! condition, such as Doji or Kicking, do not. A pattern of two or more candles also offers
+//! Consecutive candles only, off by default: when on, a formation must lie on consecutive source
+//! bars, so a bar without finite open, high, low and close inside it prevents the mark, label,
+//! alert and Background; when off, such a bar is skipped as in every other study.
 //!
 //! Each single study declares "New pattern detected" as an alert condition. The combined study
 //! declares one per pattern in the toggle order; disabled patterns and excluded sides read false.
@@ -211,10 +214,14 @@ fn usable(bar: &Bar) -> bool {
 ///
 /// The factory also lists each pattern under its label, such as "Engulfing - Bearish". That
 /// study marks only its pattern, tints its candles, and offers the trend rule, SMA50 by
-/// default, only when the pattern's rule reads the trend.
+/// default, only when the pattern's rule reads the trend. A study of two or more candles can
+/// also require them on consecutive source bars, off by default.
 #[derive(Clone, Debug)]
 pub struct CandlestickPatterns {
     trend: PatternTrend,
+    /// For a single study of two or more candles, whether its formation must lie on consecutive
+    /// source bars, so that a bar without finite prices inside it prevents the pattern.
+    consecutive: bool,
     pattern_type: PatternType,
     /// A single study's toggle index, or `None` for the combined study.
     only: Option<usize>,
@@ -248,6 +255,7 @@ impl CandlestickPatterns {
     pub fn new(trend: PatternTrend) -> Self {
         Self {
             trend,
+            consecutive: false,
             pattern_type: PatternType::Both,
             only: None,
             patterns: [true; PATTERNS.len()],
@@ -384,6 +392,17 @@ impl Indicator for CandlestickPatterns {
             .then(|| self.trend_input())
             .into_iter()
             .collect();
+        if self.only.is_some_and(|k| PATTERNS[k].bars > 1) {
+            inputs.push(
+                StudyInput::new(
+                    "consecutive_candles",
+                    "Consecutive candles only",
+                    InputValue::Toggle(self.consecutive),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(false)),
+            );
+        }
         // The single study always marks its pattern, whatever its side.
         if self.only.is_none() {
             inputs.push(
@@ -431,6 +450,7 @@ impl Indicator for CandlestickPatterns {
         match (id, value) {
             ("trend", InputValue::Choice(k)) => self.trend = TRENDS[k],
             ("pattern_type", InputValue::Choice(k)) => self.pattern_type = TYPES[k],
+            ("consecutive_candles", InputValue::Toggle(on)) => self.consecutive = on,
             (_, InputValue::Toggle(on)) => {
                 let k = id
                     .strip_prefix("patterns [")
@@ -618,6 +638,10 @@ impl Indicator for CandlestickPatterns {
                     if self.patterns[bit]
                         && self.pattern_type.marks(pattern.side)
                         && candles.len() >= pattern.bars
+                        // A formation over a skipped source bar is not consecutive.
+                        && (!self.consecutive
+                            || state.sources[state.sources.len() - pattern.bars] + pattern.bars - 1
+                                == at)
                         && (pattern.found)(&candles[candles.len() - pattern.bars..])
                     {
                         bits |= 1 << bit;
@@ -1312,8 +1336,9 @@ mod tests {
         }
     }
 
-    /// Each pattern's own study offers the trend rule only when its rule reads the trend, and
-    /// draws its side's marks and an independently editable Background plot.
+    /// Each pattern's own study offers the trend rule only when its rule reads the trend and
+    /// Consecutive candles only when it has two or more candles, and draws its side's marks and
+    /// an independently editable Background plot.
     #[test]
     fn single_studies_offer_only_the_settings_they_use() {
         use crate::studies::{IndicatorFactory, PlotType};
@@ -1339,11 +1364,13 @@ mod tests {
             let label = pattern.label;
             let mut study = factory.create(label).unwrap();
             let ids: Vec<String> = study.inputs().into_iter().map(|input| input.id).collect();
-            let expected: &[&str] = if trendless.contains(&label) {
-                &[]
-            } else {
-                &["trend"]
-            };
+            let mut expected = Vec::new();
+            if !trendless.contains(&label) {
+                expected.push("trend");
+            }
+            if pattern.bars > 1 {
+                expected.push("consecutive_candles");
+            }
             assert_eq!(ids, expected, "{label}");
             let (side, color, shape) = if label.ends_with(" - Bullish") {
                 ("Bullish", palette::BLUE, PlotType::TriangleUp)
