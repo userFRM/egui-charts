@@ -101,7 +101,15 @@ fn tpo_bar_close(
             loop {
                 let open = clock.open_on_date(date)?;
                 let close = if clock.has_session() {
-                    sessions.bar_session_close(open, Timeframe::Day1, true)
+                    sessions
+                        .bar_session_close(open, Timeframe::Day1, true)
+                        .or_else(|| {
+                            // Continuous dates have no explicit window; closed dates keep searching.
+                            let start = clock.bar_start(open);
+                            (sessions.trading_date(start) == date)
+                                .then(|| sessions.session_close(start, true))
+                                .flatten()
+                        })
                 } else {
                     clock.bar_close(open)
                 };
