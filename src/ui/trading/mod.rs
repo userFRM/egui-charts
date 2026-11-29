@@ -274,17 +274,7 @@ impl Sent {
             );
         }
         let levels = request.take_profit_levels.len();
-        if levels > kept.map_or(0, |old| old.take_profit_levels.len()) {
-            if !capabilities.brackets || !capabilities.take_profit_levels {
-                return Some("the account no longer accepts several take profits");
-            }
-            if capabilities
-                .max_take_profit_levels
-                .is_some_and(|max| levels > max)
-            {
-                return Some("the order has more take-profit levels than the account accepts");
-            }
-        }
+        let adds_levels = levels > kept.map_or(0, |old| old.take_profit_levels.len());
         let adds_level_stop =
             (request.take_profit_levels.iter().enumerate()).any(|(index, level)| {
                 level.stop_loss.is_some()
@@ -292,6 +282,18 @@ impl Sent {
                         .and_then(|old| old.take_profit_levels.get(index))
                         .is_none_or(|old| old.stop_loss.is_none())
             });
+        if (adds_levels || adds_level_stop)
+            && (!capabilities.brackets || !capabilities.take_profit_levels)
+        {
+            return Some("the account no longer accepts several take profits");
+        }
+        if adds_levels
+            && capabilities
+                .max_take_profit_levels
+                .is_some_and(|max| levels > max)
+        {
+            return Some("the order has more take-profit levels than the account accepts");
+        }
         if adds_level_stop && !capabilities.take_profit_level_stops {
             return Some("the account no longer accepts a stop loss for each take-profit level");
         }

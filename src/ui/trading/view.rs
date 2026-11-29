@@ -3072,6 +3072,7 @@ mod tests {
             TakeProfitLevel::new(105.0, 0.5),
             TakeProfitLevel::new(107.0, 0.5),
         ];
+        let unprotected_levels = levels.clone();
         levels.take_profit_levels[1].stop_loss = Some(96.0);
         let with = |request: &OrderRequest, change: fn(&mut OrderRequest)| {
             let mut request = request.clone();
@@ -3089,7 +3090,7 @@ mod tests {
             fn(&mut Capabilities),
             Option<&'static str>,
         );
-        let rows: [Row; 11] = [
+        let rows: [Row; 13] = [
             (
                 bare.clone(),
                 with(&bare, |r| r.stop_loss = Some(95.0)),
@@ -3128,6 +3129,18 @@ mod tests {
                 Some(level_stops),
             ),
             (
+                unprotected_levels.clone(),
+                levels.clone(),
+                |c| c.brackets = false,
+                Some(several),
+            ),
+            (
+                unprotected_levels.clone(),
+                levels.clone(),
+                |c| c.take_profit_levels = false,
+                Some(several),
+            ),
+            (
                 bare.clone(),
                 levels.clone(),
                 |c| c.max_take_profit_levels = Some(1),
@@ -3149,6 +3162,7 @@ mod tests {
                 levels.clone(),
                 with(&levels, |r| r.take_profit_levels[1].stop_loss = Some(97.0)),
                 |c| {
+                    c.brackets = false;
                     c.take_profit_levels = false;
                     c.take_profit_level_stops = false;
                     c.max_take_profit_levels = Some(1);
