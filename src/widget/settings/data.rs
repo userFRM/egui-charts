@@ -284,6 +284,26 @@ impl Default for CrosshairVisibility {
     }
 }
 
+/// How the main series merges bars too dense to draw apart, as set in the Canvas tab.
+/// This represents [`ChartConfig::conflation_threshold`](crate::config::ChartConfig::conflation_threshold).
+///
+/// ```
+/// use egui_charts::widget::settings::{ChartSettingsState, Conflation};
+///
+/// let mut settings = ChartSettingsState::default();
+/// settings.conflation = Some(Conflation::Off);
+/// settings.conflation = Some(Conflation::Threshold(2.0));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum Conflation {
+    /// Draw every bar separately, with no threshold.
+    Off,
+    /// Merge bars closer than this many physical pixels. Non-finite and non-positive values
+    /// merge as a one-pixel threshold does.
+    Threshold(f32),
+}
+
 /// Canvas tab: Watermark settings
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WatermarkSettings {
@@ -915,6 +935,9 @@ pub struct ChartSettingsState {
     /// saved without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crosshair_lines: Option<CrosshairVisibility>,
+    /// Data conflation; absent in older settings, which keep the chart's threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflation: Option<Conflation>,
     /// Watermark appearance.
     pub watermark: WatermarkSettings,
     /// Axis appearance.
@@ -1001,6 +1024,7 @@ impl Default for ChartSettingsState {
             pane_separator_color: None,
             crosshair: CrosshairSettings::default(),
             crosshair_lines: None,
+            conflation: None,
             watermark: WatermarkSettings::default(),
             scales_appearance: ScalesAppearanceSettings::default(),
             btns: ButtonsSettings::default(),

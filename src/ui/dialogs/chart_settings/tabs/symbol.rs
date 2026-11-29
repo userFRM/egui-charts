@@ -654,7 +654,9 @@ mod tests {
             },
             |ui| {
                 chart.show(ui);
-                if let SettingsAction::Apply(settings) = dialog.show(ui.ctx(), theme) {
+                if let SettingsAction::Apply(settings) =
+                    dialog.show_preview_for_chart(ui.ctx(), theme, chart)
+                {
                     chart.begin_user_action();
                     settings.apply_to_chart(chart).unwrap();
                     chart.end_user_action();
@@ -713,14 +715,20 @@ mod tests {
         }
     }
 
-    /// Accepting a session choice reloads its history and undoes in one step; continuously
-    /// traded instruments have no Session row.
+    /// Checkpointing a settled session preview preserves its live data and subscriptions.
+    /// Accepting and undoing still reload the selected hours; continuous instruments have no row.
     #[test]
     fn session_row_applies_reloads_and_undoes_the_hours() {
-        use crate::model::{Instrument, Session, SessionWindow, Timeframe};
+        use crate::data::DepthHistory;
+        use crate::model::{
+            Instrument, OrderBook, OrderBookLevel, Session, SessionWindow, Tick, Timeframe,
+        };
+        use crate::widget::SeriesId;
         struct Hours {
             overnight_windows: bool,
             requests: std::sync::Mutex<Vec<(bool, bool)>>,
+            subscriptions: std::sync::Mutex<Vec<&'static str>>,
+            sink: std::sync::Mutex<Option<crate::data::Sink>>,
         }
         impl crate::data::Datafeed for Hours {
             fn resolve(&self, symbol: &str, reply: crate::data::Reply<Instrument>) {
@@ -734,7 +742,9 @@ mod tests {
                         at(4),
                     )]);
                 }
-                reply.send(Ok(Instrument::new(symbol).with_session(session)));
+                reply.send(Ok(Instrument::new(symbol)
+                    .with_session(session)
+                    .with_tick_size(1.0)));
             }
             fn history(
                 &self,
@@ -757,15 +767,25 @@ mod tests {
                     true,
                 )));
             }
-            fn subscribe(&self, _: crate::data::Subscription) {}
+            fn subscribe(&self, subscription: crate::data::Subscription) {
+                self.subscriptions.lock().unwrap().push("subscribe");
+                *self.sink.lock().unwrap() = Some(subscription.sink);
+            }
+            fn unsubscribe(&self, _: crate::data::SubscriptionId) {
+                self.subscriptions.lock().unwrap().push("unsubscribe");
+            }
         }
-        for (overnight_windows, label, expected) in [
-            (false, "Extended trading hours", (true, false)),
-            (true, "Overnight trading hours", (true, true)),
+        for (overnight_windows, label, expected, accept) in [
+            (false, "Extended trading hours", (true, false), false),
+            (false, "Extended trading hours", (true, false), true),
+            (true, "Overnight trading hours", (true, true), false),
+            (true, "Overnight trading hours", (true, true), true),
         ] {
             let feed = std::sync::Arc::new(Hours {
                 overnight_windows,
                 requests: Default::default(),
+                subscriptions: Default::default(),
+                sink: Default::default(),
             });
             let mut chart = crate::ChartBuilder::new()
                 .with_feed(feed.clone())
@@ -797,11 +817,93 @@ mod tests {
                 "Regular trading hours",
             );
             click(&ctx, &mut chart, &mut dialog, &theme, label);
-            click(&ctx, &mut chart, &mut dialog, &theme, "Ok");
+            for _ in 0..4 {
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            }
+            assert_eq!(feed.requests.lock().unwrap().last(), Some(&expected));
+            let at = "2026-11-23T10:00:00Z".parse().unwrap();
+            let tick = Tick::new(at, 106.0, 7.0, None);
+            chart.set_depth_history(Some(DepthHistory::new(Default::default()).unwrap()));
+            let sink = feed.sink.lock().unwrap().clone().unwrap();
+            sink.set_server_time(at);
+            sink.push_tick(tick.clone());
+            sink.push_depth_snapshot(
+                1,
+                OrderBook {
+                    ts: at,
+                    symbol: "A".into(),
+                    bids: vec![OrderBookLevel {
+                        price: 100.0,
+                        size: 7.0,
+                        order_cnt: None,
+                    }],
+                    asks: vec![],
+                },
+            );
+            sink.advance_time(at + chrono::TimeDelta::seconds(2));
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            let bars = chart.bars(SeriesId::MAIN).to_vec();
+            let trades: Vec<_> = chart.trades(SeriesId::MAIN).cloned().collect();
+            assert_eq!(trades, [tick]);
+            let columns = |chart: &Chart| {
+                chart
+                    .depth_history(SeriesId::MAIN)
+                    .unwrap()
+                    .columns()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let depth = columns(&chart);
+            assert!(!depth.is_empty());
+            let requests = feed.requests.lock().unwrap().clone();
+            let subscriptions = feed.subscriptions.lock().unwrap().clone();
+            let edits = chart.edit_count();
+            for _ in 0..3 {
+                let resume = dialog.suspend_preview_for_chart(&mut chart);
+                let saved = ChartSettingsState::from_chart(&chart);
+                assert_eq!(
+                    (saved.extended_hours, saved.overnight_hours),
+                    (Some(false), Some(false))
+                );
+                let saved = chart.snapshot().unwrap();
+                assert!(!saved.extended_hours && !saved.overnight_hours);
+                resume(&mut chart);
+                for _ in 0..3 {
+                    frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                }
+                assert_eq!(
+                    *feed.requests.lock().unwrap(),
+                    requests,
+                    "checkpoint history"
+                );
+                assert_eq!(
+                    *feed.subscriptions.lock().unwrap(),
+                    subscriptions,
+                    "checkpoint subscriptions"
+                );
+                assert_eq!(chart.bars(SeriesId::MAIN), bars);
+                assert_eq!(
+                    chart.trades(SeriesId::MAIN).cloned().collect::<Vec<_>>(),
+                    trades
+                );
+                assert_eq!(columns(&chart), depth);
+                assert_eq!((chart.extended_hours(), chart.overnight_hours()), expected);
+                assert_eq!(chart.edit_count(), edits);
+                assert!(!chart.can_undo());
+            }
+            click(
+                &ctx,
+                &mut chart,
+                &mut dialog,
+                &theme,
+                if accept { "Ok" } else { "Cancel" },
+            );
+            let expected = if accept { expected } else { (false, false) };
             assert_eq!((chart.extended_hours(), chart.overnight_hours()), expected);
             frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
             assert_eq!(feed.requests.lock().unwrap().last(), Some(&expected));
-            assert!(chart.undo());
+            assert!(feed.requests.lock().unwrap().len() > requests.len());
+            assert_eq!(chart.undo(), accept);
             frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
             assert_eq!(
                 (chart.extended_hours(), chart.overnight_hours()),
@@ -831,13 +933,266 @@ mod tests {
         }
     }
 
-    /// Real pointer edits reach the painter only after acceptance; Cancel keeps the original
-    /// component and scale settings in both themes. Templates saved before Ok retain each
-    /// chart type's independent previous-close rule.
+    fn dismiss_preview(
+        ctx: &Context,
+        chart: &mut Chart,
+        dialog: &mut SettingsDialog,
+        theme: &Theme,
+        dismissal: &str,
+    ) {
+        for _ in 0..2 {
+            frame(ctx, chart, dialog, theme, vec![], &[]);
+        }
+        match dismissal {
+            "Cancel" | "Ok" => click(ctx, chart, dialog, theme, dismissal),
+            "Escape" => {
+                ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1440.0, 900.0),
+                        )),
+                        events: vec![Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Default::default(),
+                        }],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        dialog.show_preview_for_chart(ui.ctx(), theme, chart);
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            "Close" => {
+                dialog.close();
+                frame(ctx, chart, dialog, theme, vec![], &[]);
+            }
+            "Decline copy" => {
+                let opened = dialog.opened.clone();
+                let staged = dialog.settings.clone();
+                dialog.offer_apply_to_all(true);
+                for _ in 0..2 {
+                    frame(ctx, chart, dialog, theme, vec![], &[]);
+                }
+                click(ctx, chart, dialog, theme, "Apply to all");
+                assert!(!dialog.is_open);
+                // Declining the host's copy prompt resumes the pending dialog.
+                dialog.is_open = true;
+                assert_eq!(dialog.opened, opened);
+                dialog.settings = staged;
+                for _ in 0..3 {
+                    frame(ctx, chart, dialog, theme, vec![], &[]);
+                }
+                click(ctx, chart, dialog, theme, "Cancel");
+            }
+            _ => unreachable!(),
+        }
+        assert!(!dialog.is_open, "dismissal: {dismissal}");
+    }
+
+    /// Replacing or dismissing a scale preview keeps the preceding box zoom; accepting it still
+    /// clears zoom history when the scale mode changes.
+    #[test]
+    fn settings_previews_keep_box_zoom_history_until_acceptance() {
+        use crate::scales::PriceScaleMode;
+
+        for mode in [
+            PriceScaleMode::Normal,
+            PriceScaleMode::Logarithmic,
+            PriceScaleMode::Percentage,
+            PriceScaleMode::IndexedTo100,
+        ] {
+            for dismissal in ["Cancel", "Escape", "Close", "Decline copy", "Ok"] {
+                let ctx = Context::default();
+                let theme = Theme::dark();
+                let mut chart = Chart::new(BarData::from_bars(vec![Bar::new(
+                    chrono::DateTime::UNIX_EPOCH,
+                    100.0,
+                    120.0,
+                    90.0,
+                    110.0,
+                    1.0,
+                )]));
+                chart.config_mut().show_volume = false;
+                let mut dialog = SettingsDialog::new();
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                let before = chart.visible_logical_range().unwrap();
+                let rect = chart.get_rendered_price_rect();
+                assert!(chart.execute_box_zoom(
+                    rect.center() - egui::vec2(50.0, 50.0),
+                    rect.center() + egui::vec2(50.0, 50.0),
+                    rect,
+                    rect.width(),
+                ));
+                dialog.open(ChartSettingsState::from_chart(&chart));
+                // First show another mode so returning to Normal also replaces a preview.
+                dialog.settings.scales_and_lines.log_scale = true;
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                let scales = &mut dialog.settings.scales_and_lines;
+                scales.log_scale = mode == PriceScaleMode::Logarithmic;
+                scales.percentage_scale = mode == PriceScaleMode::Percentage;
+                scales.indexed_to_100 = Some(mode == PriceScaleMode::IndexedTo100);
+                // Keep an edit when the scale returns to its opening mode.
+                dialog.settings.candle_colors.show_body = false;
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                assert_eq!(chart.state().price_scale().options().mode, mode);
+                dismiss_preview(&ctx, &mut chart, &mut dialog, &theme, dismissal);
+                let accepted = dismissal == "Ok";
+                assert_eq!(chart.can_undo(), accepted);
+                assert_eq!(
+                    chart.state().price_scale().options().mode,
+                    if accepted {
+                        mode
+                    } else {
+                        PriceScaleMode::Normal
+                    }
+                );
+                let keep_zoom = !accepted || mode == PriceScaleMode::Normal;
+                assert_eq!(chart.zoom_back(), keep_zoom, "{mode:?}, {dismissal}");
+                if keep_zoom {
+                    assert_eq!(chart.visible_logical_range().unwrap(), before);
+                }
+            }
+        }
+    }
+
+    /// Retention previews keep held resolution and sampling, including live columns received
+    /// while open. Only acceptance trims the history.
+    #[test]
+    fn settings_previews_keep_depth_history_until_acceptance() {
+        use crate::data::{
+            Datafeed, DepthColumn, DepthHistory, DepthHistoryConfig, HistoryPage, HistoryRequest,
+            Reply, Sink, Subscription,
+        };
+        use crate::model::{Instrument, OrderBook, OrderBookLevel};
+        use crate::widget::SeriesId;
+        use chrono::{DateTime, TimeDelta};
+
+        #[derive(Default)]
+        struct Feed(std::sync::Mutex<Option<Sink>>);
+        impl Datafeed for Feed {
+            fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
+                reply.send(Ok(Instrument::new(symbol).with_tick_size(1.0)));
+            }
+            fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::new(
+                    vec![Bar::new(
+                        DateTime::UNIX_EPOCH,
+                        100.0,
+                        120.0,
+                        90.0,
+                        110.0,
+                        1.0,
+                    )],
+                    true,
+                )));
+            }
+            fn subscribe(&self, subscription: Subscription) {
+                *self.0.lock().unwrap() = Some(subscription.sink);
+            }
+        }
+
+        for dismissal in ["Cancel", "Escape", "Close", "Decline copy", "Ok"] {
+            let ctx = Context::default();
+            let theme = Theme::dark();
+            let feed = std::sync::Arc::new(Feed::default());
+            let mut chart = crate::ChartBuilder::new()
+                .with_feed(feed.clone())
+                .with_symbol("A")
+                .build();
+            let mut dialog = SettingsDialog::new();
+            for _ in 0..3 {
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            }
+            let config = DepthHistoryConfig {
+                cadence: TimeDelta::seconds(2),
+                rows: 3,
+                ticks_per_row: 2,
+                columns: 80,
+                ..Default::default()
+            };
+            let mut history = DepthHistory::new(config.clone()).unwrap();
+            let before: Vec<_> = (0..10)
+                .map(|i| DepthColumn {
+                    time: DateTime::UNIX_EPOCH + TimeDelta::minutes(i * 15),
+                    span: config.cadence,
+                    bids: vec![(100, 1.0)],
+                    ..Default::default()
+                })
+                .collect();
+            history.merge_page(before.clone()).unwrap();
+            chart.set_depth_history(Some(history));
+            dialog.open(ChartSettingsState::from_chart(&chart));
+            dialog.settings.order_flow.heatmap_retention = Some(TimeDelta::minutes(15));
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            let at = DateTime::UNIX_EPOCH + TimeDelta::minutes(136);
+            let sink = feed.0.lock().unwrap().clone().unwrap();
+            sink.set_server_time(at);
+            sink.push_depth_snapshot(
+                1,
+                OrderBook {
+                    ts: at,
+                    symbol: "A".into(),
+                    bids: vec![OrderBookLevel {
+                        price: 100.0,
+                        size: 7.0,
+                        order_cnt: None,
+                    }],
+                    asks: vec![OrderBookLevel {
+                        price: 102.0,
+                        size: 9.0,
+                        order_cnt: None,
+                    }],
+                },
+            );
+            sink.advance_time(at + TimeDelta::seconds(4));
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            // Replacing the preview must preserve incoming samples too.
+            dialog.settings.candle_colors.show_body = false;
+            frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+            dismiss_preview(&ctx, &mut chart, &mut dialog, &theme, dismissal);
+            let history = chart.depth_history(SeriesId::MAIN).unwrap();
+            let columns: Vec<_> = history.columns().cloned().collect();
+            if dismissal == "Ok" {
+                assert_eq!(
+                    history.config(),
+                    &config.with_retention(Some(TimeDelta::minutes(15)))
+                );
+                assert!(
+                    columns
+                        .iter()
+                        .all(|c| c.time >= at - TimeDelta::minutes(15))
+                );
+            } else {
+                assert_eq!(history.config(), &config, "{dismissal}");
+                assert_eq!(
+                    &columns[..before.len().min(columns.len())],
+                    &before,
+                    "{dismissal}"
+                );
+                assert!(!chart.can_undo());
+            }
+            assert!(
+                columns
+                    .iter()
+                    .any(|c| c.time >= at && c.bids == [(50, 7.0)]),
+                "live columns survive {dismissal}: {columns:?}"
+            );
+        }
+    }
+
+    /// Real pointer edits preview on the chart; Cancel restores the original component and scale
+    /// settings without history, and Ok records one undo step in both themes. Templates saved
+    /// before Ok retain each chart type's independent previous-close rule.
     #[test]
     fn candle_dialogs_accept_and_cancel_component_and_scale_edits() {
         for theme in [Theme::light(), Theme::dark()] {
             for (kind, label) in [
+                (ChartType::Candles, "Body"),
                 (ChartType::Candles, "Color bars based on previous close"),
                 (ChartType::Heikin, "Body"),
                 (ChartType::Heikin, "Borders"),
@@ -888,7 +1243,45 @@ mod tests {
                     for _ in 0..3 {
                         frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
                     }
+                    let edits = chart.edit_count();
                     click(&ctx, &mut chart, &mut dialog, &theme, label);
+                    let mut edited = before.candle_colors.clone();
+                    match label {
+                        "Body" => edited.show_body = false,
+                        "Borders" => edited.show_border = false,
+                        "Wick" => edited.show_wick = false,
+                        "Color bars based on previous close" => {
+                            edited.color_by_previous_close = kind == ChartType::Candles;
+                        }
+                        "Use original prices on scale" => {}
+                        "Reset to defaults" => {
+                            edited = crate::widget::settings::CandleColorConfig {
+                                show_border: true,
+                                ..Default::default()
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    let components = |painted: &[Shape], plot: Rect, style: &crate::widget::settings::CandleColorConfig| {
+                        let body = painted.iter().any(|s| matches!(s, Shape::Rect(r)
+                            if plot.contains(r.rect.center()) && r.fill == style.body_up));
+                        let border = painted.iter().any(|s| matches!(s, Shape::Rect(r)
+                            if plot.contains(r.rect.center()) && r.stroke.color == style.border_up));
+                        let wick = painted.iter().any(|s| matches!(s, Shape::LineSegment { points, stroke }
+                            if plot.contains(points[0]) && points[0].x == points[1].x && stroke.color == style.wick_up));
+                        assert_eq!(body, style.show_body);
+                        assert_eq!(border, style.show_border && style.border_up != style.body_up);
+                        assert_eq!(wick, style.show_wick);
+                    };
+                    let painted = crate::widget::test_frames::shapes(&ctx, &mut chart, 0.5, vec![]);
+                    assert!(dialog.is_open);
+                    assert_eq!(ChartSettingsState::from_chart(&chart).candle_colors, edited);
+                    assert!(!chart.can_undo());
+                    assert_eq!(chart.edit_count(), edits);
+                    components(&painted, chart.get_rendered_price_rect(), &edited);
+                    if label == "Use original prices on scale" {
+                        assert!(chart.chart_type_params().styles.heikin.real_price_only);
+                    }
                     if label == "Color bars based on previous close" {
                         // Saving before Ok must carry the edit even when loaded on another type.
                         let saved = serde_json::to_string(dialog.settings()).unwrap();
@@ -933,25 +1326,11 @@ mod tests {
                     // Theme colours only apply once a frame has run, so compare the candle
                     // settings rather than the whole state.
                     let style = after.candle_colors.clone();
-                    let mut expected = before.candle_colors.clone();
-                    if accept {
-                        match label {
-                            "Body" => expected.show_body = false,
-                            "Borders" => expected.show_border = false,
-                            "Wick" => expected.show_wick = false,
-                            "Color bars based on previous close" => {
-                                expected.color_by_previous_close = kind == ChartType::Candles;
-                            }
-                            "Use original prices on scale" => {}
-                            "Reset to defaults" => {
-                                expected = crate::widget::settings::CandleColorConfig {
-                                    show_border: true,
-                                    ..Default::default()
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
+                    let expected = if accept {
+                        edited
+                    } else {
+                        before.candle_colors.clone()
+                    };
                     assert_eq!(style, expected);
                     let styles = &chart.chart_type_params().styles;
                     assert_eq!(
@@ -966,7 +1345,9 @@ mod tests {
                     );
                     assert_eq!(
                         styles.candles.color_by_previous_close,
-                        accept && kind == ChartType::Candles
+                        accept
+                            && kind == ChartType::Candles
+                            && label == "Color bars based on previous close"
                     );
                     assert_eq!(
                         chart.chart_type_params().styles.heikin.real_price_only,
@@ -978,31 +1359,26 @@ mod tests {
                     );
                     // Paint the accepted state after the modal has closed.
                     let painted = crate::widget::test_frames::shapes(&ctx, &mut chart, 1.0, vec![]);
-                    let plot = chart.get_rendered_price_rect();
-                    let body = painted.iter().any(|s| {
-                        matches!(s, Shape::Rect(r)
-                        if plot.contains(r.rect.center()) && r.fill == style.body_up)
-                    });
-                    assert_eq!(body, style.show_body);
-                    let border = painted.iter().any(|s| {
-                        matches!(s, Shape::Rect(r)
-                        if plot.contains(r.rect.center()) && r.stroke.color == style.border_up)
-                    });
-                    let wick = painted.iter().any(|s| matches!(s, Shape::LineSegment { points, stroke }
-                        if plot.contains(points[0]) && points[0].x == points[1].x && stroke.color == style.wick_up));
-                    // Only the defaults restored by the reset share the body's colour.
-                    assert_eq!(
-                        border,
-                        style.show_border && style.border_up != style.body_up
-                    );
-                    assert_eq!(wick, style.show_wick);
+                    components(&painted, chart.get_rendered_price_rect(), &style);
+                    if accept {
+                        assert!(chart.can_undo());
+                        assert!(chart.undo());
+                        assert_eq!(
+                            ChartSettingsState::from_chart(&chart).candle_colors,
+                            before.candle_colors
+                        );
+                        assert!(!chart.can_undo());
+                    } else {
+                        assert!(!chart.can_undo());
+                        assert_eq!(chart.edit_count(), edits);
+                    }
                 }
             }
         }
     }
 
-    /// Each switch of the HLC area hides its own line or fill through the dialog and the painter
-    /// after acceptance only, in both themes, while undo and saved charts keep every value apart.
+    /// Each HLC area switch hides its line or fill through the painter after Ok, and Cancel
+    /// restores it in both themes, while undo and saved charts keep every value apart.
     #[test]
     fn hlc_area_dialog_edits_reach_the_painter_and_keep_independent_saved_values() {
         use crate::model::{HlcAreaStyle, LinePlotStyle};
@@ -1249,8 +1625,8 @@ mod tests {
 
     /// Bars colour by their own open or the previous close, and columns reach the selected price
     /// in their own colours, comparing their close with the previous close or their own open,
-    /// through the painter after acceptance only, in both themes. Undo and saved charts keep these values
-    /// apart from the candle and line settings, and a layout saved before columns had colours
+    /// through the painter after Ok, with Cancel restoring them in both themes. Undo and saved
+    /// charts keep these apart from candle and line settings; a layout saved before columns had colours
     /// draws them in its candle body colours.
     #[test]
     fn bars_and_columns_dialog_edits_reach_the_painter_and_keep_independent_saved_values() {
