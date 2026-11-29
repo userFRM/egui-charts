@@ -2,7 +2,10 @@
 //!
 //! Floating toolbar for object customization.
 
-use crate::drawings::{ChartPoint, Drawing, DrawingToolType, LineMeasurements};
+use crate::drawings::{
+    ArrowStyle, ChartPoint, Drawing, DrawingManager, DrawingToolType, LineMeasurements,
+    StyleControls,
+};
 use crate::icons::icons;
 use crate::localization as l10n;
 use crate::model::LineStyle;
@@ -28,6 +31,10 @@ pub enum FloatingToolbarAction {
     ChangeWidth(f32),
     /// Change the stroke pattern.
     ChangeStyle(LineStyle),
+    /// Change the line start style.
+    ChangeLineStart(ArrowStyle),
+    /// Change the line end style.
+    ChangeLineEnd(ArrowStyle),
     /// An entry from the drawing context menu.
     DrawingMenu(DrawingContextMenuAction),
     /// Open settings dialog
@@ -76,6 +83,9 @@ pub struct FloatingSelectionToolbar {
     /// Shared line style, mixed when the inner value is `None`; hidden when the followed tool
     /// draws no style
     line_style: Option<Option<LineStyle>>,
+    /// Shared line start and end styles, each mixed when `None`; hidden when the followed
+    /// drawing draws no line ends
+    line_ends: Option<(Option<ArrowStyle>, Option<ArrowStyle>)>,
     /// Symbol and id of the drawing the toolbar follows
     selected: Option<(String, usize)>,
     /// What the toolbar last stayed clear of the drawing's label or readout card for: the
@@ -117,6 +127,7 @@ impl FloatingSelectionToolbar {
             pickers: Vec::new(),
             width: None,
             line_style: None,
+            line_ends: None,
             selected: None,
             placed_for: None,
             colour_drag: false,
@@ -170,7 +181,7 @@ impl FloatingSelectionToolbar {
         self.is_locked = locked;
     }
 
-    /// Set whether the user can edit the object; off disables its colour, width and style
+    /// Set whether the user can edit the object; off disables its colour, width, style and line end
     /// controls, Reverse position, Lock and Delete, as the drawing menu does.
     pub fn set_user_edit_enabled(&mut self, enabled: bool) {
         self.user_edit_enabled = enabled;
@@ -189,9 +200,11 @@ impl FloatingSelectionToolbar {
     }
 
     /// Follow the selected drawing, applying quick style edits as undoable chart actions. Colour,
-    /// fill, width and style edits reach every selected drawing that is unlocked, accepts user edits
-    /// and draws the property, in one undo step; a palette colour keeps each drawing's opacity.
-    /// Width and style read Mixed while the selected drawings differ.
+    /// fill, width, style and line start and end edits reach every selected drawing that is unlocked,
+    /// accepts user edits and draws the property, and whose registered tool offers it in its
+    /// [`StyleControls`](crate::drawings::StyleControls), in one undo step; a palette colour keeps
+    /// each drawing's opacity.
+    /// Width, style and line ends read Mixed while the selected drawings differ.
     /// It offers Add alert when the drawing has an alert level on a chart with a symbol, as the
     /// drawing context menu does, unless [`Control::Alerts`] is hidden through
     /// [`Self::set_control_visible`].
@@ -271,10 +284,12 @@ impl FloatingSelectionToolbar {
         let unprotected = drawing.user_edit_enabled && !chart.drawings().is_locked();
         self.set_user_edit_enabled(unprotected);
         let editable = chart.drawings().accepts_user_edits(drawing);
+        let controls = style_controls(chart.drawings(), drawing);
         self.set_object_visible(drawing.visible);
         // Without a colour slot, the fill is the first slot.
-        let fill_slot = usize::from(drawing.supports_color());
-        self.set_colors(if drawing.supports_color() {
+        let colour = drawing.supports_color() && controls.color;
+        let fill_slot = usize::from(colour);
+        self.set_colors(if colour {
             vec![ColorSlot {
                 // A flag mark and a pin paint their marker in it. Text always paints its text in
                 // the slot's colour; a note or callout does until its text has its own colour.
@@ -297,21 +312,33 @@ impl FloatingSelectionToolbar {
         } else {
             Vec::new()
         });
-        if drawing.tool_type.supports_fill() {
+        if drawing.tool_type.supports_fill() && controls.fill {
             self.color_slots.push(ColorSlot {
                 label: "Fill color",
                 color: drawing.fill_color32().unwrap_or(Color32::TRANSPARENT),
             });
         }
-        self.width = drawing.tool_type.supports_line_width().then(|| {
-            shared(chart, DrawingToolType::supports_line_width, |d| {
-                d.stroke_width
-            })
+        self.width = (drawing.tool_type.supports_line_width() && controls.line_width).then(|| {
+            shared(
+                chart,
+                |d, c| c.line_width && d.tool_type.supports_line_width(),
+                |d| d.stroke_width,
+            )
         });
-        self.line_style = drawing.tool_type.supports_line_style().then(|| {
-            shared(chart, DrawingToolType::supports_line_style, |d| {
-                d.line_style
-            })
+        self.line_style =
+            (drawing.tool_type.supports_line_style() && controls.line_style).then(|| {
+                shared(
+                    chart,
+                    |d, c| c.line_style && d.tool_type.supports_line_style(),
+                    |d| d.line_style,
+                )
+            });
+        let ends = |d: &Drawing, c: StyleControls| c.line_ends && d.tool_type.supports_line_ends();
+        self.line_ends = ends(drawing, controls).then(|| {
+            (
+                shared(chart, ends, |d| d.arrow_start_style),
+                shared(chart, ends, |d| d.arrow_end_style),
+            )
         });
         // Refresh context without reopening the menu or resetting its dismiss state.
         if !self.menu.is_open() {
@@ -321,15 +348,20 @@ impl FloatingSelectionToolbar {
         let multiple = chart.drawings().selected_ids().nth(1).is_some();
         let action = self.show_with_shortcuts(ui, chart.shortcuts(), multiple)?;
         // Only editable selected drawings whose property changes take its edit.
-        let targets = |chart: &Chart, changes: &dyn Fn(&Drawing) -> bool| -> Vec<usize> {
-            let drawings = chart.drawings();
-            drawings
-                .drawings
-                .iter()
-                .filter(|d| drawings.is_selected(d.id) && d.accepts_user_edits() && changes(d))
-                .map(|d| d.id)
-                .collect()
-        };
+        let targets =
+            |chart: &Chart, changes: &dyn Fn(&Drawing, StyleControls) -> bool| -> Vec<usize> {
+                let drawings = chart.drawings();
+                drawings
+                    .drawings
+                    .iter()
+                    .filter(|d| {
+                        drawings.is_selected(d.id)
+                            && d.accepts_user_edits()
+                            && changes(d, style_controls(drawings, d))
+                    })
+                    .map(|d| d.id)
+                    .collect()
+            };
         match action {
             FloatingToolbarAction::ChangeColor(slot, color) if editable => {
                 let fill = slot == fill_slot;
@@ -344,12 +376,13 @@ impl FloatingSelectionToolbar {
                     // A swatch keeps each drawing's opacity; custom opacity reaches them all.
                     [r, g, b, keep_opacity(picked, own, custom).a()]
                 };
-                let ids = targets(chart, &|d| {
+                let ids = targets(chart, &|d, c| {
                     let rgba = rgba(d);
                     if fill {
-                        d.tool_type.supports_fill() && d.fill_color != Some(rgba)
+                        c.fill && d.tool_type.supports_fill() && d.fill_color != Some(rgba)
                     } else {
-                        d.supports_color()
+                        c.color
+                            && d.supports_color()
                             && d.text_color_override().map_or(d.color != rgba, |text| {
                                 text != rgba || d.color[..3] != rgba[..3]
                             })
@@ -376,8 +409,8 @@ impl FloatingSelectionToolbar {
                 }
             }
             FloatingToolbarAction::ChangeWidth(width) if editable => {
-                let ids = targets(chart, &|d| {
-                    d.tool_type.supports_line_width() && d.stroke_width != width
+                let ids = targets(chart, &|d, c| {
+                    c.line_width && d.tool_type.supports_line_width() && d.stroke_width != width
                 });
                 chart.user_action(|chart| {
                     let _ = chart
@@ -386,13 +419,29 @@ impl FloatingSelectionToolbar {
                 });
             }
             FloatingToolbarAction::ChangeStyle(style) if editable => {
-                let ids = targets(chart, &|d| {
-                    d.tool_type.supports_line_style() && d.line_style != style
+                let ids = targets(chart, &|d, c| {
+                    c.line_style && d.tool_type.supports_line_style() && d.line_style != style
                 });
                 chart.user_action(|chart| {
                     let _ = chart
                         .drawings_mut()
                         .edit_drawings(&ids, |d| d.line_style = style);
+                });
+            }
+            FloatingToolbarAction::ChangeLineStart(style) if editable => {
+                let ids = targets(chart, &|d, c| ends(d, c) && d.arrow_start_style != style);
+                chart.user_action(|chart| {
+                    let _ = chart
+                        .drawings_mut()
+                        .edit_drawings(&ids, |d| d.arrow_start_style = style);
+                });
+            }
+            FloatingToolbarAction::ChangeLineEnd(style) if editable => {
+                let ids = targets(chart, &|d, c| ends(d, c) && d.arrow_end_style != style);
+                chart.user_action(|chart| {
+                    let _ = chart
+                        .drawings_mut()
+                        .edit_drawings(&ids, |d| d.arrow_end_style = style);
                 });
             }
             FloatingToolbarAction::OpenSettings => return Some(DrawingContextMenuAction::Edit),
@@ -493,11 +542,12 @@ impl FloatingSelectionToolbar {
                             if !self.color_slots.is_empty()
                                 || self.width.is_some()
                                 || self.line_style.is_some()
+                                || self.line_ends.is_some()
                             {
                                 ui.add_enabled_ui(
                                     !self.is_locked && self.user_edit_enabled,
                                     |ui| {
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             for (idx, slot) in
                                                 self.color_slots.iter_mut().enumerate()
                                             {
@@ -568,6 +618,32 @@ impl FloatingSelectionToolbar {
                                             {
                                                 action =
                                                     Some(FloatingToolbarAction::ChangeStyle(style));
+                                            }
+                                            if let Some((start, end)) = &mut self.line_ends {
+                                                if line_end_select(
+                                                    ui,
+                                                    "selection_line_start",
+                                                    "Line start",
+                                                    start,
+                                                ) && let Some(style) = *start
+                                                {
+                                                    action = Some(
+                                                        FloatingToolbarAction::ChangeLineStart(
+                                                            style,
+                                                        ),
+                                                    );
+                                                }
+                                                if line_end_select(
+                                                    ui,
+                                                    "selection_line_end",
+                                                    "Line end",
+                                                    end,
+                                                ) && let Some(style) = *end
+                                                {
+                                                    action = Some(
+                                                        FloatingToolbarAction::ChangeLineEnd(style),
+                                                    );
+                                                }
                                             }
                                         });
                                     },
@@ -712,25 +788,87 @@ impl FloatingSelectionToolbar {
     }
 }
 
+/// A dropdown named for hover and screen readers. Keep a host-set marker selectable beside
+/// Plain and Arrow, as the properties dialog does, and report only a changed selection.
+fn line_end_select(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    value: &mut Option<ArrowStyle>,
+) -> bool {
+    let mut choices = vec![ArrowStyle::None, ArrowStyle::Arrow];
+    if let Some(style) = *value
+        && !choices.contains(&style)
+    {
+        choices.push(style);
+    }
+    let name = l10n::text(ui.ctx(), label);
+    let shown = l10n::text(ui.ctx(), value.map_or("Mixed", line_end_name));
+    let mut changed = false;
+    let response = egui::ComboBox::from_id_salt(id_salt)
+        .icon(crate::ui_kit::buttons::combo_chevron)
+        .selected_text(shown.clone())
+        .width(72.0)
+        .show_ui(ui, |ui| {
+            for style in choices {
+                let text = l10n::text(ui.ctx(), line_end_name(style));
+                changed |= ui.selectable_value(value, Some(style), text).changed();
+            }
+        })
+        .response;
+    let enabled = ui.is_enabled();
+    // The value alone would give both plain ends the same accessible name.
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::accesskit::Role::ComboBox, enabled, &name);
+        info.current_text_value = Some(shown.clone());
+        info
+    });
+    response.on_hover_text(name);
+    changed
+}
+
+/// The properties dialog's name for a line end style.
+fn line_end_name(style: ArrowStyle) -> &'static str {
+    match style {
+        ArrowStyle::None => "Plain",
+        ArrowStyle::Arrow => "Arrow",
+        ArrowStyle::OpenArrow => "Open arrow",
+        ArrowStyle::Circle => "Circle",
+        ArrowStyle::Square => "Square",
+        ArrowStyle::Diamond => "Diamond",
+    }
+}
+
 /// The value of every selected drawing whose tool draws it, or `None` when they differ.
 fn shared<T: PartialEq>(
     chart: &Chart,
-    draws: fn(&DrawingToolType) -> bool,
+    draws: impl Fn(&Drawing, StyleControls) -> bool,
     value: impl Fn(&crate::drawings::Drawing) -> T,
 ) -> Option<T> {
     let drawings = chart.drawings();
     let mut values = drawings
         .drawings
         .iter()
-        .filter(|d| drawings.is_selected(d.id) && draws(&d.tool_type))
+        .filter(|d| drawings.is_selected(d.id) && draws(d, style_controls(drawings, d)))
         .map(value);
     let first = values.next()?;
     values.all(|v| v == first).then_some(first)
 }
 
+/// The registered tool's style controls, or all controls for built-in and unregistered tools,
+/// as the properties dialog reads them.
+fn style_controls(drawings: &DrawingManager, drawing: &Drawing) -> StyleControls {
+    drawing
+        .custom_tool
+        .as_deref()
+        .and_then(|id| drawings.registry.get(id))
+        .map_or_else(StyleControls::default, |tool| tool.style)
+}
+
 /// Where a toolbar of `size` at `position` goes so that it does not cover a drawing's label or
 /// readout `card`: where it is when clear of it, else above the card and `anchors`, below them,
-/// above or below the card alone, or beside it, preferring a place off the drawing's `line`.
+/// above or below the card alone, beside it or above or below the full line, preferring a place
+/// off the drawing's `line`.
 /// Unmoved when `bounds` has no such place.
 fn clear_of_card(
     position: Pos2,
@@ -749,6 +887,7 @@ fn clear_of_card(
     let drawing = anchors
         .iter()
         .fold(card, |rect, anchor| rect.union(Rect::from_pos(*anchor)));
+    let full_drawing = line.map_or(drawing, |(a, b)| drawing.union(Rect::from_two_pos(a, b)));
     let Pos2 { x, y } = within(position);
     let places = [
         Pos2::new(x, drawing.top() - gap - size.y),
@@ -757,6 +896,8 @@ fn clear_of_card(
         Pos2::new(x, card.bottom() + gap),
         Pos2::new(card.left() - gap - size.x, y),
         Pos2::new(card.right() + gap, y),
+        Pos2::new(x, full_drawing.top() - gap - size.y),
+        Pos2::new(x, full_drawing.bottom() + gap),
     ];
     let free =
         |&place: &Pos2| bounds.contains_rect(Rect::from_min_size(place, size)) && !covers(place);
@@ -920,8 +1061,17 @@ mod tests {
     #[test]
     fn colour_slot_names_what_the_colour_paints() {
         use crate::drawings::{Drawing, DrawingToolType as Tool};
-        let slots = |drawing: Drawing| {
+        let slots = |drawing: Drawing, style: Option<crate::drawings::StyleControls>| {
             let mut chart = Chart::new(crate::model::BarData::new());
+            if let Some(style) = style {
+                let mut tool = crate::drawings::registry::tests::midpoint();
+                tool.style = style;
+                chart
+                    .drawings_mut()
+                    .registry
+                    .register("midpoint", tool)
+                    .unwrap();
+            }
             chart.drawings_mut().drawings = vec![drawing];
             chart.drawings_mut().select(7);
             let mut toolbar = FloatingSelectionToolbar::new();
@@ -932,27 +1082,67 @@ mod tests {
                 .drop_without_applying_deltas();
             (
                 toolbar.color_slots.first().map(|slot| slot.label),
-                (toolbar.width.is_some(), toolbar.line_style.is_some()),
+                (
+                    toolbar.width.is_some(),
+                    toolbar.line_style.is_some(),
+                    toolbar.line_ends.is_some(),
+                ),
             )
         };
         let red = Some([242, 54, 69, 255]);
         for (tool, text_color, label, offers) in [
-            (Tool::TrendLine, None, Some("Line color"), (true, true)),
-            (Tool::TextLabel, None, Some("Text color"), (false, false)),
-            (Tool::TextLabel, red, Some("Text color"), (false, false)),
-            (Tool::AnchoredText, red, Some("Text color"), (false, false)),
-            (Tool::Note, None, Some("Line color"), (false, false)),
-            (Tool::Callout, None, Some("Line color"), (true, true)),
-            (Tool::AnchoredNote, None, Some("Color"), (false, false)),
-            (Tool::FlagNote, None, Some("Color"), (false, false)),
-            (Tool::FlagNote, red, Some("Color"), (false, false)),
-            (Tool::Table, None, Some("Line color"), (false, false)),
-            (Tool::ArrowMarkUp, None, Some("Line color"), (false, false)),
-            (Tool::ArrowMarker, None, Some("Line color"), (false, false)),
-            (Tool::Pitchfork, None, None, (true, false)),
-            (Tool::Tweet, None, Some("Fill color"), (false, true)),
-            (Tool::Sticker, None, None, (false, false)),
-            (Tool::GhostFeed, None, None, (false, false)),
+            (
+                Tool::TrendLine,
+                None,
+                Some("Line color"),
+                (true, true, true),
+            ),
+            (Tool::Curve, None, Some("Line color"), (true, true, true)),
+            (
+                Tool::TextLabel,
+                None,
+                Some("Text color"),
+                (false, false, false),
+            ),
+            (
+                Tool::TextLabel,
+                red,
+                Some("Text color"),
+                (false, false, false),
+            ),
+            (
+                Tool::AnchoredText,
+                red,
+                Some("Text color"),
+                (false, false, false),
+            ),
+            (Tool::Note, None, Some("Line color"), (false, false, false)),
+            (Tool::Callout, None, Some("Line color"), (true, true, false)),
+            (
+                Tool::AnchoredNote,
+                None,
+                Some("Color"),
+                (false, false, false),
+            ),
+            (Tool::FlagNote, None, Some("Color"), (false, false, false)),
+            (Tool::FlagNote, red, Some("Color"), (false, false, false)),
+            (Tool::Table, None, Some("Line color"), (false, false, false)),
+            (
+                Tool::ArrowMarkUp,
+                None,
+                Some("Line color"),
+                (false, false, false),
+            ),
+            (
+                Tool::ArrowMarker,
+                None,
+                Some("Line color"),
+                (false, false, false),
+            ),
+            (Tool::Pitchfork, None, None, (true, false, false)),
+            (Tool::Tweet, None, Some("Fill color"), (false, true, false)),
+            (Tool::Sticker, None, None, (false, false, false)),
+            (Tool::GhostFeed, None, None, (false, false, false)),
         ] {
             let mut drawing = Drawing::new(7, tool);
             if text_color.is_some() {
@@ -960,7 +1150,7 @@ mod tests {
             }
             drawing.completed = true;
             drawing.points = vec![Pos2::new(100.0, 100.0)];
-            let (slot, offered) = slots(drawing);
+            let (slot, offered) = slots(drawing, None);
             assert_eq!(slot, label, "{tool:?} {text_color:?}");
             assert_eq!(offered, offers, "{tool:?}");
         }
@@ -976,7 +1166,35 @@ mod tests {
             drawing.text = Some(glyph.into());
             drawing.completed = true;
             drawing.points = vec![Pos2::new(100.0, 100.0)];
-            assert_eq!(slots(drawing), (label, (false, false)), "{glyph}");
+            assert_eq!(
+                slots(drawing, None),
+                (label, (false, false, false)),
+                "{glyph}"
+            );
+        }
+        for (style, label, offers) in [
+            (
+                crate::drawings::StyleControls::default(),
+                Some("Line color"),
+                (true, true, true),
+            ),
+            (
+                crate::drawings::StyleControls {
+                    color: false,
+                    line_width: false,
+                    line_style: false,
+                    line_ends: false,
+                    fill: false,
+                },
+                None,
+                (false, false, false),
+            ),
+        ] {
+            let mut drawing = Drawing::custom("midpoint");
+            drawing.id = 7;
+            drawing.completed = true;
+            drawing.points = vec![Pos2::new(100.0, 100.0), Pos2::new(300.0, 200.0)];
+            assert_eq!(slots(drawing, Some(style)), (label, offers), "{style:?}");
         }
     }
 
@@ -1071,6 +1289,7 @@ mod tests {
         use crate::drawings::Drawing;
         use crate::ui_kit::color_picker::{MAIN_COLORS, tests::click};
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         ctx.global_style_mut(|style| style.animation_time = 0.0);
         let mut chart = Chart::new(crate::model::BarData::new());
         for id in 1..=3 {
@@ -1091,12 +1310,43 @@ mod tests {
             line.locked = id == 3;
             chart.drawings_mut().drawings.push(line);
         }
+        let mut tool = crate::drawings::registry::tests::midpoint();
+        tool.style = crate::drawings::StyleControls {
+            color: false,
+            line_width: false,
+            line_style: false,
+            line_ends: false,
+            fill: false,
+        };
+        chart
+            .drawings_mut()
+            .registry
+            .register("midpoint", tool)
+            .unwrap();
+        let mut custom = Drawing::custom("midpoint");
+        custom.id = 4;
+        custom.completed = true;
+        custom.points = vec![Pos2::new(100.0, 400.0), Pos2::new(300.0, 500.0)];
+        custom.chart_points = vec![ChartPoint::new(1.0, 105.0), ChartPoint::new(2.0, 106.0)];
+        custom.color = [8, 153, 129, 255];
+        custom.stroke_width = 3.0;
+        custom.line_style = LineStyle::Dotted;
+        custom.arrow_start_style = ArrowStyle::Circle;
+        custom.arrow_end_style = ArrowStyle::Circle;
+        chart.drawings_mut().drawings.push(custom);
         let styles = |chart: &Chart| {
             chart
                 .drawings()
                 .drawings
                 .iter()
-                .map(|d| (d.color, d.stroke_width, d.line_style))
+                .map(|d| {
+                    (
+                        d.color,
+                        d.stroke_width,
+                        d.line_style,
+                        (d.arrow_start_style, d.arrow_end_style),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let mut toolbar = FloatingSelectionToolbar::new();
@@ -1116,6 +1366,7 @@ mod tests {
             output
                 .shapes
                 .iter()
+                .rev()
                 .find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text() == label => {
                         Some(text.pos + text.galley.size() / 2.0)
@@ -1123,6 +1374,24 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("missing control: {label}"))
+        };
+        let end_control = |output: &egui::FullOutput, label: &str| {
+            let (_, node) = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::ComboBox && node.label() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing control: {label}"));
+            let rect = node.bounds().unwrap();
+            egui::pos2(
+                (rect.x0 + rect.x1) as f32 / 2.0,
+                (rect.y0 + rect.y1) as f32 / 2.0,
+            )
         };
         for property in [
             "colour",
@@ -1132,9 +1401,15 @@ mod tests {
             "unchanged width",
             "style",
             "unchanged style",
+            "line start",
+            "line end",
+            "unchanged line end",
         ] {
             let unchanged = property.starts_with("unchanged");
             for drawing in &mut chart.drawings_mut().drawings {
+                if drawing.custom_tool.is_some() {
+                    continue;
+                }
                 drawing.color = if drawing.id == 1 {
                     [242, 54, 69, 51]
                 } else {
@@ -1142,6 +1417,8 @@ mod tests {
                 };
                 drawing.stroke_width = 2.0;
                 drawing.line_style = LineStyle::Solid;
+                drawing.arrow_start_style = ArrowStyle::None;
+                drawing.arrow_end_style = ArrowStyle::None;
             }
             if property == "same colour" || property == "unchanged colour" {
                 chart.drawings_mut().drawings[0].color = [76, 175, 80, 51];
@@ -1154,13 +1431,16 @@ mod tests {
                 "unchanged style" => {
                     chart.drawings_mut().drawings[2].line_style = LineStyle::Dashed;
                 }
+                "unchanged line end" => {
+                    chart.drawings_mut().drawings[2].arrow_end_style = ArrowStyle::Arrow
+                }
                 _ => {}
             }
             chart.drawings().pending_sync.lock().unwrap().clear();
             let original = styles(&chart);
             assert!(!chart.can_undo(), "{property}: starts without undo");
             let could_redo = chart.can_redo();
-            chart.drawings_mut().select_drawings([1, 2, 3]);
+            chart.drawings_mut().select_drawings([1, 2, 3, 4]);
             for _ in 0..2 {
                 frame(&mut chart, &mut toolbar, vec![]).drop_without_applying_deltas();
             }
@@ -1185,6 +1465,7 @@ mod tests {
                 assert_eq!(chart.drawings().drawings[0].color, [76, 175, 80, 51]);
                 assert_eq!(chart.drawings().drawings[1].color, [76, 175, 80, 255]);
                 assert_eq!(chart.drawings().drawings[2].color, [41, 98, 255, 255]);
+                assert_eq!(chart.drawings().drawings[3].color, [8, 153, 129, 255]);
             } else {
                 let (current, chosen) = if property.ends_with("width") {
                     if unchanged {
@@ -1192,13 +1473,26 @@ mod tests {
                     } else {
                         ("2 px", "4 px")
                     }
+                } else if property.contains("line ") {
+                    (
+                        if property == "line start" {
+                            "Line start"
+                        } else {
+                            "Line end"
+                        },
+                        if unchanged { "Plain" } else { "Arrow" },
+                    )
                 } else if unchanged {
                     ("Mixed", "Solid")
                 } else {
                     ("Solid", "Dashed")
                 };
                 let output = frame(&mut chart, &mut toolbar, vec![]);
-                let pos = text_pos(&output, current);
+                let pos = if property.contains("line ") {
+                    end_control(&output, current)
+                } else {
+                    text_pos(&output, current)
+                };
                 output.drop_without_applying_deltas();
                 frame(&mut chart, &mut toolbar, click(pos)).drop_without_applying_deltas();
                 let output = frame(&mut chart, &mut toolbar, vec![]);
@@ -1210,24 +1504,86 @@ mod tests {
                     assert_eq!(
                         drawings.iter().map(|d| d.stroke_width).collect::<Vec<_>>(),
                         if unchanged {
-                            [2.0, 2.0, 4.0]
+                            [2.0, 2.0, 4.0, 3.0]
                         } else {
-                            [4.0, 4.0, 2.0]
+                            [4.0, 4.0, 2.0, 3.0]
                         }
+                    );
+                } else if property.contains("line ") {
+                    let start = property == "line start";
+                    assert_eq!(
+                        drawings
+                            .iter()
+                            .map(|d| if start {
+                                d.arrow_start_style
+                            } else {
+                                d.arrow_end_style
+                            })
+                            .collect::<Vec<_>>(),
+                        if unchanged {
+                            [
+                                ArrowStyle::None,
+                                ArrowStyle::None,
+                                ArrowStyle::Arrow,
+                                ArrowStyle::Circle,
+                            ]
+                        } else {
+                            [
+                                ArrowStyle::Arrow,
+                                ArrowStyle::Arrow,
+                                ArrowStyle::None,
+                                ArrowStyle::Circle,
+                            ]
+                        }
+                    );
+                    assert_eq!(
+                        drawings
+                            .iter()
+                            .map(|d| if start {
+                                d.arrow_end_style
+                            } else {
+                                d.arrow_start_style
+                            })
+                            .collect::<Vec<_>>(),
+                        [
+                            ArrowStyle::None,
+                            ArrowStyle::None,
+                            ArrowStyle::None,
+                            ArrowStyle::Circle
+                        ]
                     );
                 } else {
                     assert_eq!(
                         drawings.iter().map(|d| d.line_style).collect::<Vec<_>>(),
                         if unchanged {
-                            [LineStyle::Solid, LineStyle::Solid, LineStyle::Dashed]
+                            [
+                                LineStyle::Solid,
+                                LineStyle::Solid,
+                                LineStyle::Dashed,
+                                LineStyle::Dotted,
+                            ]
                         } else {
-                            [LineStyle::Dashed, LineStyle::Dashed, LineStyle::Solid]
+                            [
+                                LineStyle::Dashed,
+                                LineStyle::Dashed,
+                                LineStyle::Solid,
+                                LineStyle::Dotted,
+                            ]
                         }
                     );
                 }
                 frame(&mut chart, &mut toolbar, vec![]).drop_without_applying_deltas();
                 if property.ends_with("width") {
                     assert_eq!(toolbar.width, Some(None));
+                } else if property.contains("line ") {
+                    assert_eq!(
+                        toolbar.line_ends,
+                        if property == "line start" {
+                            Some((None, Some(ArrowStyle::None)))
+                        } else {
+                            Some((Some(ArrowStyle::None), None))
+                        }
+                    );
                 } else {
                     assert_eq!(toolbar.line_style, Some(None));
                 }
@@ -1583,6 +1939,10 @@ mod tests {
             );
             toolbar.width = Some((!mixed).then_some(2.0));
             toolbar.line_style = Some((!mixed).then_some(LineStyle::Solid));
+            toolbar.line_ends = Some((
+                (!mixed).then_some(ArrowStyle::None),
+                (!mixed).then_some(ArrowStyle::None),
+            ));
             toolbar.set_colors(vec![ColorSlot {
                 label: "Line color",
                 color: Color32::BLUE,

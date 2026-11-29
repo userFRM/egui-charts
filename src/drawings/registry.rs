@@ -103,7 +103,7 @@ pub struct RegisteredDrawingTool {
     pub anchors: usize,
     /// Shared implementation, separate from each drawing's saved settings.
     pub implementation: Arc<dyn DrawingRenderer>,
-    /// Built-in style rows the properties dialog offers; all by default.
+    /// Built-in style rows the properties dialog and the selected-drawing toolbar offer; all by default.
     pub style: StyleControls,
     /// Toolbar category: "Lines", "Fibonacci", "Patterns", "Projection", "Brushes/Shapes" or
     /// "Text/Annotations". `None` or any other name keeps the tool off the toolbar.
