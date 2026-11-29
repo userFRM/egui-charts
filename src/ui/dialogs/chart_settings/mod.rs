@@ -519,7 +519,7 @@ impl SettingsDialog {
             resolve_backgrounds(&mut staged, theme);
             // A user action or a drag holds history: try again next frame.
             if chart
-                .preview_action(|chart| staged.apply_to_chart(chart))
+                .preview_action(|chart| staged.preview_on_chart(chart))
                 .is_none()
             {
                 return action;

@@ -536,6 +536,15 @@ impl ChartSettingsState {
     /// merges and splits carried over from the chart, which were made for the old values;
     /// [`Chart::set_chart_type_params`] sets them as given.
     pub fn apply_to_chart(&self, chart: &mut Chart) -> Result<(), ChartSettingsError> {
+        self.apply(chart, false)
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn preview_on_chart(&self, chart: &mut Chart) -> Result<(), ChartSettingsError> {
+        self.apply(chart, true)
+    }
+
+    fn apply(&self, chart: &mut Chart, preview: bool) -> Result<(), ChartSettingsError> {
         let timezone = self.validate()?;
         if let Some(params) = &self.chart_type_params {
             if let Some(error) = params.invalid(chart.chart_type()) {
@@ -870,7 +879,10 @@ impl ChartSettingsState {
         chart.applied_config_scale_mode = mode;
         if mode != chart.state.price_scale().options().mode {
             chart.state.price_scale_mut().reset();
-            chart.state.clear_zoom_history();
+            // A preview can return to the scale mode these zoom steps belong to.
+            if !preview {
+                chart.state.clear_zoom_history();
+            }
         }
         if self.scales_and_lines.auto_scale {
             chart.state.price_scale_mut().reset();

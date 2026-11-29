@@ -833,6 +833,133 @@ mod tests {
         }
     }
 
+    fn dismiss_preview(
+        ctx: &Context,
+        chart: &mut Chart,
+        dialog: &mut SettingsDialog,
+        theme: &Theme,
+        dismissal: &str,
+    ) {
+        for _ in 0..2 {
+            frame(ctx, chart, dialog, theme, vec![], &[]);
+        }
+        match dismissal {
+            "Cancel" | "Ok" => click(ctx, chart, dialog, theme, dismissal),
+            "Escape" => {
+                ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1440.0, 900.0),
+                        )),
+                        events: vec![Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Default::default(),
+                        }],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        dialog.show_preview_for_chart(ui.ctx(), theme, chart);
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            "Close" => {
+                dialog.close();
+                frame(ctx, chart, dialog, theme, vec![], &[]);
+            }
+            "Decline copy" => {
+                let opened = dialog.opened.clone();
+                let staged = dialog.settings.clone();
+                dialog.offer_apply_to_all(true);
+                for _ in 0..2 {
+                    frame(ctx, chart, dialog, theme, vec![], &[]);
+                }
+                click(ctx, chart, dialog, theme, "Apply to all");
+                assert!(!dialog.is_open);
+                // Declining the host's copy prompt resumes the pending dialog.
+                dialog.is_open = true;
+                assert_eq!(dialog.opened, opened);
+                dialog.settings = staged;
+                for _ in 0..3 {
+                    frame(ctx, chart, dialog, theme, vec![], &[]);
+                }
+                click(ctx, chart, dialog, theme, "Cancel");
+            }
+            _ => unreachable!(),
+        }
+        assert!(!dialog.is_open, "dismissal: {dismissal}");
+    }
+
+    /// Replacing or dismissing a scale preview keeps the preceding box zoom; accepting it still
+    /// clears zoom history when the scale mode changes.
+    #[test]
+    fn settings_previews_keep_box_zoom_history_until_acceptance() {
+        use crate::scales::PriceScaleMode;
+
+        for mode in [
+            PriceScaleMode::Normal,
+            PriceScaleMode::Logarithmic,
+            PriceScaleMode::Percentage,
+            PriceScaleMode::IndexedTo100,
+        ] {
+            for dismissal in ["Cancel", "Escape", "Close", "Decline copy", "Ok"] {
+                let ctx = Context::default();
+                let theme = Theme::dark();
+                let mut chart = Chart::new(BarData::from_bars(vec![Bar::new(
+                    chrono::DateTime::UNIX_EPOCH,
+                    100.0,
+                    120.0,
+                    90.0,
+                    110.0,
+                    1.0,
+                )]));
+                chart.config_mut().show_volume = false;
+                let mut dialog = SettingsDialog::new();
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                let before = chart.visible_logical_range().unwrap();
+                let rect = chart.get_rendered_price_rect();
+                assert!(chart.execute_box_zoom(
+                    rect.center() - egui::vec2(50.0, 50.0),
+                    rect.center() + egui::vec2(50.0, 50.0),
+                    rect,
+                    rect.width(),
+                ));
+                dialog.open(ChartSettingsState::from_chart(&chart));
+                // First show another mode so returning to Normal also replaces a preview.
+                dialog.settings.scales_and_lines.log_scale = true;
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                let scales = &mut dialog.settings.scales_and_lines;
+                scales.log_scale = mode == PriceScaleMode::Logarithmic;
+                scales.percentage_scale = mode == PriceScaleMode::Percentage;
+                scales.indexed_to_100 = Some(mode == PriceScaleMode::IndexedTo100);
+                // Keep an edit when the scale returns to its opening mode.
+                dialog.settings.candle_colors.show_body = false;
+                frame(&ctx, &mut chart, &mut dialog, &theme, vec![], &[]);
+                assert_eq!(chart.state().price_scale().options().mode, mode);
+                dismiss_preview(&ctx, &mut chart, &mut dialog, &theme, dismissal);
+                let accepted = dismissal == "Ok";
+                assert_eq!(chart.can_undo(), accepted);
+                assert_eq!(
+                    chart.state().price_scale().options().mode,
+                    if accepted {
+                        mode
+                    } else {
+                        PriceScaleMode::Normal
+                    }
+                );
+                let keep_zoom = !accepted || mode == PriceScaleMode::Normal;
+                assert_eq!(chart.zoom_back(), keep_zoom, "{mode:?}, {dismissal}");
+                if keep_zoom {
+                    assert_eq!(chart.visible_logical_range().unwrap(), before);
+                }
+            }
+        }
+    }
+
     /// Real pointer edits preview on the chart; Cancel restores the original component and scale
     /// settings without history, and Ok records one undo step in both themes. Templates saved
     /// before Ok retain each chart type's independent previous-close rule.
