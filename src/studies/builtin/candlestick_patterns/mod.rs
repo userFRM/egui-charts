@@ -87,9 +87,10 @@
 //! Each pattern also has its own study, registered under its label, such as "Doji" or
 //! "Engulfing - Bearish". It draws two lines: its marks, named and styled as its side's line
 //! above, and Background, which tints every candle of each pattern it finds in the side colour
-//! at 90% transparency. At completion only the formation's first candle is tinted; each
-//! following bar reveals its next candle. Tint candles as later bars arrive, on by default,
-//! can instead tint the whole span immediately, as older saves do. A live bar that stops
+//! at 90% transparency. In an N-candle formation, a candle's tint waits for N-1 later source
+//! bars. Consecutive candles reveal from the first at completion, then one more per following
+//! bar. Unusable bars stay outside detection and tinting. Tint candles as later bars arrive,
+//! on by default, can instead tint the whole span immediately, as older saves do. A live bar that stops
 //! completing a pattern removes its tint. The marks
 //! carry only that pattern's abbreviation and hover text. A neutral pattern keeps
 //! its own line even when a bearish pattern completes on the same bar. A pattern whose rule
@@ -1462,6 +1463,20 @@ mod tests {
                 (40..completion.len()).collect::<Vec<_>>(),
                 "{name}: immediate"
             );
+            if name == "Falling Window - Bearish" {
+                let mut gapped = completion.clone();
+                gapped.insert(41, Bar::whitespace(Utc::now()));
+                study
+                    .set_input("background_reveal", InputValue::Toggle(true))
+                    .unwrap();
+                study.calculate(&gapped);
+                assert_eq!(tinted(study.as_ref(), &gapped), [40]);
+                let len = gapped.len();
+                gapped.push(Bar::whitespace(Utc::now()));
+                study.update(&gapped, len);
+                assert_eq!(tinted(study.as_ref(), &gapped), [40, 42]);
+                assert_eq!(study.alert_condition(0, 42), Some(true));
+            }
             if [
                 "Falling Window - Bearish",
                 "Morning Star - Bullish",
