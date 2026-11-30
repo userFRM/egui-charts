@@ -340,6 +340,10 @@ struct Line {
     seq: f64,
     price: f64,
     slope: f64,
+    /// The position of the second point the line runs through, where it takes that point's
+    /// price exactly.
+    end: f64,
+    end_price: f64,
 }
 
 impl Line {
@@ -348,11 +352,20 @@ impl Line {
             seq: a.position as f64,
             price: a.price,
             slope: (b.price - a.price) / (b.position as f64 - a.position as f64),
+            end: b.position as f64,
+            end_price: b.price,
         }
     }
 
+    /// The price at `seq`, exactly that of a point the line runs through, so a bar at one of
+    /// its own anchors never lies beyond it by rounding.
     fn at(&self, seq: usize) -> f64 {
-        self.price + self.slope * (seq as f64 - self.seq)
+        let seq = seq as f64;
+        if seq == self.end {
+            self.end_price
+        } else {
+            self.price + self.slope * (seq - self.seq)
+        }
     }
 }
 
@@ -621,6 +634,8 @@ fn level(price: f64) -> Line {
         seq: 0.0,
         price,
         slope: 0.0,
+        end: 0.0,
+        end_price: price,
     }
 }
 
@@ -2529,6 +2544,37 @@ mod tests {
             .map(|(bar, price)| (bar + 1, price))
             .collect();
         assert_eq!(flag(&study), [(FormationStatus::InProgress, shifted)]);
+
+        // The status and anchors of each formation of a kind found in the first bars.
+        let previews = |bars: &[Bar], kind| -> Flags {
+            found(&mut continuation(), bars)
+                .into_iter()
+                .filter(|f| f.kind == kind)
+                .map(|f| (f.status, f.anchors))
+                .collect()
+        };
+        // A last point near zero lies on its own line: through a low of 1e-16 the lower line
+        // ends at that low, which no rounding puts beyond it. Negated, the same for a high.
+        for (side, kind) in [
+            (1.0, FormationKind::BullFlag),
+            (-1.0, FormationKind::BearFlag),
+        ] {
+            let anchors: Vec<f64> = [-2.0, -3.0, 3.0, 1.0, 2.0, 0.0, 4.0]
+                .iter()
+                .map(|a| a * side)
+                .collect();
+            for last in [0.0, 1e-16] {
+                let mut bars = path(&anchors)[..26].to_vec();
+                bars[25] = flat(25, last * side);
+                let mut points: Vec<_> = (1..5).map(|k| (5 * k, anchors[k])).collect();
+                points.push((25, last * side));
+                assert_eq!(
+                    previews(&bars, kind),
+                    [(FormationStatus::InProgress, points)],
+                    "{kind:?} {last}"
+                );
+            }
+        }
     }
 
     /// Every formation is outlined through its anchors in order, from the start of a flag's pole,
