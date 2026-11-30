@@ -1265,7 +1265,7 @@ mod tests {
             ("Piercing - Bullish",97.51166666666667),
             ("Rising Three Methods - Bullish",101.27337158024691),
             ("Abandoned Baby - Bearish",104.25796111111111),
-            ("Abandoned Baby - Bullish",98.24453888888889),
+            ("Abandoned Baby - Bullish",98.244_538_888_888_9),
         ];
         for (name, anchor) in anchors {
             let formation = CASES.iter().find(|r| r.0 == name).unwrap().3;
