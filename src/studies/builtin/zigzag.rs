@@ -71,9 +71,9 @@ pub struct ZigZagPivot {
 ///   counted in the pivot legs, and a leg is drawn across it. A series with no positive prices
 ///   has no values, because the percentage filter needs positive prices.
 /// - `depth` is the number of pivot legs: a bar is a pivot high when its high is above the highs
-///   of half that many bars before it, at least 2, and at or above those of as many bars after
-///   it, so the last of those bars confirms it. Pivot lows mirror this. A bar holds one pivot at
-///   most, its high when it is both.
+///   of `depth / 2` bars before it (rounded down) and at or above those of as many bars after
+///   it, so the last of those bars confirms it. Pivot lows mirror this. A depth of 1 retains
+///   two bars on each side. A bar holds one pivot at most, its high when it is both.
 /// - The first pivot found starts the line. A later pivot of the same side takes the last
 ///   pivot's place when it is more extreme, and a pivot of the other side is added when its price
 ///   differs from the last pivot's by at least `deviation_percent` of it. Pivots can be fewer
@@ -156,9 +156,9 @@ impl ZigZag {
     pub(crate) const MAX_DEVIATION: f64 = 100.0;
 
     /// `deviation_percent` is clamped into 0.00001 to 100, NaN to 0.00001. `depth` is the number
-    /// of pivot legs; fewer than 4 look 2 bars to each side, as 4 does. Pivots are labelled with
-    /// their price, change and leg volume, projected pivots are on and the line extends to the
-    /// last bar.
+    /// of pivot legs; each side uses `depth / 2` bars (rounded down), while values below 2 keep
+    /// the legacy two-bar window. Pivots are labelled with their price, change and leg volume,
+    /// projected pivots are on and the line extends to the last bar.
     pub fn new(deviation_percent: f64, depth: usize) -> Self {
         Self {
             deviation_percent: clamp_param(
@@ -458,9 +458,9 @@ impl ZigZag {
         fixed
     }
 
-    /// The bars on each side of a pivot: half the pivot legs, at least 2.
+    /// Half the pivot legs, rounded down; legacy depth 1 retains two bars on each side.
     fn half(&self) -> usize {
-        (self.depth / 2).max(2)
+        if self.depth < 2 { 2 } else { self.depth / 2 }
     }
 
     /// The price of the bar at `c` in `prices` when it is a pivot of its side among the bars
@@ -1206,24 +1206,25 @@ mod tests {
             Some(103.5),
             Some(105.0),
         ];
+        let three_pivot_values = [
+            None,
+            None,
+            None,
+            Some(110.0),
+            Some(104.5),
+            Some(99.0),
+            Some(99.0 + 10.0 / 3.0),
+            Some(99.0 + 20.0 / 3.0),
+            Some(109.0),
+            Some(105.0),
+        ];
         let cases: &[Case] = &[
             (
                 "pivot legs",
                 ZigZag::new(5.0, 4),
                 &LEGS,
                 &[(3, true), (5, false), (8, true)],
-                &[
-                    None,
-                    None,
-                    None,
-                    Some(110.0),
-                    Some(104.5),
-                    Some(99.0),
-                    Some(99.0 + 10.0 / 3.0),
-                    Some(99.0 + 20.0 / 3.0),
-                    Some(109.0),
-                    Some(105.0),
-                ],
+                &three_pivot_values,
             ),
             (
                 "without projected pivots",
@@ -1233,9 +1234,29 @@ mod tests {
                 &confirmed_only,
             ),
             (
-                // One bar each side would confirm the high at bar 8.
-                "two pivot legs look two bars each side",
+                "two pivot legs look one bar each side",
                 ZigZag::new(5.0, 2).with_projected_pivots(false),
+                &LEGS,
+                &[(3, true), (5, false), (8, true)],
+                &three_pivot_values,
+            ),
+            (
+                "three pivot legs look one bar each side",
+                ZigZag::new(5.0, 3).with_projected_pivots(false),
+                &LEGS,
+                &[(3, true), (5, false), (8, true)],
+                &three_pivot_values,
+            ),
+            (
+                "legacy depth one keeps two bars each side",
+                ZigZag::new(5.0, 1).with_projected_pivots(false),
+                &LEGS,
+                &[(3, true), (5, false)],
+                &confirmed_only,
+            ),
+            (
+                "constructor depth zero keeps two bars each side",
+                ZigZag::new(5.0, 0).with_projected_pivots(false),
                 &LEGS,
                 &[(3, true), (5, false)],
                 &confirmed_only,
@@ -1416,6 +1437,26 @@ mod tests {
                     (None, None) => {}
                     _ => panic!("{name} bar {i}: got {g:?}, expected {e:?}\n  got {got:?}"),
                 }
+            }
+            if matches!(zz.depth, 2 | 3) {
+                let mut incremental = zz.clone();
+                incremental.calculate(&data[..9]);
+                assert_eq!(
+                    incremental
+                        .pivots()
+                        .iter()
+                        .map(|pivot| (pivot.bar_index, pivot.is_high))
+                        .collect::<Vec<_>>(),
+                    [(3, true), (5, false)],
+                    "{name} before bar 9"
+                );
+                incremental.update(&data, 9);
+                assert_eq!(incremental.pivots(), zz.pivots(), "{name} after bar 9");
+                assert_eq!(
+                    format!("{:?}", incremental.values().to_rows()),
+                    format!("{:?}", zz.values().to_rows()),
+                    "{name} after bar 9"
+                );
             }
             let before = format!("{:?}", (zz.inputs(), zz.pivots(), zz.values().to_rows()));
             for (deviation, accepted) in [
