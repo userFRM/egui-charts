@@ -50,7 +50,9 @@ pub struct ProjectedPivotPoints {
 }
 
 impl ProjectedPivotPoints {
-    /// Traditional pivots, timeframe Auto, for the last 15 periods.
+    /// Traditional pivots, timeframe Auto, for the last 15 periods, labelled with names and
+    /// prices, taking the previous period from the feed's daily bars on intervals shorter than a
+    /// day.
     pub fn new() -> Self {
         Self {
             pivots: PivotPoints::new().without_extension(),
@@ -77,7 +79,7 @@ impl ProjectedPivotPoints {
     }
 
     /// Whether each level is labelled with its name (P, R1, S1 and so on) and with its price.
-    /// Names only by default.
+    /// Names and prices by default.
     pub fn with_labels(mut self, names: bool, prices: bool) -> Self {
         self.pivots = self.pivots.with_labels(names, prices);
         self
@@ -90,7 +92,7 @@ impl ProjectedPivotPoints {
     }
 
     /// Takes the previous period's values from the feed's daily bars, as
-    /// [`PivotPoints::with_daily_bars`] does.
+    /// [`PivotPoints::with_daily_bars`] does. On by default.
     pub fn with_daily_bars(mut self, daily: bool) -> Self {
         self.pivots = self.pivots.with_daily_bars(daily);
         self

@@ -543,13 +543,21 @@ mod tests {
         type Case<'a> = (Box<dyn Indicator>, &'a [crate::model::Bar], f64, bool);
         let cases: [Case; 6] = [
             (
-                Box::new(PivotPoints::new().with_timeframe(PivotTimeframe::Daily)),
+                Box::new(
+                    PivotPoints::new()
+                        .with_timeframe(PivotTimeframe::Daily)
+                        .with_daily_bars(false),
+                ),
                 &bars[..48],
                 320.0 / 3.0,
                 false,
             ),
             (
-                Box::new(PivotPoints::new().with_timeframe(PivotTimeframe::Daily)),
+                Box::new(
+                    PivotPoints::new()
+                        .with_timeframe(PivotTimeframe::Daily)
+                        .with_daily_bars(false),
+                ),
                 &bars[..49],
                 356.0 / 3.0,
                 true,

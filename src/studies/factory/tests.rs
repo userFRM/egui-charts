@@ -435,6 +435,10 @@ fn catalogue_studies_open_with_their_usual_lengths() {
         ("Ziv Ghost Pivots", "show_day", Toggle(true)),
         ("Ziv Ghost Pivots", "show_week", Toggle(true)),
         ("Ziv Ghost Pivots", "show_month", Toggle(true)),
+        ("Pivot Points Standard", "show_prices", Toggle(true)),
+        ("Pivot Points Standard", "daily_bars", Toggle(true)),
+        ("Projected Pivot Points", "show_prices", Toggle(true)),
+        ("Projected Pivot Points", "daily_bars", Toggle(true)),
     ];
     let factory = IndicatorFactory::new();
     for (name, id, value) in rows {

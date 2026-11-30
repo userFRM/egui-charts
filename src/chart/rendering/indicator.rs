@@ -1199,7 +1199,8 @@ mod tests {
         chart.add_indicator(Box::new(
             crate::studies::PivotPoints::new()
                 .with_timeframe(crate::studies::PivotTimeframe::Daily)
-                .with_labels(true, true),
+                .with_labels(true, true)
+                .with_daily_bars(false),
         ));
         let ctx = Context::default();
         let shapes = shapes(&ctx, &mut chart, 0.0, Vec::new());

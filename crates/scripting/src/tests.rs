@@ -1079,6 +1079,8 @@ fn reference_names_compile_as_listed() {
     let mut expected: Vec<_> = factory.list().into_iter().filter(callable).collect();
     // Its list of compared symbols requests their histories; a call can empty it.
     expected.push("Performance".into());
+    // They read the feed's daily bars by default; a call can turn Use Daily Bars off.
+    expected.extend(["Pivot Points Standard", "Projected Pivot Points"].map(String::from));
     expected.sort();
     let studies: Vec<_> = entries
         .iter()

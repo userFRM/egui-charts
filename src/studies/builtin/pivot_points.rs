@@ -279,7 +279,9 @@ struct State {
 }
 
 impl PivotPoints {
-    /// Traditional pivots, timeframe Auto, for the last 15 periods.
+    /// Traditional pivots, timeframe Auto, for the last 15 periods, labelled with names and
+    /// prices, taking the previous period from the feed's daily bars on intervals shorter than a
+    /// day.
     pub fn new() -> Self {
         // The pivot and every resistance and support level share one colour.
         let colors = vec![crate::studies::palette::DARK_ORANGE; 11];
@@ -296,9 +298,9 @@ impl PivotPoints {
             colors,
             visible: true,
             show_labels: true,
-            show_prices: false,
+            show_prices: true,
             label_side: PivotLabelSide::Left,
-            daily_bars: false,
+            daily_bars: true,
             precision: None,
             label_precision: None,
             daily: None,
@@ -334,7 +336,7 @@ impl PivotPoints {
     }
 
     /// Whether each level is labelled with its name (P, R1, S1 and so on) and with its price.
-    /// Names only by default.
+    /// Names and prices by default.
     pub fn with_labels(mut self, names: bool, prices: bool) -> Self {
         self.show_labels = names;
         self.show_prices = prices;
@@ -351,7 +353,7 @@ impl PivotPoints {
     /// for the methods that use it, the period's open) from the feed's daily bars, requested
     /// through [`Indicator::data_requests`] and passed to [`Indicator::update_data`]. Without
     /// daily bars from the host there are no levels. `calculate` and `update` use the chart's
-    /// own bars.
+    /// own bars. On by default.
     pub fn with_daily_bars(mut self, daily: bool) -> Self {
         self.daily_bars = daily;
         self
@@ -1028,7 +1030,11 @@ mod tests {
 
     #[test]
     fn every_defined_level_is_labelled_at_the_chosen_end_of_its_period() {
-        let daily = || PivotPoints::new().with_timeframe(PivotTimeframe::Daily);
+        let daily = || {
+            PivotPoints::new()
+                .with_timeframe(PivotTimeframe::Daily)
+                .with_labels(true, false)
+        };
         let names = [
             "P", "R1", "S1", "R2", "S2", "R3", "S3", "R4", "S4", "R5", "S5",
         ];
@@ -1057,8 +1063,9 @@ mod tests {
             LabelPlacement,
             Vec<&'a str>,
         );
-        let mut styled =
-            crate::studies::ConfiguredStudy::new(Box::new(daily().with_labels(false, true)));
+        let mut styled = crate::studies::ConfiguredStudy::new(Box::new(
+            daily().with_labels(false, true).with_daily_bars(false),
+        ));
         styled.set_instrument(Some(
             &crate::model::Instrument::new("X").with_tick_size(0.001),
         ));
@@ -1068,10 +1075,10 @@ mod tests {
         let cases: Vec<Case> = vec![
             (
                 "defaults",
-                Box::new(daily()),
+                Box::new(PivotPoints::new().with_timeframe(PivotTimeframe::Daily)),
                 &[2, 4],
                 LabelPlacement::Left,
-                names.to_vec(),
+                priced.to_vec(),
             ),
             (
                 "prices at the right end",
@@ -1420,6 +1427,7 @@ mod tests {
             );
             pivots.set_timeframe(Timeframe::Day1);
             assert_eq!(pivots.data_start(&request), None);
+            assert!(pivots.data_requests().is_empty(), "{timeframe:?}");
         }
         let bars = [2022, 2023, 2024]
             .map(|year| bar(Utc.with_ymd_and_hms(year, 3, 15, 13, 30, 0).unwrap()));
@@ -1526,7 +1534,7 @@ mod tests {
 
         // Without the option the first period has no levels; without daily bars from the host
         // chart prices do not stand in.
-        let mut own = study();
+        let mut own = study().with_daily_bars(false);
         assert!(own.data_requests().is_empty());
         own.calculate(&hourly);
         let mut missing = study().with_daily_bars(true);

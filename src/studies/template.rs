@@ -683,13 +683,31 @@ impl StudyTemplate {
                     crate::studies::palette::LIGHT_BLUE.gamma_multiply_u8(13),
                 )];
             }
-            // Pivot levels had no labels before they could be labelled.
+            // Pivot levels had no labels before they could be labelled. Pivot Points Standard and
+            // Projected Pivot Points named their levels alone and read the chart's own bars before
+            // prices and daily-based values were on by default.
             "Pivot Points Standard" | "Intraday Pivot Points" | "Projected Pivot Points"
-                if !has("show_labels") =>
+                if !has("show_labels")
+                    || (builtin_source
+                        && study != "Intraday Pivot Points"
+                        && ["show_prices", "daily_bars"]
+                            .into_iter()
+                            .any(|id| declares(id) && !has(id))) =>
             {
-                template
-                    .inputs
-                    .push(("show_labels".to_owned(), InputValue::Toggle(false)));
+                if !has("show_labels") {
+                    template
+                        .inputs
+                        .push(("show_labels".to_owned(), InputValue::Toggle(false)));
+                }
+                if builtin_source && study != "Intraday Pivot Points" {
+                    for id in ["show_prices", "daily_bars"] {
+                        if declares(id) && !has(id) {
+                            template
+                                .inputs
+                                .push((id.to_owned(), InputValue::Toggle(false)));
+                        }
+                    }
+                }
             }
             // Sessions were only highlighted before they could be boxed and named.
             "Trading Sessions" if !has("boxes") => {
@@ -2811,16 +2829,40 @@ mod tests {
                 vec![("period_0", Length(30))],
                 vec![("period_0", Length(30)), ("cross_first", Choice(0))],
             ),
-            // Saved before levels were labelled and sessions boxed, both on by default since.
+            // Saved before levels were labelled and sessions boxed, both on by default since, and
+            // before pivots showed prices from daily bars by default.
             (
                 "Pivot Points Standard",
                 vec![("pivots_back", Length(2))],
-                vec![("pivots_back", Length(2)), ("show_labels", Toggle(false))],
+                vec![
+                    ("pivots_back", Length(2)),
+                    ("show_labels", Toggle(false)),
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
+            ),
+            (
+                "Pivot Points Standard",
+                vec![("show_labels", Toggle(true))],
+                vec![
+                    ("show_labels", Toggle(true)),
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
+            ),
+            (
+                "Pivot Points Standard",
+                vec![("show_prices", Toggle(true))],
+                vec![("show_prices", Toggle(true)), ("daily_bars", Toggle(false))],
             ),
             (
                 "Projected Pivot Points",
                 vec![("show_labels", Toggle(true))],
-                vec![("show_labels", Toggle(true))],
+                vec![
+                    ("show_labels", Toggle(true)),
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
             ),
             (
                 "Trading Sessions",
@@ -3165,7 +3207,8 @@ mod tests {
                 "{name}"
             );
         }
-        // Literal defaults saved on origin/main c629fa9da retain their sources and styles.
+        // Literal defaults saved on origin/main retain their sources, styles and toggles: c629fa9da
+        // for the first two, b6346e7a9 for Pivot Points Standard with prices and daily bars off.
         for (text, expected) in [
             (
                 r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
@@ -3174,6 +3217,13 @@ mod tests {
             (
                 r#"{"name":"52W High/Low","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Week52HighLowLevels.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[233,30,99,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
                 vec![("high_source", Choice(1)), ("low_source", Choice(1))],
+            ),
+            (
+                r#"{"name":"Pivot Points Standard","inputs":[["method",{"Choice":0}],["timeframe",{"Choice":0}],["pivots_back",{"Length":15}],["show_labels",{"Toggle":true}],["show_prices",{"Toggle":false}],["label_side",{"Choice":0}],["daily_bars",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.PivotPoints.html","plots":[{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,9,0,16],"untagged_plots":[0,1,2,3,4,5,6,7,8,9,10],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
             ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
