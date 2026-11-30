@@ -730,8 +730,9 @@ fn held_events(
 /// The caption the legends show after a study's name when the host set none: what identifies it
 /// at a glance, in input order. Lengths and numbers, choices by their label, the price source,
 /// the interval and the symbol; not flags, colours, text, zero values, list sizes, painted
-/// widths, times of day, Style tab inputs, choices set to None or another study's output, which
-/// mean nothing without their labels. The volume study names its moving average itself.
+/// widths, body average starts, times of day, Style tab inputs, choices set to None or another
+/// study's output, which mean nothing without their labels. The volume study names its moving
+/// average itself.
 fn derived_caption(study: &dyn Indicator) -> String {
     if study.is_volume() {
         return String::new();
@@ -752,7 +753,10 @@ fn derived_caption(study: &dyn Indicator) -> String {
                 // Leave the default Time aggregation out to keep earlier captions.
                 && (input.id != "aggregation" || input.value != input.default)
                 && !input.style
-                && !matches!(input.id.as_str(), "band_count" | "event_count" | "width")
+                && !matches!(
+                    input.id.as_str(),
+                    "band_count" | "body_average" | "event_count" | "width"
+                )
                 && !matches!(input.kind, InputKind::Length(0, 1439))
                 && (source.is_none() || input.id != "source")
         })
@@ -2274,6 +2278,9 @@ mod tests {
             ("Trend Strength Index", "14 close"),
             ("Higher Interval Candles", "1D"),
             ("Accelerator Oscillator", "hl2"),
+            // Their body average start is left out.
+            ("Hammer - Bullish", "SMA50"),
+            ("Kicking - Bearish", ""),
             // Its legend names its moving average instead.
             ("Volume", ""),
         ] {
