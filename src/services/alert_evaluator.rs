@@ -1578,10 +1578,14 @@ mod tests {
             alert.inputs = Some(Box::new(AlertInputs {
                 timezone: Some(TimezoneId::utc()),
                 start,
+                // As saved now: a save without the switch restores the original calculation.
                 studies: vec![AlertStudy {
                     id: 1,
                     name: "Performance".into(),
-                    inputs: vec![("symbols".into(), InputValue::Text(String::new()))],
+                    inputs: vec![
+                        ("symbols".into(), InputValue::Text(String::new())),
+                        ("original_calculation".into(), InputValue::Toggle(false)),
+                    ],
                 }],
                 ..Default::default()
             }));
