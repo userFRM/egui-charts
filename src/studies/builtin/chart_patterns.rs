@@ -512,11 +512,11 @@ fn flag(
     })
 }
 
-/// Whether the bars of a flag or pennant after its pole, up to its fifth pivot, stay within
-/// `deviation` percent of the distance between its lines beyond them, and pull back from the end
-/// of the pole by at most `rollback` percent of the pole: down to the lowest low after a rising
-/// pole, up to the highest high after a falling one. The pole's last bar can hold part of the
-/// pole and is left out. False when `bars` no longer holds them all.
+/// Whether the bars of a flag or pennant after its pole, up to its fifth pivot, close between its
+/// lines, reach at most `deviation` percent of the distance between the lines beyond them, and
+/// pull back from the end of the pole by at most `rollback` percent of the pole: down to the
+/// lowest low after a rising pole, up to the highest high after a falling one. The pole's last bar
+/// can hold part of the pole and is left out. False when `bars` no longer holds them all.
 fn consolidates(
     config: &Config,
     w: &[Swing],
@@ -536,8 +536,11 @@ fn consolidates(
     let mut pullback = 0.0_f64;
     for bar in bars.range(from - first..=to - first) {
         let (top, bottom) = (upper.at(bar.position), lower.at(bar.position));
-        let beyond = (top - bottom) * config.deviation / 100.0;
+        // Percentages scale the distance last, so a finite limit stays finite.
+        let beyond = (top - bottom) * (config.deviation / 100.0);
         if !(top > bottom && beyond.is_finite() && bar.high >= bar.low)
+            || bar.close > top
+            || bar.close < bottom
             || bar.high > top + beyond
             || bar.low < bottom - beyond
         {
@@ -549,7 +552,7 @@ fn consolidates(
             bar.high - w[1].price
         });
     }
-    pullback <= pole * config.rollback / 100.0
+    pullback <= pole * (config.rollback / 100.0)
 }
 
 /// A rectangle, triangle or wedge through the last `2 * touches` pivots.
@@ -656,7 +659,14 @@ fn multiple(
         peaks.iter().copied().fold(f64::MIN, f64::max),
         peaks.iter().copied().fold(f64::MAX, f64::min),
     );
-    let mean = peaks.iter().sum::<f64>() / peaks.len() as f64;
+    let count = peaks.len() as f64;
+    // Each extreme is divided before the sum so the mean of large finite prices stays finite; the
+    // original calculation keeps the sum it saved its triples with.
+    let mean = if triple && config.original_calculation {
+        peaks.iter().sum::<f64>() / count
+    } else {
+        peaks.iter().map(|peak| peak / count).sum()
+    };
     let apart = w
         .windows(3)
         .all(|p| p[2].position - p[0].position >= config.min_length);
@@ -676,8 +686,8 @@ fn multiple(
             - valleys.iter().copied().fold(f64::MAX, f64::min);
         height > 0.0
             && height.is_finite()
-            && high - low <= height * config.tops_tolerance / 100.0
-            && spread <= height * config.intermediate_tolerance / 100.0
+            && high - low <= height * (config.tops_tolerance / 100.0)
+            && spread <= height * (config.intermediate_tolerance / 100.0)
     } else {
         near(high, low, config.tolerance)
     };
@@ -690,7 +700,7 @@ fn multiple(
     }
     let tolerance = config.tolerance / 100.0;
     // A triple bounded by its height fails beyond its extremes by more than their tolerance.
-    let beyond = height * config.tops_tolerance / 100.0;
+    let beyond = height * (config.tops_tolerance / 100.0);
     let kind = match (top, triple) {
         (true, false) => FormationKind::DoubleTop,
         (true, true) => FormationKind::TripleTop,
@@ -1119,7 +1129,7 @@ impl State {
 ///
 /// | Formation | Pivots | Rule |
 /// |---|---|---|
-/// | Bull flag | low, high, low, high, low | pole from the first to the second rises at least `pole` percent; the highs and the lows after the pole fall along nearly parallel lines (the end width within a quarter of the start width); every bar after the pole's top up to the last pivot stays within `deviation` percent of the width beyond the lines, and their lowest low is at most `rollback` percent of the pole below its top |
+/// | Bull flag | low, high, low, high, low | pole from the first to the second rises at least `pole` percent; the highs and the lows after the pole fall along nearly parallel lines (the end width within a quarter of the start width); every bar after the pole's top up to the last pivot closes between the lines and reaches at most `deviation` percent of the width beyond them, and their lowest low is at most `rollback` percent of the pole below its top |
 /// | Bear flag | mirror | the pole falls and the flag rises |
 /// | Bull pennant | as the bull flag | the highs fall, the lows rise and the end width is at most three quarters of the start width |
 /// | Bear pennant | as the bear flag | the same converging lines |
@@ -1803,6 +1813,19 @@ mod tests {
             .collect()
     }
 
+    /// `bars` with every price times `factor`, after they are drawn, so no leg overflows.
+    fn scaled(bars: Vec<Bar>, factor: f64) -> Vec<Bar> {
+        bars.into_iter()
+            .map(|bar| Bar {
+                open: bar.open * factor,
+                high: bar.high * factor,
+                low: bar.low * factor,
+                close: bar.close * factor,
+                ..bar
+            })
+            .collect()
+    }
+
     /// A label, anchors, the formation looked for and its expected direction and confirmation bar.
     type Case = (
         &'static str,
@@ -1955,41 +1978,61 @@ mod tests {
         // percent a low there reaches down to 130.2. A flag pulls back at most its rollback of
         // the pole: the second, whose lines fall 0.5 a bar 12.5 apart, pulls back 20 of its pole
         // of 40, and 25 with a bar from 142 to 115 on bar 17, which is no pivot of one bar. The
-        // original calculation instead keeps both lows above the pole's middle, 120 there.
+        // original calculation instead keeps both lows above the pole's middle, 120 there. A bar
+        // between the pole and the last pivot that closes beyond a line, as at 126.8 on bar 21 of
+        // the bull flag, where its upper line is at 126.7, rejects the formation, though its wick
+        // may reach that far; the pennant's upper line is at 124.5 there. Flags and triples keep
+        // their decisions with every price times a finite factor whose percentages of a pole or
+        // height would overflow.
         const WIDE: [f64; 7] = [105.0, 100.0, 140.0, 130.0, 136.0, 126.0, 145.0];
         const DEEP: [f64; 7] = [105.0, 100.0, 140.0, 125.0, 135.0, 120.0, 145.0];
         let original = || ("original_calculation", InputValue::Toggle(true));
         let percent = |id, value| (id, InputValue::Number(value));
-        // A label, the anchors, the pivot strength, a bar given another high and low, the inputs
-        // set and whether the flag confirms, on bar 28.
+        // A label, the anchors, the pivot strength, a bar given another high, low and close, the
+        // inputs set, whether the flag or pennant confirms, on bar 28, and a factor for every price.
         type Row = (
             &'static str,
             Vec<f64>,
             usize,
-            Option<(usize, f64, f64)>,
+            Option<(usize, f64, f64, f64)>,
             Vec<(&'static str, InputValue)>,
             bool,
+            f64,
         );
         #[rustfmt::skip]
-        let rows: [Row; 12] = [
-            ("low at the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.2)), vec![percent("deviation", 12.5)], true),
-            ("low beyond the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199)), vec![percent("deviation", 12.5)], false),
-            ("low beyond the deviation, original calculation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199)), vec![percent("deviation", 12.5), original()], true),
-            ("high at the deviation", mirror(&WIDE), 3, Some((12, 129.8, 124.0)), vec![percent("deviation", 12.5)], true),
-            ("high beyond the deviation", mirror(&WIDE), 3, Some((12, 129.801, 124.0)), vec![percent("deviation", 12.5)], false),
-            ("half the pole back", DEEP.to_vec(), 3, None, vec![], true),
-            ("half the pole back, a lower rollback", DEEP.to_vec(), 3, None, vec![percent("rollback", 49.999)], false),
-            ("half the pole back, original calculation", DEEP.to_vec(), 3, None, vec![original()], false),
-            ("half the pole up", mirror(&DEEP), 3, None, vec![], true),
-            ("half the pole up, a lower rollback", mirror(&DEEP), 3, None, vec![percent("rollback", 49.999)], false),
-            ("a wide bar between pivots", DEEP.to_vec(), 1, Some((17, 142.0, 115.0)), vec![percent("deviation", 100.0)], false),
-            ("a wide bar between pivots, a higher rollback", DEEP.to_vec(), 1, Some((17, 142.0, 115.0)), vec![percent("deviation", 100.0), percent("rollback", 62.5)], true),
+        let rows: [Row; 25] = [
+            ("low at the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.2, 136.0)), vec![percent("deviation", 12.5)], true, 1.0),
+            ("low beyond the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199, 136.0)), vec![percent("deviation", 12.5)], false, 1.0),
+            ("low beyond the deviation, original calculation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199, 136.0)), vec![percent("deviation", 12.5), original()], true, 1.0),
+            ("high at the deviation", mirror(&WIDE), 3, Some((12, 129.8, 124.0, 124.0)), vec![percent("deviation", 12.5)], true, 1.0),
+            ("high beyond the deviation", mirror(&WIDE), 3, Some((12, 129.801, 124.0, 124.0)), vec![percent("deviation", 12.5)], false, 1.0),
+            ("half the pole back", DEEP.to_vec(), 3, None, vec![], true, 1.0),
+            ("half the pole back, a lower rollback", DEEP.to_vec(), 3, None, vec![percent("rollback", 49.999)], false, 1.0),
+            ("half the pole back, original calculation", DEEP.to_vec(), 3, None, vec![original()], false, 1.0),
+            ("half the pole up", mirror(&DEEP), 3, None, vec![], true, 1.0),
+            ("half the pole up, a lower rollback", mirror(&DEEP), 3, None, vec![percent("rollback", 49.999)], false, 1.0),
+            ("a wide bar between pivots", DEEP.to_vec(), 1, Some((17, 142.0, 115.0, 129.0)), vec![percent("deviation", 100.0)], false, 1.0),
+            ("a wide bar between pivots, a higher rollback", DEEP.to_vec(), 1, Some((17, 142.0, 115.0, 129.0)), vec![percent("deviation", 100.0), percent("rollback", 62.5)], true, 1.0),
+            ("half the pole back, a higher rollback, prices times 1e305", DEEP.to_vec(), 3, None, vec![percent("rollback", 50.001)], true, 1e305),
+            ("half the pole back, a lower rollback, prices times 1e305", DEEP.to_vec(), 3, None, vec![percent("rollback", 49.999)], false, 1e305),
+            ("half the pole up, a lower rollback, prices times 1e305", mirror(&DEEP), 3, None, vec![percent("rollback", 49.999)], false, 1e305),
+            ("a wick above the upper line", BULL_FLAG.to_vec(), 3, Some((21, 126.8, 125.4, 125.4)), vec![], true, 1.0),
+            ("a close above the upper line", BULL_FLAG.to_vec(), 3, Some((21, 126.8, 126.8, 126.8)), vec![], false, 1.0),
+            ("a close above the upper line, original calculation", BULL_FLAG.to_vec(), 3, Some((21, 126.8, 126.8, 126.8)), vec![original()], true, 1.0),
+            ("a wick below the lower line", mirror(&BULL_FLAG), 3, Some((21, 134.6, 133.2, 134.6)), vec![], true, 1.0),
+            ("a close below the lower line", mirror(&BULL_FLAG), 3, Some((21, 133.2, 133.2, 133.2)), vec![], false, 1.0),
+            ("a pennant wick above the upper line", BULL_PENNANT.to_vec(), 3, Some((21, 124.6, 124.2, 124.2)), vec![], true, 1.0),
+            ("a pennant close above the upper line", BULL_PENNANT.to_vec(), 3, Some((21, 124.6, 124.6, 124.6)), vec![], false, 1.0),
+            ("a pennant wick below the lower line", mirror(&BULL_PENNANT), 3, Some((21, 135.8, 135.4, 135.8)), vec![], true, 1.0),
+            ("a pennant close below the lower line", mirror(&BULL_PENNANT), 3, Some((21, 135.4, 135.4, 135.4)), vec![], false, 1.0),
+            ("a pennant close below the lower line, original calculation", mirror(&BULL_PENNANT), 3, Some((21, 135.4, 135.4, 135.4)), vec![original()], true, 1.0),
         ];
-        for (label, anchors, strength, bar, inputs, confirms) in rows {
+        for (label, anchors, strength, bar, inputs, confirms, factor) in rows {
             let mut bars = path(&anchors);
-            if let Some((at, high, low)) = bar {
-                (bars[at].high, bars[at].low) = (high, low);
+            if let Some((at, high, low, close)) = bar {
+                (bars[at].high, bars[at].low, bars[at].close) = (high, low, close);
             }
+            let bars = scaled(bars, factor);
             let mut study = ChartPatterns::new(PatternFamily::Continuation).with_geometry(
                 strength,
                 8..=120,
@@ -1999,10 +2042,11 @@ mod tests {
             for (id, value) in inputs {
                 study.set_input(id, value).unwrap();
             }
-            let (kind, direction) = if anchors[2] > anchors[1] {
-                (BullFlag, Bullish)
-            } else {
-                (BearFlag, Bearish)
+            let (kind, direction) = match (anchors[2] > anchors[1], label.contains("pennant")) {
+                (true, false) => (BullFlag, Bullish),
+                (false, false) => (BearFlag, Bearish),
+                (true, true) => (BullPennant, Bullish),
+                (false, true) => (BearPennant, Bearish),
             };
             let got: Vec<_> = found(&mut study, &bars)
                 .iter()
@@ -2188,7 +2232,9 @@ mod tests {
         // the spread of its tops and of its valleys by their tolerances of it, a tenth by
         // default, and it fails above the highest top by more than the tops' share, above
         // 121.5. The original calculation takes tops within 3 percent of each other, whatever
-        // the valleys, and fails above 120 * 1.03 = 123.6. Mirrors give the triple bottoms.
+        // the valleys, and fails above 120 * 1.03 = 123.6. Mirrors give the triple bottoms. With
+        // a fifth of the height the triple fails above 123, also with prices large enough that
+        // the height times 20 is no finite number, nor the sum of the tops.
         let uneven = [100.0, 120.0, 105.0, 119.5, 112.0, 119.0, 60.0];
         let lower = [100.0, 120.0, 105.0, 119.5, 105.5, 118.0, 60.0];
         let rise = |to| vec![100.0, 120.0, 105.0, 119.5, 105.5, 119.0, 112.0, to, 60.0];
@@ -2204,7 +2250,7 @@ mod tests {
             Option<usize>,
         );
         #[rustfmt::skip]
-        let rows: [Row; 16] = [
+        let rows: [Row; 19] = [
             ("valleys 7 apart, intermediate tolerance 50", uneven.to_vec(), 1.0, vec![percent("intermediate_tolerance", 50.0)], Some(28)),
             ("valleys 7 apart, tops tolerance 100", uneven.to_vec(), 1.0, vec![percent("tops_tolerance", 100.0)], None),
             ("valleys 7 apart, original calculation", uneven.to_vec(), 1.0, vec![original()], Some(28)),
@@ -2221,6 +2267,9 @@ mod tests {
             ("a rise to 121", rise(121.0), 1.0, vec![], Some(37)),
             ("a rise to 122, original calculation", rise(122.0), 1.0, vec![original()], Some(37)),
             ("a rise to 121.5, at the limit", rise(121.5), 1.0, vec![], Some(37)),
+            ("a rise to 124, tops tolerance 20", rise(124.0), 1.0, vec![percent("tops_tolerance", 20.0)], None),
+            ("a rise to 124, tops tolerance 20, prices times 8e305", rise(124.0), 8e305, vec![percent("tops_tolerance", 20.0)], None),
+            ("a rise to 122, tops tolerance 20, prices times 8e305", rise(122.0), 8e305, vec![percent("tops_tolerance", 20.0)], Some(37)),
         ];
         for (label, anchors, factor, inputs, at) in rows {
             for (kind, direction, anchors) in [
@@ -2231,8 +2280,7 @@ mod tests {
                 for (id, value) in inputs.clone() {
                     study.set_input(id, value).unwrap();
                 }
-                let scaled: Vec<_> = anchors.iter().map(|price| price * factor).collect();
-                let got: Vec<_> = found(&mut study, &path(&scaled))
+                let got: Vec<_> = found(&mut study, &scaled(path(&anchors), factor))
                     .iter()
                     .filter(|f| f.kind == kind && f.status == FormationStatus::Confirmed)
                     .map(|f| (f.direction.unwrap(), f.confirmed_at.unwrap()))
