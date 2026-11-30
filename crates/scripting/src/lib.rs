@@ -121,7 +121,8 @@ impl Script {
     }
 
     /// What the last full recalculation on bars of a study of this script that ended without an
-    /// error or limit spent on each line, when profiling was on; `None` before one.
+    /// error or limit spent on each line, when profiling was on; `None` before one. Its lines
+    /// count as [`ScriptError::line`] counts them.
     pub fn profile(&self) -> Option<Profile> {
         self.profile
             .lock()
@@ -136,7 +137,8 @@ impl Script {
 pub struct ScriptError {
     /// The problem, without its position.
     pub message: String,
-    /// One-based line, or 0 when the error has no position.
+    /// One-based line, or 0 when the error has no position. A line ends at a line feed, and at a
+    /// carriage return that ends a `//` comment, as the engine counts lines.
     pub line: usize,
     /// One-based column in characters, or 0 when the error has no position.
     pub column: usize,
@@ -156,28 +158,22 @@ impl ScriptError {
 
     /// The byte range of `text` the error points at: the name or number at its line and column,
     /// or the single character there. Empty at the start of the text for an error without a
-    /// position, and at the end of the line for a column past it, or of the text for a line past
-    /// it.
+    /// position, and at the end of the line, before its line break, for a column past it, or of
+    /// the text for a line past it. Lines count as [`ScriptError::line`] counts them.
     pub fn span(&self, text: &str) -> Range<usize> {
         if self.line == 0 {
             return 0..0;
         }
-        // Lines end at `\n`, as the scanner counts them.
-        let mut start = 0;
-        for _ in 1..self.line {
-            match text[start..].find('\n') {
-                Some(end) => start += end + 1,
-                None => return text.len()..text.len(),
-            }
-        }
-        let line = text[start..].split('\n').next().unwrap_or_default();
-        if self.column == 0 {
-            return start..start;
-        }
-        let Some((at, c)) = line.char_indices().nth(self.column - 1) else {
-            return start + line.len()..start + line.len();
+        let Some(line) = line_range(text, self.line) else {
+            return text.len()..text.len();
         };
-        let at = start + at;
+        if self.column == 0 {
+            return line.start..line.start;
+        }
+        let Some((at, c)) = text[line.clone()].char_indices().nth(self.column - 1) else {
+            return line.end..line.end;
+        };
+        let at = line.start + at;
         let word = |c: char| c.is_alphanumeric() || c == '_';
         if !word(c) {
             return at..at + c.len_utf8();
@@ -185,6 +181,27 @@ impl ScriptError {
         text[..at].trim_end_matches(word).len()
             ..text.len() - text[at..].trim_start_matches(word).len()
     }
+}
+
+/// The byte range of the one-based `line` of `text`, without the line break that ends it, or
+/// `None` for line 0 and for a line past the text. Lines end as the engine counts them: at a line
+/// feed, and at a carriage return that ends a `//` comment; the carriage return of a carriage
+/// return and line feed belongs to the break, and any other carriage return is a character of its
+/// line.
+pub(crate) fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
+    let feeds = text.match_indices('\n').map(|(at, _)| at);
+    let mut breaks: Vec<usize> = feeds.chain(rhai::syntax::comment_line_ends(text)).collect();
+    breaks.sort_unstable();
+    let start = match line {
+        0 => return None,
+        1 => 0,
+        _ => breaks.get(line - 2)? + 1,
+    };
+    let mut end = breaks.get(line - 1).copied().unwrap_or(text.len());
+    if text[end..].starts_with('\n') && text[..end].ends_with('\r') {
+        end -= 1;
+    }
+    Some(start..end)
 }
 
 impl std::fmt::Display for ScriptError {
