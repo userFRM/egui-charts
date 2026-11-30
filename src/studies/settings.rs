@@ -1786,6 +1786,10 @@ impl Indicator for ConfiguredStudy {
     fn drawing_plot(&self, index: usize) -> Option<usize> {
         self.study.drawing_plot(index)
     }
+    #[cfg(feature = "drawings")]
+    fn drawing_replaces_plot(&self, line: usize) -> bool {
+        self.aligned.is_none() && self.study.drawing_replaces_plot(line)
+    }
     fn candles(&self) -> &[super::StudyCandle] {
         if self.aligned.is_some() {
             &self.aligned_candles
@@ -3473,6 +3477,7 @@ mod tests {
 
     /// Guards #3898: every catalogue study that lists Symbol draws, on a symbol whose history
     /// has the chart's bar times, every kind of output it draws on the chart's own bars.
+    /// Drawings replacing value plots can fall back to those same values on the other bars.
     #[test]
     fn studies_listing_symbol_keep_every_output_on_it() {
         use crate::model::BarClock;
@@ -3534,6 +3539,18 @@ mod tests {
             }
             study.update_data(&bars, 0, &[]);
             let own = kinds(&study);
+            #[cfg(feature = "drawings")]
+            let replacements: Vec<_> = (0..study.line_count())
+                .filter(|&line| study.drawing_replaces_plot(line))
+                .map(|line| {
+                    (
+                        line,
+                        (0..bars.len())
+                            .map(|bar| study.values().value(line, bar))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
             study
                 .set_input("calculation_symbol", InputValue::Symbol("X".into()))
                 .unwrap();
@@ -3547,9 +3564,24 @@ mod tests {
             };
             study.update_data(&bars, 0, &[source]);
             let other = kinds(&study);
+            #[cfg(feature = "drawings")]
+            let numeric_fallback = !replacements.is_empty()
+                && replacements.iter().all(|(line, expected)| {
+                    !study.drawing_replaces_plot(*line)
+                        && expected.iter().any(Option::is_some)
+                        && (0..bars.len())
+                            .map(|bar| study.values().value(*line, bar))
+                            .eq(expected.iter().copied())
+                });
             let missing: Vec<_> = own
                 .into_iter()
-                .filter(|kind| !other.contains(kind))
+                .filter(|kind| {
+                    #[cfg(feature = "drawings")]
+                    if *kind == "drawings" && numeric_fallback {
+                        return false;
+                    }
+                    !other.contains(kind)
+                })
                 .collect();
             if !missing.is_empty() {
                 lost.push((name, missing));

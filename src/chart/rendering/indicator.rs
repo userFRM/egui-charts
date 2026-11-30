@@ -581,11 +581,12 @@ impl IndicatorRenderer {
         let mut tooltip_shown = false;
 
         for line_idx in 0..line_count {
-            // Plot 0 is painted as the drawings it styles.
+            // Replaced values remain available to readouts and scales.
             #[cfg(feature = "drawings")]
-            if line_idx == 0
-                && !indicator.drawings().is_empty()
-                && indicator.drawings_use_plot_style()
+            if indicator.drawing_replaces_plot(line_idx)
+                || (line_idx == 0
+                    && !indicator.drawings().is_empty()
+                    && indicator.drawings_use_plot_style())
             {
                 continue;
             }

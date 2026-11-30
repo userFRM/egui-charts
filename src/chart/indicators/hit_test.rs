@@ -141,9 +141,13 @@ fn hit_test_indicator_line<F>(
 where
     F: Fn(f64) -> f32,
 {
-    // Plot 0 is hit through the drawings it styles, which the callers test first.
+    // Replaced plots are hit through their drawings, which the callers test first.
     #[cfg(feature = "drawings")]
-    if line_idx == 0 && !indicator.drawings().is_empty() && indicator.drawings_use_plot_style() {
+    if indicator.drawing_replaces_plot(line_idx)
+        || (line_idx == 0
+            && !indicator.drawings().is_empty()
+            && indicator.drawings_use_plot_style())
+    {
         return None;
     }
     let mut plot = indicator.plot_style(line_idx);

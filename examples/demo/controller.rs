@@ -12994,6 +12994,351 @@ mod tests {
         }
     }
 
+    /// Browser-created wedges paint each styled boundary once and select before discovery.
+    #[test]
+    fn indicator_browser_draws_wedges_from_their_pivots() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, TreeId};
+        use egui_charts::studies::InputValue;
+        use egui_charts::widget::ChartElementId;
+
+        fn plot_control(
+            nodes: &[(NodeId, Node)],
+            plot: &str,
+            accepts: impl Fn(&Node) -> bool,
+        ) -> NodeId {
+            let row = control(nodes, plot).1.bounds().unwrap();
+            let row_y = (row.y0 + row.y1) / 2.0;
+            let distance = |node: &Node| {
+                let bounds = node.bounds().unwrap();
+                ((bounds.y0 + bounds.y1) / 2.0 - row_y).abs()
+            };
+            nodes
+                .iter()
+                .filter(|(_, node)| accepts(node))
+                .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+                .expect("control beside its plot label")
+                .0
+        }
+
+        fn segments(
+            shapes: &[egui::epaint::ClippedShape],
+            color: egui::Color32,
+        ) -> Vec<([egui::Pos2; 2], f32)> {
+            fn collect(
+                shape: &egui::Shape,
+                color: egui::Color32,
+                out: &mut Vec<([egui::Pos2; 2], f32)>,
+            ) {
+                match shape {
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            collect(shape, color, out);
+                        }
+                    }
+                    egui::Shape::LineSegment { points, stroke } if stroke.color == color => {
+                        out.push((*points, stroke.width));
+                    }
+                    egui::Shape::Path(path)
+                        if path.stroke.color == egui::epaint::ColorMode::Solid(color) =>
+                    {
+                        out.extend(
+                            path.points
+                                .windows(2)
+                                .map(|p| ([p[0], p[1]], path.stroke.width)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for shape in shapes {
+                collect(&shape.shape, color, &mut out);
+            }
+            out
+        }
+        for (name, sign) in [("Rising Wedge", 1.0), ("Falling Wedge", -1.0)] {
+            for light in [false, true] {
+                for inverted in [false, true] {
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+                    let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                    let mut app = DemoApp::new_at(
+                        &eframe::CreationContext::_new_kittest(ctx.clone()),
+                        start,
+                        true,
+                    );
+                    app.live.set_paused(true);
+                    settle(&mut app, &ctx);
+                    app.theme_choice = Some(if light { "light" } else { "dark" }.into());
+                    app.theme = if light { Theme::light() } else { Theme::dark() };
+                    *app.chart = Chart::new(BarData::new());
+                    app.chart.set_theme(&ctx, &app.theme);
+                    app.chart.price_scale_mut().options_mut().invert_scale = inverted;
+                    let path = [12.0, 10.0, 15.0, 20.0, 17.0, 14.0, 19.0, 23.0, 21.0, 20.0];
+                    let mut closes: Vec<_> = (0..=54)
+                        .map(|i| {
+                            let at = (i / 6).min(8);
+                            path[at] + (path[at + 1] - path[at]) * (i - at * 6) as f64 / 6.0
+                        })
+                        .collect();
+                    closes.extend([19.8, 19.6, 19.4, 19.2, 19.0, 17.5]);
+                    let bars: Vec<_> = closes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            let c = c * sign;
+                            Bar::new(
+                                start + chrono::TimeDelta::minutes(i as i64),
+                                c,
+                                c,
+                                c,
+                                c,
+                                1.0,
+                            )
+                        })
+                        .collect();
+                    app.chart.set_data(SeriesId::MAIN, bars.clone());
+                    app.chart.fit_content();
+                    let size = egui::vec2(1440.0, 900.0);
+                    app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+                    for _ in 0..3 {
+                        ui_frame(&ctx, size, vec![], |ui| {
+                            app.ui(ui, &mut eframe::Frame::_new_kittest())
+                        });
+                    }
+                    let texts = ui_frame(&ctx, size, vec![egui::Event::Text(name.into())], |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    let row = texts.iter().find(|(text, _)| text == name).unwrap().1;
+                    ui_click(&ctx, size, row.center(), |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    app.indicator_dialog.close();
+                    let id = app
+                        .chart
+                        .indicators()
+                        .find(|(_, study)| study.name() == name)
+                        .unwrap()
+                        .0;
+                    assert!(
+                        app.chart
+                            .indicator_mut(id)
+                            .unwrap()
+                            .inputs()
+                            .iter()
+                            .any(|i| i.id == "touches" && i.value == InputValue::Length(2))
+                    );
+                    let capture = |app: &mut DemoApp| {
+                        for _ in 0..18 {
+                            ui_frame(&ctx, size, vec![], |ui| {
+                                app.ui(ui, &mut eframe::Frame::_new_kittest())
+                            });
+                        }
+                        app.chart.clear_selection();
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    size,
+                                )),
+                                events: vec![egui::Event::PointerGone],
+                                ..Default::default()
+                            },
+                            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+                        );
+                        let shapes = std::mem::take(&mut output.shapes);
+                        output.drop_without_applying_deltas();
+                        shapes
+                    };
+                    let shapes = capture(&mut app);
+                    let map = app.chart.get_chart_mapping();
+                    let mark_color = app.chart.indicator_mut(id).unwrap().plot_style(2).color;
+                    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "breakout triangle");
+                    let early = egui::pos2(map.idx_to_x(12), map.price.price_to_y(sign * 19.25));
+                    let color = app
+                        .chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .plot_style(if sign > 0.0 { 0 } else { 1 })
+                        .color;
+                    assert!(
+                        segments(&shapes, color)
+                            .iter()
+                            .any(|(p, _)| p[0].x <= map.idx_to_x(6) + 0.01
+                                && p[1].x >= map.idx_to_x(60) - 0.01),
+                        "{name} spans its pivots"
+                    );
+                    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && (t.pos.x - map.idx_to_x(60)).abs() < 140.0 && (t.pos.y - map.price.price_to_y(sign * 19.0)).abs() < 40.0)), "breakout caption near its mark");
+                    app.chart.clear_selection();
+                    ui_click(&ctx, size, early, |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    assert_eq!(
+                        app.chart.selected_element(),
+                        Some(ChartElementId::Indicator(id))
+                    );
+                    app.chart.clear_selection();
+
+                    app.open_indicator_settings(id);
+                    for _ in 0..3 {
+                        draw(&ctx, &mut app, vec![]);
+                    }
+                    let act = |app: &mut DemoApp, target_node, action, data| {
+                        draw(
+                            &ctx,
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action,
+                                target_tree: TreeId::ROOT,
+                                target_node,
+                                data,
+                            })],
+                        );
+                    };
+                    let click = |app: &mut DemoApp, label: &str| {
+                        let nodes = draw(&ctx, app, vec![]);
+                        act(app, control(&nodes, label).0, Action::Click, None);
+                    };
+                    click(&mut app, "Style");
+                    let colors = [
+                        egui::Color32::from_rgba_unmultiplied(255, 0, 255, 128),
+                        egui::Color32::from_rgb(0, 255, 255),
+                    ];
+                    for (plot, color) in colors.iter().enumerate() {
+                        let plot_name = ["Upper Line", "Lower Line"][plot];
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let target =
+                            plot_control(&nodes, plot_name, |node| node.role() == Role::ColorWell);
+                        act(&mut app, target, Action::Click, None);
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let mut channels: Vec<_> = nodes
+                            .iter()
+                            .filter(|(_, n)| {
+                                n.role() == Role::SpinButton && n.label() != Some("Line width")
+                            })
+                            .collect();
+                        assert_eq!(channels.len(), 4, "RGBA controls");
+                        channels.sort_by(|a, b| {
+                            a.1.bounds()
+                                .unwrap()
+                                .x0
+                                .total_cmp(&b.1.bounds().unwrap().x0)
+                        });
+                        for ((node, _), value) in
+                            channels.into_iter().zip(color.to_srgba_unmultiplied())
+                        {
+                            act(
+                                &mut app,
+                                *node,
+                                Action::SetValue,
+                                Some(ActionData::NumericValue(f64::from(value))),
+                            );
+                        }
+                        // Clicking the same colour well closes its popup without cancelling the edit.
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let well =
+                            plot_control(&nodes, plot_name, |node| node.role() == Role::ColorWell);
+                        act(&mut app, well, Action::Click, None);
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let width = plot_control(&nodes, plot_name, |node| {
+                            node.label() == Some("Line width")
+                        });
+                        act(
+                            &mut app,
+                            width,
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(if plot == 0 { 3.0 } else { 5.0 })),
+                        );
+                    }
+                    let nodes = draw(&ctx, &mut app, vec![]);
+                    let pattern = plot_control(&nodes, "Upper Line", |node| {
+                        node.label() == Some("Line pattern")
+                    });
+                    act(&mut app, pattern, Action::Click, None);
+                    click(&mut app, "Dashed");
+                    click(&mut app, "Apply");
+                    assert!(!app.indicator_settings.is_open());
+                    let shapes = capture(&mut app);
+                    for (plot, color) in colors.iter().enumerate() {
+                        let settings = app.chart.indicator_mut(id).unwrap().settings();
+                        assert_eq!(settings.plots[plot].color, *color);
+                        let lines = segments(&shapes, *color);
+                        assert!(
+                            !lines.is_empty(),
+                            "{name}, light={light}, inverted={inverted}, plot={plot}"
+                        );
+                        assert!(
+                            lines
+                                .iter()
+                                .all(|(_, w)| *w == if plot == 0 { 3.0 } else { 5.0 })
+                        );
+                        // A solid lower boundary is one stroke; a dashed upper has disjoint segments.
+                        if plot == 1 {
+                            assert_eq!(lines.len(), 1, "no numerical overpaint");
+                        } else {
+                            assert!(lines.len() > 2);
+                            assert!(lines.windows(2).all(|p| p[0].0[1].x < p[1].0[0].x));
+                        }
+                    }
+                    app.open_indicator_settings(id);
+                    for _ in 0..3 {
+                        draw(&ctx, &mut app, vec![]);
+                    }
+                    click(&mut app, "Style");
+                    click(&mut app, "Upper Line");
+                    click(&mut app, "Apply");
+                    let shapes = capture(&mut app);
+                    assert!(segments(&shapes, colors[0]).is_empty());
+                    assert_eq!(segments(&shapes, colors[1]).len(), 1);
+                    app.open_indicator_settings(id);
+                    for _ in 0..3 {
+                        draw(&ctx, &mut app, vec![]);
+                    }
+                    click(&mut app, "Style");
+                    click(&mut app, "Confirmed Breakout");
+                    click(&mut app, "Apply");
+                    let shapes = capture(&mut app);
+                    let map = app.chart.get_chart_mapping();
+                    assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "hidden breakout triangle");
+                    assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && (t.pos.x-map.idx_to_x(60)).abs()<140.0 && (t.pos.y-map.price.price_to_y(sign*19.0)).abs()<40.0)));
+                    assert_eq!(segments(&shapes, colors[1]).len(), 1);
+                    let mut invalidated = bars;
+                    for (bar, close) in invalidated
+                        .iter_mut()
+                        .enumerate()
+                        .skip(49)
+                        .map(|(i, b)| (b, sign * (30.0 + i as f64)))
+                    {
+                        bar.open = close;
+                        bar.high = close;
+                        bar.low = close;
+                        bar.close = close;
+                    }
+                    app.chart.set_data(SeriesId::MAIN, invalidated);
+                    let shapes = capture(&mut app);
+                    assert!(app.chart.indicator_mut(id).unwrap().drawings().is_empty());
+                    assert!(
+                        segments(&shapes, colors[1]).is_empty(),
+                        "old numerical tail stays undrawn"
+                    );
+                    let map = app.chart.get_chart_mapping();
+                    let old = egui::pos2(
+                        map.idx_to_x(47),
+                        map.price.price_to_y(sign * (10.0 + (47.0 - 6.0) / 6.0)),
+                    );
+                    ui_click(&ctx, size, old, |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    assert_ne!(
+                        app.chart.selected_element(),
+                        Some(ChartElementId::Indicator(id))
+                    );
+                }
+            }
+        }
+    }
+
     /// Quick search executes catalogue entries as well as opening settings.
     #[test]
     fn quick_search_executes_studies_tools_and_settings() {

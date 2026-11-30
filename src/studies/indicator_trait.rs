@@ -1019,6 +1019,16 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
+    /// Whether drawing geometry replaces rendering and hit testing of output `line`.
+    /// Values still supply readouts, scale tags and alerts. Return true even without current
+    /// geometry when historical values should stay undrawn. False by default; the plot-0
+    /// replacement of `drawings_use_plot_style` applies independently.
+    #[cfg(feature = "drawings")]
+    fn drawing_replaces_plot(&self, line: usize) -> bool {
+        let _ = line;
+        false
+    }
+
     /// Market Profile settings of a study whose session profiles the chart builds with
     /// [`to_tpo_profiles`](crate::model::to_tpo_profiles) and draws on the price pane, beside
     /// each session's bars, as it does for the TPO chart type. `None` by default.
