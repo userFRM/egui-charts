@@ -1189,6 +1189,7 @@ mod tests {
         ];
         let mut missed = reached;
         missed[4] = (104.99, 104.0);
+        let scaled_missed = missed.map(|(high, low)| (high * 1e306, low * 1e306));
         // A NaN bar before bar 4 has no value, and a bar touching zero before bar 6 a leg value;
         // neither is counted in the pivot legs.
         let mut skipped = LEGS.to_vec();
@@ -1354,6 +1355,13 @@ mod tests {
                 "deviation missed",
                 alone(),
                 &missed,
+                &[(2, false)],
+                &[None; 7],
+            ),
+            (
+                "deviation missed at large finite prices",
+                alone(),
+                &scaled_missed,
                 &[(2, false)],
                 &[None; 7],
             ),
