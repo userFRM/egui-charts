@@ -1563,6 +1563,17 @@ fn observe(
     };
     let seen = seen_at(index);
     if previous.is_some_and(|previous| previous.seen == seen) {
+        // A study may carry another message for the same forming bar, as after a history it
+        // reads updates, and the message of its latest calculation is the one an alert delivers.
+        let kept = run
+            .intervals
+            .get_mut(&timeframe)
+            .and_then(VecDeque::back_mut);
+        if let Some(kept) =
+            kept.filter(|kept| kept.holds && timeframe == alert.timeframe.unwrap_or_default())
+        {
+            kept.text = rules.iter().find_map(|(src, _)| text(src, index));
+        }
         run.set_available(timeframe, true);
         return true;
     }
@@ -5137,11 +5148,13 @@ mod tests {
     #[test]
     fn trigger_time_of_a_mixed_interval_message_is_the_firing_time() {
         // The one-minute study rises through 100 while the five-minute bar stays as it was. The
-        // other placeholders read the first condition's interval and bar, not the firing one.
+        // other placeholders read the first condition's interval and bar, not the firing one, and
+        // the message its source carries reads its latest calculation of that bar.
         let host = Host::new(vec![
             serde_json::from_value(serde_json::json!({
                 "symbol":"SYM", "timeframe":"Min5", "condition":{"Above":50.0},
-                "message":"{{trigger_time}} {{interval}} {{close}}", "frequency":"OncePerBar",
+                "message":"{{trigger_time}} {{interval}} {{close}} {{alert_message}}",
+                "frequency":"OncePerBar",
                 "additional_timeframes":["Min1"],
                 "additional_conditions":[{
                     "source":{"Study":{"id":"s","output":0}}, "condition":{"Above":100.0}
@@ -5163,7 +5176,7 @@ mod tests {
                 &[(&five, &slow[..]), (&one, &fast[..])],
                 time(now),
                 |_, _, _| Some(study),
-                |_, _, _| None,
+                |_, _, _| Some(format!("at {now}")),
             );
         }
         let fired: Vec<_> = host
@@ -5176,7 +5189,10 @@ mod tests {
             .collect();
         assert_eq!(
             fired,
-            [(time(170), "1970-01-01T00:02:50+00:00 5min 99".to_owned())],
+            [(
+                time(170),
+                "1970-01-01T00:02:50+00:00 5min 99 at 170".to_owned()
+            )],
             "the alert fires at 00:02:50"
         );
     }
