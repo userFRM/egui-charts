@@ -33,7 +33,8 @@ pub enum InputKind {
     AutoTimeframe(Option<crate::model::Timeframe>),
     /// A host-resolved symbol, or the chart symbol.
     Symbol,
-    /// Text on one line.
+    /// Text on one line, kept as entered: leading and trailing spaces, and text of spaces
+    /// alone, are part of the value. Control characters, line breaks among them, are refused.
     Text,
     /// A time of day in hours and minutes, edited as two-digit hour and minute fields.
     TimeOfDay,
@@ -165,10 +166,11 @@ impl StudyInput {
             | (InputKind::Timeframe | InputKind::AutoTimeframe(_), InputValue::Timeframe(_)) => {
                 true
             }
-            (InputKind::Symbol, InputValue::Symbol(value))
-            | (InputKind::Text, InputValue::Text(value)) => {
+            (InputKind::Symbol, InputValue::Symbol(value)) => {
                 value.trim() == value && !value.chars().any(char::is_control)
             }
+            // Spaces are part of a text value; control characters, line breaks among them, are not.
+            (InputKind::Text, InputValue::Text(value)) => !value.chars().any(char::is_control),
             (InputKind::TimeOfDay, InputValue::TimeOfDay(time)) => {
                 time.second() == 0 && time.nanosecond() == 0
             }

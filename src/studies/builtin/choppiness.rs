@@ -12,7 +12,7 @@ use egui::Color32;
 /// The first value is on bar `period - 1`; the first bar's true range is its high minus its low.
 ///
 /// The pane draws dashed levels at 61.8 and 38.2, with the band between them filled in light blue
-/// at a tenth of full opacity, and a solid middle line at 50 in `#787B86` at half opacity. A true
+/// at a tenth of full opacity, and a dashed middle line at 50 in `#787B86` at half opacity. A true
 /// range can reach back past the window to a gap, so a reading can pass 100.
 #[derive(Clone, Debug)]
 pub struct ChoppinessIndex {
@@ -112,7 +112,7 @@ impl ChoppinessIndex {
 impl Indicator for ChoppinessIndex {
     crate::studies::inputs::study_inputs!(self;
         period: length("Period", 1, usize::MAX),
-        offset: integer("Offset", i32::MIN, i32::MAX)
+        offset: integer("Offset", -500, 500)
     ; {});
 
     fn plot_offset(&self, _line: usize) -> isize {
@@ -183,15 +183,6 @@ impl Indicator for ChoppinessIndex {
         Some([0, 1])
     }
 
-    /// The middle line is solid, the outer levels dashed.
-    fn level_style(&self, value: f64) -> crate::model::LineStyle {
-        if value == 50.0 {
-            crate::model::LineStyle::Solid
-        } else {
-            crate::model::LineStyle::Dashed
-        }
-    }
-
     fn pane(&self) -> crate::studies::StudyPane {
         crate::studies::StudyPane {
             height: None,
@@ -230,7 +221,7 @@ impl Indicator for ChoppinessIndex {
 mod tests {
     use super::*;
     use crate::model::LineStyle;
-    use crate::studies::{ConfiguredStudy, InputValue, StudyTemplate};
+    use crate::studies::{ConfiguredStudy, InputKind, InputValue, StudyError, StudyTemplate};
 
     /// Highs 12, 11 and lows 9, 7 in the two-bar window of the last bar, with true ranges 3 and 4.
     fn bars() -> Vec<Bar> {
@@ -244,8 +235,8 @@ mod tests {
             .collect()
     }
 
-    /// The study opens with dashed one-pixel levels at 61.8 and 38.2, a solid middle line at 50 at
-    /// half opacity and a light blue band between the outer levels at a tenth of full opacity,
+    /// The study opens with dashed one-pixel levels at 61.8, 38.2 and 50, the middle at half
+    /// opacity and a light blue band between the outer levels at a tenth of full opacity,
     /// undisplaced and reading to two decimals.
     #[test]
     fn opens_with_its_bands_background_and_no_offset() {
@@ -259,7 +250,7 @@ mod tests {
                 (50.0, palette::MUTED.gamma_multiply_u8(128), "Middle Band"),
             ]
         );
-        let patterns = [LineStyle::Dashed, LineStyle::Dashed, LineStyle::Solid];
+        let patterns = [LineStyle::Dashed; 3];
         assert_eq!(settings.levels.len(), patterns.len());
         for (level, pattern) in settings.levels.iter().zip(patterns) {
             assert_eq!(
@@ -274,6 +265,79 @@ mod tests {
         );
         assert_eq!(study.plot_offset(0), 0);
         assert_eq!(study.precision(), Some(2));
+
+        // A template saved with the solid middle keeps it.
+        let mut template = StudyTemplate::from_study(&study);
+        template.settings.levels[2].pattern = LineStyle::Solid;
+        let json = serde_json::to_string(&template).unwrap();
+        let saved = serde_json::from_str::<StudyTemplate>(&json)
+            .unwrap()
+            .create()
+            .unwrap();
+        assert_eq!(saved.settings().levels[2].pattern, LineStyle::Solid);
+    }
+
+    /// Only new offset edits are bounded; older saves retain their displacement and expose it
+    /// in the control until edited.
+    #[test]
+    fn offset_edits_stay_within_500_bars_and_saved_offsets_restore() {
+        let offset = |study: &dyn Indicator| {
+            study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "offset")
+                .unwrap()
+        };
+        let mut study = ConfiguredStudy::new(Box::new(ChoppinessIndex::default()));
+        assert!(matches!(offset(&study).kind, InputKind::Integer(-500, 500)));
+        for value in [-501, 501] {
+            assert!(
+                matches!(
+                    study.set_input("offset", InputValue::Integer(value)),
+                    Err(StudyError::InvalidInput { .. })
+                ),
+                "{value}"
+            );
+        }
+        for value in [-500, 0, 500] {
+            study
+                .set_input("offset", InputValue::Integer(value))
+                .unwrap();
+            assert_eq!(study.plot_offset(0), value as isize);
+        }
+        for (saved, low, high) in [
+            (-600, -600, 500),
+            (501, -500, 501),
+            (i32::MIN, i32::MIN, 500),
+        ] {
+            let mut template = StudyTemplate::from_study(&study);
+            template
+                .inputs
+                .iter_mut()
+                .find(|(id, _)| id == "offset")
+                .unwrap()
+                .1 = InputValue::Integer(saved);
+            let mut restored = template.create().unwrap();
+            assert_eq!(restored.plot_offset(0), saved as isize);
+            assert!(
+                matches!(offset(restored.as_ref()).kind, InputKind::Integer(l, h) if (l, h) == (low, high))
+            );
+            restored
+                .set_input("offset", InputValue::Integer(saved))
+                .unwrap();
+            assert!(
+                restored
+                    .set_input("offset", InputValue::Integer(502))
+                    .is_err()
+            );
+            restored
+                .set_input("offset", InputValue::Integer(0))
+                .unwrap();
+            assert!(matches!(
+                offset(restored.as_ref()).kind,
+                InputKind::Integer(-500, 500)
+            ));
+        }
     }
 
     /// The offset moves where a value is drawn and leaves the value at its source bar, through a
