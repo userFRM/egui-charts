@@ -688,11 +688,15 @@ impl Indicator for AutoDrawing {
                         return IndicatorValue::None;
                     }
                     let (index, high, low) = legs.window[half];
-                    // The average true range as a percentage of the confirming close.
-                    let threshold = atr
-                        .values()
-                        .value(0, source)
-                        .map_or(f64::NAN, |a| a / bar.close * 100.0 * multiple);
+                    // The average true range as a percentage of the confirming close. A zero
+                    // multiple skips the percentage, which can overflow for a tiny close.
+                    let threshold = atr.values().value(0, source).map_or(f64::NAN, |a| {
+                        if multiple == 0.0 {
+                            0.0
+                        } else {
+                            a / bar.close * 100.0 * multiple
+                        }
+                    });
                     // A high above the bars before it and not below those after it, then a low
                     // the other way round, so that one bar can confirm both.
                     for (is_high, price) in [(true, high), (false, low)] {
@@ -1412,8 +1416,25 @@ mod tests {
         // huge depth, the ATR warm-up or an overflowing multiple accepts none.
         let mut flat = base(7.75);
         flat[6] = Bar::new(flat[6].time, 8.0, 8.0, 8.0, 8.0, 1.0);
+        // Low 7 at bar 2, then high 11 at bar 4 confirmed by bar 6, whose ATR(1) is 10.5.
+        let steep = |low, close| {
+            fixture(&[
+                (9.5, 8.5, 9.0),
+                (9.0, 8.0, 8.5),
+                (8.5, 7.0, 7.5),
+                (9.0, 8.0, 8.5),
+                (11.0, 7.75, 8.0),
+                (10.0, 8.0, 9.0),
+                (10.5, low, close),
+            ])
+        };
         for (depth, period, multiple, data, expected) in [
             (4, 1, 0.0, base(7.75), vec![(2, 10.0), (4, 7.75)]),
+            // A zero multiple still accepts the leg when the ATR dwarfs a tiny confirming close.
+            (4, 1, 0.0, steep(1e-307, 1e-307), vec![(2, 7.0), (4, 11.0)]),
+            (4, 1, 0.0, steep(1e-308, 1e-308), vec![(2, 7.0), (4, 11.0)]),
+            (4, 1, 0.0, steep(1e-307, 9.0), vec![(2, 7.0), (4, 11.0)]),
+            (4, 10, 0.0, steep(1e-307, 1e-307), vec![]),
             (4, 1, 1.0, flat, vec![(2, 10.0), (4, 7.75)]),
             (usize::MAX, 1, 1.0, base(7.5), vec![]),
             (4, 10, 1.0, base(7.5), vec![]),
