@@ -1287,7 +1287,7 @@ mod tests {
             if name.starts_with("Abandoned Baby") {
                 use crate::chart::indicators::hit_test_indicator;
                 use crate::chart::rendering::{
-                    ChartMapping, PlotLayer, RenderContext, indicator::IndicatorRenderer,
+                    ChartMapping, IndicatorRenderer, PlotLayer, RenderContext,
                 };
                 use crate::scales::{PriceMap, PriceRange, PriceTransform};
                 use egui::{Context, Pos2, RawInput, Rect, Shape};
