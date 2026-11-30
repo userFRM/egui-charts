@@ -580,6 +580,21 @@ fn sample_widgets() -> [WidgetBarWidget; 2] {
     ]
 }
 
+/// The exchanges of the demo symbols, each once in the order first listed, for the exchange
+/// menus of the symbol searches.
+fn demo_exchanges() -> Vec<String> {
+    let mut sources = Vec::new();
+    for exchange in DemoSymbol::symbols()
+        .into_iter()
+        .filter_map(|row| row.exchange)
+    {
+        if !sources.contains(&exchange) {
+            sources.push(exchange);
+        }
+    }
+    sources
+}
+
 impl DemoApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Box<Self> {
         Self::new_at(cc, chrono::Utc::now(), false)
@@ -1040,16 +1055,7 @@ impl DemoApp {
         app.compare_dialog.set_search_service(Some(search));
         app.symbol_search.set_storage(app.storage.clone());
         app.compare_dialog.set_storage(app.storage.clone());
-        let mut sources = Vec::new();
-        for exchange in DemoSymbol::symbols()
-            .into_iter()
-            .filter_map(|row| row.exchange)
-        {
-            if !sources.contains(&exchange) {
-                sources.push(exchange);
-            }
-        }
-        app.symbol_search.set_sources(sources);
+        app.symbol_search.set_sources(demo_exchanges());
         if let Some(row) = DemoSymbol::symbols()
             .into_iter()
             .find(|row| row.symbol == symbol)
@@ -1589,10 +1595,33 @@ impl DemoApp {
         }
         self.indicator_settings
             .set_time_zones(self.chart_time_zones());
+        // Symbol inputs search what the chart's symbol search offers. Recents stay with the
+        // chart's search, whose storage a second dialog would overwrite.
+        let mut search = SymbolSearchDialog::new();
+        if self.own_data.is_none() {
+            let catalog = feeds::search_catalog(&mut search);
+            search.set_search_service(Some(Arc::new(catalog)));
+            search.set_sources(demo_exchanges());
+        }
+        self.indicator_settings
+            .set_symbol_search(Some(search), self.search_symbols());
         if !self.indicator_settings.open_for_chart(&self.chart, id)
             && self.chart.series().any(|(series, _)| series == id)
         {
             self.open_comparison_settings(id);
+        }
+    }
+
+    /// The symbols the symbol searches list: on own data those of the profile and no others.
+    fn search_symbols(&self) -> Vec<egui_charts::model::Instrument> {
+        match &self.own_data {
+            Some(own) => own
+                .profile
+                .symbols
+                .iter()
+                .map(|symbol| egui_charts::model::Instrument::new(symbol.as_str()))
+                .collect(),
+            None => DemoSymbol::symbols(),
         }
     }
 
@@ -1665,16 +1694,7 @@ impl DemoApp {
         }
         self.show_layout_copy_prompt(ctx);
 
-        // On own data the search offers the symbols of the profile and no others.
-        let symbols = match &self.own_data {
-            Some(own) => own
-                .profile
-                .symbols
-                .iter()
-                .map(|symbol| egui_charts::model::Instrument::new(symbol.as_str()))
-                .collect(),
-            None => DemoSymbol::symbols(),
-        };
+        let symbols = self.search_symbols();
         self.sync_comparisons();
         let action = self.compare_dialog.show(ctx, &symbols);
         self.handle_comparison(action);
@@ -6488,6 +6508,62 @@ mod tests {
         );
     }
 
+    /// A study's Symbol input opens the demo's symbol search, with its filter menus, and the
+    /// chosen result is the symbol the study is calculated on after Apply.
+    #[test]
+    fn study_symbol_inputs_open_the_demo_symbol_search() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::InputValue;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            let target_node = control(&nodes, label).0;
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data: None,
+                })],
+            );
+        };
+        let id = app
+            .chart
+            .add_indicator(Box::new(egui_charts::studies::SMA::new(9)));
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        click(&mut app, "Symbol");
+        draw(&ctx, &mut app, vec![]);
+        let nodes = draw(&ctx, &mut app, vec![]);
+        // The menus the demo catalog supplies, which a bare search would not offer.
+        control(&nodes, "Country");
+        draw(&ctx, &mut app, vec![egui::Event::Text("STOCKB".into())]);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        click(&mut app, "STOCKB");
+        click(&mut app, "Apply");
+        assert!(!app.indicator_settings.is_open());
+        let inputs = app.chart.indicator_mut(id).unwrap().inputs();
+        assert_eq!(
+            inputs
+                .iter()
+                .find(|input| input.id == "calculation_symbol")
+                .map(|input| &input.value),
+            Some(&InputValue::Symbol("STOCKB".into()))
+        );
+    }
+
     /// Profile source and execution presentation controls reach the chart through the dialog.
     #[test]
     fn volume_profile_sources_and_sides_reach_the_demo_chart() {
@@ -7505,12 +7581,18 @@ mod tests {
                             act(&mut app, "Exchange", Action::Click, None);
                             act(&mut app, "NASDAQ", Action::Click, None);
                         }
-                        "Advance/Decline Line" => act(
-                            &mut app,
-                            "Unchanged symbol",
-                            Action::SetValue,
-                            Some(ActionData::Value("CUSTOM_UNCHANGED".into())),
-                        ),
+                        // The demo's symbol search sets the unchanged issues symbol.
+                        "Advance/Decline Line" => {
+                            act(&mut app, "Unchanged symbol", Action::Click, None);
+                            for _ in 0..2 {
+                                frame(&mut app, vec![]);
+                            }
+                            frame(&mut app, vec![egui::Event::Text("STOCKB".into())]);
+                            for _ in 0..3 {
+                                frame(&mut app, vec![]);
+                            }
+                            act(&mut app, "STOCKB", Action::Click, None);
+                        }
                         "Advance/Decline Ratio" => {}
                         "52W High/Low" => {
                             act(&mut app, "High source", Action::Click, None);
@@ -7574,11 +7656,11 @@ mod tests {
                         "Advance/Decline Line" => {
                             assert_eq!(
                                 value(&mut app, "unchanged_symbol"),
-                                InputValue::Symbol("CUSTOM_UNCHANGED".into())
+                                InputValue::Symbol("STOCKB".into())
                             );
                             assert_eq!(
                                 keys(&mut app),
-                                ["ADVANCING_ISSUES", "DECLINING_ISSUES", "CUSTOM_UNCHANGED"]
+                                ["ADVANCING_ISSUES", "DECLINING_ISSUES", "STOCKB"]
                             );
                         }
                         "Advance/Decline Ratio" => {

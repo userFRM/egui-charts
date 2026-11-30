@@ -303,6 +303,7 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
     let (levels, fill_between_levels, level_fill_color) = declared_levels(study);
     StudySettings {
         show_legend_values: true,
+        show_legend_inputs: true,
         user_edit_enabled: Some(study.user_edit_enabled()),
         help_url: study.help_url().map(str::to_owned),
         plots: (0..study.line_count())
@@ -602,6 +603,11 @@ pub struct StudySettings {
     /// Show values in the status line when the chart enables study values. Defaults to true.
     #[serde(default = "enabled_by_default")]
     pub show_legend_values: bool,
+    /// Show inputs after the name in the status line and the pane legend when the chart enables
+    /// study inputs (`ChartConfig::show_indicator_inputs`). Hiding them keeps the caption the
+    /// chart derives or the host sets. Defaults to true, also for settings saved without it.
+    #[serde(default = "enabled_by_default")]
+    pub show_legend_inputs: bool,
     /// Allow user edits through settings, legend and context controls. Host APIs remain writable.
     /// `None` keeps the permission declared by the study.
     /// Read the effective permission through [`Indicator::user_edit_enabled`].
@@ -691,10 +697,11 @@ pub struct StudySettings {
 
 impl Default for StudySettings {
     /// No plot styles, the chart's default precision and no hidden intervals, with the status
-    /// line values and the pane tint shown, as older saved settings restore them.
+    /// line values and inputs and the pane tint shown, as older saved settings restore them.
     fn default() -> Self {
         Self {
             show_legend_values: true,
+            show_legend_inputs: true,
             user_edit_enabled: None,
             help_url: None,
             plots: Vec::new(),
@@ -719,6 +726,18 @@ impl Default for StudySettings {
 
 fn enabled_by_default() -> bool {
     true
+}
+
+/// Whether the legends follow the name of `study` with its inputs, as its
+/// [`StudySettings::show_legend_inputs`] chooses. A chart's study is read without copying its
+/// settings.
+#[cfg(feature = "widget")]
+pub(crate) fn shows_legend_inputs(study: &(dyn Indicator + 'static)) -> bool {
+    #[cfg(feature = "studies")]
+    if let Some(configured) = study.concrete::<ConfiguredStudy>() {
+        return configured.settings.show_legend_inputs;
+    }
+    study.settings().show_legend_inputs
 }
 
 /// An owned settings and input snapshot without calculated study data.
