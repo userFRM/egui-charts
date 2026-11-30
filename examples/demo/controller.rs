@@ -19292,4 +19292,48 @@ mod tests {
         assert_eq!(app.chart.symbol(), "TOKENA");
         assert!(!app.chart.bars(SeriesId::MAIN).is_empty());
     }
+
+    /// The demo's Zig Zag settings show the pivot legs and turn projected pivots off.
+    #[test]
+    fn zig_zag_pivot_legs_and_projection_reach_the_demo_chart() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        };
+        let zigzag = app
+            .chart
+            .add_indicator(IndicatorFactory::new().create("ZigZag").unwrap());
+        app.open_indicator_settings(zigzag);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let nodes = draw(&ctx, &mut app, vec![]);
+        control(&nodes, "Pivot legs");
+        click(&mut app, "Calculate projected pivots");
+        click(&mut app, "Apply");
+        let study = app.chart.indicator_mut(zigzag).unwrap();
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|i| i.id == "projected_pivots")
+                .map(|i| &i.value),
+            Some(&InputValue::Toggle(false))
+        );
+    }
 }
