@@ -10,7 +10,7 @@ pub(crate) fn plot_value_color(
     bar: Option<usize>,
 ) -> Option<egui::Color32> {
     let source = match bar {
-        Some(bar) => bar.checked_add_signed(study.plot_offset(line).checked_neg()?)?,
+        Some(bar) => study.plot_source_bar(line, bar)?,
         None => study.values().len().checked_sub(1)?,
     };
     // Zero alpha can also encode a visible additive colour.
@@ -58,16 +58,16 @@ pub(crate) fn paint_price_lines(
         {
             continue;
         }
-        // Plot values are read at the bar they are drawn on, which displacement moves.
-        let value = bar.checked_add_signed(study.plot_offset(line)).map_or_else(
+        // A pivot's confirmation delay can span missing bars, so use its actual displayed bar.
+        let shown = study.plot_display_bar(line, bar);
+        let value = shown.map_or_else(
             || study.values().value(line, bar),
             |shown| study.plot_value(line, shown),
         );
         let Some(value) = value else {
             continue;
         };
-        let color = plot_value_color(study, line, bar.checked_add_signed(study.plot_offset(line)))
-            .unwrap_or(style.color);
+        let color = plot_value_color(study, line, shown).unwrap_or(style.color);
         paint(value, color);
     }
     for (index, (value, ..)) in study.pane().levels.into_iter().enumerate() {
