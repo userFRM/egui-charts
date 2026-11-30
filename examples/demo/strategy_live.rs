@@ -1373,7 +1373,7 @@ mod tests {
             app.alerts.poll(&ctx, &mut app.toasts);
         };
         // For ten minutes the chart shows neither the symbol nor the interval of any run, then
-        // the view of the first one, which the reopened demo shows while its history loads.
+        // the view of the first one.
         app.switch_symbol("TOKENA");
         app.switch_timeframe(Timeframe::Min15);
         for second in (10..=600).step_by(10) {
@@ -1447,27 +1447,28 @@ mod tests {
             reopened.update_live_strategy();
         }
         assert!(computed(&reopened));
-        // The chart then takes its history a batch of executions a frame, oldest first, so until
-        // it has loaded it ends before the bars the first run has computed.
+        // The chart then opens on the first run's view, as a saved layout would, and takes its
+        // history a batch of executions a frame, oldest first: until it has loaded, it ends
+        // inside the run's history, before the bars the run has computed.
+        reopened.switch_symbol("SAMPLE");
+        reopened.switch_timeframe(Timeframe::Min1);
         let mut lagged = false;
         for _ in 0..10_000 {
             reopened.live.advance(reopened.live.now());
             show_chart(&mut reopened, &ctx);
+            let first = &reopened.live_strategies[0];
             let end = reopened
                 .chart
                 .bars(SeriesId::MAIN)
                 .last()
                 .map(|bar| bar.time);
-            lagged |= end.is_some() && end < reopened.live_strategies[0].computed_to;
+            lagged |= end > first.run.settings.start_time && end < first.computed_to;
             reopened.update_live_strategy();
             if !reopened.live.loading() {
                 break;
             }
         }
-        assert!(
-            lagged,
-            "the reopened chart shows the first run's view while it loads"
-        );
+        assert!(lagged, "the chart loads inside the first run's history");
         draw_chart(&mut reopened, &ctx);
         reopened.update_live_strategy();
         reopened.alerts.poll(&ctx, &mut reopened.toasts);
