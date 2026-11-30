@@ -129,10 +129,8 @@ impl ExchangeDays {
     }
 
     /// When regular trading before trading day `next` last closes: the latest close of a session
-    /// window at or before the first instant of `next`, or that instant when no window closes in
-    /// the week before it. `next` starts at its exchange midnight, or the evening before at the
-    /// earliest open of a window that spans midnight, as [`day`](Self::day) counts it, and at UTC
-    /// midnight for `daily`, which has no windows.
+    /// window in the week before it, or its midnight in the exchange time zone when none closes
+    /// then. Its UTC midnight for `daily`, which has no windows.
     pub(super) fn close_before(&self, next: NaiveDate, daily: bool) -> Option<DateTime<Utc>> {
         let midnight = |date: NaiveDate| date.and_time(NaiveTime::MIN);
         if daily {
@@ -145,15 +143,6 @@ impl ExchangeDays {
                 (zone.clone(), windows.as_slice())
             });
         let instant = |local| crate::model::local_instant(zone.clone(), local);
-        let spanning_open = windows
-            .iter()
-            .filter(|w| w.close <= w.open && w.open > NaiveTime::MIN)
-            .map(|w| w.open)
-            .min();
-        let start = match spanning_open {
-            Some(open) => instant(next.pred_opt()?.and_time(open))?,
-            None => instant(midnight(next))?,
-        };
         let mut latest = None;
         for back in 1..=7 {
             let date = next.checked_sub_days(Days::new(back))?;
@@ -164,10 +153,10 @@ impl ExchangeDays {
                 } else {
                     date.and_time(window.close)
                 };
-                latest = latest.max(instant(close).filter(|close| *close <= start));
+                latest = latest.max(instant(close));
             }
         }
-        Some(latest.unwrap_or(start))
+        latest.or_else(|| instant(midnight(next)))
     }
 }
 

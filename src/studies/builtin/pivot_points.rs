@@ -1203,14 +1203,16 @@ mod tests {
     /// `three_days` ends on Wednesday 4 March at 09:00 with P 35/3, R1 43/3 and S1 28/3. Without
     /// a session that day closes at midnight, 15 hours on, so 14 hourly slots start before it;
     /// with weekday sessions from 08:00 to 17:00 it closes at 17:00, seven slots on, and a bar at
-    /// 17:30 lies past that close. The weekly rows end on Wednesday at 10:00, 110 hours before
-    /// Monday and 55 before Friday's close. Daily bars from 11 March run 20 days to the end of the
-    /// month, and monthly bars from March nine months to December, the tenth starting the next
-    /// year. Those rows take H 12, L 8 and C 11 from the period before: P 31/3, R1 38/3, S1 26/3.
-    /// Trade-based intervals have no time step, and the first period has no levels.
+    /// 17:30 lies past that close. Overnight sessions from 18:00 to 17:00, five hours behind UTC,
+    /// close at 22:00, 13 hours on. The weekly rows end on Wednesday at 10:00, 110 hours before
+    /// Monday and 55 before Friday's close, or on Friday at 10:00, 12 hours before its overnight
+    /// session closes. Daily bars from 11 March run 20 days to the end of the month, and monthly
+    /// bars from March nine months to December, the tenth starting the next year. Those rows take
+    /// H 12, L 8 and C 11 from the period before: P 31/3, R1 38/3, S1 26/3. Trade-based intervals
+    /// have no time step, and the first period has no levels.
     #[test]
     fn current_period_levels_run_to_the_end_of_their_period() {
-        use crate::model::{Session, SessionWindow};
+        use crate::model::{Session, SessionWindow, TimezoneId};
         use chrono::{NaiveTime, Weekday};
         let bar = |time: &str, (high, low, close): (f64, f64, f64)| {
             Bar::new(time.parse().unwrap(), close, high, low, close, 1.0)
@@ -1224,6 +1226,8 @@ mod tests {
             bar("2026-02-27T11:00:00Z", second),
             bar("2026-03-04T10:00:00Z", later),
         ];
+        let mut friday = weeks[..2].to_vec();
+        friday.push(bar("2026-03-06T10:00:00Z", later));
         let days = vec![
             bar("2026-02-10T00:00:00Z", first),
             bar("2026-02-11T00:00:00Z", second),
@@ -1238,17 +1242,21 @@ mod tests {
             bar("2026-03-01T00:00:00Z", later),
         ];
         let hour = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
-        let weekdays = Instrument::new("X").with_session(Session::new([SessionWindow::new(
-            [
-                Weekday::Mon,
-                Weekday::Tue,
-                Weekday::Wed,
-                Weekday::Thu,
-                Weekday::Fri,
-            ],
-            hour(8),
-            hour(17),
-        )]));
+        let traded = |open, close| {
+            Instrument::new("X").with_session(Session::new([SessionWindow::new(
+                [
+                    Weekday::Mon,
+                    Weekday::Tue,
+                    Weekday::Wed,
+                    Weekday::Thu,
+                    Weekday::Fri,
+                ],
+                hour(open),
+                hour(close),
+            )]))
+        };
+        let weekdays = traded(8, 17);
+        let overnight = traded(18, 17).with_time_zone(TimezoneId::fixed_offset(-5 * 3600).unwrap());
         let previous = [31.0 / 3.0, 38.0 / 3.0, 26.0 / 3.0];
         let wednesday = [35.0 / 3.0, 43.0 / 3.0, 28.0 / 3.0];
         let ticks = Timeframe::Ticks(std::num::NonZeroU64::new(100).unwrap());
@@ -1287,6 +1295,14 @@ mod tests {
                 None,
             ),
             (
+                "overnight session",
+                PivotTimeframe::Daily,
+                Timeframe::Hour1,
+                Some(&overnight),
+                three_days(),
+                Some((16, wednesday)),
+            ),
+            (
                 "week",
                 PivotTimeframe::Weekly,
                 Timeframe::Hour1,
@@ -1301,6 +1317,14 @@ mod tests {
                 Some(&weekdays),
                 weeks,
                 Some((56, previous)),
+            ),
+            (
+                "week of overnight sessions",
+                PivotTimeframe::Weekly,
+                Timeframe::Hour1,
+                Some(&overnight),
+                friday,
+                Some((13, previous)),
             ),
             (
                 "daily chart",
