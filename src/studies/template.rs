@@ -444,7 +444,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 18] = [
+        const NARROWED: [(&str, &str, InputValue); 19] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
@@ -463,6 +463,7 @@ impl StudyTemplate {
             ("VWAP", "plot_offset", Integer(i32::MIN)),
             ("VWMA", "plot_offset", Integer(i32::MIN)),
             ("Volume", "period", Length(1)),
+            ("ZigZag", "depth", Length(1)),
         ];
         let saved = inputs
             .iter()
@@ -699,12 +700,20 @@ impl StudyTemplate {
                     .inputs
                     .push(("show_labels".to_owned(), InputValue::Toggle(false)));
             }
-            // Sessions were only highlighted before they could be boxed and named.
-            "Trading Sessions" if !has("boxes") => {
-                for id in ["boxes", "name_labels"] {
-                    template
-                        .inputs
-                        .push((id.to_owned(), InputValue::Toggle(false)));
+            // Sessions were only highlighted before they could be boxed and named, and drew solid
+            // open, close and average lines before those had styles.
+            "Trading Sessions" if !has("boxes") || !has("open_line_style") => {
+                if !has("boxes") {
+                    for id in ["boxes", "name_labels"] {
+                        template
+                            .inputs
+                            .push((id.to_owned(), InputValue::Toggle(false)));
+                    }
+                }
+                for id in ["open_line_style", "close_line_style", "average_line_style"] {
+                    if !has(id) {
+                        template.inputs.push((id.to_owned(), InputValue::Choice(0)));
+                    }
                 }
             }
             // Every TPO profile drew its midpoint before it had a setting, and shaded its volume
@@ -1044,6 +1053,18 @@ impl StudyTemplate {
                 let declared = crate::studies::SuperTrend::default();
                 template.settings.plots.push(declared.plot_style(2));
                 template.settings.fills = hidden_fills(&declared);
+            }
+            // Lunar Phases drew only its two circles before it tinted the waxing and waning
+            // bars; hidden, the tints keep the styles they take once shown.
+            "Lunar Phases" if self.settings.plots.len() == 2 => {
+                let declared = crate::studies::LunarPhases::new();
+                template
+                    .settings
+                    .plots
+                    .extend((2..4).map(|line| crate::studies::PlotStyle {
+                        visible: false,
+                        ..declared.plot_style(line)
+                    }));
             }
             // Volume drew three plots before its smoothing line; shown once a type is chosen.
             "Volume" if self.settings.plots.len() == 3 => {
@@ -2212,6 +2233,25 @@ mod tests {
         study.calculate(&bars);
         assert_eq!(shown(restored.as_ref()), shown(&study));
 
+        // Session names saved with spaces around them, or spaces alone, restore as saved.
+        let mut sessions = StudyTemplate::from_study(&TradingSessions::new());
+        let names = [("name [0]", " Tokyo "), ("name [1]", "   ")];
+        for (id, name) in names {
+            let saved = sessions.inputs.iter_mut().find(|(saved, _)| saved == id);
+            saved.unwrap().1 = InputValue::Text(name.to_owned());
+        }
+        let json = serde_json::to_string(&sessions).unwrap();
+        let restored = serde_json::from_str::<StudyTemplate>(&json)
+            .unwrap()
+            .create()
+            .unwrap();
+        let inputs = restored.inputs();
+        for (id, name) in names {
+            let value = inputs.iter().find(|input| input.id == id);
+            let value = value.map(|input| &input.value);
+            assert_eq!(value, Some(&InputValue::Text(name.to_owned())), "{id}");
+        }
+
         // Automatic drawings keep their swing inputs, and those saved before swings could be
         // sized by volatility restore on the fixed percentage with their saved deviation.
         #[cfg(feature = "drawings")]
@@ -2758,6 +2798,12 @@ mod tests {
                 vec![("period", Length(1))],
                 vec![("period", Length(1))],
             ),
+            // Saved when the depth counted bars from 1, before projected pivots had a setting.
+            (
+                "ZigZag",
+                vec![("depth", Length(1))],
+                vec![("depth", Length(1)), ("projected_pivots", Toggle(true))],
+            ),
             (
                 "C2C Vol",
                 vec![("period", Length(1)), ("trading_days", Number(0.0))],
@@ -2886,15 +2932,36 @@ mod tests {
                 vec![("show_labels", Toggle(true))],
                 vec![("show_labels", Toggle(true))],
             ),
+            // Session lines were solid before they had styles; saved styles restore as saved.
             (
                 "Trading Sessions",
                 vec![("show [0]", Toggle(true))],
-                vec![("boxes", Toggle(false)), ("name_labels", Toggle(false))],
+                vec![
+                    ("boxes", Toggle(false)),
+                    ("name_labels", Toggle(false)),
+                    ("open_line_style", Choice(0)),
+                    ("close_line_style", Choice(0)),
+                    ("average_line_style", Choice(0)),
+                ],
             ),
             (
                 "Trading Sessions",
                 vec![("boxes", Toggle(true))],
                 vec![("boxes", Toggle(true)), ("name_labels", Toggle(true))],
+            ),
+            (
+                "Trading Sessions",
+                vec![
+                    ("boxes", Toggle(true)),
+                    ("open_line_style", Choice(2)),
+                    ("close_line_style", Choice(1)),
+                    ("average_line_style", Choice(2)),
+                ],
+                vec![
+                    ("open_line_style", Choice(2)),
+                    ("close_line_style", Choice(1)),
+                    ("average_line_style", Choice(2)),
+                ],
             ),
             // Saved before the midpoint had a setting, when every profile drew it, and before the
             // volume profile had settings, when its rows were shaded by the TPO value area.
@@ -3234,6 +3301,16 @@ mod tests {
             (
                 r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
                 vec![("exchange", Choice(0))],
+            ),
+            // Saved on origin/main b6346e7a9 with every session line shown, before the lines had
+            // styles: they restore solid.
+            (
+                r#"{"name":"Trading Sessions","inputs":[["show [0]",{"Toggle":true}],["name [0]",{"Text":"Tokyo"}],["start [0]",{"TimeOfDay":"09:00"}],["end [0]",{"TimeOfDay":"15:00"}],["zone [0]",{"TimeZone":"Asia/Tokyo"}],["show [1]",{"Toggle":true}],["name [1]",{"Text":"London"}],["start [1]",{"TimeOfDay":"08:30"}],["end [1]",{"TimeOfDay":"16:30"}],["zone [1]",{"TimeZone":"Europe/London"}],["show [2]",{"Toggle":true}],["name [2]",{"Text":"New York"}],["start [2]",{"TimeOfDay":"09:30"}],["end [2]",{"TimeOfDay":"16:00"}],["zone [2]",{"TimeZone":"America/New_York"}],["boxes",{"Toggle":true}],["name_labels",{"Toggle":true}],["range_labels",{"Toggle":false}],["average_labels",{"Toggle":false}],["open_lines",{"Toggle":true}],["close_lines",{"Toggle":true}],["average_lines",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TradingSessions.html","plots":[{"color":[6,15,38,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[38,23,0,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[1,23,19,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":0,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,1,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("open_line_style", Choice(0)),
+                    ("close_line_style", Choice(0)),
+                    ("average_line_style", Choice(0)),
+                ],
             ),
             (
                 r#"{"name":"52W High/Low","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Week52HighLowLevels.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[233,30,99,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
@@ -3715,6 +3792,8 @@ mod tests {
         let inputs = study.inputs();
         for (id, kept) in [
             ("deviation_percent", Number(3.0)),
+            ("depth", Length(10)),
+            ("projected_pivots", Toggle(true)),
             ("price_labels", Toggle(true)),
             ("change_labels", Toggle(true)),
             ("change_mode", Choice(1)),
@@ -3742,7 +3821,9 @@ mod tests {
     /// input labels retain the ids, values and styles of the saved studies. Booker Reversal and
     /// Ziv Ghost Pivots saved before their marks changed keep their colours and crosses, and
     /// Booker levels saved as whole numbers restore as the same decimals. A Parabolic SAR saved
-    /// with its two trend plots restores one, as the chart showed it.
+    /// with its two trend plots restores one, as the chart showed it. A Lunar Phases saved before
+    /// it tinted the waxing and waning bars restores its circles as saved and the tints hidden,
+    /// and saving it again keeps them so.
     #[test]
     fn saved_studies_keep_the_plots_they_had_before_their_defaults_gained_more() {
         // Literal defaults saved on origin/main 834e0d769, before interval anchors and smoothing.
@@ -4490,6 +4571,31 @@ mod tests {
         expected.price_line_plots = vec![0];
         expected.untagged_plots = vec![0];
         assert_eq!(restored.settings(), expected);
+
+        // Saved on origin/main b6346e7a9, with the New Moon recoloured and the Full Moon hidden.
+        let saved: StudyTemplate = serde_json::from_str(
+            r#"{"name":"Lunar Phases","inputs":[["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.LunarPhases.html","plots":[{"color":[255,0,0,255],"width":2.0,"pattern":"Solid","plot_type":"Circles","visible":true},{"color":[128,128,128,128],"width":2.0,"pattern":"Solid","plot_type":"Circles","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[1,3,8,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+        )
+        .unwrap();
+        let restored = saved.create().unwrap();
+        let mut expected = saved.settings.clone();
+        expected
+            .plots
+            .extend(
+                [palette::BLUE, palette::WHITE].map(|color| crate::studies::PlotStyle {
+                    color: color.gamma_multiply_u8(13),
+                    width: 1.0,
+                    pattern: crate::model::LineStyle::Solid,
+                    plot_type: PlotType::BackgroundColor,
+                    visible: false,
+                }),
+            );
+        expected.plot_variants.resize(4, Vec::new());
+        assert_eq!(restored.settings(), expected);
+        let again = StudyTemplate::from_study(restored.as_ref())
+            .create()
+            .unwrap();
+        assert_eq!(again.settings(), expected);
     }
 
     /// A Connors RSI saved with guides at 70, 50 and 30 and a Correlation Coefficient saved with
