@@ -712,46 +712,35 @@ pub(crate) const HELPERS: &[Helper] = &[
     Helper {
         name: "alert",
         group: Group::Alerts,
-        signature: "alert(message, condition)",
-        summary: "An alert condition named message, a string written in the call, which holds on a \
-                  bar when the last call with that message on the bar gives true; condition is \
-                  true or false. The alert dialog offers it as the study's condition. A script \
-                  declares at most 32 messages.",
+        signature: "alert(name, condition)",
+        summary: "An alert condition named name, a string written in the call, which holds on a \
+                  bar when the last call with that name on the bar gives true; condition is true \
+                  or false. The alert dialog offers it as the study's condition. A script \
+                  declares at most 32 names.",
+        register: |engine, name| {
+            engine.register_fn(
+                name,
+                |context: NativeCallContext, alert: ImmutableString, condition: Dynamic| {
+                    hold(&context, &alert, &condition)
+                },
+            );
+        },
+    },
+    Helper {
+        name: "alert",
+        group: Group::Alerts,
+        signature: "alert(name, condition, message)",
+        summary: "alert(name, condition) with the message an alert on the condition starts with, \
+                  a string written in the call or a raw string, which the alert dialog fills in \
+                  when the condition is chosen; placeholders such as {{close}} are filled in when \
+                  the alert fires. Calls of one name give one message.",
         register: |engine, name| {
             engine.register_fn(
                 name,
                 |context: NativeCallContext,
-                 message: ImmutableString,
-                 condition: Dynamic|
-                 -> Result<()> {
-                    let at = runtime::with(|run| {
-                        (run.spec.alerts.iter()).position(|declared| **declared == *message)
-                    })
-                    .flatten();
-                    let Some(at) = at else {
-                        return Err(refused(
-                            &context,
-                            format!(
-                                "alert {message:?} is not declared; write its message as a \
-                                 string in the call"
-                            ),
-                        ));
-                    };
-                    let Ok(condition) = condition.as_bool() else {
-                        let kind = syntax::type_name(&condition);
-                        return Err(refused(
-                            &context,
-                            format!("alert {message:?} takes true or false; got {kind}"),
-                        ));
-                    };
-                    let span = span(context.call_position());
-                    runtime::with(|run| {
-                        let column = run.spec.plots.len() + at;
-                        run.row[column] = if condition { 1.0 } else { 0.0 };
-                        run.mark(span);
-                    });
-                    Ok(())
-                },
+                 alert: ImmutableString,
+                 condition: Dynamic,
+                 _message: ImmutableString| { hold(&context, &alert, &condition) },
             );
         },
     },
@@ -1202,6 +1191,33 @@ fn time(engine: &mut Engine, name: &'static str, read: fn(chrono::DateTime<chron
 /// An error of the call at the calling position.
 pub(crate) fn refused(context: &NativeCallContext, message: String) -> Box<EvalAltResult> {
     EvalAltResult::ErrorRuntime(message.into(), context.call_position()).into()
+}
+
+/// Whether the alert condition named `name` holds on this bar, as a call of `alert` gives it.
+fn hold(context: &NativeCallContext, name: &str, condition: &Dynamic) -> Result<()> {
+    let at =
+        runtime::with(|run| (run.spec.alerts.iter()).position(|declared| declared.name == name))
+            .flatten();
+    let Some(at) = at else {
+        return Err(refused(
+            context,
+            format!("alert {name:?} is not declared; write its name as a string in the call"),
+        ));
+    };
+    let Ok(condition) = condition.as_bool() else {
+        let kind = syntax::type_name(condition);
+        return Err(refused(
+            context,
+            format!("alert {name:?} takes true or false; got {kind}"),
+        ));
+    };
+    let span = span(context.call_position());
+    runtime::with(|run| {
+        let column = run.spec.plots.len() + at;
+        run.row[column] = if condition { 1.0 } else { 0.0 };
+        run.mark(span);
+    });
+    Ok(())
 }
 
 /// Place an entry on the strategy context.

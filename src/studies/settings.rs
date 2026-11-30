@@ -1949,6 +1949,10 @@ impl Indicator for ConfiguredStudy {
         self.study.alert_condition(condition, self.inner_bar(bar)?)
     }
 
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        self.study.alert_condition_message(condition)
+    }
+
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
         let kept = self.kept.as_ref().map(|kept| &kept.values);
         if let Some(values) = kept.or(self.aligned.as_ref()) {
