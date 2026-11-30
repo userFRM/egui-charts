@@ -438,7 +438,8 @@ pub struct DemoApp {
     strategy_report: Box<egui_charts::ui::strategy_report::StrategyTester>,
     /// Whether the tester shows before it has a report, as after a strategy script is applied.
     strategy_open: bool,
-    live_strategy: Option<strategy_live::LiveStrategy>,
+    /// Live runs in the order they started, each under its own id.
+    live_strategies: Vec<strategy_live::LiveStrategy>,
     strategy_trade: Option<usize>,
     strategy_session: SessionType,
     /// The symbol and tick size the tester's price increment last followed.
@@ -828,7 +829,7 @@ impl DemoApp {
             date_picker: DatePicker::new(),
             strategy_report,
             strategy_open: false,
-            live_strategy: None,
+            live_strategies: Vec::new(),
             strategy_trade: None,
             strategy_session: SessionType::Full24x7,
             strategy_instrument: None,
@@ -1434,7 +1435,7 @@ impl DemoApp {
             .collect();
         self.alert_dialog.footprint_conditions = true;
         self.alert_dialog.strategy_runs = self
-            .live_strategy
+            .live_strategies
             .iter()
             .map(|live| (live.id.clone(), live.run.name.clone()))
             .collect();
@@ -1722,11 +1723,17 @@ impl DemoApp {
         // Alert creation.
         match self.alert_dialog.show(ctx) {
             AlertDialogAction::Create(mut alert) => {
+                if let AlertCondition::StrategyFills(run) = &alert.condition
+                    && let Some(live) = self.live_strategies.iter().find(|live| &live.id == run)
+                {
+                    alert.symbol = live.run.symbol.clone();
+                    alert.timeframe = Some(live.run.timeframe);
+                }
                 self.chart.prepare_alert(&mut alert);
+                self.strategy_alert_closed(Some(&alert.condition));
                 self.alerts.save(*alert);
-                self.strategy_alert_closed(true);
             }
-            AlertDialogAction::Cancel => self.strategy_alert_closed(false),
+            AlertDialogAction::Cancel => self.strategy_alert_closed(None),
             AlertDialogAction::None => {}
             _ => {}
         }
@@ -6962,6 +6969,57 @@ mod tests {
         }
     }
 
+    /// Trading Sessions settings let a session follow the exchange time zone, and the Style tab
+    /// sets the pattern of a shown session line, dashed until then.
+    #[test]
+    fn trading_sessions_offer_exchange_time_and_line_styles() {
+        use egui_charts::studies::{InputValue, TradingSessions};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        let study = TradingSessions::new().with_lines(true, false, false);
+        let id = app.chart.add_indicator(Box::new(study));
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        for label in [
+            "First session time zone",
+            "Exchange time",
+            "Style",
+            "Session open line style",
+            "Dotted",
+            "Apply",
+        ] {
+            let nodes = draw(&ctx, &mut app, vec![]);
+            let (_, node) = control(&nodes, label);
+            if label == "Session open line style" {
+                assert_eq!(node.value(), Some("Dashed"));
+            }
+            let bounds = node.bounds().unwrap();
+            let at = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ui_click(&ctx, egui::vec2(1440.0, 900.0), at, |ui| {
+                app.show_dialogs(ui.ctx());
+            });
+        }
+        assert!(!app.indicator_settings.is_open());
+        let inputs = app.chart.indicator_mut(id).unwrap().inputs();
+        for (input, expected) in [
+            ("zone [0]", InputValue::TimeZone(String::new())),
+            ("open_line_style", InputValue::Choice(2)),
+        ] {
+            assert_eq!(
+                inputs.iter().find(|i| i.id == input).map(|i| &i.value),
+                Some(&expected),
+                "{input}"
+            );
+        }
+    }
+
     /// Factory studies expose their moving-average settings through the ordinary dialogs.
     #[test]
     fn moving_average_settings_reach_the_demo() {
@@ -11503,7 +11561,7 @@ mod tests {
                         && !events.show_news
                         && !events.show_ideas
                 );
-                assert!(app.live_strategy.is_none());
+                assert!(app.live_strategies.is_empty());
                 for second in 0..=60 {
                     app.advance_sample_to(now + chrono::TimeDelta::seconds(second));
                     ctx.run_ui(

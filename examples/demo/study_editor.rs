@@ -985,13 +985,13 @@ mod tests {
         assert!(shown(&mut app, &|text| text == "Strategy tester"));
         assert!(!app.indicator_dialog.factory().has("Momentum script"));
 
-        let run = |app: &mut DemoApp| {
-            click(app, &ctx, "Run");
+        let run = |app: &mut DemoApp, ctx: &egui::Context| {
+            click(app, ctx, "Run");
             for _ in 0..1_000 {
                 if !app.strategy_report.is_stale() {
                     return;
                 }
-                render(app, &ctx, Vec::new());
+                render(app, ctx, Vec::new());
             }
             panic!("the backtest did not finish");
         };
@@ -1000,7 +1000,7 @@ mod tests {
         let mut settings = app.strategy_report.settings().clone();
         settings.initial_capital = 10_000.0;
         app.strategy_report.set_settings(settings).unwrap();
-        run(&mut app);
+        run(&mut app, &ctx);
         let report = app.strategy_report.report().expect("a report");
         let [trade] = report.trades.as_slice() else {
             panic!("{:?}", report.trades);
@@ -1015,7 +1015,7 @@ mod tests {
         let broken = momentum.replace("\"long\", #{ qty: equity() / 1000.0 }", "\"up\"");
         edit(&mut app, &ctx, momentum, &broken);
         click(&mut app, &ctx, "Apply");
-        run(&mut app);
+        run(&mut app, &ctx);
         assert!(shown(&mut app, &|text| text.starts_with("line 2, column")
             && text.ends_with(", on bar 1")));
         assert!(app.strategy_report.report().unwrap().trades.is_empty());
@@ -1042,6 +1042,110 @@ mod tests {
             restored.strategy_report.select_strategy("Momentum script"),
             Ok(())
         );
+
+        // Save keeps accepted edits while replacing the declarations and numeric ranges.
+        for theme in [super::super::Theme::light(), super::super::Theme::dark()] {
+            let ctx = egui::Context::default();
+            let mut app = editor_app(&ctx);
+            app.theme = theme.clone();
+            egui_charts::theme::apply_to_egui(&ctx, &theme);
+            *app.chart = egui_charts::Chart::new(BarData::from_bars(minute_bars([
+                100.0, 101.0, 103.0, 102.0, 101.0, 104.0, 105.0, 106.0, 107.0, 108.0, 109.0,
+            ])));
+            let original = "input length = length(\"Length\", 3, 1, 10);\nif close > close[length] { entry(\"Long\", \"long\"); }";
+            let revised = "input length = length(\"Window\", 7, 1, 100);\ninput stop = float(\"Stop\", 2.0, 0.0, 100.0);\nif close > close[length] { entry(\"Long\", \"long\", #{ qty: stop }); }";
+            app.sample_study.editor.open_document("Schema", original);
+            click(&mut app, &ctx, "Apply");
+            assert_eq!(app.strategy_report.strategy(), "Schema");
+            click(&mut app, &ctx, "Inputs");
+            edit(&mut app, &ctx, "3", "5");
+            click(&mut app, &ctx, "Optimisation");
+            click(&mut app, &ctx, "Length");
+            // The lower 3 is To, leaving From as the only 3 for the next edit.
+            edit(&mut app, &ctx, "3", "8");
+            edit(&mut app, &ctx, "3", "2");
+            edit(&mut app, &ctx, "1", "2");
+            click(&mut app, &ctx, "Backtest settings");
+            click(&mut app, &ctx, "Inputs");
+            edit(&mut app, &ctx, original, revised);
+            click(&mut app, &ctx, "Save");
+            assert_eq!(app.sample_study.message, "Saved locally: Schema");
+            assert_eq!(app.strategy_report.strategy(), "Schema");
+            let shown = |app: &mut DemoApp, wanted: &str| {
+                render(app, &ctx, Vec::new())
+                    .iter()
+                    .any(|(text, _)| text == wanted)
+            };
+            // Check before editing again: set_input would refresh the schema itself.
+            for text in ["Window", "Stop", "5", "2.0"] {
+                assert!(shown(&mut app, text), "missing saved input: {text}");
+            }
+            edit(&mut app, &ctx, "2.0", "3.5");
+            click(&mut app, &ctx, "Optimisation");
+            for text in ["Window", "Stop", "From", "To", "Step", "8", "4 trials"] {
+                assert!(shown(&mut app, text), "missing saved range: {text}");
+            }
+            let enabled_ranges = |app: &mut DemoApp| {
+                render(app, &ctx, Vec::new())
+                    .iter()
+                    .filter(|(text, _)| text == "From")
+                    .count()
+            };
+            assert_eq!(enabled_ranges(&mut app), 1);
+            // Show Stop's new disabled range on its own, at its default with a unit step.
+            click(&mut app, &ctx, "Stop");
+            click(&mut app, &ctx, "Window");
+            assert_eq!(enabled_ranges(&mut app), 1);
+            for text in ["2.0", "1.0", "1 trials"] {
+                assert!(shown(&mut app, text), "missing new range: {text}");
+            }
+            click(&mut app, &ctx, "Backtest settings");
+            click(&mut app, &ctx, "Inputs");
+            assert!(shown(&mut app, "3.5"));
+            run(&mut app, &ctx);
+            let report = app
+                .strategy_report
+                .report()
+                .expect("run with edited inputs");
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Window".into(), "5".into()))
+            );
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Stop".into(), "3.5".into()))
+            );
+            // Window 5 first enters after bar 5, at bar 6's open, using the edited Stop as qty.
+            assert_eq!(report.trades.len(), 1);
+            assert_eq!(
+                (report.trades[0].entry_price, report.trades[0].quantity),
+                (105.0, 3.5)
+            );
+            click(&mut app, &ctx, "Inputs");
+            click(&mut app, &ctx, "Reset inputs");
+            for text in ["7", "2.0"] {
+                assert!(shown(&mut app, text), "missing reset default: {text}");
+            }
+            run(&mut app, &ctx);
+            let report = app.strategy_report.report().expect("run with reset inputs");
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Window".into(), "7".into()))
+            );
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Stop".into(), "2".into()))
+            );
+            assert_eq!(report.trades.len(), 1);
+            assert_eq!(
+                (report.trades[0].entry_price, report.trades[0].quantity),
+                (107.0, 2.0)
+            );
+        }
     }
 
     /// An applied script's alert call is a condition of its study: Add alert offers it, the
