@@ -496,7 +496,7 @@ impl Trading {
                                 symbol(s),
                                 side(long, label),
                                 plain(quantity(s, size)),
-                                plain(price(s, position.average_price)),
+                                plain(optional(s, position.known_average_price())),
                                 plain(optional(s, position.last_price)),
                                 colored(money(position.unrealized_pnl, true)),
                                 colored({
