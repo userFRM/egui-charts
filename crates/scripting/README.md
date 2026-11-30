@@ -473,7 +473,9 @@ the raised condition then watches the new declared one; set such an alert again.
 exists only when the script calls `raise_alert(...)` as a function and defines no function of that
 name, which its calls would reach instead; otherwise a call as a method, as `"x".raise_alert()`, or
 through a function pointer is a runtime error. A message that is no string is a runtime error at the
-call, and a declared alert cannot take the name "Any raise_alert call".
+call. A script that calls `raise_alert` cannot also declare an alert named "Any raise_alert call"; a
+script without such a call may, but adding one is refused at the declared name until that alert is
+renamed.
 
 `alert` is a function, so the name stays free for a script's own variables, inputs and keys, and a
 script that defines its own function `alert` calls it and declares no condition. Alerts do not
