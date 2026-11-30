@@ -443,8 +443,9 @@ script that defines its own function `alert` calls it and declares no condition.
 count as plots: a study script still needs one.
 
 In a strategy, each condition that holds on the bar a decision runs on raises a strategy alert with
-its message, through `StrategyContext::alert` with `StrategyAlertFrequency::OncePerBar`: a live
-run's `Backtest::new_alerts` returns it beside the run's fills, and an alert on the strategy whose
+its declared message, or its name when it declares none, through `StrategyContext::alert` with
+`StrategyAlertFrequency::OncePerBar`: a live run's `Backtest::new_alerts` returns it beside the run's
+fills, and an alert on the strategy whose
 events include alert calls, as they do by default, delivers it, also on a bar where the strategy
 places no order. Each message alerts at most once per bar, at the first decision that holds it, so
 with recalculation on every update a condition that holds while the bar forms alerts at that
