@@ -274,6 +274,7 @@ impl AlertDelivery {
 /// let mut inputs = AlertInputs::default();
 /// inputs.calendar = Some(AlertCalendar::new("BTCUSD", None, None));
 /// inputs.studies = vec![AlertStudy::new(0, "RSI", Vec::new())];
+/// inputs.sources = vec![(egui_charts::model::AlertSource::Price, "Price".into())];
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
