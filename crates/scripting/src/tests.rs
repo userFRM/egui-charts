@@ -314,7 +314,8 @@ fn study_calls_equal_their_studies() {
 
 /// A `bars` declaration requests its history and reads on each chart bar the latest of its bars
 /// closed by then, on the latest chart bar the one still forming when the study does not wait for
-/// it, after every change of the chart and of the history.
+/// it, after every change of the chart and of the history. A helper and a study source given its
+/// field run over its own bars, and every update ends equal to a full calculation.
 #[test]
 fn other_histories_align_to_chart_bars() {
     let bar = |minutes: i64, close: f64| {
@@ -342,11 +343,12 @@ fn other_histories_align_to_chart_bars() {
             }),
         }
     }
-    let mut study = compile(
+    let script = compile(
         "input of = symbol(\"Symbol\", \"SPY\");\ninput every = interval(\"Interval\", \"1h\");\n\
-         bars h = history(of, every);\nplot(\"x\", h.close);",
-    )
-    .study();
+         bars h = history(of, every);\nplot(\"x\", h.close);\nplot(\"s\", sma(h.close, 2));\n\
+         plot(\"m\", study(\"SMA\", period = 2, source = h.close));",
+    );
+    let mut study = script.study();
     assert_eq!(study.data_requests(), [request(Timeframe::Hour1)]);
     assert!(
         ConfiguredStudy::new(study.clone_box())
@@ -358,7 +360,8 @@ fn other_histories_align_to_chart_bars() {
     let chart: Vec<_> = (-1..6).map(|at| bar(at * 30, 0.0)).collect();
     let days = [bar(-1440, 1.0), bar(0, 2.0)];
     let na = f64::NAN;
-    for (step, len, from, hours, wait, expected) in [
+    // The means of the last two hours closed, (10 + 11) / 2 = 10.5 and so on.
+    for (step, len, from, hours, wait, expected, averaged) in [
         (
             "the hour of 02:00 is open",
             6,
@@ -366,6 +369,7 @@ fn other_histories_align_to_chart_bars() {
             Some(&[10.0, 11.0, 12.0][..]),
             true,
             vec![na, na, 10.0, 10.0, 11.0, 11.0],
+            vec![na, na, na, na, 10.5, 10.5],
         ),
         (
             "no wait for it",
@@ -374,6 +378,7 @@ fn other_histories_align_to_chart_bars() {
             Some(&[10.0, 11.0, 12.0][..]),
             false,
             vec![na, na, 10.0, 10.0, 11.0, 12.0],
+            vec![na, na, na, na, 10.5, 11.5],
         ),
         // 02:00 is no longer the latest bar.
         (
@@ -383,6 +388,7 @@ fn other_histories_align_to_chart_bars() {
             Some(&[10.0, 11.0, 12.0][..]),
             false,
             vec![na, na, 10.0, 10.0, 11.0, 11.0, 12.0],
+            vec![na, na, na, na, 10.5, 10.5, 11.5],
         ),
         (
             "open hour changed",
@@ -391,6 +397,7 @@ fn other_histories_align_to_chart_bars() {
             Some(&[10.0, 11.0, 12.5][..]),
             false,
             vec![na, na, 10.0, 10.0, 11.0, 11.0, 12.5],
+            vec![na, na, na, na, 10.5, 10.5, 11.75],
         ),
         (
             "first hour changed",
@@ -399,6 +406,7 @@ fn other_histories_align_to_chart_bars() {
             Some(&[9.5, 11.0, 12.5][..]),
             false,
             vec![na, na, 9.5, 9.5, 11.0, 11.0, 12.5],
+            vec![na, na, na, na, 10.25, 10.25, 11.75],
         ),
         (
             "02:30 removed",
@@ -407,6 +415,7 @@ fn other_histories_align_to_chart_bars() {
             Some(&[9.5, 11.0, 12.5][..]),
             false,
             vec![na, na, 9.5, 9.5, 11.0, 12.5],
+            vec![na, na, na, na, 10.25, 11.75],
         ),
         // A replay moves the end of a history without a full recompute.
         (
@@ -416,8 +425,9 @@ fn other_histories_align_to_chart_bars() {
             Some(&[9.5, 11.0][..]),
             false,
             vec![na, na, 9.5, 9.5, 11.0, 11.0],
+            vec![na, na, na, na, 10.25, 10.25],
         ),
-        ("history gone", 6, 0, None, false, vec![na; 6]),
+        ("history gone", 6, 0, None, false, vec![na; 6], vec![na; 6]),
     ] {
         let hours = hours.map(|closes: &[f64]| {
             let hours = closes.iter().zip(0..);
@@ -432,11 +442,103 @@ fn other_histories_align_to_chart_bars() {
         }
         study.update_data(&chart[..len], from, &histories);
         settle(&mut study, &chart[..len]);
-        assert!(
-            same(study.values().line(0), &expected),
-            "{step}: {:?}",
-            study.values().line(0)
-        );
+        let mut full = script.study();
+        full.update_data(&chart[..len], 0, &histories);
+        settle(&mut full, &chart[..len]);
+        for (line, expected) in [expected, averaged.clone(), averaged].iter().enumerate() {
+            let values = study.values().line(line);
+            assert!(same(values, expected), "{step}, line {line}: {values:?}");
+            assert!(
+                same(values, full.values().line(line)),
+                "{step}, line {line}"
+            );
+        }
+    }
+}
+
+/// A helper given a field of a `bars` history, and a crossing given two fields of one, run over
+/// the bars of that history, and so does a study whose source is a price of one: each chart bar
+/// reads the result on the bar of the history that the field reads there, whether the study waits
+/// for the interval to close or not.
+#[test]
+fn history_fields_run_helpers_and_study_sources_on_their_own_bars() {
+    let at = |day: i64, hour: i64| {
+        let monday = chrono::DateTime::from_timestamp_secs(1_767_571_200).unwrap();
+        monday + chrono::Duration::hours(day * 24 + hour)
+    };
+    // Four days, the last still forming.
+    let mut days = opens_closes(&[(12.0, 10.0), (15.0, 20.0), (18.0, 15.0), (25.0, 30.0)]);
+    for (bar, day) in days.iter_mut().zip(0..) {
+        bar.time = at(day, 0);
+    }
+    // Hours on either side of each midnight, which read no day, then the days 0, 0, 1, 1, 2 and,
+    // as the latest bar, 2 while it waits for the fourth day to close and 3 while it does not.
+    let chart: Vec<_> = [(0, 22), (0, 23), (1, 22), (1, 23), (2, 0), (2, 23), (3, 0)]
+        .into_iter()
+        .map(|(day, hour)| Bar::new(at(day, hour), 1.0, 1.0, 1.0, 1.0, 1.0))
+        .collect();
+    let na = f64::NAN;
+    // From the averages of the gains and of the losses over two days, after the third and the
+    // fourth day.
+    let (third, fourth) = (100.0 * 5.0 / (5.0 + 2.5), 100.0 * 10.0 / (10.0 + 1.25));
+    for (expression, waiting, forming) in [
+        (
+            "day.close",
+            [na, 10.0, 10.0, 20.0, 20.0, 15.0, 15.0],
+            [na, 10.0, 10.0, 20.0, 20.0, 15.0, 30.0],
+        ),
+        // The mean of the last two daily closes, 15 on every hour that reads the second day.
+        (
+            "sma(day.close, 2)",
+            [na, na, na, 15.0, 15.0, 17.5, 17.5],
+            [na, na, na, 15.0, 15.0, 17.5, 22.5],
+        ),
+        (
+            "study(\"SMA\", period = 2, source = day.close)",
+            [na, na, na, 15.0, 15.0, 17.5, 17.5],
+            [na, na, na, 15.0, 15.0, 17.5, 22.5],
+        ),
+        (
+            "study(\"RSI\", period = 2, source = day.close)",
+            [na, na, na, na, na, third, third],
+            [na, na, na, na, na, third, fourth],
+        ),
+        // The second and the fourth day close above their opens after one below.
+        (
+            "if crossover(day.close, day.open) { 1.0 } else { 0.0 }",
+            [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+        ),
+    ] {
+        let script = compile(&format!(
+            "bars day = history(\"\", \"1D\");\nplot(\"x\", {expression});"
+        ));
+        for (wait_for_close, expected) in [(true, waiting), (false, forming)] {
+            let history = StudyData {
+                request: StudyDataRequest {
+                    symbol: String::new(),
+                    timeframe: Some(Timeframe::Day1),
+                    metric: None,
+                },
+                bars: &days,
+                clock: BarClock::new(Timeframe::Day1),
+                instrument: None,
+                timeframe: Timeframe::Day1,
+                chart: Some(StudyChart {
+                    clock: BarClock::new(Timeframe::Hour1),
+                    wait_for_close,
+                }),
+            };
+            let mut study = script.study();
+            study.update_data(&chart, 0, &[history]);
+            settle(&mut study, &chart);
+            let values = study.values().line(0);
+            assert!(
+                same(values, &expected),
+                "{expression}, waiting {wait_for_close}: {values:?} {:?}",
+                script.last_error()
+            );
+        }
     }
 }
 
@@ -1859,6 +1961,14 @@ fn run_errors_keep_the_bars_before_them() {
             20,
             "no plot \"y\" is declared",
         ),
+        // A call keeps the bars it runs over, whether the chart supplies the history or not.
+        (
+            "bars h = history(\"\", \"1D\"); \
+             plot(\"x\", sma(if bar_index == 20 { h.close } else { close }, 1));",
+            39,
+            20,
+            "a call reads the same bars on every bar",
+        ),
         // The dot, in a script whose history is missing.
         (
             "bars h = history(\"SPY\", \"1D\"); \
@@ -2494,6 +2604,49 @@ fn memory_cap_stops_scripts_whose_buffers_pass_it() {
         assert_eq!(
             stopped(settle(&mut capped, fixture)),
             format!("memory limit of {mib} MiB reached at line {line}")
+        );
+    }
+    // Windows and studies over another history count its bars, 1,000 hours here, on a chart of
+    // one bar, which reads the last of them; fails if they count the chart's bars. The history's
+    // bars hold the most.
+    let start = fixture[0].time;
+    let mut hours = fixture[..1001].to_vec();
+    for (bar, hour) in hours.iter_mut().zip(0..) {
+        bar.time = start + chrono::Duration::hours(hour);
+    }
+    let (history, chart) = hours.split_at(1000);
+    let histories = [StudyData {
+        request: StudyDataRequest {
+            symbol: String::new(),
+            timeframe: Some(Timeframe::Hour1),
+            metric: None,
+        },
+        bars: history,
+        clock: BarClock::new(Timeframe::Hour1),
+        instrument: None,
+        timeframe: Timeframe::Hour1,
+        chart: Some(StudyChart {
+            clock: BarClock::new(Timeframe::Hour1),
+            wait_for_close: true,
+        }),
+    }];
+    for script in [
+        "bars h = history(\"\", \"1h\");\nlet s = 0.0;\n\
+         for i in 0..100 { s += sma(h.close, 1000); }\nplot(\"x\", s);",
+        "bars h = history(\"\", \"1h\");\nlet s = 0.0;\n\
+         for i in 1..65 { s += study(\"SMA\", period = i, source = h.close); }\nplot(\"x\", s);",
+    ] {
+        let limits = Limits {
+            bar: Duration::from_secs(10),
+            full: Duration::from_secs(10),
+            memory: 1 << 20,
+        };
+        let mut capped = limited(script, limits).study();
+        capped.update_data(chart, 0, &histories);
+        assert_eq!(
+            stopped(settle(&mut capped, chart)),
+            "memory limit of 1 MiB reached at line 1",
+            "{script}"
         );
     }
     // The default memory limit; 64 series on 100,000 bars take one to three minutes in a debug
