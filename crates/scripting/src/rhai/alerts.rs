@@ -3,7 +3,7 @@
 
 use super::syntax::{Token, pieces};
 use crate::ScriptError;
-use crate::runtime::program::{AlertDecl, Span};
+use crate::runtime::program::{AlertDecl, RAISED, Span};
 use ::rhai::AST;
 use egui_charts::model::Alert;
 
@@ -16,29 +16,29 @@ const NAMED: &str = "the name is a string in double quotes, without escapes";
 /// Why a message is refused that is not read as written.
 const WRITTEN: &str = "the message is a string in double quotes without escapes, or a raw string";
 
-/// The names of `source`'s calls of `alert`, which compiled into `ast`, in order of first
-/// appearance, each with the message a call of that name gives, or the first malformed call. A
-/// script that defines a function named `alert` calls its own and declares none; `x.alert(...)`
-/// is a method call and declares none.
+/// The alert calls of `source`, which compiled into `ast`, by name in order of first appearance,
+/// each with its default message, then [`RAISED`] when it calls `raise_alert` as a function and
+/// defines no function of that name, or the first malformed call. A declared alert may take the
+/// name [`RAISED`], as scripts saved before `raise_alert` could, unless the script also raises. A
+/// script that defines a function named `alert` calls its own and declares none; `x.alert(...)` is
+/// a method call and declares none.
 pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, ScriptError> {
     let mut alerts: Vec<AlertDecl> = Vec::new();
-    if ast
-        .iter_functions()
-        .any(|function| function.name == "alert")
-    {
-        return Ok(alerts);
-    }
+    let defines = |name: &str| ast.iter_functions().any(|function| function.name == name);
     let tokens: Vec<_> = pieces(source)
         .into_iter()
         .filter_map(|(token, span, range)| Some((token?, span, range)))
         .collect();
-    for (at, (token, ..)) in tokens.iter().enumerate() {
-        let symbol = |at: usize, c: char| tokens.get(at).is_some_and(|t| t.0 == Token::Symbol(c));
-        // A range `a..alert(...)` ends in a `.` too.
+    let symbol = |at: usize, c: char| tokens.get(at).is_some_and(|t| t.0 == Token::Symbol(c));
+    // Whether the token at `at` calls `name` as a function, not as a method after a single `.`;
+    // a range `a..name(...)` ends in a `.` too.
+    let calls = |at: usize, name: &str| {
         let method = at > 1 && symbol(at - 1, '.') && !symbol(at - 2, '.');
-        if *token != Token::Word("alert") || !symbol(at + 1, '(') || method {
-            continue;
-        }
+        tokens[at].0 == Token::Word(name) && symbol(at + 1, '(') && !method
+    };
+    let declares = !defines("alert");
+    let raises = !defines("raise_alert") && (0..tokens.len()).any(|at| calls(at, "raise_alert"));
+    for at in (0..tokens.len()).filter(|&at| declares && calls(at, "alert")) {
         let refused = |at: usize, message: &str| {
             let span = tokens.get(at).map_or(Span::default(), |token| token.1);
             Err(ScriptError::at(message.to_owned(), span, None))
@@ -54,6 +54,12 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
         };
         if name.trim().is_empty() {
             return refused(at + 2, "the name is empty");
+        }
+        if raises && name == RAISED {
+            return refused(
+                at + 2,
+                &format!("the name {RAISED:?} names the condition of raise_alert"),
+            );
         }
         if symbol(at + 3, ')') {
             return refused(at + 3, "alert takes a name and a condition");
@@ -128,8 +134,16 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
             None => alerts.push(AlertDecl {
                 name: name.to_owned(),
                 message: message.map(|(_, message)| message.to_owned()),
+                raised: false,
             }),
         }
+    }
+    if raises {
+        alerts.push(AlertDecl {
+            name: RAISED.to_owned(),
+            message: None,
+            raised: true,
+        });
     }
     Ok(alerts)
 }
