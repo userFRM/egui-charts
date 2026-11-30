@@ -719,7 +719,7 @@ impl Indicator for AutoDrawing {
                             }
                             // The move in percent of the last pivot, in the pivot's direction.
                             Some(last) => {
-                                let deviation = 100.0 * (price - last.price) / last.price;
+                                let deviation = (price - last.price) / last.price * 100.0;
                                 if is_high {
                                     deviation >= threshold
                                 } else {
@@ -1418,6 +1418,23 @@ mod tests {
             (usize::MAX, 1, 1.0, base(7.5), vec![]),
             (4, 10, 1.0, base(7.5), vec![]),
             (4, 1, f64::MAX, base(7.5), vec![]),
+            // Large finite prices still require a 200% move at this multiple.
+            (
+                4,
+                1,
+                8.0,
+                base(7.5)
+                    .into_iter()
+                    .map(|mut bar| {
+                        bar.high *= 1e307;
+                        bar.low *= 1e307;
+                        bar.close *= 1e307;
+                        bar.open = bar.close;
+                        bar
+                    })
+                    .collect(),
+                vec![],
+            ),
         ] {
             check_stream(create(depth, period, multiple).as_mut(), &data, &expected);
         }
