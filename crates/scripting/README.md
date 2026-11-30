@@ -228,12 +228,14 @@ on every host.
 | choice | string, the label chosen |
 | text, symbol | string |
 | interval | string, as for `bars` |
-| source | price series |
+| source | price series, or a price of a `bars` history |
 
 A series given to an input of another kind stands for its value on the current bar. The input
-`source` of a study also takes the script's own input `source` and another `study` call, whose whole
-column it reads. It takes no declared series, which the script computes bar by bar: the helpers
-read those. Colours, times of day, time zones and the intervals a study picks itself take no value.
+`source` of a study also takes the script's own input `source`, another `study` call, whose whole
+column it reads, and a price of a `bars` history, such as `day.close`: the study is then computed
+over the bars of that history, and on each chart bar the call reads its value on the bar of the
+history that `day.close` reads there. It takes no declared series, which the script computes bar
+by bar: the helpers read those. Colours, times of day, time zones and the intervals a study picks itself take no value.
 
 `output` is the title of a line as the chart shows it, such as `"BB Lower(20, 2.5)"`, or that title
 without its last part in parentheses, `"BB Lower"`, where no other line has the same. Where several
@@ -266,8 +268,11 @@ let source = r#"
     bars day = history("", "1D");
     bars index = history(other, "");
     let strength = study("RSI", period = 14);
+    let daily = study("RSI", period = 14, source = day.close);
     plot("Trend", if close > day.close { strength } else { na });
     plot("Ratio", close / index.close);
+    plot("Daily average", sma(day.close, 20));
+    plot("Daily strength", daily);
 "#;
 Script::compile("Trend", source, &IndicatorFactory::new())?;
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -285,6 +290,14 @@ bar of the chart they read the latest bar of the history that has closed when th
 forming and reads the newest bar of the history, but of a longer interval the latest that has closed
 by that chart bar's open, unless the study's Wait for interval close input is off. A field is `na`
 where there is no such bar, and on every bar while the chart has not supplied the history.
+
+A field given to a streaming helper, as in `sma(day.close, 2)`, or two fields of one history given
+to a crossing run the helper over the bars of that history, one input a bar, also bars on which the
+call did not run, and each chart bar reads the result on the bar that `day.close` reads there: on
+an hourly chart, `sma(day.close, 2)` is the mean of the last two daily closes on every hour of a
+day. A helper of anything else, such as `day.close - day.open`, a declared series or a crossing of
+`day.close` with `close`, runs over the chart's bars. A call reads the same bars on every bar, as it
+keeps its length.
 
 A study of a script with `bars` reads prices alone in its input `source`, since the chart supplies a
 study either histories or another study's output. `Script::check` calculates without other
@@ -705,7 +718,8 @@ the web its 4 ms, by the calculation of one study, which costs the same on the c
 `Limits`, set with `Script::with_limits`, bound each study's runs: by default 500 ms for one bar,
 60 s for a full recompute and 256 MiB for the study's buffers, its drawings and its script's values.
 The buffers include the lines of every study called, with a copy of the one read, and the bars of
-other histories, but not what a called study keeps for itself. Values count with the room they hold,
+other histories, but not what a called study keeps for itself. A helper or a study over another
+history counts the bars of that history. Values count with the room they hold,
 not their length: those the states keep, after each bar, and inside a bar the variables in scope at
 a variable read, with what the last count found in each call waiting on the running one. The first
 read in a call counts all its variables, its arguments among them, a later read the variables bound
