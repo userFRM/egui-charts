@@ -1794,7 +1794,12 @@ fn sar_strategy_inputs_keep_each_edit_in_either_order() {
                     .iter()
                     .map(|input| &input.default)
                     .collect::<Vec<_>>(),
-                [&Number(0.02), &Number(0.02), &Number(0.2)]
+                [
+                    &Number(0.02),
+                    &Number(0.02),
+                    &Number(0.2),
+                    &InputValue::Choice(0)
+                ]
             );
         }
         let grid: Vec<_> = edits

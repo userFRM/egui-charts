@@ -4,7 +4,7 @@ use super::{Chart, RightClickTarget};
 use crate::chart::indicators::{
     SelectionDotConfig, hit_test_indicator, render_indicator_selection_dots,
 };
-use crate::chart::rendering::ChartMapping;
+use crate::chart::rendering::{ChartMapping, PlotLayer};
 use crate::chart::selection::{ChartElementId, SeriesId};
 use crate::chart::series::{
     SelectionHandleConfig, calculate_dot_interval, hit_test_candles, hit_test_volume,
@@ -185,8 +185,8 @@ impl Chart {
 /// Hit-test a click on the main chart area, applying selection priority.
 ///
 /// Overlay indicator lines take priority over the series beneath them, matching
-/// the visual stacking order in `order`, from back to front. `study_ids` holds the id
-/// of each study in `studies`.
+/// the visual stacking order in `order`, from back to front. Background colour plots
+/// yield to every foreground plot and series. `study_ids` holds the id of each study in `studies`.
 /// Returns the hit element and the bar index where the hit occurred, or `None`
 /// when the click landed on empty chart area.
 pub(super) fn hit_test_main_chart(
@@ -219,9 +219,9 @@ pub(super) fn hit_test_main_chart(
         .iter()
         .position(|id| *id == SeriesId::MAIN)
         .unwrap_or(0);
-    let overlay_hit = |under_series: bool| {
+    let overlay_hit = |under_series: Option<bool>, layer| {
         for (at, id) in order.iter().enumerate().rev() {
-            if (at < main) != under_series {
+            if under_series.is_some_and(|under| (at < main) != under) {
                 continue;
             }
             let Some(idx) = study_ids.iter().position(|study| study == id) else {
@@ -256,6 +256,7 @@ pub(super) fn hit_test_main_chart(
                 visible_range.clone(),
                 coords,
                 |price| coords.price_to_y(price),
+                layer,
             ) {
                 return Some((
                     ChartElementId::Indicator(study_ids[hit.indicator_idx]),
@@ -267,7 +268,7 @@ pub(super) fn hit_test_main_chart(
     };
 
     // 1. Overlay indicators drawn over the series.
-    if let Some(hit) = overlay_hit(false) {
+    if let Some(hit) = overlay_hit(Some(false), PlotLayer::Foreground) {
         return Some(hit);
     }
 
@@ -301,7 +302,12 @@ pub(super) fn hit_test_main_chart(
     }
 
     // 4. Overlay indicators drawn under the series.
-    overlay_hit(true)
+    if let Some(hit) = overlay_hit(Some(true), PlotLayer::Foreground) {
+        return Some(hit);
+    }
+
+    // 5. Background colour plots lie beneath every series and study foreground.
+    overlay_hit(None, PlotLayer::Backgrounds)
 }
 
 #[cfg(test)]
@@ -454,6 +460,171 @@ mod selection_tests {
             );
             assert_eq!(hit, Some((expected, 2)));
         }
+
+        // A later study's background must yield even to an earlier study's foreground.
+        let mut shaded = IndicatorRegistry::new();
+        shaded.add(registry.indicators()[0].clone_box());
+        shaded.add(Box::new(
+            CustomIndicator::new("Background", |bars| {
+                bars.iter()
+                    .map(|bar| IndicatorValue::Single(bar.close))
+                    .collect()
+            })
+            .with_plot_types(vec![crate::studies::PlotType::BackgroundColor]),
+        ));
+        shaded.calculate_all(&bars);
+        let body = Pos2::new(mapping.idx_to_x(2), mapping.price_to_y(12.0));
+        let blank = Pos2::new(mapping.idx_to_x(2), mapping.rect.top() + 1.0);
+        let mut failures = Vec::new();
+        for (pos, order, volume, expected) in [
+            (
+                pos,
+                &[SeriesId::MAIN, SeriesId(2), SeriesId(3)][..],
+                None,
+                ChartElementId::Indicator(SeriesId(2)),
+            ),
+            (
+                body,
+                &[SeriesId::MAIN, SeriesId(3)],
+                None,
+                ChartElementId::Series(SeriesId::MAIN),
+            ),
+            (
+                pos,
+                &[SeriesId::MAIN, SeriesId(3)],
+                Some(&volume),
+                ChartElementId::Series(SeriesId::VOLUME),
+            ),
+            (
+                blank,
+                &[SeriesId::MAIN, SeriesId(3)],
+                None,
+                ChartElementId::Indicator(SeriesId(3)),
+            ),
+            (
+                blank,
+                &[SeriesId(3), SeriesId::MAIN],
+                None,
+                ChartElementId::Indicator(SeriesId(3)),
+            ),
+        ] {
+            let hit = hit_test_main_chart(
+                pos,
+                &shaded,
+                &[SeriesId(2), SeriesId(3)],
+                order,
+                &mapping,
+                volume,
+                &bars,
+                100.0,
+                0..bars.len(),
+                crate::chart::hit_test::HIT_TOLERANCE,
+                None,
+            );
+            if hit != Some((expected, 2)) {
+                failures.push(format!(
+                    "background at {pos:?}, order {order:?}: {hit:?}, expected {expected:?}"
+                ));
+            }
+        }
+
+        #[cfg(feature = "studies")]
+        {
+            use crate::studies::{
+                ConfiguredStudy, Indicator, InputValue, LunarPhases, TradingSessions,
+            };
+
+            // Session boxes are foreground geometry styled past the three background outputs.
+            for boxes in [false, true] {
+                let mut sessions = TradingSessions::new();
+                sessions
+                    .set_input("boxes", InputValue::Toggle(boxes))
+                    .unwrap();
+                let mut studies = IndicatorRegistry::new();
+                studies.add(Box::new(sessions));
+                studies.calculate_all(&bars);
+                let expected = if boxes {
+                    ChartElementId::Indicator(SeriesId(2))
+                } else {
+                    ChartElementId::Series(SeriesId::MAIN)
+                };
+                let hit = hit_test_main_chart(
+                    body,
+                    &studies,
+                    &[SeriesId(2)],
+                    &[SeriesId::MAIN, SeriesId(2)],
+                    &mapping,
+                    None,
+                    &bars,
+                    100.0,
+                    0..bars.len(),
+                    crate::chart::hit_test::HIT_TOLERANCE,
+                    None,
+                );
+                if hit != Some((expected, 2)) {
+                    failures.push(format!(
+                        "Trading Sessions boxes={boxes}: {hit:?}, expected {expected:?}"
+                    ));
+                }
+            }
+
+            // Jan 11 holds the new moon: both waning and waxing columns have candle bodies,
+            // and the new moon's circle is far enough from its body to hit it separately.
+            let mut bars = bars.clone();
+            for (i, bar) in bars.iter_mut().enumerate() {
+                bar.time = Utc
+                    .with_ymd_and_hms(2024, 1, 9 + i as u32, 0, 0, 0)
+                    .unwrap();
+            }
+            for visible in [false, true] {
+                let mut lunar = ConfiguredStudy::new(Box::new(LunarPhases::new()));
+                let mut settings = lunar.settings();
+                for plot in settings.plots.iter_mut().skip(2) {
+                    plot.visible = visible;
+                }
+                lunar.apply_settings(&[], settings).unwrap();
+                let mut studies = IndicatorRegistry::new();
+                studies.add(Box::new(lunar));
+                studies.calculate_all(&bars);
+                for (pos, bar, expected) in [
+                    (
+                        Pos2::new(mapping.idx_to_x(1), mapping.price_to_y(11.0)),
+                        1,
+                        Some(ChartElementId::Series(SeriesId::MAIN)),
+                    ),
+                    (body, 2, Some(ChartElementId::Series(SeriesId::MAIN))),
+                    (
+                        Pos2::new(mapping.idx_to_x(2), mapping.price_to_y(bars[2].low)),
+                        2,
+                        Some(ChartElementId::Indicator(SeriesId(2))),
+                    ),
+                    (
+                        blank,
+                        2,
+                        visible.then_some(ChartElementId::Indicator(SeriesId(2))),
+                    ),
+                ] {
+                    let hit = hit_test_main_chart(
+                        pos,
+                        &studies,
+                        &[SeriesId(2)],
+                        &[SeriesId::MAIN, SeriesId(2)],
+                        &mapping,
+                        None,
+                        &bars,
+                        100.0,
+                        0..bars.len(),
+                        crate::chart::hit_test::HIT_TOLERANCE,
+                        None,
+                    );
+                    let expected = expected.map(|element| (element, bar));
+                    if hit != expected {
+                        failures.push(format!("Lunar Phases tints visible={visible}, at {pos:?}: {hit:?}, expected {expected:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
