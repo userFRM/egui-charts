@@ -957,15 +957,20 @@ impl StudyTemplate {
                 }
             }
             // An Elliott Wave saved before its swings could be sized by price counted bars, showed
-            // the developing wave and drew no projections or impulse drawings.
-            "Elliott Wave" if !has("swing_mode") => {
-                for (id, value) in [
+            // the developing wave and drew no projections or impulse drawings. One saved before
+            // Invert pattern found impulses in both directions and no corrections.
+            "Elliott Wave" if !has("swing_mode") || (declares("invert") && !has("invert")) => {
+                let mut added = vec![
                     ("swing_mode", InputValue::Choice(0)),
                     ("swing_move", InputValue::Number(5.0)),
                     ("show_developing", InputValue::Toggle(true)),
                     ("projections", InputValue::Toggle(false)),
                     ("as_drawings", InputValue::Toggle(false)),
-                ] {
+                ];
+                if declares("invert") {
+                    added.push(("legacy_impulses", InputValue::Toggle(true)));
+                }
+                for (id, value) in added {
                     if !has(id) {
                         template.inputs.push((id.to_owned(), value));
                     }
@@ -3054,7 +3059,8 @@ mod tests {
                 vec![],
                 vec![("periods [0]", Length(3)), ("periods [11]", Length(60))],
             ),
-            // Saved before swings could be sized by price and the constructions drawn.
+            // Saved before swings could be sized by price and the constructions drawn, and before
+            // corrections, which keeps impulses in both directions.
             (
                 "Elliott Wave",
                 vec![
@@ -3071,8 +3077,11 @@ mod tests {
                     ("show_developing", Toggle(true)),
                     ("projections", Toggle(false)),
                     ("as_drawings", Toggle(false)),
+                    ("invert", Toggle(false)),
+                    ("legacy_impulses", Toggle(true)),
                 ],
             ),
+            // Saved before corrections.
             (
                 "Elliott Wave",
                 vec![
@@ -3090,6 +3099,8 @@ mod tests {
                     ("show_developing", Toggle(false)),
                     ("projections", Toggle(true)),
                     ("as_drawings", Toggle(true)),
+                    ("invert", Toggle(false)),
+                    ("legacy_impulses", Toggle(true)),
                 ],
             ),
             // Saved without a source while the study read the close: restored on the close.
