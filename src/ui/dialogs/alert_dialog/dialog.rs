@@ -1123,6 +1123,7 @@ impl AlertDialog {
                     ui,
                     &mut self.alert.source,
                     &mut self.alert.condition,
+                    Some(&mut self.alert.message),
                     &self.sources,
                     &self.strategy_runs,
                     true,
@@ -1165,6 +1166,7 @@ impl AlertDialog {
                     ui,
                     &mut rule.source,
                     &mut rule.condition,
+                    None,
                     &self.sources,
                     &[],
                     false,
@@ -1521,16 +1523,20 @@ fn drawing_position(
 }
 
 /// Returns whether a single threshold was entered through the optional text editor or menu.
+/// With `message`, a change of source points it at the new source's default message while it
+/// is empty or still the previous source's.
 pub(crate) fn rule_form(
     ui: &mut Ui,
     source: &mut AlertSource,
     condition: &mut AlertCondition,
+    message: Option<&mut String>,
     sources: &[(AlertSource, AlertSourceName)],
     runs: &[(String, String)],
     offer_position: bool,
     offer_footprint: bool,
     mut level_text: Option<&mut String>,
 ) -> bool {
+    let chosen = source.clone();
     let mut level_edited = false;
     ui.add_enabled_ui(
         !matches!(condition, AlertCondition::VolumeAboveAverage { .. }) && !condition.is_event(),
@@ -1868,7 +1874,29 @@ pub(crate) fn rule_form(
                 .accessible_name(l10n::text(ui.ctx(), "Comparison"));
         }
     });
+    if let Some(message) = message
+        && *source != chosen
+    {
+        follow_default_message(message, &chosen, source, sources);
+    }
     level_edited
+}
+
+/// Point `message` at the default message of `after`, chosen instead of `before`, unless it
+/// holds text of the user's own: anything but empty or `before`'s default message.
+fn follow_default_message(
+    message: &mut String,
+    before: &AlertSource,
+    after: &AlertSource,
+    sources: &[(AlertSource, AlertSourceName)],
+) {
+    let default = |source: &AlertSource| {
+        let (_, name) = sources.iter().find(|(s, _)| s == source)?;
+        name.default_message()
+    };
+    if message.is_empty() || default(before) == Some(message.as_str()) {
+        *message = default(after).unwrap_or_default().to_owned();
+    }
 }
 
 #[cfg(test)]
@@ -2484,6 +2512,15 @@ mod tests {
             id: "3".into(),
             condition: 2,
         };
+        // Each condition fills its default message in, which stays the user's once edited.
+        let condition = |name: &str, message: &str| {
+            AlertSourceName::new(
+                "{study}: {condition}",
+                &[("study", "SuperTrend")],
+                &[("condition", name)],
+            )
+            .with_default_message(Some(message.into()))
+        };
         let mut dialog = AlertDialog::new();
         dialog.sources = vec![
             (
@@ -2493,8 +2530,14 @@ mod tests {
                 },
                 "SuperTrend: Trend".into(),
             ),
-            (first.clone(), "SuperTrend: Trend turns up".into()),
-            (change.clone(), "SuperTrend: Trend change".into()),
+            (
+                first.clone(),
+                condition("Trend turns up", "{{ticker}} trend turns up"),
+            ),
+            (
+                change.clone(),
+                condition("Trend change", "Trend changed at {{close}}"),
+            ),
         ];
         dialog.edit(Alert::new("SAMPLE", AlertCondition::Crossing(1.0)));
         let mut h = Harness::builder()
@@ -2507,6 +2550,7 @@ mod tests {
         h.run();
         assert_eq!(h.state().alert.source, change);
         assert_eq!(h.state().alert.condition, AlertCondition::Holds);
+        assert_eq!(h.state().alert.message, "Trend changed at {{close}}");
         assert!(h.state().alert.is_valid());
         h.get_by_label("Source").click();
         h.run();
@@ -2514,6 +2558,7 @@ mod tests {
         h.run();
         assert_eq!(h.state().alert.source, AlertSource::Price);
         assert_eq!(h.state().alert.condition, AlertCondition::Crossing(0.0));
+        assert_eq!(h.state().alert.message, "");
         h.get_by_label("Condition").click();
         h.run();
         h.get_by_label("Study condition").scroll_to_me();
@@ -2522,7 +2567,15 @@ mod tests {
         h.run();
         assert_eq!(h.state().alert.source, first);
         assert_eq!(h.state().alert.condition, AlertCondition::Holds);
+        assert_eq!(h.state().alert.message, "{{ticker}} trend turns up");
         assert!(h.state().alert.is_valid());
+        h.state_mut().alert.message = "Mine".into();
+        h.get_by_label("Source").click();
+        h.run();
+        h.get_by_label("SuperTrend: Trend change").click();
+        h.run();
+        assert_eq!(h.state().alert.source, change);
+        assert_eq!(h.state().alert.message, "Mine");
     }
 
     #[test]
