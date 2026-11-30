@@ -982,7 +982,7 @@ fn scripts_are_refused_at_their_line_and_column() {
             "the name is empty",
         ),
         (
-            "alert(\"Any raise_alert call\", true);\nplot(\"x\", 1.0);",
+            "alert(\"Any raise_alert call\", true);\nraise_alert(\"x\");\nplot(\"x\", 1.0);",
             1,
             7,
             "names the condition of raise_alert",

@@ -1254,7 +1254,8 @@ mod tests {
     }
 
     /// Add alert and Quick alert offer the declared and raised conditions, deliver default and
-    /// per-bar messages, and restore each saved alert and its study after a restart.
+    /// per-bar messages, and restore each saved alert and its study after a restart, as well as a
+    /// script saved before `raise_alert` that declares its condition's name.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
         use egui_charts::model::{AlertCondition, AlertFrequency, AlertSource};
@@ -1277,6 +1278,20 @@ mod tests {
         );
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
+        // A script saved before `raise_alert` may name its condition as `raise_alert` does now.
+        app.sample_study.store.poll(&ctx);
+        app.sample_study
+            .store
+            .save(
+                "Older close",
+                super::ScriptDocument {
+                    source:
+                        "alert(\"Any raise_alert call\", close > 0.0);\nplot(\"Close\", close);"
+                            .to_owned(),
+                },
+            )
+            .unwrap();
+        app.sample_study.store.poll(&ctx);
 
         let inputs = app.chart.alert_inputs();
         // "Study condition" chooses the first declared condition by default.
@@ -1421,7 +1436,7 @@ mod tests {
             app.save(&mut saved);
             let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
             cc.storage = Some(&saved);
-            let restored = DemoApp::new(&cc);
+            let mut restored = DemoApp::new(&cc);
             let restored_alerts = restored.alert_host.engine().alerts();
             let kept = restored_alerts
                 .iter()
@@ -1432,6 +1447,18 @@ mod tests {
             assert_eq!(kept.message, alert.message);
             assert_eq!(kept.inputs, alert.inputs);
             assert!(restored.indicator_dialog.factory().has("Positive close"));
+            if number == 1 {
+                let older = restored.indicator_dialog.factory().create("Older close");
+                restored.chart.add_indicator(older.unwrap());
+                calculated(&mut restored, &ctx);
+                let id = study_id(&restored.chart, "Older close");
+                let (_, older) = (restored.chart.indicators())
+                    .find(|(candidate, _)| *candidate == id)
+                    .unwrap();
+                assert_eq!(older.alert_conditions(), ["Any raise_alert call"]);
+                let last = restored.chart.bars(SeriesId::MAIN).len() - 1;
+                assert_eq!(older.alert_condition(0, last), Some(true));
+            }
             app.open_panel = None;
         }
     }

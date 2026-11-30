@@ -18,8 +18,10 @@ const WRITTEN: &str = "the message is a string in double quotes without escapes,
 
 /// The alert calls of `source`, which compiled into `ast`, by name in order of first appearance,
 /// each with its default message, then [`RAISED`] when it calls `raise_alert` as a function and
-/// defines no function of that name, or the first malformed call. A script that defines a function
-/// named `alert` calls its own and declares none; `x.alert(...)` is a method call and declares none.
+/// defines no function of that name, or the first malformed call. A declared alert may take the
+/// name [`RAISED`], as scripts saved before `raise_alert` could, unless the script also raises. A
+/// script that defines a function named `alert` calls its own and declares none; `x.alert(...)` is
+/// a method call and declares none.
 pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, ScriptError> {
     let mut alerts: Vec<AlertDecl> = Vec::new();
     let defines = |name: &str| ast.iter_functions().any(|function| function.name == name);
@@ -35,6 +37,7 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
         tokens[at].0 == Token::Word(name) && symbol(at + 1, '(') && !method
     };
     let declares = !defines("alert");
+    let raises = !defines("raise_alert") && (0..tokens.len()).any(|at| calls(at, "raise_alert"));
     for at in (0..tokens.len()).filter(|&at| declares && calls(at, "alert")) {
         let refused = |at: usize, message: &str| {
             let span = tokens.get(at).map_or(Span::default(), |token| token.1);
@@ -52,7 +55,7 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
         if name.trim().is_empty() {
             return refused(at + 2, "the name is empty");
         }
-        if name == RAISED {
+        if raises && name == RAISED {
             return refused(
                 at + 2,
                 &format!("the name {RAISED:?} names the condition of raise_alert"),
@@ -131,13 +134,15 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
             None => alerts.push(AlertDecl {
                 name: name.to_owned(),
                 message: message.map(|(_, message)| message.to_owned()),
+                raised: false,
             }),
         }
     }
-    if !defines("raise_alert") && (0..tokens.len()).any(|at| calls(at, "raise_alert")) {
+    if raises {
         alerts.push(AlertDecl {
             name: RAISED.to_owned(),
             message: None,
+            raised: true,
         });
     }
     Ok(alerts)
