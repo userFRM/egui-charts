@@ -1297,6 +1297,7 @@ impl AlertsPanel {
                     ui,
                     &mut self.draft.source,
                     &mut self.draft.condition,
+                    Some(&mut self.draft.message),
                     &self.sources,
                     &[],
                     true,
@@ -2663,6 +2664,43 @@ mod tests {
             h.state().draft.condition,
             AlertCondition::Crossing(-1234.56)
         );
+    }
+
+    /// The Quick alert form shows no message, yet an alert made there on a study condition
+    /// delivers the condition's default message.
+    #[test]
+    fn quick_alert_on_a_study_condition_takes_its_default_message() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let condition = AlertSource::StudyCondition {
+            id: "3".into(),
+            condition: 0,
+        };
+        let name = AlertSourceName::new(
+            "{study}: {condition}",
+            &[("study", "Rising bars")],
+            &[("condition", "Close above open")],
+        );
+        let mut panel = AlertsPanel::default();
+        panel.set_symbol("SIM");
+        panel.set_sources(vec![(
+            condition.clone(),
+            name.with_default_message(Some("{{ticker}} rose".into())),
+        )]);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(300.0, 500.0))
+            .build_ui_state(|ui, panel: &mut AlertsPanel| panel.draft_form(ui), panel);
+        h.get_by_label("Quick alert").click();
+        h.run();
+        h.get_by_label("Condition").click();
+        h.run();
+        h.get_by_label("Study condition").scroll_to_me();
+        h.run();
+        h.get_by_label("Study condition").click();
+        h.run();
+        let draft = &h.state().draft;
+        assert_eq!(draft.source, condition);
+        assert_eq!(draft.condition, AlertCondition::Holds);
+        assert_eq!(draft.message, "{{ticker}} rose");
     }
 
     /// A level chosen from a finite channel keeps its lower bound; other conditions preserve

@@ -12864,6 +12864,136 @@ mod tests {
         check_order(&capture(&mut app));
     }
 
+    /// The browser adds the study to the chart, where touched and contained bases are filtered.
+    #[test]
+    fn auto_trend_line_browser_reaches_both_filters() {
+        use eframe::App;
+
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+            for theme in [Theme::light(), Theme::dark()] {
+                let ctx = egui::Context::default();
+                let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    start,
+                    true,
+                );
+                app.live.set_paused(true);
+                settle(&mut app, &ctx);
+                app.theme_choice = Some(if theme.dark { "dark" } else { "light" }.into());
+                app.theme = theme.clone();
+                app.open_panel = None;
+                *app.chart = Chart::new(BarData::new());
+                app.chart.set_theme(&ctx, &theme);
+                let path = |turns: &[(usize, f64)], half| {
+                    (0..=turns.last().unwrap().0)
+                        .map(|k| {
+                            let pair = turns.windows(2).find(|p| k <= p[1].0).unwrap();
+                            let (a, b) = (pair[0], pair[1]);
+                            let p = a.1 + (b.1 - a.1) * (k - a.0) as f64 / (b.0 - a.0) as f64;
+                            Bar::new(
+                                start + chrono::TimeDelta::minutes(k as i64),
+                                p,
+                                p + half,
+                                p - half,
+                                p,
+                                1.0,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let touched = path(
+                    &[
+                        (0, 110.0),
+                        (20, 100.0),
+                        (30, 101.5),
+                        (40, 101.0),
+                        (60, 115.0),
+                        (80, 103.0),
+                        (92, 110.0),
+                    ],
+                    0.5,
+                );
+                let contained = path(
+                    &[
+                        (0, 120.0),
+                        (10, 130.0),
+                        (40, 100.0),
+                        (70, 130.0),
+                        (100, 100.5),
+                        (106, 106.5),
+                        (112, 101.2),
+                        (115, 103.7),
+                        (120, 99.6),
+                        (123, 99.6),
+                        (153, 129.6),
+                        (177, 106.0),
+                    ],
+                    1.0,
+                );
+                app.chart.set_data(SeriesId::MAIN, touched);
+                app.chart.fit_content();
+                let mut h = Harness::builder()
+                    .with_size(size)
+                    .allow_missing_glyphs()
+                    .with_context_setup(egui_extras::install_image_loaders)
+                    .build_ui_state(
+                        |ui, app: &mut Box<DemoApp>| {
+                            app.ui(ui, &mut eframe::Frame::_new_kittest());
+                        },
+                        app,
+                    );
+                h.run_steps(5);
+                h.get_by_label("Indicators").click();
+                h.run_steps(5);
+                assert!(h.state().indicator_dialog.is_open);
+                h.get_by_role(egui::Role::TextInput)
+                    .type_text("Auto trendlines");
+                h.run_steps(5);
+                h.get_by_label("Auto Trend Line").click();
+                h.run_steps(5);
+                let study = h
+                    .state()
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == "Auto Trend Line")
+                    .expect("the browser selection adds Auto Trend Line to the chart")
+                    .1;
+                assert!(study.drawings().is_empty(), "the touched base is absent");
+                h.state_mut().indicator_dialog.close();
+                h.state_mut().chart.set_data(SeriesId::MAIN, contained);
+                h.state_mut().chart.fit_content();
+                h.run_steps(5);
+                let study = h
+                    .state()
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == "Auto Trend Line")
+                    .unwrap()
+                    .1;
+                let lines: Vec<_> = study
+                    .drawings()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| study.drawing_plot(*i) == Some(0))
+                    .map(|(_, drawing)| drawing)
+                    .collect();
+                assert_eq!(lines.len(), 2, "the contained small base is absent");
+                for (line, (a, b, ray)) in lines.iter().zip([
+                    ((40.0, 99.0), (120.0, 98.6), true),
+                    ((100.0, 99.5), (121.0, 100.725), false),
+                ]) {
+                    assert_eq!(line.extend_right, ray);
+                    assert_eq!(line.chart_points.len(), 2);
+                    for (point, (bar, price)) in line.chart_points.iter().zip([a, b]) {
+                        assert_eq!(point.bar_idx, bar);
+                        assert!((point.price - price).abs() < 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
     /// Quick search executes catalogue entries as well as opening settings.
     #[test]
     fn quick_search_executes_studies_tools_and_settings() {
@@ -19269,5 +19399,49 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.chart.symbol(), "TOKENA");
         assert!(!app.chart.bars(SeriesId::MAIN).is_empty());
+    }
+
+    /// The demo's Zig Zag settings show the pivot legs and turn projected pivots off.
+    #[test]
+    fn zig_zag_pivot_legs_and_projection_reach_the_demo_chart() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        };
+        let zigzag = app
+            .chart
+            .add_indicator(IndicatorFactory::new().create("ZigZag").unwrap());
+        app.open_indicator_settings(zigzag);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let nodes = draw(&ctx, &mut app, vec![]);
+        control(&nodes, "Pivot legs");
+        click(&mut app, "Calculate projected pivots");
+        click(&mut app, "Apply");
+        let study = app.chart.indicator_mut(zigzag).unwrap();
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|i| i.id == "projected_pivots")
+                .map(|i| &i.value),
+            Some(&InputValue::Toggle(false))
+        );
     }
 }
