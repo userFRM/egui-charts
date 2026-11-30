@@ -41,6 +41,7 @@
 //! let almanac = Utc.with_ymd_and_hms(2024, 4, 8, 18, 21, 0).unwrap();
 //! assert!((phases[0].time - almanac).num_seconds().abs() < 60);
 //! assert_eq!(phases[1].phase, MoonPhase::Full);
+//! let _study = egui_charts::studies::LunarPhases::new();
 //! ```
 
 use super::over_finite_bars;
