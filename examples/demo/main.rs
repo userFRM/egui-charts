@@ -115,3 +115,194 @@ fn signal_first_frame(ctx: &eframe::egui::Context) {
         }),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::controller::DemoApp;
+    use eframe::egui;
+    use egui_charts::model::{Bar, BarData};
+    use egui_charts::studies::InputValue;
+    use egui_charts::theme::Theme;
+    use egui_charts::widget::{Chart, SeriesId};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    type DemoHarness = Harness<'static, Box<DemoApp>>;
+
+    /// Scrolls the control labelled `label` into view, checks that it lies inside the window and
+    /// clicks it.
+    fn press(h: &mut DemoHarness, label: &str) {
+        h.get_by_label(label).scroll_to_me();
+        h.run_steps(3);
+        let rect = h.get_by_label(label).rect();
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, h.ctx.content_rect().size());
+        assert!(
+            window.contains_rect(rect),
+            "{label} outside {window:?}: {rect:?}"
+        );
+        h.get_by_label(label).click();
+        h.run_steps(5);
+    }
+
+    /// Opens the settings of the only study from its legend.
+    fn open_settings(h: &mut DemoHarness) {
+        let legend = h.get_by_label("Study controls").rect();
+        h.hover_at(egui::pos2(legend.left() + 8.0, legend.center().y));
+        h.run_steps(2);
+        press(h, "Study settings");
+        assert!(
+            h.query_by_label("Apply").is_some(),
+            "the settings dialog is open"
+        );
+    }
+
+    /// Indicators adds the flag and triple studies, whose legend opens their settings with the
+    /// inputs and path styles of their current rules, in both themes and a narrow window: Cancel
+    /// and Reset inputs drop edits, and Apply brings the inputs and the path's visibility to the
+    /// chart.
+    #[test]
+    fn chart_pattern_controls_are_reachable() {
+        use eframe::App;
+        let bars: Vec<Bar> = (0..60)
+            .map(|i| {
+                let close = 100.0 + f64::from(i % 10);
+                let time = chrono::DateTime::from_timestamp(i64::from(i) * 60, 0).unwrap();
+                Bar::new(time, close, close + 1.0, close - 1.0, close, 1.0)
+            })
+            .collect();
+        // A study, the inputs edited with their labels and the values applied, and its toggle.
+        let studies = [
+            (
+                "Bull Flag",
+                [
+                    ("Permissible deviation %", "deviation", 12.5),
+                    ("Max rollback %", "rollback", 38.2),
+                ],
+                Some(("In Progress", "in_progress")),
+            ),
+            (
+                "Triple Top",
+                [
+                    ("Tops/Bottoms tolerance %", "tops_tolerance", 20.0),
+                    (
+                        "Intermediate Minima/Maxima tolerance %",
+                        "intermediate_tolerance",
+                        30.0,
+                    ),
+                ],
+                None,
+            ),
+        ];
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+            for theme in [Theme::light(), Theme::dark()] {
+                for (name, edits, toggle) in studies {
+                    let ctx = egui::Context::default();
+                    let mut app = DemoApp::new_at(
+                        &eframe::CreationContext::_new_kittest(ctx),
+                        "2026-11-18T15:30:00Z".parse().unwrap(),
+                        true,
+                    );
+                    app.theme = theme.clone();
+                    *app.chart = Chart::new(BarData::new());
+                    app.chart.set_data(SeriesId::MAIN, bars.clone());
+                    let mut h = Harness::builder()
+                        .with_size(size)
+                        .allow_missing_glyphs()
+                        .with_context_setup(egui_extras::install_image_loaders)
+                        .build_ui_state(
+                            |ui, app: &mut Box<DemoApp>| {
+                                app.ui(ui, &mut eframe::Frame::_new_kittest());
+                            },
+                            app,
+                        );
+                    egui_charts::theme::apply_to_egui(&h.ctx, &theme);
+                    let ctx = h.ctx.clone();
+                    h.state_mut().chart.set_theme(&ctx, &theme);
+                    h.run_steps(5);
+                    press(&mut h, "Indicators");
+                    h.get_by_role(egui::accesskit::Role::TextInput)
+                        .type_text(name);
+                    h.run_steps(5);
+                    h.get_by_label(name).click();
+                    h.run_steps(5);
+                    let id = h
+                        .state()
+                        .chart
+                        .indicators()
+                        .find(|(_, study)| study.name() == name)
+                        .unwrap_or_else(|| panic!("{name} was not added from Indicators"))
+                        .0;
+                    // Escape first clears the query, then closes the browser.
+                    for _ in 0..2 {
+                        h.key_press(egui::Key::Escape);
+                        h.run_steps(3);
+                    }
+                    let value = |h: &DemoHarness, input: &str| {
+                        h.state()
+                            .chart
+                            .indicators()
+                            .find(|(at, _)| *at == id)
+                            .unwrap()
+                            .1
+                            .inputs()
+                            .into_iter()
+                            .find(|i| i.id == input)
+                            .unwrap()
+                            .value
+                    };
+                    let path_shown = |h: &DemoHarness| {
+                        h.state()
+                            .chart
+                            .indicators()
+                            .find(|(at, _)| *at == id)
+                            .unwrap()
+                            .1
+                            .settings()
+                            .plots[3]
+                            .visible
+                    };
+                    let defaults: Vec<_> = edits.iter().map(|&(_, id, _)| value(&h, id)).collect();
+                    let edit = |h: &mut DemoHarness| {
+                        for (label, _, number) in edits {
+                            h.get_by_label(label).set_value_accesskit(number);
+                            h.run_steps(2);
+                        }
+                    };
+                    let unchanged = |h: &DemoHarness, step: &str| {
+                        for ((_, id, _), default) in edits.iter().zip(&defaults) {
+                            assert_eq!(&value(h, id), default, "{name} {step} {id}");
+                        }
+                        assert!(path_shown(h), "{name} {step}");
+                    };
+
+                    open_settings(&mut h);
+                    edit(&mut h);
+                    press(&mut h, "Cancel");
+                    unchanged(&h, "Cancel");
+
+                    open_settings(&mut h);
+                    edit(&mut h);
+                    press(&mut h, "Reset inputs");
+                    press(&mut h, "Apply");
+                    unchanged(&h, "Reset inputs");
+
+                    open_settings(&mut h);
+                    edit(&mut h);
+                    if let Some((label, _)) = toggle {
+                        press(&mut h, label);
+                    }
+                    press(&mut h, "Style");
+                    assert!(h.query_by_label("In Progress leg").is_some(), "{name}");
+                    press(&mut h, "Formation path");
+                    press(&mut h, "Apply");
+                    for (_, id, number) in edits {
+                        assert_eq!(value(&h, id), InputValue::Number(number), "{name} {id}");
+                    }
+                    if let Some((_, id)) = toggle {
+                        assert_eq!(value(&h, id), InputValue::Toggle(false), "{name} {id}");
+                    }
+                    assert!(!path_shown(&h), "{name} Formation path");
+                }
+            }
+        }
+    }
+}
