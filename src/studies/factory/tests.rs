@@ -341,6 +341,17 @@ fn catalogue_studies_are_distinct_except_shared_formulas() {
                 )
                 .unwrap();
         }
+        // Continuation formations on five bars a side find nothing in these swings; the original
+        // rules on three bars a side, which earlier saves keep, do.
+        if name == "Continuation Chart Patterns" {
+            for (id, value) in [
+                ("original_calculation", InputValue::Toggle(true)),
+                ("strength", InputValue::Length(3)),
+                ("max_length", InputValue::Length(120)),
+            ] {
+                study.set_input(id, value).unwrap();
+            }
+        }
         study.calculate(&bars);
         // Studies that draw only shapes differ by their zones, projections, table or profile, and
         // studies of constant columns by their colours.
