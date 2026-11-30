@@ -1369,8 +1369,7 @@ mod tests {
                 });
                 let body = output.shapes.iter().find_map(|shape| match &shape.shape {
                     Shape::Rect(body) if body.stroke.color == Color32::BLUE => {
-                        assert_eq!(body.fill, Color32::RED);
-                        Some(body.rect)
+                        Some((body.rect, body.fill))
                     }
                     _ => None,
                 });
@@ -1381,7 +1380,8 @@ mod tests {
                     _ => None,
                 });
                 output.drop_without_applying_deltas();
-                let body = body.expect("period body must replace the close-price line");
+                let (body, fill) = body.expect("period body must replace the close-price line");
+                assert_eq!(fill, Color32::RED);
                 if calculation == 0 {
                     assert!(wick.is_none(), "a range box has no wick");
                 } else {
