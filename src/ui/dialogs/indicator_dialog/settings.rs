@@ -509,6 +509,10 @@ impl IndicatorSettingsDialog {
                                 &mut edit.settings.show_legend_values,
                                 l10n::text(ui.ctx(), "Show values in status line"),
                             );
+                            ui.checkbox(
+                                &mut edit.settings.show_legend_inputs,
+                                l10n::text(ui.ctx(), "Show inputs in status line"),
+                            );
                             let shown: Vec<_> = self
                                 .inputs
                                 .iter()
