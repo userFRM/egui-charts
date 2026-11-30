@@ -1,6 +1,6 @@
 //! Mapped study geometry shared by painting and hit testing.
 
-use crate::studies::{StudyCandle, StudyZone};
+use crate::studies::{StudyCandle, StudySegment, StudyZone};
 
 /// Per-bar colour at a displayed value, excluding a fully transparent connecting segment.
 /// With no displayed bar (a latest output displaced before the history), read the latest source.
@@ -353,7 +353,33 @@ pub(crate) fn paint_labels(
     }
 }
 
-/// A study's straight lines on the main price chart, in the style of their outputs.
+/// The straight lines that are part of a study's plots, rather than on the main price chart.
+pub(crate) fn plot_segments(study: &dyn crate::studies::Indicator) -> &[StudySegment] {
+    if study.segments_on_price() {
+        &[]
+    } else {
+        study.price_segments()
+    }
+}
+
+/// Both ends of a straight line on screen, `None` unless they are finite.
+pub(crate) fn segment_points(
+    segment: &StudySegment,
+    coords: &crate::chart::coords::ChartMapping,
+    value_to_y: impl Fn(f64) -> f32,
+) -> Option<[egui::Pos2; 2]> {
+    let points = [
+        (segment.start_bar, segment.start_price),
+        (segment.end_bar, segment.end_price),
+    ]
+    .map(|(bar, price)| egui::pos2(coords.idx_to_x(bar), value_to_y(price)));
+    (segment.start_price.is_finite()
+        && segment.end_price.is_finite()
+        && points.iter().all(|point| point.is_finite()))
+    .then_some(points)
+}
+
+/// A study's straight lines, in the style of their outputs.
 pub(crate) fn paint_price_segments(
     painter: &egui::Painter,
     study: &dyn crate::studies::Indicator,
@@ -363,20 +389,10 @@ pub(crate) fn paint_price_segments(
     let clip = painter.clip_rect();
     for segment in study.price_segments() {
         let style = study.plot_style(segment.plot);
-        let points = [
-            egui::pos2(
-                coords.idx_to_x(segment.start_bar),
-                price.price_to_y(segment.start_price),
-            ),
-            egui::pos2(
-                coords.idx_to_x(segment.end_bar),
-                price.price_to_y(segment.end_price),
-            ),
-        ];
+        let Some(points) = segment_points(segment, coords, |value| price.price_to_y(value)) else {
+            continue;
+        };
         if !style.visible
-            || !segment.start_price.is_finite()
-            || !segment.end_price.is_finite()
-            || !points.iter().all(|point| point.is_finite())
             || !egui::Rect::from_two_pos(points[0], points[1]).intersects(clip.expand(style.width))
         {
             continue;

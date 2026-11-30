@@ -926,6 +926,11 @@ impl Indicator for PivotPoints {
         &self.segments
     }
 
+    fn segments_on_price(&self) -> bool {
+        // They continue the levels, which follow the study's pane and scale.
+        false
+    }
+
     fn set_label_precision(&mut self, precision: Option<usize>) {
         self.label_precision = precision;
     }
