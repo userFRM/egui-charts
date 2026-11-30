@@ -963,6 +963,7 @@ fn position_info(ui: &mut Ui, market: &Market<'_>, position: &Position) {
     let size = position.quantity.abs();
     let sign = position.quantity.signum();
     let per_point = size * rules.point_value;
+    let entry = position.known_average_price();
     let finite = |value: &f64| value.is_finite();
     let (side, label) = if position.quantity > 0.0 {
         (OrderSide::Buy, "Long")
@@ -978,24 +979,28 @@ fn position_info(ui: &mut Ui, market: &Market<'_>, position: &Position) {
         "",
         theme.ui.text,
     );
-    info(
-        ui,
-        "Average price",
-        &numbers.price(position.average_price),
-        "",
-        theme.ui.text,
-    );
-    let value = position
+    if let Some(entry) = entry {
+        info(
+            ui,
+            "Average price",
+            &numbers.price(entry),
+            "",
+            theme.ui.text,
+        );
+    }
+    if let Some(value) = position
         .trade_value
         .filter(finite)
-        .unwrap_or(position.average_price * per_point);
-    info(
-        ui,
-        "Trade value",
-        &grouped(value, 2, false),
-        currency,
-        theme.ui.text,
-    );
+        .or_else(|| entry.map(|entry| entry * per_point))
+    {
+        info(
+            ui,
+            "Trade value",
+            &grouped(value, 2, false),
+            currency,
+            theme.ui.text,
+        );
+    }
     if let Some(leverage) = position
         .leverage
         .filter(|leverage| leverage.is_finite() && *leverage > 0.0)
@@ -1004,10 +1009,10 @@ fn position_info(ui: &mut Ui, market: &Market<'_>, position: &Position) {
         info(ui, "Leverage", &format!("{leverage}:1"), "", theme.ui.text);
     }
     let last = position.last_price.or(market.last);
-    let pnl = position
-        .unrealized_pnl
-        .filter(finite)
-        .or_else(|| last.map(|last| (last - position.average_price) * sign * per_point));
+    let pnl = position.unrealized_pnl.filter(finite).or_else(|| {
+        last.zip(entry)
+            .map(|(last, entry)| (last - entry) * sign * per_point)
+    });
     if let Some(pnl) = pnl {
         let color = if pnl > 0.0 {
             theme.ui.take_profit
@@ -1025,6 +1030,7 @@ fn position_info(ui: &mut Ui, market: &Market<'_>, position: &Position) {
         );
     }
     let at_exits = |bracket| {
+        let entry = entry?;
         market
             .orders
             .iter()
@@ -1036,7 +1042,7 @@ fn position_info(ui: &mut Ui, market: &Market<'_>, position: &Position) {
             .filter_map(|order| {
                 let price = entry_price(&order.request.order_type)?;
                 let open = order.request.quantity - order.filled;
-                Some((price - position.average_price) * sign * open * rules.point_value)
+                Some((price - entry) * sign * open * rules.point_value)
             })
             .reduce(|sum, pnl| sum + pnl)
     };
@@ -1077,6 +1083,10 @@ mod tests {
         short.trade_value = Some(21_500.0);
         short.leverage = Some(20.0);
         let other = Position::new("NQ", 3.0, 50.0);
+        let unpriced = Position::without_average_price("ES", -2.0);
+        let mut reported = unpriced.clone();
+        reported.unrealized_pnl = Some(7.0);
+        reported.trade_value = Some(200.0);
         let exit = |id, side, quantity, kind, bracket, filled| {
             let mut request = OrderRequest::new("ES", side, quantity, kind);
             request.position_bracket = bracket;
@@ -1171,6 +1181,23 @@ mod tests {
                     ("Risk", "600.00"),
                 ][..],
             ),
+            (
+                vec![unpriced],
+                vec![exit(
+                    "7",
+                    OrderSide::Buy,
+                    2.0,
+                    OrderType::Stop(110.0),
+                    Some(PositionBracket::StopLoss),
+                    0.0,
+                )],
+                &[("Side", "Short"), ("Quantity", "2")][..],
+            ),
+            (
+                vec![reported],
+                vec![],
+                &[("Trade value", "200.00"), ("Unrealized P&L", "+7.00")][..],
+            ),
             (vec![Position::new("ES", 0.0, 100.0)], vec![], order_info),
             (vec![], vec![], order_info),
         ] {
@@ -1211,14 +1238,29 @@ mod tests {
                 ("Position info", held),
                 ("Order info", !held),
                 ("Est. margin", !held),
-                ("Average price", held),
-                ("Unrealized P&L", held),
+                (
+                    "Average price",
+                    expected.iter().any(|(label, _)| *label == "Average price"),
+                ),
+                (
+                    "Unrealized P&L",
+                    expected.iter().any(|(label, _)| *label == "Unrealized P&L"),
+                ),
             ] {
                 assert_eq!(
                     labels.iter().any(|(label, _)| label == name),
                     shown,
                     "{name}: {positions:?}"
                 );
+            }
+            if held {
+                for name in ["Trade value", "Risk", "Reward"] {
+                    assert_eq!(
+                        labels.iter().any(|(label, _)| label == name),
+                        expected.iter().any(|(label, _)| *label == name),
+                        "{name}: {positions:?}"
+                    );
+                }
             }
             for &(label, value) in expected {
                 assert!(

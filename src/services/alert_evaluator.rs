@@ -368,7 +368,9 @@ impl AlertEvaluator {
 
     /// Poll live inputs and evaluate ready alerts. While one of an alert's studies calculates
     /// away from this thread, it is fed the bars it started on until it ends, and the alert is
-    /// then evaluated on those bars; newer bars go to its next calculation. With `ui`, `ctx`
+    /// then evaluated on those bars; newer bars go to its next calculation. An alert at bar close
+    /// evaluates each bar completed since its previous evaluation, also those that completed
+    /// while its studies calculated or their histories loaded. With `ui`, `ctx`
     /// wakes the host on new data and while such a study calculates, and follows stored
     /// drawings. Headless hosts pass an empty `live` slice. Detector alerts follow the signals of
     /// `live`, as `AlertEngine::detector_signals` takes them.
@@ -448,7 +450,7 @@ impl AlertEvaluator {
                 now,
             ));
         }
-        for ((_, symbol, _), run) in &mut self.runs {
+        for ((id, symbol, _), run) in &mut self.runs {
             // The alert has read the held bars; the next calculation takes the latest ones.
             if run.ready {
                 run.held = None;
@@ -462,6 +464,8 @@ impl AlertEvaluator {
             let Some(first) = bars.first() else {
                 continue;
             };
+            // Bars that close while the studies wait or calculate are evaluated, not history.
+            engine.initialize_closed(id, symbol, reader.clock(), bars, now);
             run.start.get_or_insert(first.time);
             if !run.initialized {
                 // Establish the main span for data_start; these outputs are never evaluated.
@@ -1086,7 +1090,8 @@ mod tests {
     }
 
     /// A study that calculates away from the thread decides its condition only once its run
-    /// ends, two polls in: the closed bar, close 200, is read then, not skipped.
+    /// ends, two polls in: the closed bar, close 200, is read then, not skipped. One that first
+    /// waits for another history also reads the bars that closed meanwhile, 300 to 302.
     #[test]
     fn bar_close_alerts_wait_for_a_calculating_study() {
         use crate::model::{AlertCondition, AlertFrequency, AlertStudy};
@@ -1094,11 +1099,21 @@ mod tests {
         struct Slow {
             runs: usize,
             closes: Vec<f64>,
+            /// Whether it also reads the history of the symbol `AUX`.
+            aux: bool,
             values: crate::studies::IndicatorValues,
         }
         impl Indicator for Slow {
             fn name(&self) -> &str {
                 "Slow"
+            }
+            fn data_requests(&self) -> Vec<StudyDataRequest> {
+                let aux = StudyDataRequest {
+                    symbol: "AUX".into(),
+                    timeframe: None,
+                    metric: None,
+                };
+                self.aux.then_some(aux).into_iter().collect()
             }
             fn calculate(&mut self, bars: &[Bar]) {
                 self.runs += 1;
@@ -1133,8 +1148,34 @@ mod tests {
                 Some(*close > 0.0)
             }
         }
+        /// Holds the history of `AUX` until the test sends it.
+        #[derive(Default)]
+        struct Late {
+            feed: Feed,
+            held: Mutex<Vec<Reply<HistoryPage>>>,
+        }
+        impl Datafeed for Late {
+            fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+                if request.symbol == "AUX" {
+                    return self.held.lock().unwrap().push(reply);
+                }
+                self.feed.history(request, reply);
+            }
+            fn subscribe(&self, subscription: Subscription) {
+                self.feed.subscribe(subscription);
+            }
+            fn unsubscribe(&self, id: SubscriptionId) {
+                self.feed.unsubscribe(id);
+            }
+        }
         let mut factory = IndicatorFactory::new();
         factory.register("Slow", || Box::new(Slow::default()));
+        factory.register("Waiting", || {
+            Box::new(Slow {
+                aux: true,
+                ..Slow::default()
+            })
+        });
         let mut alert = Alert::new("SYM", AlertCondition::Holds);
         alert.source = AlertSource::StudyCondition {
             id: "3".into(),
@@ -1148,9 +1189,51 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(
-            fired_messages(Arc::new(Feed::default()), &factory, alert),
+            fired_messages(Arc::new(Feed::default()), &factory, alert.clone()),
             ["200"]
         );
+
+        // History closes 200 and 300. Polls 2 to 4 complete the bars closing at 300, 301 and 302
+        // while the history of `AUX` is held, poll 5 brings it, and the run it starts ends on
+        // poll 6.
+        alert.inputs = Some(Box::new(AlertInputs {
+            studies: vec![AlertStudy::new(3, "Waiting", Vec::new())],
+            ..Default::default()
+        }));
+        let feed = Arc::new(Late::default());
+        let mut evaluator = AlertEvaluator::new(feed.clone());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let engine = AlertEngine::new()
+            .with_alerts(vec![alert])
+            .on_trigger(move |_, event| {
+                if let crate::services::AlertEvent::TriggeredForSymbol { message, .. } = event {
+                    sink.lock().unwrap().push(message.clone());
+                }
+            });
+        #[cfg(feature = "ui")]
+        let ctx = egui::Context::default();
+        for poll in 0..10 {
+            if (2..5).contains(&poll) {
+                let subscriptions = feed.feed.subscriptions.lock().unwrap();
+                let main = subscriptions.iter().find(|s| s.symbol == "SYM").unwrap();
+                main.sink.push_bar(bar(poll - 1, 299.0 + poll as f64));
+            }
+            if poll == 5 {
+                let reply = feed.held.lock().unwrap().pop().unwrap();
+                reply.send(Ok(HistoryPage::new(vec![bar(-1, 1.0), bar(0, 1.0)], true)));
+            }
+            let errors = evaluator.poll(
+                &engine,
+                &factory,
+                &[],
+                #[cfg(feature = "ui")]
+                &ctx,
+                DateTime::from_timestamp(1000, 0).unwrap(),
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(*delivered.lock().unwrap(), ["200", "300", "301", "302"]);
     }
 
     /// A study that calculates away from the thread whenever its bars changed, as a script
@@ -1158,14 +1241,18 @@ mod tests {
     /// run is fed the bars it began on until it ends, and the alert reads those bars: every
     /// time, the forming bar at 306 and 308, which its runs covered, then 309 once the ticks
     /// stop; once per bar close, the bar that closed at 305, once and with the run that
-    /// covered it. The condition holds above 304.
+    /// covered it. When each run takes a poll longer and each tick opens a bar, one run covers
+    /// several closes: once per bar close reads each, 305 to 308, and every time the forming
+    /// bars at 306 and 309. The condition holds above 304.
     #[test]
     fn alerts_read_the_bars_each_run_of_a_calculating_study_covered() {
         use crate::model::{AlertCondition, AlertFrequency, AlertStudy};
         #[derive(Clone, Default)]
         struct Busy {
+            /// The further calculations with the same bars each run takes to end.
+            wait: usize,
+            remaining: usize,
             seen: Vec<Bar>,
-            running: bool,
             closes: Vec<f64>,
             values: crate::studies::IndicatorValues,
         }
@@ -1174,9 +1261,13 @@ mod tests {
                 "Busy"
             }
             fn calculate(&mut self, bars: &[Bar]) {
-                self.running = bars != self.seen.as_slice();
+                self.remaining = if bars == self.seen.as_slice() {
+                    self.remaining.saturating_sub(1)
+                } else {
+                    self.wait
+                };
                 self.seen = bars.to_vec();
-                if !self.running {
+                if self.remaining == 0 {
                     self.closes = bars.iter().map(|bar| bar.close).collect();
                 }
             }
@@ -1192,7 +1283,7 @@ mod tests {
                 Box::new(self.clone())
             }
             fn calculation(&self) -> Option<Calculation> {
-                Some(if self.running {
+                Some(if self.remaining > 0 {
                     Calculation::Running(0.5)
                 } else {
                     Calculation::Done(std::time::Duration::ZERO)
@@ -1206,12 +1297,23 @@ mod tests {
                 Some(*close > 304.0)
             }
         }
-        let mut factory = IndicatorFactory::new();
-        factory.register("Busy", || Box::new(Busy::default()));
-        for (frequency, expected) in [
-            (AlertFrequency::EveryTime, &["306", "308", "309"][..]),
-            (AlertFrequency::OncePerBarClose, &["305"]),
+        for (wait, frequency, expected) in [
+            (1, AlertFrequency::EveryTime, &["306", "308", "309"][..]),
+            (1, AlertFrequency::OncePerBarClose, &["305"]),
+            (2, AlertFrequency::EveryTime, &["306", "309"]),
+            (
+                2,
+                AlertFrequency::OncePerBarClose,
+                &["305", "306", "307", "308"],
+            ),
         ] {
+            let mut factory = IndicatorFactory::new();
+            factory.register("Busy", move || {
+                Box::new(Busy {
+                    wait,
+                    ..Busy::default()
+                })
+            });
             let mut alert = Alert::new("SYM", AlertCondition::Holds);
             alert.source = AlertSource::StudyCondition {
                 id: "3".into(),
@@ -1238,10 +1340,16 @@ mod tests {
             #[cfg(feature = "ui")]
             let ctx = egui::Context::default();
             // History closes 200 and 300. Polls 2 to 5 tick the 00:00 bar up to 305, polls 6 to 9
-            // the 00:01 bar from 306 to 309, and polls 10 and 11 bring nothing.
-            for poll in 0..12 {
+            // the 00:01 bar from 306 to 309, and the later polls bring nothing. With the longer
+            // runs, each of polls 2 to 9 opens a bar instead: the 00:00 bar at 302 to the 00:07
+            // bar at 309.
+            for poll in 0..14 {
                 if (2..10).contains(&poll) {
-                    let minute = if poll < 6 { 0 } else { 1 };
+                    let minute = match wait {
+                        1 if poll < 6 => 0,
+                        1 => 1,
+                        _ => poll - 2,
+                    };
                     let subscriptions = feed.subscriptions.lock().unwrap();
                     subscriptions[0]
                         .sink
@@ -1257,7 +1365,11 @@ mod tests {
                 );
                 assert!(errors.is_empty(), "{errors:?}");
             }
-            assert_eq!(*delivered.lock().unwrap(), expected, "{frequency:?}");
+            assert_eq!(
+                *delivered.lock().unwrap(),
+                expected,
+                "{wait}, {frequency:?}"
+            );
         }
     }
 
