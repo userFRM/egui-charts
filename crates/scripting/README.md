@@ -455,7 +455,7 @@ call, and a declared alert cannot take the name "Any raise_alert call".
 script that defines its own function `alert` calls it and declares no condition. Alerts do not
 count as plots: a study script still needs one.
 
-In a strategy, each condition that holds on the bar a decision runs on raises a strategy alert with
+In a strategy, each declared condition that holds on the bar a decision runs on raises an alert with
 its message, through `StrategyContext::alert` with `StrategyAlertFrequency::OncePerBar`: a live
 run's `Backtest::new_alerts` returns it beside the run's fills, and an alert on the strategy whose
 events include alert calls, as they do by default, delivers it, also on a bar where the strategy
@@ -464,6 +464,8 @@ with recalculation on every update a condition that holds while the bar forms al
 update's price, even if it no longer holds at the close. A decision that stops at a runtime error or
 a limit raises none, nor does any later bar of the run, and, as for any strategy, historical runs
 such as `Backtest::run` and bars before the start time raise none.
+
+`raise_alert` calls are checked in a strategy but otherwise ignored.
 
 ## Colours and drawings
 
