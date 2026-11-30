@@ -172,7 +172,8 @@ pub struct Legend<'a> {
     pub show_change_percent: bool,
     /// Display study names.
     pub show_indicator_titles: bool,
-    /// Display supplied study inputs.
+    /// Display supplied study inputs, for the studies whose settings show them
+    /// ([`StudySettings::show_legend_inputs`](crate::studies::StudySettings::show_legend_inputs)).
     pub show_indicator_inputs: bool,
     /// Display study outputs.
     pub show_indicator_values: bool,
@@ -817,8 +818,10 @@ impl<'a> Legend<'a> {
                 {
                     layout.text(text, theme.text.ohlc, color, bounds.width());
                 }
+                let inputs = self.show_indicator_inputs
+                    && crate::studies::settings::shows_legend_inputs(study.as_ref());
                 if study.is_volume() {
-                    if self.show_indicator_inputs && study.plot_style(2).visible {
+                    if inputs && study.plot_style(2).visible {
                         layout.text(
                             study.line_names().get(2).cloned().unwrap_or_default(),
                             theme.text.ohlc,
@@ -847,14 +850,14 @@ impl<'a> Legend<'a> {
                         }
                     }
                 } else {
-                    if self.show_indicator_inputs
-                        && let Some(inputs) = self
+                    if inputs
+                        && let Some(caption) = self
                             .study_inputs
                             .get(index)
-                            .filter(|inputs| !inputs.is_empty())
+                            .filter(|caption| !caption.is_empty())
                     {
                         layout.text(
-                            (*inputs).to_owned(),
+                            (*caption).to_owned(),
                             theme.text.ohlc,
                             theme.ui.text_muted,
                             bounds.width(),
@@ -1613,11 +1616,13 @@ mod mark_tests {
 
 #[cfg(all(test, feature = "studies"))]
 mod tests {
-    /// Library-added studies paint their inputs in both legends, gated by the Inputs switch.
+    /// Studies paint their inputs in both legends while the chart's Inputs setting and their own
+    /// switch are on; turning one study's switch off hides only its inputs, the Volume average
+    /// name included.
     #[test]
-    fn library_studies_show_their_derived_inputs_in_both_legends() {
+    fn study_inputs_follow_the_chart_and_study_switches_in_both_legends() {
         use crate::model::{Bar, BarData};
-        use crate::studies::{RSI, SMA};
+        use crate::studies::{RSI, SMA, Volume, VolumeAverage};
         use crate::widget::{Chart, test_frames::shapes};
         use chrono::{TimeZone, Utc};
 
@@ -1634,11 +1639,33 @@ mod tests {
             })
             .collect();
         let mut chart = Chart::new(BarData::from_bars(bars));
+        chart.config_mut().show_legend_volume = true;
         let sma = chart.add_indicator(Box::new(SMA::new(7)));
         let rsi = chart.add_indicator(Box::new(RSI::new(9)));
+        let volume = || Volume::new(20).with_average(Some(VolumeAverage::Simple));
+        let overlay = chart.add_indicator(Box::new(volume()));
+        let pane = chart.add_indicator(Box::new(volume().with_overlay(false)));
         let ctx = egui::Context::default();
-        for (at, inputs) in [true, false].into_iter().enumerate() {
+        // The chart's switch, the study switched off, and whether the SMA caption, the overlaid
+        // Volume average, the RSI caption and the Volume pane's average show.
+        let rows = [
+            (true, None, [true; 4]),
+            (false, None, [false; 4]),
+            (true, Some(sma), [false, true, true, true]),
+            (true, Some(overlay), [true, false, true, true]),
+            (true, Some(rsi), [true, true, false, true]),
+            (true, Some(pane), [true, true, true, false]),
+        ];
+        for (at, (inputs, off, shown)) in rows.into_iter().enumerate() {
             chart.config_mut().show_indicator_inputs = inputs;
+            for id in [sma, rsi, overlay, pane] {
+                let study = chart.indicator_mut(id).unwrap();
+                let mut settings = serde_json::to_value(study.settings()).unwrap();
+                settings["show_legend_inputs"] = (Some(id) != off).into();
+                study
+                    .apply_settings(&[], serde_json::from_value(settings).unwrap())
+                    .unwrap();
+            }
             shapes(&ctx, &mut chart, at as f64, vec![]);
             let painted = shapes(&ctx, &mut chart, at as f64 + 0.1, vec![]);
             let text: Vec<_> = painted
@@ -1648,20 +1675,27 @@ mod tests {
                     _ => None,
                 })
                 .collect();
+            let shows = |rect: egui::Rect, matches: fn(&str) -> bool| {
+                text.iter()
+                    .any(|text| matches(text.galley.text()) && rect.contains(text.pos))
+            };
             let price_rect = chart.get_rendered_price_rect();
-            let pane_rect = chart.get_rendered_indicator_panes()[0].chart_rect;
+            let panes = chart.get_rendered_indicator_panes();
             assert_eq!(
-                text.iter().any(|text| {
-                    text.galley.text() == "7 close" && price_rect.contains(text.pos)
-                }),
-                inputs
+                [
+                    shows(price_rect, |text| text == "7 close"),
+                    shows(price_rect, |text| text.contains("SMA 20")),
+                    shows(panes[0].chart_rect, |text| text.starts_with("RSI 9 close")),
+                    shows(panes[1].chart_rect, |text| text.contains("SMA 20")),
+                ],
+                shown,
+                "row {at}"
             );
-            assert_eq!(
-                text.iter().any(|text| {
-                    text.galley.text().starts_with("RSI 9 close") && pane_rect.contains(text.pos)
-                }),
-                inputs
-            );
+            // A hidden caption leaves the name, and the chart still reports it.
+            assert!(shows(panes[0].chart_rect, |text| text.starts_with("RSI")));
+            if off == Some(sma) {
+                assert_eq!(chart.indicator_inputs(sma), Some("7 close"));
+            }
             if !inputs {
                 assert!(!text.iter().any(|text| {
                     text.galley.text() == "7 close" || text.galley.text().contains("9 close")

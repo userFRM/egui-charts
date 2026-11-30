@@ -406,6 +406,19 @@ pub trait Indicator: Send + ConcreteStudy {
         0
     }
 
+    /// Source bar supplying a displayed value and its per-bar style. The default applies
+    /// [`plot_offset`](Self::plot_offset). Override with [`plot_display_bar`](Self::plot_display_bar)
+    /// when the displacement varies, such as a pivot confirmed across missing bars.
+    fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
+    }
+
+    /// Displayed bar for a source output, or `None` when it falls before the history or has no
+    /// displayed counterpart. The default applies [`plot_offset`](Self::plot_offset).
+    fn plot_display_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        bar.checked_add_signed(self.plot_offset(line))
+    }
+
     /// Whether everything drawn under the current inputs is plots, their shapes, bands and
     /// fills, all of which an offset moves bar for bar. A study without a
     /// [`source`](Self::source) offers Offset while this holds. Return true only when it reads
@@ -497,15 +510,15 @@ pub trait Indicator: Send + ConcreteStudy {
 
     /// Value at a displayed bar, accounting for the plot's displacement.
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
-        let source = bar.checked_add_signed(self.plot_offset(line).checked_neg()?)?;
-        self.values().value(line, source)
+        self.values().value(line, self.plot_source_bar(line, bar)?)
     }
 
     /// Names of the declared alert conditions, in the order
     /// [`alert_condition`](Self::alert_condition) numbers them, such as `"Trend change"`.
     /// The alert dialog lists them after the outputs as `"{study}: {condition}"`, translating
     /// the condition when shown. Keep indices stable across settings changes and releases.
-    /// None by default.
+    /// A condition's default message comes from
+    /// [`alert_condition_message`](Self::alert_condition_message). None by default.
     ///
     /// A host study can declare a condition and construct an alert on it:
     ///
@@ -552,6 +565,26 @@ pub trait Indicator: Send + ConcreteStudy {
     /// Returns `None` for an unknown condition, a missing bar or an undefined condition,
     /// including warm-up. An alert counts `None` as not holding.
     fn alert_condition(&self, _condition: usize, _bar: usize) -> Option<bool> {
+        None
+    }
+
+    /// The message condition `condition` carries at source bar `bar`, which the study wrote when
+    /// it calculated that bar, such as a text naming the values that made the condition hold. An
+    /// alert that `services::AlertEvaluator` evaluates on the condition delivers it in place of an
+    /// empty alert message, and its `{{alert_message}}` placeholder reads it. `None` for an unknown
+    /// condition or bar and where the condition carries none, the default. Like
+    /// [`alert_condition`](Self::alert_condition), it ignores plot displacement.
+    fn alert_message(&self, _condition: usize, _bar: usize) -> Option<&str> {
+        None
+    }
+
+    /// The message an alert on declared condition `condition` starts with, such as
+    /// `"{{ticker}} turned up at {{close}}"`. The alert dialog and the Quick alert form fill it in
+    /// as the alert's message when the condition is chosen, and its placeholders are filled in
+    /// when the alert fires, as [`Alert::expand_message`](crate::model::Alert::expand_message)
+    /// describes. It is shown as written, not translated. `None` for a condition without one and
+    /// for an unknown condition. None by default.
+    fn alert_condition_message(&self, _condition: usize) -> Option<String> {
         None
     }
 

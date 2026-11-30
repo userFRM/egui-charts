@@ -269,8 +269,10 @@ impl Chart {
 
     /// The caption the legends show after the name of study `id` while
     /// [`ChartConfig::show_indicator_inputs`](crate::config::ChartConfig::show_indicator_inputs)
-    /// is on: the host's from [`set_indicator_inputs`](Self::set_indicator_inputs), else one built
-    /// from the study's shown inputs. `None` if `id` is not a study of the chart.
+    /// is on and the study's
+    /// [`StudySettings::show_legend_inputs`](crate::studies::StudySettings::show_legend_inputs)
+    /// shows them: the host's from [`set_indicator_inputs`](Self::set_indicator_inputs), else one
+    /// built from the study's shown inputs. `None` if `id` is not a study of the chart.
     pub fn indicator_inputs(&self, id: SeriesId) -> Option<&str> {
         let at = self
             .study_ids
@@ -1940,7 +1942,8 @@ mod tests {
         }
     }
 
-    /// Saved study presentation hides only legend values and keeps edit permissions across history.
+    /// Saved study presentation hides only legend values and inputs and keeps edit permissions
+    /// across history.
     #[cfg(feature = "drawings")]
     #[test]
     fn study_metadata_keeps_values_and_blocks_user_settings() {
@@ -2005,6 +2008,7 @@ mod tests {
         let study = chart.indicator_mut(id).unwrap();
         let mut saved = serde_json::to_value(study.settings()).unwrap();
         saved["show_legend_values"] = false.into();
+        saved["show_legend_inputs"] = false.into();
         saved["user_edit_enabled"] = false.into();
         saved["help_url"] = "https://example.org/studies/average".into();
         let settings: StudySettings = serde_json::from_value(saved).unwrap();
@@ -2035,10 +2039,18 @@ mod tests {
             .1;
         assert!(!copied.legend_visible(0));
         let copied_settings = serde_json::to_value(copied.settings()).unwrap();
+        assert_eq!(copied_settings["show_legend_inputs"], false);
         assert_eq!(copied_settings["user_edit_enabled"], false);
         assert_eq!(
             copied_settings["help_url"],
             "https://example.org/studies/average"
+        );
+        let template = crate::studies::StudyTemplate::from_study(copied)
+            .create()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(template.settings()).unwrap()["show_legend_inputs"],
+            false
         );
         #[cfg(feature = "ui")]
         {
@@ -2054,17 +2066,24 @@ mod tests {
             for (_, study) in restored.indicators() {
                 let settings = serde_json::to_value(study.settings()).unwrap();
                 assert_eq!(settings["show_legend_values"], false);
+                assert_eq!(settings["show_legend_inputs"], false);
                 assert_eq!(settings["user_edit_enabled"], false);
                 assert_eq!(settings["help_url"], "https://example.org/studies/average");
             }
         }
         let mut legacy = copied_settings;
-        for field in ["show_legend_values", "user_edit_enabled", "help_url"] {
+        for field in [
+            "show_legend_values",
+            "show_legend_inputs",
+            "user_edit_enabled",
+            "help_url",
+        ] {
             legacy.as_object_mut().unwrap().remove(field);
         }
         let legacy: StudySettings = serde_json::from_value(legacy).unwrap();
         let legacy = serde_json::to_value(legacy).unwrap();
         assert_eq!(legacy["show_legend_values"], true);
+        assert_eq!(legacy["show_legend_inputs"], true);
         assert!(legacy["user_edit_enabled"].is_null());
         assert!(legacy["help_url"].is_null());
         // The metadata is part of the same presentation snapshot as the plot styles.

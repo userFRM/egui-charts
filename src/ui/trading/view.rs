@@ -742,8 +742,11 @@ impl Trading {
             self.protecting = None;
             return;
         }
+        let Some(entry) = position.known_average_price() else {
+            return;
+        };
         let decimals = self.numbers(&position.symbol, chart_symbol).decimals;
-        let Some((position, take_profit, stop_loss)) = &mut self.protecting else {
+        let Some((_, take_profit, stop_loss)) = &mut self.protecting else {
             return;
         };
         let mut open = true;
@@ -769,7 +772,7 @@ impl Trading {
                             let mut on = bracket.is_some();
                             let toggle = ui.checkbox(&mut on, l10n::text(ctx, label));
                             if on {
-                                let value = bracket.get_or_insert(position.average_price);
+                                let value = bracket.get_or_insert(entry);
                                 ui.add(
                                     egui::DragValue::new(value)
                                         .range(0.0..=f64::MAX)
@@ -784,9 +787,10 @@ impl Trading {
                         }
                     });
                 let valid = (take_profit.is_some() || stop_loss.is_some())
-                    && take_profit.iter().chain(stop_loss.iter()).all(|price| {
-                        price.is_finite() && *price > 0.0 && *price != position.average_price
-                    });
+                    && take_profit
+                        .iter()
+                        .chain(stop_loss.iter())
+                        .all(|price| price.is_finite() && *price > 0.0 && *price != entry);
                 save = ui
                     .add_enabled(
                         valid,

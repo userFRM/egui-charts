@@ -444,6 +444,7 @@ pub struct Position {
     /// removes the position.
     pub quantity: f64,
     /// The average price the open quantity was entered at, in the symbol's price units.
+    /// Use [`known_average_price`](Self::known_average_price) when the broker can omit it.
     pub average_price: f64,
     /// The profit or loss at the current price in the account's currency, when the broker
     /// reports it.
@@ -463,6 +464,9 @@ pub struct Position {
     pub margin: Option<f64>,
     /// When the instrument expires, for futures and options.
     pub expiration: Option<DateTime<Utc>>,
+    /// Whether the broker has not supplied an entry price. When true, ignore `average_price`.
+    #[serde(default)]
+    pub average_price_unknown: bool,
 }
 
 impl Position {
@@ -479,7 +483,21 @@ impl Position {
             leverage: None,
             margin: None,
             expiration: None,
+            average_price_unknown: false,
         }
+    }
+
+    /// A holding whose quantity is known before its average entry price. Zero quantity is flat.
+    pub fn without_average_price(symbol: impl Into<String>, quantity: f64) -> Self {
+        Self {
+            average_price_unknown: true,
+            ..Self::new(symbol, quantity, 0.0)
+        }
+    }
+
+    /// The reported average entry price, including zero and negative prices.
+    pub fn known_average_price(&self) -> Option<f64> {
+        (!self.average_price_unknown).then_some(self.average_price)
     }
 }
 
@@ -499,12 +517,17 @@ pub struct Execution {
     pub quantity: f64,
     /// The fill's symbol when the broker supplies it. The chart and account panel prefer the
     /// order's symbol when known, otherwise this one, including for older history pages.
-    /// Keep it identical in the stream and history pages: repeated fills are matched by value.
+    /// Without a fill id, keep it identical in the stream and history pages for value matching.
     pub symbol: Option<String>,
+    /// The broker's stable id for this fill within the account, distinct from the order id.
+    /// A live report with the same id corrects the retained fill. Without an id, live fills
+    /// append even when all their values are identical.
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 impl Execution {
-    /// A fill of `quantity` at `price`, without a symbol.
+    /// A fill of `quantity` at `price`, without a symbol or fill id.
     pub fn new(
         order: OrderId,
         time: DateTime<Utc>,
@@ -519,7 +542,15 @@ impl Execution {
             price,
             quantity,
             symbol: None,
+            id: None,
         }
+    }
+
+    /// Identifies this fill across live reports and history pages. Corrections must still have
+    /// positive quantity: a zero-quantity report is ignored and cannot bust (remove) a fill.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 }
 
@@ -840,6 +871,39 @@ impl TradingRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_positions_distinguish_an_unknown_price_from_zero() {
+        let legacy = r#"{"symbol":"SYM","quantity":2.0,"average_price":0.0}"#;
+        let priced: Position = serde_json::from_str(legacy).unwrap();
+        assert_eq!(priced.known_average_price(), Some(0.0));
+        let holding = Position::without_average_price("SYM", 2.0);
+        let restored: Position =
+            serde_json::from_str(&serde_json::to_string(&holding).unwrap()).unwrap();
+        assert_eq!(restored.quantity, 2.0);
+        assert_eq!(restored.known_average_price(), None);
+    }
+
+    #[test]
+    fn saved_execution_without_an_id_keeps_its_fill_values() {
+        let legacy = r#"{"order":"7","time":"2024-01-01T00:00:00Z","side":"Buy","price":41.0,"quantity":2.0,"symbol":"SYM"}"#;
+        let restored: Execution = serde_json::from_str(legacy).unwrap();
+        let mut fill = Execution::new(
+            OrderId::new("7"),
+            DateTime::from_timestamp(1_704_067_200, 0).unwrap(),
+            OrderSide::Buy,
+            41.0,
+            2.0,
+        );
+        fill.symbol = Some("SYM".into());
+        assert_eq!(restored, fill);
+        let identified = fill.with_id("first");
+        let saved = serde_json::to_string(&identified).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Execution>(&saved).unwrap(),
+            identified
+        );
+    }
 
     #[test]
     fn fill_price_follows_the_side_and_the_movement() {

@@ -3,7 +3,8 @@
 //! Highlights the bars that open within each of up to three trading sessions, by default the
 //! regular hours of the Tokyo, London and New York stock exchanges, the Asian, European and
 //! North American sessions, each in its own exchange time zone so daylight saving shifts the
-//! highlight with the session.
+//! highlight with the session. A session without a time zone follows the time zone of the
+//! symbol's exchange, or UTC without one.
 //!
 //! # Calculation
 //! A bar belongs to a session when its open time, read in the session's time zone, lies in
@@ -14,10 +15,12 @@
 //! highlight. Like any session highlight it needs intraday bars: on intervals of a day or
 //! longer the study has no value.
 //!
-//! Each session can be drawn as a box from its high to its low, labelled with its name, range and
-//! average price (the mean of its closes), and crossed by lines at its open, close and average
-//! price. An overnight session is one session across midnight, and one lasting the whole day
-//! ends at its start time. Bars with a price that is not finite do not count.
+//! Each session can be drawn as a box from its high to its low, labelled below it with its name,
+//! range (in ticks of the symbol's tick size, or high minus low without one) and average price
+//! (the mean of its closes), and crossed by lines at its open and close, dashed by default, and at
+//! its average price, dotted by default. An overnight session is one session across midnight, and
+//! one lasting the whole day ends at its start time. Bars with a price that is not finite do not
+//! count.
 //!
 //! # Example
 //! ```
@@ -38,7 +41,7 @@
 //! ```
 
 use crate::model::local_time;
-use crate::model::{Bar, BarClock, TimezoneId};
+use crate::model::{Bar, BarClock, LineStyle, TimezoneId};
 use crate::studies::inputs::{clock, minutes, upgrade_saved_value};
 use crate::studies::palette;
 use crate::studies::stepper::update_window;
@@ -59,7 +62,10 @@ pub struct TradingSessions {
     start: [usize; 3],
     /// Session end, in minutes after midnight in the session's time zone.
     end: [usize; 3],
-    zones: [TimezoneId; 3],
+    /// Each session's time zone; `None` follows `exchange`.
+    zones: [Option<TimezoneId>; 3],
+    /// The instrument's exchange time zone from `set_instrument`, UTC without one.
+    exchange: TimezoneId,
     /// Whether the chart interval is a day or longer.
     daily: bool,
     values: IndicatorValues,
@@ -72,12 +78,19 @@ pub struct TradingSessions {
     open_lines: bool,
     close_lines: bool,
     average_lines: bool,
+    /// Patterns of the session open, close and average lines.
+    open_style: LineStyle,
+    close_style: LineStyle,
+    average_style: LineStyle,
     /// The instrument's decimals and those of the study's presentation settings.
     precision: Option<usize>,
     label_precision: Option<usize>,
-    /// Sorted by first bar, then slot, as `study_zones` and `labels` are.
+    /// The instrument's tick size, positive and finite, that session ranges are counted in.
+    tick: Option<f64>,
+    /// Sorted by first bar, then slot, as `study_zones` is.
     sessions: Vec<SessionSummary>,
     study_zones: Vec<StudyZone>,
+    /// Sorted by bar, then plot, as `Indicator::labels` requires.
     labels: Vec<StudyLabel>,
     /// The session each slot was building before the last of `source_len` bars, when known.
     before_last: Option<[Option<SessionSummary>; 3]>,
@@ -98,6 +111,18 @@ struct SessionSummary {
     closes: usize,
 }
 
+impl SessionSummary {
+    /// The mean of its closes.
+    fn average(&self) -> f64 {
+        self.close_sum / self.closes as f64
+    }
+
+    /// The bar its label is centred on: the middle one, or the first of the two middle ones.
+    fn middle(&self) -> usize {
+        self.bars.start + (self.bars.len() - 1) / 2
+    }
+}
+
 /// The exchange time zones of the default sessions, each with the standard-time offset in hours
 /// that stands in for it without `timezones`.
 const ZONES: [(&str, i32); 3] = [
@@ -105,6 +130,9 @@ const ZONES: [(&str, i32); 3] = [
     ("Europe/London", 0),
     ("America/New_York", -5),
 ];
+
+/// Patterns of the session lines, in input order.
+const LINE_STYLES: [LineStyle; 3] = [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted];
 
 /// The time zone named `name` or, without `timezones`, the offset that stands in for the zone
 /// of a default session, so that a template saved with `timezones` loads without it.
@@ -127,7 +155,8 @@ impl TradingSessions {
             show: [true; 3],
             start: [9 * 60, 8 * 60 + 30, 9 * 60 + 30],
             end: [15 * 60, 16 * 60 + 30, 16 * 60],
-            zones: ZONES.map(|(name, _)| zone(name).unwrap()),
+            zones: ZONES.map(|(name, _)| zone(name)),
+            exchange: TimezoneId::utc(),
             daily: false,
             values: IndicatorValues::new(),
             colors: [
@@ -143,8 +172,12 @@ impl TradingSessions {
             open_lines: false,
             close_lines: false,
             average_lines: false,
+            open_style: LineStyle::Dashed,
+            close_style: LineStyle::Dashed,
+            average_style: LineStyle::Dotted,
             precision: None,
             label_precision: None,
+            tick: None,
             sessions: Vec::new(),
             study_zones: Vec::new(),
             labels: Vec::new(),
@@ -155,7 +188,7 @@ impl TradingSessions {
 
     /// Replaces session `slot` (0, 1 or 2; others are ignored) with `name`, open from `start`
     /// to `end` in `zone`. Seconds are dropped, and the name is kept on one line, without control
-    /// characters or surrounding spaces, as the study inputs hold it.
+    /// characters or surrounding spaces.
     pub fn with_session(
         mut self,
         slot: usize,
@@ -169,7 +202,7 @@ impl TradingSessions {
             self.names[slot] = name.replace(char::is_control, " ").trim().to_owned();
             self.start[slot] = minutes(start);
             self.end[slot] = minutes(end);
-            self.zones[slot] = zone;
+            self.zones[slot] = Some(zone);
         }
         self
     }
@@ -189,8 +222,9 @@ impl TradingSessions {
         self
     }
 
-    /// Which labels each session carries above its box: its name (on by default), its range
-    /// (high minus low) and its average price, the mean of its closes.
+    /// Which labels each session carries below its box: its name (on by default), its range
+    /// (its height in ticks of the instrument's tick size, or high minus low without one) and its
+    /// average price, the mean of its closes.
     pub fn with_labels(mut self, names: bool, ranges: bool, averages: bool) -> Self {
         self.name_labels = names;
         self.range_labels = ranges;
@@ -198,8 +232,8 @@ impl TradingSessions {
         self
     }
 
-    /// Which lines cross each session: at its open, its close and its average price. Off by
-    /// default.
+    /// Which lines cross each session: at its open, its close and its average price, dashed,
+    /// dashed and dotted unless their style inputs choose another pattern. Off by default.
     pub fn with_lines(mut self, opens: bool, closes: bool, averages: bool) -> Self {
         self.open_lines = opens;
         self.close_lines = closes;
@@ -209,6 +243,11 @@ impl TradingSessions {
 }
 
 impl TradingSessions {
+    /// The time zone session `slot` is read in.
+    fn session_zone(&self, slot: usize) -> &TimezoneId {
+        self.zones[slot].as_ref().unwrap_or(&self.exchange)
+    }
+
     /// Whether a time of day, in seconds after midnight, lies in session `slot`.
     fn inside(&self, slot: usize, second: u32) -> bool {
         let (start, end) = (self.start[slot] as u32 * 60, self.end[slot] as u32 * 60);
@@ -242,7 +281,7 @@ impl TradingSessions {
             {
                 continue;
             }
-            let local = local_time(self.zones[slot].clone(), bar.time);
+            let local = local_time(self.session_zone(slot).clone(), bar.time);
             if !self.inside(slot, local.num_seconds_from_midnight()) {
                 continue;
             }
@@ -278,9 +317,8 @@ impl TradingSessions {
         before_last
     }
 
-    /// Writes the zones and label of `session`.
-    fn emit(&mut self, session: &SessionSummary) {
-        let average = session.close_sum / session.closes as f64;
+    /// Writes the zones of `session`.
+    fn emit_zones(&mut self, session: &SessionSummary) {
         let plot = 3 + session.slot;
         let line = |price: f64, plot: usize| StudyZone {
             bars: session.bars.clone(),
@@ -297,14 +335,20 @@ impl TradingSessions {
             });
         }
         if self.open_lines {
-            self.study_zones.push(line(session.open, plot));
+            self.study_zones.push(line(session.open, 9 + session.slot));
         }
         if self.close_lines {
-            self.study_zones.push(line(session.close, plot));
+            self.study_zones
+                .push(line(session.close, 12 + session.slot));
         }
         if self.average_lines {
-            self.study_zones.push(line(average, 6 + session.slot));
+            self.study_zones
+                .push(line(session.average(), 6 + session.slot));
         }
+    }
+
+    /// The label of `session`, centred below its box, unless it has no text.
+    fn label(&self, session: &SessionSummary) -> Option<StudyLabel> {
         let precision = self.label_precision.or(self.precision);
         let price = |value: f64| crate::scales::StudyFormat::Price.format(value, precision);
         let mut lines = Vec::new();
@@ -312,20 +356,25 @@ impl TradingSessions {
             lines.push(self.names[session.slot].clone());
         }
         if self.range_labels {
-            lines.push(format!("Range: {}", price(session.high - session.low)));
-        }
-        if self.average_labels {
-            lines.push(format!("Avg: {}", price(average)));
-        }
-        if !lines.is_empty() {
-            self.labels.push(StudyLabel {
-                bar: session.bars.start,
-                price: session.high,
-                text: lines.join("\n"),
-                placement: LabelPlacement::AboveRight,
-                plot: session.slot,
+            let range = session.high - session.low;
+            // Adding 0 writes the -0 that a malformed bar can round to as 0.
+            let ticks = self.tick.map(|tick| (range / tick).round() + 0.0);
+            lines.push(match ticks.filter(|ticks| ticks.is_finite()) {
+                Some(1.0) => "Range: 1 tick".to_owned(),
+                Some(ticks) => format!("Range: {ticks:.0} ticks"),
+                None => format!("Range: {}", price(range)),
             });
         }
+        if self.average_labels {
+            lines.push(format!("Avg: {}", price(session.average())));
+        }
+        (!lines.is_empty()).then(|| StudyLabel {
+            bar: session.middle(),
+            price: session.low,
+            text: lines.join("\n"),
+            placement: LabelPlacement::Below,
+            plot: session.slot,
+        })
     }
 
     /// Brings the sessions up to date. Each slot resumes the session its bars before `from` were
@@ -404,8 +453,18 @@ impl TradingSessions {
         self.before_last = (from < data.len()).then_some(before_last);
         tail.sort_by_key(|session| (session.bars.start, session.slot));
         for session in &tail {
-            self.emit(session);
+            self.emit_zones(session);
         }
+        // A kept session centred at or after `first` lost its label to the cut above.
+        let mut labels: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|session| session.middle() >= first)
+            .chain(&tail)
+            .filter_map(|session| self.label(session))
+            .collect();
+        labels.sort_by_key(|label| (label.bar, label.plot));
+        self.labels.append(&mut labels);
         self.sessions.append(&mut tail);
     }
 
@@ -419,7 +478,7 @@ impl TradingSessions {
             return values;
         }
         for slot in (0..3).filter(|&slot| self.show[slot]) {
-            let zone = &self.zones[slot];
+            let zone = self.session_zone(slot);
             for (i, bar) in data.iter().enumerate() {
                 let second = local_time(zone.clone(), bar.time).num_seconds_from_midnight();
                 if self.inside(slot, second) {
@@ -442,17 +501,23 @@ const SLOTS: [(&str, &str); 3] = [("first", "First"), ("second", "Second"), ("th
 
 impl Indicator for TradingSessions {
     /// Each session shows or not, and has a name, a start and an end time of day and a time zone
-    /// that [`TimezoneId::named`] reads. A start or end set as a count of minutes after midnight
-    /// and a zone set as text, as studies saved them before, are accepted too. The toggles after
-    /// them apply to every session; its average price is the mean of its closes.
+    /// that [`TimezoneId::named`] reads, or none to follow the instrument's exchange time zone
+    /// (UTC without one). A start or end set as a count of minutes after midnight and a zone set
+    /// as text, as studies saved them before, are accepted too. The toggles after them apply to
+    /// every session; its average price is the mean of its closes. The line styles, in the Style
+    /// tab, set the pattern of every session's open, close and average lines.
     fn inputs(&self) -> Vec<crate::studies::StudyInput> {
         use crate::studies::{InputKind, InputValue, StudyInput};
         let defaults = Self::default();
-        let mut inputs = Vec::with_capacity(22);
+        let mut inputs = Vec::with_capacity(25);
         for (slot, (lower, upper)) in SLOTS.into_iter().enumerate() {
             let input = |field: &str, label: String, value, default, kind| {
                 StudyInput::new(format!("{field} [{slot}]"), label, value, kind)
                     .with_default(default)
+            };
+            // An empty name follows the exchange.
+            let zone_value = |zones: &[Option<TimezoneId>; 3]| {
+                InputValue::TimeZone(zones[slot].as_ref().map_or("", TimezoneId::name).into())
             };
             inputs.extend([
                 input(
@@ -486,9 +551,9 @@ impl Indicator for TradingSessions {
                 input(
                     "zone",
                     format!("{upper} session time zone"),
-                    InputValue::TimeZone(self.zones[slot].name().to_owned()),
-                    InputValue::TimeZone(defaults.zones[slot].name().to_owned()),
-                    InputKind::TimeZone { exchange: false },
+                    zone_value(&self.zones),
+                    zone_value(&defaults.zones),
+                    InputKind::TimeZone { exchange: true },
                 ),
             ]);
         }
@@ -536,6 +601,40 @@ impl Indicator for TradingSessions {
                     .with_default(InputValue::Toggle(default)),
             );
         }
+        let choice = |style: LineStyle| {
+            InputValue::Choice(LINE_STYLES.iter().position(|s| *s == style).unwrap_or(0))
+        };
+        for (id, label, parent, style, default) in [
+            (
+                "open_line_style",
+                "Session open line style",
+                "open_lines",
+                self.open_style,
+                defaults.open_style,
+            ),
+            (
+                "close_line_style",
+                "Session close line style",
+                "close_lines",
+                self.close_style,
+                defaults.close_style,
+            ),
+            (
+                "average_line_style",
+                "Session average line style",
+                "average_lines",
+                self.average_style,
+                defaults.average_style,
+            ),
+        ] {
+            let styles = vec!["Solid".into(), "Dashed".into(), "Dotted".into()];
+            inputs.push(
+                StudyInput::new(id, label, choice(style), InputKind::Choice(styles))
+                    .with_default(choice(default))
+                    .shown_when(parent, [1])
+                    .in_style_tab(),
+            );
+        }
         inputs
     }
 
@@ -553,6 +652,17 @@ impl Indicator for TradingSessions {
         let value = upgrade_saved_value(&schema.kind, value);
         if !schema.accepts(&value) {
             return Err(crate::studies::StudyError::invalid_input(id));
+        }
+        let style = match id {
+            "open_line_style" => Some(&mut self.open_style),
+            "close_line_style" => Some(&mut self.close_style),
+            "average_line_style" => Some(&mut self.average_style),
+            _ => None,
+        };
+        if let (Some(style), InputValue::Choice(choice)) = (style, &value) {
+            // Read when drawing; nothing to calculate.
+            *style = LINE_STYLES[*choice];
+            return Ok(());
         }
         let option = match id {
             "boxes" => Some(&mut self.boxes),
@@ -583,11 +693,16 @@ impl Indicator for TradingSessions {
             ("start", InputValue::TimeOfDay(time)) => self.start[slot] = minutes(time),
             ("end", InputValue::TimeOfDay(time)) => self.end[slot] = minutes(time),
             ("zone", InputValue::TimeZone(name)) => {
-                self.zones[slot] =
-                    zone(&name).ok_or_else(|| crate::studies::StudyError::InvalidInput {
-                        id: id.into(),
-                        reason: "names no known time zone".into(),
-                    })?;
+                self.zones[slot] = if name.is_empty() {
+                    None
+                } else {
+                    Some(
+                        zone(&name).ok_or_else(|| crate::studies::StudyError::InvalidInput {
+                            id: id.into(),
+                            reason: "names no known time zone".into(),
+                        })?,
+                    )
+                };
             }
             _ => return Err(crate::studies::StudyError::UnknownInput(id.into())),
         }
@@ -603,14 +718,20 @@ impl Indicator for TradingSessions {
         "Trading Sessions - Background highlight of the Tokyo, London and New York sessions"
     }
 
-    /// Boxes and session lines use plots 3 to 8, past the three outputs and in their colours at
-    /// full opacity: the highlight's tint would leave a box edge at 15% and its fill near 2%.
+    /// Session boxes use plots 3 to 5, average lines 6 to 8, open lines 9 to 11 and close lines 12
+    /// to 14, past the three outputs and in their colours at full opacity: the highlight's tint
+    /// would leave a box edge at 15% and its fill near 2%.
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
-        if (3..9).contains(&line) {
+        if (3..15).contains(&line) {
             return crate::studies::PlotStyle {
                 color: self.colors[line % 3].to_opaque(),
-                width: if line < 6 { 1.0 } else { 2.0 },
-                pattern: crate::model::LineStyle::Solid,
+                width: if (6..9).contains(&line) { 2.0 } else { 1.0 },
+                pattern: match line / 3 {
+                    2 => self.average_style,
+                    3 => self.open_style,
+                    4 => self.close_style,
+                    _ => LineStyle::Solid,
+                },
                 plot_type: crate::studies::PlotType::Line,
                 visible: true,
             };
@@ -618,7 +739,7 @@ impl Indicator for TradingSessions {
         crate::studies::PlotStyle {
             color: self.colors.get(line).copied().unwrap_or(Color32::WHITE),
             width: 1.0,
-            pattern: crate::model::LineStyle::Solid,
+            pattern: LineStyle::Solid,
             plot_type: crate::studies::PlotType::BackgroundColor,
             visible: true,
         }
@@ -667,8 +788,19 @@ impl Indicator for TradingSessions {
         let precision = instrument
             .and_then(crate::scales::instrument_price_precision)
             .map(usize::from);
-        let changed = precision != self.precision;
+        let tick = instrument
+            .and_then(|instrument| instrument.tick_size)
+            .filter(|tick| tick.is_finite() && *tick > 0.0);
+        let exchange = instrument
+            .and_then(|instrument| instrument.time_zone.clone())
+            .unwrap_or_else(TimezoneId::utc);
+        // Only sessions without a time zone of their own move with the exchange.
+        let changed = precision != self.precision
+            || tick != self.tick
+            || (exchange != self.exchange && self.zones.iter().any(Option::is_none));
         self.precision = precision;
+        self.tick = tick;
+        self.exchange = exchange;
         changed
     }
 
@@ -834,13 +966,56 @@ mod tests {
                         matches!(
                             (&input.kind, *field),
                             (InputKind::TimeOfDay, "start" | "end")
-                                | (InputKind::TimeZone { exchange: false }, "zone")
+                                | (InputKind::TimeZone { exchange: true }, "zone")
                         ),
                         "{field} [{slot}]"
                     );
                 }
             }
         }
+    }
+
+    /// A session without a time zone reads it as empty and follows the instrument's exchange:
+    /// 09:00 to 12:00 is 04:00 to 07:00 UTC at +05:00, and 09:00 to 12:00 UTC without a zone. A
+    /// session in a time zone of its own stays where it is.
+    #[test]
+    fn a_blank_zone_follows_the_exchange_time_zone() {
+        use crate::model::Instrument;
+        use crate::studies::InputValue;
+        let day: Vec<Row> = (0..24).map(|hour| (15, hour, 1.0, 1.0, 1.0, 1.0)).collect();
+        let data = bars(&day);
+        let highlighted = |sessions: &TradingSessions| -> Vec<u32> {
+            (0..data.len())
+                .filter(|&i| sessions.values().value(0, i) == Some(1.0))
+                .map(|i| data[i].time.hour())
+                .collect()
+        };
+        let mut sessions = study("Test", 9, 12);
+        sessions
+            .set_input("zone [0]", InputValue::TimeZone(String::new()))
+            .unwrap();
+        let inputs = sessions.inputs();
+        let zone = inputs.iter().find(|input| input.id == "zone [0]").unwrap();
+        assert_eq!(zone.value, InputValue::TimeZone(String::new()));
+        sessions.calculate(&data);
+        assert_eq!(highlighted(&sessions), [9, 10, 11]);
+        let exchange =
+            Instrument::new("X").with_time_zone(TimezoneId::fixed_offset(5 * 3600).unwrap());
+        let unzoned = Instrument::new("X");
+        for (instrument, changed, hours) in [
+            (&exchange, true, [4, 5, 6]),
+            (&exchange, false, [4, 5, 6]),
+            (&unzoned, true, [9, 10, 11]),
+        ] {
+            assert_eq!(sessions.set_instrument(Some(instrument)), changed);
+            sessions.calculate(&data);
+            assert_eq!(highlighted(&sessions), hours, "{:?}", instrument.time_zone);
+        }
+
+        let mut named = study("Test", 9, 12);
+        assert!(!named.set_instrument(Some(&exchange)));
+        named.calculate(&data);
+        assert_eq!(highlighted(&named), [9, 10, 11]);
     }
 
     /// Session bars 1, 2 and 3, 12:00 being past its end: high 13, low 8.5, range 4.5, open 10,
@@ -857,8 +1032,8 @@ mod tests {
     fn a_session_draws_its_box_labels_and_lines_each_with_its_own_toggle() {
         let average = 32.5 / 3.0;
         let square = (1..4, 13.0, 8.5, 3);
-        let open = (1..4, 10.0, 10.0, 3);
-        let close = (1..4, 9.0, 9.0, 3);
+        let open = (1..4, 10.0, 10.0, 9);
+        let close = (1..4, 9.0, 9.0, 12);
         let mean = (1..4, average, average, 6);
         let all = || {
             study("Test", 9, 12)
@@ -868,6 +1043,9 @@ mod tests {
         let mut tick = all();
         let instrument = crate::model::Instrument::new("X").with_tick_size(0.001);
         tick.set_instrument(Some(&instrument));
+        let mut one_tick = all();
+        let instrument = crate::model::Instrument::new("X").with_tick_size(4.5);
+        one_tick.set_instrument(Some(&instrument));
         // The style tab's default of 0 decimals for the study's own values keeps the prices.
         let mut styled = crate::studies::ConfiguredStudy::new(Box::new(all()));
         styled.apply_settings(&[], styled.settings()).unwrap();
@@ -926,10 +1104,16 @@ mod tests {
                 Some(all_text),
             ),
             (
-                "instrument decimals",
+                "instrument tick",
                 Box::new(tick),
                 all_zones.clone(),
-                Some("Test\nRange: 4.500\nAvg: 10.833"),
+                Some("Test\nRange: 4500 ticks\nAvg: 10.833"),
+            ),
+            (
+                "one tick",
+                Box::new(one_tick),
+                all_zones.clone(),
+                Some("Test\nRange: 1 tick\nAvg: 10.8"),
             ),
             (
                 "default style precision",
@@ -952,9 +1136,10 @@ mod tests {
             assert_eq!(labels.first().map(|l| l.text.as_str()), want_text, "{name}");
             if let Some(label) = labels.first() {
                 assert_eq!(labels.len(), 1, "{name}");
+                // Centred below the box, under the middle of its three bars.
                 assert_eq!(
                     (label.bar, label.price, label.placement, label.plot),
-                    (1, 13.0, LabelPlacement::AboveRight, 0),
+                    (2, 8.5, LabelPlacement::Below, 0),
                     "{name}"
                 );
             }
@@ -993,8 +1178,35 @@ mod tests {
         let mut settings = study.settings();
         settings.plots[0].visible = false;
         study.apply_settings(&[], settings).unwrap();
-        let visible: Vec<_> = (3..9).map(|line| study.plot_style(line).visible).collect();
-        assert_eq!(visible, [false, true, true, false, true, true]);
+        let visible: Vec<_> = (3..15).map(|line| study.plot_style(line).visible).collect();
+        assert_eq!(visible, [[false, true, true]; 4].concat());
+    }
+
+    /// Every session's open and close lines are dashed and its average line dotted until their
+    /// style inputs choose another pattern, at the widths and in the colour of the session.
+    #[test]
+    fn session_lines_take_their_style_inputs() {
+        use crate::model::LineStyle::{Dashed, Dotted, Solid};
+        use crate::studies::InputValue;
+        // The box, average, open and close plots of the first two sessions.
+        let patterns = |sessions: &TradingSessions| {
+            let plots = [[3, 6, 9, 12], [4, 7, 10, 13]];
+            plots.map(|plots| plots.map(|line| sessions.plot_style(line).pattern))
+        };
+        let mut sessions = TradingSessions::new();
+        assert_eq!(patterns(&sessions), [[Solid, Dotted, Dashed, Dashed]; 2]);
+        for (id, choice, expected) in [
+            ("open_line_style", 0, [Solid, Dotted, Solid, Dashed]),
+            ("close_line_style", 2, [Solid, Dotted, Solid, Dotted]),
+            ("average_line_style", 1, [Solid, Dashed, Solid, Dotted]),
+        ] {
+            sessions.set_input(id, InputValue::Choice(choice)).unwrap();
+            assert_eq!(patterns(&sessions), [expected; 2], "{id}");
+        }
+        let widths = [3, 6, 9, 12].map(|line| sessions.plot_style(line).width);
+        assert_eq!(widths, [1.0, 2.0, 1.0, 1.0]);
+        let color = sessions.colors()[0].to_opaque();
+        assert_eq!(sessions.plot_style(12).color, color);
     }
 
     /// Hourly bars from 08:00 on the 15th to 10:00 on the 16th, sessions 08:00 to 16:00 and 14:00
@@ -1023,6 +1235,31 @@ mod tests {
                 (24..27, 2.0, 1.0, 3)
             ]
         );
+    }
+
+    /// Hourly bars from 00:00 on the 15th to 03:00 on the 16th, a whole-day session and one from
+    /// 06:00 to 07:00. The labels keep bar order, as the chart reads them: the first day's, centred
+    /// on bar 11, follows the shorter session's at bar 6, and survives an update of the last bar,
+    /// which reads the shorter session again.
+    #[test]
+    fn centred_labels_stay_in_bar_order_through_updates() {
+        let time = |hour| NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+        let hours: Vec<Row> = (0..28)
+            .map(|hour| (15 + hour / 24, hour % 24, 1.0, 1.0, 1.0, 1.0))
+            .collect();
+        let mut data = bars(&hours);
+        let mut sessions = study("Day", 0, 0)
+            .with_session(1, "Short", time(6), time(7), TimezoneId::utc())
+            .with_shown(1, true);
+        let order = |sessions: &TradingSessions| -> Vec<_> {
+            let labels = sessions.labels().iter();
+            labels.map(|label| (label.bar, label.plot)).collect()
+        };
+        sessions.calculate(&data);
+        assert_eq!(order(&sessions), [(6, 1), (11, 0), (25, 0)]);
+        data[27].high = 2.0;
+        sessions.update(&data, 27);
+        assert_eq!(order(&sessions), [(6, 1), (11, 0), (25, 0)]);
     }
 
     /// A bar that does not count does not split a session, even when it is the newest when the
