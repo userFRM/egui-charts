@@ -1907,6 +1907,28 @@ impl Indicator for ConfiguredStudy {
             .plot_offset(line)
             .saturating_add(self.offset as isize)
     }
+    fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if self.aligned.is_some() {
+            bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
+        } else {
+            let bar = bar
+                .checked_add_signed((self.offset as isize).checked_neg()?)?
+                .checked_add(self.shift())?;
+            self.study
+                .plot_source_bar(line, bar)?
+                .checked_sub(self.shift())
+        }
+    }
+    fn plot_display_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if self.aligned.is_some() {
+            bar.checked_add_signed(self.plot_offset(line))
+        } else {
+            self.study
+                .plot_display_bar(line, bar.checked_add(self.shift())?)?
+                .checked_sub(self.shift())?
+                .checked_add_signed(self.offset as isize)
+        }
+    }
     fn draws_only_plots(&self) -> bool {
         self.study.draws_only_plots()
     }
@@ -1928,10 +1950,7 @@ impl Indicator for ConfiguredStudy {
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
         let kept = self.kept.as_ref().map(|kept| &kept.values);
         if let Some(values) = kept.or(self.aligned.as_ref()) {
-            values.value(
-                line,
-                bar.checked_add_signed(self.plot_offset(line).checked_neg()?)?,
-            )
+            values.value(line, self.plot_source_bar(line, bar)?)
         } else {
             self.study.plot_value(
                 line,

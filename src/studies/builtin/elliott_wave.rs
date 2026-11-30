@@ -540,7 +540,7 @@ impl Indicator for ElliottWave {
         Some(&self.table)
     }
 
-    /// The nominal bar-count displacement; `plot_value` also accounts for skipped bars.
+    /// The nominal bar-count displacement; the bar mapping also accounts for skipped bars.
     /// Sized by price, the confirming bar, as the delay varies.
     fn plot_offset(&self, line: usize) -> isize {
         if line < 3 && self.swing_mode == SwingMode::Bars {
@@ -550,14 +550,26 @@ impl Indicator for ElliottWave {
         }
     }
 
-    fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
-        let source = if line < 3 && self.swing_mode == SwingMode::Bars {
+    fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if line < 3 && self.swing_mode == SwingMode::Bars {
             let position = self.usable_indices.binary_search(&bar).ok()?;
-            *self.usable_indices.get(position.checked_add(self.right)?)?
+            self.usable_indices
+                .get(position.checked_add(self.right)?)
+                .copied()
         } else {
-            bar
-        };
-        self.values.value(line, source)
+            Some(bar)
+        }
+    }
+
+    fn plot_display_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if line < 3 && self.swing_mode == SwingMode::Bars {
+            let position = self.usable_indices.binary_search(&bar).ok()?;
+            self.usable_indices
+                .get(position.checked_sub(self.right)?)
+                .copied()
+        } else {
+            Some(bar)
+        }
     }
 
     fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
@@ -1515,10 +1527,12 @@ mod tests {
 
     /// The chart paints the five legs of a confirmed impulse end to end in the colour of the
     /// Confirmed Bullish Impulse plot, in light and dark themes, with each anchor numbered above
-    /// a high and below a low.
+    /// a high and below a low. Gaps keep developing markers on their pivots, in their direction's
+    /// colour, and preserve enabled latest-value lines when the study is restored.
     #[cfg(feature = "drawings")]
     #[test]
     fn confirmed_impulse_paints_labelled_legs_on_the_chart() {
+        use crate::studies::StudyTemplate;
         use crate::widget::test_frames::shapes;
         use egui::{Context, Shape};
         let bull = Color32::from_rgb(10, 200, 30);
@@ -1588,5 +1602,85 @@ mod tests {
                 _ => false,
             }));
         }
+
+        let bear = Color32::from_rgb(220, 20, 60);
+        let mut failures = Vec::new();
+        let mut delayed = IMPULSE.to_vec();
+        delayed.insert(8, f64::NAN);
+        for dark in [false, true] {
+            for sign in [1.0, -1.0] {
+                for restored in [false, true] {
+                    for end in [10, 12, 14] {
+                        let signed: Vec<_> = delayed[..end].iter().map(|p| sign * p).collect();
+                        let (bars, mut study) = run_with(&signed, sign < 0.0);
+                        study.set_colors(vec![palette::ACCENT, bull, bear]);
+                        let confirmed = if sign > 0.0 { 1 } else { 2 };
+                        let mut study = crate::studies::ConfiguredStudy::new(Box::new(study));
+                        let mut settings = study.settings();
+                        settings.price_line_plots = vec![0, confirmed];
+                        study.apply_settings(&[], settings).unwrap();
+                        let mut study: Box<dyn Indicator> = if restored {
+                            StudyTemplate::from_study(&study).create().unwrap()
+                        } else {
+                            Box::new(study)
+                        };
+                        study.calculate(&bars);
+                        assert_eq!(study.values().value(0, 9), Some(sign * 125.0));
+                        assert_eq!(study.values().value(3, 9), Some(sign * 3.0));
+                        assert_eq!(study.plot_value(0, 7), Some(sign * 125.0));
+                        assert_eq!(study.plot_value(0, 8), None);
+                        let ctx = Context::default();
+                        let mut chart =
+                            crate::widget::Chart::new(crate::model::BarData::from_bars(bars));
+                        let theme = if dark {
+                            crate::theme::Theme::dark()
+                        } else {
+                            crate::theme::Theme::light()
+                        };
+                        chart.set_theme(&ctx, &theme);
+                        chart.add_indicator(study);
+                        shapes(&ctx, &mut chart, 0.0, Vec::new());
+                        let painted = shapes(&ctx, &mut chart, 0.1, Vec::new());
+                        let map = chart.get_chart_mapping();
+                        let color = if sign > 0.0 { bull } else { bear };
+                        let case =
+                            format!("dark={dark}, sign={sign}, restored={restored}, end={end}");
+                        for (pivot, value) in [(7, 125.0), (10, 115.0)] {
+                            if pivot >= end - 1 {
+                                continue;
+                            }
+                            let at =
+                                egui::pos2(map.idx_to_x(pivot), map.price.price_to_y(sign * value));
+                            if !painted.iter().any(|shape| {
+                                matches!(shape, Shape::Circle(circle)
+                                    if circle.fill == color && circle.center.distance(at) < 0.5)
+                            }) {
+                                failures.push(format!(
+                                    "{case}: no direction-coloured marker at {pivot}"
+                                ));
+                            }
+                        }
+                        let latest = sign
+                            * match end {
+                                10 => 125.0,
+                                12 => 115.0,
+                                _ => 130.0,
+                            };
+                        let y = map.price.price_to_y(latest);
+                        if !painted.iter().any(|shape| {
+                            matches!(shape, Shape::Mesh(mesh)
+                                if !mesh.vertices.is_empty()
+                                    && mesh.vertices.iter().all(|v| v.color == color)
+                                    && mesh.calc_bounds().width() >= 200.0
+                                    && mesh.calc_bounds().height() <= 1.0
+                                    && (mesh.calc_bounds().center().y - y).abs() <= 0.5)
+                        }) {
+                            failures.push(format!("{case}: no latest-value line at {latest}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
