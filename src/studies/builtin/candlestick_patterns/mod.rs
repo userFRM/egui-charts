@@ -1941,8 +1941,8 @@ mod tests {
         }
     }
 
-    /// A pattern study starts on SMA50, offers only the trend rule, and restores a changed
-    /// rule. Older combined studies keep their trend, side and individual toggles. Kicking -
+    /// A pattern study starts on SMA50, offers no pattern type or toggles, and restores a
+    /// changed rule. Older combined studies keep their trend, side and individual toggles. Kicking -
     /// Bearish and Marubozu White - Bullish saved with the trend rule and three lines restore
     /// without the rule, with their side's colour, and mark the same bar. Dark Cloud Cover -
     /// Bearish saved before Consecutive candles only restores with it off and keeps skipping a
