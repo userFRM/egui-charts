@@ -670,6 +670,10 @@ impl IndicatorRenderer {
                     continue;
                 };
                 let price = indicator.plot_value(line_idx, display_bar);
+                // Value and per-bar style share the same source, including variable pivot delays.
+                let i = indicator
+                    .plot_source_bar(line_idx, display_bar)
+                    .unwrap_or(i);
                 // A joined plot passes over a missing value: the path neither ends nor changes
                 // colour or width there.
                 if joins && price.is_none() {
@@ -875,11 +879,14 @@ impl IndicatorRenderer {
                     previous = Some(price);
                     let at = Pos2::new(coords.idx_to_x(display_bar), price_scale.price_to_y(price));
                     if changed && i >= source_start && at.is_finite() {
+                        let source = indicator
+                            .plot_source_bar(line_idx, display_bar)
+                            .unwrap_or(i);
                         paint_diamond(
                             &painter,
                             at,
-                            indicator.plot_width(line_idx, i) + 2.0,
-                            indicator.plot_color(line_idx, i).unwrap_or(plot.color),
+                            indicator.plot_width(line_idx, source) + 2.0,
+                            indicator.plot_color(line_idx, source).unwrap_or(plot.color),
                         );
                     }
                 }
@@ -894,9 +901,13 @@ impl IndicatorRenderer {
                     | PlotType::Character(_)
             ) {
                 for i in source_start..source_end {
-                    let (Some(display_bar), Some(value)) =
-                        (i.checked_add_signed(offset), values.value(line_idx, i))
-                    else {
+                    let Some(display_bar) = i.checked_add_signed(offset) else {
+                        continue;
+                    };
+                    let (Some(i), Some(value)) = (
+                        indicator.plot_source_bar(line_idx, display_bar),
+                        indicator.plot_value(line_idx, display_bar),
+                    ) else {
                         continue;
                     };
                     let at = Pos2::new(coords.idx_to_x(display_bar), price_scale.price_to_y(value));

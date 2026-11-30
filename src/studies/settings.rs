@@ -303,6 +303,7 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
     let (levels, fill_between_levels, level_fill_color) = declared_levels(study);
     StudySettings {
         show_legend_values: true,
+        show_legend_inputs: true,
         user_edit_enabled: Some(study.user_edit_enabled()),
         help_url: study.help_url().map(str::to_owned),
         plots: (0..study.line_count())
@@ -602,6 +603,11 @@ pub struct StudySettings {
     /// Show values in the status line when the chart enables study values. Defaults to true.
     #[serde(default = "enabled_by_default")]
     pub show_legend_values: bool,
+    /// Show inputs after the name in the status line and the pane legend when the chart enables
+    /// study inputs (`ChartConfig::show_indicator_inputs`). Hiding them keeps the caption the
+    /// chart derives or the host sets. Defaults to true, also for settings saved without it.
+    #[serde(default = "enabled_by_default")]
+    pub show_legend_inputs: bool,
     /// Allow user edits through settings, legend and context controls. Host APIs remain writable.
     /// `None` keeps the permission declared by the study.
     /// Read the effective permission through [`Indicator::user_edit_enabled`].
@@ -691,10 +697,11 @@ pub struct StudySettings {
 
 impl Default for StudySettings {
     /// No plot styles, the chart's default precision and no hidden intervals, with the status
-    /// line values and the pane tint shown, as older saved settings restore them.
+    /// line values and inputs and the pane tint shown, as older saved settings restore them.
     fn default() -> Self {
         Self {
             show_legend_values: true,
+            show_legend_inputs: true,
             user_edit_enabled: None,
             help_url: None,
             plots: Vec::new(),
@@ -719,6 +726,18 @@ impl Default for StudySettings {
 
 fn enabled_by_default() -> bool {
     true
+}
+
+/// Whether the legends follow the name of `study` with its inputs, as its
+/// [`StudySettings::show_legend_inputs`] chooses. A chart's study is read without copying its
+/// settings.
+#[cfg(feature = "widget")]
+pub(crate) fn shows_legend_inputs(study: &(dyn Indicator + 'static)) -> bool {
+    #[cfg(feature = "studies")]
+    if let Some(configured) = study.concrete::<ConfiguredStudy>() {
+        return configured.settings.show_legend_inputs;
+    }
+    study.settings().show_legend_inputs
 }
 
 /// An owned settings and input snapshot without calculated study data.
@@ -1907,6 +1926,28 @@ impl Indicator for ConfiguredStudy {
             .plot_offset(line)
             .saturating_add(self.offset as isize)
     }
+    fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if self.aligned.is_some() {
+            bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
+        } else {
+            let bar = bar
+                .checked_add_signed((self.offset as isize).checked_neg()?)?
+                .checked_add(self.shift())?;
+            self.study
+                .plot_source_bar(line, bar)?
+                .checked_sub(self.shift())
+        }
+    }
+    fn plot_display_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if self.aligned.is_some() {
+            bar.checked_add_signed(self.plot_offset(line))
+        } else {
+            self.study
+                .plot_display_bar(line, bar.checked_add(self.shift())?)?
+                .checked_sub(self.shift())?
+                .checked_add_signed(self.offset as isize)
+        }
+    }
     fn draws_only_plots(&self) -> bool {
         self.study.draws_only_plots()
     }
@@ -1928,10 +1969,7 @@ impl Indicator for ConfiguredStudy {
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
         let kept = self.kept.as_ref().map(|kept| &kept.values);
         if let Some(values) = kept.or(self.aligned.as_ref()) {
-            values.value(
-                line,
-                bar.checked_add_signed(self.plot_offset(line).checked_neg()?)?,
-            )
+            values.value(line, self.plot_source_bar(line, bar)?)
         } else {
             self.study.plot_value(
                 line,
@@ -5134,7 +5172,7 @@ mod tests {
                 vec![
                     (61.8, gray, "Upper Band", dashed),
                     (38.2, gray, "Lower Band", dashed),
-                    (50.0, faint, "Middle Band", solid),
+                    (50.0, faint, "Middle Band", dashed),
                 ],
                 true,
                 Some([0, 1]),
@@ -5313,6 +5351,8 @@ mod tests {
         }
         // Literal baseline saves keep their styles, with newly declared guides and fills hidden.
         for text in [
+            // Saved on origin/main b6346e7a9 with a solid middle and an offset outside the new bound.
+            r#"{"name":"CHOP","inputs":[["period",{"Length":14}],["offset",{"Integer":-600}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChoppinessIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[60,62,67,128],"pattern":"Solid","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[3,15,25,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
             // Saved on origin/main 50da7fab2 before the two column studies had a zero guide.
             r#"{"name":"BBTrend","inputs":[["short_length",{"Length":20}],["long_length",{"Length":50}],["multiplier",{"Number":2.0}],["source",{"Source":{"Price":"Close"}}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.BBTrend.html","plots":[{"color":[6,115,97,191],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,7,6,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Easing above zero","color":[4,77,65,128],"width":1.0},{"name":"Falling below zero","color":[181,40,52,191],"width":1.0},{"name":"Easing below zero","color":[121,27,35,128],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
             r#"{"name":"Bull Bear Power","inputs":[["period",{"Length":13}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.BullBearPower.html","plots":[{"color":[8,153,129,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[1,10,8,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Below zero","color":[242,54,69,255],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,

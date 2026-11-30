@@ -596,14 +596,17 @@ impl PaperAccount {
     /// changed, and the first price fills the working orders it reaches. Settings out of range
     /// count as their builders say, rules that are not valid are left out, and only the newest
     /// 1,000 entries of each history are kept. Positions and account figures retain their saved
-    /// marks until a host price arrives. Returns `None` when the saved balance or starting balance
-    /// is not finite. Older saves without round-trip tracking start it from the saved position's
-    /// quantity and average price, with no reported opening time, earlier partial closes or
-    /// commissions, and saves without its commissions count those of later fills only. In older
-    /// saves, the exits of a take-profit level with its own stop loss are not paired, so each is
-    /// cancelled on its own.
+    /// marks until a host price arrives. Returns `None` for a non-finite balance or starting
+    /// balance, or a position without an entry price. Older saves without round-trip tracking
+    /// start it from the saved quantity and average price, with no reported opening time,
+    /// earlier partial closes or commissions. Saves without commissions count later fills only.
+    /// In older saves, exits of a take-profit level with its own stop loss are not paired, so
+    /// each is cancelled on its own.
     pub fn restore(mut saved: SavedPaperAccount) -> Option<Self> {
-        if !saved.initial.is_finite() || !saved.balance.is_finite() {
+        if !saved.initial.is_finite()
+            || !saved.balance.is_finite()
+            || saved.positions.iter().any(|p| p.average_price_unknown)
+        {
             return None;
         }
         let paper = Self::new(saved.currency, saved.initial)
@@ -1919,6 +1922,15 @@ mod tests {
                 OrderStatus::Rejected(_)
             ));
         }
+    }
+
+    #[test]
+    fn restoring_a_paper_holding_requires_its_cost_basis() {
+        let mut saved = PaperAccount::new("USD", 10_000.0).save();
+        saved
+            .positions
+            .push(Position::without_average_price("SYM", 2.0));
+        assert!(PaperAccount::restore(saved).is_none());
     }
 
     /// A fixed saved record catches required fields that would prevent earlier accounts loading.

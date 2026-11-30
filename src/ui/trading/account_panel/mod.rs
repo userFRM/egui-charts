@@ -843,6 +843,71 @@ mod tests {
         assert_eq!(fills.filled_quantity(&first.order), 1.0);
     }
 
+    #[test]
+    fn positions_export_the_holding_before_and_after_its_first_price() {
+        let ctx = egui::Context::default();
+        let mut trading = Trading::default();
+        trading.set_service(Arc::new(Recorder {
+            state: vec![AccountEvent::Account(Account::new(
+                "USD",
+                10_000.0,
+                Capabilities {
+                    read_only: true,
+                    ..Default::default()
+                },
+            ))],
+            ..Default::default()
+        }));
+        let mut toasts = Toasts::new();
+        trading.poll(&ctx, &mut toasts);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 600.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (trading, exported): &mut (Trading, Option<String>)| {
+                    if let Some(AccountPanelAction::Export { csv, .. }) =
+                        trading.show_account_panel(ui, "SYM")
+                    {
+                        *exported = Some(csv);
+                    }
+                },
+                (trading, None),
+            );
+        for (position, expected) in [
+            (Position::without_average_price("SYM", -2.0), Some("")),
+            (Position::new("SYM", -2.0, 0.0), Some("0.00")),
+            (Position::new("SYM", -2.0, -3.25), Some("-3.25")),
+            (Position::without_average_price("SYM", 0.0), None),
+        ] {
+            h.state_mut()
+                .0
+                .apply(&ctx, AccountEvent::Position(position), &mut toasts);
+            h.run();
+            assert_eq!(
+                h.query_by_label("Positions 1").is_some(),
+                expected.is_some()
+            );
+            h.get_by_label("Columns and export").click();
+            h.run();
+            h.get_by_label("Export as CSV").click();
+            h.run();
+            let csv = h.state_mut().1.take().expect("Positions export");
+            let mut reader = ::csv::Reader::from_reader(csv.as_bytes());
+            let columns = reader.headers().unwrap();
+            let [symbol, side, qty, average] = ["Symbol", "Side", "Qty", "Avg Fill Price"]
+                .map(|name| columns.iter().position(|c| c == name).unwrap());
+            let mut rows = reader.records();
+            if let Some(price) = expected {
+                let row = rows.next().unwrap().unwrap();
+                assert_eq!(
+                    [&row[symbol], &row[side], &row[qty], &row[average]],
+                    ["SYM", "Short", "2", price]
+                );
+            }
+            assert!(rows.next().is_none(), "unexpected position row: {csv}");
+        }
+    }
+
     /// Completed positions keep their column order, numeric units and missing opening time in
     /// the export, with the newest position first.
     #[test]
