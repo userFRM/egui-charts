@@ -50,10 +50,12 @@ pub struct ProjectedPivotPoints {
 }
 
 impl ProjectedPivotPoints {
-    /// Traditional pivots, timeframe Auto, for the last 15 periods.
+    /// Traditional pivots, timeframe Auto, for the last 15 periods, labelled with names and
+    /// prices, taking the previous period from the feed's daily bars on intervals shorter than a
+    /// day.
     pub fn new() -> Self {
         Self {
-            pivots: PivotPoints::new(),
+            pivots: PivotPoints::new().without_extension(),
             projections: Vec::new(),
         }
     }
@@ -77,7 +79,7 @@ impl ProjectedPivotPoints {
     }
 
     /// Whether each level is labelled with its name (P, R1, S1 and so on) and with its price.
-    /// Names only by default.
+    /// Names and prices by default.
     pub fn with_labels(mut self, names: bool, prices: bool) -> Self {
         self.pivots = self.pivots.with_labels(names, prices);
         self
@@ -90,7 +92,7 @@ impl ProjectedPivotPoints {
     }
 
     /// Takes the previous period's values from the feed's daily bars, as
-    /// [`PivotPoints::with_daily_bars`] does.
+    /// [`PivotPoints::with_daily_bars`] does. On by default.
     pub fn with_daily_bars(mut self, daily: bool) -> Self {
         self.pivots = self.pivots.with_daily_bars(daily);
         self
@@ -257,6 +259,7 @@ impl Indicator for ProjectedPivotPoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::studies::LabelPlacement;
     use chrono::{TimeZone, Utc};
 
     /// Hourly bars of two days, daily periods. The first day has high 12, low 8 and close 11. By
@@ -297,5 +300,25 @@ mod tests {
         pivots.update(&more, 5);
         assert_eq!(pivots.projections()[0].bars, 5.0..9.0);
         assert!((pivots.projections()[0].top - (15.0 + 9.0 + 13.0) / 3.0).abs() < 1e-12);
+        // The confirmed P labels sit beside the first or last bar of the second day, the
+        // projected P beside the start or end of its box, which already reaches past the last
+        // bar, so no confirmed level is continued there.
+        for (side, confirmed, projected, placement) in [
+            (PivotLabelSide::Left, 2, 4, LabelPlacement::Left),
+            (PivotLabelSide::Right, 4, 7, LabelPlacement::Right),
+        ] {
+            let mut pivots = ProjectedPivotPoints::new()
+                .with_timeframe(PivotTimeframe::Daily)
+                .with_label_side(side);
+            pivots.calculate(&data);
+            let at = |price: f64| -> Vec<_> {
+                let labels = pivots.labels().iter();
+                let labels = labels.filter(|label| label.price == price);
+                labels.map(|label| (label.bar, label.placement)).collect()
+            };
+            assert_eq!(at(31.0 / 3.0), [(confirmed, placement)], "{side:?}");
+            assert_eq!(at(12.0), [(projected, placement)], "{side:?}");
+            assert!(pivots.price_segments().is_empty(), "{side:?}");
+        }
     }
 }

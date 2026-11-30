@@ -130,6 +130,10 @@ pub enum LabelPlacement {
     Above,
     /// Centred below the point.
     Below,
+    /// Left of the point, ending just before it, centred on its price.
+    Left,
+    /// Right of the point, starting just after it, centred on its price.
+    Right,
 }
 
 /// Text beside a study value, stored once per label instead of per bar.
@@ -150,7 +154,9 @@ pub struct StudyLabel {
     pub plot: usize,
 }
 
-/// A straight line between two points on the main price chart, stored once instead of per bar.
+/// A straight line between two points, stored once instead of per bar: on the main price chart, or
+/// among the plots of a study that turns
+/// [`Indicator::segments_on_price`](crate::studies::Indicator::segments_on_price) off.
 ///
 /// Exhaustive, so that a custom study can build it in
 /// [`Indicator::price_segments`](crate::studies::Indicator::price_segments).
@@ -171,11 +177,11 @@ pub struct StudyLabel {
 pub struct StudySegment {
     /// Source bar of the first point.
     pub start_bar: usize,
-    /// Price of the first point, in the main series' price scale.
+    /// Price of the first point, in the price scale the line is drawn in.
     pub start_price: f64,
     /// Source bar of the second point.
     pub end_bar: usize,
-    /// Price of the second point, in the main series' price scale.
+    /// Price of the second point, in the price scale the line is drawn in.
     pub end_price: f64,
     /// Output whose colour, stroke width, pattern and visibility apply to the line.
     pub plot: usize,
