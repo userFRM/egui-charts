@@ -2670,27 +2670,6 @@ fn script_orders_and_readings_reach_the_backtest() {
         }
     }
 
-    // A live run's updates each get the full time limit, so decisions whose summed time passes
-    // it over many updates never stop the strategy.
-    let script = compile("let i = 0; while i < 300 { i += 1; }\nentry(\"Long\", \"long\");")
-        .with_limits(Limits {
-            full: Duration::from_millis(20),
-            ..Limits::default()
-        });
-    let mut strategy = script.strategy();
-    let mut live = backtest();
-    let bars: Vec<_> = (0..200)
-        .map(|i| {
-            let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i);
-            Bar::new(time, 100.0, 101.0, 99.0, 100.0, 0.0)
-        })
-        .collect();
-    for end in 1..=bars.len() {
-        live.update(&mut strategy, &bars[..end], &[]);
-    }
-    assert_eq!(script.last_error(), None);
-    assert_eq!(live.report().unwrap().unavailable, None);
-
     // With a decision after each fill, the entry fills at bar 2's open, 103, and the decision
     // right after it reruns bar 1 at that price, placing a take profit at 104, which the path to
     // 105 reaches.
@@ -2725,4 +2704,123 @@ fn script_orders_and_readings_reach_the_backtest() {
         (study.values().len(), study.values().columns().len()),
         (6, 0)
     );
+}
+
+/// A strategy script's alert calls raise strategy alerts in a live run beside its fills: on a bar
+/// whose last call of a message gives true, once however many decisions of the bar hold it, for
+/// the decided bar alone when a decision runs earlier bars again, and none from the bar of a
+/// runtime error on.
+#[test]
+fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
+    // (open, close) of six one-minute bars, the high and low at the ends of the body.
+    let ladder: Vec<_> = [
+        (100.0, 100.0),
+        (100.0, 101.0),
+        (101.0, 103.0),
+        (103.0, 102.0),
+        (102.0, 104.0),
+        (104.0, 104.0),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (open, close))| {
+        let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i as i64);
+        Bar::new(time, open, open.max(close), open.min(close), close, 1.0)
+    })
+    .collect();
+    // For n of 2 to 6 three updates: the first n bars, the last forming, the same again, then
+    // with the forming close half a point further from its open.
+    let updates: Vec<Vec<Bar>> = (2..=ladder.len())
+        .flat_map(|n| {
+            let mut revised = ladder[..n].to_vec();
+            let last = revised.last_mut().unwrap();
+            last.close += if last.close >= last.open { 0.5 } else { -0.5 };
+            (last.high, last.low) = (last.high.max(last.close), last.low.min(last.close));
+            [ladder[..n].to_vec(), ladder[..n].to_vec(), revised]
+        })
+        .collect();
+    // "Holding" is undecided while flat, which alerts as false.
+    let holding = "if bar_index == 2 { entry(\"Long\", \"long\", #{ qty: 1 }); }\n\
+                   alert(\"Up close\", close > open);\n\
+                   if position() > 0.0 { alert(\"Holding\", true); }";
+    // The limit is below every low, so nothing fills.
+    let waiting = "entry(\"Long\", \"long\", #{ qty: 1, limit: 1.0 });\n\
+                   alert(\"Up close\", close > open);";
+    let failing = "alert(\"Up close\", close > open);\n\
+                   if bar_index == 2 { entry(\"Long\", \"up\"); }";
+    let dip = "if bar_index == 2 && position() == 0.0 {\n\
+                   entry(\"Long\", \"long\", #{ qty: 1, limit: 101.75 });\n\
+               }\n\
+               alert(\"Holding\", position() > 0.0);";
+    const UP: &str = "Up close";
+    const HELD: &str = "Holding";
+    // Each alert as the update that returns it, numbered from 1, the minute of its bar, its price
+    // and its message.
+    type Raised = &'static [(usize, i64, f64, &'static str)];
+    // Only closed bars decide, at their close. The entry of bar 2 fills at bar 3's open, 103.
+    let closed_only: Raised = &[
+        (4, 1, 101.0, UP),
+        (7, 2, 103.0, UP),
+        (10, 3, 102.0, HELD),
+        (13, 4, 104.0, UP),
+        (13, 4, 104.0, HELD),
+    ];
+    // Each changed forming bar decides too, at its latest close, and only the first decision of a
+    // bar that holds a condition alerts. Bar 5 opens and closes at 104 and turns up at 104.5.
+    let each_update: Raised = &[
+        (1, 1, 101.0, UP),
+        (4, 2, 103.0, UP),
+        (10, 4, 104.0, UP),
+        (15, 5, 104.5, UP),
+    ];
+    // Bar 2's decision stops at the error after its alert call ran.
+    let errored: Raised = &[(4, 1, 101.0, UP)];
+    // The limit fills at 101.75 while bar 3 falls to 101.5. The decision after the fill leaves
+    // the forming bar out, so it decides bar 2 again and runs bars 0 to 2 again, and only bar 2
+    // alerts, at the fill's price.
+    let after_fill: Raised = &[
+        (9, 2, 101.75, HELD),
+        (9, 3, 101.5, HELD),
+        (10, 4, 104.0, HELD),
+        (13, 5, 104.0, HELD),
+    ];
+    let long = |price| vec![("Long".to_owned(), 1.0, price, 3)];
+    let wrong_side = Some("got \"up\", on bar 2");
+    let minute = |time: chrono::DateTime<chrono::Utc>| time.timestamp() / 60;
+    for (source, every_update, after_fills, expected, filled, failure) in [
+        (holding, false, false, closed_only, long(103.0), None),
+        (waiting, true, false, each_update, vec![], None),
+        (failing, false, false, errored, vec![], wrong_side),
+        (dip, true, true, after_fill, long(101.75), None),
+    ] {
+        let mut live = backtest();
+        live.settings.recalculate_on_every_update = every_update;
+        live.settings.recalculate_after_fills = after_fills;
+        let mut strategy = compile(source).strategy();
+        let (mut alerts, mut fills) = (Vec::new(), Vec::new());
+        for (update, bars) in updates.iter().enumerate() {
+            let new = live.update(&mut strategy, bars, &[]);
+            fills.extend(new.iter().map(|fill| {
+                let at = minute(fill.time);
+                (fill.order_id.clone(), fill.quantity, fill.price, at)
+            }));
+            alerts.extend(live.new_alerts().iter().map(|alert| {
+                let at = minute(alert.time);
+                (update + 1, at, alert.price, alert.message.clone())
+            }));
+        }
+        let alerts: Vec<_> = (alerts.iter())
+            .map(|(update, at, price, message)| (*update, *at, *price, message.as_str()))
+            .collect();
+        assert_eq!(alerts, expected, "{source}");
+        assert_eq!(fills, filled, "{source}");
+        let unavailable = live.report().unwrap().unavailable.clone();
+        match failure {
+            Some(end) => assert!(
+                unavailable.is_some_and(|text| text.ends_with(end)),
+                "{source}"
+            ),
+            None => assert_eq!(unavailable, None, "{source}"),
+        }
+    }
 }

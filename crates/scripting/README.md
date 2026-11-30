@@ -362,9 +362,9 @@ after a fill runs the whole script on that bar again from the state before it, a
 later decision on the bar; the last one sets the states the next bar starts from. A script that
 skips its orders after a fill updates its states above `if !after_fill()`, not below it.
 
-A runtime error or a limit ends the strategy's orders from its bar until the next run: its working
-orders are cancelled, so none fills on a later bar or live update, and the run's report is
-withheld with the error as the reason, as `StrategyReport::unavailable` says, so a report never
+A runtime error or a limit ends the strategy's orders and alerts from its bar until the next run:
+its working orders are cancelled, so none fills on a later bar or live update, and the run's report
+is withheld with the error as the reason, as `StrategyReport::unavailable` says, so a report never
 reads as complete when its strategy stopped; `Script::last_error` has it at its line, column and
 bar. `Limits::bar` bounds each decision as it bounds a study's bar, `Limits::full` the time of a
 run's decisions together and of each live update's, and `Limits::memory` the bars and values the
@@ -453,8 +453,17 @@ call, and a declared alert cannot take the name "Any raise_alert call".
 
 `alert` is a function, so the name stays free for a script's own variables, inputs and keys, and a
 script that defines its own function `alert` calls it and declares no condition. Alerts do not
-count as plots: a script still needs one. A strategy script runs and checks its `alert` and
-`raise_alert` calls and otherwise ignores them.
+count as plots: a study script still needs one.
+
+In a strategy, each condition that holds on the bar a decision runs on raises a strategy alert with
+its message, through `StrategyContext::alert` with `StrategyAlertFrequency::OncePerBar`: a live
+run's `Backtest::new_alerts` returns it beside the run's fills, and an alert on the strategy whose
+events include alert calls, as they do by default, delivers it, also on a bar where the strategy
+places no order. Each message alerts at most once per bar, at the first decision that holds it, so
+with recalculation on every update a condition that holds while the bar forms alerts at that
+update's price, even if it no longer holds at the close. A decision that stops at a runtime error or
+a limit raises none, nor does any later bar of the run, and, as for any strategy, historical runs
+such as `Backtest::run` and bars before the start time raise none.
 
 ## Colours and drawings
 
