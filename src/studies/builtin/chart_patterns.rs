@@ -1303,6 +1303,28 @@ impl ChartPatterns {
         self
     }
 
+    /// Whether `inputs` hold every input, by id and label, of a study of one scope: a host's
+    /// own study sharing some of their ids is not one.
+    pub(crate) fn declared_by(inputs: &[StudyInput]) -> bool {
+        let mut scopes = [
+            Scope::Family(PatternFamily::Continuation),
+            Scope::Family(PatternFamily::Reversal),
+            Scope::All,
+        ]
+        .into_iter()
+        .chain(ALL_KINDS.iter().map(|&kind| Scope::One(kind)));
+        inputs
+            .iter()
+            .any(|input| input.id == "original_calculation")
+            && scopes.any(|scope| {
+                Self::scoped(scope).inputs().iter().all(|declared| {
+                    inputs
+                        .iter()
+                        .any(|input| (&input.id, &input.label) == (&declared.id, &declared.label))
+                })
+            })
+    }
+
     /// The confirmed formations, oldest first, then the developing ones and the flags and
     /// pennants in progress, from the last calculation. Developing formations and those in
     /// progress are re-evaluated on every bar.

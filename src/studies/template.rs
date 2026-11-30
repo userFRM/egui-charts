@@ -1602,15 +1602,7 @@ impl StudyTemplate {
 /// Whether a study declaring `inputs` is the chart pattern detector, whatever name it is
 /// registered under.
 fn detects_chart_patterns(inputs: &[StudyInput]) -> bool {
-    [
-        "original_calculation",
-        "strength",
-        "min_length",
-        "max_length",
-        "tolerance",
-    ]
-    .iter()
-    .all(|id| inputs.iter().any(|input| input.id == *id))
+    crate::studies::ChartPatterns::declared_by(inputs)
 }
 
 #[cfg(test)]
@@ -4952,6 +4944,19 @@ mod tests {
         use crate::studies::{CustomIndicator, IndicatorValue, InputKind};
         use InputValue::{Length, Number};
         let millis = || InputKind::Number(0.0, 1e13);
+        let patterns = || {
+            vec![
+                ("strength", Length(3), InputKind::Length(1, 50)),
+                ("min_length", Length(8), InputKind::Length(1, 500)),
+                ("max_length", Length(120), InputKind::Length(1, 5000)),
+                ("tolerance", Number(1.0), InputKind::Number(0.0, 100.0)),
+                (
+                    "original_calculation",
+                    InputValue::Toggle(false),
+                    InputKind::Toggle,
+                ),
+            ]
+        };
         let rows = [
             ("RSI", vec![], 1),
             (
@@ -5022,17 +5027,10 @@ mod tests {
                 vec![("start_time", Number(1_772_838_000_500.0), millis())],
                 1,
             ),
-            // A host's own patterns that share the detector's swing inputs keep their styles.
-            (
-                "Bull Flag",
-                vec![
-                    ("strength", Length(3), InputKind::Length(1, 50)),
-                    ("min_length", Length(8), InputKind::Length(1, 500)),
-                    ("max_length", Length(120), InputKind::Length(1, 5000)),
-                    ("tolerance", Number(1.0), InputKind::Number(0.0, 100.0)),
-                ],
-                3,
-            ),
+            // A host's own patterns that share the detector's swing inputs and its switch keep
+            // their styles, and the switch's default where a save leaves it out.
+            ("Bull Flag", patterns(), 3),
+            ("Host Patterns", patterns(), 5),
         ];
         let mut factory = IndicatorFactory::new();
         for (name, inputs, lines) in rows.clone() {
@@ -5073,6 +5071,9 @@ mod tests {
             if name == "Woodies CCI" {
                 // A host's default source is its own even when an older save leaves it out.
                 saved.inputs.retain(|(id, _)| id != "source");
+            }
+            if name == "Host Patterns" {
+                saved.inputs.retain(|(id, _)| id != "original_calculation");
             }
             let mut restored = saved
                 .create_with(&factory)
