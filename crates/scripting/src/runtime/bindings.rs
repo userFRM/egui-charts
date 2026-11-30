@@ -212,7 +212,8 @@ pub(crate) fn takes(kind: &InputKind, columns: bool) -> String {
             let labels: Vec<_> = labels.iter().map(|label| format!("{label:?}")).collect();
             format!("one of {}", labels.join(", "))
         }
-        InputKind::Text | InputKind::Symbol => "one line of text without spaces around it".into(),
+        InputKind::Text => "one line of text".into(),
+        InputKind::Symbol => "one line of text without spaces around it".into(),
         InputKind::Timeframe => {
             "an interval such as \"5min\", \"1h\" or \"1D\", or \"\" for the chart's".into()
         }

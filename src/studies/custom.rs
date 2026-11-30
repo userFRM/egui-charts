@@ -1025,6 +1025,13 @@ mod tests {
                 InputValue::Symbol("TEST".into()),
                 InputKind::Symbol,
             ),
+            StudyInput::new(
+                "caption",
+                "Caption",
+                InputValue::Text(" padded ".into()),
+                InputKind::Text,
+            )
+            .with_default(InputValue::Text("  ".into())),
         ];
         let mut study = CustomIndicator::new("Inputs", |_| Vec::new())
             .with_inputs(schema, |bars, inputs, source, _| {
@@ -1049,6 +1056,10 @@ mod tests {
             ("length", InputValue::Length(0)),
             ("length", InputValue::Number(2.0)),
             ("symbol", InputValue::Symbol("\n".into())),
+            ("symbol", InputValue::Symbol(" TEST".into())),
+            ("symbol", InputValue::Symbol("TEST ".into())),
+            ("caption", InputValue::Text("one\ntwo".into())),
+            ("caption", InputValue::Text("\t".into())),
             (
                 "source",
                 InputValue::Source(StudySource::Study { id: 999, plot: 0 }),
@@ -1060,6 +1071,27 @@ mod tests {
         study.set_input("length", InputValue::Length(4)).unwrap();
         assert!(study.values().is_empty());
         assert_eq!(study.inputs()[0].default, InputValue::Length(2));
+        // Text keeps the spaces around it, or spaces alone, as given.
+        let caption = |study: &dyn Indicator| {
+            let input = study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "caption");
+            input.map(|input| (input.value, input.default)).unwrap()
+        };
+        assert_eq!(
+            caption(&study),
+            (
+                InputValue::Text(" padded ".into()),
+                InputValue::Text("  ".into())
+            )
+        );
+        for text in [" lead", "trail ", "   "] {
+            study
+                .set_input("caption", InputValue::Text(text.into()))
+                .unwrap();
+            assert_eq!(caption(&study).0, InputValue::Text(text.into()));
+        }
         let saved: Vec<_> = study
             .inputs()
             .into_iter()
