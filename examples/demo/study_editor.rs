@@ -1176,9 +1176,8 @@ mod tests {
         }
     }
 
-    /// An applied script's alert call is a condition of its study: Add alert offers it, choosing
-    /// it fills its message in, the alert fires on it with that message, and it is still there
-    /// after a restart.
+    /// Add alert and Quick alert offer an applied script's condition, keep its default message
+    /// and study, deliver the expanded message, and restore the saved alert after a restart.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
         use egui_charts::model::{AlertCondition, AlertSource};
@@ -1201,9 +1200,9 @@ mod tests {
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
 
-        app.open_alert(None);
+        let inputs = app.chart.alert_inputs();
         // The script's condition is the only one, so "Study condition" chooses it.
-        let conditions: Vec<_> = (app.alert_dialog.sources.iter())
+        let conditions: Vec<_> = (inputs.sources.iter())
             .filter(|(source, _)| matches!(source, AlertSource::StudyCondition { .. }))
             .cloned()
             .collect();
@@ -1217,56 +1216,99 @@ mod tests {
         assert_eq!(name.to_string(), "Positive close: Close above zero");
         assert_eq!(name.default_message(), Some("{{ticker}} closed above zero"));
         let source = source.clone();
-        // The modal places its controls from its second frame on.
-        render(&mut app, &ctx, Vec::new());
-        activate(&mut app, &ctx, "Condition");
-        activate(&mut app, &ctx, "Study condition");
-        let chosen = &app.alert_dialog.alert;
-        assert_eq!(chosen.source, source);
-        assert_eq!(chosen.condition, AlertCondition::Holds);
-        assert_eq!(chosen.message, "{{ticker}} closed above zero");
-        let created = app.alert_host.engine().alerts().len();
-        click(&mut app, &ctx, "Save alert");
-        let alerts = app.alert_host.engine().alerts();
-        assert_eq!(alerts.len(), created + 1);
-        let alert = alerts.last().unwrap().clone();
-        assert_eq!(alert.source, source);
-        assert_eq!(alert.message, "{{ticker}} closed above zero");
-
-        // Every close of the generated feed is above zero, so the alert fires once.
-        let fired = app.alerts.log().len();
-        for _ in 0..1_000 {
-            super::super::tests::finish_feed(&app.alert_live);
-            app.poll_alerts(&ctx);
-            if app.alerts.log().len() > fired {
-                break;
+        let study = inputs
+            .studies
+            .iter()
+            .find(|study| study.name == "Positive close")
+            .expect("the applied script's study");
+        assert!(
+            matches!(&source, AlertSource::StudyCondition { id, .. } if *id == study.id.to_string())
+        );
+        // Quick alert goes first so opening the dialog cannot supply its sources or inputs.
+        app.sample_study.open = false;
+        for quick in [true, false] {
+            let created = app.alert_host.engine().alerts().len();
+            let fired = app.alerts.log().len();
+            if quick {
+                activate(&mut app, &ctx, "Alerts");
+                assert!(app.open_panel == Some(super::super::SidePanel::Alerts));
+                activate(&mut app, &ctx, "Quick alert");
+                activate(&mut app, &ctx, "Condition");
+                activate(&mut app, &ctx, "Study condition");
+                activate(&mut app, &ctx, "Create alert");
+            } else {
+                app.open_alert(None);
+                assert_eq!(app.alert_dialog.sources, inputs.sources);
+                // The modal places its controls from its second frame on.
+                render(&mut app, &ctx, Vec::new());
+                activate(&mut app, &ctx, "Condition");
+                activate(&mut app, &ctx, "Study condition");
+                let chosen = &app.alert_dialog.alert;
+                assert_eq!(chosen.source, source);
+                assert_eq!(chosen.condition, AlertCondition::Holds);
+                assert_eq!(chosen.message, "{{ticker}} closed above zero");
+                click(&mut app, &ctx, "Save alert");
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for _ in 0..4 {
-            super::super::tests::finish_feed(&app.alert_live);
-            app.poll_alerts(&ctx);
-        }
-        assert_eq!(app.alerts.log().len(), fired + 1);
-        let delivered = app.alerts.log().back().unwrap();
-        assert_eq!(Some(&delivered.id), alert.id.as_ref());
-        assert_eq!(delivered.message, "SAMPLE closed above zero");
+            let alerts = app.alert_host.engine().alerts();
+            assert_eq!(alerts.len(), created + 1);
+            let alert = alerts.last().unwrap().clone();
+            assert_eq!(alert.source, source);
+            assert_eq!(alert.condition, AlertCondition::Holds);
+            assert_eq!(alert.message, "{{ticker}} closed above zero");
+            let captured = alert.inputs.as_ref().expect("captured creation inputs");
+            assert_eq!(captured.studies, inputs.studies);
+            assert_eq!(captured.sources, inputs.sources);
+            assert_eq!(
+                captured
+                    .sources
+                    .iter()
+                    .find(|(saved, _)| *saved == source)
+                    .unwrap()
+                    .1
+                    .default_message(),
+                Some("{{ticker}} closed above zero")
+            );
 
-        // The restarted application keeps the alert and the study its condition belongs to.
-        let answered = super::super::owndata::store::Saved {
-            asked: true,
-            ..Default::default()
-        };
-        answered.save(&app.storage);
-        let mut saved = Memory::default();
-        app.save(&mut saved);
-        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        cc.storage = Some(&saved);
-        let restored = DemoApp::new(&cc);
-        let restored_alerts = restored.alert_host.engine().alerts();
-        let kept = restored_alerts.iter().find(|kept| kept.id == alert.id);
-        assert_eq!(kept.map(|kept| &kept.source), Some(&source));
-        assert!(restored.indicator_dialog.factory().has("Positive close"));
+            // Every close of the generated feed is above zero, so each alert fires once.
+            for _ in 0..1_000 {
+                super::super::tests::finish_feed(&app.alert_live);
+                app.poll_alerts(&ctx);
+                if app.alerts.log().len() > fired {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..4 {
+                super::super::tests::finish_feed(&app.alert_live);
+                app.poll_alerts(&ctx);
+            }
+            assert_eq!(app.alerts.log().len(), fired + 1);
+            let delivered = app.alerts.log().back().unwrap();
+            assert_eq!(Some(&delivered.id), alert.id.as_ref());
+            assert_eq!(delivered.message, "SAMPLE closed above zero");
+
+            // The restarted application keeps the alert and the study its condition belongs to.
+            let answered = super::super::owndata::store::Saved {
+                asked: true,
+                ..Default::default()
+            };
+            answered.save(&app.storage);
+            let mut saved = Memory::default();
+            app.save(&mut saved);
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&saved);
+            let restored = DemoApp::new(&cc);
+            let restored_alerts = restored.alert_host.engine().alerts();
+            let kept = restored_alerts
+                .iter()
+                .find(|kept| kept.id == alert.id)
+                .unwrap();
+            assert_eq!(kept.source, source);
+            assert_eq!(kept.message, alert.message);
+            assert_eq!(kept.inputs, alert.inputs);
+            assert!(restored.indicator_dialog.factory().has("Positive close"));
+            app.open_panel = None;
+        }
     }
 
     #[test]
