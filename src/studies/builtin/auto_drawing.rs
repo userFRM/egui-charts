@@ -1,4 +1,4 @@
-//! Drawing studies anchored on the shared Zig Zag swings.
+//! Drawing studies anchored on Zig Zag reversal swings.
 
 use super::swings::Swings;
 use super::{ATR, ZigZag, ZigZagPivot};
@@ -124,8 +124,9 @@ fn extension_anchors(
         })
 }
 
-/// A drawing recalculated from host bars with the same pivots as [`ZigZag`]. Swings use the
-/// fixed Zig Zag percentage unless [`with_atr`](Self::with_atr) sizes them by the average true
+/// A drawing recalculated from host bars on Zig Zag reversal swings: a reversal counts once price
+/// has moved the deviation from the last extreme, at least `depth` bars after it. The deviation is
+/// the fixed Zig Zag percentage unless [`with_atr`](Self::with_atr) sizes it by the average true
 /// range. The catalogue's extension finds its swings by bars instead (`swing_size` choice 2,
 /// "Bars"): a high or low beyond those of the bars within half the depth before it and not
 /// passed by those within half the depth after it, so confirmed half the depth later; of
@@ -161,8 +162,9 @@ pub struct AutoDrawing {
 }
 
 impl AutoDrawing {
-    /// Construct with a fixed Zig Zag deviation in percent and confirmation depth in bars.
-    /// Parameters have the same bounds and skipped-bar policy as [`ZigZag::new`].
+    /// Construct with a fixed Zig Zag deviation in percent, bounded as in [`ZigZag::new`], and a
+    /// depth of at least 1 bar from an extreme to the bar that confirms a reversal from it. Bars
+    /// are skipped as the Zig Zag skips them.
     /// [`with_atr`](Self::with_atr) sizes swings by volatility instead, as the study
     /// catalogue's automatic drawings do.
     pub fn new(kind: AutoDrawingKind, deviation_percent: f64, depth: usize) -> Self {
@@ -301,7 +303,17 @@ impl Indicator for AutoDrawing {
             self.zigzag
                 .inputs()
                 .into_iter()
-                .filter(|input| matches!(input.id.as_str(), "deviation_percent" | "depth")),
+                .filter(|input| input.id == "deviation_percent"),
+        );
+        // Reversals keep their own depth from 1, unlike the study's pivot legs.
+        inputs.push(
+            StudyInput::new(
+                "depth",
+                "Depth",
+                InputValue::Length(self.zigzag.depth()),
+                InputKind::Length(1, usize::MAX),
+            )
+            .with_default(InputValue::Length(10)),
         );
         if self.kind == AutoDrawingKind::Pitchfork {
             inputs.push(
@@ -456,7 +468,7 @@ impl Indicator for AutoDrawing {
     /// unchanged. Levels added take the kind's default level at their place, or 100% in the
     /// study's colour, as the drawing properties add one.
     fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), crate::studies::StudyError> {
-        if matches!(id, "deviation_percent" | "depth") {
+        if id == "deviation_percent" {
             self.zigzag.set_input(id, value)?;
             self.calculate(&[]);
             return Ok(());
@@ -484,6 +496,7 @@ impl Indicator for AutoDrawing {
                 self.fork_transparency = transparency;
             }
             ("atr_multiple", InputValue::Number(multiple)) => self.atr_multiple = multiple,
+            ("depth", InputValue::Length(depth)) => self.zigzag.set_depth(depth),
             ("atr_period", InputValue::Length(period)) => {
                 self.atr_period = period;
                 self.atr = ATR::new(period);
@@ -772,6 +785,15 @@ mod tests {
             study
                 .set_input("swing_size", InputValue::Choice(1))
                 .unwrap();
+            // Reversals keep a depth from 1, unlike the pivot legs of the Zig Zag study.
+            let depth = study
+                .inputs()
+                .into_iter()
+                .find(|i| i.id == "depth")
+                .unwrap();
+            assert_eq!(depth.label, "Depth");
+            assert!(matches!(depth.kind, InputKind::Length(1, usize::MAX)));
+            study.set_input("depth", InputValue::Length(1)).unwrap();
             study.set_input("depth", InputValue::Length(3)).unwrap();
             if kind == AutoDrawingKind::Pitchfork {
                 let input = study
@@ -995,8 +1017,16 @@ mod tests {
             let visible = drawing_visible && plot_visible;
             assert_eq!(painted, visible);
             assert_eq!(
-                hit_test_indicator(midpoint, &study, 0, 0..10, &coords, |p| price.price_to_y(p))
-                    .is_some(),
+                hit_test_indicator(
+                    midpoint,
+                    &study,
+                    0,
+                    0..10,
+                    &coords,
+                    |p| price.price_to_y(p),
+                    crate::chart::rendering::PlotLayer::Foreground,
+                )
+                .is_some(),
                 visible
             );
             assert_eq!(

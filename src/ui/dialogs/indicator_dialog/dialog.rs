@@ -2216,6 +2216,103 @@ mod tests {
             ("Moving Average Convergence Divergence", &["MACD"], &[]),
             ("Triple EMA", &["TEMA"], &["Triple MA"]),
             ("Double EMA", &["DEMA"], &["TEMA"]),
+            (
+                "Bullish Flag",
+                &["Bull Flag"],
+                &["Bear Flag", "Bull Pennant"],
+            ),
+            ("Bearish Flag", &["Bear Flag"], &["Bull Flag"]),
+            (
+                "Bullish Pennant",
+                &["Bull Pennant"],
+                &["Bear Pennant", "Bull Flag"],
+            ),
+            (
+                "Bearish Pennant",
+                &["Bear Pennant"],
+                &["Bull Pennant", "Bear Flag"],
+            ),
+            ("Chart Pattern Bullish Flag", &["Bull Flag"], &["Bear Flag"]),
+            (
+                "Chart Pattern Bearish Pennant",
+                &["Bear Pennant"],
+                &["Bull Pennant"],
+            ),
+            (
+                "Chart Pattern Triangle",
+                &[
+                    "Ascending Triangle",
+                    "Descending Triangle",
+                    "Symmetrical Triangle",
+                ],
+                &["Rectangle"],
+            ),
+            (
+                "Chart Pattern Cup and Handle",
+                &["Cup and Handle"],
+                &["Inverted Cup and Handle"],
+            ),
+            (
+                "Chart Pattern Head And Shoulders",
+                &["Head and Shoulders"],
+                &["Inverse Head and Shoulders"],
+            ),
+            ("Chart Pattern Bearish Flag", &["Bear Flag"], &["Bull Flag"]),
+            (
+                "Chart Pattern Bullish Pennant",
+                &["Bull Pennant"],
+                &["Bear Pennant"],
+            ),
+            (
+                "Chart Pattern Inverted Cup and Handle",
+                &["Inverted Cup and Handle"],
+                &["Cup and Handle"],
+            ),
+            (
+                "Chart Pattern Inverse Head and Shoulders",
+                &["Inverse Head and Shoulders"],
+                &["Head and Shoulders"],
+            ),
+            (
+                "Chart Pattern Double Top",
+                &["Double Top"],
+                &["Double Bottom", "Triple Top"],
+            ),
+            (
+                "Chart Pattern Double Bottom",
+                &["Double Bottom"],
+                &["Double Top"],
+            ),
+            (
+                "Chart Pattern Triple Top",
+                &["Triple Top"],
+                &["Triple Bottom", "Double Top"],
+            ),
+            (
+                "Chart Pattern Triple Bottom",
+                &["Triple Bottom"],
+                &["Triple Top"],
+            ),
+            (
+                "Chart Pattern Rectangle",
+                &["Rectangle"],
+                &["Ascending Triangle"],
+            ),
+            (
+                "Chart Pattern Rising Wedge",
+                &["Rising Wedge"],
+                &["Falling Wedge"],
+            ),
+            (
+                "Chart Pattern Falling Wedge",
+                &["Falling Wedge"],
+                &["Rising Wedge"],
+            ),
+            (
+                "Chart Pattern Elliott Wave",
+                &["Elliott Wave"],
+                &["All Chart Patterns"],
+            ),
             ("Volume-Weighted Moving Average", &["VWMA"], &[]),
             ("Bollinger BandWidth", &["BBW"], &["BB"]),
             ("Bollinger Bands %b", &["%B"], &["BB", "BBW"]),
