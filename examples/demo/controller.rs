@@ -1058,7 +1058,11 @@ impl DemoApp {
         }
         app.alerts.set_service(app.alert_host.clone());
         app.alerts.set_popup_actions(true);
-        app.stop_restored_strategy_alerts();
+        let live_runs = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "live_strategy_runs"))
+            .unwrap_or_default();
+        app.restore_live_strategies(live_runs);
         app.alerts.set_mark("SAMPLE", SAMPLE_LOGO.into());
         app.top_toolbar.state.can_trade = true;
         app.top_toolbar.state.can_publish_ideas = true;
@@ -2091,6 +2095,8 @@ impl eframe::App for DemoApp {
             "alert_triggers",
             &self.alert_host.engine().triggers(),
         );
+        // Beside the alerts they feed, so both come from the same moment.
+        eframe::set_value(storage, "live_strategy_runs", &self.saved_live_runs());
         eframe::set_value(storage, "alert_list_options", self.alerts.options());
         // The live account: a replay session trades an account of its own, which is not kept.
         eframe::set_value(storage, "paper_account", &self.paper.save());

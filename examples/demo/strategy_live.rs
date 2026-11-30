@@ -1,15 +1,18 @@
 //! Host-owned live runs, one for each saved strategy alert and one for the Forward test. Each is
 //! fed by the displayed chart, or by its own copy of the synthetic source while the chart shows
-//! another symbol, interval or session, and delivers through the alert service.
+//! another symbol, interval or session, and delivers through the alert service. The demo saves
+//! what each run started from, so the runs resume when it opens again.
 
 use super::live::LiveFeed;
-use super::{DemoApp, SeriesId, SessionType};
+use super::study_editor::SampleStudyEditor;
+use super::{DemoApp, DemoSymbol, SeriesId, SessionType};
 use egui_charts::model::{
     Alert, AlertCondition, AlertFrequency, AlertId, AlertStatus, BarClock, CustomAlertEvent,
-    OrderSide, OrderType,
+    OrderSide, OrderType, Timeframe,
 };
 use egui_charts::strategies::{
     Backtest, BacktestSettings, OrderTag, Strategy, StrategyAlertFrequency, StrategyContext,
+    StrategyFactory,
 };
 use egui_charts::studies::InputValue;
 
@@ -64,6 +67,113 @@ pub(super) struct LiveStrategy {
     forward_test: bool,
     /// Cancelling the pending Add alert dialog stops this run. At most one run awaits.
     awaiting_alert: bool,
+    /// The strategy the run continues, as the demo saves it.
+    strategy: SavedStrategy,
+    /// The chart's price conversion when the run started.
+    conversion: Option<String>,
+    /// The open of the newest bar the run has computed, which the chart must reach before the run
+    /// takes its bars. `None` for a resumed run until it has run silently through the history its
+    /// own source holds.
+    computed_to: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// A live run as the demo saves it, so that it resumes in the next session. Only what the run
+/// started from is kept: it is computed again on the history its source then holds, and none of
+/// that history notifies.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedLiveRun {
+    /// The id its alerts name.
+    id: String,
+    /// The name the alert dialog lists it by, such as "Consecutive Up/Down live".
+    name: String,
+    strategy: SavedStrategy,
+    symbol: String,
+    timeframe: Timeframe,
+    /// The settings it runs with, from the first bar it primed on and without an end.
+    settings: BacktestSettings,
+    instrument_currency: Option<String>,
+    /// The bar clock, extended-hours flag, session and price conversion of the chart it started
+    /// on.
+    clock: BarClock,
+    extended_hours: bool,
+    session: SavedSession,
+    conversion: Option<String>,
+}
+
+/// The strategy a live run continues.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+enum SavedStrategy {
+    /// The Forward test's momentum strategy.
+    Momentum,
+    /// A strategy of the tester's catalogue, with every input as the run started.
+    Catalogue {
+        name: String,
+        inputs: Vec<(String, InputValue)>,
+    },
+    /// A saved strategy script, with its text as the run started, so that later edits leave the
+    /// run as it is.
+    Script {
+        title: String,
+        source: String,
+        inputs: Vec<(String, InputValue)>,
+    },
+}
+
+impl SavedStrategy {
+    /// A new instance of this strategy with its saved inputs, taken from the tester's
+    /// `catalogue` when it is one of its strategies.
+    fn create(&self, catalogue: &StrategyFactory) -> Result<Box<dyn Strategy>, String> {
+        let (mut strategy, inputs) = match self {
+            Self::Momentum => return Ok(Box::new(Momentum)),
+            Self::Catalogue { name, inputs } => {
+                let strategy = catalogue.create(name);
+                let strategy = strategy.ok_or_else(|| format!("{name} is no longer available"))?;
+                (strategy, inputs)
+            }
+            Self::Script {
+                title,
+                source,
+                inputs,
+            } => (SampleStudyEditor::compile_strategy(title, source)?, inputs),
+        };
+        for (input, value) in inputs {
+            if let Err(error) = strategy.set_input(input, value.clone()) {
+                return Err(format!("its input {input} is refused ({error})"));
+            }
+        }
+        Ok(strategy)
+    }
+}
+
+/// A [`SessionType`] as a saved run records it.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum SavedSession {
+    Regular,
+    Extended,
+    Overnight,
+    Full,
+}
+
+impl From<SessionType> for SavedSession {
+    fn from(session: SessionType) -> Self {
+        match session {
+            SessionType::RTH => Self::Regular,
+            SessionType::ETH => Self::Extended,
+            SessionType::Overnight => Self::Overnight,
+            SessionType::Full24x7 => Self::Full,
+        }
+    }
+}
+
+impl From<SavedSession> for SessionType {
+    fn from(session: SavedSession) -> Self {
+        match session {
+            SavedSession::Regular => Self::RTH,
+            SavedSession::Extended => Self::ETH,
+            SavedSession::Overnight => Self::Overnight,
+            SavedSession::Full => Self::Full24x7,
+        }
+    }
 }
 
 /// `base`, or the first of `"{base} 2"`, `"{base} 3"` and so on that is not `taken`.
@@ -89,6 +199,7 @@ impl DemoApp {
             settings,
             Box::new(Momentum),
             true,
+            SavedStrategy::Momentum,
         ) else {
             return;
         };
@@ -133,6 +244,7 @@ impl DemoApp {
         settings: BacktestSettings,
         mut script: Box<dyn Strategy>,
         forward_test: bool,
+        strategy: SavedStrategy,
     ) -> Option<String> {
         let bars = self.chart.bars(SeriesId::MAIN);
         let first = bars.get(bars.len().saturating_sub(121))?;
@@ -163,6 +275,7 @@ impl DemoApp {
         let source = &bars[bars.partition_point(|bar| bar.time < first.time)..];
         // Prime history before any alert watches the run, so only subsequent executions notify.
         run.update(script.as_mut(), source, &[]);
+        let computed_to = source.last().map(|bar| bar.time);
         let session = self.timeframe_toolbar.state.session_type;
         if forward_test {
             self.strategy_session = session;
@@ -178,6 +291,9 @@ impl DemoApp {
             session,
             forward_test,
             awaiting_alert: false,
+            strategy,
+            conversion: self.chart.conversion().map(str::to_owned),
+            computed_to,
         });
         self.update_live_strategy();
         Some(id)
@@ -198,12 +314,24 @@ impl DemoApp {
         let Some(mut script) = self.sample_study.strategy_factory().create(strategy) else {
             return;
         };
-        for (input, value) in inputs {
-            if let Err(error) = script.set_input(&input, value) {
+        for (input, value) in &inputs {
+            if let Err(error) = script.set_input(input, value.clone()) {
                 self.notify(format!("{strategy}: {error}"));
                 return;
             }
         }
+        // A script's run keeps the text it starts with, so later edits leave the run as it is.
+        let definition = match self.sample_study.strategy_source(strategy) {
+            Some(source) => SavedStrategy::Script {
+                title: strategy.to_owned(),
+                source,
+                inputs,
+            },
+            None => SavedStrategy::Catalogue {
+                name: strategy.to_owned(),
+                inputs,
+            },
+        };
         // The run of a dialog this one replaces never got its alert.
         self.strategy_alert_closed(None);
         let Some(id) = self.start_live_run(
@@ -212,6 +340,7 @@ impl DemoApp {
             settings,
             script,
             false,
+            definition,
         ) else {
             return;
         };
@@ -296,21 +425,109 @@ impl DemoApp {
         }
     }
 
-    /// Disables the restored alerts of live runs. A run ends with the session that started it,
-    /// so nothing would feed them and they would read as active without ever firing.
-    pub(super) fn stop_restored_strategy_alerts(&mut self) {
+    /// The live runs to resume in the next session, in the order they started. A run whose Add
+    /// alert dialog is still open is left out, since its alert was never saved.
+    pub(super) fn saved_live_runs(&self) -> Vec<SavedLiveRun> {
+        (self.live_strategies.iter())
+            .filter(|live| !live.awaiting_alert)
+            .map(|live| SavedLiveRun {
+                id: live.id.clone(),
+                name: live.run.name.clone(),
+                strategy: live.strategy.clone(),
+                symbol: live.run.symbol.clone(),
+                timeframe: live.run.timeframe,
+                settings: live.run.settings.clone(),
+                instrument_currency: live.run.instrument_currency.clone(),
+                clock: live.clock.clone(),
+                extended_hours: live.extended_hours,
+                session: live.session.into(),
+                conversion: live.conversion.clone(),
+            })
+            .collect()
+    }
+
+    /// Resumes the `runs` an earlier session saved, each on its own source and in the view it
+    /// started in. Then disables the restored strategy alerts that no resumed run feeds and says
+    /// why, since nothing would deliver to them and they would read as active without firing.
+    pub(super) fn restore_live_strategies(&mut self, runs: Vec<SavedLiveRun>) {
+        let catalogue = self.sample_study.strategy_factory();
+        let mut failed = Vec::new();
+        for saved in runs {
+            if self.live_strategies.iter().any(|live| live.id == saved.id) {
+                continue;
+            }
+            let script = match saved.strategy.create(&catalogue) {
+                Ok(script) => script,
+                Err(error) => {
+                    self.notify(format!(
+                        "{} could not resume: {error}. Its alerts were stopped; add them again \
+                         from the strategy tester.",
+                        saved.name
+                    ));
+                    failed.push(saved.id);
+                    continue;
+                }
+            };
+            // Restored alerts follow a renamed contract, so its runs do too.
+            let symbol = DemoSymbol::current(&saved.symbol);
+            let mut run = Backtest::new(
+                &saved.name,
+                &symbol,
+                saved.timeframe,
+                saved.settings.initial_capital,
+            );
+            run.settings = saved.settings;
+            run.instrument_currency = saved.instrument_currency;
+            run.exchange_rates =
+                super::strategy::exchange_rates(run.exchange_rate_request().as_ref());
+            let session = saved.session.into();
+            let forward_test = matches!(saved.strategy, SavedStrategy::Momentum);
+            if forward_test {
+                // The source of its turns alert, which only the running session connects.
+                self.alert_host
+                    .engine()
+                    .connect_custom_events(format!("{}{TURNS}", saved.id));
+                self.strategy_session = session;
+            }
+            let conversion = saved.conversion.as_deref();
+            let feed = self.live.detached_for(&symbol, session, conversion);
+            self.live_strategies.push(LiveStrategy {
+                run,
+                id: saved.id,
+                script,
+                feed,
+                clock: saved.clock,
+                extended_hours: saved.extended_hours,
+                session,
+                forward_test,
+                awaiting_alert: false,
+                strategy: saved.strategy,
+                conversion: saved.conversion,
+                computed_to: None,
+            });
+        }
+        // Alerts of runs saved before runs were kept, or that could not resume.
         let mut stopped = 0;
         for mut alert in self.alert_host.engine().alerts() {
-            let watches_run = match &alert.condition {
-                AlertCondition::StrategyFills(_) => true,
-                AlertCondition::CustomEvents(source) => source.ends_with(TURNS),
-                _ => false,
+            let run = match &alert.condition {
+                AlertCondition::StrategyFills(run) => run.as_str(),
+                AlertCondition::CustomEvents(source) => match source.strip_suffix(TURNS) {
+                    Some(run) => run,
+                    None => continue,
+                },
+                _ => continue,
             };
-            if watches_run && alert.status == AlertStatus::Active {
-                alert.status = AlertStatus::Disabled;
-                self.alerts.save(alert);
+            if alert.status != AlertStatus::Active
+                || self.live_strategies.iter().any(|live| live.id == run)
+            {
+                continue;
+            }
+            // A run that could not resume already said so.
+            if !failed.iter().any(|id| id == run) {
                 stopped += 1;
             }
+            alert.status = AlertStatus::Disabled;
+            self.alerts.save(alert);
         }
         match stopped {
             0 => {}
@@ -349,18 +566,29 @@ impl DemoApp {
                 extended_hours,
                 session,
                 forward_test,
+                computed_to,
                 ..
             } = live;
-            let shown = self.chart.symbol() == run.symbol
+            let resumed = computed_to.is_none();
+            if resumed && feed.loading() {
+                continue;
+            }
+            let chart_bars = self.chart.bars(SeriesId::MAIN);
+            // A resumed run first computes the history its own source holds. The chart of a
+            // reopened demo can lag behind a run while its history loads, and on a history that
+            // ends earlier the run would deliver the rest again as new.
+            let shown = !resumed
+                && self.chart.symbol() == run.symbol
                 && self.chart.timeframe() == Some(run.timeframe)
-                && self.timeframe_toolbar.state.session_type == *session;
+                && self.timeframe_toolbar.state.session_type == *session
+                && chart_bars.last().map(|bar| bar.time) >= *computed_to;
             // Away from its chart, the run continues on its own source in the view it started on.
             // shortcut: resamples that history every frame while away, once per run; cache it by
             // the source's clock if a profile shows the cost.
             let own;
             let (bars, exchange) = if shown {
                 (
-                    self.chart.bars(SeriesId::MAIN),
+                    chart_bars,
                     self.chart
                         .instrument()
                         .and_then(|instrument| instrument.exchange.clone()),
@@ -374,7 +602,15 @@ impl DemoApp {
                     .start_time
                     .is_some_and(|start| bar.time < start)
             })..];
+            let Some(last) = source.last() else {
+                continue;
+            };
+            *computed_to = Some(last.time);
             let fills = run.update(script.as_mut(), source, &[]);
+            if resumed {
+                // None of the fills and alert calls of that history notifies again.
+                continue;
+            }
             let exchange = exchange.as_deref();
             let now = chrono::Utc::now();
             let engine = self.alert_host.engine();
@@ -452,34 +688,41 @@ mod tests {
         ui_click(ctx, size, rect.center(), &mut draw);
     }
 
+    /// Draws one frame of the chart.
+    fn show_chart(app: &mut DemoApp, ctx: &egui::Context) {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.chart.show(ui);
+            },
+        )
+        .drop_without_applying_deltas();
+    }
+
     /// Draws four frames of the chart with every pending feed update applied, as the running demo
     /// does between two steps of the synthetic clock.
     fn draw_chart(app: &mut DemoApp, ctx: &egui::Context) {
         for _ in 0..4 {
             super::super::tests::finish_feed(&app.live);
-            ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1440.0, 900.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    app.chart.show(ui);
-                },
-            )
-            .drop_without_applying_deltas();
+            show_chart(app, ctx);
         }
     }
 
-    /// Saves `app` and starts the demo again from what it saved.
-    fn restart(app: &mut DemoApp, ctx: &egui::Context) -> Box<DemoApp> {
-        let mut storage = AppStorage::default();
-        eframe::App::save(app, &mut storage);
+    /// Starts the demo again at `at` from what `storage` holds.
+    fn reopen(
+        ctx: &egui::Context,
+        storage: &AppStorage,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Box<DemoApp> {
         let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        cc.storage = Some(&storage);
-        DemoApp::new_at(&cc, "2026-10-27T19:29:50Z".parse().unwrap(), true)
+        cc.storage = Some(storage);
+        DemoApp::new_at(&cc, at, true)
     }
 
     #[test]
@@ -613,16 +856,6 @@ mod tests {
             };
             assert!(trigger.message.starts_with(side), "{}", trigger.message);
         }
-        // A run ends with its session, so a restarted demo stops the alert and says why.
-        let restored = restart(&mut app, &ctx);
-        let [alert] = <[Alert; 1]>::try_from(restored.alert_host.engine().alerts()).unwrap();
-        assert_eq!(alert.id, saved.id);
-        assert_eq!(alert.strategy_events, StrategyEvents::Fills);
-        assert_eq!(alert.status, AlertStatus::Disabled);
-        assert!(restored.toasts.toasts().iter().any(|toast| toast.message
-            == "A strategy alert was stopped: its live run ended when the demo closed. \
-                Add it again from the strategy tester."));
-        drop(restored);
         app.stop_live_strategy();
         assert_eq!(
             app.alert_host.engine().alerts()[0].status,
@@ -731,15 +964,6 @@ mod tests {
         assert_eq!(report.unavailable, None);
         assert!(!report.trades.is_empty());
         assert!(report.trades.iter().all(|trade| trade.exchange_rate == 0.9));
-
-        let restored = restart(&mut app, &ctx);
-        let alerts = restored.alert_host.engine().alerts();
-        assert_eq!(alerts.len(), 4);
-        assert!(alerts.iter().all(|a| a.status == AlertStatus::Disabled));
-        // Only the two alerts of the run that was still going are counted.
-        assert!(restored.toasts.toasts().iter().any(|toast| toast.message
-            == "2 strategy alerts were stopped: their live runs ended when the demo closed. \
-                Add them again from the strategy tester."));
     }
 
     /// The live momentum run names its entries in its fill alert, raises an alert of its own
@@ -1102,5 +1326,230 @@ mod tests {
             still,
             "each run keeps its own view while the chart moves"
         );
+    }
+
+    /// Saved live runs resume when the demo opens again. Each continues its own strategy, inputs,
+    /// settings, symbol, interval and view whatever the chart then shows, notifies none of the
+    /// history it runs through again, and then delivers what the session that kept running
+    /// delivers. The run of a cancelled dialog is not resumed, and the alerts of a run that can no
+    /// longer start, or that a save made before runs were kept lacks, are stopped with a notice.
+    #[test]
+    fn saved_live_runs_resume_after_a_restart_without_repeating_notifications() {
+        let ctx = egui::Context::default();
+        let start: chrono::DateTime<chrono::Utc> = "2026-10-27T19:29:50Z".parse().unwrap();
+        let at = |second: i64| start + chrono::TimeDelta::seconds(second);
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            start,
+            true,
+        );
+        app.switch_timeframe(Timeframe::Min1);
+        app.chart.set_feed_paused(false);
+        draw_chart(&mut app, &ctx);
+        app.run_sample_backtest();
+        let mut settings = app.strategy_report.settings().clone();
+        // On closed bars only, a run computed again in one pass equals one updated bar by bar.
+        settings.recalculate_on_every_update = false;
+        settings.commission = Commission::PerOrder(2.5);
+        app.strategy_report.set_settings(settings).unwrap();
+        for (length, timeframe, closing) in [
+            (1, Timeframe::Min1, "Save alert"),
+            (2, Timeframe::Min5, "Save alert"),
+            (3, Timeframe::Min5, "Cancel"),
+        ] {
+            app.switch_timeframe(timeframe);
+            draw_chart(&mut app, &ctx);
+            app.strategy_report
+                .set_input("length", InputValue::Length(length))
+                .unwrap();
+            click(&mut app, &ctx, "Add alert");
+            click(&mut app, &ctx, closing);
+        }
+        app.start_live_strategy();
+        let step = |app: &mut DemoApp, second: i64| {
+            app.advance_sample_to(at(second));
+            draw_chart(app, &ctx);
+            app.update_live_strategy();
+            app.alerts.poll(&ctx, &mut app.toasts);
+        };
+        // For ten minutes the chart shows neither the symbol nor the interval of any run, then
+        // the view of the first one, which the reopened demo shows while its history loads.
+        app.switch_symbol("TOKENA");
+        app.switch_timeframe(Timeframe::Min15);
+        for second in (10..=600).step_by(10) {
+            step(&mut app, second);
+        }
+        app.switch_symbol("SAMPLE");
+        app.switch_timeframe(Timeframe::Min1);
+        draw_chart(&mut app, &ctx);
+
+        let mut storage = AppStorage::default();
+        eframe::App::save(&mut *app, &mut storage);
+        let notified = app.alert_host.engine().triggers();
+        let mut reopened = reopen(&ctx, &storage, at(600));
+        let definition = |live: &LiveStrategy| {
+            (
+                live.id.clone(),
+                live.run.name.clone(),
+                live.forward_test,
+                live.run.symbol.clone(),
+                live.run.timeframe,
+                live.run.settings.clone(),
+                live.script.inputs(),
+                live.clock.clone(),
+                live.extended_hours,
+                live.session,
+                live.conversion.clone(),
+            )
+        };
+        let definitions: Vec<_> = app.live_strategies.iter().map(definition).collect();
+        let ids: Vec<_> = app
+            .live_strategies
+            .iter()
+            .map(|live| live.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 3, "two saved alerts and the Forward test");
+        assert_eq!(
+            reopened
+                .live_strategies
+                .iter()
+                .map(definition)
+                .collect::<Vec<_>>(),
+            definitions
+        );
+        let alerts = reopened.alert_host.engine().alerts();
+        assert_eq!(alerts.len(), 4);
+        assert!(
+            alerts
+                .iter()
+                .all(|alert| alert.status == AlertStatus::Active),
+            "{alerts:?}"
+        );
+        let notices = |app: &DemoApp| -> Vec<String> {
+            (app.toasts.toasts().iter())
+                .map(|toast| toast.message.clone())
+                .collect()
+        };
+        assert!(
+            !notices(&reopened)
+                .iter()
+                .any(|notice| notice.contains("stopped")),
+            "{:?}",
+            notices(&reopened)
+        );
+        let computed =
+            |app: &DemoApp| (app.live_strategies.iter()).all(|live| live.computed_to.is_some());
+        for _ in 0..10_000 {
+            if computed(&reopened) {
+                break;
+            }
+            reopened.advance_live_strategy_source(reopened.live.now());
+            reopened.update_live_strategy();
+        }
+        assert!(computed(&reopened));
+        // The chart then takes its history a batch of executions a frame, oldest first, so until
+        // it has loaded it ends before the bars the first run has computed.
+        let mut lagged = false;
+        for _ in 0..10_000 {
+            reopened.live.advance(reopened.live.now());
+            show_chart(&mut reopened, &ctx);
+            let end = reopened
+                .chart
+                .bars(SeriesId::MAIN)
+                .last()
+                .map(|bar| bar.time);
+            lagged |= end.is_some() && end < reopened.live_strategies[0].computed_to;
+            reopened.update_live_strategy();
+            if !reopened.live.loading() {
+                break;
+            }
+        }
+        assert!(
+            lagged,
+            "the reopened chart shows the first run's view while it loads"
+        );
+        draw_chart(&mut reopened, &ctx);
+        reopened.update_live_strategy();
+        reopened.alerts.poll(&ctx, &mut reopened.toasts);
+        assert_eq!(
+            reopened.alert_host.engine().triggers(),
+            notified,
+            "the history a run computes again notifies nothing"
+        );
+
+        for second in (610..=1200).step_by(10) {
+            step(&mut app, second);
+            step(&mut reopened, second);
+        }
+        let since = |app: &DemoApp| -> Vec<_> {
+            app.alert_host.engine().triggers()[notified.len()..]
+                .iter()
+                .map(|trigger| {
+                    (
+                        trigger.id.0.clone(),
+                        trigger.time,
+                        trigger.price,
+                        trigger.message.clone(),
+                    )
+                })
+                .collect()
+        };
+        let delivered = since(&app);
+        let first = (app.alert_host.engine().alerts().into_iter())
+            .find(|alert| alert.condition == AlertCondition::StrategyFills(ids[0].clone()))
+            .and_then(|alert| alert.id)
+            .unwrap();
+        assert!(
+            delivered.iter().any(|(id, ..)| *id == first.0),
+            "ten minutes of bars must fill orders"
+        );
+        let turns = format!("{}{TURNS}", ids[2]);
+        assert!(
+            delivered.iter().any(|(id, ..)| *id == turns),
+            "the Forward test must turn its position"
+        );
+        assert_eq!(since(&reopened), delivered);
+        for (live, resumed) in app.live_strategies.iter().zip(&reopened.live_strategies) {
+            assert_eq!(resumed.run.report(), live.run.report(), "{}", live.run.name);
+        }
+
+        // One run can no longer start, and the Forward test is missing, as from a save made
+        // before runs were kept.
+        let mut runs: Vec<SavedLiveRun> =
+            eframe::get_value(&storage, "live_strategy_runs").unwrap();
+        runs.pop();
+        let SavedStrategy::Catalogue { name, .. } = &mut runs[1].strategy else {
+            panic!("a strategy of the tester");
+        };
+        *name = "Missing strategy".into();
+        eframe::set_value(&mut storage, "live_strategy_runs", &runs);
+        let partly = reopen(&ctx, &storage, at(600));
+        assert_eq!(
+            (partly.live_strategies.iter())
+                .map(|live| &live.id)
+                .collect::<Vec<_>>(),
+            [&ids[0]]
+        );
+        for alert in partly.alert_host.engine().alerts() {
+            let fed = alert.condition == AlertCondition::StrategyFills(ids[0].clone());
+            let status = if fed {
+                AlertStatus::Active
+            } else {
+                AlertStatus::Disabled
+            };
+            assert_eq!(alert.status, status, "{:?}", alert.condition);
+        }
+        for notice in [
+            "Consecutive Up/Down live 2 could not resume: Missing strategy is no longer available. \
+             Its alerts were stopped; add them again from the strategy tester.",
+            "2 strategy alerts were stopped: their live runs ended when the demo closed. \
+             Add them again from the strategy tester.",
+        ] {
+            assert!(
+                notices(&partly).iter().any(|shown| shown == notice),
+                "{:?}",
+                notices(&partly)
+            );
+        }
     }
 }
