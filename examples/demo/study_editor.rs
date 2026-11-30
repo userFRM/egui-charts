@@ -994,12 +994,18 @@ mod tests {
 
     #[test]
     fn editor_backtests_strategy_scripts_in_the_strategy_tester() {
+        use egui_charts::model::{AlertCondition, StrategyEvents, Timeframe};
+
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
+        app.switch_timeframe(Timeframe::Min1);
+        app.chart.set_feed_paused(true);
         // The tester runs on the first five bars; the last is still forming.
-        let bars = minute_bars([100.0, 101.0, 103.0, 102.0, 101.0, 101.0]);
-        *app.chart = egui_charts::Chart::new(BarData::from_bars(bars));
-        let momentum = "if close > close[1] && position() == 0.0 {\n    entry(\"Long\", \"long\", #{ qty: equity() / 1000.0 });\n} else if close < close[1] && position() > 0.0 {\n    exit_order(\"Close\");\n}";
+        let bars = minute_bars([
+            100.0, 101.0, 103.0, 102.0, 101.0, 101.0, 102.0, 104.0, 105.0,
+        ]);
+        app.chart.set_data(SeriesId::MAIN, bars[..6].to_vec());
+        let momentum = "if close > close[1] && position() == 0.0 {\n    entry(\"Long\", \"long\", #{ qty: equity() / 1000.0 });\n} else if close < close[1] && position() > 0.0 {\n    exit_order(\"Close\");\n}\nalert(\"Momentum paused\", close == close[1]);";
         app.sample_study
             .editor
             .open_document("Momentum script", momentum);
@@ -1038,6 +1044,75 @@ mod tests {
             (trade.entry_price, trade.quantity, exit),
             (103.0, 10.0, Some((101.0, -20.0)))
         );
+
+        click(&mut app, &ctx, "Add alert");
+        assert!(app.alert_dialog.is_open);
+        let id = app
+            .live_strategies
+            .first()
+            .expect("a live script run")
+            .id
+            .clone();
+        click(&mut app, &ctx, "Save alert");
+        assert!(!app.alert_dialog.is_open);
+        let saved = app.alert_host.engine().alerts();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].condition, AlertCondition::StrategyFills(id));
+        assert_eq!(saved[0].strategy_events, StrategyEvents::FillsAndAlerts);
+        app.alerts.poll(&ctx, &mut app.toasts);
+        assert!(app.alerts.log().is_empty(), "priming does not notify");
+
+        // Closing the flat sixth bar raises the script's condition without an order or fill.
+        app.chart.set_data(SeriesId::MAIN, bars[..7].to_vec());
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        let triggers = app.alerts.log();
+        assert_eq!(triggers.len(), 1, "a script alert notifies without a fill");
+        let trigger = &triggers[0];
+        assert_eq!(Some(&trigger.id), saved[0].id.as_ref());
+        assert_eq!(trigger.message, "Momentum paused");
+        assert_eq!((trigger.time, trigger.price), (bars[5].time, Some(101.0)));
+        assert_eq!(
+            app.live_strategies
+                .first()
+                .unwrap()
+                .run
+                .report()
+                .unwrap()
+                .trades
+                .len(),
+            1
+        );
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        assert_eq!(
+            app.alerts.log().len(),
+            1,
+            "an unchanged update never repeats the alert"
+        );
+
+        // The next rise buys again: fill delivery remains beside the script's alert calls.
+        app.chart.set_data(SeriesId::MAIN, bars.clone());
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        let triggers = app.alerts.log();
+        assert_eq!(triggers.len(), 2);
+        let fill = &triggers[1];
+        assert_eq!(Some(&fill.id), saved[0].id.as_ref());
+        assert_eq!((fill.time, fill.price), (bars[7].time, Some(104.0)));
+        assert!(fill.message.starts_with("Buy 9.98 at "), "{}", fill.message);
+        let report = app.live_strategies[0].run.report().unwrap();
+        assert_eq!(report.trades.len(), 2);
+        let trade = &report.trades[1];
+        assert_eq!((trade.entry_price, trade.quantity), (104.0, 9.98));
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        assert_eq!(
+            app.alerts.log().len(),
+            2,
+            "an unchanged update never repeats a fill"
+        );
+        app.stop_live_strategy();
 
         // A runtime error withholds the report and is shown at its line and bar.
         let broken = momentum.replace("\"long\", #{ qty: equity() / 1000.0 }", "\"up\"");
