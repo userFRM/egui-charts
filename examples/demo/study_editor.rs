@@ -1605,6 +1605,61 @@ if bar_index == 6 {
     }
 
     #[test]
+    fn reference_completion_inserts_names() {
+        for theme in [
+            egui_charts::theme::Theme::dark(),
+            egui_charts::theme::Theme::light(),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = editor_app(&ctx);
+            app.theme = theme;
+            app.chart.set_theme(&ctx, &app.theme);
+            // Keep the initial document's click point inside the editor's viewport.
+            app.sample_study
+                .editor
+                .open_document("Completion", LOOKBACK);
+            render(&mut app, &ctx, Vec::new());
+            for (prefix, label, detail, completed) in [
+                ("le", "let", "let: Declare a local variable.", "let"),
+                (
+                    "let zz_local = close; plot(\"x\", zz_lo",
+                    "zz_local",
+                    "let zz_local: Local variable declared before the cursor.",
+                    "let zz_local = close; plot(\"x\", zz_local",
+                ),
+                (
+                    "plot(\"x\", close, co",
+                    "color",
+                    "color = COLOR:",
+                    "plot(\"x\", close, color",
+                ),
+            ] {
+                let old = app.sample_study.editor.text().to_owned();
+                edit(&mut app, &ctx, &old, prefix);
+                assert_eq!(app.sample_study.editor.text(), prefix);
+                let drawn = render(&mut app, &ctx, Vec::new());
+                assert!(drawn.iter().any(|(text, _)| text == label), "{prefix}");
+                assert!(
+                    drawn.iter().any(|(text, _)| text.starts_with(detail)),
+                    "{prefix}: {drawn:?}"
+                );
+                render(
+                    &mut app,
+                    &ctx,
+                    vec![Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+                assert_eq!(app.sample_study.editor.text(), completed);
+            }
+        }
+    }
+
+    #[test]
     fn editor_completes_at_the_caret_and_keeps_the_study_on_errors() {
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
