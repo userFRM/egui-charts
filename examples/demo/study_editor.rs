@@ -1255,7 +1255,7 @@ mod tests {
     /// and study, deliver the expanded message, and restore the saved alert after a restart.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
-        use egui_charts::model::{AlertCondition, AlertSource};
+        use egui_charts::model::{AlertCondition, AlertFrequency, AlertSource};
         let ctx = egui::Context::default();
         // A fixed time keeps the generated feed the same on every run.
         let mut app = DemoApp::new_at(
@@ -1322,6 +1322,8 @@ mod tests {
                 assert_eq!(chosen.source, source);
                 assert_eq!(chosen.condition, AlertCondition::Holds);
                 assert_eq!(chosen.message, "{{ticker}} closed above zero");
+                activate(&mut app, &ctx, "Frequency");
+                activate(&mut app, &ctx, "Once per bar close");
                 click(&mut app, &ctx, "Save alert");
             }
             let alerts = app.alert_host.engine().alerts();
@@ -1330,6 +1332,14 @@ mod tests {
             assert_eq!(alert.source, source);
             assert_eq!(alert.condition, AlertCondition::Holds);
             assert_eq!(alert.message, "{{ticker}} closed above zero");
+            assert_eq!(
+                alert.frequency,
+                if quick {
+                    AlertFrequency::Once
+                } else {
+                    AlertFrequency::OncePerBarClose
+                }
+            );
             let captured = alert.inputs.as_ref().expect("captured creation inputs");
             assert_eq!(captured.studies, inputs.studies);
             assert_eq!(captured.sources, inputs.sources);
@@ -1361,6 +1371,14 @@ mod tests {
             let delivered = app.alerts.log().back().unwrap();
             assert_eq!(Some(&delivered.id), alert.id.as_ref());
             assert_eq!(delivered.message, "SAMPLE closed above zero");
+            if !quick {
+                let bars = app.alert_live.snapshot(
+                    alert.timeframe.unwrap(),
+                    app.chart.bar_clock().clone(),
+                    app.chart.extended_hours(),
+                );
+                assert_eq!(delivered.price, Some(bars[bars.len() - 2].close));
+            }
 
             // The restarted application keeps the alert and the study its condition belongs to.
             let answered = super::super::owndata::store::Saved {
@@ -1379,6 +1397,7 @@ mod tests {
                 .find(|kept| kept.id == alert.id)
                 .unwrap();
             assert_eq!(kept.source, source);
+            assert_eq!(kept.frequency, alert.frequency);
             assert_eq!(kept.message, alert.message);
             assert_eq!(kept.inputs, alert.inputs);
             assert!(restored.indicator_dialog.factory().has("Positive close"));
