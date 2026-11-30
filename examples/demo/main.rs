@@ -119,7 +119,7 @@ fn signal_first_frame(ctx: &eframe::egui::Context) {
 #[cfg(test)]
 mod tests {
     use crate::controller::DemoApp;
-    use eframe::egui;
+    use eframe::egui::{self, Role};
     use egui_charts::model::{Bar, BarData};
     use egui_charts::studies::InputValue;
     use egui_charts::theme::Theme;
@@ -303,6 +303,79 @@ mod tests {
                     assert!(!path_shown(&h), "{name} Formation path");
                 }
             }
+        }
+    }
+
+    /// The real browser and legend settings route expose both text wells only in Style.
+    #[test]
+    fn demo_pivot_label_text_colours_are_reachable_in_style() {
+        let ctx = egui::Context::default();
+        let app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-20T12:00:00Z".parse().unwrap(),
+            true,
+        );
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(5);
+        h.get_by_label("Indicators").click();
+        h.run_steps(3);
+        h.event(egui::Event::Text("Pivot Points High Low".into()));
+        h.run_steps(3);
+        h.get_by_label("Pivot Points High Low").click();
+        h.run_steps(3);
+        for _ in 0..2 {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(2);
+        }
+        for reopen in [false, true] {
+            let controls = h
+                .query_all_by_label("Study controls")
+                .last()
+                .unwrap()
+                .rect();
+            h.hover_at(egui::pos2(controls.left() + 8.0, controls.center().y));
+            h.run_steps(3);
+            h.get_by_label("Study settings").click();
+            h.run_steps(3);
+            if !reopen {
+                h.get_by_label("Inputs").click();
+                h.run_steps(2);
+                for label in ["Pivot high text colour", "Pivot low text colour"] {
+                    assert!(h.query_all_by_label(label).next().is_none());
+                }
+            }
+            h.get_by_label("Style").click();
+            h.run_steps(3);
+            for label in ["Pivot high text colour", "Pivot low text colour"] {
+                assert_eq!(
+                    h.query_all_by_role_and_label(Role::ColorWell, label)
+                        .count(),
+                    1
+                );
+                if !reopen {
+                    h.get_by_role_and_label(Role::ColorWell, label).click();
+                    h.run_steps(3);
+                    for channel in ["R", "G", "B", "A"] {
+                        h.get_by_label(channel);
+                    }
+                    h.get_by_role_and_label(Role::Label, "Pivot Points High Low settings")
+                        .click();
+                    h.run_steps(3);
+                }
+            }
+            h.get_by_label("Pivot High");
+            h.get_by_label("Pivot Low");
+            h.get_by_label("Apply").click();
+            h.run_steps(3);
         }
     }
 }
