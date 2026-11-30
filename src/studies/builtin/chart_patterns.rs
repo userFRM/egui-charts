@@ -1384,6 +1384,9 @@ impl Indicator for ChartPatterns {
             StudyInput::new(id, label, InputValue::Toggle(value), InputKind::Toggle)
                 .with_default(InputValue::Toggle(default))
         };
+        // The original calculation reads none of the inputs added with it, which an editor and
+        // the legend caption then leave out, as before they existed.
+        let current = |input: StudyInput| input.shown_when("original_calculation", [0]);
         let (c, d) = (&self.config, &defaults.config);
         let kinds = self.scope.kinds();
         let mut inputs = vec![
@@ -1411,16 +1414,19 @@ impl Indicator for ChartPatterns {
             ]);
         }
         if kinds.iter().any(|kind| kind.has_pole()) {
-            inputs.extend([
-                number(
-                    "deviation",
-                    "Permissible deviation %",
-                    c.deviation,
-                    d.deviation,
-                ),
-                number("rollback", "Max rollback %", c.rollback, d.rollback),
-                toggle("in_progress", "In Progress", c.in_progress, d.in_progress),
-            ]);
+            inputs.extend(
+                [
+                    number(
+                        "deviation",
+                        "Permissible deviation %",
+                        c.deviation,
+                        d.deviation,
+                    ),
+                    number("rollback", "Max rollback %", c.rollback, d.rollback),
+                    toggle("in_progress", "In Progress", c.in_progress, d.in_progress),
+                ]
+                .map(current),
+            );
         }
         if self.scope.covers(PatternFamily::Reversal) {
             inputs.extend([
@@ -1432,20 +1438,23 @@ impl Indicator for ChartPatterns {
             .iter()
             .any(|kind| matches!(kind, FormationKind::TripleTop | FormationKind::TripleBottom))
         {
-            inputs.extend([
-                number(
-                    "tops_tolerance",
-                    "Tops/Bottoms tolerance %",
-                    c.tops_tolerance,
-                    d.tops_tolerance,
-                ),
-                number(
-                    "intermediate_tolerance",
-                    "Intermediate Minima/Maxima tolerance %",
-                    c.intermediate_tolerance,
-                    d.intermediate_tolerance,
-                ),
-            ]);
+            inputs.extend(
+                [
+                    number(
+                        "tops_tolerance",
+                        "Tops/Bottoms tolerance %",
+                        c.tops_tolerance,
+                        d.tops_tolerance,
+                    ),
+                    number(
+                        "intermediate_tolerance",
+                        "Intermediate Minima/Maxima tolerance %",
+                        c.intermediate_tolerance,
+                        d.intermediate_tolerance,
+                    ),
+                ]
+                .map(current),
+            );
         }
         inputs.push(toggle(
             "original_calculation",

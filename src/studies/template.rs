@@ -2411,8 +2411,8 @@ mod tests {
     }
 
     /// Literal chart pattern saves from before the original calculation switch keep the rules
-    /// they ran with, the swing and span defaults they omit, their inputs, styles and
-    /// confirmations, with the paths drawn since hidden: restored twice, beside the fresh styles
+    /// they ran with, the swing and span defaults they omit, their inputs, legend captions, styles
+    /// and confirmations, with the paths drawn since hidden: restored twice, beside the fresh styles
     /// an alert supplies, under a host's name for the detector and in the identity a stored pane
     /// matches. Saves made since keep every new choice.
     #[cfg(feature = "widget")]
@@ -2497,13 +2497,15 @@ mod tests {
             ("tops_tolerance", Number(10.0)),
             ("intermediate_tolerance", Number(10.0)),
         ];
-        // A label, the save, the inputs it restores with, the bars and the formation they confirm.
+        // A label, the save, the inputs it restores with, the bars, the formation they confirm and
+        // the legend caption it had, without the inputs added since.
         type Row<'a> = (
             &'a str,
             StudyTemplate,
             Vec<(&'a str, InputValue)>,
             &'a [Bar],
             FormationKind,
+            &'a str,
         );
         let flag_inputs = [
             "strength",
@@ -2523,14 +2525,14 @@ mod tests {
         ];
         #[rustfmt::skip]
         let rows: [Row<'_>; 8] = [
-            ("flag", bull_flag.clone(), [&original[..], &flags, &[("max_length", Length(150)), ("pole", Number(6.0))]].concat(), &flag, BullFlag),
-            ("flag without inputs", without(&bull_flag, &flag_inputs), [&original[..], &flags, &[("min_length", Length(8)), ("max_length", Length(120)), ("tolerance", Number(1.0)), ("touches", Length(2)), ("pole", Number(5.0))]].concat(), &flag, BullFlag),
-            ("flag without its strength", without(&bull_flag, &["strength"]), [&original[..], &[("max_length", Length(150))]].concat(), &flag, BullFlag),
-            ("flag without its span", without(&bull_flag, &["max_length"]), [&original[..], &[("max_length", Length(120))]].concat(), &flag, BullFlag),
-            ("flag with fresh styles", fresh_styles, [&original[..], &flags, &[("max_length", Length(150))]].concat(), &flag, BullFlag),
-            ("triple top", triple_top.clone(), [&original[..], &triples, &[("max_length", Length(200)), ("handle", Number(40.0))]].concat(), &triple, TripleTop),
-            ("triple top without inputs", without(&triple_top, &triple_inputs), [&original[..], &triples, &[("min_length", Length(10)), ("max_length", Length(200)), ("tolerance", Number(3.0)), ("depth", Number(3.0)), ("handle", Number(50.0))]].concat(), &triple, TripleTop),
-            ("every formation", all, [&original[..], &flags, &triples, &[("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &triple, TripleTop),
+            ("flag", bull_flag.clone(), [&original[..], &flags, &[("max_length", Length(150)), ("pole", Number(6.0))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
+            ("flag without inputs", without(&bull_flag, &flag_inputs), [&original[..], &flags, &[("min_length", Length(8)), ("max_length", Length(120)), ("tolerance", Number(1.0)), ("touches", Length(2)), ("pole", Number(5.0))]].concat(), &flag, BullFlag, "3 8 120 1 2 5"),
+            ("flag without its strength", without(&bull_flag, &["strength"]), [&original[..], &[("max_length", Length(150))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
+            ("flag without its span", without(&bull_flag, &["max_length"]), [&original[..], &[("max_length", Length(120))]].concat(), &flag, BullFlag, "3 8 120 1 2 6"),
+            ("flag with fresh styles", fresh_styles, [&original[..], &flags, &[("max_length", Length(150))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
+            ("triple top", triple_top.clone(), [&original[..], &triples, &[("max_length", Length(200)), ("handle", Number(40.0))]].concat(), &triple, TripleTop, "3 10 200 3 3 40"),
+            ("triple top without inputs", without(&triple_top, &triple_inputs), [&original[..], &triples, &[("min_length", Length(10)), ("max_length", Length(200)), ("tolerance", Number(3.0)), ("depth", Number(3.0)), ("handle", Number(50.0))]].concat(), &triple, TripleTop, "3 10 200 3 3 50"),
+            ("every formation", all, [&original[..], &flags, &triples, &[("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &triple, TripleTop, "3 8 200 2 2 5 3 50"),
         ];
         let hidden = |pattern| PlotStyle {
             color: Color32::from_rgb(120, 123, 134),
@@ -2539,11 +2541,16 @@ mod tests {
             plot_type: PlotType::Line,
             visible: false,
         };
-        for (label, saved, inputs, bars, kind) in rows {
+        for (label, saved, inputs, bars, kind, caption) in rows {
             let mut restored = saved.create().unwrap();
             let mut again = StudyTemplate::from_study(restored.as_ref())
                 .create()
                 .unwrap();
+            for study in [&restored, &again] {
+                let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+                let id = chart.add_indicator(study.clone_box());
+                assert_eq!(chart.indicator_inputs(id), Some(caption), "{label}");
+            }
             for study in [&restored, &again] {
                 for (id, expected) in &inputs {
                     assert_eq!(
