@@ -25,6 +25,7 @@
 //!
 //! ```text
 //! Wave b is shorter than wave a:            Q2 > Q0
+//! Wave b retraces wave a:                   Q2 < Q1
 //! Wave c passes the end of wave a:          Q3 > Q1
 //! ```
 //!
@@ -209,8 +210,8 @@ fn construct(pivots: &VecDeque<Swing>, rising: Option<bool>) -> Option<Construct
         // Prices as seen by a rising correction, negated for a falling one.
         let sign = if anchors[0].high { -1.0 } else { 1.0 };
         let p = |n: usize| sign * anchors[n].price;
-        // Wave b is shorter than wave a, and wave c passes the end of wave a.
-        (p(2) > p(0) && p(3) > p(1)).then_some(Construction {
+        // Wave b retraces wave a, stays shorter, and wave c passes the end of wave a.
+        (p(2) > p(0) && p(2) < p(1) && p(3) > p(1)).then_some(Construction {
             anchors,
             correction: true,
             confirmed: None,
@@ -1024,6 +1025,62 @@ mod tests {
         let rows = &study.table().unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], StudyCell::Text("No pattern".into()));
+        // Outside bars can be both pivot kinds and leave alternating kinds whose prices
+        // do not alternate: 110, 120, 108, 100 is not a falling zigzag.
+        let ranges = [
+            (100.0, 90.0),
+            (110.0, 95.0),
+            (100.0, 96.0),
+            (150.0, 80.0),
+            (140.0, 130.0),
+            (145.0, 120.0),
+            (150.0, 130.0),
+            (160.0, 80.0),
+            (100.0, 90.0),
+            (105.0, 92.0),
+            (104.0, 95.0),
+            (108.0, 103.0),
+            (107.0, 100.0),
+            (110.0, 104.0),
+        ];
+        for sign in [1.0, -1.0] {
+            let hlc: Vec<_> = ranges
+                .iter()
+                .map(|&(high, low)| {
+                    let (high, low) = if sign > 0.0 {
+                        (high, low)
+                    } else {
+                        (-low, -high)
+                    };
+                    (high, low, (high + low) / 2.0)
+                })
+                .collect();
+            let bars = super::super::hlc_bars(&hlc);
+            let mut study = ElliottWave::new(1, 1, 5);
+            study
+                .set_input("invert", InputValue::Toggle(sign < 0.0))
+                .unwrap();
+            study.calculate(&bars);
+            let mut streamed = study.clone();
+            streamed.calculate(&[]);
+            for end in 1..=bars.len() {
+                streamed.update(&bars[..end], end - 1);
+                streamed.update(&bars[..end], end - 1);
+            }
+            for study in [&study, &streamed] {
+                assert_eq!(
+                    study.table().unwrap().rows[0][0],
+                    StudyCell::Text("No pattern".into())
+                );
+                assert!(study.labels().is_empty());
+                #[cfg(feature = "drawings")]
+                assert!(study.drawings().is_empty());
+                for line in [1, 2] {
+                    assert_eq!(column(study, line, bars.len()), vec![None; bars.len()]);
+                }
+            }
+            super::super::assert_replay_matches_batch(&study, &bars);
+        }
     }
 
     /// `IMPULSE` and a close at 122 that moves 8 back from the last high. Sized by a price move
