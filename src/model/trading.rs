@@ -499,12 +499,17 @@ pub struct Execution {
     pub quantity: f64,
     /// The fill's symbol when the broker supplies it. The chart and account panel prefer the
     /// order's symbol when known, otherwise this one, including for older history pages.
-    /// Keep it identical in the stream and history pages: repeated fills are matched by value.
+    /// Without a fill id, keep it identical in the stream and history pages for value matching.
     pub symbol: Option<String>,
+    /// The broker's stable id for this fill within the account, distinct from the order id.
+    /// A live report with the same id corrects the retained fill. Without an id, live fills
+    /// append even when all their values are identical.
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 impl Execution {
-    /// A fill of `quantity` at `price`, without a symbol.
+    /// A fill of `quantity` at `price`, without a symbol or fill id.
     pub fn new(
         order: OrderId,
         time: DateTime<Utc>,
@@ -519,7 +524,15 @@ impl Execution {
             price,
             quantity,
             symbol: None,
+            id: None,
         }
+    }
+
+    /// Identifies this fill across live reports and history pages. Corrections must still have
+    /// positive quantity: a zero-quantity report is ignored and cannot bust (remove) a fill.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 }
 
@@ -840,6 +853,27 @@ impl TradingRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_execution_without_an_id_keeps_its_fill_values() {
+        let legacy = r#"{"order":"7","time":"2024-01-01T00:00:00Z","side":"Buy","price":41.0,"quantity":2.0,"symbol":"SYM"}"#;
+        let restored: Execution = serde_json::from_str(legacy).unwrap();
+        let mut fill = Execution::new(
+            OrderId::new("7"),
+            DateTime::from_timestamp(1_704_067_200, 0).unwrap(),
+            OrderSide::Buy,
+            41.0,
+            2.0,
+        );
+        fill.symbol = Some("SYM".into());
+        assert_eq!(restored, fill);
+        let identified = fill.with_id("first");
+        let saved = serde_json::to_string(&identified).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Execution>(&saved).unwrap(),
+            identified
+        );
+    }
 
     #[test]
     fn fill_price_follows_the_side_and_the_movement() {
