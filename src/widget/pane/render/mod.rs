@@ -598,13 +598,17 @@ impl Chart {
                 let mut config = IndicatorPaneConfig::from_study(indicator);
                 config.show_name = self.config.show_indicator_labels;
                 config.show_values = self.config.show_indicator_last_val;
+                let inputs = self.config.show_indicator_inputs
+                    && study.is_some_and(|idx| {
+                        crate::studies::settings::shows_legend_inputs(
+                            studies.indicators()[idx].as_ref(),
+                        )
+                    });
                 config.inputs = match study {
-                    Some(idx) if self.config.show_indicator_inputs => {
-                        self.study_caption(idx).to_owned()
-                    }
+                    Some(idx) if inputs => self.study_caption(idx).to_owned(),
                     _ => String::new(),
                 };
-                if self.config.show_indicator_inputs
+                if inputs
                     && indicator.is_volume()
                     && indicator.plot_style(2).visible
                     && config.inputs.is_empty()
