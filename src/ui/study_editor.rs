@@ -169,7 +169,7 @@ pub struct StudyEditor {
     completer: Option<Completer>,
     /// The titles and texts the Examples menu opens.
     examples: Vec<(String, String)>,
-    /// Notes drawn after one-based lines, until the text changes.
+    /// Notes drawn after the rows containing their character offsets, until the text changes.
     notes: Vec<(usize, String)>,
     /// The text and visuals the highlighter last ran for, with its ranges clamped and sorted.
     colours: Option<(String, Visuals, Colours)>,
@@ -307,9 +307,30 @@ impl StudyEditor {
     }
 
     /// Short notes drawn after the text of one-based lines, such as a profiler's calls and time,
-    /// until the text changes or another document opens.
+    /// until the text changes or another document opens. Lines end at line feeds; notes for the
+    /// same line are drawn in order.
     pub fn set_line_notes(&mut self, notes: Vec<(usize, String)>) {
-        self.notes = notes;
+        let ends: Vec<_> = self
+            .text
+            .match_indices('\n')
+            .map(|(at, _)| at)
+            .chain([self.text.len()])
+            .collect();
+        let notes = notes
+            .into_iter()
+            .filter_map(|(line, note)| Some((*ends.get(line.checked_sub(1)?)?, note)))
+            .collect();
+        self.set_source_notes(notes);
+    }
+
+    /// Short notes drawn after the displayed rows containing byte offsets in the document,
+    /// until the text changes or another document opens. Offsets are clamped to the text and its
+    /// character boundaries; notes on the same row are drawn in order.
+    pub fn set_source_notes(&mut self, notes: Vec<(usize, String)>) {
+        self.notes = notes
+            .into_iter()
+            .map(|(byte, note)| (self.char_range(&(byte..byte)).start, note))
+            .collect();
     }
 
     /// The span as character offsets, clamped to the text.
@@ -659,23 +680,30 @@ impl StudyEditor {
         }
     }
 
-    /// Paints each line note after the text of the row that ends its line.
+    /// Paints each note after the text of the row containing its source position.
     fn paint_notes(&self, ui: &Ui, output: &TextEditOutput, color: Color32) {
         if self.notes.is_empty() {
             return;
         }
         let font = TextStyle::Monospace.resolve(ui.style());
         let space = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' '));
-        let rows = &output.galley.rows;
-        let ends = (rows.iter().enumerate())
-            .filter(|(at, row)| row.ends_with_newline || at + 1 == rows.len());
-        for (line, (_, row)) in (1..).zip(ends) {
-            if let Some((_, note)) = self.notes.iter().find(|(at, _)| *at == line) {
-                let end = row.rect().right_top() + output.galley_pos.to_vec2();
-                let at = end + egui::vec2(space, 0.0);
-                ui.painter()
-                    .text(at, Align2::LEFT_TOP, note, font.clone(), color);
-            }
+        let mut ends: Vec<_> = output
+            .galley
+            .rows
+            .iter()
+            .map(|row| {
+                row.rect().right_top() + output.galley_pos.to_vec2() + egui::vec2(space, 0.0)
+            })
+            .collect();
+        for (cursor, note) in &self.notes {
+            let row = output.galley.layout_from_cursor(CCursor::new(*cursor)).row;
+            let Some(at) = ends.get_mut(row) else {
+                continue;
+            };
+            let rect = ui
+                .painter()
+                .text(*at, Align2::LEFT_TOP, note, font.clone(), color);
+            at.x = rect.right() + space;
         }
     }
 

@@ -14,7 +14,7 @@ use egui_charts::ui::study_editor::{
     Completion, Diagnostic, Severity, StudyEditor, StudyEditorAction,
 };
 use egui_charts::widget::SeriesId;
-use egui_charts_scripting::{Profile, Reference, Script, TokenClass};
+use egui_charts_scripting::{Profile, Reference, Script, TokenClass, line_range};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -551,14 +551,16 @@ impl DemoApp {
             && let Some(profile) = script.profile()
             && editor.noted.as_ref() != Some(&profile)
         {
+            let source = editor.editor.text();
             let lines = profile.lines().iter();
             let notes = lines
-                .map(|&(line, calls, time)| {
+                .filter_map(|&(line, calls, time)| {
+                    let start = line_range(source, line)?.start;
                     let ms = time.as_secs_f64() * 1e3;
-                    (line, format!("{calls} calls, {ms:.1} ms"))
+                    Some((start, format!("{calls} calls, {ms:.1} ms")))
                 })
                 .collect();
-            editor.editor.set_line_notes(notes);
+            editor.editor.set_source_notes(notes);
             editor.noted = Some(profile);
         }
     }
@@ -1337,15 +1339,51 @@ mod tests {
 
         // Profiled, each line shows the calls and time of its runtime operations.
         click(&mut app, &ctx, "Profile lines");
-        let average = "let a = sma(close, 5);\nplot(\"x\", a);";
-        app.sample_study.editor.open_document("Profiled", average);
-        click(&mut app, &ctx, "Apply");
-        calculated(&mut app, &ctx);
-        let notes = render(&mut app, &ctx, Vec::new())
-            .into_iter()
-            .filter(|(text, _)| text.starts_with("40 calls, "))
-            .count();
-        assert_eq!(notes, 2);
+        let wrapped = format!(
+            "let a = sma(close, 5); // {}\rplot(\"x\", a);",
+            "c".repeat(400)
+        );
+        for (case, average) in [
+            "let a = sma(close, 5);\nplot(\"x\", a);",
+            "input n = length(\"N\", 1, 1, 9 // c\r);\nlet a = sma(close, 5);\nplot(\"x\", a);",
+            "let a = sma(close, 5); // c\rplot(\"x\", a);",
+            wrapped.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = format!("Profiled {case}");
+            app.sample_study.editor.open_document(&title, average);
+            click(&mut app, &ctx, "Apply");
+            calculated(&mut app, &ctx);
+            assert_eq!(app.sample_study.applied.as_ref().unwrap().name(), title);
+            let shapes = frame(&mut app, &ctx, Vec::new());
+            let notes: Vec<_> = shapes
+                .iter()
+                .filter(|text| text.galley.text().starts_with("40 calls, "))
+                .collect();
+            assert_eq!(notes.len(), 2, "{average:?}");
+            let source = shapes
+                .iter()
+                .find(|text| text.galley.text() == average)
+                .expect("the profiled source is drawn");
+            if average == wrapped {
+                assert!(source.galley.rows.len() > 1);
+            }
+            for (note, call) in notes.iter().zip(["sma", "plot"]) {
+                let byte = average.find(call).unwrap();
+                let cursor = egui::text::CCursor::new(average[..byte].chars().count());
+                let row = source.galley.layout_from_cursor(cursor).row;
+                let row = source.galley.rows[row]
+                    .rect()
+                    .translate(source.pos.to_vec2());
+                assert!(row.y_range().contains(note.pos.y), "{call}: {average:?}");
+                assert!(note.pos.x > row.right(), "{call}: {average:?}");
+            }
+            if notes[0].pos.y == notes[1].pos.y {
+                assert!(notes[0].pos.x + notes[0].galley.size().x < notes[1].pos.x);
+            }
+        }
     }
 
     #[test]

@@ -187,8 +187,8 @@ impl ScriptError {
 /// `None` for line 0 and for a line past the text. Lines end as the engine counts them: at a line
 /// feed, and at a carriage return that ends a `//` comment; the carriage return of a carriage
 /// return and line feed belongs to the break, and any other carriage return is a character of its
-/// line.
-pub(crate) fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
+/// line. This maps [`Profile::lines`] to source positions with the same rule as [`ScriptError::span`].
+pub fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
     let feeds = text.match_indices('\n').map(|(at, _)| at);
     let mut breaks: Vec<usize> = feeds.chain(rhai::syntax::comment_line_ends(text)).collect();
     breaks.sort_unstable();
