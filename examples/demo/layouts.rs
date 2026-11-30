@@ -1213,7 +1213,8 @@ mod tests {
     /// the saved choice.
     #[test]
     fn study_inputs_switch_reaches_the_demo_status_line_and_undoes() {
-        use super::super::tests::{ui_click, ui_frame};
+        use super::super::tests::control;
+        use egui::accesskit::{Action, ActionRequest, TreeId};
         let ctx = egui::Context::default();
         let mut app = DemoApp::new_at(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
@@ -1224,7 +1225,30 @@ mod tests {
         let id = app
             .chart
             .add_indicator(Box::new(egui_charts::studies::SMA::new(7)));
-        let size = egui::vec2(1440.0, 900.0);
+        // One frame of the dialogs with `events`, returning its AccessKit nodes.
+        let draw = |app: &mut DemoApp, events: Vec<egui::Event>| {
+            ctx.enable_accesskit();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_dialogs(ui.ctx()),
+            );
+            let nodes = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .clone();
+            output.drop_without_applying_deltas();
+            nodes
+        };
         // The study's inputs and values switches as saved.
         let saved = |app: &DemoApp| {
             let (_, study) = app.chart.indicators().find(|(at, _)| *at == id).unwrap();
@@ -1237,17 +1261,20 @@ mod tests {
         for shown in [false, true] {
             app.open_indicator_settings(id);
             for _ in 0..3 {
-                ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()));
+                draw(&mut app, vec![]);
             }
             for label in ["Style", "Show inputs in status line", "Apply"] {
-                let texts = ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()));
-                let (_, rect) = texts
-                    .iter()
-                    .find(|(text, _)| text == label)
-                    .unwrap_or_else(|| panic!("missing {label}"));
-                // Inside the control whichever way the text is aligned.
-                let point = rect.left_center() - egui::vec2(2.0, 0.0);
-                ui_click(&ctx, size, point, |ui| app.show_dialogs(ui.ctx()));
+                let nodes = draw(&mut app, vec![]);
+                let target_node = control(&nodes, label).0;
+                draw(
+                    &mut app,
+                    vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    })],
+                );
             }
             assert!(!app.indicator_settings.is_open());
             assert_eq!(saved(&app), [shown, true].map(serde_json::Value::from));
