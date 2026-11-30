@@ -20,6 +20,8 @@ pub(super) struct TargetState {
     conversion: Option<String>,
     values: Option<PriceTargets>,
     error: Option<FeedError>,
+    /// The current request was answered without analyst targets.
+    unavailable: bool,
 }
 
 impl Chart {
@@ -29,6 +31,7 @@ impl Chart {
     /// They are drawn as dotted lines from the close on their publication date, in the colours of
     /// [`ChartConfig::price_target_positive_color`](crate::config::ChartConfig::price_target_positive_color)
     /// and [`price_target_negative_color`](crate::config::ChartConfig::price_target_negative_color).
+    /// Their shared publication-close marker shows the analyst count and dates on hover.
     ///
     /// With the `studies` feature, the targets are the Analyst price forecast study's, which the
     /// study catalogue offers: showing them adds that study unless the chart holds one, and
@@ -90,7 +93,8 @@ impl Chart {
         self.targets = TargetState::default();
     }
 
-    /// Take a request or validation error. Unsupported feeds silently leave the chart unchanged.
+    /// Take a request or validation error. Unsupported feeds return no error; while targets
+    /// are shown, unsupported or missing-symbol answers display a no-targets notice.
     pub fn take_price_targets_error(&mut self) -> Option<FeedError> {
         self.targets.error.take()
     }
@@ -122,6 +126,8 @@ impl Chart {
             }
         }
         for (_, answer) in self.targets.inbox.drain().answers {
+            self.targets.values = None;
+            self.targets.unavailable = false;
             match *answer
                 .downcast::<Result<PriceTargets, FeedError>>()
                 .expect("price targets")
@@ -135,8 +141,13 @@ impl Chart {
                         "Invalid analyst price targets".into(),
                     ))
                 }
-                Err(FeedError::NotSupported) => {}
-                Err(error) => self.targets.error = Some(error),
+                Err(error) => {
+                    self.targets.unavailable = matches!(
+                        error,
+                        FeedError::NotSupported | FeedError::SymbolNotFound(_)
+                    );
+                    self.targets.error = (error != FeedError::NotSupported).then_some(error);
+                }
             }
         }
     }
@@ -302,6 +313,35 @@ impl Chart {
         }
     }
 
+    /// Paints the feed's no-targets notice, including before any bars load.
+    pub(super) fn paint_targets_notice(&self, ui: &egui::Ui, rect: egui::Rect, top: f32) {
+        if !self.targets.unavailable
+            || !self.show_price_targets
+            || !self.main_series_visible
+            || self.chart_type.is_time_independent()
+            || !rect.is_finite()
+            || !rect.is_positive()
+            || self.target_sides().is_none()
+        {
+            return;
+        }
+        let theme = ui.active_theme();
+        let painter = ui.painter().with_clip_rect(rect);
+        let galley = painter.layout(
+            l10n::text(ui.ctx(), "No analyst price targets for this symbol"),
+            FontId::proportional(12.0),
+            theme.ui.text_secondary,
+            (rect.width() - 8.0).max(1.0),
+        );
+        let pos = Pos2::new(rect.left() + 4.0, top.max(rect.top()));
+        painter.rect_filled(
+            egui::Rect::from_min_size(pos, galley.size()).expand(2.0),
+            2.0,
+            theme.chart.bg,
+        );
+        painter.galley(pos, galley, theme.ui.text_secondary);
+    }
+
     pub(super) fn paint_targets(
         &self,
         ui: &egui::Ui,
@@ -309,6 +349,7 @@ impl Chart {
         label_top: f32,
         line_slot: egui::layers::ShapeIdx,
     ) {
+        self.paint_targets_notice(ui, coords.rect, label_top);
         let (Some(targets), Some(sides)) = (self.visible_targets(), self.target_sides()) else {
             return;
         };
@@ -389,6 +430,7 @@ impl Chart {
             }
         }
         let formatter = self.series_label_formatter(super::SeriesId::MAIN, PriceScaleMode::Normal);
+        let mut projection_drawn = false;
         for (position, (name, price)) in levels.into_iter().enumerate() {
             let end = Pos2::new(end_x, coords.price.price_to_y(price));
             if !end.is_finite()
@@ -397,6 +439,7 @@ impl Chart {
             {
                 continue;
             }
+            projection_drawn = true;
             let color = if price > reference.close {
                 up_line
             } else if price < reference.close {
@@ -471,6 +514,23 @@ impl Chart {
                     ("0", format!("{}", targets.analysts)),
                     ("1", format!("{}", targets.published)),
                     ("2", format!("{}", targets.horizon)),
+                ],
+            ));
+        }
+        if projection_drawn && coords.rect.contains(origin) {
+            painter.circle_filled(origin, 3.0, theme.ui.text_secondary);
+            ui.interact(
+                egui::Rect::from_center_size(origin, Vec2::splat(12.0)).intersect(coords.rect),
+                ui.scope_id().with("price_target_origin"),
+                Sense::hover(),
+            )
+            .on_hover_text(l10n::format_text(
+                ui.ctx(),
+                "{0} analysts\nPublished: {1}\nHorizon: {2}",
+                &[
+                    ("0", targets.analysts.to_string()),
+                    ("1", targets.published.to_string()),
+                    ("2", targets.horizon.to_string()),
                 ],
             ));
         }
@@ -722,41 +782,133 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        for (time, theme, fill) in [
+        let origin = |chart: &Chart| {
+            let mapping = chart.get_chart_mapping();
+            Pos2::new(mapping.idx_to_x(79), mapping.price.price_to_y(130.0))
+        };
+        let markers = |shapes: &[egui::Shape], at: Pos2| {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Circle(circle)
+                        if circle.radius == 3.0 && circle.center.distance(at) < 0.5 =>
+                    {
+                        Some(circle.fill)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut time = 0.0;
+        for (theme, fill) in [
             (
-                0.1,
+                Theme::light(),
+                Color32::from_rgba_premultiplied(48, 11, 14, 51),
+            ),
+            (
                 Theme::dark(),
                 Color32::from_rgba_premultiplied(48, 11, 14, 51),
             ),
             (
-                0.2,
                 Theme::high_contrast(),
                 Color32::from_rgba_premultiplied(51, 19, 19, 51),
             ),
         ] {
             chart.set_theme(&ctx, &theme);
-            chart.set_visible_logical_range(crate::model::LogicalRange::new(0.0, horizon + 200.0));
-            let shapes = test_frames::shapes(&ctx, &mut chart, time, vec![]);
-            let x = chart.index_to_x(79.0).unwrap();
-            for text in [
-                "High 120.00 (+20.00%)",
-                "Average 110.00 (+10.00%)",
-                "Low 80.00 (-20.00%)",
-            ] {
-                assert_eq!(label(&shapes, text), theme.chart.candle_down, "{text}");
+            for inverted in [false, true] {
+                chart.price_scale_mut().options_mut().invert_scale = inverted;
+                chart.set_visible_logical_range(crate::model::LogicalRange::new(
+                    0.0,
+                    horizon + 200.0,
+                ));
+                time += 0.005;
+                let shapes =
+                    test_frames::shapes(&ctx, &mut chart, time, vec![egui::Event::PointerGone]);
+                let at = origin(&chart);
+                assert_eq!(
+                    markers(&shapes, at),
+                    [theme.ui.text_secondary],
+                    "one publication marker"
+                );
+                for text in [
+                    "High 120.00 (+20.00%)",
+                    "Average 110.00 (+10.00%)",
+                    "Low 80.00 (-20.00%)",
+                ] {
+                    assert_eq!(label(&shapes, text), theme.chart.candle_down, "{text}");
+                }
+                let dots = dashes(&shapes, theme.chart.candle_down);
+                assert_eq!(
+                    dots.iter().filter(|p| (p[0].x - at.x).abs() < 0.5).count(),
+                    3
+                );
+                assert!(
+                    dots.iter()
+                        .all(|p| p[0].x >= at.x - 0.5 && p[0].distance(p[1]) <= 2.001)
+                );
+                assert_eq!(fills(&shapes, at.x), [fill]);
+                let mut hovered = Vec::new();
+                for _ in 0..3 {
+                    time += 0.005;
+                    hovered = test_frames::shapes(
+                        &ctx,
+                        &mut chart,
+                        time,
+                        vec![egui::Event::PointerMoved(at)],
+                    );
+                }
+                assert!(
+                    hovered
+                        .iter()
+                        .any(|shape| matches!(shape, egui::Shape::Text(text)
+                    if text.galley.text().contains("12 analysts")
+                        && text.galley.text().contains("Published: 2024-02-01")
+                        && text.galley.text().contains("Horizon: 2025-01-31"))),
+                    "publication hover details"
+                );
             }
-            let dots = dashes(&shapes, theme.chart.candle_down);
-            assert_eq!(dots.iter().filter(|p| (p[0].x - x).abs() < 0.5).count(), 3);
-            assert!(
-                dots.iter()
-                    .all(|p| p[0].x >= x - 0.5 && p[0].distance(p[1]) <= 2.001)
-            );
-            assert_eq!(fills(&shapes, x), [fill]);
+        }
+        chart.price_scale_mut().options_mut().invert_scale = false;
+        chart.set_visible_logical_range(crate::model::LogicalRange::new(60.0, 130.0));
+        let shapes = test_frames::shapes(&ctx, &mut chart, 0.2, vec![egui::Event::PointerGone]);
+        assert_eq!(
+            markers(&shapes, origin(&chart)),
+            [Theme::high_contrast().ui.text_secondary],
+            "offscreen horizon"
+        );
+        chart.set_visible_logical_range(crate::model::LogicalRange::new(90.0, horizon + 200.0));
+        let shapes = test_frames::shapes(&ctx, &mut chart, 0.25, vec![egui::Event::PointerGone]);
+        assert!(!chart.get_chart_mapping().rect.contains(origin(&chart)));
+        assert!(markers(&shapes, origin(&chart)).is_empty());
+        #[cfg(feature = "studies")]
+        {
+            let id = forecast(&chart)[0];
+            for (positive, negative) in [(false, false), (true, false)] {
+                let study = chart.indicator_mut(id).unwrap();
+                let mut settings = study.settings();
+                settings.plots[0].visible = positive;
+                settings.plots[1].visible = negative;
+                study.apply_settings(&[], settings).unwrap();
+                chart.set_visible_logical_range(crate::model::LogicalRange::new(
+                    0.0,
+                    horizon + 200.0,
+                ));
+                let shapes = test_frames::shapes(&ctx, &mut chart, 0.26, vec![]);
+                assert!(
+                    markers(&shapes, origin(&chart)).is_empty(),
+                    "no eligible projection"
+                );
+            }
         }
         let theme = Theme::dark();
         chart.set_theme(&ctx, &theme);
         chart.set_price_targets_visible(false);
-        let shapes = test_frames::shapes(&ctx, &mut chart, 0.3, vec![]);
+        let shapes = test_frames::shapes(&ctx, &mut chart, 0.3, vec![egui::Event::PointerGone]);
+        assert!(markers(&shapes, origin(&chart)).is_empty());
         assert!(dashes(&shapes, theme.chart.candle_down).is_empty());
         assert!(fills(&shapes, chart.index_to_x(79.0).unwrap()).is_empty());
         chart.set_price_targets_visible(true);
@@ -846,6 +998,7 @@ mod tests {
                     horizon + 200.0,
                 ));
                 let shapes = test_frames::shapes(&ctx, &mut chart, time + 0.1, vec![]);
+                assert_eq!(markers(&shapes, origin(&chart)), [theme.ui.text_secondary]);
                 assert_eq!(label(&shapes, "High 150"), color);
                 assert_eq!(fills(&shapes, chart.index_to_x(79.0).unwrap())[0], fill);
             }
@@ -867,6 +1020,32 @@ mod tests {
             fills(&shapes, chart.index_to_x(79.0).unwrap()),
             [Color32::from_rgba_premultiplied(51, 51, 0, 51)]
         );
+        // Equal levels share one origin while retaining all three labels.
+        chart.reload_price_targets();
+        chart.pump_targets(&ctx);
+        feed.0
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+            .send(Ok(PriceTargets {
+                high: 130.0,
+                average: 130.0,
+                low: 130.0,
+                ..targets()
+            }));
+        let shapes = test_frames::shapes(&ctx, &mut chart, 1.0, vec![]);
+        assert_eq!(
+            markers(&shapes, origin(&chart)),
+            [Theme::high_contrast().ui.text_secondary]
+        );
+        for name in ["High 130", "Average 130", "Low 130"] {
+            assert_eq!(
+                label(&shapes, name),
+                Theme::high_contrast().ui.text_secondary
+            );
+        }
     }
 
     /// The catalogue's Analyst price forecast study draws the targets, its legend row hides and
@@ -1365,6 +1544,273 @@ mod tests {
         ] {
             assert_eq!(percent_change(close, target), expected);
         }
+    }
+
+    /// Absent coverage is a persistent status of the current source, independent of host errors.
+    #[test]
+    fn no_target_answers_show_a_notice_until_the_source_changes() {
+        use crate::model::{ChartType, LogicalRange, Timeframe};
+        use crate::theme::Theme;
+
+        const NOTICE: &str = "No analyst price targets for this symbol";
+        let has_notice = |shapes: &[egui::Shape]| {
+            shapes.iter().any(
+                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == NOTICE),
+            )
+        };
+        let mut missing = Vec::new();
+        for theme in [Theme::light(), Theme::dark()] {
+            for empty in [false, true] {
+                for error in [
+                    FeedError::NotSupported,
+                    FeedError::SymbolNotFound("A".into()),
+                ] {
+                    let ctx = egui::Context::default();
+                    let feed = Arc::new(Feed::default());
+                    let mut chart = crate::widget::ChartBuilder::new()
+                        .with_feed(feed.clone())
+                        .with_symbol("A")
+                        .build();
+                    let bars = test_frames::chart(&[95.0], &[100.0])
+                        .state
+                        .data()
+                        .bars
+                        .clone();
+                    if !empty {
+                        chart.set_data(SeriesId::MAIN, bars.clone());
+                    }
+                    chart.set_theme(&ctx, &theme);
+                    chart.set_size(Some(Vec2::new(210.0, 600.0)));
+                    chart.set_timeframe(Timeframe::Day1);
+                    chart.set_feed_paused(true);
+                    chart.set_price_targets_visible(true);
+                    let mut time = 0.0;
+                    let mut draw = |chart: &mut Chart| {
+                        time += 0.1;
+                        test_frames::shapes(&ctx, chart, time, vec![])
+                    };
+                    assert!(!has_notice(&draw(&mut chart)), "pending request");
+                    feed.0
+                        .lock()
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                        .1
+                        .send(Err(error.clone()));
+                    let (painted, _) = test_frames::run(&ctx, &mut chart, 0.15, vec![]);
+                    let notice = painted.iter().find_map(|(clip, shape)| match shape {
+                        egui::Shape::Text(text) if text.galley.text() == NOTICE => {
+                            Some((clip, text))
+                        }
+                        _ => None,
+                    });
+                    // Collect every absent-coverage row so a failure identifies both answer kinds
+                    // and both rendering paths, rather than stopping at the first missing notice.
+                    let Some((clip, notice)) = notice else {
+                        missing.push((theme.chart.bg, empty, error));
+                        continue;
+                    };
+                    let rect = chart.get_chart_mapping().rect;
+                    assert!(rect.contains_rect(*clip));
+                    assert!(clip.contains_rect(egui::Rect::from_min_size(
+                        notice.pos,
+                        notice.galley.size()
+                    )));
+                    assert!(!painted.iter().any(|(_, shape)| matches!(shape, egui::Shape::Text(text)
+                        if ["High ", "Average ", "Low "].iter().any(|name| text.galley.text().starts_with(name)))));
+                    assert_eq!(chart.price_targets(), None);
+                    let expected = (error != FeedError::NotSupported).then_some(error.clone());
+                    assert_eq!(chart.take_price_targets_error(), expected);
+                    assert!(
+                        has_notice(&draw(&mut chart)),
+                        "consuming errors retains the status"
+                    );
+                    chart.set_price_targets_visible(false);
+                    assert!(!has_notice(&draw(&mut chart)));
+                    chart.set_price_targets_visible(true);
+                    assert!(has_notice(&draw(&mut chart)));
+                    assert!(
+                        feed.0.lock().unwrap().is_empty(),
+                        "hide/show retains the answer"
+                    );
+                    #[cfg(feature = "studies")]
+                    {
+                        let id = forecast(&chart)[0];
+                        chart.set_indicator_visible(id, false);
+                        assert!(!has_notice(&draw(&mut chart)));
+                        chart.set_indicator_visible(id, true);
+                        assert!(has_notice(&draw(&mut chart)));
+                        let study = chart.indicator_mut(id).unwrap();
+                        let mut settings = study.settings();
+                        settings
+                            .plots
+                            .iter_mut()
+                            .for_each(|plot| plot.visible = false);
+                        study.apply_settings(&[], settings).unwrap();
+                        assert!(
+                            has_notice(&draw(&mut chart)),
+                            "hidden outputs retain the status"
+                        );
+                        let pane = chart.add_pane();
+                        assert!(chart.move_series_to_pane(id, pane));
+                        assert!(!has_notice(&draw(&mut chart)));
+                        assert!(chart.move_series_to_pane(id, crate::widget::PaneId::MAIN));
+                        assert!(has_notice(&draw(&mut chart)));
+                        let study = chart.indicator_mut(id).unwrap();
+                        let mut settings = study.settings();
+                        settings
+                            .plots
+                            .iter_mut()
+                            .for_each(|plot| plot.visible = true);
+                        study.apply_settings(&[], settings).unwrap();
+                    }
+                    chart.set_main_series_visible(false);
+                    assert!(!has_notice(&draw(&mut chart)));
+                    chart.set_main_series_visible(true);
+                    chart.set_chart_type(ChartType::Renko);
+                    assert!(!has_notice(&draw(&mut chart)));
+                    chart.set_chart_type(ChartType::Candles);
+                    assert!(has_notice(&draw(&mut chart)));
+                    chart.reload_price_targets();
+                    assert!(
+                        !has_notice(&draw(&mut chart)),
+                        "reload clears the status while pending"
+                    );
+                    let (_, stale) = feed.0.lock().unwrap().pop().unwrap();
+                    chart.set_symbol("B");
+                    stale.send(Err(error));
+                    assert!(
+                        !has_notice(&draw(&mut chart)),
+                        "stale A error cannot affect B"
+                    );
+                    let (symbol, reply) = feed.0.lock().unwrap().pop().unwrap();
+                    assert_eq!(symbol, "B");
+                    chart.set_data(SeriesId::MAIN, bars);
+                    reply.send(Ok(targets()));
+                    draw(&mut chart);
+                    let horizon = chart
+                        .time_to_index(targets().horizon.and_hms_opt(0, 0, 0).unwrap().and_utc())
+                        .unwrap();
+                    chart.set_visible_logical_range(LogicalRange::new(0.0, horizon as f32 + 200.0));
+                    let shapes = draw(&mut chart);
+                    assert!(!has_notice(&shapes));
+                    for label in [
+                        "High 120.00 (+20.00%)",
+                        "Average 110.00 (+10.00%)",
+                        "Low 80.00 (-20.00%)",
+                    ] {
+                        assert!(
+                            shapes
+                                .iter()
+                                .any(|shape| matches!(shape, egui::Shape::Text(text)
+                            if text.galley.text() == label)),
+                            "{label}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "missing notices (background, empty, answer): {missing:?}"
+        );
+
+        let ctx = egui::Context::default();
+        let feed = Arc::new(Feed::default());
+        let mut chart = crate::widget::ChartBuilder::new()
+            .with_feed(feed.clone())
+            .with_symbol("A")
+            .build();
+        chart.set_feed_paused(true);
+        chart.set_price_targets_visible(true);
+        let invalid = FeedError::InvalidData("Invalid analyst price targets".into());
+        for (i, answer) in [
+            Err(FeedError::Network("offline".into())),
+            Err(FeedError::RateLimited { retry_after: None }),
+            Err(FeedError::Unanswered),
+            Err(FeedError::Other("service failure".into())),
+            Err(FeedError::InvalidData("bad payload".into())),
+            Ok(PriceTargets {
+                high: f64::NAN,
+                ..targets()
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            chart.reload_price_targets();
+            chart.pump_targets(&ctx);
+            let expected = answer
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or_else(|| invalid.clone());
+            feed.0.lock().unwrap().pop().unwrap().1.send(answer);
+            assert!(!has_notice(&test_frames::shapes(
+                &ctx,
+                &mut chart,
+                i as f64,
+                vec![]
+            )));
+            assert_eq!(chart.take_price_targets_error(), Some(expected));
+            assert!(!has_notice(&test_frames::shapes(
+                &ctx,
+                &mut chart,
+                i as f64 + 0.1,
+                vec![]
+            )));
+        }
+        chart.reload_price_targets();
+        chart.pump_targets(&ctx);
+        feed.0
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+            .send(Err(FeedError::NotSupported));
+        assert!(has_notice(&test_frames::shapes(
+            &ctx,
+            &mut chart,
+            6.0,
+            vec![]
+        )));
+        chart.set_conversion(Some("USD".into()));
+        assert!(!has_notice(&test_frames::shapes(
+            &ctx,
+            &mut chart,
+            6.05,
+            vec![]
+        )));
+        let (asked, reply) = feed.0.lock().unwrap().pop().unwrap();
+        assert_eq!(asked, "A in USD");
+        reply.send(Err(FeedError::NotSupported));
+        assert!(has_notice(&test_frames::shapes(
+            &ctx,
+            &mut chart,
+            6.06,
+            vec![]
+        )));
+        chart.reload_price_targets();
+        chart.pump_targets(&ctx);
+        let (_, stale) = feed.0.lock().unwrap().pop().unwrap();
+        chart.set_conversion(Some("EUR".into()));
+        stale.send(Err(FeedError::SymbolNotFound("A".into())));
+        assert!(!has_notice(&test_frames::shapes(
+            &ctx,
+            &mut chart,
+            6.1,
+            vec![]
+        )));
+        let (asked, reply) = feed.0.lock().unwrap().pop().unwrap();
+        assert_eq!(asked, "A in EUR");
+        reply.send(Err(FeedError::NotSupported));
+        assert!(has_notice(&test_frames::shapes(
+            &ctx,
+            &mut chart,
+            6.2,
+            vec![]
+        )));
     }
 
     /// A market replay draws only the targets its driver answers, which are none, and leaving
