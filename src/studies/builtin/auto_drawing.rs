@@ -995,8 +995,16 @@ mod tests {
             let visible = drawing_visible && plot_visible;
             assert_eq!(painted, visible);
             assert_eq!(
-                hit_test_indicator(midpoint, &study, 0, 0..10, &coords, |p| price.price_to_y(p))
-                    .is_some(),
+                hit_test_indicator(
+                    midpoint,
+                    &study,
+                    0,
+                    0..10,
+                    &coords,
+                    |p| price.price_to_y(p),
+                    crate::chart::rendering::PlotLayer::Foreground,
+                )
+                .is_some(),
                 visible
             );
             assert_eq!(

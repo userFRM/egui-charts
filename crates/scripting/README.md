@@ -379,8 +379,11 @@ account: 0, `na`, `na` and false.
 
 ## Alerts
 
-`alert(message, condition)` declares an alert condition of the study a script builds, named
-`message`, which the chart's alert dialog offers as a condition of the study, beside its plots:
+`alert(name, condition)` declares an alert condition of the study a script builds, named `name`,
+which the chart's alert dialog offers as a condition of the study, beside its plots.
+`alert(name, condition, message)` also gives the condition the message an alert on it starts
+with: choosing the condition in the alert dialog fills it in, and its placeholders, such as
+`{{ticker}}` and `{{close}}`, are filled in when the alert fires.
 
 ```rust
 use egui_charts::model::Bar;
@@ -388,7 +391,7 @@ use egui_charts::studies::{Calculation, Indicator, IndicatorFactory};
 use egui_charts_scripting::Script;
 
 let source = r#"
-    alert("Close above open", close > open);
+    alert("Close above open", close > open, "{{ticker}} closed above its open at {{close}}");
     plot("Close", close);
 "#;
 let script = Script::compile("Rising bars", source, &IndicatorFactory::new())?;
@@ -406,6 +409,10 @@ while matches!(study.calculation(), Some(Calculation::Running(_))) {
     study.update(&bars, bars.len());
 }
 assert_eq!(study.alert_conditions(), ["Close above open"]);
+assert_eq!(
+    study.alert_condition_message(0).as_deref(),
+    Some("{{ticker}} closed above its open at {{close}}")
+);
 // Open 1, close 2; open 2, close 1; open and close 1.
 assert_eq!(study.alert_condition(0, 0), Some(true));
 assert_eq!(study.alert_condition(0, 1), Some(false));
@@ -413,27 +420,32 @@ assert_eq!(study.alert_condition(0, 2), Some(false));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The message is read when the script compiles, so it is a string in double quotes written in the
-call, without escapes and not empty; anything else, such as a variable or a string in single
-quotes, is refused at its line and column. A script declares at most 32 messages, and `condition`
-is true or false: a number, a series or `na` is a runtime error at the call.
+The name and the message are read when the script compiles. The name is a string in double quotes
+written in the call, without escapes and not empty. The message is such a string or a raw string
+such as `#"{"close": {{close}}}"#`, which keeps quotes and line breaks as written; it is not empty
+and has at most 4000 characters, and it is shown as written, not translated. Anything else, such
+as a variable or a string in single quotes, is refused at its line and column. A script declares
+at most 32 names, and `condition` is true or false: a number, a series or `na` is a runtime error
+at the call.
 
-Calls with the same message are one condition, which holds on a bar when the last of them to run on
+Calls with the same name are one condition, which holds on a bar when the last of them to run on
 the bar gives true; on a bar where none runs, such as inside an `if` not taken, the condition is
 undecided and an alert counts it as not holding. A comparison with a missing value is false, so
 during a helper's first bars `close > sma(close, 20)` is false. Conditions are numbered by the
-first appearance of their message in the script, and a saved alert knows its condition by that
-number: add new alerts after the existing ones. On the forming bar a condition follows each update,
-so an alert set to fire once per bar may fire while the bar forms; choose "Once per bar close" to
-read closed bars only.
+first appearance of their name in the script, and a saved alert knows its condition by that
+number: add new alerts after the existing ones. Calls of one name may each give its message or
+leave it out, but not give two different ones. Adding a message to a call changes no number. On
+the forming bar a condition follows each update, so an alert set to fire once per bar may fire
+while the bar forms; choose "Once per bar close" to read closed bars only.
 
 `alert` is a function, so the name stays free for a script's own variables, inputs and keys, and a
 script that defines its own function `alert` calls it and declares no condition. Alerts do not
 count as plots: a study script still needs one.
 
 In a strategy, each condition that holds on the bar a decision runs on raises a strategy alert with
-its message, through `StrategyContext::alert` with `StrategyAlertFrequency::OncePerBar`: a live
-run's `Backtest::new_alerts` returns it beside the run's fills, and an alert on the strategy whose
+its declared message, or its name when it declares none, through `StrategyContext::alert` with
+`StrategyAlertFrequency::OncePerBar`: a live run's `Backtest::new_alerts` returns it beside the run's
+fills, and an alert on the strategy whose
 events include alert calls, as they do by default, delivers it, also on a bar where the strategy
 places no order. Each message alerts at most once per bar, at the first decision that holds it, so
 with recalculation on every update a condition that holds while the bar forms alerts at that
@@ -549,13 +561,29 @@ as in the native EMA and MACD studies.
 
 ## Reference and completion
 
-`Reference` lists every name a script can use: the declarations with their limits, the input kinds,
-the series, the helpers and the studies of a registry that a script can call, each study with its
-inputs and outputs written as a call takes them. `to_markdown` gives it as one document to read in an
-editor, and `to_json` the same entries for other programs. `complete` gives
-the entries that complete the word before a byte of a script: names, the input kinds after
-`input NAME =`, registry names inside `study("`, and inside a study call the ids of its inputs and,
-after `output = "`, the titles of its outputs:
+`Reference` lists the declarations with their limits and named options, input kinds, price series,
+crate helpers, language keywords and callable registry studies with their inputs and outputs.
+`entries`, `to_markdown` and `to_json` describe the same document-independent names. Rhai standard
+functions can execute in scripts, but their engine-generated listing and completion remain pending.
+
+`complete` also reads declarations before the cursor: `LocalInput` for input names, `State` for
+persistent state, `Series` for declared series, `History` for bars, `Variable` for local variables,
+constants and function parameters, and `Function` for named functions. Variables follow block scope;
+a function body sees its parameters and locals rather than outer variables or custom declarations.
+A local variable is offered after its initializer ends. Matching locals are sorted by name before
+static entries, with one suggestion per name and the nearest binding taking precedence.
+
+The cursor is a byte offset, clamped to the text and moved back to a UTF-8 boundary. Completion
+ignores text after it, comments and ordinary strings. It offers `Keyword` entries in expressions,
+input kinds after `input NAME =`, study names inside `study("`, and the innermost study call's input
+ids and output titles after `output = "`. In a named argument slot, `Argument` entries offer `color`,
+`style` and `offset` for `plot`, `color` and `inverted` for `fill`, and `overlay`, `format` and `scale`
+for `display`, excluding options already assigned in that call. Suggestions insert only their name,
+without assignment punctuation. Member completion and type inference are not provided.
+
+Migration: JSON format 1 retains its keys and now includes `keyword` entries and nested `argument`
+items. Consumers that validate kind strings must accept these values. The local kinds above occur
+only in completion results; persisted scripts and study settings keep their existing behavior.
 
 ```rust
 use egui_charts::studies::IndicatorFactory;
@@ -569,6 +597,18 @@ let names: Vec<_> = reference
     .map(|entry| entry.name)
     .collect();
 assert_eq!(names, ["period"]);
+```
+
+```rust
+use egui_charts::studies::IndicatorFactory;
+use egui_charts_scripting::{EntryKind, Reference};
+
+let reference = Reference::new(&IndicatorFactory::new());
+let text = "let zz_local = close; plot(\"x\", zz_lo";
+let entries = reference.complete(text, text.len());
+assert_eq!(entries.len(), 1);
+assert_eq!(entries[0].name, "zz_local");
+assert_eq!(entries[0].kind, EntryKind::Variable);
 ```
 
 `cargo run --example scripting -- --reference`, from `crates/scripting`, prints the reference for
