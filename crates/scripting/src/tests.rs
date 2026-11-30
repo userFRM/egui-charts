@@ -743,6 +743,13 @@ fn scripts_are_refused_at_their_line_and_column() {
             54,
             "curry",
         ),
+        // A method, read on its own line after a comment that a lone carriage return ends.
+        (
+            "// c\rfn g() { 1 } let f = Fn(\"g\"); f = f.curry(f);\nplot(\"x\", 1.0);",
+            2,
+            37,
+            "reserved keyword 'curry' is disabled",
+        ),
         // The 65th choice, as the declaration walks its tokens again for each one.
         (
             choices.as_str(),
@@ -970,7 +977,7 @@ fn scripts_are_refused_at_their_line_and_column() {
 /// Rhai's values and the functions a map holds; and no text, comment or keyword before a `(` is
 /// a call.
 /// An error's span is the name or number at its line and column, counted in characters, or the
-/// single character there, clamped to the text.
+/// single character there, clamped to the text, with lines counted as the engine counts them.
 #[test]
 fn script_error_spans_cover_the_token_at_the_position() {
     let error = |line, column| ScriptError {
@@ -988,6 +995,18 @@ fn script_error_spans_cover_the_token_at_the_position() {
         ("let x = 1;", 0, 0, 0..0),
         ("a\nb", 3, 1, 3..3),
         ("let x = 1;", 1, 40, 10..10),
+        // A lone carriage return ends a comment and its line, here after a two-byte character.
+        ("// \u{e9}\rlet x = foo(1);", 2, 9, 14..17),
+        // A carriage return and line feed are one line break.
+        ("// c\r\nlet x = foo(1);", 2, 9, 14..17),
+        // In code a lone carriage return is a character of its line, and in a string too, where
+        // two slashes start no comment.
+        ("let a = 1;\rlet x = foo(1);", 1, 20, 19..22),
+        ("let s = \"// c\rd\"; foo", 1, 19, 18..21),
+        // A line ends before its carriage return and line feed, and before the carriage return
+        // that ends its comment.
+        ("let x = 1;\r\nfoo", 1, 40, 10..10),
+        ("// c\rfoo", 1, 40, 4..4),
     ] {
         assert_eq!(
             error(line, column).span(text),
@@ -995,9 +1014,31 @@ fn script_error_spans_cover_the_token_at_the_position() {
             "{text:?} {line}:{column}"
         );
     }
-    let text = "plot(\"x\", nope(close));";
-    let compiled = Script::compile("t", text, &IndicatorFactory::new()).unwrap_err();
-    assert_eq!(&text[compiled.span(text)], "nope", "{compiled}");
+    // Errors placed by the call check and by the engine, also after a comment that a lone
+    // carriage return ends, which ends its line, and after a lone carriage return in code, which
+    // does not.
+    for text in [
+        "plot(\"x\", nope(close));",
+        "// c\rplot(\"x\", nope(close));",
+        "// c\rplot(\"x\", nope);",
+        "let a = 1;\rplot(\"x\", nope);",
+    ] {
+        let compiled = Script::compile("t", text, &IndicatorFactory::new()).unwrap_err();
+        assert_eq!(&text[compiled.span(text)], "nope", "{text:?}: {compiled}");
+    }
+    // Runtime errors, whose message names the value read on the error's line, after a comment
+    // that a lone carriage return ends, also inside a declaration the bars run without.
+    for text in [
+        "let d = close - open; // c\rplot(\"x\", d[1]);",
+        "input n = length(\"N\", 1, 1, 9 // c\r);\nlet d = close - open; plot(\"x\", d[n]);",
+    ] {
+        let error = compile(text).check(&bars(30, 3)).unwrap_err();
+        assert!(
+            error.message.contains("series d = ..."),
+            "{text:?}: {error}"
+        );
+        assert_eq!(&text[error.span(text)], "[", "{text:?}: {error}");
+    }
 }
 
 #[test]
@@ -2427,12 +2468,12 @@ fn history_reads_reach_the_first_loaded_bar() {
 }
 
 /// The profile of a full recalculation counts each line's runtime operations, the helper call
-/// and the plot here, once a bar, and charges the arithmetic between them to the next one. An
-/// update of the last bar and a study of no bars keep it, and the next full recalculation counts
-/// afresh.
+/// and the plot here after a comment that a carriage return ends, once a bar, and charges the
+/// arithmetic between them to the next one. An update of the last bar and a study of no bars
+/// keep it, and the next full recalculation counts afresh.
 #[test]
 fn profile_counts_the_calls_on_each_line_of_a_full_recalculation() {
-    let source = "let a = sma(close, 5);\nlet b = 1.0 + 2.0;\nplot(\"x\", a);";
+    let source = "// c\rlet a = sma(close, 5);\r\nlet b = 1.0 + 2.0;\nplot(\"x\", a);";
     let mut fixture = bars(100, 10);
     let script = compile(source).with_profiling(true);
     let mut study = calculated(&script, &fixture);
@@ -2444,7 +2485,18 @@ fn profile_counts_the_calls_on_each_line_of_a_full_recalculation() {
             .map(|&(line, calls, _)| (line, calls))
             .collect()
     };
-    assert_eq!(calls(&profile), [(1, 100), (3, 100)]);
+    assert_eq!(calls(&profile), [(2, 100), (4, 100)]);
+    // The line of a profile row is the line an error there would point into.
+    let word = |line, column| {
+        let at = ScriptError {
+            message: String::new(),
+            line,
+            column,
+            bar: None,
+        };
+        &source[at.span(source)]
+    };
+    assert_eq!((word(2, 9), word(4, 1)), ("sma", "plot"));
     assert!(
         profile
             .lines()
@@ -2464,7 +2516,7 @@ fn profile_counts_the_calls_on_each_line_of_a_full_recalculation() {
     let profile = script
         .profile()
         .expect("a profile of the second recalculation");
-    assert_eq!(calls(&profile), [(1, 100), (3, 100)]);
+    assert_eq!(calls(&profile), [(2, 100), (4, 100)]);
 
     let unprofiled = compile(source);
     calculated(&unprofiled, &fixture);
