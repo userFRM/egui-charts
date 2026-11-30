@@ -1047,18 +1047,62 @@ fn equity_order_sizes_are_shown_and_typed_in_percent() {
     }
 }
 
-/// A factory set later keeps the selection, its inputs and the settings while it builds the
-/// strategy and accepts the inputs; otherwise it selects the strategy of that name, or its first,
+/// A factory set later keeps the selection, its input values, optimisation choices and the
+/// settings while it builds the strategy and accepts the inputs, and the form then lists the
+/// inputs that strategy declares; otherwise it selects the strategy of that name, or its first,
 /// at its defaults.
 #[test]
 fn a_new_factory_keeps_the_selection_it_still_offers() {
+    use crate::studies::InputKind;
+    use InputValue::{Length, Number};
+
     struct Host;
     impl Strategy for Host {
         fn on_bar(&mut self, _: &mut StrategyContext<'_>) {}
     }
+    /// Declares these inputs and takes any value they accept, a whole number also as a decimal.
+    struct Declared(Vec<StudyInput>);
+    impl Strategy for Declared {
+        fn on_bar(&mut self, _: &mut StrategyContext<'_>) {}
+
+        fn study_inputs(&self) -> Vec<StudyInput> {
+            self.0.clone()
+        }
+
+        fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), &'static str> {
+            let input = (self.0.iter_mut())
+                .find(|input| input.id == id)
+                .ok_or("refused")?;
+            let value = match (&input.kind, value) {
+                (InputKind::Number(..), Length(value)) => Number(value as f64),
+                (_, value) => value,
+            };
+            if !input.accepts(&value) {
+                return Err("refused");
+            }
+            input.value = value;
+            Ok(())
+        }
+    }
+    fn schema(inputs: &[StudyInput]) -> Vec<(&str, &str, InputValue, InputValue)> {
+        (inputs.iter())
+            .map(|input| {
+                let (id, label) = (input.id.as_str(), input.label.as_str());
+                (id, label, input.value.clone(), input.default.clone())
+            })
+            .collect()
+    }
+    fn axes(ranges: &[Range]) -> Vec<(&str, bool, [InputValue; 3])> {
+        (ranges.iter())
+            .map(|range| {
+                let choices = [range.from.clone(), range.to.clone(), range.step.clone()];
+                (range.input.label.as_str(), range.enabled, choices)
+            })
+            .collect()
+    }
     let mut tester = StrategyTester::new(StrategyFactory::new());
     tester.select_strategy("Consecutive Up/Down").unwrap();
-    tester.set_input("length", InputValue::Length(5)).unwrap();
+    tester.set_input("length", Length(5)).unwrap();
     let mut settings = tester.settings().clone();
     settings.initial_capital = 20_000.0;
     tester.set_settings(settings.clone()).unwrap();
@@ -1066,7 +1110,43 @@ fn a_new_factory_keeps_the_selection_it_still_offers() {
     hosted.register("Host", || Box::new(Host));
     tester.set_factory(hosted);
     assert_eq!(tester.strategy(), "Consecutive Up/Down");
-    assert_eq!(tester.inputs[0].value, InputValue::Length(5));
+    assert_eq!(tester.inputs[0].value, Length(5));
+    assert_eq!(tester.settings(), &settings);
+
+    // A revised strategy of that name, here Volatility Expansion Close, which also has a
+    // `length`, keeps its value and range choices under the new label, default and bounds.
+    let range = &mut tester.ranges[0];
+    (range.enabled, range.from, range.to, range.step) = (true, Length(2), Length(8), Length(2));
+    let built_in = StrategyFactory::new();
+    let mut revised = StrategyFactory::new();
+    revised.register("Host", || Box::new(Host));
+    revised.register("Consecutive Up/Down", move || {
+        built_in.create("Volatility Expansion Close").unwrap()
+    });
+    tester.set_factory(revised);
+    assert_eq!(tester.strategy(), "Consecutive Up/Down");
+    assert_eq!(
+        schema(&tester.inputs),
+        [
+            ("length", "ATR length", Length(5), Length(14)),
+            ("multiplier", "ATR multiplier", Number(2.0), Number(2.0)),
+        ]
+    );
+    assert_eq!(
+        axes(&tester.ranges),
+        [
+            ("ATR length", true, [Length(2), Length(8), Length(2)]),
+            (
+                "ATR multiplier",
+                false,
+                [Number(2.0), Number(2.0), Number(1.0)]
+            ),
+        ]
+    );
+    assert_eq!(
+        tester.ranges[0].values(),
+        Ok(vec![Length(2), Length(4), Length(6), Length(8)])
+    );
     assert_eq!(tester.settings(), &settings);
     tester.select_strategy("Host").unwrap();
 
@@ -1087,12 +1167,93 @@ fn a_new_factory_keeps_the_selection_it_still_offers() {
 
     // A strategy of the same name that refuses the inputs is selected at its own.
     tester.select_strategy("Consecutive Up/Down").unwrap();
-    tester.set_input("length", InputValue::Length(5)).unwrap();
+    tester.set_input("length", Length(5)).unwrap();
     let mut renamed = StrategyFactory::new();
     renamed.register("Consecutive Up/Down", || Box::new(Host));
     tester.set_factory(renamed);
     assert_eq!(tester.strategy(), "Consecutive Up/Down");
     assert!(tester.inputs.is_empty());
+
+    // Inputs and ranges follow the declared order, with choices kept by id and checked against
+    // the declared bounds, wider or narrower.
+    let declared = |inputs: Vec<StudyInput>| {
+        let mut factory = StrategyFactory::new();
+        factory.register("Declared", move || Box::new(Declared(inputs.clone())));
+        factory
+    };
+    let length = |label: &str, default, max| {
+        StudyInput::new("length", label, Length(default), InputKind::Length(1, max))
+    };
+    let stop = StudyInput::new("stop", "Stop", Number(2.0), InputKind::Number(0.0, 100.0));
+    let mut tester = StrategyTester::new(declared(vec![length("Length", 3, 10)]));
+    tester.select_strategy("Declared").unwrap();
+    tester.set_input("length", Length(5)).unwrap();
+    let range = &mut tester.ranges[0];
+    (range.enabled, range.from, range.to, range.step) = (true, Length(2), Length(8), Length(2));
+    tester.set_factory(declared(vec![stop.clone(), length("Window", 7, 100)]));
+    assert_eq!(
+        schema(&tester.inputs),
+        [
+            ("stop", "Stop", Number(2.0), Number(2.0)),
+            ("length", "Window", Length(5), Length(7)),
+        ]
+    );
+    assert_eq!(
+        axes(&tester.ranges),
+        [
+            ("Stop", false, [Number(2.0), Number(2.0), Number(1.0)]),
+            ("Window", true, [Length(2), Length(8), Length(2)]),
+        ]
+    );
+    tester.ranges[1].to = Length(12);
+    assert_eq!(
+        tester.ranges[1].values(),
+        Ok((1..=6).map(|n| Length(2 * n)).collect::<Vec<_>>())
+    );
+    tester.set_factory(declared(vec![stop, length("Length", 3, 6)]));
+    assert_eq!(
+        schema(&tester.inputs),
+        [
+            ("stop", "Stop", Number(2.0), Number(2.0)),
+            ("length", "Length", Length(5), Length(3)),
+        ]
+    );
+    assert_eq!(
+        axes(&tester.ranges)[1],
+        ("Length", true, [Length(2), Length(12), Length(2)])
+    );
+    assert_eq!(
+        tester.ranges[1].values(),
+        Err("Range endpoints must be within the input bounds")
+    );
+    // Without `stop`, its value is refused and the strategy starts over at its defaults.
+    tester.set_factory(declared(vec![length("Length", 3, 10)]));
+    assert_eq!(
+        schema(&tester.inputs),
+        [("length", "Length", Length(3), Length(3))]
+    );
+    assert_eq!(
+        axes(&tester.ranges),
+        [("Length", false, [Length(3), Length(3), Length(1)])]
+    );
+    // A value taken as another kind gets a range of that kind.
+    let range = &mut tester.ranges[0];
+    (range.enabled, range.from, range.to, range.step) = (true, Length(2), Length(8), Length(2));
+    let decimal = StudyInput::new(
+        "length",
+        "Length",
+        Number(3.0),
+        InputKind::Number(1.0, 10.0),
+    );
+    tester.set_factory(declared(vec![decimal]));
+    assert_eq!(
+        schema(&tester.inputs),
+        [("length", "Length", Number(3.0), Number(3.0))]
+    );
+    assert_eq!(
+        axes(&tester.ranges),
+        [("Length", false, [Number(3.0), Number(3.0), Number(1.0)])]
+    );
 }
 
 #[test]

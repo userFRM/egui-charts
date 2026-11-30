@@ -212,7 +212,7 @@ impl DemoApp {
         if self.synthetic_only("Strategy tester") {
             return;
         }
-        self.stop_live_strategy();
+        self.stop_forward_test();
         self.follow_instrument_tick();
         let bars = self.chart.bars(SeriesId::MAIN);
         // The newest bar can still change. Bound this synchronous demonstration to 121 opens.
@@ -275,8 +275,7 @@ impl DemoApp {
         self.strategy_report
             .set_bar_clock(self.strategy_clock(self.state.timeframe));
         let chart_type = self.chart.chart_type();
-        if self.live_strategy.is_none() && self.strategy_report.settings().chart_type != chart_type
-        {
+        if !self.forward_testing() && self.strategy_report.settings().chart_type != chart_type {
             let mut settings = self.strategy_report.settings().clone();
             settings.chart_type = chart_type;
             settings.recalculate_on_history &= !chart_type.transforms_data();
@@ -294,15 +293,15 @@ impl DemoApp {
                 ui.take_available_space();
                 ui.horizontal_wrapped(|ui| {
                     clear = ui.button("Clear report").clicked();
-                    if self.live_strategy.is_some() {
+                    if self.forward_testing() {
                         if ui.button("Stop forward test").clicked() {
-                            self.stop_live_strategy();
+                            self.stop_forward_test();
                         }
                     } else if ui.button("Forward test").clicked() {
                         self.start_live_strategy();
                     }
                 });
-                if self.live_strategy.is_some() {
+                if self.forward_testing() {
                     return vec![StrategyTesterAction::Report(
                         self.strategy_report.show_report(ui),
                     )];
@@ -316,8 +315,7 @@ impl DemoApp {
                 )
             })
             .inner;
-        if self.live_strategy.is_none() && self.strategy_report.settings().chart_type != chart_type
-        {
+        if !self.forward_testing() && self.strategy_report.settings().chart_type != chart_type {
             let kind = self.strategy_report.settings().chart_type;
             self.state.chart_type = kind;
             self.top_toolbar.chart_type_selector.current = kind;
@@ -325,7 +323,7 @@ impl DemoApp {
             self.size_range_interval();
         }
         if clear {
-            self.stop_live_strategy();
+            self.stop_forward_test();
             self.strategy_open = false;
             self.strategy_report.set_report(None, &[]);
             self.strategy_trade = None;
@@ -1211,7 +1209,7 @@ mod tests {
                 let forward = text_at(&output, "Forward test");
                 output.drop_without_applying_deltas();
                 click(&mut app, forward);
-                assert!(app.live_strategy.is_some());
+                assert_eq!(app.live_strategies.len(), 1);
                 for _ in 0..3 {
                     frame(&mut app, vec![]).drop_without_applying_deltas();
                 }
@@ -1227,7 +1225,7 @@ mod tests {
                 let stop = text_at(&output, "Stop forward test");
                 output.drop_without_applying_deltas();
                 click(&mut app, stop);
-                assert!(app.live_strategy.is_none());
+                assert!(app.live_strategies.is_empty());
                 let output = frame(&mut app, vec![]);
                 text_at(&output, "Strategy tester");
                 output.drop_without_applying_deltas();

@@ -1,12 +1,16 @@
 //! Settings for an existing study, staged until Apply.
 
+use crate::icons::icons;
 use crate::localization as l10n;
+use crate::model::Instrument;
 use crate::model::LineStyle;
 use crate::model::Timeframe;
 use crate::studies::{
     Indicator, InputKind, InputValue, PlotType, StudyInput, StudyScale, StudySettings,
 };
 use crate::theme::Theme;
+use crate::ui::dialogs::symbol_search::SymbolSearchDialog;
+use crate::ui_kit::buttons::{ButtonSize, IconButton};
 use crate::ui_kit::{FormGrid, dialog::DialogFooter, modal::Modal};
 use crate::widget::SeriesId;
 
@@ -68,6 +72,12 @@ pub struct IndicatorSettingsDialog {
     sources: Vec<(crate::studies::StudySource, String)>,
     /// The zones time zone inputs list; `None` lists `default_time_zones`.
     time_zones: Option<Vec<crate::model::TimezoneId>>,
+    /// The search Symbol inputs open; `None` edits them as typed text.
+    symbol_search: Option<SymbolSearchDialog>,
+    /// The instruments `symbol_search` lists without a search service.
+    symbols: Vec<Instrument>,
+    /// The id of the input the open search fills.
+    symbol_target: Option<String>,
     overlay: bool,
     price_scale: bool,
     original: Option<crate::studies::StudySettingsSnapshot>,
@@ -106,6 +116,40 @@ fn plot_type_label(ctx: &egui::Context, kind: PlotType) -> String {
     }
 }
 
+/// A Symbol input as a button showing its symbol, or the chart symbol while empty, beside a
+/// button that empties a set symbol. Returns the symbol to search from once the first is clicked.
+fn symbol_search_row(ui: &mut egui::Ui, label: &str, value: &mut String) -> Option<String> {
+    let name = l10n::text(ui.ctx(), label);
+    ui.label(name.as_str());
+    let shown = if value.is_empty() {
+        l10n::text(ui.ctx(), "Chart symbol")
+    } else {
+        value.clone()
+    };
+    let search = ui
+        .horizontal(|ui| {
+            // As tall as the clear button, so the rows below stay put when it shows.
+            ui.set_min_height(ButtonSize::SM.pixels());
+            // Named for the input, as the other rows are; the symbol it shows is its value.
+            let open = ui.button(shown.as_str()).accessible_name(name);
+            ui.ctx()
+                .accesskit_node_builder(open.id, |node| node.set_value(shown.as_str()));
+            if !value.is_empty()
+                && IconButton::new(&icons::CLOSE)
+                    .size(ButtonSize::SM)
+                    .tooltip("Use chart symbol")
+                    .show(ui)
+                    .clicked()
+            {
+                value.clear();
+            }
+            open.clicked().then(|| value.clone())
+        })
+        .inner;
+    ui.end_row();
+    search
+}
+
 fn width_picker(ui: &mut egui::Ui, width: &mut f32) {
     ui.add(
         egui::DragValue::new(width)
@@ -125,6 +169,22 @@ impl IndicatorSettingsDialog {
         self.time_zones = Some(zones);
     }
 
+    /// Edits the Symbol inputs of the opened study through `search` in place of a typed field.
+    /// Each shows its symbol, or the chart symbol while empty, and opens `search` when clicked;
+    /// the chosen result sets the input, and a button beside a set symbol returns it to the chart
+    /// symbol. `search` keeps the service, filters and menus it was given and lists `symbols`
+    /// while it has no service. Given the storage of another search dialog, each would replace
+    /// the recent symbols the other saved. `None`, the default, keeps the typed field.
+    pub fn set_symbol_search(
+        &mut self,
+        search: Option<SymbolSearchDialog>,
+        symbols: Vec<Instrument>,
+    ) {
+        self.symbol_search = search;
+        self.symbols = symbols;
+        self.symbol_target = None;
+    }
+
     /// Open on the current values of the study identified by `id`.
     /// The edit leaves out exact hidden intervals that the study's interval ranges already hide.
     pub fn open(&mut self, id: SeriesId, study: &dyn Indicator, interval: Option<Timeframe>) {
@@ -132,6 +192,11 @@ impl IndicatorSettingsDialog {
             self.edit = None;
             return;
         }
+        // A search left open by an edit that ended does not fill the inputs of this one.
+        if let Some(search) = &mut self.symbol_search {
+            search.close();
+        }
+        self.symbol_target = None;
         self.original = Some(study.snapshot_settings());
         self.previewed = None;
         let mut settings = study.settings();
@@ -319,6 +384,8 @@ impl IndicatorSettingsDialog {
         let mut apply = false;
         let mut cancel = false;
         let title = l10n::format_text(ctx, "{name} settings", &[("name", self.study.as_str())]);
+        // The input whose row asked for the symbol search, and the symbol to search from.
+        let mut search_for = None;
         Modal::new("indicator_settings", title)
             .width(620.0)
             .height(560.0)
@@ -393,6 +460,17 @@ impl IndicatorSettingsDialog {
                                     if !shown || input.style {
                                         continue;
                                     }
+                                    if self.symbol_search.is_some()
+                                        && let (InputKind::Symbol, InputValue::Symbol(value)) =
+                                            (&input.kind, &mut input.value)
+                                    {
+                                        if let Some(query) =
+                                            symbol_search_row(ui, &input.label, value)
+                                        {
+                                            search_for = Some((input.id.clone(), query));
+                                        }
+                                        continue;
+                                    }
                                     if crate::ui::strategy_report::inputs::show_input(
                                         ui,
                                         input,
@@ -431,6 +509,10 @@ impl IndicatorSettingsDialog {
                                 &mut edit.settings.show_legend_values,
                                 l10n::text(ui.ctx(), "Show values in status line"),
                             );
+                            ui.checkbox(
+                                &mut edit.settings.show_legend_inputs,
+                                l10n::text(ui.ctx(), "Show inputs in status line"),
+                            );
                             let shown: Vec<_> = self
                                 .inputs
                                 .iter()
@@ -457,6 +539,15 @@ impl IndicatorSettingsDialog {
                                                 *color = shown;
                                             }
                                             ui.end_row();
+                                        } else if self.symbol_search.is_some()
+                                            && let (InputKind::Symbol, InputValue::Symbol(value)) =
+                                                (&input.kind, &mut input.value)
+                                        {
+                                            if let Some(query) =
+                                                symbol_search_row(ui, &input.label, value)
+                                            {
+                                                search_for = Some((input.id.clone(), query));
+                                            }
                                         } else {
                                             crate::ui::strategy_report::inputs::show_input(
                                                 ui,
@@ -803,6 +894,25 @@ impl IndicatorSettingsDialog {
                     .secondary("Cancel")
                     .show(ui);
             });
+        // Shown after the settings, so it opens above them and takes their input until it closes.
+        if let Some(search) = &mut self.symbol_search {
+            if let Some((id, query)) = search_for {
+                search.open_with_selected_query(query);
+                self.symbol_target = Some(id);
+            }
+            if let Some(picked) = search.show(ctx, &self.symbols)
+                && let Some(input) = self.inputs.iter_mut().find(|input| {
+                    self.symbol_target.as_ref() == Some(&input.id)
+                        && matches!(input.kind, InputKind::Symbol)
+                })
+            {
+                let value = InputValue::Symbol(picked.symbol.trim().to_owned());
+                // A symbol the input refuses would disable Apply.
+                if input.accepts(&value) {
+                    input.value = value;
+                }
+            }
+        }
         if !open || cancel {
             self.edit = None;
             return None;
@@ -3239,6 +3349,128 @@ mod tests {
         }
     }
 
+    /// A text input previews and applies the spaces typed around it, or spaces alone, and
+    /// Cancel restores the text it opened with.
+    #[test]
+    fn text_inputs_preview_apply_and_cancel_as_typed() {
+        use crate::model::{Bar, BarData};
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        use crate::widget::Chart;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let bars = vec![Bar::new(
+            chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            10.0,
+            14.0,
+            8.0,
+            12.0,
+            1.0,
+        )];
+        let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+        chart.set_timeframe(Timeframe::Min1);
+        let study = CustomIndicator::new("Text study", |_| Vec::new())
+            .with_inputs(
+                vec![StudyInput::new(
+                    "caption",
+                    "Caption",
+                    InputValue::Text("base".into()),
+                    InputKind::Text,
+                )],
+                |bars, inputs, _, _| {
+                    let InputValue::Text(text) = &inputs[0].value else {
+                        unreachable!()
+                    };
+                    vec![IndicatorValue::Single(text.len() as f64); bars.len()]
+                },
+            )
+            .unwrap();
+        let id = chart.add_indicator(Box::new(study));
+        let mut dialog = IndicatorSettingsDialog::default();
+        for (action, typed) in [("Cancel", "   "), ("Apply", " padded ")] {
+            assert!(dialog.open_for_chart(&chart, id));
+            let mut applied = None;
+            let mut harness = Harness::builder()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .with_size(egui::vec2(1440.0, 900.0))
+                .build_ui(|ui| {
+                    chart.show(ui);
+                    if let Some(edit) =
+                        dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), &mut chart)
+                    {
+                        applied = Some(edit);
+                    }
+                });
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::Role::TextInput, "Caption")
+                .click();
+            harness.run();
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness
+                .get_by_role_and_label(egui::Role::TextInput, "Caption")
+                .type_text(typed);
+            harness.run();
+            assert_eq!(
+                harness
+                    .get_by_role_and_label(egui::Role::TextInput, "Caption")
+                    .value()
+                    .as_deref(),
+                Some(typed)
+            );
+            drop(harness);
+            let study = chart.indicators().find(|(i, _)| *i == id).unwrap().1;
+            assert_eq!(study.values().value(0, 0), Some(typed.len() as f64));
+            let mut harness = Harness::builder()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .with_size(egui::vec2(1440.0, 900.0))
+                .build_ui(|ui| {
+                    chart.show(ui);
+                    if let Some(edit) =
+                        dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), &mut chart)
+                    {
+                        applied = Some(edit);
+                    }
+                });
+            harness.run();
+            harness.get_by_label(action).click();
+            harness.run();
+            drop(harness);
+            let expected = if action == "Apply" {
+                let edit = applied.unwrap();
+                assert_eq!(
+                    edit.inputs
+                        .iter()
+                        .find(|(input, _)| input == "caption")
+                        .map(|(_, value)| value),
+                    Some(&InputValue::Text(typed.into()))
+                );
+                chart.user_action(|chart| {
+                    chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .apply_settings(&edit.inputs, edit.settings)
+                        .unwrap();
+                });
+                typed
+            } else {
+                assert!(applied.is_none());
+                "base"
+            };
+            let study = chart.indicator_mut(id).unwrap();
+            assert_eq!(
+                study
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "caption")
+                    .unwrap()
+                    .value,
+                InputValue::Text(expected.into())
+            );
+            study.calculate(&bars);
+            assert_eq!(study.values().value(0, 0), Some(expected.len() as f64));
+        }
+    }
+
     #[test]
     fn study_outputs_are_withheld_at_the_chained_study_cap() {
         use crate::studies::{RSI, StudySource};
@@ -3410,6 +3642,103 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label("Auto (1min)").is_some());
         assert!(harness.query_by_label("Chart interval").is_none());
+    }
+
+    /// A study's Symbol input opens the host's symbol search: after Apply the chart asks the host
+    /// for the chosen symbol, and Use chart symbol returns it to the chart symbol. Without a
+    /// search the input is typed.
+    #[test]
+    fn symbol_inputs_choose_a_search_result_or_typed_text_and_clear_to_the_chart() {
+        use crate::data::StudyDataRequest;
+        use crate::widget::Chart;
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        /// The dialog over `chart`, which applies the edit as a host does.
+        fn shown<'a>(dialog: &'a mut IndicatorSettingsDialog, chart: &'a mut Chart) -> Harness<'a> {
+            Harness::builder()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .with_size(egui::vec2(1440.0, 900.0))
+                .build_ui(move |ui| {
+                    if let Some(edit) =
+                        dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), chart)
+                    {
+                        let study = chart.indicator_mut(edit.id).unwrap();
+                        study.apply_settings(&edit.inputs, edit.settings).unwrap();
+                    }
+                })
+        }
+        let request = |symbol: &str| StudyDataRequest {
+            metric: None,
+            symbol: symbol.into(),
+            timeframe: Some(Timeframe::Week1),
+        };
+        for search in [true, false] {
+            let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+            chart.set_symbol("CHART");
+            chart.set_timeframe(Timeframe::Day1);
+            let id = chart.add_indicator(Box::new(SMA::new(2)));
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input(
+                    "calculation_timeframe",
+                    InputValue::Timeframe(Some(Timeframe::Week1)),
+                )
+                .unwrap();
+            assert_eq!(chart.study_data_requests(), [request("CHART")]);
+            let mut dialog = IndicatorSettingsDialog::default();
+            if search {
+                let mut search = SymbolSearchDialog::new();
+                search.set_search_service(Some(std::sync::Arc::new(vec![
+                    Instrument::new("ETHUSD").with_description("Ethereum"),
+                ])));
+                dialog.set_symbol_search(Some(search), Vec::new());
+            }
+            assert!(dialog.open_for_chart(&chart, id));
+            let mut harness = shown(&mut dialog, &mut chart);
+            harness.run();
+            let field = if search {
+                harness
+                    .get_by_role_and_label(Role::Button, "Symbol")
+                    .click();
+                harness.run();
+                "Search symbols"
+            } else {
+                "Symbol"
+            };
+            harness
+                .get_by_role_and_label(Role::TextInput, field)
+                .focus();
+            harness.run();
+            harness
+                .get_by_role_and_label(Role::TextInput, field)
+                .type_text(if search { "ETH" } else { "ETHUSD" });
+            harness.run();
+            if search {
+                harness
+                    .get_by_role_and_label(Role::ListBoxOption, "ETHUSD")
+                    .click();
+                harness.run();
+            }
+            harness.get_by_label("Apply").click();
+            harness.run();
+            drop(harness);
+            assert_eq!(chart.study_data_requests(), [request("ETHUSD")], "{search}");
+            if search {
+                assert!(dialog.open_for_chart(&chart, id));
+                let mut harness = shown(&mut dialog, &mut chart);
+                harness.run();
+                harness
+                    .get_by_role_and_label(Role::Button, "Use chart symbol")
+                    .click();
+                harness.run();
+                harness.get_by_label("Apply").click();
+                harness.run();
+                drop(harness);
+                assert_eq!(chart.study_data_requests(), [request("CHART")]);
+            }
+        }
     }
 
     /// A plot that only styles zones offers visibility, colour, width and line pattern on the
