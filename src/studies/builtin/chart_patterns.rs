@@ -5,7 +5,7 @@
 //! head and shoulders), or every formation together, including wedges, in a bar history, and
 //! returns each one's anchors, boundary segments, direction and confirmation time through
 //! [`ChartPatterns::formations`]. Developing formations are told apart from confirmed ones, a
-//! flag or pennant whose last point is not yet a pivot can be reported in progress, and every
+//! flag or pennant whose last points are not yet pivots can be reported in progress, and every
 //! confirmed formation is marked on the bar that confirms it. The factory also offers each
 //! formation under its own name.
 
@@ -268,9 +268,9 @@ pub enum FormationStatus {
     Developing,
     /// A close broke its boundary, on bar [`Formation::confirmed_at`].
     Confirmed,
-    /// A flag or pennant whose first four pivots are known and whose last point is the most
-    /// extreme bar since the fourth, before that bar is a pivot: it moves or disappears with
-    /// later bars, and never confirms or marks a bar.
+    /// A flag or pennant whose first three pivots are known and whose later points, before they
+    /// are pivots, are each the most extreme bar since the point before: it moves or disappears
+    /// with later bars, and never confirms or marks a bar.
     InProgress,
 }
 
@@ -285,8 +285,8 @@ pub struct Formation {
     /// The confirmed direction; for a developing formation or one in progress the direction its
     /// kind resolves in, `None` for a rectangle or symmetrical triangle.
     pub direction: Option<PatternDirection>,
-    /// The pivots that form it, as bar index and price, oldest first; the last of a formation in
-    /// progress is the bar that stands in for its last pivot.
+    /// The pivots that form it, as bar index and price, oldest first; the last one or two of a
+    /// formation in progress are the bars that stand in for pivots not yet known.
     pub anchors: Vec<(usize, f64)>,
     /// Boundary segments as bar index and price at each end. A confirmed formation's end at
     /// its confirmation bar, a developing one's or one in progress at the last bar.
@@ -1028,78 +1028,92 @@ impl State {
         }
     }
 
-    /// The flags and pennants in progress after the last bar: the last four pivots, all after
-    /// the last pivot a formation of the kind took, with the lowest low (highest high) since the
-    /// fourth, the first of equal ones, standing in for the fifth pivot, while no close from that
-    /// bar on has broken out or failed. Read afresh from the state after the last bar, so a
-    /// changed or removed bar moves or drops them, and never kept.
+    /// The flags and pennants in progress after the last bar: the last three or four pivots, all
+    /// after the last pivot a formation of the kind took, then for each point still missing the
+    /// highest high or lowest low since the point before, the first of equal ones, standing in
+    /// for a pivot not yet known, while no close from the last of them on has broken out or
+    /// failed. Read afresh from the state after the last bar, so a changed or removed bar moves or
+    /// drops them, and never kept.
     fn in_progress(&self, config: &Config, scope: Scope, enabled: &[bool; 18]) -> Vec<Formation> {
         let mut formations = Vec::new();
         let (Some(first), Some(last)) = (self.bars.front(), self.bars.back()) else {
             return formations;
         };
-        let Some(pivots) = last_pivots(&self.swings.pivots, 4) else {
-            return formations;
-        };
-        let from = pivots[3].position + 1;
-        if !config.in_progress || config.original_calculation || from < first.position {
+        if !config.in_progress || config.original_calculation {
             return formations;
         }
-        // After a low, high, low and high the fifth point is a low; in the mirror, a high.
-        let bull = !pivots[0].high;
-        let depth = |bar: &&PatternBar| if bull { bar.low } else { -bar.high };
-        let Some(&tip) = self
-            .bars
-            .iter()
-            .skip(from - first.position)
-            .min_by(|a, b| depth(a).partial_cmp(&depth(b)).unwrap())
-        else {
-            return formations;
-        };
-        let fifth = Swing {
-            position: tip.position,
-            index: tip.index,
-            time: tip.time,
-            price: if bull { tip.low } else { tip.high },
-            high: !bull,
-        };
-        let points: VecDeque<Swing> = pivots.into_iter().chain([fifth]).collect();
-        let direction = if bull {
-            PatternDirection::Bullish
-        } else {
-            PatternDirection::Bearish
-        };
-        for (slot, &kind) in scope.kinds().iter().enumerate() {
-            if !kind.has_pole()
-                || kind.expected() != Some(direction)
-                || !enabled[slot]
-                || self.used[slot].is_some_and(|used| points[0].position <= used)
-            {
-                continue;
-            }
-            let pennant = matches!(
-                kind,
-                FormationKind::BullPennant | FormationKind::BearPennant
-            );
-            let Some(candidate) = flag(config, &points, &self.bars, bull, pennant) else {
+        // The two readings point opposite ways, so each kind is read at most once.
+        for known in [4, 3] {
+            let Some(pivots) = last_pivots(&self.swings.pivots, known) else {
                 continue;
             };
-            let open = candidate.upper.at(last.position) - candidate.lower.at(last.position);
-            let resolved = self
-                .bars
-                .iter()
-                .skip(tip.position - first.position)
-                .any(|bar| {
-                    candidate
-                        .resolve(bar.close, bar.position, config.max_length)
-                        .is_some()
+            // From a low, the points alternate to a fifth that is a low; in the mirror, a high.
+            let bull = !pivots[0].high;
+            let mut points: VecDeque<Swing> = pivots.into();
+            while points.len() < 5 {
+                let previous = points[points.len() - 1];
+                let high = !previous.high;
+                let reach = |bar: &&PatternBar| if high { -bar.high } else { bar.low };
+                let Some(&tip) = (previous.position + 1)
+                    .checked_sub(first.position)
+                    .and_then(|from| {
+                        self.bars
+                            .iter()
+                            .skip(from)
+                            .min_by(|a, b| reach(a).partial_cmp(&reach(b)).unwrap())
+                    })
+                else {
+                    break;
+                };
+                points.push_back(Swing {
+                    position: tip.position,
+                    index: tip.index,
+                    time: tip.time,
+                    price: if high { tip.high } else { tip.low },
+                    high,
                 });
-            if open > 0.0 && open.is_finite() && !resolved {
-                formations.push(candidate.formation(
-                    Some(direction),
-                    FormationStatus::InProgress,
-                    (last.position, last.index),
-                ));
+            }
+            if points.len() < 5 {
+                continue;
+            }
+            let tip = points[4];
+            let direction = if bull {
+                PatternDirection::Bullish
+            } else {
+                PatternDirection::Bearish
+            };
+            for (slot, &kind) in scope.kinds().iter().enumerate() {
+                if !kind.has_pole()
+                    || kind.expected() != Some(direction)
+                    || !enabled[slot]
+                    || self.used[slot].is_some_and(|used| points[0].position <= used)
+                {
+                    continue;
+                }
+                let pennant = matches!(
+                    kind,
+                    FormationKind::BullPennant | FormationKind::BearPennant
+                );
+                let Some(candidate) = flag(config, &points, &self.bars, bull, pennant) else {
+                    continue;
+                };
+                let open = candidate.upper.at(last.position) - candidate.lower.at(last.position);
+                let resolved = self
+                    .bars
+                    .iter()
+                    .skip(tip.position - first.position)
+                    .any(|bar| {
+                        candidate
+                            .resolve(bar.close, bar.position, config.max_length)
+                            .is_some()
+                    });
+                if open > 0.0 && open.is_finite() && !resolved {
+                    formations.push(candidate.formation(
+                        Some(direction),
+                        FormationStatus::InProgress,
+                        (last.position, last.index),
+                    ));
+                }
             }
         }
         formations
@@ -1164,11 +1178,12 @@ impl State {
 /// [`RisingWedge`](crate::studies::RisingWedge) and [`FallingWedge`](crate::studies::FallingWedge)
 /// studies use their own touch and convergence rules and can find different wedges.
 ///
-/// With `in_progress` on, a flag or pennant whose first four pivots are known is also reported
-/// in progress, its fifth point the lowest low (highest high) since the fourth pivot, the first
-/// of equal ones, while no close from that bar on lies beyond its lines. It moves with later
-/// bars, disappears once a close breaks out or its point no longer fits the rules, and never
-/// confirms or marks a bar: the formation is found once that point is a pivot.
+/// With `in_progress` on, a flag or pennant whose first three pivots are known is also reported
+/// in progress, a fourth point not yet a pivot the highest high (lowest low) since the third,
+/// and its fifth the lowest low (highest high) since the fourth, the first of equal ones, while
+/// no close from that bar on lies beyond its lines. It moves with later bars, disappears once a
+/// close breaks out or its points no longer fit the rules, and never confirms or marks a bar: the
+/// formation is found once those points are pivots.
 ///
 /// A flag or pennant, the continuation family and all formations together find pivots with 5
 /// bars on each side and formations of up to 600 bars by default; the other formations with 3
@@ -2601,6 +2616,31 @@ mod tests {
                 .map(|f| (f.status, f.anchors))
                 .collect()
         };
+        // Its fourth point need not be a pivot yet either: with 120.6 on bar 22 and 123 on bar
+        // 23, the high on bar 20 is a pivot from bar 23 on, and the flag through the low on bar
+        // 22 is in progress a bar before that as well; mirrored, so is the bear pennant.
+        for (anchors, kind, tip, next) in [
+            (BULL_FLAG.to_vec(), FormationKind::BullFlag, 120.6, 123.0),
+            (
+                mirror(&BULL_PENNANT),
+                FormationKind::BearPennant,
+                137.9,
+                136.8,
+            ),
+        ] {
+            let mut bars = path(&anchors);
+            (bars[22], bars[23]) = (flat(22, tip), flat(23, next));
+            let mut points: Vec<_> = (1..5).map(|k| (5 * k, anchors[k])).collect();
+            points.push((22, tip));
+            for k in [23, 24] {
+                assert_eq!(
+                    previews(&bars[..k], kind),
+                    [(FormationStatus::InProgress, points.clone())],
+                    "{kind:?} prefix {k}"
+                );
+            }
+        }
+
         // A last point near zero lies on its own line: through a low of 1e-16 the lower line
         // ends at that low, which no rounding puts beyond it. Negated, the same for a high.
         for (side, kind) in [
