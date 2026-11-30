@@ -778,7 +778,10 @@ mod tests {
             timeframe: Some(Timeframe::Day1),
             metric: None,
         };
-        assert_eq!(study.data_requests(), [request.clone()]);
+        assert_eq!(
+            study.data_requests().as_slice(),
+            std::slice::from_ref(&request)
+        );
         let source = StudyData {
             request: request.clone(),
             bars: &daily,
