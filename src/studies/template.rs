@@ -291,6 +291,14 @@ impl StudyTemplate {
         {
             own = Some(Box::new(MARibbon::exponential()));
         }
+        #[cfg(feature = "drawings")]
+        if self.metric.is_none()
+            && !factory.is_host(&self.name)
+            && let Some(study) = own.as_mut()
+            && let Some(automatic) = study.concrete_mut::<crate::studies::AutoDrawing>()
+        {
+            automatic.restore_fibonacci_defaults();
+        }
         let own_inputs = own.as_ref().map_or_else(Vec::new, |study| study.inputs());
         let study_name = own
             .as_ref()
@@ -1308,6 +1316,62 @@ impl StudyTemplate {
                 template.name = now.to_owned();
             }
             _ => changed = false,
+        }
+        // Omitted Fibonacci fields keep the study defaults they were saved with, including
+        // the input identities used to place ordinary drawings on their study panes.
+        #[cfg(feature = "drawings")]
+        if builtin_source
+            && matches!(
+                study,
+                "Auto Fibonacci Retracement" | "Auto Fibonacci Extension"
+            )
+            && declares("fib_level_count")
+        {
+            use crate::studies::{AutoDrawing, AutoDrawingKind};
+            let kind = if study == "Auto Fibonacci Retracement" {
+                AutoDrawingKind::FibonacciRetracement
+            } else {
+                AutoDrawingKind::FibonacciExtension
+            };
+            let mut legacy = AutoDrawing::catalogue(kind);
+            legacy.restore_fibonacci_defaults();
+            let count = match value("fib_level_count") {
+                Some(InputValue::Length(count)) => *count,
+                _ => 24,
+            };
+            if !has("fib_level_count") {
+                template
+                    .inputs
+                    .insert(0, ("fib_level_count".to_owned(), InputValue::Length(count)));
+                changed = true;
+            }
+            for input in legacy.inputs() {
+                if input.id.starts_with("fib_")
+                    && input.id != "fib_level_count"
+                    && !has(&input.id)
+                    && input
+                        .id
+                        .rsplit_once('_')
+                        .and_then(|(_, n)| n.parse::<usize>().ok())
+                        .is_none_or(|slot| slot < count)
+                {
+                    template.inputs.push((input.id, input.value));
+                    changed = true;
+                }
+            }
+            if !has("swing_size") {
+                let choice = if has("deviation_percent") {
+                    1
+                } else if kind == AutoDrawingKind::FibonacciRetracement {
+                    0
+                } else {
+                    2
+                };
+                template
+                    .inputs
+                    .push(("swing_size".to_owned(), InputValue::Choice(choice)));
+                changed = true;
+            }
         }
         // Two-plot saves keep the fixed crossing geometry and visibility they were saved with.
         if matches!(study, "MA Cross" | "EMA Cross" | "SMA/EMA Cross")
