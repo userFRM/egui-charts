@@ -113,6 +113,8 @@ pub struct ElliottWave {
     projections: bool,
     as_drawings: bool,
     values: IndicatorValues,
+    /// Time-axis indices of usable bars, so anchor plots stay on their pivots across gaps.
+    usable_indices: Vec<usize>,
     stepper: Stepper<State>,
     table: StudyTable,
     labels: Vec<StudyLabel>,
@@ -256,6 +258,7 @@ impl ElliottWave {
             projections: false,
             as_drawings: false,
             values: IndicatorValues::new(),
+            usable_indices: Vec::new(),
             stepper: Stepper::default(),
             table: StudyTable {
                 title: "Elliott Wave".into(),
@@ -418,11 +421,21 @@ impl Indicator for ElliottWave {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
+        let usable = |bar: &Bar| [bar.high, bar.low, bar.close].iter().all(|v| v.is_finite());
+        let start = from.min(self.values.len()).min(data.len());
+        self.usable_indices
+            .truncate(self.usable_indices.partition_point(|&index| index < start));
+        self.usable_indices.extend(
+            data.iter()
+                .enumerate()
+                .skip(start)
+                .filter_map(|(index, bar)| usable(bar).then_some(index)),
+        );
         let mut stepper = std::mem::take(&mut self.stepper);
         let mut values = std::mem::take(&mut self.values);
         let (swing_mode, swing_move, rising) = (self.swing_mode, self.swing_move, self.rising());
         stepper.run(data, from, &mut values, |state, bar| {
-            if ![bar.high, bar.low, bar.close].iter().all(|v| v.is_finite()) {
+            if !usable(bar) {
                 state.swings.skip();
                 return IndicatorValue::None;
             }
@@ -526,14 +539,24 @@ impl Indicator for ElliottWave {
         Some(&self.table)
     }
 
-    /// With swings sized by bar count, the pivot's own bar, `right` bars before its
-    /// confirmation; sized by price, the confirming bar, as the delay varies.
+    /// The nominal bar-count displacement; `plot_value` also accounts for skipped bars.
+    /// Sized by price, the confirming bar, as the delay varies.
     fn plot_offset(&self, line: usize) -> isize {
         if line < 3 && self.swing_mode == SwingMode::Bars {
             -(self.right.min(isize::MAX as usize) as isize)
         } else {
             0
         }
+    }
+
+    fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
+        let source = if line < 3 && self.swing_mode == SwingMode::Bars {
+            let position = self.usable_indices.binary_search(&bar).ok()?;
+            *self.usable_indices.get(position.checked_add(self.right)?)?
+        } else {
+            bar
+        };
+        self.values.value(line, source)
     }
 
     fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
@@ -650,7 +673,12 @@ mod tests {
     /// pattern on when `invert` is, calculated on them.
     fn run_with(closes: &[f64], invert: bool) -> (Vec<Bar>, ElliottWave) {
         let hlc: Vec<_> = closes.iter().map(|&c| (c, c, c)).collect();
-        let bars = super::super::hlc_bars(&hlc);
+        let mut bars = super::super::hlc_bars(&hlc);
+        for bar in &mut bars {
+            if bar.close.is_nan() {
+                *bar = Bar::whitespace(bar.time);
+            }
+        }
         let mut study = ElliottWave::new(1, 1, 5);
         if invert {
             study.set_input("invert", InputValue::Toggle(true)).unwrap();
@@ -739,7 +767,18 @@ mod tests {
             105.0, 100.0, 105.0, 110.0, 107.0, 104.0, 115.0, 125.0, 120.0, 115.0, 122.0, 130.0,
             128.0, 120.0, 123.0, 126.0, 120.0, 110.0, 114.0,
         ];
-        let rows: [Row; 5] = [
+        let rows: [Row; 6] = [
+            (
+                &[140.0, 150.0, 135.0, 145.0, 125.0, f64::NAN, 130.0],
+                false,
+                &[(2, 6, 125.0), (3, 6, -3.0)],
+                &[(
+                    false,
+                    "c",
+                    "1970-01-07 00:00",
+                    "0:150.00 a:135.00 b:145.00 c:125.00",
+                )],
+            ),
             (
                 zigzag,
                 false,
@@ -796,6 +835,24 @@ mod tests {
                 let (bars, study) = run_with(&signed, invert);
                 super::super::assert_replay_matches_batch(&study, &bars);
                 let case = format!("row {row} sign {sign}");
+                if row == 0 {
+                    let line = if mirrored { 1 } else { 2 };
+                    assert_eq!(
+                        study
+                            .labels()
+                            .iter()
+                            .find(|label| label.text == "c")
+                            .unwrap()
+                            .bar,
+                        4
+                    );
+                    assert_eq!(study.values().value(line, 6), Some(sign * 125.0));
+                    assert_eq!(
+                        [study.plot_value(line, 4), study.plot_value(line, 5)],
+                        [Some(sign * 125.0), None],
+                        "{case} pivot marker"
+                    );
+                }
                 // Mirrored, the confirmed plots swap and prices and wave numbers change sign.
                 let mut expected = vec![vec![None; bars.len()]; 4];
                 for &(line, bar, value) in values {
@@ -845,6 +902,43 @@ mod tests {
                     },
                     "{case}"
                 );
+            }
+        }
+        // Different delays on developing anchors, a confirmed impulse and its correction
+        // must not move anchors that were already drawn.
+        let mut delayed = corrected.to_vec();
+        for at in [18, 12, 8] {
+            delayed.insert(at, f64::NAN);
+        }
+        for sign in [1.0, -1.0] {
+            let signed: Vec<_> = delayed.iter().map(|price| sign * price).collect();
+            let (bars, study) = run_with(&signed, sign < 0.0);
+            for (line, source, pivot, price) in [
+                (0, 9, 7, 125.0),
+                (0, 11, 10, 115.0),
+                (1, 14, 12, 130.0),
+                (2, 21, 19, 110.0),
+            ] {
+                let line = if sign < 0.0 { [0, 2, 1][line] } else { line };
+                assert_eq!(study.values().value(line, source), Some(sign * price));
+                assert_eq!(study.plot_value(line, pivot), Some(sign * price));
+                assert_eq!(study.plot_value(line, pivot + 1), None);
+            }
+            let mut streamed = study.clone();
+            streamed.calculate(&[]);
+            for end in 1..=bars.len() {
+                let mut fresh = study.clone();
+                fresh.calculate(&bars[..end]);
+                for _ in 0..2 {
+                    streamed.update(&bars[..end], end - 1);
+                    for line in 0..4 {
+                        for at in 0..end {
+                            assert_eq!(streamed.plot_value(line, at), fresh.plot_value(line, at));
+                        }
+                    }
+                    assert_eq!(streamed.labels(), fresh.labels());
+                    assert_eq!(streamed.table(), fresh.table());
+                }
             }
         }
     }
@@ -1058,7 +1152,7 @@ mod tests {
         use crate::drawings::DrawingToolType::{ElliottCorrection, ElliottImpulse, TrendLine};
         type Labels = Vec<(usize, f64, &'static str, usize)>;
         type Drawings = Vec<(crate::drawings::DrawingToolType, Vec<(f32, f64)>, usize)>;
-        type Row = (&'static [f64], [bool; 3], Labels, Drawings);
+        type Row<'a> = (&'a [f64], [bool; 3], Labels, Drawings);
         let anchors = [
             (1, 100.0),
             (3, 110.0),
@@ -1136,7 +1230,12 @@ mod tests {
             105.0, 100.0, 105.0, 110.0, 107.0, 104.0, 115.0, 125.0, 120.0, 115.0, 122.0, 130.0,
             128.0, 120.0, 123.0, 126.0, 120.0, 110.0, 114.0, 118.0, 110.0, 105.0, 108.0,
         ];
-        let rows: [Row; 11] = [
+        let delayed: Vec<_> = falling[..18]
+            .iter()
+            .copied()
+            .chain([f64::NAN, 114.0])
+            .collect();
+        let rows: [Row<'_>; 12] = [
             (&IMPULSE, [true, false, false], numbered(6, 1), legs(6, 1)),
             (&IMPULSE, [false, false, false], numbered(6, 1), legs(6, 1)),
             (
@@ -1196,7 +1295,7 @@ mod tests {
             (
                 &falling[..19],
                 [true, false, false],
-                corrected_labels,
+                corrected_labels.clone(),
                 [legs(6, 1), second_legs(4)].concat(),
             ),
             (
@@ -1207,6 +1306,12 @@ mod tests {
                     (ElliottImpulse, points(&anchors), 1),
                     (ElliottCorrection, points(&second[..4]), 2),
                 ],
+            ),
+            (
+                &delayed,
+                [true, false, false],
+                corrected_labels,
+                [legs(6, 1), second_legs(4)].concat(),
             ),
         ];
         for (row, (closes, [developing, projections, drawings], labels, expected)) in
@@ -1248,6 +1353,20 @@ mod tests {
                 streamed.update(&bars[..end], end - 1);
             }
             assert_eq!(streamed.labels(), study.labels(), "row {row} replay labels");
+            for line in 0..3 {
+                for at in 0..bars.len() {
+                    assert_eq!(streamed.plot_value(line, at), study.plot_value(line, at));
+                    assert_eq!(restored.plot_value(line, at), study.plot_value(line, at));
+                }
+            }
+            if row == 11 {
+                assert_eq!(study.values().value(2, 19), Some(110.0));
+                assert_eq!(
+                    [study.plot_value(2, 17), study.plot_value(2, 18)],
+                    [Some(110.0), None]
+                );
+                assert_eq!(study.plot_value(1, 11), Some(130.0));
+            }
             assert_eq!(streamed.table(), study.table(), "row {row} replay table");
             assert_eq!(
                 serde_json::to_value(streamed.drawings()).unwrap(),
