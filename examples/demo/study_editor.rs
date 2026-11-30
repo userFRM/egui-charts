@@ -1020,8 +1020,8 @@ mod tests {
         click(&mut app, &ctx, "Add alert");
         assert!(app.alert_dialog.is_open);
         let id = app
-            .live_strategy
-            .as_ref()
+            .live_strategies
+            .first()
             .expect("a live script run")
             .id
             .clone();
@@ -1045,8 +1045,8 @@ mod tests {
         assert_eq!(trigger.message, "Momentum paused");
         assert_eq!((trigger.time, trigger.price), (bars[5].time, Some(101.0)));
         assert_eq!(
-            app.live_strategy
-                .as_ref()
+            app.live_strategies
+                .first()
                 .unwrap()
                 .run
                 .report()
@@ -1073,7 +1073,7 @@ mod tests {
         assert_eq!(Some(&fill.id), saved[0].id.as_ref());
         assert_eq!((fill.time, fill.price), (bars[7].time, Some(104.0)));
         assert!(fill.message.starts_with("Buy 9.98 at "), "{}", fill.message);
-        let report = app.live_strategy.as_ref().unwrap().run.report().unwrap();
+        let report = app.live_strategies[0].run.report().unwrap();
         assert_eq!(report.trades.len(), 2);
         let trade = &report.trades[1];
         assert_eq!((trade.entry_price, trade.quantity), (104.0, 9.98));
