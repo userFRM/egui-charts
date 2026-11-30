@@ -14,7 +14,7 @@ use egui_charts::ui::study_editor::{
     Completion, Diagnostic, Severity, StudyEditor, StudyEditorAction,
 };
 use egui_charts::widget::SeriesId;
-use egui_charts_scripting::{Profile, Reference, Script, TokenClass};
+use egui_charts_scripting::{Profile, Reference, Script, TokenClass, line_range};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -551,14 +551,16 @@ impl DemoApp {
             && let Some(profile) = script.profile()
             && editor.noted.as_ref() != Some(&profile)
         {
+            let source = editor.editor.text();
             let lines = profile.lines().iter();
             let notes = lines
-                .map(|&(line, calls, time)| {
+                .filter_map(|&(line, calls, time)| {
+                    let start = line_range(source, line)?.start;
                     let ms = time.as_secs_f64() * 1e3;
-                    (line, format!("{calls} calls, {ms:.1} ms"))
+                    Some((start, format!("{calls} calls, {ms:.1} ms")))
                 })
                 .collect();
-            editor.editor.set_line_notes(notes);
+            editor.editor.set_source_notes(notes);
             editor.noted = Some(profile);
         }
     }
@@ -1255,7 +1257,7 @@ mod tests {
     /// and study, deliver the expanded message, and restore the saved alert after a restart.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
-        use egui_charts::model::{AlertCondition, AlertSource};
+        use egui_charts::model::{AlertCondition, AlertFrequency, AlertSource};
         let ctx = egui::Context::default();
         // A fixed time keeps the generated feed the same on every run.
         let mut app = DemoApp::new_at(
@@ -1322,6 +1324,8 @@ mod tests {
                 assert_eq!(chosen.source, source);
                 assert_eq!(chosen.condition, AlertCondition::Holds);
                 assert_eq!(chosen.message, "{{ticker}} closed above zero");
+                activate(&mut app, &ctx, "Frequency");
+                activate(&mut app, &ctx, "Once per bar close");
                 click(&mut app, &ctx, "Save alert");
             }
             let alerts = app.alert_host.engine().alerts();
@@ -1330,6 +1334,14 @@ mod tests {
             assert_eq!(alert.source, source);
             assert_eq!(alert.condition, AlertCondition::Holds);
             assert_eq!(alert.message, "{{ticker}} closed above zero");
+            assert_eq!(
+                alert.frequency,
+                if quick {
+                    AlertFrequency::Once
+                } else {
+                    AlertFrequency::OncePerBarClose
+                }
+            );
             let captured = alert.inputs.as_ref().expect("captured creation inputs");
             assert_eq!(captured.studies, inputs.studies);
             assert_eq!(captured.sources, inputs.sources);
@@ -1361,6 +1373,14 @@ mod tests {
             let delivered = app.alerts.log().back().unwrap();
             assert_eq!(Some(&delivered.id), alert.id.as_ref());
             assert_eq!(delivered.message, "SAMPLE closed above zero");
+            if !quick {
+                let bars = app.alert_live.snapshot(
+                    alert.timeframe.unwrap(),
+                    app.chart.bar_clock().clone(),
+                    app.chart.extended_hours(),
+                );
+                assert_eq!(delivered.price, Some(bars[bars.len() - 2].close));
+            }
 
             // The restarted application keeps the alert and the study its condition belongs to.
             let answered = super::super::owndata::store::Saved {
@@ -1379,6 +1399,7 @@ mod tests {
                 .find(|kept| kept.id == alert.id)
                 .unwrap();
             assert_eq!(kept.source, source);
+            assert_eq!(kept.frequency, alert.frequency);
             assert_eq!(kept.message, alert.message);
             assert_eq!(kept.inputs, alert.inputs);
             assert!(restored.indicator_dialog.factory().has("Positive close"));
@@ -1420,15 +1441,111 @@ mod tests {
 
         // Profiled, each line shows the calls and time of its runtime operations.
         click(&mut app, &ctx, "Profile lines");
-        let average = "let a = sma(close, 5);\nplot(\"x\", a);";
-        app.sample_study.editor.open_document("Profiled", average);
-        click(&mut app, &ctx, "Apply");
-        calculated(&mut app, &ctx);
-        let notes = render(&mut app, &ctx, Vec::new())
-            .into_iter()
-            .filter(|(text, _)| text.starts_with("40 calls, "))
-            .count();
-        assert_eq!(notes, 2);
+        let editor_ctx = egui::Context::default();
+        let boundary = "let a = sma(close, 5); // ccccccccccccc\rplot(\"x\", a);";
+        let line_feed_wrapped = format!(
+            "let a = sma(close, 5); // {}\nplot(\"x\", a);",
+            "c ".repeat(50)
+        );
+        let wrapped = format!(
+            "let a = sma(close, 5); // {}\rplot(\"x\", a);",
+            "c".repeat(400)
+        );
+        let mut failures = Vec::new();
+        for (case, average) in [
+            "let a = sma(close, 5);\nplot(\"x\", a);",
+            line_feed_wrapped.as_str(),
+            "input n = length(\"N\", 1, 1, 9 // c\r);\nlet a = sma(close, 5);\nplot(\"x\", a);",
+            "let a = sma(close, 5); // c\rplot(\"x\", a);",
+            boundary,
+            wrapped.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = format!("Profiled {case}");
+            app.sample_study.editor.open_document(&title, average);
+            click(&mut app, &ctx, "Apply");
+            calculated(&mut app, &ctx);
+            assert_eq!(app.sample_study.applied.as_ref().unwrap().name(), title);
+            let mut output = editor_ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.sample_study.editor.show(ui);
+                },
+            );
+            output.textures_delta.clear();
+            let shapes: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text, shape.clip_rect)),
+                    _ => None,
+                })
+                .collect();
+            let notes: Vec<_> = shapes
+                .iter()
+                .filter(|(text, _)| text.galley.text().starts_with("40 calls, "))
+                .collect();
+            assert_eq!(notes.len(), 2, "{average:?}");
+            let (source, _) = shapes
+                .iter()
+                .find(|(text, _)| text.galley.text() == average)
+                .expect("the profiled source is drawn");
+            if average == wrapped {
+                assert!(source.galley.rows.len() > 1);
+            }
+            if average == boundary {
+                assert!(
+                    source
+                        .galley
+                        .rows
+                        .iter()
+                        .any(|row| row.text().starts_with("plot("))
+                );
+            }
+            for ((note, clip), call) in notes.iter().zip(["let a = sma", "plot"]) {
+                let byte = average.find(call).unwrap();
+                let character = average[..byte].chars().count();
+                let mut start = 0;
+                let row = source
+                    .galley
+                    .rows
+                    .iter()
+                    .find(|row| {
+                        let contains = (start..start + row.glyphs.len()).contains(&character);
+                        start += row.glyphs.len() + usize::from(row.ends_with_newline);
+                        contains
+                    })
+                    .expect("the statement's first glyph is on a displayed row")
+                    .rect()
+                    .translate(source.pos.to_vec2());
+                if !row.y_range().contains(note.pos.y) {
+                    failures.push(format!(
+                        "wrong row for {call}: {average:?}, row {row:?}, note {:?}",
+                        note.pos
+                    ));
+                }
+                assert!(note.pos.x > row.right(), "{call}: {average:?}");
+                let rect = egui::Rect::from_min_size(note.pos, note.galley.size());
+                if !clip.contains_rect(rect) {
+                    failures.push(format!(
+                        "clipped note for {call}: {average:?}, note {rect:?}, clip {clip:?}"
+                    ));
+                }
+            }
+            if notes[0].0.pos.y == notes[1].0.pos.y {
+                assert!(notes[0].0.pos.x + notes[0].0.galley.size().x < notes[1].0.pos.x);
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

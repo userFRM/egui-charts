@@ -191,10 +191,10 @@ pub trait Broker: MaybeSend + 'static {
     ///
     /// The first page of a request holds the newest entries of its range
     /// and each page after it, asked for with the [`next`](HistoryPage::next) cursor, the entries
-    /// before the previous one. Entries that were pushed live may appear again in a page: an order
-    /// is matched by its id and other events by value, so repeat them unchanged. Answer for the
-    /// account `connect` last served; a consumer drops an answer that arrives after the account
-    /// changed.
+    /// before the previous one. Orders match by order id. Fills with an [`Execution::id`] match
+    /// by fill id; an older page does not overwrite a live correction. Other entries, including
+    /// fills without ids, match by value, so repeat them unchanged. Answer for the account
+    /// `connect` last served; a consumer drops an answer after the account changed.
     ///
     /// The account panel asks once the account arrived, while the broker is live, and the user
     /// scrolls to the end of a history: first for the range that ends one second after the oldest
@@ -285,6 +285,7 @@ pub enum AccountEvent {
     Position(Position),
     /// One fill, drawn on charts of its order's symbol, or its own
     /// [`Execution::symbol`] when the order is unknown: push the order first or set the symbol.
+    /// With an [`Execution::id`], a live report replaces the retained fill with that id.
     Execution(Execution),
     /// A completed position, closed or reversed, for the closed positions history.
     ClosedPosition(ClosedPosition),
