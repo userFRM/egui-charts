@@ -708,7 +708,35 @@ mod tests {
         assert!(calculation.iter().any(|bar| bar.time == containing));
         // A High run on the hourly chart fills on the demo's 10-minute bars. Its report then
         // turns stale: following the bar appended above needs finer history the feed lacks.
-        app.strategy_report.set_bar_detail(BarDetail::High);
+        // High is picked in the Backtest settings form, scrolled until Bar detail shows.
+        click(&mut app, "Backtest settings");
+        let shown = (0..60).any(|_| {
+            let output = frame(&mut app, vec![]);
+            let shown = output.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Bar detail" && shape.clip_rect.contains_rect(text.visual_bounding_rect())));
+            output.drop_without_applying_deltas();
+            if !shown {
+                let wheel = Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -60.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                };
+                let inside = Event::PointerMoved(egui::pos2(300.0, 820.0));
+                frame(&mut app, vec![inside, wheel]).drop_without_applying_deltas();
+                for _ in 0..8 {
+                    frame(&mut app, vec![]).drop_without_applying_deltas();
+                }
+            }
+            shown
+        });
+        assert!(shown, "Bar detail is out of view");
+        click(&mut app, "Default");
+        for _ in 0..3 {
+            frame(&mut app, vec![]).drop_without_applying_deltas();
+        }
+        click(&mut app, "High");
+        assert_eq!(app.strategy_report.bar_detail(), BarDetail::High);
         click(&mut app, "Run");
         for _ in 0..100 {
             frame(&mut app, vec![]).drop_without_applying_deltas();
