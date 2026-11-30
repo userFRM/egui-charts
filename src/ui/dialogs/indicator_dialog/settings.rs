@@ -3239,6 +3239,128 @@ mod tests {
         }
     }
 
+    /// A text input previews and applies the spaces typed around it, or spaces alone, and
+    /// Cancel restores the text it opened with.
+    #[test]
+    fn text_inputs_preview_apply_and_cancel_as_typed() {
+        use crate::model::{Bar, BarData};
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        use crate::widget::Chart;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let bars = vec![Bar::new(
+            chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            10.0,
+            14.0,
+            8.0,
+            12.0,
+            1.0,
+        )];
+        let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+        chart.set_timeframe(Timeframe::Min1);
+        let study = CustomIndicator::new("Text study", |_| Vec::new())
+            .with_inputs(
+                vec![StudyInput::new(
+                    "caption",
+                    "Caption",
+                    InputValue::Text("base".into()),
+                    InputKind::Text,
+                )],
+                |bars, inputs, _, _| {
+                    let InputValue::Text(text) = &inputs[0].value else {
+                        unreachable!()
+                    };
+                    vec![IndicatorValue::Single(text.len() as f64); bars.len()]
+                },
+            )
+            .unwrap();
+        let id = chart.add_indicator(Box::new(study));
+        let mut dialog = IndicatorSettingsDialog::default();
+        for (action, typed) in [("Cancel", "   "), ("Apply", " padded ")] {
+            assert!(dialog.open_for_chart(&chart, id));
+            let mut applied = None;
+            let mut harness = Harness::builder()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .with_size(egui::vec2(1440.0, 900.0))
+                .build_ui(|ui| {
+                    chart.show(ui);
+                    if let Some(edit) =
+                        dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), &mut chart)
+                    {
+                        applied = Some(edit);
+                    }
+                });
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::Role::TextInput, "Caption")
+                .click();
+            harness.run();
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness
+                .get_by_role_and_label(egui::Role::TextInput, "Caption")
+                .type_text(typed);
+            harness.run();
+            assert_eq!(
+                harness
+                    .get_by_role_and_label(egui::Role::TextInput, "Caption")
+                    .value()
+                    .as_deref(),
+                Some(typed)
+            );
+            drop(harness);
+            let study = chart.indicators().find(|(i, _)| *i == id).unwrap().1;
+            assert_eq!(study.values().value(0, 0), Some(typed.len() as f64));
+            let mut harness = Harness::builder()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .with_size(egui::vec2(1440.0, 900.0))
+                .build_ui(|ui| {
+                    chart.show(ui);
+                    if let Some(edit) =
+                        dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), &mut chart)
+                    {
+                        applied = Some(edit);
+                    }
+                });
+            harness.run();
+            harness.get_by_label(action).click();
+            harness.run();
+            drop(harness);
+            let expected = if action == "Apply" {
+                let edit = applied.unwrap();
+                assert_eq!(
+                    edit.inputs
+                        .iter()
+                        .find(|(input, _)| input == "caption")
+                        .map(|(_, value)| value),
+                    Some(&InputValue::Text(typed.into()))
+                );
+                chart.user_action(|chart| {
+                    chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .apply_settings(&edit.inputs, edit.settings)
+                        .unwrap();
+                });
+                typed
+            } else {
+                assert!(applied.is_none());
+                "base"
+            };
+            let study = chart.indicator_mut(id).unwrap();
+            assert_eq!(
+                study
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "caption")
+                    .unwrap()
+                    .value,
+                InputValue::Text(expected.into())
+            );
+            study.calculate(&bars);
+            assert_eq!(study.values().value(0, 0), Some(expected.len() as f64));
+        }
+    }
+
     #[test]
     fn study_outputs_are_withheld_at_the_chained_study_cap() {
         use crate::studies::{RSI, StudySource};
