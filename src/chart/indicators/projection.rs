@@ -349,7 +349,7 @@ mod tests {
                                     .iter()
                                     .any(|shape| match &shape.shape {
                                         Shape::Mesh(mesh) => {
-                                            mesh.indices.chunks_exact(3).any(|tri| {
+                                            mesh.indices.as_chunks::<3>().0.iter().any(|tri| {
                                                 let v = [tri[0], tri[1], tri[2]]
                                                     .map(|index| &mesh.vertices[index as usize]);
                                                 v.iter().all(|v| v.color == color)
