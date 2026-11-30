@@ -28,7 +28,7 @@ pub(crate) fn compile(error: &ParseError, source: &str) -> ScriptError {
 
 /// The word that starts at `span` in `source`.
 fn word_at(source: &str, span: crate::runtime::program::Span) -> Option<&str> {
-    let line = source.lines().nth((span.line as usize).checked_sub(1)?)?;
+    let line = &source[crate::line_range(source, span.line as usize)?];
     let start = line
         .char_indices()
         .nth((span.column as usize).checked_sub(1)?)?
@@ -110,7 +110,7 @@ fn not_found(signature: &str) -> String {
 
 /// The name before the `[` at `span`, which read an earlier bar of a value without history.
 fn named_history(source: &str, span: crate::runtime::program::Span) -> Option<&str> {
-    let line = source.lines().nth((span.line as usize).checked_sub(1)?)?;
+    let line = &source[crate::line_range(source, span.line as usize)?];
     let bracket = line
         .char_indices()
         .nth((span.column as usize).checked_sub(1)?)?
