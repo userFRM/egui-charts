@@ -8,7 +8,8 @@ use crate::chart::TradingLineAction;
 use crate::data::FeedError;
 use crate::localization as l10n;
 use crate::model::{
-    OrderId, OrderPreview, OrderRequest, OrderStatus, OrderType, TimeInForce, TradingRules,
+    OrderId, OrderPreview, OrderRequest, OrderStatus, OrderType, Position, TimeInForce,
+    TradingRules,
 };
 use crate::services::{AccountEvent, HistoryKind, HistoryPage};
 use crate::ui_kit::notifications::{Toast, ToastKind, Toasts};
@@ -327,32 +328,50 @@ impl Trading {
                 }
             }
             AccountEvent::Position(position) => {
-                let (kept, withdrawn): (Vec<_>, Vec<_>) = std::mem::take(&mut self.placing)
-                    .into_iter()
-                    .partition(|(_, old, ..)| {
-                        old.symbol != position.symbol
-                            || (old.quantity == position.quantity
-                                && old.average_price == position.average_price)
-                    });
-                self.placing = kept;
+                // First pricing completes the same holding. Remember that basis so a later
+                // change still withdraws any action waiting for confirmation or trading rules.
+                let superseded = |old: &mut Position| {
+                    if old.symbol != position.symbol {
+                        return false;
+                    }
+                    if old.quantity != position.quantity {
+                        return true;
+                    }
+                    if let Some(entry) = old.known_average_price() {
+                        return Some(entry) != position.known_average_price();
+                    }
+                    if let Some(entry) = position.known_average_price() {
+                        old.average_price = entry;
+                        old.average_price_unknown = false;
+                    }
+                    false
+                };
+                let withdrawn: Vec<_> = self
+                    .placing
+                    .extract_if(.., |(_, old, ..)| superseded(old))
+                    .collect();
                 for (_, _, order, purpose) in withdrawn {
                     self.refuse(
                         Sent::Place(order, purpose),
                         "the position changed before the order was sent",
                     );
                 }
-                if matches!(&self.pending,
-                    Some(TradingLineAction::Close(old) | TradingLineAction::Reverse(old) | TradingLineAction::Exit(old, _))
-                    if old.symbol == position.symbol
-                        && (old.quantity != position.quantity || old.average_price != position.average_price))
-                {
+                let stale = match &mut self.pending {
+                    Some(
+                        TradingLineAction::Close(old)
+                        | TradingLineAction::Reverse(old)
+                        | TradingLineAction::Exit(old, _),
+                    ) => superseded(old),
+                    _ => false,
+                };
+                if stale {
                     self.pending = None;
                 }
-                if self.protecting.as_ref().is_some_and(|(old, _, _)| {
-                    old.symbol == position.symbol
-                        && (old.quantity != position.quantity
-                            || old.average_price != position.average_price)
-                }) {
+                if self
+                    .protecting
+                    .as_mut()
+                    .is_some_and(|(old, _, _)| superseded(old))
+                {
                     self.protecting = None;
                 }
                 self.positions.retain(|open| open.symbol != position.symbol);
@@ -1564,6 +1583,45 @@ mod tests {
         assert_ne!(trading.account_panel.fills.executions[0].order, old_id);
     }
 
+    #[test]
+    fn a_waiting_protective_order_survives_first_pricing_but_not_a_changed_holding() {
+        let ctx = egui::Context::default();
+        for (next, should_send) in [
+            (None, true),
+            (Some((2.0, 11.0)), false),
+            (Some((1.0, 10.0)), false),
+        ] {
+            let position = Position::without_average_price("SYM", 2.0);
+            let broker = Arc::new(Recorder {
+                state: vec![AccountEvent::Position(position.clone())],
+                ..Default::default()
+            });
+            let mut trading = Trading::default();
+            trading.set_service(broker.clone());
+            let mut toasts = Toasts::new();
+            trading.poll(&ctx, &mut toasts);
+            let exit =
+                crate::chart::exit_request(&position, crate::model::PositionBracket::StopLoss, 9.0);
+            trading.execute(Some(TradingLineAction::Exit(position, exit.clone())));
+            let (_, rules) = broker.rules.lock().unwrap().pop().expect("pending rules");
+            for (qty, entry) in std::iter::once((2.0, 10.0)).chain(next) {
+                trading.apply(
+                    &ctx,
+                    AccountEvent::Position(Position::new("SYM", qty, entry)),
+                    &mut toasts,
+                );
+            }
+            rules.send(Ok(TradingRules::new("SYM")));
+            trading.poll(&ctx, &mut toasts);
+            let placed = broker.placed.lock().unwrap();
+            if should_send {
+                assert_eq!(placed.as_slice(), [exit]);
+            } else {
+                assert!(placed.is_empty(), "sent stale protection after {next:?}");
+            }
+        }
+    }
+
     /// A close the user confirmed waits for the trading rules of its symbol; when the stream lags
     /// before their answer is read, the close is reported as refused, as when the broker stops
     /// being live, and never sent, so the position stays open. A regression drops the close
@@ -1794,6 +1852,7 @@ mod tests {
                 AccountEvent::Order(invalid_order),
                 AccountEvent::Order(invalid_level),
                 AccountEvent::Position(Position::new("SYM", bad, 100.0)),
+                AccountEvent::Position(Position::new("SYM", 2.0, bad)),
             ] {
                 trading.apply(&egui::Context::default(), event, &mut toasts);
                 assert_eq!(trading.account, Some(account.clone()));
