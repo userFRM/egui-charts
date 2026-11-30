@@ -1,6 +1,7 @@
 //! Signals read public study columns at the signal bar and its predecessor; Parabolic SAR also
-//! reads the trend of its SAR on those bars. A crossing requires a strict inequality now and the
-//! opposite inequality or equality one bar ago.
+//! reads the trend of its SAR on those bars, or with forecast stops the SAR its last closed bar
+//! forecasts. A crossing requires a strict inequality now and the opposite inequality or equality
+//! one bar ago.
 
 use super::{StrategyFactory, number, number_input, set_input, timeframe};
 use crate::model::{Bar, OrderSide, OrderType, PriceSource, StudySource, Timeframe};
@@ -89,8 +90,22 @@ impl StudyStrategy {
                 InputValue::Timeframe(None),
                 InputKind::Timeframe,
             )],
-            // Held here, not in the study, so that setting one never moves another.
-            Rule::Sar => ParabolicSAR::default().inputs(),
+            // Held here, not in the study, so that setting one never moves another. The
+            // factors take forecast-stop values in any order; `validate_inputs` checks the
+            // study's bounds for stops after a reversal.
+            Rule::Sar => {
+                let mut inputs = ParabolicSAR::default().inputs();
+                for input in &mut inputs {
+                    input.kind = InputKind::Number(0.0, f64::MAX);
+                }
+                inputs.push(StudyInput::new(
+                    "orders",
+                    "Orders",
+                    InputValue::Choice(0),
+                    InputKind::Choice(vec!["Stop after reversal".into(), "Forecast stop".into()]),
+                ));
+                inputs
+            }
             Rule::Rsi | Rule::Stochastic => {
                 let (low, high) = if matches!(rule, Rule::Rsi) {
                     (30., 70.)
@@ -170,6 +185,15 @@ impl StudyStrategy {
             Some(StudySource::Price(source)) => source,
             _ => PriceSource::Close,
         }
+    }
+
+    /// Whether Parabolic SAR keeps a stop at the next bar's forecast after every closed bar.
+    fn forecast(&self) -> bool {
+        matches!(self.rule, Rule::Sar)
+            && self
+                .inputs
+                .iter()
+                .any(|input| input.id == "orders" && input.value == InputValue::Choice(1))
     }
 }
 
@@ -295,10 +319,16 @@ impl Strategy for StudyStrategy {
         {
             return Err("oversold must be below overbought");
         }
-        if matches!(self.rule, Rule::Sar)
-            && number(&self.inputs, "initial_af") > number(&self.inputs, "max_af")
-        {
-            return Err("start must not be above max value");
+        if matches!(self.rule, Rule::Sar) && !self.forecast() {
+            let factors = ["initial_af", "af_step", "max_af"].map(|id| number(&self.inputs, id));
+            if !factors.iter().all(|factor| (0.001..=1.0).contains(factor)) {
+                return Err(
+                    "start, increment and max value must be from 0.001 to 1 for stops after a reversal",
+                );
+            }
+            if factors[0] > factors[2] {
+                return Err("start must not be above max value");
+            }
         }
         if matches!(self.rule, Rule::Rating)
             && let (Some(chart), Some(interval)) =
@@ -339,6 +369,24 @@ impl Strategy for StudyStrategy {
     }
 
     fn prepare(&mut self, bars: &[Bar]) {
+        if self.forecast() {
+            let input = |id: &str| number(&self.inputs, id);
+            self.signals = ParabolicSAR::forecasts(
+                input("initial_af"),
+                input("af_step"),
+                input("max_af"),
+                bars,
+            )
+            .into_iter()
+            .map(|bar| match bar {
+                // A stop against the trend at the forecast; `on_bar` cancels the other side.
+                Some(bar) if bar.up => [None, Some(OrderType::Stop(bar.next))],
+                Some(bar) => [Some(OrderType::Stop(bar.next)), None],
+                None => [None; 2],
+            })
+            .collect();
+            return;
+        }
         if matches!(self.rule, Rule::Sar) {
             let input = |id: &str| number(&self.inputs, id);
             self.studies[0] = Box::new(ParabolicSAR::new(
@@ -491,6 +539,10 @@ impl Strategy for StudyStrategy {
         let Some(&signals) = self.signals.get(at) else {
             return;
         };
+        // Forecast stops move at bar closes only, as the forecast needs the whole bar.
+        if self.forecast() && context.is_forming_bar() {
+            return;
+        }
         let expired = self.expired(signals, context, at);
         // Both (index 2) trades as Bollinger Bands does, in the loop below.
         if matches!(self.rule, Rule::DirectedBollinger)
