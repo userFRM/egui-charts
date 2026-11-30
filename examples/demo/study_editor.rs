@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// The native sample study, still registered so that charts saved with it open.
 const TITLE: &str = "Sample close difference";
-const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"message\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
+const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
     pub open: bool,
@@ -691,6 +691,34 @@ mod tests {
         );
     }
 
+    /// Clicks the control named `label` through AccessKit, as assistive technology does, which
+    /// reaches a list entry scrolled out of view too.
+    fn activate(app: &mut DemoApp, ctx: &egui::Context, label: &str) {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        ctx.enable_accesskit();
+        let output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let update = output.platform_output.accesskit_update.as_ref();
+        let nodes = update.expect("an AccessKit update").nodes.clone();
+        output.drop_without_applying_deltas();
+        let (target_node, _) = *super::super::tests::control(&nodes, label);
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: None,
+        };
+        render(app, ctx, vec![Event::AccessKitActionRequest(request)]);
+    }
+
     fn edit(app: &mut DemoApp, ctx: &egui::Context, old: &str, new: &str) {
         click(app, ctx, old);
         render(
@@ -1223,12 +1251,11 @@ mod tests {
         }
     }
 
-    /// An applied script's alert calls are conditions of its study, its calls of raise_alert one
-    /// after those it declares: Add alert offers them, the alerts fire on them, the raised one
-    /// with the message the script built, and they are still there after a restart.
+    /// Add alert and Quick alert offer the declared and raised conditions, deliver default and
+    /// per-bar messages, and restore each saved alert and its study after a restart.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
-        use egui_charts::model::{Alert, AlertCondition, AlertSource};
+        use egui_charts::model::{AlertCondition, AlertSource};
         let ctx = egui::Context::default();
         // A fixed time keeps the generated feed the same on every run.
         let mut app = DemoApp::new_at(
@@ -1242,83 +1269,149 @@ mod tests {
         app.execute_search_command(&ctx, "sample-study");
         app.sample_study.editor.open_document(
             "Positive close",
-            "alert(\"Close above zero\", close > 0.0);\n\
+            "alert(\"Close above zero\", close > 0.0, \"{{ticker}} closed above zero\");\n\
              if close > 0.0 { raise_alert(\"Close \" + close); }\n\
              plot(\"Close\", close);",
         );
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
 
-        let mut saved = Vec::new();
-        for (offered, number) in [
-            ("Positive close: Close above zero", 0),
-            ("Positive close: Any raise_alert call", 1),
-        ] {
-            app.open_alert(None);
-            let (source, _) = (app.alert_dialog.sources.iter())
-                .find(|(_, name)| name.to_string() == offered)
-                .cloned()
-                .expect("the dialog offers the script's conditions");
-            assert!(
-                matches!(source, AlertSource::StudyCondition { condition, .. } if condition == number),
-                "{offered}"
-            );
-            app.alert_dialog.alert.source = source.clone();
-            app.alert_dialog.alert.condition = AlertCondition::Holds;
+        let inputs = app.chart.alert_inputs();
+        // "Study condition" chooses the first declared condition by default.
+        let conditions: Vec<_> = (inputs.sources.iter())
+            .filter(|(source, _)| matches!(source, AlertSource::StudyCondition { .. }))
+            .cloned()
+            .collect();
+        let [(source, name), (raised, raised_name)] = conditions.as_slice() else {
+            panic!("{conditions:?}");
+        };
+        assert!(matches!(
+            source,
+            AlertSource::StudyCondition { condition: 0, .. }
+        ));
+        assert_eq!(name.to_string(), "Positive close: Close above zero");
+        assert_eq!(name.default_message(), Some("{{ticker}} closed above zero"));
+        assert!(matches!(
+            raised,
+            AlertSource::StudyCondition { condition: 1, .. }
+        ));
+        assert_eq!(
+            raised_name.to_string(),
+            "Positive close: Any raise_alert call"
+        );
+        assert_eq!(raised_name.default_message(), None);
+        let study = inputs
+            .studies
+            .iter()
+            .find(|study| study.name == "Positive close")
+            .expect("the applied script's study");
+        assert!(
+            matches!(source, AlertSource::StudyCondition { id, .. } if *id == study.id.to_string())
+        );
+        // Quick alert goes first so opening the dialog cannot supply its sources or inputs.
+        app.sample_study.open = false;
+        for (number, quick) in [(0, true), (0, false), (1, false)] {
+            let (source, name) = &conditions[number];
+            let source = source.clone();
+            let message = name.default_message().unwrap_or_default();
             let created = app.alert_host.engine().alerts().len();
-            // The modal places its controls from its second frame on.
-            render(&mut app, &ctx, Vec::new());
-            click(&mut app, &ctx, "Save alert");
+            let fired = app.alerts.log().len();
+            if quick {
+                activate(&mut app, &ctx, "Alerts");
+                assert!(app.open_panel == Some(super::super::SidePanel::Alerts));
+                activate(&mut app, &ctx, "Quick alert");
+                activate(&mut app, &ctx, "Condition");
+                activate(&mut app, &ctx, "Study condition");
+                activate(&mut app, &ctx, "Create alert");
+            } else {
+                app.open_alert(None);
+                assert_eq!(app.alert_dialog.sources, inputs.sources);
+                // The modal places its controls from its second frame on.
+                render(&mut app, &ctx, Vec::new());
+                activate(&mut app, &ctx, "Condition");
+                activate(&mut app, &ctx, "Study condition");
+                if number == 1 {
+                    activate(&mut app, &ctx, "Source");
+                    activate(&mut app, &ctx, "Positive close: Any raise_alert call");
+                }
+                let chosen = &app.alert_dialog.alert;
+                assert_eq!(chosen.source, source);
+                assert_eq!(chosen.condition, AlertCondition::Holds);
+                assert_eq!(chosen.message, message);
+                click(&mut app, &ctx, "Save alert");
+            }
             let alerts = app.alert_host.engine().alerts();
             assert_eq!(alerts.len(), created + 1);
             let alert = alerts.last().unwrap().clone();
             assert_eq!(alert.source, source);
-            saved.push(alert);
-        }
+            assert_eq!(alert.condition, AlertCondition::Holds);
+            assert_eq!(alert.message, message);
+            let captured = alert.inputs.as_ref().expect("captured creation inputs");
+            assert_eq!(captured.studies, inputs.studies);
+            assert_eq!(captured.sources, inputs.sources);
+            assert_eq!(
+                captured
+                    .sources
+                    .iter()
+                    .find(|(saved, _)| *saved == source)
+                    .unwrap()
+                    .1
+                    .default_message(),
+                name.default_message()
+            );
 
-        // Every close of the generated feed is above zero, so each alert fires once.
-        let fired = app.alerts.log().len();
-        for _ in 0..1_000 {
-            super::super::tests::finish_feed(&app.alert_live);
-            app.poll_alerts(&ctx);
-            if app.alerts.log().len() >= fired + 2 {
-                break;
+            // Every close of the generated feed is above zero, so each alert fires once.
+            for _ in 0..1_000 {
+                super::super::tests::finish_feed(&app.alert_live);
+                app.poll_alerts(&ctx);
+                if app.alerts.log().len() > fired {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for _ in 0..4 {
-            super::super::tests::finish_feed(&app.alert_live);
-            app.poll_alerts(&ctx);
-        }
-        let log: Vec<_> = app.alerts.log().iter().skip(fired).collect();
-        assert_eq!(log.len(), 2);
-        let entry = |alert: &Alert| (log.iter()).find(|entry| Some(&entry.id) == alert.id.as_ref());
-        assert!(entry(&saved[0]).is_some());
-        let raised = entry(&saved[1]).expect("the raised condition fires");
-        let close = raised.message.strip_prefix("Close ").map(str::parse::<f64>);
-        assert!(
-            close.is_some_and(|close| close.is_ok_and(|close| close > 0.0)),
-            "{}",
-            raised.message
-        );
+            for _ in 0..4 {
+                super::super::tests::finish_feed(&app.alert_live);
+                app.poll_alerts(&ctx);
+            }
+            assert_eq!(app.alerts.log().len(), fired + 1);
+            let delivered = app.alerts.log().back().unwrap();
+            assert_eq!(Some(&delivered.id), alert.id.as_ref());
+            if number == 0 {
+                assert_eq!(delivered.message, "SAMPLE closed above zero");
+            } else {
+                let close = delivered
+                    .message
+                    .strip_prefix("Close ")
+                    .map(str::parse::<f64>);
+                assert!(
+                    close.is_some_and(|close| close.is_ok_and(|close| close > 0.0)),
+                    "{}",
+                    delivered.message
+                );
+            }
 
-        // The restarted application keeps the alerts and the study their conditions belong to.
-        let answered = super::super::owndata::store::Saved {
-            asked: true,
-            ..Default::default()
-        };
-        answered.save(&app.storage);
-        let mut stored = Memory::default();
-        app.save(&mut stored);
-        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        cc.storage = Some(&stored);
-        let restored = DemoApp::new(&cc);
-        let restored_alerts = restored.alert_host.engine().alerts();
-        for alert in &saved {
-            let kept = restored_alerts.iter().find(|kept| kept.id == alert.id);
-            assert_eq!(kept.map(|kept| &kept.source), Some(&alert.source));
+            // The restarted application keeps the alert and the study its condition belongs to.
+            let answered = super::super::owndata::store::Saved {
+                asked: true,
+                ..Default::default()
+            };
+            answered.save(&app.storage);
+            let mut saved = Memory::default();
+            app.save(&mut saved);
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&saved);
+            let restored = DemoApp::new(&cc);
+            let restored_alerts = restored.alert_host.engine().alerts();
+            let kept = restored_alerts
+                .iter()
+                .find(|kept| kept.id == alert.id)
+                .unwrap();
+            assert_eq!(kept.source, source);
+            assert_eq!(kept.message, alert.message);
+            assert_eq!(kept.inputs, alert.inputs);
+            assert!(restored.indicator_dialog.factory().has("Positive close"));
+            app.open_panel = None;
         }
-        assert!(restored.indicator_dialog.factory().has("Positive close"));
     }
 
     #[test]

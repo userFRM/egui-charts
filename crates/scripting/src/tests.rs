@@ -632,6 +632,10 @@ fn scripts_are_refused_at_their_line_and_column() {
         .map(|i| format!("alert(\"a{i}\", true);\n"))
         .chain(["plot(\"x\", 1.0);".into()])
         .collect();
+    let long = format!(
+        "alert(\"x\", true, \"{}\");\nplot(\"x\", 1.0);",
+        "m".repeat(4001)
+    );
     let mut factory = IndicatorFactory::new();
     let script = compile("plot(\"x\", close);");
     factory.register("Script", move || Box::new(script.study()));
@@ -843,7 +847,7 @@ fn scripts_are_refused_at_their_line_and_column() {
         ),
         // The `;` after the 41st.
         (histories.as_str(), 41, 29, "at most 40 histories"),
-        // An alert's message is read when the script compiles: the token after the `(`.
+        // An alert's name is read when the script compiles: the token after the `(`.
         (
             "let m = \"x\";\nalert(m, true);\nplot(\"x\", 1.0);",
             2,
@@ -866,7 +870,7 @@ fn scripts_are_refused_at_their_line_and_column() {
             "alert(\" \", true);\nplot(\"x\", 1.0);",
             1,
             7,
-            "the message is empty",
+            "the name is empty",
         ),
         (
             "alert(\"Any raise_alert call\", true);\nplot(\"x\", 1.0);",
@@ -879,10 +883,49 @@ fn scripts_are_refused_at_their_line_and_column() {
             "alert(\"x\");\nplot(\"x\", 1.0);",
             1,
             10,
-            "a message and a condition",
+            "a name and a condition",
         ),
-        // The 33rd message.
+        // The 33rd name.
         (alerts.as_str(), 33, 7, "at most 32 alerts"),
+        // So is its message: the token after the condition's `,`.
+        (
+            "let m = \"y\";\nalert(\"x\", true, m);\nplot(\"x\", 1.0);",
+            2,
+            18,
+            "the message is a string",
+        ),
+        (
+            "alert(\"x\", true, \"a\\\"b\");\nplot(\"x\", 1.0);",
+            1,
+            18,
+            "the message is a string",
+        ),
+        (
+            "alert(\"x\", true, \"a\" + \"b\");\nplot(\"x\", 1.0);",
+            1,
+            18,
+            "the message is a string",
+        ),
+        (
+            "alert(\"x\", true, \" \");\nplot(\"x\", 1.0);",
+            1,
+            18,
+            "the message is empty",
+        ),
+        (long.as_str(), 1, 18, "at most 4000 characters"),
+        (
+            "alert(\"x\", true, \"a\");\nalert(\"x\", false, \"b\");\nplot(\"x\", 1.0);",
+            2,
+            19,
+            "alert \"x\" already has another message",
+        ),
+        // The `,` where the call should end.
+        (
+            "alert(\"x\", true, \"m\", 1);\nplot(\"x\", 1.0);",
+            1,
+            21,
+            "a name, a condition and a message",
+        ),
         // An alert is no plot.
         ("alert(\"x\", true);", 1, 1, "needs at least one plot"),
         // The `;` after the call: bar colours repaint the price bars.
@@ -1165,7 +1208,7 @@ fn reference_names_compile_as_listed() {
                         "side" => "\"long\"",
                         "options" => "#{}",
                         "profit" | "loss" => "1.0",
-                        "message" => "\"m\"",
+                        "name" | "message" => "\"m\"",
                         "condition" => "true",
                         "r" | "g" => "10",
                         "alpha" => "0.5",
@@ -1664,7 +1707,7 @@ fn raised_alerts_carry_the_messages_of_their_bar() {
     let script = compile(
         "if close > open { raise_alert(\"Up to \" + close); }\n\
          if bar_index == 2 { raise_alert(\"Before \" + close[1]); }\n\
-         alert(\"Up\", close > open);\n\
+         alert(\"Up\", close > open, \"{{ticker}} rose to {{close}}\");\n\
          plot(\"Close\", close);",
     );
     let messages = |study: &CustomIndicator, condition: usize| -> Vec<Option<String>> {
@@ -1675,6 +1718,11 @@ fn raised_alerts_carry_the_messages_of_their_bar() {
     let some = |text: &str| Some(text.to_owned());
     let mut study = calculated(&script, &opens_closes(&prices));
     assert_eq!(study.alert_conditions(), ["Up", "Any raise_alert call"]);
+    assert_eq!(
+        study.alert_condition_message(0).as_deref(),
+        Some("{{ticker}} rose to {{close}}")
+    );
+    assert_eq!(study.alert_condition_message(1), None);
     // Closes 101 above 100, 100.5 below 101, and 102.5 above 100.5 after a close of 100.5.
     assert_eq!(
         messages(&study, 1),
@@ -1701,6 +1749,32 @@ fn raised_alerts_carry_the_messages_of_their_bar() {
     let study = calculated(&failing, &opens_closes(&prices));
     assert_eq!(study.alert_conditions(), ["Any raise_alert call"]);
     assert_eq!(messages(&study, 0), [some("Bar 0.0"), None, None]);
+}
+
+/// Item 1 of "Remaining items for alerts declared in scripts" on #3631: a call gives its
+/// condition a default message apart from its name, in double quotes or as a raw string, and a
+/// message on a later call of a name changes no condition's number.
+#[test]
+fn alert_messages_stay_apart_from_condition_names() {
+    let script = compile(
+        r##"alert("Up", close > open);
+alert("Wide", max(close, open) > 100.0, #"{"text": "{{close}}"}"#);
+if bar_index == 1 { alert("Up", false, "{{ticker}} rose to {{close}}"); }
+plot("Close", close);"##,
+    );
+    let study = calculated(&script, &opens_closes(&[(100.0, 101.0), (101.0, 102.0)]));
+    assert_eq!(study.alert_conditions(), ["Up", "Wide"]);
+    let message = |condition| study.alert_condition_message(condition);
+    assert_eq!(message(0).as_deref(), Some("{{ticker}} rose to {{close}}"));
+    assert_eq!(message(1).as_deref(), Some(r#"{"text": "{{close}}"}"#));
+    assert_eq!(message(2), None);
+    // Bar 1 calls Up with true, then false; the larger of 101 and 100, then of 102 and 101, is
+    // above 100.
+    let holds = |condition| [0, 1].map(|bar| study.alert_condition(condition, bar));
+    assert_eq!(holds(0), [Some(true), Some(false)]);
+    assert_eq!(holds(1), [Some(true), Some(true)]);
+    let study = compile("alert(\"Up\", close > open);\nplot(\"Close\", close);").study();
+    assert_eq!(study.alert_condition_message(0), None);
 }
 
 /// Items 1 and 2 of "Per-bar colours in scripts" on #3631: a plot's colour follows an expression
@@ -2746,8 +2820,12 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     // The limit is below every low, so nothing fills.
     let waiting = "entry(\"Long\", \"long\", #{ qty: 1, limit: 1.0 });\n\
                    alert(\"Up close\", close > open);";
+    let messaged = waiting.replace(
+        "alert(\"Up close\", close > open)",
+        "alert(\"Rising\", close > open, \"Up close\")",
+    );
     // Study-only raised messages must not add strategy alerts beside the declared conditions.
-    let raised = format!("{waiting}\nraise_alert(\"Close \" + close);");
+    let raised = format!("{messaged}\nraise_alert(\"Close \" + close);");
     let failing = "alert(\"Up close\", close > open);\n\
                    if bar_index == 2 { entry(\"Long\", \"up\"); }";
     let dip = "if bar_index == 2 && position() == 0.0 {\n\
@@ -2793,6 +2871,7 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
         (holding, false, false, closed_only, long(103.0), None),
         (waiting, true, false, each_update, vec![], None),
         (raised.as_str(), true, false, each_update, vec![], None),
+        (messaged.as_str(), true, false, each_update, vec![], None),
         (failing, false, false, errored, vec![], wrong_side),
         (dip, true, true, after_fill, long(101.75), None),
     ] {

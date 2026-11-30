@@ -125,6 +125,14 @@ pub(crate) struct HistoryDecl {
     pub interval: TextRef,
 }
 
+/// An `alert` condition a script declares: its name, and the message an alert on it starts with
+/// when a call gives one.
+#[derive(Clone, Debug)]
+pub(crate) struct AlertDecl {
+    pub name: String,
+    pub message: Option<String>,
+}
+
 /// Which drawing helpers a script calls, read when it compiles, so the study states before it
 /// runs what it may draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -150,9 +158,9 @@ pub(crate) struct ScriptSpec {
     pub studies: Vec<StudyDecl>,
     pub plots: Vec<PlotDecl>,
     pub fills: Vec<FillDecl>,
-    /// The messages of the script's alert calls, in order of first appearance, then [`RAISED`]
+    /// The alert calls of the script, by name in order of first appearance, then [`RAISED`]
     /// when it calls `raise_alert`.
-    pub alerts: Vec<String>,
+    pub alerts: Vec<AlertDecl>,
     /// The drawing helpers the script calls, read when it compiles.
     pub calls: DrawingCalls,
 }
@@ -173,11 +181,11 @@ impl ScriptSpec {
 
     /// Whether the script calls `raise_alert`, whose condition is the last of `alerts`.
     pub fn raises(&self) -> bool {
-        self.alerts.last().is_some_and(|name| name == RAISED)
+        self.alerts.last().is_some_and(|alert| alert.name == RAISED)
     }
 
     /// The alert conditions the script declares with `alert`, the first of `alerts`.
-    pub fn declared_alerts(&self) -> &[String] {
+    pub fn declared_alerts(&self) -> &[AlertDecl] {
         &self.alerts[..self.alerts.len() - usize::from(self.raises())]
     }
 }

@@ -505,7 +505,8 @@ pub trait Indicator: Send + ConcreteStudy {
     /// [`alert_condition`](Self::alert_condition) numbers them, such as `"Trend change"`.
     /// The alert dialog lists them after the outputs as `"{study}: {condition}"`, translating
     /// the condition when shown. Keep indices stable across settings changes and releases.
-    /// None by default.
+    /// A condition's default message comes from
+    /// [`alert_condition_message`](Self::alert_condition_message). None by default.
     ///
     /// A host study can declare a condition and construct an alert on it:
     ///
@@ -562,6 +563,16 @@ pub trait Indicator: Send + ConcreteStudy {
     /// condition or bar and where the condition carries none, the default. Like
     /// [`alert_condition`](Self::alert_condition), it ignores plot displacement.
     fn alert_message(&self, _condition: usize, _bar: usize) -> Option<&str> {
+        None
+    }
+
+    /// The message an alert on declared condition `condition` starts with, such as
+    /// `"{{ticker}} turned up at {{close}}"`. The alert dialog and the Quick alert form fill it in
+    /// as the alert's message when the condition is chosen, and its placeholders are filled in
+    /// when the alert fires, as [`Alert::expand_message`](crate::model::Alert::expand_message)
+    /// describes. It is shown as written, not translated. `None` for a condition without one and
+    /// for an unknown condition. None by default.
+    fn alert_condition_message(&self, _condition: usize) -> Option<String> {
         None
     }
 

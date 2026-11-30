@@ -274,6 +274,7 @@ impl AlertDelivery {
 /// let mut inputs = AlertInputs::default();
 /// inputs.calendar = Some(AlertCalendar::new("BTCUSD", None, None));
 /// inputs.studies = vec![AlertStudy::new(0, "RSI", Vec::new())];
+/// inputs.sources = vec![(egui_charts::model::AlertSource::Price, "Price".into())];
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -965,7 +966,9 @@ impl Eq for TPOLevelSource {}
 /// study output, and keeps the English text they make. A host's own name converts from a string
 /// and is translated whole. A name is stored and compared by its English text, which
 /// [`Display`](std::fmt::Display) gives, so names saved as finished text, as alerts and presets
-/// stored every name before names kept their parts, still match the chart's names.
+/// stored every name before names kept their parts, still match the chart's names. A study's
+/// declared condition also carries the message an alert on it starts with
+/// ([`default_message`](Self::default_message)), which equality ignores.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AlertSourceName(SourceName);
@@ -982,6 +985,10 @@ enum SourceName {
         template: String,
         values: BTreeMap<String, String>,
         labels: BTreeMap<String, String>,
+        /// The message an alert on this source starts with, as written; `None` for most sources
+        /// and in names saved before names kept one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// Text translated whole.
     Text(String),
@@ -1003,7 +1010,29 @@ impl AlertSourceName {
             template: template.to_owned(),
             values: owned(values),
             labels: owned(labels),
+            message: None,
         })
+    }
+
+    /// This name with `message` as its default message; an empty message counts as none. A name
+    /// without parts keeps none.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn with_default_message(mut self, message: Option<String>) -> Self {
+        if let SourceName::Parts { message: kept, .. } = &mut self.0 {
+            *kept = message.filter(|message| !message.is_empty());
+        }
+        self
+    }
+
+    /// The message an alert on this source starts with, as written, placeholders included: the
+    /// alert dialog and the Quick alert form fill it in when the source is chosen. A study's
+    /// declared condition takes the one `Indicator::alert_condition_message` gives; other names,
+    /// a host's own included, have none.
+    pub fn default_message(&self) -> Option<&str> {
+        match &self.0 {
+            SourceName::Parts { message, .. } => message.as_deref(),
+            SourceName::Text(_) => None,
+        }
     }
 
     /// The name in the language of `ctx`'s translator: each label looked up whole, then the
@@ -1807,6 +1836,19 @@ mod tests {
         let inputs: AlertInputs = serde_json::from_str(stored).unwrap();
         assert_eq!(inputs.footprint, None);
         assert_eq!(serde_json::to_string(&inputs).unwrap(), stored);
+        // A study condition's name saved before names kept a default message loads without one,
+        // a name with one keeps it, and each saves again unchanged.
+        let saved = r#"{"text":"Rising bars: Close above open","template":"{study}: {condition}","values":{"study":"Rising bars"},"labels":{"condition":"Close above open"}}"#;
+        let with_message = r#"{"text":"Rising bars: Close above open","template":"{study}: {condition}","values":{"study":"Rising bars"},"labels":{"condition":"Close above open"},"message":"{{ticker}} rose"}"#;
+        for (stored, message) in [
+            (saved, None),
+            (with_message, Some("{{ticker}} rose")),
+            (r#""SMA: SMA(2)""#, None),
+        ] {
+            let name: AlertSourceName = serde_json::from_str(stored).unwrap();
+            assert_eq!(name.default_message(), message, "{stored}");
+            assert_eq!(serde_json::to_string(&name).unwrap(), stored);
+        }
     }
 
     #[test]

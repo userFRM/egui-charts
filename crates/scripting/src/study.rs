@@ -444,7 +444,13 @@ impl Resume for ScriptState {
     }
 
     fn alert_conditions(&self) -> Vec<String> {
-        self.script.compiled.spec.alerts.clone()
+        let alerts = self.script.compiled.spec.alerts.iter();
+        alerts.map(|alert| alert.name.clone()).collect()
+    }
+
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        let alert = self.script.compiled.spec.alerts.get(condition)?;
+        alert.message.clone()
     }
 
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
