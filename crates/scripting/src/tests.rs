@@ -833,6 +833,103 @@ fn native_history_calls_equal_the_chart_study() {
     }
 }
 
+/// A run that requests a history the chart has not offered yet leaves the output before it in
+/// place while the study runs, its values, colours, alert conditions and drawings: until a run
+/// has read the history, until the chart offers none, and for good when the run that reads it
+/// stops. A tick while the requesting run is in flight changes none of that.
+#[test]
+fn discovery_keeps_the_last_published_output() {
+    let source = r##"input target = symbol("Symbol", "");
+input slow = bool("Slow", false);
+// Longer than the call that starts the run waits for it.
+if slow && bar_index == 0 { let i = 0; while i < 50000 { i += 1; } }
+let value = study("SMA", period = 1, calculation_symbol = target);
+if value > 100.0 { loop {} }
+plot("x", value, color = if is_na(value) { "#FF0000" } else { "#00FF00" });
+alert("Read", !is_na(value));
+label("x", bar_index, value, "read");
+segment("x", bar_index, value, bar_index, close);
+zone("x", bar_index, bar_index, value + 1.0, value);
+marker(bar_index, value, "up");"##;
+    let closes = |first: f64| opens_closes(&[0.0, 1.0, 2.0].map(|i| (first + i, first + i)));
+    let output = |study: &CustomIndicator| {
+        let bars = 0..study.values().len();
+        let colors: Vec<_> = bars.clone().map(|bar| study.plot_color(0, bar)).collect();
+        let alerts: Vec<_> = bars.map(|bar| study.alert_condition(0, bar)).collect();
+        let (line, labels, markers) = (study.values().line(0), study.labels(), study.markers());
+        let (segments, zones) = (study.price_segments(), study.zones());
+        format!("{line:?} {colors:?} {alerts:?} {labels:?} {markers:?} {segments:?} {zones:?}")
+    };
+    // Whether the requesting run is slow and a tick arrives meanwhile, the first close of the
+    // history where the chart holds it, the limit of a bar, which the run that reads the last
+    // history passes, and the line at the end.
+    let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
+    for (slow, history, bar, expected) in [
+        (false, Some(4.0), long, [4.0, 5.0, 6.0]),
+        (false, None, long, [f64::NAN; 3]),
+        (true, Some(4.0), long, [4.0, 5.0, 6.0]),
+        (true, None, long, [f64::NAN; 3]),
+        (false, Some(400.0), short, [1.0, 2.0, 3.0]),
+    ] {
+        let row = format!("slow {slow}, history {history:?}");
+        let limits = Limits {
+            bar,
+            ..Limits::default()
+        };
+        let mut chart = closes(1.0);
+        let mut study = calculated(&limited(source, limits), &chart);
+        assert_eq!(study.values().line(0), [1.0, 2.0, 3.0], "{row}");
+        let drawn = [
+            study.labels().len(),
+            study.markers().len(),
+            study.price_segments().len(),
+            study.zones().len(),
+        ];
+        assert_eq!(drawn, [3; 4], "{row}");
+        let before = output(&study);
+        let symbol = InputValue::Symbol("OTHER".into());
+        study.set_input("target", symbol).unwrap();
+        study.set_input("slow", InputValue::Toggle(slow)).unwrap();
+        let held = history.map(closes);
+        let clock = BarClock::new(Timeframe::Min1);
+        let started = std::time::Instant::now();
+        let mut from = 0;
+        loop {
+            // A chart offers a study the histories requested before the call that it holds.
+            let requests = study.data_requests().into_iter();
+            let offered = requests.zip(held.iter()).map(|(request, bars)| StudyData {
+                request,
+                bars,
+                clock: clock.clone(),
+                instrument: None,
+                timeframe: Timeframe::Min1,
+                chart: Some(StudyChart {
+                    clock: clock.clone(),
+                    wait_for_close: true,
+                }),
+            });
+            study.update_data(&chart, from, &offered.collect::<Vec<_>>());
+            let Some(Calculation::Running(_)) = study.calculation() else {
+                break;
+            };
+            assert_eq!(output(&study), before, "{row}");
+            assert!(started.elapsed() < Duration::from_secs(30), "{row}");
+            std::thread::sleep(Duration::from_millis(1));
+            from = chart.len();
+            if slow && chart[2].close == 3.0 {
+                from = 2;
+                chart[2].close = 2.5;
+            }
+        }
+        let line = study.values().line(0);
+        assert!(same(line, &expected), "{row}: {line:?}");
+        let calculation = study.calculation();
+        let done = matches!(calculation, Some(Calculation::Done(_)));
+        assert_eq!(done, bar == long, "{row}: {calculation:?}");
+        assert!(done || output(&study) == before, "{row}");
+    }
+}
+
 /// The math helpers follow `f64` and propagate missing values, and take precedence over the
 /// engine's own `min`, `max` and `sign`, whose `max(NaN, 1.0)` is 1.
 #[test]
