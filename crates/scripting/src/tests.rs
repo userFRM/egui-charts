@@ -2029,6 +2029,130 @@ fn colours_follow_their_expressions_on_each_bar() {
     assert!(study.values().line(1)[4].is_nan());
 }
 
+/// Item 3 of "Per-bar colours in scripts" on #3631: on a chart, a live tick repaints only the
+/// newest bar of a plot, of the background and of the price bars, and the study ends as a full
+/// calculation does; on a bar without a colour, the bar and background colour styles paint
+/// nothing and a plot paints its own colour.
+#[test]
+fn chart_ticks_recolour_only_the_newest_bar() {
+    use egui::{Context, Pos2, RawInput, Rect, Shape, Vec2};
+    use egui_charts::{Chart, model::BarData, widget::SeriesId};
+
+    let script = compile(
+        "display(overlay = true);\n\
+         plot(\"Columns\", close, style = \"columns\", color = if close > open { \"#00C853\" } else { na });\n\
+         plot(\"Bars\", close, style = \"bar_color\", color = if close > open { \"#AA00FF\" } else { na });\n\
+         plot(\"Shade\", close, style = \"background_color\", color = if close < open { \"#FF6D0040\" } else { na });",
+    );
+    let green = Color32::from_rgb(0x00, 0xC8, 0x53);
+    // A column without a colour keeps the plot's own colour, blue for a script plot.
+    let blue = Color32::from_rgb(0x29, 0x62, 0xFF);
+    let purple = Color32::from_rgb(0xAA, 0x00, 0xFF);
+    let orange = Color32::from_rgba_unmultiplied(0xFF, 0x6D, 0x00, 0x40);
+    let sorted = |mut fills: Vec<Color32>| {
+        fills.sort_by_key(|color| color.to_array());
+        fills
+    };
+    // A rising bar paints its column and its body, a falling one its column and the background
+    // behind it, and a flat one its column alone.
+    let rising = sorted(vec![green, purple]);
+    let falling = sorted(vec![blue, orange]);
+    let flat = vec![blue];
+
+    let ctx = Context::default();
+    let mut time = 0.0;
+    // The fills of the rectangles painted on each bar once the study has settled.
+    let mut painted = |chart: &mut Chart| -> Vec<Vec<Color32>> {
+        let mut shapes = Vec::new();
+        for _ in 0..10_000 {
+            time += 1.0 / 60.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                chart.show(ui);
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let (_, study) = chart.indicators().next().unwrap();
+            if !matches!(study.calculation(), Some(Calculation::Running(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (_, study) = chart.indicators().next().unwrap();
+        assert!(!matches!(
+            study.calculation(),
+            Some(Calculation::Running(_))
+        ));
+        let mapping = chart.get_chart_mapping();
+        (0..chart.bars(SeriesId::MAIN).len())
+            .map(|bar| {
+                let x = mapping.idx_to_x(bar);
+                sorted(
+                    (shapes.iter())
+                        .filter_map(|clipped| match &clipped.shape {
+                            Shape::Rect(rect)
+                                if [green, blue, purple, orange].contains(&rect.fill)
+                                    && (rect.rect.center().x - x).abs() < 0.5 =>
+                            {
+                                Some(rect.fill)
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    let same_as_fresh = |chart: &Chart, step: &str| {
+        let bars = chart.bars(SeriesId::MAIN);
+        let fresh = calculated(&script, bars);
+        let (_, study) = chart.indicators().next().unwrap();
+        for line in 0..3 {
+            assert!(
+                same(study.values().line(line), fresh.values().line(line)),
+                "{step}: plot {line}"
+            );
+            for bar in 0..bars.len() {
+                assert_eq!(
+                    study.plot_color(line, bar),
+                    fresh.plot_color(line, bar),
+                    "{step}: plot {line}, bar {bar}"
+                );
+            }
+        }
+    };
+
+    let prices = [(100.0, 101.0), (101.0, 102.0), (102.0, 99.0), (99.0, 103.0)];
+    let mut chart = Chart::new(BarData::from_bars(opens_closes(&prices)));
+    chart.add_indicator(Box::new(script.study()));
+    let mut expected = vec![
+        rising.clone(),
+        rising.clone(),
+        falling.clone(),
+        rising.clone(),
+    ];
+    assert_eq!(painted(&mut chart), expected);
+    // The newest bar falls, a rising bar is appended, and that one falls, then closes flat.
+    for (step, at, (open, close), colours) in [
+        ("newest bar falls", 3, (99.0, 98.0), &falling),
+        ("bar appended", 4, (98.0, 100.0), &rising),
+        ("appended bar falls", 4, (98.0, 97.0), &falling),
+        ("appended bar flat", 4, (98.0, 98.0), &flat),
+    ] {
+        let mut bar = opens_closes(&[(open, close)]).remove(0);
+        bar.time += chrono::Duration::minutes(at as i64);
+        chart.update(SeriesId::MAIN, bar);
+        expected.truncate(at);
+        expected.push(colours.clone());
+        assert_eq!(painted(&mut chart), expected, "{step}");
+        same_as_fresh(&chart, step);
+    }
+}
+
 /// Labels, lines, bands and markers follow the calls that make them, on the bars they name: the
 /// labels in order of their bar, and the drawings of a forming bar made again with each change.
 #[test]

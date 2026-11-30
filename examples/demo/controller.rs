@@ -12796,6 +12796,182 @@ mod tests {
         }
     }
 
+    /// Browser additions expose and apply automatic Fibonacci defaults and swing choices.
+    #[test]
+    fn automatic_fibonacci_settings_reach_the_demo() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use egui_charts::studies::InputValue;
+
+        let size = egui::vec2(1440.0, 900.0);
+        for theme in [Theme::dark(), Theme::light()] {
+            for name in ["Auto Fibonacci Retracement", "Auto Fibonacci Extension"] {
+                let ctx = egui::Context::default();
+                let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    start,
+                    true,
+                );
+                app.live.set_paused(true);
+                settle(&mut app, &ctx);
+                app.theme = theme.clone();
+                let bars = (0..52)
+                    .map(|i| {
+                        let close = match i {
+                            0..=11 => 100.0 + f64::from(i),
+                            12..=26 => 111.0 - f64::from(i - 11),
+                            27..=40 => 96.0 + f64::from(i - 26),
+                            _ => 110.0 - 0.375 * f64::from(i - 40),
+                        };
+                        Bar::new(
+                            start + chrono::TimeDelta::minutes(i.into()),
+                            close,
+                            close + 1.0,
+                            close - 1.0,
+                            close,
+                            1.0,
+                        )
+                    })
+                    .collect();
+                *app.chart = Chart::new(BarData::from_bars(bars));
+                app.chart.set_theme(&ctx, &app.theme);
+                app.chart.fit_content();
+                app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+                for _ in 0..3 {
+                    ui_frame(&ctx, size, vec![], |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                }
+                let texts = ui_frame(&ctx, size, vec![egui::Event::Text(name.into())], |ui| {
+                    app.ui(ui, &mut eframe::Frame::_new_kittest())
+                });
+                let row = texts.iter().find(|(text, _)| text == name).unwrap().1;
+                ui_click(&ctx, size, row.center(), |ui| {
+                    app.ui(ui, &mut eframe::Frame::_new_kittest())
+                });
+                app.indicator_dialog.close();
+                settle(&mut app, &ctx);
+                let id = app
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == name)
+                    .unwrap()
+                    .0;
+                assert!(
+                    !app.chart.indicator_mut(id).unwrap().drawings().is_empty(),
+                    "{name}"
+                );
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw_sized(&ctx, &mut app, size, vec![]);
+                }
+                let act = |app: &mut DemoApp, label: &str, action, data| {
+                    let nodes = draw_sized(&ctx, app, size, vec![]);
+                    let target = control(&nodes, label).0;
+                    draw_sized(
+                        &ctx,
+                        app,
+                        size,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: Action::ScrollIntoView,
+                            target_tree: TreeId::ROOT,
+                            target_node: target,
+                            data: None,
+                        })],
+                    );
+                    draw_sized(&ctx, app, size, vec![]);
+                    let nodes = draw_sized(&ctx, app, size, vec![]);
+                    let target = control(&nodes, label).0;
+                    draw_sized(
+                        &ctx,
+                        app,
+                        size,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action,
+                            target_tree: TreeId::ROOT,
+                            target_node: target,
+                            data,
+                        })],
+                    );
+                };
+                let nodes = draw_sized(&ctx, &mut app, size, vec![]);
+                for (label, expected) in [("Levels", 22.0), ("Background opacity", 38.0)] {
+                    assert_eq!(
+                        control(&nodes, label).1.numeric_value(),
+                        Some(expected),
+                        "{name}: {label}"
+                    );
+                }
+                if name == "Auto Fibonacci Retracement" {
+                    assert!(
+                        nodes
+                            .iter()
+                            .any(|(_, node)| node.value() == Some("ATR-filtered pivots")
+                                || node.label() == Some("ATR-filtered pivots"))
+                    );
+                    act(&mut app, "Swing size", Action::Click, None);
+                    act(&mut app, "Percent", Action::Click, None);
+                }
+                act(
+                    &mut app,
+                    "Background opacity",
+                    Action::SetValue,
+                    Some(ActionData::NumericValue(100.0)),
+                );
+                act(&mut app, "Apply", Action::Click, None);
+                assert!(!app.indicator_settings.is_open());
+                let input = |app: &mut DemoApp, key: &str| {
+                    app.chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .inputs()
+                        .into_iter()
+                        .find(|i| i.id == key)
+                        .unwrap()
+                        .value
+                };
+                assert_eq!(
+                    input(&mut app, "fib_background_opacity"),
+                    InputValue::Length(100)
+                );
+                if name == "Auto Fibonacci Retracement" {
+                    assert_eq!(input(&mut app, "swing_size"), InputValue::Choice(1));
+                }
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw_sized(&ctx, &mut app, size, vec![]);
+                }
+                act(&mut app, "Reset inputs", Action::Click, None);
+                act(&mut app, "Cancel", Action::Click, None);
+                assert_eq!(
+                    input(&mut app, "fib_background_opacity"),
+                    InputValue::Length(100)
+                );
+                if name == "Auto Fibonacci Retracement" {
+                    assert_eq!(input(&mut app, "swing_size"), InputValue::Choice(1));
+                }
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw_sized(&ctx, &mut app, size, vec![]);
+                }
+                act(&mut app, "Reset inputs", Action::Click, None);
+                act(&mut app, "Apply", Action::Click, None);
+                assert_eq!(
+                    input(&mut app, "fib_background_opacity"),
+                    InputValue::Length(38)
+                );
+                assert_eq!(input(&mut app, "fib_level_count"), InputValue::Length(22));
+                assert_eq!(input(&mut app, "swing_size"), InputValue::Choice(2));
+                settle(&mut app, &ctx);
+                assert!(
+                    !app.chart.indicator_mut(id).unwrap().drawings().is_empty(),
+                    "{name} after Reset"
+                );
+            }
+        }
+    }
+
     /// A single pattern added from the browser tints only its formation, behind the candle.
     #[test]
     fn indicator_browser_adds_a_single_pattern_with_candle_tint() {
