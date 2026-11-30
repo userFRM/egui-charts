@@ -436,7 +436,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 18] = [
+        const NARROWED: [(&str, &str, InputValue); 19] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
@@ -455,6 +455,7 @@ impl StudyTemplate {
             ("VWAP", "plot_offset", Integer(i32::MIN)),
             ("VWMA", "plot_offset", Integer(i32::MIN)),
             ("Volume", "period", Length(1)),
+            ("ZigZag", "depth", Length(1)),
         ];
         let saved = inputs
             .iter()
@@ -2733,6 +2734,12 @@ mod tests {
                 vec![("period", Length(1))],
                 vec![("period", Length(1))],
             ),
+            // Saved when the depth counted bars from 1, before projected pivots had a setting.
+            (
+                "ZigZag",
+                vec![("depth", Length(1))],
+                vec![("depth", Length(1)), ("projected_pivots", Toggle(true))],
+            ),
             (
                 "C2C Vol",
                 vec![("period", Length(1)), ("trading_days", Number(0.0))],
@@ -3721,6 +3728,8 @@ mod tests {
         let inputs = study.inputs();
         for (id, kept) in [
             ("deviation_percent", Number(3.0)),
+            ("depth", Length(10)),
+            ("projected_pivots", Toggle(true)),
             ("price_labels", Toggle(true)),
             ("change_labels", Toggle(true)),
             ("change_mode", Choice(1)),
