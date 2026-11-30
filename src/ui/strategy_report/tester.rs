@@ -102,9 +102,14 @@ impl StrategyHistoryRequest {
     }
 
     /// Leaves out [`BarDetail::High`] finer bars before the first of `bars` that opens at or after
-    /// the first finer bar, so a chart bar covered only in part fills on its own path.
+    /// the earliest valid finer bar, so a chart bar covered only in part fills on its own path.
     fn drop_partial_cover(&self, bars: &[Bar], lower: &mut Vec<Bar>) {
-        let Some(first) = lower.first().map(|bar| bar.time) else {
+        let Some(first) = lower
+            .iter()
+            .filter(|bar| crate::strategies::valid_bar(bar))
+            .map(|bar| bar.time)
+            .min()
+        else {
             return;
         };
         let cut = bars.partition_point(|bar| bar.time < first);

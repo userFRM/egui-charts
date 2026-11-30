@@ -1434,7 +1434,8 @@ fn high_bar_detail_requests_finer_history_from_the_chart_interval() {
 }
 
 /// Chart bars without whole finer history fill on their own path: the buy at the open of
-/// minute 4 ignores finer bars that begin 20 s into it.
+/// minute 4 ignores finer bars that begin 20 s into it, also after invalid finer bars, while
+/// finer history from the run's start counts in any order.
 #[test]
 fn high_bar_detail_fills_bars_without_whole_finer_history_on_their_own_path() {
     let source = trend();
@@ -1446,12 +1447,22 @@ fn high_bar_detail_fills_bars_without_whole_finer_history_on_their_own_path() {
     };
     let later: Vec<Bar> = finer(50, 0..60, 103.0).collect();
     let partial: Vec<Bar> = finer(4, 20..60, 150.0).chain(later.clone()).collect();
+    let mut newest: Vec<Bar> = (0..5)
+        .flat_map(|minute| finer(minute, 0..60, 150.0))
+        .chain(later.clone())
+        .collect();
+    newest.reverse();
+    let invalid: Vec<Bar> = finer(4, 0..20, f64::NAN).chain(partial.clone()).collect();
     let mut tester = StrategyTester::default();
     tester.select_strategy("Consecutive Up/Down").unwrap();
     tester.set_bar_detail(BarDetail::High);
     assert_ne!(
         fresh(&tester, &source[..100], &partial).trades,
         fresh(&tester, &source[..100], &later).trades
+    );
+    assert_ne!(
+        fresh(&tester, &source[..100], &newest).trades,
+        fresh(&tester, &source[..100], &[]).trades
     );
     let mut h = Harness::builder()
         .with_size(Vec2::new(1440.0, 900.0))
@@ -1467,7 +1478,12 @@ fn high_bar_detail_fills_bars_without_whole_finer_history_on_their_own_path() {
             },
             (tester, source[..100].to_vec(), Vec::new()),
         );
-    for (lower, kept) in [(Vec::new(), Vec::new()), (partial, later)] {
+    for (lower, kept) in [
+        (Vec::new(), Vec::new()),
+        (partial, later.clone()),
+        (newest.clone(), newest),
+        (invalid, later),
+    ] {
         h.get_by_role_and_label(Role::Button, "Run").click();
         // The Run, then the continuation after one more closed bar.
         for bars in [&source[..100], &source[..101]] {
