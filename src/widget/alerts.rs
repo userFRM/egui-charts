@@ -200,14 +200,16 @@ impl Chart {
     /// the study's name, the drawing's number and a fork or fan level's value as given and
     /// translates the study output, the drawing tool and the level when shown. A level in a study
     /// pane is named after the study first in its pane, as in `RSI: Horizontal Line 7`.
-    /// A study offers the outputs [`Indicator::alert_outputs`] lists. Then, for the TPO chart type
-    /// and each visible TPO study, come the extended levels it draws of completed profiles that no
-    /// later bar has reached, at their current prices, named `TPO {session}: {level} {price}` or
-    /// after the study, the session written as [`Self::format_time`] writes it; see
-    /// [`TPOLevelSource`]. On a volume footprint chart come last the bar's total buy volume,
-    /// total sell volume and volume delta.
+    /// A study offers the outputs [`Indicator::alert_outputs`] lists. A declared condition's name
+    /// carries the message [`Indicator::alert_condition_message`] gives. Then, for the TPO chart
+    /// type and each visible TPO study, come the extended levels it draws of completed profiles
+    /// that no later bar has reached, at their current prices, named
+    /// `TPO {session}: {level} {price}` or after the study, the session written as
+    /// [`Self::format_time`] writes it; see [`TPOLevelSource`]. On a volume footprint chart come
+    /// last the bar's total buy volume, total sell volume and volume delta.
     ///
     /// [`Indicator::alert_outputs`]: crate::studies::Indicator::alert_outputs
+    /// [`Indicator::alert_condition_message`]: crate::studies::Indicator::alert_condition_message
     pub fn alert_sources(&self) -> Vec<(AlertSource, AlertSourceName)> {
         let bar = self.bars(SeriesId::MAIN).len().saturating_sub(1) as f64;
         let studies = self.indicators().flat_map(|(id, study)| {
@@ -238,7 +240,8 @@ impl Chart {
                                 "{study}: {condition}",
                                 &[("study", study.name())],
                                 &[("condition", name.as_str())],
-                            ),
+                            )
+                            .with_default_message(study.alert_condition_message(condition)),
                         )
                     },
                 ))

@@ -125,6 +125,14 @@ pub(crate) struct HistoryDecl {
     pub interval: TextRef,
 }
 
+/// An `alert` condition a script declares: its name, and the message an alert on it starts with
+/// when a call gives one.
+#[derive(Clone, Debug)]
+pub(crate) struct AlertDecl {
+    pub name: String,
+    pub message: Option<String>,
+}
+
 /// Which drawing helpers a script calls, read when it compiles, so the study states before it
 /// runs what it may draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -146,8 +154,8 @@ pub(crate) struct ScriptSpec {
     pub studies: Vec<StudyDecl>,
     pub plots: Vec<PlotDecl>,
     pub fills: Vec<FillDecl>,
-    /// The messages of the script's alert calls, in order of first appearance.
-    pub alerts: Vec<String>,
+    /// The alert calls of the script, by name in order of first appearance.
+    pub alerts: Vec<AlertDecl>,
     /// The drawing helpers the script calls, read when it compiles.
     pub calls: DrawingCalls,
 }
