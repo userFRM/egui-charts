@@ -1966,6 +1966,10 @@ impl Indicator for ConfiguredStudy {
         self.study.alert_condition(condition, self.inner_bar(bar)?)
     }
 
+    fn alert_message(&self, condition: usize, bar: usize) -> Option<&str> {
+        self.study.alert_message(condition, self.inner_bar(bar)?)
+    }
+
     fn alert_condition_message(&self, condition: usize) -> Option<String> {
         self.study.alert_condition_message(condition)
     }

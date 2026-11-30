@@ -125,12 +125,13 @@ pub(crate) struct HistoryDecl {
     pub interval: TextRef,
 }
 
-/// An `alert` condition a script declares: its name, and the message an alert on it starts with
-/// when a call gives one.
+/// An alert condition of a script: its name, the message an alert on it starts with when a call
+/// gives one, and whether the calls of `raise_alert` raise it rather than an `alert` call.
 #[derive(Clone, Debug)]
 pub(crate) struct AlertDecl {
     pub name: String,
     pub message: Option<String>,
+    pub raised: bool,
 }
 
 /// Which drawing helpers a script calls, read when it compiles, so the study states before it
@@ -143,6 +144,10 @@ pub(crate) struct DrawingCalls {
     pub markers: bool,
 }
 
+/// The name of the alert condition the calls of `raise_alert` raise, which follows the declared
+/// ones in [`ScriptSpec::alerts`].
+pub(crate) const RAISED: &str = "Any raise_alert call";
+
 /// Every declaration and study call of a script, in source order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScriptSpec {
@@ -154,7 +159,8 @@ pub(crate) struct ScriptSpec {
     pub studies: Vec<StudyDecl>,
     pub plots: Vec<PlotDecl>,
     pub fills: Vec<FillDecl>,
-    /// The alert calls of the script, by name in order of first appearance.
+    /// The alert calls of the script, by name in order of first appearance, then [`RAISED`]
+    /// when it calls `raise_alert`.
     pub alerts: Vec<AlertDecl>,
     /// The drawing helpers the script calls, read when it compiles.
     pub calls: DrawingCalls,
@@ -172,5 +178,15 @@ impl ScriptSpec {
     /// coloured by an expression.
     pub fn width(&self) -> usize {
         self.plots.len() + self.alerts.len() + self.coloured()
+    }
+
+    /// Whether the script calls `raise_alert`, whose condition is the last of `alerts`.
+    pub fn raises(&self) -> bool {
+        self.alerts.last().is_some_and(|alert| alert.raised)
+    }
+
+    /// The alert conditions the script declares with `alert`, the first of `alerts`.
+    pub fn declared_alerts(&self) -> &[AlertDecl] {
+        &self.alerts[..self.alerts.len() - usize::from(self.raises())]
     }
 }
