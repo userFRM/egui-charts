@@ -44,6 +44,14 @@ type StrategyConstructor = Box<dyn Fn() -> Box<dyn Strategy> + Send + Sync>;
 /// also offers a Rule set: falling ADX sells, EMA 13 direction for the Stochastic RSI and Bull
 /// Bear Power gates and a 25-bar cloud offset by default, or rising ADX sells, close against
 /// EMA 50 and a 26-bar offset.
+/// Parabolic SAR offers Orders: Stop after reversal, the default, places a stop at the SAR of
+/// the bar whose trend turned; Forecast stop moves a stop against the trend to the SAR forecast
+/// for the next bar at every bar close, never on forming-bar updates, and cancels the other
+/// side's. Forecast stops start an uptrend only when the second bar closes above the first, test
+/// each bar for a reversal before limiting its SAR to the two previous bars' lows or highs, start
+/// a reversal from the farther of the previous extreme and the bar's own high or low, and take
+/// Start, Increment and Max Value independently from 0. [`Strategy::validate_inputs`] refuses
+/// stops after a reversal unless all three are from 0.001 to 1 and Start is not above Max Value.
 /// Built-ins ignore fill callbacks and decide
 /// at bar close, or on forming-bar updates when tick recalculation is enabled.
 ///

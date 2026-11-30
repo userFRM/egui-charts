@@ -228,12 +228,14 @@ on every host.
 | choice | string, the label chosen |
 | text, symbol | string |
 | interval | string, as for `bars` |
-| source | price series |
+| source | price series, or a price of a `bars` history |
 
 A series given to an input of another kind stands for its value on the current bar. The input
-`source` of a study also takes the script's own input `source` and another `study` call, whose whole
-column it reads. It takes no declared series, which the script computes bar by bar: the helpers
-read those. Colours, times of day, time zones and the intervals a study picks itself take no value.
+`source` of a study also takes the script's own input `source`, another `study` call, whose whole
+column it reads, and a price of a `bars` history, such as `day.close`: the study is then computed
+over the bars of that history, and on each chart bar the call reads its value on the bar of the
+history that `day.close` reads there. It takes no declared series, which the script computes bar
+by bar: the helpers read those. Colours, times of day, time zones and the intervals a study picks itself take no value.
 
 `output` is the title of a line as the chart shows it, such as `"BB Lower(20, 2.5)"`, or that title
 without its last part in parentheses, `"BB Lower"`, where no other line has the same. Where several
@@ -266,8 +268,11 @@ let source = r#"
     bars day = history("", "1D");
     bars index = history(other, "");
     let strength = study("RSI", period = 14);
+    let daily = study("RSI", period = 14, source = day.close);
     plot("Trend", if close > day.close { strength } else { na });
     plot("Ratio", close / index.close);
+    plot("Daily average", sma(day.close, 20));
+    plot("Daily strength", daily);
 "#;
 Script::compile("Trend", source, &IndicatorFactory::new())?;
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -285,6 +290,14 @@ bar of the chart they read the latest bar of the history that has closed when th
 forming and reads the newest bar of the history, but of a longer interval the latest that has closed
 by that chart bar's open, unless the study's Wait for interval close input is off. A field is `na`
 where there is no such bar, and on every bar while the chart has not supplied the history.
+
+A field given to a streaming helper, as in `sma(day.close, 2)`, or two fields of one history given
+to a crossing run the helper over the bars of that history, one input a bar, also bars on which the
+call did not run, and each chart bar reads the result on the bar that `day.close` reads there: on
+an hourly chart, `sma(day.close, 2)` is the mean of the last two daily closes on every hour of a
+day. A helper of anything else, such as `day.close - day.open`, a declared series or a crossing of
+`day.close` with `close`, runs over the chart's bars. A call reads the same bars on every bar, as it
+keeps its length.
 
 A study of a script with `bars` reads prices alone in its input `source`, since the chart supplies a
 study either histories or another study's output. `Script::check` calculates without other
@@ -384,6 +397,7 @@ which the chart's alert dialog offers as a condition of the study, beside its pl
 `alert(name, condition, message)` also gives the condition the message an alert on it starts
 with: choosing the condition in the alert dialog fills it in, and its placeholders, such as
 `{{ticker}}` and `{{close}}`, are filled in when the alert fires.
+`raise_alert(message)` raises one more condition with a message the script builds as it runs.
 
 ```rust
 use egui_charts::model::Bar;
@@ -391,6 +405,7 @@ use egui_charts::studies::{Calculation, Indicator, IndicatorFactory};
 use egui_charts_scripting::Script;
 
 let source = r#"
+    if close > open { raise_alert("Up to " + close); }
     alert("Close above open", close > open, "{{ticker}} closed above its open at {{close}}");
     plot("Close", close);
 "#;
@@ -408,7 +423,7 @@ study.calculate(&bars);
 while matches!(study.calculation(), Some(Calculation::Running(_))) {
     study.update(&bars, bars.len());
 }
-assert_eq!(study.alert_conditions(), ["Close above open"]);
+assert_eq!(study.alert_conditions(), ["Close above open", "Any raise_alert call"]);
 assert_eq!(
     study.alert_condition_message(0).as_deref(),
     Some("{{ticker}} closed above its open at {{close}}")
@@ -417,6 +432,8 @@ assert_eq!(
 assert_eq!(study.alert_condition(0, 0), Some(true));
 assert_eq!(study.alert_condition(0, 1), Some(false));
 assert_eq!(study.alert_condition(0, 2), Some(false));
+assert_eq!(study.alert_message(1, 0), Some("Up to 2.0"));
+assert_eq!(study.alert_message(1, 1), None);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -438,11 +455,33 @@ leave it out, but not give two different ones. Adding a message to a call change
 the forming bar a condition follows each update, so an alert set to fire once per bar may fire
 while the bar forms; choose "Once per bar close" to read closed bars only.
 
+The calls of `raise_alert` raise one condition, "Any raise_alert call", which holds on a bar where a
+call runs and is undecided on the others, like a declared condition on a bar where no call runs. Its
+`message` is any string, so the script can build it from the bar's values: a series is written as
+its value on the bar, as a number is, so `"Up to " + close` reads `Up to 2.0` on a bar that closes
+at 2, and a missing value reads `NaN`. A bar carries the messages of its calls in the order they
+ran, one per line, and an empty message still raises the condition. On the forming bar the message
+is that of the latest update, a bar that fails with a runtime error carries none, and the messages
+count against the memory limit with the drawings. An alert on the condition that `AlertEvaluator`
+evaluates delivers the message of the bar it fires on when its own message is empty, and otherwise
+reads it in its `{{alert_message}}` placeholder; alerts on the declared conditions read none of it.
+
+The raised condition comes after the declared ones wherever the calls are in the script, so adding
+calls of `raise_alert` to a script keeps the numbers of its saved alerts. Because it always comes
+last, a new `alert` declared in a script that already raises takes its number, and a saved alert on
+the raised condition then watches the new declared one; set such an alert again. The condition
+exists only when the script calls `raise_alert(...)` as a function and defines no function of that
+name, which its calls would reach instead; otherwise a call as a method, as `"x".raise_alert()`, or
+through a function pointer is a runtime error. A message that is no string is a runtime error at the
+call. A script that calls `raise_alert` cannot also declare an alert named "Any raise_alert call"; a
+script without such a call may, but adding one is refused at the declared name until that alert is
+renamed.
+
 `alert` is a function, so the name stays free for a script's own variables, inputs and keys, and a
 script that defines its own function `alert` calls it and declares no condition. Alerts do not
 count as plots: a study script still needs one.
 
-In a strategy, each condition that holds on the bar a decision runs on raises a strategy alert with
+In a strategy, each declared condition that holds on the bar a decision runs on raises a strategy alert with
 its declared message, or its name when it declares none, through `StrategyContext::alert` with
 `StrategyAlertFrequency::OncePerBar`: a live run's `Backtest::new_alerts` returns it beside the run's
 fills, and an alert on the strategy whose
@@ -452,6 +491,8 @@ with recalculation on every update a condition that holds while the bar forms al
 update's price, even if it no longer holds at the close. A decision that stops at a runtime error or
 a limit raises none, nor does any later bar of the run, and, as for any strategy, historical runs
 such as `Backtest::run` and bars before the start time raise none.
+
+`raise_alert` calls are checked in a strategy but otherwise ignored.
 
 ## Colours and drawings
 
@@ -679,7 +720,8 @@ the web its 4 ms, by the calculation of one study, which costs the same on the c
 `Limits`, set with `Script::with_limits`, bound each study's runs: by default 500 ms for one bar,
 60 s for a full recompute and 256 MiB for the study's buffers, its drawings and its script's values.
 The buffers include the lines of every study called, with a copy of the one read, and the bars of
-other histories, but not what a called study keeps for itself. Values count with the room they hold,
+other histories, but not what a called study keeps for itself. A helper or a study over another
+history counts the bars of that history. Values count with the room they hold,
 not their length: those the states keep, after each bar, and inside a bar the variables in scope at
 a variable read, with what the last count found in each call waiting on the running one. The first
 read in a call counts all its variables, its arguments among them, a later read the variables bound

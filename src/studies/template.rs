@@ -291,6 +291,14 @@ impl StudyTemplate {
         {
             own = Some(Box::new(MARibbon::exponential()));
         }
+        #[cfg(feature = "drawings")]
+        if self.metric.is_none()
+            && !factory.is_host(&self.name)
+            && let Some(study) = own.as_mut()
+            && let Some(automatic) = study.concrete_mut::<crate::studies::AutoDrawing>()
+        {
+            automatic.restore_fibonacci_defaults();
+        }
         let own_inputs = own.as_ref().map_or_else(Vec::new, |study| study.inputs());
         let study_name = own
             .as_ref()
@@ -436,7 +444,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 19] = [
+        const NARROWED: [(&str, &str, InputValue); 20] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
@@ -454,6 +462,7 @@ impl StudyTemplate {
             ("Advance/Decline", "period", Length(1)),
             ("VWAP", "plot_offset", Integer(i32::MIN)),
             ("VWMA", "plot_offset", Integer(i32::MIN)),
+            ("CHOP", "offset", Integer(i32::MIN)),
             ("Volume", "period", Length(1)),
             ("ZigZag", "depth", Length(1)),
         ];
@@ -957,15 +966,20 @@ impl StudyTemplate {
                 }
             }
             // An Elliott Wave saved before its swings could be sized by price counted bars, showed
-            // the developing wave and drew no projections or impulse drawings.
-            "Elliott Wave" if !has("swing_mode") => {
-                for (id, value) in [
+            // the developing wave and drew no projections or impulse drawings. One saved before
+            // Invert pattern found impulses in both directions and no corrections.
+            "Elliott Wave" if !has("swing_mode") || (declares("invert") && !has("invert")) => {
+                let mut added = vec![
                     ("swing_mode", InputValue::Choice(0)),
                     ("swing_move", InputValue::Number(5.0)),
                     ("show_developing", InputValue::Toggle(true)),
                     ("projections", InputValue::Toggle(false)),
                     ("as_drawings", InputValue::Toggle(false)),
-                ] {
+                ];
+                if declares("invert") {
+                    added.push(("legacy_impulses", InputValue::Toggle(true)));
+                }
+                for (id, value) in added {
                     if !has(id) {
                         template.inputs.push((id.to_owned(), value));
                     }
@@ -1299,6 +1313,62 @@ impl StudyTemplate {
             }
             _ => changed = false,
         }
+        // Omitted Fibonacci fields keep the study defaults they were saved with, including
+        // the input identities used to place ordinary drawings on their study panes.
+        #[cfg(feature = "drawings")]
+        if builtin_source
+            && matches!(
+                study,
+                "Auto Fibonacci Retracement" | "Auto Fibonacci Extension"
+            )
+            && declares("fib_level_count")
+        {
+            use crate::studies::{AutoDrawing, AutoDrawingKind};
+            let kind = if study == "Auto Fibonacci Retracement" {
+                AutoDrawingKind::FibonacciRetracement
+            } else {
+                AutoDrawingKind::FibonacciExtension
+            };
+            let mut legacy = AutoDrawing::catalogue(kind);
+            legacy.restore_fibonacci_defaults();
+            let count = match value("fib_level_count") {
+                Some(InputValue::Length(count)) => *count,
+                _ => 24,
+            };
+            if !has("fib_level_count") {
+                template
+                    .inputs
+                    .insert(0, ("fib_level_count".to_owned(), InputValue::Length(count)));
+                changed = true;
+            }
+            for input in legacy.inputs() {
+                if input.id.starts_with("fib_")
+                    && input.id != "fib_level_count"
+                    && !has(&input.id)
+                    && input
+                        .id
+                        .rsplit_once('_')
+                        .and_then(|(_, n)| n.parse::<usize>().ok())
+                        .is_none_or(|slot| slot < count)
+                {
+                    template.inputs.push((input.id, input.value));
+                    changed = true;
+                }
+            }
+            if !has("swing_size") {
+                let choice = if has("deviation_percent") {
+                    1
+                } else if kind == AutoDrawingKind::FibonacciRetracement {
+                    0
+                } else {
+                    2
+                };
+                template
+                    .inputs
+                    .push(("swing_size".to_owned(), InputValue::Choice(choice)));
+                changed = true;
+            }
+        }
         // Two-plot saves keep the fixed crossing geometry and visibility they were saved with.
         if matches!(study, "MA Cross" | "EMA Cross" | "SMA/EMA Cross")
             && declares("legacy_crosses")
@@ -1459,6 +1529,25 @@ impl StudyTemplate {
             if has("trend") && !declares("trend") {
                 template.inputs.retain(|(id, _)| id != "trend");
                 changed = true;
+            }
+            // Earlier single patterns used the 14-candle seed, candle-edge marks and an
+            // immediate full-formation Background.
+            use crate::studies::CandlestickPatterns;
+            for (id, earlier) in [
+                (CandlestickPatterns::BODY_AVERAGE_ID, InputValue::Choice(1)),
+                (
+                    CandlestickPatterns::LABEL_OFFSET_ID,
+                    InputValue::Toggle(false),
+                ),
+                (
+                    CandlestickPatterns::BACKGROUND_REVEAL_ID,
+                    InputValue::Toggle(false),
+                ),
+            ] {
+                if declares(id) && !has(id) {
+                    template.inputs.push((id.to_owned(), earlier));
+                    changed = true;
+                }
             }
             if self.settings.plots.len() == 3 {
                 let settings = &mut template.settings;
@@ -3054,7 +3143,8 @@ mod tests {
                 vec![],
                 vec![("periods [0]", Length(3)), ("periods [11]", Length(60))],
             ),
-            // Saved before swings could be sized by price and the constructions drawn.
+            // Saved before swings could be sized by price and the constructions drawn, and before
+            // corrections, which keeps impulses in both directions.
             (
                 "Elliott Wave",
                 vec![
@@ -3071,8 +3161,11 @@ mod tests {
                     ("show_developing", Toggle(true)),
                     ("projections", Toggle(false)),
                     ("as_drawings", Toggle(false)),
+                    ("invert", Toggle(false)),
+                    ("legacy_impulses", Toggle(true)),
                 ],
             ),
+            // Saved before corrections.
             (
                 "Elliott Wave",
                 vec![
@@ -3090,6 +3183,8 @@ mod tests {
                     ("show_developing", Toggle(false)),
                     ("projections", Toggle(true)),
                     ("as_drawings", Toggle(true)),
+                    ("invert", Toggle(false)),
+                    ("legacy_impulses", Toggle(true)),
                 ],
             ),
             // Saved without a source while the study read the close: restored on the close.
