@@ -7,6 +7,7 @@ use super::plots::{candle_geometry, zone_rect};
 use super::projection::projection_rect;
 use crate::chart::coords::ChartMapping;
 use crate::chart::hit_test::{HIT_TOLERANCE, point_to_segment_distance};
+use crate::chart::rendering::PlotLayer;
 use crate::studies::{Indicator, PlotType};
 use egui::{Pos2, Rect};
 
@@ -19,7 +20,7 @@ pub struct IndicatorHitResult {
     pub bar_idx: usize,
 }
 
-/// Hit test an overlay indicator
+/// Hit test one painting layer of an overlay indicator.
 ///
 /// Returns the hit result if the click position is on or near the indicator line.
 pub fn hit_test_indicator<F>(
@@ -29,6 +30,7 @@ pub fn hit_test_indicator<F>(
     visible_range: std::ops::Range<usize>,
     coords: &ChartMapping,
     price_to_y: F,
+    layer: PlotLayer,
 ) -> Option<IndicatorHitResult>
 where
     F: Fn(f64) -> f32,
@@ -43,31 +45,52 @@ where
         return None;
     }
 
-    if let Some(bar_idx) = crate::chart::rendering::volume_profile::hit_profile(
-        click_pos,
-        indicator,
-        coords,
-        &price_to_y,
-    ) {
-        return Some(IndicatorHitResult {
-            indicator_idx,
-            bar_idx,
-        });
-    }
+    if layer == PlotLayer::Foreground {
+        if let Some(bar_idx) = crate::chart::rendering::volume_profile::hit_profile(
+            click_pos,
+            indicator,
+            coords,
+            &price_to_y,
+        ) {
+            return Some(IndicatorHitResult {
+                indicator_idx,
+                bar_idx,
+            });
+        }
 
-    #[cfg(feature = "drawings")]
-    if let Some(bar_idx) = hit_drawings(click_pos, indicator, coords, &price_to_y) {
-        return Some(IndicatorHitResult {
-            indicator_idx,
-            bar_idx,
-        });
+        #[cfg(feature = "drawings")]
+        if let Some(bar_idx) = hit_drawings(click_pos, indicator, coords, &price_to_y) {
+            return Some(IndicatorHitResult {
+                indicator_idx,
+                bar_idx,
+            });
+        }
     }
 
     let line_count = indicator.line_count();
+    // Geometry may use styling plots beyond the study's value outputs, as session boxes do.
+    let mut auxiliary: Vec<_> = indicator
+        .zones()
+        .iter()
+        .map(|zone| zone.plot)
+        .chain(indicator.candles().iter().map(|candle| candle.plot))
+        .chain(
+            indicator
+                .projections()
+                .iter()
+                .map(|projection| projection.plot),
+        )
+        .filter(|&plot| plot >= line_count)
+        .collect();
+    auxiliary.sort_unstable();
+    auxiliary.dedup();
 
     // Test each line of the indicator
-    for line_idx in 0..line_count {
-        if !indicator.plot_style(line_idx).visible {
+    for line_idx in (0..line_count).chain(auxiliary) {
+        let plot = indicator.plot_style(line_idx);
+        if !plot.visible
+            || (plot.plot_type == PlotType::BackgroundColor) != (layer == PlotLayer::Backgrounds)
+        {
             continue;
         }
         if let Some(bar_idx) = hit_test_indicator_line(
@@ -430,7 +453,15 @@ mod tests {
             settings.plots[0].plot_type = kind;
             study.apply_settings(&[], settings).unwrap();
             let found = if overlay {
-                hit_test_indicator(point, &study, 3, visible, coords, |v| 100.0 - v as f32)
+                hit_test_indicator(
+                    point,
+                    &study,
+                    3,
+                    visible,
+                    coords,
+                    |v| 100.0 - v as f32,
+                    PlotLayer::Foreground,
+                )
             } else {
                 hit_test_pane_indicator(point, &study, 3, visible, rect, coords)
             };
@@ -528,9 +559,15 @@ mod tests {
                             (Pos2::new(60.0, 98.0), false),
                         ] {
                             let found = if overlay {
-                                hit_test_indicator(point, &study, 3, 0..2, &coords, |v| {
-                                    100.0 - v as f32
-                                })
+                                hit_test_indicator(
+                                    point,
+                                    &study,
+                                    3,
+                                    0..2,
+                                    &coords,
+                                    |v| 100.0 - v as f32,
+                                    PlotLayer::Foreground,
+                                )
                             } else {
                                 hit_test_pane_indicator(point, &study, 3, 0..2, rect, &coords)
                             };

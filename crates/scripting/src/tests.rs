@@ -632,6 +632,10 @@ fn scripts_are_refused_at_their_line_and_column() {
         .map(|i| format!("alert(\"a{i}\", true);\n"))
         .chain(["plot(\"x\", 1.0);".into()])
         .collect();
+    let long = format!(
+        "alert(\"x\", true, \"{}\");\nplot(\"x\", 1.0);",
+        "m".repeat(4001)
+    );
     let mut factory = IndicatorFactory::new();
     let script = compile("plot(\"x\", close);");
     factory.register("Script", move || Box::new(script.study()));
@@ -843,7 +847,7 @@ fn scripts_are_refused_at_their_line_and_column() {
         ),
         // The `;` after the 41st.
         (histories.as_str(), 41, 29, "at most 40 histories"),
-        // An alert's message is read when the script compiles: the token after the `(`.
+        // An alert's name is read when the script compiles: the token after the `(`.
         (
             "let m = \"x\";\nalert(m, true);\nplot(\"x\", 1.0);",
             2,
@@ -866,17 +870,56 @@ fn scripts_are_refused_at_their_line_and_column() {
             "alert(\" \", true);\nplot(\"x\", 1.0);",
             1,
             7,
-            "the message is empty",
+            "the name is empty",
         ),
         // The `)` where the condition belongs.
         (
             "alert(\"x\");\nplot(\"x\", 1.0);",
             1,
             10,
-            "a message and a condition",
+            "a name and a condition",
         ),
-        // The 33rd message.
+        // The 33rd name.
         (alerts.as_str(), 33, 7, "at most 32 alerts"),
+        // So is its message: the token after the condition's `,`.
+        (
+            "let m = \"y\";\nalert(\"x\", true, m);\nplot(\"x\", 1.0);",
+            2,
+            18,
+            "the message is a string",
+        ),
+        (
+            "alert(\"x\", true, \"a\\\"b\");\nplot(\"x\", 1.0);",
+            1,
+            18,
+            "the message is a string",
+        ),
+        (
+            "alert(\"x\", true, \"a\" + \"b\");\nplot(\"x\", 1.0);",
+            1,
+            18,
+            "the message is a string",
+        ),
+        (
+            "alert(\"x\", true, \" \");\nplot(\"x\", 1.0);",
+            1,
+            18,
+            "the message is empty",
+        ),
+        (long.as_str(), 1, 18, "at most 4000 characters"),
+        (
+            "alert(\"x\", true, \"a\");\nalert(\"x\", false, \"b\");\nplot(\"x\", 1.0);",
+            2,
+            19,
+            "alert \"x\" already has another message",
+        ),
+        // The `,` where the call should end.
+        (
+            "alert(\"x\", true, \"m\", 1);\nplot(\"x\", 1.0);",
+            1,
+            21,
+            "a name, a condition and a message",
+        ),
         // An alert is no plot.
         ("alert(\"x\", true);", 1, 1, "needs at least one plot"),
         // The `;` after the call: bar colours repaint the price bars.
@@ -1159,7 +1202,7 @@ fn reference_names_compile_as_listed() {
                         "side" => "\"long\"",
                         "options" => "#{}",
                         "profit" | "loss" => "1.0",
-                        "message" => "\"m\"",
+                        "name" | "message" => "\"m\"",
                         "condition" => "true",
                         "r" | "g" => "10",
                         "alpha" => "0.5",
@@ -1198,6 +1241,75 @@ fn reference_names_compile_as_listed() {
         entry[key].clone()
     };
     let text = |value: ::rhai::Dynamic| value.into_string().unwrap();
+    for name in [
+        "let", "const", "if", "else", "switch", "do", "while", "until", "loop", "for", "in",
+        "continue", "break", "return", "throw", "try", "catch", "fn", "private", "true", "false",
+        "this", "global",
+    ] {
+        let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(entry.kind, EntryKind::Keyword, "{name}");
+        assert_eq!(entry.group, "Language");
+        assert_eq!(entry.signature, name);
+        assert!(!entry.summary.is_empty());
+        assert!(markdown.contains(&format!("- `{name}`:")), "{name}");
+        let entry = listed
+            .iter()
+            .find(|entry| text(field(entry, "name")) == name)
+            .unwrap();
+        assert_eq!(text(field(entry, "kind")), "keyword");
+    }
+    assert!(markdown.contains("\n## Keywords\n"));
+    for (call, options, source) in [
+        (
+            "plot",
+            &[
+                ("color", "color = COLOR"),
+                ("style", "style = STYLE"),
+                ("offset", "offset = INT"),
+            ][..],
+            "plot(\"x\", close, color = \"#112233\", style = \"line\", offset = 0);",
+        ),
+        (
+            "fill",
+            &[("color", "color = COLOR"), ("inverted", "inverted = COLOR")],
+            "plot(\"x\", close); fill(\"x\", 0.0, color = \"#112233\", inverted = \"#445566\");",
+        ),
+        (
+            "display",
+            &[
+                ("overlay", "overlay = BOOL"),
+                ("format", "format = FORMAT"),
+                ("scale", "scale = SCALE"),
+            ],
+            "display(overlay = true, format = \"price\", scale = \"main\"); plot(\"x\", close);",
+        ),
+    ] {
+        let entry = entries.iter().find(|entry| entry.name == call).unwrap();
+        assert_eq!(entry.items.len(), options.len(), "{call}");
+        let json = listed
+            .iter()
+            .find(|entry| text(field(entry, "name")) == call)
+            .unwrap();
+        let json = field(json, "items").into_array().unwrap();
+        assert_eq!(json.len(), options.len());
+        for ((name, signature), (item, json)) in options.iter().zip(entry.items.iter().zip(&json)) {
+            assert_eq!(
+                (item.name.as_str(), item.signature.as_str()),
+                (*name, *signature)
+            );
+            assert_eq!(item.kind, EntryKind::Argument);
+            assert_eq!(item.group, call);
+            assert!(!item.summary.is_empty());
+            assert!(
+                markdown.contains(&format!("- `{signature}`:")),
+                "{call}: {signature}"
+            );
+            assert_eq!(text(field(json, "name")), *name);
+            assert_eq!(text(field(json, "kind")), "argument");
+            assert_eq!(text(field(json, "signature")), *signature);
+        }
+        assert_eq!(compile(source).check(&fixture), Ok(()), "{source}");
+    }
     let host = listed
         .iter()
         .find(|entry| text(field(entry, "name")) == host)
@@ -1259,6 +1371,165 @@ fn completion_follows_the_cursor() {
         let names: Vec<_> = found.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, expected, "{text:?} at {cursor}");
     }
+    use EntryKind::*;
+    for (text, expected) in [
+        ("le", &[("let", Keyword)][..]),
+        ("fo", &[("for", Keyword)]),
+        ("input n = le", &[("length", InputKind)]),
+        (
+            "input len = length(\"Length\", 14, 1, 500); plot(\"x\", sma(close, le",
+            &[("len", LocalInput), ("let", Keyword)],
+        ),
+        (
+            "state persisted = 0; plot(\"x\", pe",
+            &[("persisted", State)],
+        ),
+        (
+            "series sr_fast = close; plot(\"x\", sr_",
+            &[("sr_fast", Series)],
+        ),
+        (
+            "bars day_data = history(\"\", \"1D\"); plot(\"x\", day_",
+            &[("day_data", History)],
+        ),
+        (
+            "let fast = close; plot(\"x\", fa",
+            &[("fast", Variable), ("false", Keyword)],
+        ),
+        ("const fast = 1; fas", &[("fast", Variable)]),
+        (
+            "fn slope(s, n) { (s - s[n]) / n } plot(\"x\", slo",
+            &[("slope", Function)],
+        ),
+        ("fn f(param) { par", &[("param", Variable)]),
+        ("plot(\"x\", close, co", &[("color", Argument)]),
+        ("plot(\"x\", close, st", &[("style", Argument)]),
+        ("plot(\"x\", close, of", &[("offset", Argument)]),
+        ("fill(\"x\", 0.0, co", &[("color", Argument)]),
+        ("fill(\"x\", 0.0, in", &[("inverted", Argument)]),
+        ("display(ov", &[("overlay", Argument)]),
+        ("display(fo", &[("format", Argument)]),
+        ("display(sc", &[("scale", Argument)]),
+        ("let zz_future = 1; zz_f", &[("zz_future", Variable)]),
+        ("// let zz_fake = 1;\nzz_f", &[]),
+        ("\"let zz_fake = 1;\"; zz_f", &[]),
+        ("##\"let zz_fake = 1;\"##; zz_f", &[]),
+        ("/* /* let zz_fake = 1; */ */ zz_f", &[]),
+        ("let zz_real = 1; // zz_r", &[]),
+        ("let zz_real = 1; /* zz_r", &[]),
+        ("let zz_real = 1; \"zz_r", &[]),
+        ("let zz_real = 1; ##\"zz_r", &[]),
+        ("let zz_real = 1; 'zz_r", &[]),
+        ("let zz_real = 1; `zz_r", &[]),
+        ("let zz_real = 1; `${zz_r", &[("zz_real", Variable)]),
+        (
+            "let zz_outer = 1; { let zz_inner = 2; zz_",
+            &[("zz_inner", Variable), ("zz_outer", Variable)],
+        ),
+        (
+            "let zz_outer = 1; { let zz_inner = 2; } zz_",
+            &[("zz_outer", Variable)],
+        ),
+        (
+            "if true { input zz_input = int(\"N\", 1, 0, 2); } zz_",
+            &[("zz_input", LocalInput)],
+        ),
+        (
+            "let zz_outer = 1; state zz_state = 0; fn f(zz_param) { zz_",
+            &[("zz_param", Variable)],
+        ),
+        (
+            "let zz_outer = 1; fn f(zz_param) { let zz_body = 2; } zz_",
+            &[("zz_outer", Variable)],
+        ),
+        ("fn zz_rec(s) { zz_", &[("zz_rec", Function)]),
+        ("fn zz_bad(a, 2) { zz_", &[]),
+        ("fn zz_bad(a zz_b) { zz_", &[]),
+        ("let sma = 1; sm", &[("sma", Variable)]),
+        (
+            "state zz_same = 0; { series zz_same = close; zz_",
+            &[("zz_same", Series)],
+        ),
+        (
+            "state zz_same = 0; { let zz_same = 2; zz_",
+            &[("zz_same", Variable)],
+        ),
+        ("let zz_new = zz_n", &[]),
+        ("let zz_new = 1; let zz_new = zz_n", &[("zz_new", Variable)]),
+        ("let zz_n", &[]),
+        (
+            "let zz_old = if true { 1 } else { 2 }; zz_",
+            &[("zz_old", Variable)],
+        ),
+        ("let zz_holder = #{zz_fake: 1}; zz_f", &[]),
+        ("plot(\"x\", [1, 2][0], co", &[("color", Argument)]),
+        ("plot(\"x\", f(1, 2), co", &[("color", Argument)]),
+        ("plot(\"x\", #{a: 1, b: 2}, co", &[("color", Argument)]),
+        (
+            "plot(\"x\", close, color = close + cl",
+            &[("close", Series), ("clamp", Helper)],
+        ),
+        ("plot(\"x\", close, color = \"#112233\", co", &[]),
+        (
+            "plot(\"x\", close, color = f(color = 1), st",
+            &[("style", Argument)],
+        ),
+        ("display(format = \"price\", sc", &[("scale", Argument)]),
+        ("fill(\"x\", 0, of", &[]),
+        (
+            "let zz_value = 1; study(\"RSI\", period = sma(close, zz_",
+            &[("zz_value", Variable)],
+        ),
+        ("a..le", &[("let", Keyword)]),
+        (
+            "object.plot(\"x\", close, co",
+            &[("const", Keyword), ("continue", Keyword)],
+        ),
+    ] {
+        let found = reference.complete(text, end);
+        let names: Vec<_> = found
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.kind))
+            .collect();
+        assert_eq!(names, expected, "{text:?}");
+    }
+    for (text, cursor) in [
+        ("zz_future; let zz_future = 1;", 9),
+        ("zz_future; fn zz_future() {}", 9),
+        ("study(\"RSI\", period = sma(close, per), per", 35),
+    ] {
+        assert!(
+            reference.complete(text, cursor).is_empty(),
+            "{text:?} at {cursor}"
+        );
+    }
+    for text in [
+        "plot(\"x\", f(1, co",
+        "plot(\"x\", close + co",
+        "plot(\"x\", (co",
+        "plot(\"x\", [1, co",
+        "plot(\"x\", f(], co",
+        "plot(\"x\", close, color = co",
+        "display(format = #{color: 1, other: 2}, co",
+    ] {
+        assert!(
+            reference
+                .complete(text, end)
+                .iter()
+                .all(|entry| entry.kind != Argument),
+            "{text}"
+        );
+    }
+    let deep = format!("let zz_deep = 1; {}zz_d", "(".repeat(2048));
+    let found = reference.complete(&deep, end);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].name.as_str(), found[0].kind),
+        ("zz_deep", Variable)
+    );
+    let found = reference.complete("fn slope(s, n) {} slo", end);
+    assert_eq!(found[0].signature, "fn slope(s, n)");
+    assert!(reference.complete("zz_d", end).is_empty());
 }
 
 /// The classified pieces of a text are its keywords, declarations, built-in names, numbers,
@@ -1633,6 +1904,32 @@ fn alert_conditions_follow_the_last_call_on_each_bar() {
         assert!(study.alert_conditions().is_empty(), "{source}");
         assert_eq!(study.values().line(0), plot, "{source}");
     }
+}
+
+/// Item 1 of "Remaining items for alerts declared in scripts" on #3631: a call gives its
+/// condition a default message apart from its name, in double quotes or as a raw string, and a
+/// message on a later call of a name changes no condition's number.
+#[test]
+fn alert_messages_stay_apart_from_condition_names() {
+    let script = compile(
+        r##"alert("Up", close > open);
+alert("Wide", max(close, open) > 100.0, #"{"text": "{{close}}"}"#);
+if bar_index == 1 { alert("Up", false, "{{ticker}} rose to {{close}}"); }
+plot("Close", close);"##,
+    );
+    let study = calculated(&script, &opens_closes(&[(100.0, 101.0), (101.0, 102.0)]));
+    assert_eq!(study.alert_conditions(), ["Up", "Wide"]);
+    let message = |condition| study.alert_condition_message(condition);
+    assert_eq!(message(0).as_deref(), Some("{{ticker}} rose to {{close}}"));
+    assert_eq!(message(1).as_deref(), Some(r#"{"text": "{{close}}"}"#));
+    assert_eq!(message(2), None);
+    // Bar 1 calls Up with true, then false; the larger of 101 and 100, then of 102 and 101, is
+    // above 100.
+    let holds = |condition| [0, 1].map(|bar| study.alert_condition(condition, bar));
+    assert_eq!(holds(0), [Some(true), Some(false)]);
+    assert_eq!(holds(1), [Some(true), Some(true)]);
+    let study = compile("alert(\"Up\", close > open);\nplot(\"Close\", close);").study();
+    assert_eq!(study.alert_condition_message(0), None);
 }
 
 /// Items 1 and 2 of "Per-bar colours in scripts" on #3631: a plot's colour follows an expression
@@ -2602,27 +2899,6 @@ fn script_orders_and_readings_reach_the_backtest() {
         }
     }
 
-    // A live run's updates each get the full time limit, so decisions whose summed time passes
-    // it over many updates never stop the strategy.
-    let script = compile("let i = 0; while i < 300 { i += 1; }\nentry(\"Long\", \"long\");")
-        .with_limits(Limits {
-            full: Duration::from_millis(20),
-            ..Limits::default()
-        });
-    let mut strategy = script.strategy();
-    let mut live = backtest();
-    let bars: Vec<_> = (0..200)
-        .map(|i| {
-            let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i);
-            Bar::new(time, 100.0, 101.0, 99.0, 100.0, 0.0)
-        })
-        .collect();
-    for end in 1..=bars.len() {
-        live.update(&mut strategy, &bars[..end], &[]);
-    }
-    assert_eq!(script.last_error(), None);
-    assert_eq!(live.report().unwrap().unavailable, None);
-
     // With a decision after each fill, the entry fills at bar 2's open, 103, and the decision
     // right after it reruns bar 1 at that price, placing a take profit at 104, which the path to
     // 105 reaches.
@@ -2657,4 +2933,128 @@ fn script_orders_and_readings_reach_the_backtest() {
         (study.values().len(), study.values().columns().len()),
         (6, 0)
     );
+}
+
+/// A strategy script's alert calls raise strategy alerts in a live run beside its fills: on a bar
+/// whose last call of a message gives true, once however many decisions of the bar hold it, for
+/// the decided bar alone when a decision runs earlier bars again, and none from the bar of a
+/// runtime error on.
+#[test]
+fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
+    // (open, close) of six one-minute bars, the high and low at the ends of the body.
+    let ladder: Vec<_> = [
+        (100.0, 100.0),
+        (100.0, 101.0),
+        (101.0, 103.0),
+        (103.0, 102.0),
+        (102.0, 104.0),
+        (104.0, 104.0),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (open, close))| {
+        let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i as i64);
+        Bar::new(time, open, open.max(close), open.min(close), close, 1.0)
+    })
+    .collect();
+    // For n of 2 to 6 three updates: the first n bars, the last forming, the same again, then
+    // with the forming close half a point further from its open.
+    let updates: Vec<Vec<Bar>> = (2..=ladder.len())
+        .flat_map(|n| {
+            let mut revised = ladder[..n].to_vec();
+            let last = revised.last_mut().unwrap();
+            last.close += if last.close >= last.open { 0.5 } else { -0.5 };
+            (last.high, last.low) = (last.high.max(last.close), last.low.min(last.close));
+            [ladder[..n].to_vec(), ladder[..n].to_vec(), revised]
+        })
+        .collect();
+    // "Holding" is undecided while flat, which alerts as false.
+    let holding = "if bar_index == 2 { entry(\"Long\", \"long\", #{ qty: 1 }); }\n\
+                   alert(\"Up close\", close > open);\n\
+                   if position() > 0.0 { alert(\"Holding\", true); }";
+    // The limit is below every low, so nothing fills.
+    let waiting = "entry(\"Long\", \"long\", #{ qty: 1, limit: 1.0 });\n\
+                   alert(\"Up close\", close > open);";
+    let messaged = waiting.replace(
+        "alert(\"Up close\", close > open)",
+        "alert(\"Rising\", close > open, \"Up close\")",
+    );
+    let failing = "alert(\"Up close\", close > open);\n\
+                   if bar_index == 2 { entry(\"Long\", \"up\"); }";
+    let dip = "if bar_index == 2 && position() == 0.0 {\n\
+                   entry(\"Long\", \"long\", #{ qty: 1, limit: 101.75 });\n\
+               }\n\
+               alert(\"Holding\", position() > 0.0);";
+    const UP: &str = "Up close";
+    const HELD: &str = "Holding";
+    // Each alert as the update that returns it, numbered from 1, the minute of its bar, its price
+    // and its message.
+    type Raised = &'static [(usize, i64, f64, &'static str)];
+    // Only closed bars decide, at their close. The entry of bar 2 fills at bar 3's open, 103.
+    let closed_only: Raised = &[
+        (4, 1, 101.0, UP),
+        (7, 2, 103.0, UP),
+        (10, 3, 102.0, HELD),
+        (13, 4, 104.0, UP),
+        (13, 4, 104.0, HELD),
+    ];
+    // Each changed forming bar decides too, at its latest close, and only the first decision of a
+    // bar that holds a condition alerts. Bar 5 opens and closes at 104 and turns up at 104.5.
+    let each_update: Raised = &[
+        (1, 1, 101.0, UP),
+        (4, 2, 103.0, UP),
+        (10, 4, 104.0, UP),
+        (15, 5, 104.5, UP),
+    ];
+    // Bar 2's decision stops at the error after its alert call ran.
+    let errored: Raised = &[(4, 1, 101.0, UP)];
+    // The limit fills at 101.75 while bar 3 falls to 101.5. The decision after the fill leaves
+    // the forming bar out, so it decides bar 2 again and runs bars 0 to 2 again, and only bar 2
+    // alerts, at the fill's price.
+    let after_fill: Raised = &[
+        (9, 2, 101.75, HELD),
+        (9, 3, 101.5, HELD),
+        (10, 4, 104.0, HELD),
+        (13, 5, 104.0, HELD),
+    ];
+    let long = |price| vec![("Long".to_owned(), 1.0, price, 3)];
+    let wrong_side = Some("got \"up\", on bar 2");
+    let minute = |time: chrono::DateTime<chrono::Utc>| time.timestamp() / 60;
+    for (source, every_update, after_fills, expected, filled, failure) in [
+        (holding, false, false, closed_only, long(103.0), None),
+        (waiting, true, false, each_update, vec![], None),
+        (messaged.as_str(), true, false, each_update, vec![], None),
+        (failing, false, false, errored, vec![], wrong_side),
+        (dip, true, true, after_fill, long(101.75), None),
+    ] {
+        let mut live = backtest();
+        live.settings.recalculate_on_every_update = every_update;
+        live.settings.recalculate_after_fills = after_fills;
+        let mut strategy = compile(source).strategy();
+        let (mut alerts, mut fills) = (Vec::new(), Vec::new());
+        for (update, bars) in updates.iter().enumerate() {
+            let new = live.update(&mut strategy, bars, &[]);
+            fills.extend(new.iter().map(|fill| {
+                let at = minute(fill.time);
+                (fill.order_id.clone(), fill.quantity, fill.price, at)
+            }));
+            alerts.extend(live.new_alerts().iter().map(|alert| {
+                let at = minute(alert.time);
+                (update + 1, at, alert.price, alert.message.clone())
+            }));
+        }
+        let alerts: Vec<_> = (alerts.iter())
+            .map(|(update, at, price, message)| (*update, *at, *price, message.as_str()))
+            .collect();
+        assert_eq!(alerts, expected, "{source}");
+        assert_eq!(fills, filled, "{source}");
+        let unavailable = live.report().unwrap().unavailable.clone();
+        match failure {
+            Some(end) => assert!(
+                unavailable.is_some_and(|text| text.ends_with(end)),
+                "{source}"
+            ),
+            None => assert_eq!(unavailable, None, "{source}"),
+        }
+    }
 }

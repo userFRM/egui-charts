@@ -1189,6 +1189,7 @@ mod tests {
                         12..21,
                         &coords,
                         |value| price.price_to_y(value),
+                        crate::chart::rendering::PlotLayer::Foreground,
                     )
                     .is_some(),
                     "the remaining-month band must be selectable in whitespace"
