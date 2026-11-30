@@ -474,10 +474,6 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             if let Some(plot) = settings.plots.get(line) {
                 for variant in variants.iter_mut() {
                     variant.width = plot.width;
-                    // These candles tinted their inside in the plot colour before separate fills.
-                    if study.name() == "Higher Interval Candles" {
-                        variant.color = plot.color.gamma_multiply_u8(77);
-                    }
                     // These older single-colour styles drew every value in the plot colour.
                     let one_colour = match study.name() {
                         "Trend Strength Index" => true,
