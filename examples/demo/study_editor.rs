@@ -1422,14 +1422,23 @@ mod tests {
 
         // Profiled, each line shows the calls and time of its runtime operations.
         click(&mut app, &ctx, "Profile lines");
+        let editor_ctx = egui::Context::default();
+        let boundary = "let a = sma(close, 5); // ccccccccccccc\rplot(\"x\", a);";
+        let line_feed_wrapped = format!(
+            "let a = sma(close, 5); // {}\nplot(\"x\", a);",
+            "c ".repeat(50)
+        );
         let wrapped = format!(
             "let a = sma(close, 5); // {}\rplot(\"x\", a);",
             "c".repeat(400)
         );
+        let mut failures = Vec::new();
         for (case, average) in [
             "let a = sma(close, 5);\nplot(\"x\", a);",
+            line_feed_wrapped.as_str(),
             "input n = length(\"N\", 1, 1, 9 // c\r);\nlet a = sma(close, 5);\nplot(\"x\", a);",
             "let a = sma(close, 5); // c\rplot(\"x\", a);",
+            boundary,
             wrapped.as_str(),
         ]
         .into_iter()
@@ -1440,33 +1449,84 @@ mod tests {
             click(&mut app, &ctx, "Apply");
             calculated(&mut app, &ctx);
             assert_eq!(app.sample_study.applied.as_ref().unwrap().name(), title);
-            let shapes = frame(&mut app, &ctx, Vec::new());
+            let mut output = editor_ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.sample_study.editor.show(ui);
+                },
+            );
+            output.textures_delta.clear();
+            let shapes: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text, shape.clip_rect)),
+                    _ => None,
+                })
+                .collect();
             let notes: Vec<_> = shapes
                 .iter()
-                .filter(|text| text.galley.text().starts_with("40 calls, "))
+                .filter(|(text, _)| text.galley.text().starts_with("40 calls, "))
                 .collect();
             assert_eq!(notes.len(), 2, "{average:?}");
-            let source = shapes
+            let (source, _) = shapes
                 .iter()
-                .find(|text| text.galley.text() == average)
+                .find(|(text, _)| text.galley.text() == average)
                 .expect("the profiled source is drawn");
             if average == wrapped {
                 assert!(source.galley.rows.len() > 1);
             }
-            for (note, call) in notes.iter().zip(["sma", "plot"]) {
+            if average == boundary {
+                assert!(
+                    source
+                        .galley
+                        .rows
+                        .iter()
+                        .any(|row| row.text().starts_with("plot("))
+                );
+            }
+            for ((note, clip), call) in notes.iter().zip(["let a = sma", "plot"]) {
                 let byte = average.find(call).unwrap();
-                let cursor = egui::text::CCursor::new(average[..byte].chars().count());
-                let row = source.galley.layout_from_cursor(cursor).row;
-                let row = source.galley.rows[row]
+                let character = average[..byte].chars().count();
+                let mut start = 0;
+                let row = source
+                    .galley
+                    .rows
+                    .iter()
+                    .find(|row| {
+                        let contains = (start..start + row.glyphs.len()).contains(&character);
+                        start += row.glyphs.len() + usize::from(row.ends_with_newline);
+                        contains
+                    })
+                    .expect("the statement's first glyph is on a displayed row")
                     .rect()
                     .translate(source.pos.to_vec2());
-                assert!(row.y_range().contains(note.pos.y), "{call}: {average:?}");
+                if !row.y_range().contains(note.pos.y) {
+                    failures.push(format!(
+                        "wrong row for {call}: {average:?}, row {row:?}, note {:?}",
+                        note.pos
+                    ));
+                }
                 assert!(note.pos.x > row.right(), "{call}: {average:?}");
+                let rect = egui::Rect::from_min_size(note.pos, note.galley.size());
+                if !clip.contains_rect(rect) {
+                    failures.push(format!(
+                        "clipped note for {call}: {average:?}, note {rect:?}, clip {clip:?}"
+                    ));
+                }
             }
-            if notes[0].pos.y == notes[1].pos.y {
-                assert!(notes[0].pos.x + notes[0].galley.size().x < notes[1].pos.x);
+            if notes[0].0.pos.y == notes[1].0.pos.y {
+                assert!(notes[0].0.pos.x + notes[0].0.galley.size().x < notes[1].0.pos.x);
             }
+            output.drop_without_applying_deltas();
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

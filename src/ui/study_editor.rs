@@ -169,8 +169,8 @@ pub struct StudyEditor {
     completer: Option<Completer>,
     /// The titles and texts the Examples menu opens.
     examples: Vec<(String, String)>,
-    /// Notes drawn after the rows containing their character offsets, until the text changes.
-    notes: Vec<(usize, String)>,
+    /// Notes drawn after the rows containing their cursors, until the text changes.
+    notes: Vec<(CCursor, String)>,
     /// The text and visuals the highlighter last ran for, with its ranges clamped and sorted.
     colours: Option<(String, Visuals, Colours)>,
     completion: Option<Open>,
@@ -316,11 +316,13 @@ impl StudyEditor {
             .map(|(at, _)| at)
             .chain([self.text.len()])
             .collect();
-        let notes = notes
+        self.notes = notes
             .into_iter()
-            .filter_map(|(line, note)| Some((*ends.get(line.checked_sub(1)?)?, note)))
+            .filter_map(|(line, note)| {
+                let byte = *ends.get(line.checked_sub(1)?)?;
+                Some((CCursor::new(self.char_range(&(byte..byte)).start), note))
+            })
             .collect();
-        self.set_source_notes(notes);
     }
 
     /// Short notes drawn after the displayed rows containing byte offsets in the document,
@@ -329,7 +331,13 @@ impl StudyEditor {
     pub fn set_source_notes(&mut self, notes: Vec<(usize, String)>) {
         self.notes = notes
             .into_iter()
-            .map(|(byte, note)| (self.char_range(&(byte..byte)).start, note))
+            .map(|(byte, note)| {
+                let cursor = CCursor {
+                    prefer_next_row: true,
+                    ..CCursor::new(self.char_range(&(byte..byte)).start)
+                };
+                (cursor, note)
+            })
             .collect();
     }
 
@@ -409,6 +417,8 @@ impl StudyEditor {
             .max_height(height)
             .auto_shrink([false; 2])
             .show(ui, |ui| {
+                let width =
+                    (ui.available_width() - self.notes_width(ui)).max(ui.spacing().interact_size.x);
                 let underlined = (self.diagnostics.iter())
                     .any(|diagnostic| !clamp(&self.text, &diagnostic.span).is_empty());
                 let styled = self.highlighter.is_some() || underlined;
@@ -442,7 +452,7 @@ impl StudyEditor {
                     .id(editor)
                     .hint_text(l10n::text(ui.ctx(), "Study source"))
                     .code_editor()
-                    .desired_width(f32::INFINITY)
+                    .desired_width(width)
                     .desired_rows(
                         (height / ui.text_style_height(&egui::TextStyle::Monospace)) as usize,
                     );
@@ -680,6 +690,28 @@ impl StudyEditor {
         }
     }
 
+    /// Room for all notes that can share a displayed row after wrapping.
+    fn notes_width(&self, ui: &Ui) -> f32 {
+        if self.notes.is_empty() {
+            return 0.0;
+        }
+        let font = TextStyle::Monospace.resolve(ui.style());
+        let color = ui.visuals().weak_text_color();
+        let space = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' '));
+        let source = ui
+            .painter()
+            .layout_no_wrap(self.text.clone(), font.clone(), color);
+        let mut widths = vec![0.0; source.rows.len()];
+        for (cursor, note) in &self.notes {
+            let row = source.layout_from_cursor(*cursor).row;
+            let note = ui
+                .painter()
+                .layout_no_wrap(note.clone(), font.clone(), color);
+            widths[row] += space + note.size().x;
+        }
+        widths.into_iter().fold(0.0, f32::max)
+    }
+
     /// Paints each note after the text of the row containing its source position.
     fn paint_notes(&self, ui: &Ui, output: &TextEditOutput, color: Color32) {
         if self.notes.is_empty() {
@@ -696,7 +728,7 @@ impl StudyEditor {
             })
             .collect();
         for (cursor, note) in &self.notes {
-            let row = output.galley.layout_from_cursor(CCursor::new(*cursor)).row;
+            let row = output.galley.layout_from_cursor(*cursor).row;
             let Some(at) = ends.get_mut(row) else {
                 continue;
             };
