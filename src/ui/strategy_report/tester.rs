@@ -49,7 +49,9 @@ pub struct StrategyHistoryRequest {
     pub lower_timeframe: Option<Timeframe>,
     /// [`BarDetail::High`] when the tester chose `lower_timeframe` from the chart interval:
     /// supply the finer bars available, which may start after `start` or be none, and chart
-    /// bars without them fill on their own path. Otherwise finer history must cover the run.
+    /// bars without them fill on their own path. Finer bars before the first chart bar that opens
+    /// at or after the first finer bar are left out, so a chart bar they cover only in part also
+    /// fills on its own path. Otherwise finer history must cover the run.
     pub bar_detail: BarDetail,
     /// The interval the strategy calculates on besides the chart's, or `None`. Supply the
     /// instrument's own bars from the one containing `start`, or earlier for warm-up, through
@@ -96,6 +98,19 @@ impl StrategyHistoryRequest {
             bar_detail: BarDetail::Default,
             calculation_timeframe: None,
             exchange_rate: None,
+        }
+    }
+
+    /// Leaves out [`BarDetail::High`] finer bars before the first of `bars` that opens at or after
+    /// the first finer bar, so a chart bar covered only in part fills on its own path.
+    fn drop_partial_cover(&self, bars: &[Bar], lower: &mut Vec<Bar>) {
+        let Some(first) = lower.first().map(|bar| bar.time) else {
+            return;
+        };
+        let cut = bars.partition_point(|bar| bar.time < first);
+        if self.bar_detail == BarDetail::High && cut > 0 {
+            let open = bars.get(cut).map(|bar| bar.time);
+            lower.retain(|bar| open.is_some_and(|open| bar.time >= open));
         }
     }
 
@@ -739,7 +754,7 @@ impl StrategyTester {
         &mut self,
         request: &StrategyHistoryRequest,
         bars: Vec<Bar>,
-        lower: Vec<Bar>,
+        mut lower: Vec<Bar>,
         rates: Vec<Bar>,
         calculation: Vec<Bar>,
     ) -> Result<(), &'static str> {
@@ -776,7 +791,8 @@ impl StrategyTester {
                 held.retain(|bar| bar.time < first);
                 held.extend(calculation);
             }
-            let lower = std::mem::take(&mut follow.lower);
+            let mut lower = std::mem::take(&mut follow.lower);
+            request.drop_partial_cover(&bars, &mut lower);
             self.follow_job = Some(continue_job(follow, bars, lower, Rc::new(Cell::new(0))));
             return Ok(());
         }
@@ -794,6 +810,7 @@ impl StrategyTester {
         }
         let optimise = *optimise;
         self.pending = None;
+        request.drop_partial_cover(&bars, &mut lower);
         let mut engine = self.engine(&request.symbol, request.timeframe);
         engine.exchange_rates = rates;
         if request.calculation_timeframe.is_some() {

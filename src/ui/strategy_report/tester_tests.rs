@@ -1433,12 +1433,26 @@ fn high_bar_detail_requests_finer_history_from_the_chart_interval() {
     }
 }
 
+/// Chart bars without whole finer history fill on their own path: the buy at the open of
+/// minute 4 ignores finer bars that begin 20 s into it.
 #[test]
-fn high_bar_detail_runs_and_continues_on_chart_bars_without_finer_history() {
+fn high_bar_detail_fills_bars_without_whole_finer_history_on_their_own_path() {
     let source = trend();
+    let finer = |minute: i64, seconds: std::ops::Range<i64>, price: f64| {
+        seconds.step_by(10).map(move |second| {
+            let time = DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(minute * 60 + second);
+            Bar::new(time, price, price, price, price, 1.0)
+        })
+    };
+    let later: Vec<Bar> = finer(50, 0..60, 103.0).collect();
+    let partial: Vec<Bar> = finer(4, 20..60, 150.0).chain(later.clone()).collect();
     let mut tester = StrategyTester::default();
     tester.select_strategy("Consecutive Up/Down").unwrap();
     tester.set_bar_detail(BarDetail::High);
+    assert_ne!(
+        fresh(&tester, &source[..100], &partial).trades,
+        fresh(&tester, &source[..100], &later).trades
+    );
     let mut h = Harness::builder()
         .with_size(Vec2::new(1440.0, 900.0))
         .with_max_steps(32)
@@ -1453,25 +1467,27 @@ fn high_bar_detail_runs_and_continues_on_chart_bars_without_finer_history() {
             },
             (tester, source[..100].to_vec(), Vec::new()),
         );
-    h.get_by_role_and_label(Role::Button, "Run").click();
-    // The Run, then the continuation after one more closed bar.
-    for bars in [&source[..100], &source[..101]] {
-        h.state_mut().1 = bars.to_vec();
-        h.run();
-        let Some(StrategyTesterAction::RequestHistory(request)) = h.state_mut().2.pop() else {
-            panic!("missing history request");
-        };
-        assert_eq!(request.bar_detail, BarDetail::High);
-        h.state_mut()
-            .0
-            .set_history(&request, bars.to_vec(), Vec::new())
-            .unwrap();
-        h.run();
-        let tester = &h.state().0;
-        assert!(!tester.is_stale());
-        let expected = fresh(tester, bars, &[]).trades;
-        assert!(!expected.is_empty());
-        assert_eq!(tester.report().unwrap().trades, expected);
+    for (lower, kept) in [(Vec::new(), Vec::new()), (partial, later)] {
+        h.get_by_role_and_label(Role::Button, "Run").click();
+        // The Run, then the continuation after one more closed bar.
+        for bars in [&source[..100], &source[..101]] {
+            h.state_mut().1 = bars.to_vec();
+            h.run();
+            let Some(StrategyTesterAction::RequestHistory(request)) = h.state_mut().2.pop() else {
+                panic!("missing history request");
+            };
+            assert_eq!(request.bar_detail, BarDetail::High);
+            h.state_mut()
+                .0
+                .set_history(&request, bars.to_vec(), lower.clone())
+                .unwrap();
+            h.run();
+            let tester = &h.state().0;
+            assert!(!tester.is_stale());
+            let expected = fresh(tester, bars, &kept).trades;
+            assert!(!expected.is_empty());
+            assert_eq!(tester.report().unwrap().trades, expected);
+        }
     }
 }
 
