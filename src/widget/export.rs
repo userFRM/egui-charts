@@ -1967,7 +1967,6 @@ mod tests {
     #[test]
     #[cfg(feature = "studies")]
     fn data_table_options_choose_rows_columns_and_values() {
-        use crate::model::{Bar, BarData, Timeframe};
         use crate::studies::{SMA, WilliamsAlligator};
         let t0 = DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
             .unwrap()
