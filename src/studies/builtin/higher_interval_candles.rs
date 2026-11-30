@@ -546,7 +546,8 @@ mod tests {
     /// Hand-folded daily OHLC and the recursive HA values must survive a forming-period update.
     #[test]
     fn calculations_and_heikin_ashi_shape_each_period() {
-        let bar = |time: &str, [o, h, l, c]| Bar::new(time.parse().unwrap(), o, h, l, c, 1.0);
+        let bar =
+            |time: &str, [o, h, l, c]: [f64; 4]| Bar::new(time.parse().unwrap(), o, h, l, c, 1.0);
         let initial = vec![
             bar("2024-03-11T00:00:00Z", [10.0, 14.0, 9.0, 12.0]),
             bar("2024-03-11T01:00:00Z", [12.0, 13.0, 7.0, 8.0]),
@@ -755,7 +756,8 @@ mod tests {
     #[test]
     fn daily_based_periods_read_the_requested_daily_bars() {
         use crate::studies::{ConfiguredStudy, StudyChart};
-        let bar = |time: &str, [o, h, l, c]| Bar::new(time.parse().unwrap(), o, h, l, c, 1.0);
+        let bar =
+            |time: &str, [o, h, l, c]: [f64; 4]| Bar::new(time.parse().unwrap(), o, h, l, c, 1.0);
         let data = [
             bar("2024-03-11T00:00:00Z", [10.0, 14.0, 9.0, 12.0]),
             bar("2024-03-11T01:00:00Z", [12.0, 13.0, 7.0, 8.0]),
