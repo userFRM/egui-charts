@@ -4976,6 +4976,7 @@ mod rendering_tests {
                 0..3,
                 &coords,
                 |value| price.price_to_y(value),
+                crate::chart::rendering::PlotLayer::Foreground,
             );
             assert_eq!(hit.is_some(), expected, "selection at ({x}, {value})");
         }
@@ -5145,6 +5146,7 @@ mod rendering_tests {
                 0..1,
                 &coords,
                 |value| price.price_to_y(value),
+                crate::chart::rendering::PlotLayer::Foreground,
             );
             assert_eq!(hit.is_some(), expected, "profile selection at ({x}, {y})");
         }
@@ -5176,6 +5178,7 @@ mod rendering_tests {
                 0..3,
                 &mapping,
                 |value| mapping.price_to_y(value),
+                crate::chart::rendering::PlotLayer::Foreground,
             )
             .is_some()
         );

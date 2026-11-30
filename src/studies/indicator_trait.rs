@@ -406,6 +406,19 @@ pub trait Indicator: Send + ConcreteStudy {
         0
     }
 
+    /// Source bar supplying a displayed value and its per-bar style. The default applies
+    /// [`plot_offset`](Self::plot_offset). Override with [`plot_display_bar`](Self::plot_display_bar)
+    /// when the displacement varies, such as a pivot confirmed across missing bars.
+    fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
+    }
+
+    /// Displayed bar for a source output, or `None` when it falls before the history or has no
+    /// displayed counterpart. The default applies [`plot_offset`](Self::plot_offset).
+    fn plot_display_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        bar.checked_add_signed(self.plot_offset(line))
+    }
+
     /// Whether everything drawn under the current inputs is plots, their shapes, bands and
     /// fills, all of which an offset moves bar for bar. A study without a
     /// [`source`](Self::source) offers Offset while this holds. Return true only when it reads
@@ -497,8 +510,7 @@ pub trait Indicator: Send + ConcreteStudy {
 
     /// Value at a displayed bar, accounting for the plot's displacement.
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
-        let source = bar.checked_add_signed(self.plot_offset(line).checked_neg()?)?;
-        self.values().value(line, source)
+        self.values().value(line, self.plot_source_bar(line, bar)?)
     }
 
     /// Names of the declared alert conditions, in the order
@@ -553,6 +565,16 @@ pub trait Indicator: Send + ConcreteStudy {
     /// Returns `None` for an unknown condition, a missing bar or an undefined condition,
     /// including warm-up. An alert counts `None` as not holding.
     fn alert_condition(&self, _condition: usize, _bar: usize) -> Option<bool> {
+        None
+    }
+
+    /// The message condition `condition` carries at source bar `bar`, which the study wrote when
+    /// it calculated that bar, such as a text naming the values that made the condition hold. An
+    /// alert that `services::AlertEvaluator` evaluates on the condition delivers it in place of an
+    /// empty alert message, and its `{{alert_message}}` placeholder reads it. `None` for an unknown
+    /// condition or bar and where the condition carries none, the default. Like
+    /// [`alert_condition`](Self::alert_condition), it ignores plot displacement.
+    fn alert_message(&self, _condition: usize, _bar: usize) -> Option<&str> {
         None
     }
 
