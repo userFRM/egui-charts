@@ -6,7 +6,7 @@
 use super::drawings::{self, ColorValue};
 use super::syntax::{self, PRICES};
 use crate::runtime::orders::{OrderCall, Readings};
-use crate::runtime::series::{Field, SeriesRef};
+use crate::runtime::series::{Feed, Field, SeriesRef};
 use crate::runtime::{self, bindings, program::Span};
 use ::rhai::packages::{Package, StandardPackage};
 use ::rhai::{
@@ -87,6 +87,11 @@ impl BarsHandle {
 /// The value a number, an int or a series stands for on the current bar.
 pub(crate) trait Num {
     fn num(&self) -> f64;
+
+    /// The column a series reads, `None` for a number or an int.
+    fn series(&self) -> Option<SeriesRef> {
+        None
+    }
 }
 
 impl Num for FLOAT {
@@ -104,6 +109,10 @@ impl Num for INT {
 impl Num for Handle {
     fn num(&self) -> f64 {
         self.value()
+    }
+
+    fn series(&self) -> Option<SeriesRef> {
+        Some(self.0)
     }
 }
 
@@ -174,10 +183,11 @@ macro_rules! streaming {
     (@x $engine:expr, $name:expr, $x:ty) => {
         let name = $name;
         $engine.register_fn(name, move |context: NativeCallContext, x: $x, n: INT| {
-            step(&context, name, n, x.num(), f64::NAN)
+            step(&context, name, n, x.num(), f64::NAN, Feed::one(x.series()))
         });
         $engine.register_fn(name, move |context: NativeCallContext, x: $x, n: FLOAT| {
-            step(&context, name, whole(name, n)?, x.num(), f64::NAN)
+            let feed = Feed::one(x.series());
+            step(&context, name, whole(name, n)?, x.num(), f64::NAN, feed)
         });
     };
 }
@@ -197,7 +207,9 @@ macro_rules! crossing {
     (@b $engine:expr, $name:expr, $a:ty, $b:ty) => {
         let name = $name;
         $engine.register_fn(name, move |context: NativeCallContext, a: $a, b: $b| {
-            step(&context, name, 0, a.num(), b.num()).map(|crosses| crosses != 0.0)
+            let feed = Feed::pair(a.series(), b.series());
+            // Missing on a bar that reads no bar of the history the call runs over.
+            step(&context, name, 0, a.num(), b.num(), feed).map(|crosses| crosses == 1.0)
         });
     };
 }
@@ -487,13 +499,13 @@ pub(crate) const HELPERS: &[Helper] = &[
         summary: "x minus its value on the bar before, na when either is missing.",
         register: |engine, name| {
             engine.register_fn(name, move |context: NativeCallContext, x: FLOAT| {
-                step(&context, name, 1, x, f64::NAN)
+                step(&context, name, 1, x, f64::NAN, Feed::Chart)
             });
             engine.register_fn(name, move |context: NativeCallContext, x: INT| {
-                step(&context, name, 1, x.num(), f64::NAN)
+                step(&context, name, 1, x.num(), f64::NAN, Feed::Chart)
             });
             engine.register_fn(name, move |context: NativeCallContext, x: Handle| {
-                step(&context, name, 1, x.value(), f64::NAN)
+                step(&context, name, 1, x.value(), f64::NAN, Feed::one(Some(x.0)))
             });
         },
     },
@@ -1140,12 +1152,19 @@ fn written(context: &NativeCallContext, value: Dynamic) -> ImmutableString {
 pub(crate) const NO_HISTORY: &str =
     "this value has no history; declare it with `series NAME = ...` to read earlier bars";
 
-/// Feed the streaming helper at the calling position.
-fn step(context: &NativeCallContext, name: &str, length: INT, x: f64, b: f64) -> Result<FLOAT> {
+/// Feed the streaming helper at the calling position, which runs over the bars of `feed`.
+fn step(
+    context: &NativeCallContext,
+    name: &str,
+    length: INT,
+    x: f64,
+    b: f64,
+    feed: Feed,
+) -> Result<FLOAT> {
     let span = span(context.call_position());
     runtime::with(|run| {
         let occurrence = run.occurrence(span);
-        let value = run.step((span, occurrence), name, length, x, b);
+        let value = run.step((span, occurrence), name, length, x, b, feed);
         run.mark(span);
         value
     })
