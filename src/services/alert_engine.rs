@@ -630,6 +630,7 @@ impl AlertEngine {
                 let evaluated = run.close.as_ref().and_then(|close| close.evaluated);
                 let result = evaluate(alert, run, symbol, exchange, now, restored.contains(&id));
                 more = run.close.as_ref().and_then(|close| close.evaluated) != evaluated;
+                run.prune(&intervals);
                 let Some((bar, messages, silent)) = result else {
                     continue;
                 };
@@ -700,7 +701,6 @@ impl AlertEngine {
                     fired.push((alert.clone(), event));
                 }
             }
-            run.prune(&intervals);
         }
         // An alert on host events keeps what it received while paused, so resuming it replays
         // nothing.
@@ -3975,6 +3975,70 @@ mod tests {
             assert_eq!(fired, expected, "{frequency}");
             assert_eq!(host.engine.alerts()[0].status, status, "{frequency}");
         }
+    }
+
+    /// False conditions must consume a backlog in linear work, including the queue searches.
+    #[test]
+    #[ignore = "requires Valgrind instruction counts"]
+    fn closed_bar_catchup_scales_with_pending_closes() {
+        const WORKLOAD: &str = "EGUI_CHARTS_PENDING_CLOSES";
+        if let Ok(pending) = std::env::var(WORKLOAD) {
+            let pending: i64 = pending.parse().unwrap();
+            let host = Host::new(vec![alert(
+                AlertCondition::Above(101.0),
+                AlertFrequency::OncePerBarClose,
+            )]);
+            host.events();
+            feed(&host, &[bar(-1, 100.0, 1.0), bar(0, 100.0, 1.0)], &[], 1);
+            let bars: Vec<_> = (0..=pending).map(|n| bar(n, 100.0, 1.0)).collect();
+            feed(&host, &bars, &[], pending * 60 + 1);
+            feed(&host, &bars, &[], pending * 60 + 2);
+            assert!(host.delivered.lock().unwrap().is_empty());
+            assert!(host.events().is_empty());
+            let state = host.engine.lock();
+            let run = state.runs.values().next().unwrap();
+            assert_eq!(
+                run.close.as_ref().unwrap().evaluated,
+                Some(time((pending - 1) * 60))
+            );
+            return;
+        }
+        let instructions = |pending: usize| {
+            let output = std::process::Command::new("valgrind")
+                .args([
+                    "--tool=cachegrind",
+                    "--cache-sim=no",
+                    "--branch-sim=no",
+                    "--cachegrind-out-file=/dev/null",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "services::alert_engine::tests::closed_bar_catchup_scales_with_pending_closes",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(WORKLOAD, pending.to_string())
+                .output()
+                .expect("Valgrind must be installed to run this instruction-count regression");
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{output:?}");
+            log.lines()
+                .find_map(|line| line.split_once("refs:").map(|(_, count)| count))
+                .unwrap_or_else(|| panic!("Cachegrind instruction count: {log}"))
+                .trim()
+                .replace(',', "")
+                .parse::<u64>()
+                .unwrap()
+        };
+        let startup = instructions(0);
+        let small = instructions(1_000) - startup;
+        let large = instructions(4_000) - startup;
+        eprintln!("pending closes: 1000 = {small} instructions, 4000 = {large} instructions");
+        assert!(
+            large <= small * 5,
+            "four times as many pending closes exceeded linear work plus 25%: {small} -> {large}"
+        );
     }
 
     /// An alert at bar close evaluates each bar completed since its previous update, oldest
