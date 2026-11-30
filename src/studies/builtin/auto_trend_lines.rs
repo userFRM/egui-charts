@@ -66,7 +66,8 @@ impl LineSize {
 /// A kept line runs to its breakout, the bar of the last of Bars to breakout consecutive closes
 /// beyond it, and one not broken runs on to the right, as long as that extension is at most
 /// twice the line's base; otherwise only the base is drawn. Bars without a finite high, low
-/// and close are skipped. Every update recalculates the lines.
+/// and close are skipped when finding pivots, but retain their horizontal slots. Every update
+/// recalculates the lines.
 ///
 /// Plot 0 styles the support lines and plot 1 the resistance lines; with Show pivots on, each
 /// marks the two pivots of its lines, at their low or high, and holds those prices as values.
@@ -201,7 +202,9 @@ fn swings(highs: &[f64], neg_lows: &[f64], atr: &[f64], size: usize, multiple: f
 }
 
 #[derive(Debug)]
-struct Line {
+struct Line<'a> {
+    /// Source positions of the usable bars indexed by the pivots and endpoint.
+    idx: &'a [usize],
     support: bool,
     a: Pivot,
     b: Pivot,
@@ -212,13 +215,15 @@ struct Line {
     strength: usize,
 }
 
-impl Line {
+impl Line<'_> {
     fn base(&self) -> usize {
-        self.b.k - self.a.k
+        self.idx[self.b.k] - self.idx[self.a.k]
     }
 
     fn at(&self, k: usize) -> f64 {
-        self.a.price + (self.b.price - self.a.price) * (k - self.a.k) as f64 / self.base() as f64
+        self.a.price
+            + (self.b.price - self.a.price) * (self.idx[k] - self.idx[self.a.k]) as f64
+                / self.base() as f64
     }
 
     fn zone(&self) -> f64 {
@@ -226,7 +231,7 @@ impl Line {
     }
 
     fn length(&self) -> usize {
-        self.end - self.a.k
+        self.idx[self.end] - self.idx[self.a.k]
     }
 
     fn slope(&self) -> f64 {
@@ -253,6 +258,7 @@ impl Line {
         let ds = self.at(start) - other.at(start);
         let de = self.at(end) - other.at(end);
         let tolerance = self.zone().max(other.zone());
+        let (start, end) = (self.idx[start], self.idx[end]);
         let shared = (end - start) as f64;
         let length = if ds == de {
             if ds.abs() <= tolerance { shared } else { 0.0 }
@@ -326,7 +332,7 @@ impl Indicator for AutoTrendLines {
             .iter()
             .map(|&i| self.atr.values().value(0, i).unwrap_or(f64::NAN))
             .collect();
-        let mut candidates: Vec<Line> = Vec::new();
+        let mut candidates: Vec<Line<'_>> = Vec::new();
         for &(size, multiple) in self.line_size.swings() {
             let pivots = swings(&highs, &neg_lows, &atr, size, multiple);
             let mut lines = Vec::new();
@@ -336,6 +342,7 @@ impl Indicator for AutoTrendLines {
                 for pair in points.windows(2) {
                     let (a, b) = (*pair[0], *pair[1]);
                     let mut line = Line {
+                        idx: &idx,
                         support,
                         a,
                         b,
@@ -362,8 +369,8 @@ impl Indicator for AutoTrendLines {
                     for (k, &close) in closes
                         .iter()
                         .enumerate()
-                        .take((b.k + limit + 1).min(idx.len()))
                         .skip(b.k + 1)
+                        .take_while(|(k, _)| idx[*k] - idx[b.k] <= limit)
                     {
                         run = if line.beyond(k, close) { run + 1 } else { 0 };
                         if run == self.bars_to_breakout {
@@ -372,7 +379,7 @@ impl Indicator for AutoTrendLines {
                             break;
                         }
                     }
-                    if !line.broken && idx.len() - 1 - b.k <= limit {
+                    if !line.broken && idx[idx.len() - 1] - idx[b.k] <= limit {
                         line.end = idx.len() - 1;
                         line.ray = true;
                     }
@@ -402,7 +409,7 @@ impl Indicator for AutoTrendLines {
                 .then_with(|| b.strength.cmp(&a.strength))
                 .then_with(|| b.slope().total_cmp(&a.slope()))
         });
-        let mut kept: Vec<Line> = Vec::new();
+        let mut kept: Vec<Line<'_>> = Vec::new();
         for line in candidates {
             if !kept.iter().any(|other| line.overlaps(other)) {
                 kept.push(line);
@@ -693,6 +700,13 @@ mod tests {
         ];
         let mut no_breakout = normal(85);
         no_breakout[1] = (0, (34, 99.0), (56, 101.0), true);
+        let mut past_limit = f1.clone();
+        past_limit.insert(91, Bar::whitespace(f1[90].time));
+        for (k, bar) in past_limit.iter_mut().enumerate() {
+            bar.time = chrono::DateTime::from_timestamp(k as i64 * 60, 0).unwrap();
+        }
+        let mut past_limit_lines = no_breakout.clone();
+        past_limit_lines[1].3 = false;
         let rows = [
             ("F1 default", &f1, vec![], normal(85)),
             (
@@ -706,6 +720,12 @@ mod tests {
                 &f1,
                 vec![("bars_to_breakout", Length(30))],
                 no_breakout,
+            ),
+            (
+                "F1 whitespace beyond extension limit",
+                &past_limit,
+                vec![("bars_to_breakout", Length(30))],
+                past_limit_lines,
             ),
             ("F1 small", &f1, vec![("line_size", Choice(0))], normal(85)),
             ("F1 large", &f1, vec![("line_size", Choice(1))], vec![]),
@@ -887,6 +907,40 @@ mod tests {
                 check_marks(&study, &expected, &label);
             }
         }
+        // Whitespace retains source slots: the low at 40 is 0.571428... above the drawn
+        // support from 20 to 160, outside its unchanged half-band of about 0.528099.
+        for plot in 0..2 {
+            let turns: Vec<_> = TOUCHED
+                .iter()
+                .map(|&(k, price)| (k, if plot == 0 { price } else { 220.0 - price }))
+                .collect();
+            let plain = narrow(&turns);
+            let mut gapped = plain.clone();
+            gapped.splice(41..41, (0..80).map(|_| Bar::whitespace(plain[40].time)));
+            for (k, bar) in gapped.iter_mut().enumerate() {
+                bar.time = chrono::DateTime::from_timestamp(k as i64 * 60, 0).unwrap();
+            }
+            let expected = if plot == 0 {
+                [(0, (20, 99.5), (160, 102.5), true)]
+            } else {
+                [(1, (20, 120.5), (160, 117.5), true)]
+            };
+            let mut study = AutoTrendLines::new().with_pivots(true);
+            for (label, bars, from, expected) in [
+                ("before gap", &plain, 0, &[][..]),
+                ("gap inserted", &gapped, 41, &expected[..]),
+                ("gap removed", &plain, 41, &[][..]),
+                ("gap restored", &gapped, 41, &expected[..]),
+            ] {
+                study.update(bars, from);
+                check_lines(&study, expected, label, None);
+                check_marks(&study, expected, label);
+                let mut fresh = AutoTrendLines::new().with_pivots(true);
+                fresh.calculate(bars);
+                check_lines(&fresh, expected, label, None);
+                check_marks(&fresh, expected, label);
+            }
+        }
         // Appended bars enlarge the second pivot: over 13 bars it ties the low at 40, over 14 it
         // is larger.
         let mut grown = TOUCHED.to_vec();
@@ -933,6 +987,14 @@ mod tests {
         edge[9].1 = 99.5;
         let mut beyond = edge.clone();
         beyond[4].1 = 100.625001;
+        // Stretching the large base from 40..120 to 40..200 puts the small endpoint at 180
+        // 1.0625 above it, outside the band, so the three small lines remain eligible.
+        let mut gapped_edge = path(&edge);
+        let gap_time = gapped_edge[40].time;
+        gapped_edge.splice(41..41, (0..80).map(|_| Bar::whitespace(gap_time)));
+        for (k, bar) in gapped_edge.iter_mut().enumerate() {
+            bar.time = chrono::DateTime::from_timestamp(k as i64 * 60, 0).unwrap();
+        }
         let mirrored: Vec<_> = B.iter().map(|&(k, price)| (k, 220.0 - price)).collect();
         let rows = [
             ("B both", path(B), vec![], 0, both.to_vec()),
@@ -984,6 +1046,17 @@ mod tests {
                         false,
                     ),
                     (0, (112, 100.2), (120, 98.5), false),
+                ],
+            ),
+            (
+                "gap moves the small base outside the large band",
+                gapped_edge,
+                vec![],
+                0,
+                vec![
+                    (0, (40, 99.0), (202, 99.0 + 0.625 * 162.0 / 140.0), false),
+                    (0, (180, 99.625), (201, 100.63125), false),
+                    (0, (192, 100.2), (200, 98.5), false),
                 ],
             ),
         ];
