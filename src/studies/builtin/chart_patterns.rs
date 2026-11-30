@@ -1027,7 +1027,7 @@ impl State {
             .bars
             .iter()
             .skip(from - first.position)
-            .min_by(|a, b| depth(a).total_cmp(&depth(b)))
+            .min_by(|a, b| depth(a).partial_cmp(&depth(b)).unwrap())
         else {
             return formations;
         };
