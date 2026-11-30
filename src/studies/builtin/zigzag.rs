@@ -482,7 +482,7 @@ impl ZigZag {
     /// Whether a pivot at `price` differs by the deviation from the last pivot, of the other side,
     /// at `last`: a high must rise that far from the low before it and a low fall that far.
     fn reaches(&self, price: f64, last: f64, is_high: bool) -> bool {
-        let change = 100.0 * (price - last) / last;
+        let change = (price - last) / last * 100.0;
         if is_high {
             change >= self.deviation_percent
         } else {
