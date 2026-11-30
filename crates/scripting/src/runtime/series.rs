@@ -26,6 +26,18 @@ pub(crate) enum Field {
     Time,
 }
 
+/// The bars a streaming helper call runs over: the chart's, or those of another history, whose
+/// fields it reads itself on each of them, `b` the second input of a crossing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Feed {
+    Chart,
+    History {
+        at: usize,
+        x: Field,
+        b: Option<Field>,
+    },
+}
+
 /// The bars a run works on and the columns it reads and writes. Every column holds one value
 /// per bar run so far; the bars, the fed column and the lines of studies hold every bar of the
 /// run.
@@ -40,15 +52,44 @@ pub(crate) struct Columns {
     pub histories: Vec<Option<History>>,
     /// The bar of each other history that a bar reads, `usize::MAX` for none.
     pub aligned: Vec<Vec<usize>>,
+    /// The first bar of each other history that the current request changed, `usize::MAX` for one
+    /// it left as it was.
+    pub changed: Vec<usize>,
 }
 
 impl Field {
     /// The field's value on `bar`.
-    fn of(self, bar: &Bar) -> f64 {
+    pub fn of(self, bar: &Bar) -> f64 {
         match self {
             Self::Price(source) => source.compute(bar.open, bar.high, bar.low, bar.close),
             Self::Volume => bar.volume,
             Self::Time => bar.time.timestamp_millis() as f64,
+        }
+    }
+}
+
+impl Feed {
+    /// The bars a helper of one input runs over: those of the history `x` is a field of, else
+    /// the chart's.
+    pub fn one(x: Option<SeriesRef>) -> Self {
+        match x {
+            Some(SeriesRef::History { at, field }) => Self::History {
+                at,
+                x: field,
+                b: None,
+            },
+            _ => Self::Chart,
+        }
+    }
+
+    /// The bars a crossing runs over: those of a history when `a` and `b` are both its fields,
+    /// else the chart's.
+    pub fn pair(a: Option<SeriesRef>, b: Option<SeriesRef>) -> Self {
+        match (Self::one(a), Self::one(b)) {
+            (Self::History { at, x, .. }, Self::History { at: of, x: b, .. }) if at == of => {
+                Self::History { at, x, b: Some(b) }
+            }
+            _ => Self::Chart,
         }
     }
 }
@@ -97,6 +138,12 @@ impl Columns {
             .map_or(f64::NAN, |bar| self.value(series, bar)))
     }
 
+    /// The bars of history `at`, none while the chart has not supplied it.
+    pub fn history_bars(&self, at: usize) -> &[Bar] {
+        let history = self.histories.get(at).and_then(Option::as_ref);
+        history.map_or(&[][..], |history| &history.bars[..])
+    }
+
     /// Keep the first `len` bars of every column the script writes and of the lines of the first
     /// `studies` studies.
     pub fn truncate(&mut self, len: usize, studies: usize) {
@@ -106,6 +153,21 @@ impl Columns {
         }
         for aligned in &mut self.aligned {
             aligned.truncate(len);
+        }
+    }
+
+    /// Find the bar of each other history that each bar after those already aligned reads, the
+    /// last bar read as the latest chart bar, which is still forming.
+    pub fn align(&mut self) {
+        let len = self.bars.len();
+        for (history, aligned) in self.histories.iter().zip(&mut self.aligned) {
+            let data = history.as_ref().map(History::data);
+            let times = self.bars.iter().map(|bar| bar.time).enumerate();
+            for (bar, time) in times.skip(aligned.len()) {
+                let last = bar + 1 == len;
+                let at = data.as_ref().and_then(|data| data.closed_at(time, last));
+                aligned.push(at.unwrap_or(usize::MAX));
+            }
         }
     }
 }

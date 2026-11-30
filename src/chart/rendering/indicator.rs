@@ -670,6 +670,10 @@ impl IndicatorRenderer {
                     continue;
                 };
                 let price = indicator.plot_value(line_idx, display_bar);
+                // Value and per-bar style share the same source, including variable pivot delays.
+                let i = indicator
+                    .plot_source_bar(line_idx, display_bar)
+                    .unwrap_or(i);
                 // A joined plot passes over a missing value: the path neither ends nor changes
                 // colour or width there.
                 if joins && price.is_none() {
@@ -875,11 +879,14 @@ impl IndicatorRenderer {
                     previous = Some(price);
                     let at = Pos2::new(coords.idx_to_x(display_bar), price_scale.price_to_y(price));
                     if changed && i >= source_start && at.is_finite() {
+                        let source = indicator
+                            .plot_source_bar(line_idx, display_bar)
+                            .unwrap_or(i);
                         paint_diamond(
                             &painter,
                             at,
-                            indicator.plot_width(line_idx, i) + 2.0,
-                            indicator.plot_color(line_idx, i).unwrap_or(plot.color),
+                            indicator.plot_width(line_idx, source) + 2.0,
+                            indicator.plot_color(line_idx, source).unwrap_or(plot.color),
                         );
                     }
                 }
@@ -894,9 +901,13 @@ impl IndicatorRenderer {
                     | PlotType::Character(_)
             ) {
                 for i in source_start..source_end {
-                    let (Some(display_bar), Some(value)) =
-                        (i.checked_add_signed(offset), values.value(line_idx, i))
-                    else {
+                    let Some(display_bar) = i.checked_add_signed(offset) else {
+                        continue;
+                    };
+                    let (Some(i), Some(value)) = (
+                        indicator.plot_source_bar(line_idx, display_bar),
+                        indicator.plot_value(line_idx, display_bar),
+                    ) else {
                         continue;
                     };
                     let at = Pos2::new(coords.idx_to_x(display_bar), price_scale.price_to_y(value));
@@ -1191,8 +1202,9 @@ mod tests {
     }
 
     /// The label at the last bar reaches past the plot unless it is moved back, and the axis tags
-    /// start right of the plot. Every bar of the Zig Zag series reverses the last by 9% or 10%, so
-    /// the last pivot is bar 99, a high, and the last final one bar 98, a low.
+    /// start right of the plot. The Zig Zag series has a pivot low of 100 on every bar 1 mod 4 and
+    /// a pivot high of 110 on every bar 3 mod 4: the last confirmed pivot is the low at bar 97, the
+    /// latest bars project the high at bar 99, and the last final pivot is the high at bar 95.
     #[test]
     fn study_labels_stay_in_the_plot_and_provisional_legs_are_dashed() {
         let mut chart = chart(&[100.0, 101.0], &[110.0, 111.0]);
@@ -1218,7 +1230,10 @@ mod tests {
         }
 
         let blue = crate::studies::palette::BLUE;
-        let mut chart = crate::widget::test_frames::chart(&[100.0, 105.0], &[105.0, 110.0]);
+        let mut chart = crate::widget::test_frames::chart(
+            &[104.0, 100.0, 104.0, 106.0],
+            &[106.0, 104.0, 106.0, 110.0],
+        );
         chart.add_indicator(Box::new(
             crate::studies::ZigZag::new(5.0, 1).with_labels(true, None, false),
         ));
@@ -1241,7 +1256,7 @@ mod tests {
             text.len() == 6 && rect.left() >= price.left() && rect.right() <= price.right()
         }));
         let (from, to) = (
-            chart.index_to_x(98.0).unwrap(),
+            chart.index_to_x(95.0).unwrap(),
             chart.index_to_x(99.0).unwrap(),
         );
         assert!(shapes.iter().any(|shape| matches!(
@@ -2398,11 +2413,23 @@ mod tests {
         assert!(neckline.expect("no neckline in the Bearish colour") < triangle);
         let to_y = |p| price.price_to_y(p);
         assert_eq!(
-            hit_test_indicator(at, &study, 0, 0..21, &coords, to_y).map(|hit| hit.bar_idx),
+            hit_test_indicator(at, &study, 0, 0..21, &coords, to_y, PlotLayer::Foreground)
+                .map(|hit| hit.bar_idx),
             Some(18)
         );
         let on_neckline = Pos2::new(coords.idx_to_x(8), price.price_to_y(105.0));
-        assert!(hit_test_indicator(on_neckline, &study, 0, 0..21, &coords, to_y).is_some());
+        assert!(
+            hit_test_indicator(
+                on_neckline,
+                &study,
+                0,
+                0..21,
+                &coords,
+                to_y,
+                PlotLayer::Foreground,
+            )
+            .is_some()
+        );
     }
 
     /// Neutral pattern circles mark the low, and their labels follow lower prices on either
@@ -2646,9 +2673,15 @@ mod tests {
                     .into_iter()
                     .max_by(|a, b| (a.y - middle).abs().total_cmp(&(b.y - middle).abs()))
                     .unwrap();
-                let hit = hit_test_indicator(far, &study, 0, 0..bars.len(), &coords, |p| {
-                    price.price_to_y(p)
-                })
+                let hit = hit_test_indicator(
+                    far,
+                    &study,
+                    0,
+                    0..bars.len(),
+                    &coords,
+                    |p| price.price_to_y(p),
+                    PlotLayer::Foreground,
+                )
                 .map(|hit| hit.bar_idx);
                 if hit != Some(bar) {
                     wrong.push(format!(
@@ -2795,7 +2828,8 @@ mod tests {
                         0,
                         0..21,
                         &coords,
-                        |p| price.price_to_y(p)
+                        |p| price.price_to_y(p),
+                        PlotLayer::Foreground,
                     )
                     .is_some(),
                     drawn,

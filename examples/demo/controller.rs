@@ -438,7 +438,8 @@ pub struct DemoApp {
     strategy_report: Box<egui_charts::ui::strategy_report::StrategyTester>,
     /// Whether the tester shows before it has a report, as after a strategy script is applied.
     strategy_open: bool,
-    live_strategy: Option<strategy_live::LiveStrategy>,
+    /// Live runs in the order they started, each under its own id.
+    live_strategies: Vec<strategy_live::LiveStrategy>,
     strategy_trade: Option<usize>,
     strategy_session: SessionType,
     /// The symbol and tick size the tester's price increment last followed.
@@ -828,7 +829,7 @@ impl DemoApp {
             date_picker: DatePicker::new(),
             strategy_report,
             strategy_open: false,
-            live_strategy: None,
+            live_strategies: Vec::new(),
             strategy_trade: None,
             strategy_session: SessionType::Full24x7,
             strategy_instrument: None,
@@ -1434,7 +1435,7 @@ impl DemoApp {
             .collect();
         self.alert_dialog.footprint_conditions = true;
         self.alert_dialog.strategy_runs = self
-            .live_strategy
+            .live_strategies
             .iter()
             .map(|live| (live.id.clone(), live.run.name.clone()))
             .collect();
@@ -1722,11 +1723,17 @@ impl DemoApp {
         // Alert creation.
         match self.alert_dialog.show(ctx) {
             AlertDialogAction::Create(mut alert) => {
+                if let AlertCondition::StrategyFills(run) = &alert.condition
+                    && let Some(live) = self.live_strategies.iter().find(|live| &live.id == run)
+                {
+                    alert.symbol = live.run.symbol.clone();
+                    alert.timeframe = Some(live.run.timeframe);
+                }
                 self.chart.prepare_alert(&mut alert);
+                self.strategy_alert_closed(Some(&alert.condition));
                 self.alerts.save(*alert);
-                self.strategy_alert_closed(true);
             }
-            AlertDialogAction::Cancel => self.strategy_alert_closed(false),
+            AlertDialogAction::Cancel => self.strategy_alert_closed(None),
             AlertDialogAction::None => {}
             _ => {}
         }
@@ -6962,6 +6969,57 @@ mod tests {
         }
     }
 
+    /// Trading Sessions settings let a session follow the exchange time zone, and the Style tab
+    /// sets the pattern of a shown session line, dashed until then.
+    #[test]
+    fn trading_sessions_offer_exchange_time_and_line_styles() {
+        use egui_charts::studies::{InputValue, TradingSessions};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        let study = TradingSessions::new().with_lines(true, false, false);
+        let id = app.chart.add_indicator(Box::new(study));
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        for label in [
+            "First session time zone",
+            "Exchange time",
+            "Style",
+            "Session open line style",
+            "Dotted",
+            "Apply",
+        ] {
+            let nodes = draw(&ctx, &mut app, vec![]);
+            let (_, node) = control(&nodes, label);
+            if label == "Session open line style" {
+                assert_eq!(node.value(), Some("Dashed"));
+            }
+            let bounds = node.bounds().unwrap();
+            let at = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ui_click(&ctx, egui::vec2(1440.0, 900.0), at, |ui| {
+                app.show_dialogs(ui.ctx());
+            });
+        }
+        assert!(!app.indicator_settings.is_open());
+        let inputs = app.chart.indicator_mut(id).unwrap().inputs();
+        for (input, expected) in [
+            ("zone [0]", InputValue::TimeZone(String::new())),
+            ("open_line_style", InputValue::Choice(2)),
+        ] {
+            assert_eq!(
+                inputs.iter().find(|i| i.id == input).map(|i| &i.value),
+                Some(&expected),
+                "{input}"
+            );
+        }
+    }
+
     /// Factory studies expose their moving-average settings through the ordinary dialogs.
     #[test]
     fn moving_average_settings_reach_the_demo() {
@@ -11503,7 +11561,7 @@ mod tests {
                         && !events.show_news
                         && !events.show_ideas
                 );
-                assert!(app.live_strategy.is_none());
+                assert!(app.live_strategies.is_empty());
                 for second in 0..=60 {
                     app.advance_sample_to(now + chrono::TimeDelta::seconds(second));
                     ctx.run_ui(
@@ -12656,6 +12714,182 @@ mod tests {
         }
     }
 
+    /// Browser additions expose and apply automatic Fibonacci defaults and swing choices.
+    #[test]
+    fn automatic_fibonacci_settings_reach_the_demo() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use egui_charts::studies::InputValue;
+
+        let size = egui::vec2(1440.0, 900.0);
+        for theme in [Theme::dark(), Theme::light()] {
+            for name in ["Auto Fibonacci Retracement", "Auto Fibonacci Extension"] {
+                let ctx = egui::Context::default();
+                let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    start,
+                    true,
+                );
+                app.live.set_paused(true);
+                settle(&mut app, &ctx);
+                app.theme = theme.clone();
+                let bars = (0..52)
+                    .map(|i| {
+                        let close = match i {
+                            0..=11 => 100.0 + f64::from(i),
+                            12..=26 => 111.0 - f64::from(i - 11),
+                            27..=40 => 96.0 + f64::from(i - 26),
+                            _ => 110.0 - 0.375 * f64::from(i - 40),
+                        };
+                        Bar::new(
+                            start + chrono::TimeDelta::minutes(i.into()),
+                            close,
+                            close + 1.0,
+                            close - 1.0,
+                            close,
+                            1.0,
+                        )
+                    })
+                    .collect();
+                *app.chart = Chart::new(BarData::from_bars(bars));
+                app.chart.set_theme(&ctx, &app.theme);
+                app.chart.fit_content();
+                app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+                for _ in 0..3 {
+                    ui_frame(&ctx, size, vec![], |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                }
+                let texts = ui_frame(&ctx, size, vec![egui::Event::Text(name.into())], |ui| {
+                    app.ui(ui, &mut eframe::Frame::_new_kittest())
+                });
+                let row = texts.iter().find(|(text, _)| text == name).unwrap().1;
+                ui_click(&ctx, size, row.center(), |ui| {
+                    app.ui(ui, &mut eframe::Frame::_new_kittest())
+                });
+                app.indicator_dialog.close();
+                settle(&mut app, &ctx);
+                let id = app
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == name)
+                    .unwrap()
+                    .0;
+                assert!(
+                    !app.chart.indicator_mut(id).unwrap().drawings().is_empty(),
+                    "{name}"
+                );
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw_sized(&ctx, &mut app, size, vec![]);
+                }
+                let act = |app: &mut DemoApp, label: &str, action, data| {
+                    let nodes = draw_sized(&ctx, app, size, vec![]);
+                    let target = control(&nodes, label).0;
+                    draw_sized(
+                        &ctx,
+                        app,
+                        size,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: Action::ScrollIntoView,
+                            target_tree: TreeId::ROOT,
+                            target_node: target,
+                            data: None,
+                        })],
+                    );
+                    draw_sized(&ctx, app, size, vec![]);
+                    let nodes = draw_sized(&ctx, app, size, vec![]);
+                    let target = control(&nodes, label).0;
+                    draw_sized(
+                        &ctx,
+                        app,
+                        size,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action,
+                            target_tree: TreeId::ROOT,
+                            target_node: target,
+                            data,
+                        })],
+                    );
+                };
+                let nodes = draw_sized(&ctx, &mut app, size, vec![]);
+                for (label, expected) in [("Levels", 22.0), ("Background opacity", 38.0)] {
+                    assert_eq!(
+                        control(&nodes, label).1.numeric_value(),
+                        Some(expected),
+                        "{name}: {label}"
+                    );
+                }
+                if name == "Auto Fibonacci Retracement" {
+                    assert!(
+                        nodes
+                            .iter()
+                            .any(|(_, node)| node.value() == Some("ATR-filtered pivots")
+                                || node.label() == Some("ATR-filtered pivots"))
+                    );
+                    act(&mut app, "Swing size", Action::Click, None);
+                    act(&mut app, "Percent", Action::Click, None);
+                }
+                act(
+                    &mut app,
+                    "Background opacity",
+                    Action::SetValue,
+                    Some(ActionData::NumericValue(100.0)),
+                );
+                act(&mut app, "Apply", Action::Click, None);
+                assert!(!app.indicator_settings.is_open());
+                let input = |app: &mut DemoApp, key: &str| {
+                    app.chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .inputs()
+                        .into_iter()
+                        .find(|i| i.id == key)
+                        .unwrap()
+                        .value
+                };
+                assert_eq!(
+                    input(&mut app, "fib_background_opacity"),
+                    InputValue::Length(100)
+                );
+                if name == "Auto Fibonacci Retracement" {
+                    assert_eq!(input(&mut app, "swing_size"), InputValue::Choice(1));
+                }
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw_sized(&ctx, &mut app, size, vec![]);
+                }
+                act(&mut app, "Reset inputs", Action::Click, None);
+                act(&mut app, "Cancel", Action::Click, None);
+                assert_eq!(
+                    input(&mut app, "fib_background_opacity"),
+                    InputValue::Length(100)
+                );
+                if name == "Auto Fibonacci Retracement" {
+                    assert_eq!(input(&mut app, "swing_size"), InputValue::Choice(1));
+                }
+                app.open_indicator_settings(id);
+                for _ in 0..3 {
+                    draw_sized(&ctx, &mut app, size, vec![]);
+                }
+                act(&mut app, "Reset inputs", Action::Click, None);
+                act(&mut app, "Apply", Action::Click, None);
+                assert_eq!(
+                    input(&mut app, "fib_background_opacity"),
+                    InputValue::Length(38)
+                );
+                assert_eq!(input(&mut app, "fib_level_count"), InputValue::Length(22));
+                assert_eq!(input(&mut app, "swing_size"), InputValue::Choice(2));
+                settle(&mut app, &ctx);
+                assert!(
+                    !app.chart.indicator_mut(id).unwrap().drawings().is_empty(),
+                    "{name} after Reset"
+                );
+            }
+        }
+    }
+
     /// A single pattern added from the browser tints only its formation, behind the candle.
     #[test]
     fn indicator_browser_adds_a_single_pattern_with_candle_tint() {
@@ -12804,6 +13038,136 @@ mod tests {
                 .reorder_indicator(id, egui_charts::widget::VisualOrder::SendToBack)
         );
         check_order(&capture(&mut app));
+    }
+
+    /// The browser adds the study to the chart, where touched and contained bases are filtered.
+    #[test]
+    fn auto_trend_line_browser_reaches_both_filters() {
+        use eframe::App;
+
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+            for theme in [Theme::light(), Theme::dark()] {
+                let ctx = egui::Context::default();
+                let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    start,
+                    true,
+                );
+                app.live.set_paused(true);
+                settle(&mut app, &ctx);
+                app.theme_choice = Some(if theme.dark { "dark" } else { "light" }.into());
+                app.theme = theme.clone();
+                app.open_panel = None;
+                *app.chart = Chart::new(BarData::new());
+                app.chart.set_theme(&ctx, &theme);
+                let path = |turns: &[(usize, f64)], half| {
+                    (0..=turns.last().unwrap().0)
+                        .map(|k| {
+                            let pair = turns.windows(2).find(|p| k <= p[1].0).unwrap();
+                            let (a, b) = (pair[0], pair[1]);
+                            let p = a.1 + (b.1 - a.1) * (k - a.0) as f64 / (b.0 - a.0) as f64;
+                            Bar::new(
+                                start + chrono::TimeDelta::minutes(k as i64),
+                                p,
+                                p + half,
+                                p - half,
+                                p,
+                                1.0,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let touched = path(
+                    &[
+                        (0, 110.0),
+                        (20, 100.0),
+                        (30, 101.5),
+                        (40, 101.0),
+                        (60, 115.0),
+                        (80, 103.0),
+                        (92, 110.0),
+                    ],
+                    0.5,
+                );
+                let contained = path(
+                    &[
+                        (0, 120.0),
+                        (10, 130.0),
+                        (40, 100.0),
+                        (70, 130.0),
+                        (100, 100.5),
+                        (106, 106.5),
+                        (112, 101.2),
+                        (115, 103.7),
+                        (120, 99.6),
+                        (123, 99.6),
+                        (153, 129.6),
+                        (177, 106.0),
+                    ],
+                    1.0,
+                );
+                app.chart.set_data(SeriesId::MAIN, touched);
+                app.chart.fit_content();
+                let mut h = Harness::builder()
+                    .with_size(size)
+                    .allow_missing_glyphs()
+                    .with_context_setup(egui_extras::install_image_loaders)
+                    .build_ui_state(
+                        |ui, app: &mut Box<DemoApp>| {
+                            app.ui(ui, &mut eframe::Frame::_new_kittest());
+                        },
+                        app,
+                    );
+                h.run_steps(5);
+                h.get_by_label("Indicators").click();
+                h.run_steps(5);
+                assert!(h.state().indicator_dialog.is_open);
+                h.get_by_role(egui::Role::TextInput)
+                    .type_text("Auto trendlines");
+                h.run_steps(5);
+                h.get_by_label("Auto Trend Line").click();
+                h.run_steps(5);
+                let study = h
+                    .state()
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == "Auto Trend Line")
+                    .expect("the browser selection adds Auto Trend Line to the chart")
+                    .1;
+                assert!(study.drawings().is_empty(), "the touched base is absent");
+                h.state_mut().indicator_dialog.close();
+                h.state_mut().chart.set_data(SeriesId::MAIN, contained);
+                h.state_mut().chart.fit_content();
+                h.run_steps(5);
+                let study = h
+                    .state()
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == "Auto Trend Line")
+                    .unwrap()
+                    .1;
+                let lines: Vec<_> = study
+                    .drawings()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| study.drawing_plot(*i) == Some(0))
+                    .map(|(_, drawing)| drawing)
+                    .collect();
+                assert_eq!(lines.len(), 2, "the contained small base is absent");
+                for (line, (a, b, ray)) in lines.iter().zip([
+                    ((40.0, 99.0), (120.0, 98.6), true),
+                    ((100.0, 99.5), (121.0, 100.725), false),
+                ]) {
+                    assert_eq!(line.extend_right, ray);
+                    assert_eq!(line.chart_points.len(), 2);
+                    for (point, (bar, price)) in line.chart_points.iter().zip([a, b]) {
+                        assert_eq!(point.bar_idx, bar);
+                        assert!((point.price - price).abs() < 1e-9);
+                    }
+                }
+            }
+        }
     }
 
     /// Quick search executes catalogue entries as well as opening settings.
@@ -19211,5 +19575,49 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.chart.symbol(), "TOKENA");
         assert!(!app.chart.bars(SeriesId::MAIN).is_empty());
+    }
+
+    /// The demo's Zig Zag settings show the pivot legs and turn projected pivots off.
+    #[test]
+    fn zig_zag_pivot_legs_and_projection_reach_the_demo_chart() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: control(&nodes, label).0,
+                    data: None,
+                })],
+            );
+        };
+        let zigzag = app
+            .chart
+            .add_indicator(IndicatorFactory::new().create("ZigZag").unwrap());
+        app.open_indicator_settings(zigzag);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let nodes = draw(&ctx, &mut app, vec![]);
+        control(&nodes, "Pivot legs");
+        click(&mut app, "Calculate projected pivots");
+        click(&mut app, "Apply");
+        let study = app.chart.indicator_mut(zigzag).unwrap();
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|i| i.id == "projected_pivots")
+                .map(|i| &i.value),
+            Some(&InputValue::Toggle(false))
+        );
     }
 }
