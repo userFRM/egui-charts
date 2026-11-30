@@ -403,14 +403,40 @@ impl StrategyTester {
     }
 
     /// Offer the strategies of `factory` from now on, for a host that registers strategies after
-    /// the tester was built. The selected strategy and its inputs stay while `factory` builds it
-    /// and accepts them; otherwise its strategy of the same name is selected at its default
-    /// inputs, or, when it has none of that name, its first strategy. Settings are kept, the
-    /// order size included. Pending work is cancelled and the report kept as stale, as after any
-    /// edit.
+    /// the tester was built. While `factory` builds the selected strategy and it accepts the
+    /// current inputs, their values stay and the form lists the inputs that strategy then
+    /// declares, with its labels, defaults and bounds and any input it adds. Optimisation ranges
+    /// keep their choices for an input of the same id and kind; any other numeric input starts
+    /// with a disabled range at its value. Otherwise its strategy of the same name is selected
+    /// at its default inputs, or, when it has none of that name, its first strategy. Settings
+    /// are kept, the order size included. Pending work is cancelled and the report kept as
+    /// stale, as after any edit.
     pub fn set_factory(&mut self, factory: StrategyFactory) {
         self.factory = Arc::new(factory);
-        if self.configured_strategy().is_err() {
+        if let Ok(strategy) = self.configured_strategy() {
+            self.inputs = strategy.study_inputs();
+            let mut previous = std::mem::take(&mut self.ranges);
+            self.ranges = self
+                .inputs
+                .iter()
+                .filter_map(|input| {
+                    let range = Range::new(input)?;
+                    let kept = previous.iter().position(|old| {
+                        old.input.id == input.id
+                            && std::mem::discriminant(&old.input.kind)
+                                == std::mem::discriminant(&input.kind)
+                    });
+                    // Kept choices take the new bounds, which `Range::values` checks them against.
+                    Some(match kept {
+                        Some(index) => Range {
+                            input: range.input,
+                            ..previous.swap_remove(index)
+                        },
+                        None => range,
+                    })
+                })
+                .collect();
+        } else {
             let name = match self.factory.create(&self.name) {
                 Some(_) => self.name.clone(),
                 None => self
