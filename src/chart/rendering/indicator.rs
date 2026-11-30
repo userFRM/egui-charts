@@ -2397,11 +2397,23 @@ mod tests {
         assert!(neckline.expect("no neckline in the Bearish colour") < triangle);
         let to_y = |p| price.price_to_y(p);
         assert_eq!(
-            hit_test_indicator(at, &study, 0, 0..21, &coords, to_y).map(|hit| hit.bar_idx),
+            hit_test_indicator(at, &study, 0, 0..21, &coords, to_y, PlotLayer::Foreground)
+                .map(|hit| hit.bar_idx),
             Some(18)
         );
         let on_neckline = Pos2::new(coords.idx_to_x(8), price.price_to_y(105.0));
-        assert!(hit_test_indicator(on_neckline, &study, 0, 0..21, &coords, to_y).is_some());
+        assert!(
+            hit_test_indicator(
+                on_neckline,
+                &study,
+                0,
+                0..21,
+                &coords,
+                to_y,
+                PlotLayer::Foreground,
+            )
+            .is_some()
+        );
     }
 
     /// Neutral pattern circles mark the low, and their labels follow lower prices on either
@@ -2645,9 +2657,15 @@ mod tests {
                     .into_iter()
                     .max_by(|a, b| (a.y - middle).abs().total_cmp(&(b.y - middle).abs()))
                     .unwrap();
-                let hit = hit_test_indicator(far, &study, 0, 0..bars.len(), &coords, |p| {
-                    price.price_to_y(p)
-                })
+                let hit = hit_test_indicator(
+                    far,
+                    &study,
+                    0,
+                    0..bars.len(),
+                    &coords,
+                    |p| price.price_to_y(p),
+                    PlotLayer::Foreground,
+                )
                 .map(|hit| hit.bar_idx);
                 if hit != Some(bar) {
                     wrong.push(format!(
@@ -2794,7 +2812,8 @@ mod tests {
                         0,
                         0..21,
                         &coords,
-                        |p| price.price_to_y(p)
+                        |p| price.price_to_y(p),
+                        PlotLayer::Foreground,
                     )
                     .is_some(),
                     drawn,
