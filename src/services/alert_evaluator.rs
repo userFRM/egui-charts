@@ -21,6 +21,9 @@ const FOOTPRINT_STUDY: usize = usize::MAX;
 /// History, subscriptions and independent study state for the alert service. Both interactive
 /// hosts and headless hosts poll this evaluator with the same saved definitions. Chart navigation
 /// and replay never replace its saved study definitions. Dropping it releases all subscriptions.
+/// An alert on a study condition that carries a message on the evaluated bar, as a script's
+/// `raise_alert` does, delivers that message when its own message is empty and fills
+/// `{{alert_message}}` with it otherwise.
 pub struct AlertEvaluator {
     feed: Arc<dyn Datafeed>,
     runs: HashMap<(AlertId, String, Timeframe), Evaluation>,
@@ -651,7 +654,18 @@ impl AlertEvaluator {
                     _ => None,
                 }
             };
-            engine.update_matching(Some(id), symbol, exchange, &inputs, now, value);
+            // The message a study condition carries on a bar, as a script's raise_alert writes it.
+            let text = |timeframe: Timeframe, source: &AlertSource, at: usize| {
+                let AlertSource::StudyCondition { id, condition } = source else {
+                    return None;
+                };
+                let (run, ..) = contexts
+                    .iter()
+                    .find(|(run, ..)| run.timeframe == timeframe)?;
+                let (_, study) = run.studies.iter().find(|(key, _)| key.to_string() == *id)?;
+                study.alert_message(*condition, at).map(str::to_owned)
+            };
+            engine.update_matching(Some(id), symbol, exchange, &inputs, now, value, text);
         }
         // Detector alerts follow the signals of the charts lent.
         for data in live {
@@ -1243,7 +1257,9 @@ mod tests {
     /// stop; once per bar close, the bar that closed at 305, once and with the run that
     /// covered it. When each run takes a poll longer and each tick opens a bar, one run covers
     /// several closes: once per bar close reads each, 305 to 308, and every time the forming
-    /// bars at 306 and 309. The condition holds above 304.
+    /// bars at 306 and 309. Both conditions hold above 304. The second carries its bar's close
+    /// as text: an empty message delivers it, `{{alert_message}}` reads it at each close,
+    /// and the first condition leaves that placeholder as written.
     #[test]
     fn alerts_read_the_bars_each_run_of_a_calculating_study_covered() {
         use crate::model::{AlertCondition, AlertFrequency, AlertStudy};
@@ -1254,6 +1270,7 @@ mod tests {
             remaining: usize,
             seen: Vec<Bar>,
             closes: Vec<f64>,
+            texts: Vec<Option<String>>,
             values: crate::studies::IndicatorValues,
         }
         impl Indicator for Busy {
@@ -1269,6 +1286,11 @@ mod tests {
                 self.seen = bars.to_vec();
                 if self.remaining == 0 {
                     self.closes = bars.iter().map(|bar| bar.close).collect();
+                    self.texts = self
+                        .closes
+                        .iter()
+                        .map(|close| (*close > 304.0).then(|| format!("raised {close}")))
+                        .collect();
                 }
             }
             fn values(&self) -> &crate::studies::IndicatorValues {
@@ -1290,21 +1312,78 @@ mod tests {
                 })
             }
             fn alert_conditions(&self) -> Vec<String> {
-                vec!["Above 304".into()]
+                vec!["Above 304".into(), "Raised".into()]
             }
             fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
-                let close = self.closes.get(bar).filter(|_| condition == 0)?;
+                let close = self.closes.get(bar).filter(|_| condition < 2)?;
                 Some(*close > 304.0)
             }
+            fn alert_message(&self, condition: usize, bar: usize) -> Option<&str> {
+                self.texts.get(bar).filter(|_| condition == 1)?.as_deref()
+            }
         }
-        for (wait, frequency, expected) in [
-            (1, AlertFrequency::EveryTime, &["306", "308", "309"][..]),
-            (1, AlertFrequency::OncePerBarClose, &["305"]),
-            (2, AlertFrequency::EveryTime, &["306", "309"]),
+        for (wait, condition, message, frequency, expected) in [
+            (
+                1,
+                0,
+                "{{close}}",
+                AlertFrequency::EveryTime,
+                &["306", "308", "309"][..],
+            ),
+            (1, 0, "{{close}}", AlertFrequency::OncePerBarClose, &["305"]),
+            (
+                1,
+                1,
+                "",
+                AlertFrequency::EveryTime,
+                &["raised 306", "raised 308", "raised 309"],
+            ),
+            (
+                1,
+                1,
+                "{{close}}: {{alert_message}}",
+                AlertFrequency::OncePerBarClose,
+                &["305: raised 305"],
+            ),
+            (
+                1,
+                0,
+                "{{alert_message}}",
+                AlertFrequency::EveryTime,
+                &["{{alert_message}}"; 3],
+            ),
             (
                 2,
+                0,
+                "{{close}}",
+                AlertFrequency::EveryTime,
+                &["306", "309"],
+            ),
+            (
+                2,
+                0,
+                "{{close}}",
                 AlertFrequency::OncePerBarClose,
                 &["305", "306", "307", "308"],
+            ),
+            (
+                2,
+                1,
+                "",
+                AlertFrequency::EveryTime,
+                &["raised 306", "raised 309"],
+            ),
+            (
+                2,
+                1,
+                "{{close}}: {{alert_message}}",
+                AlertFrequency::OncePerBarClose,
+                &[
+                    "305: raised 305",
+                    "306: raised 306",
+                    "307: raised 307",
+                    "308: raised 308",
+                ],
             ),
         ] {
             let mut factory = IndicatorFactory::new();
@@ -1317,11 +1396,11 @@ mod tests {
             let mut alert = Alert::new("SYM", AlertCondition::Holds);
             alert.source = AlertSource::StudyCondition {
                 id: "3".into(),
-                condition: 0,
+                condition,
             };
             alert.frequency = frequency;
             alert.timeframe = Some(Timeframe::Min1);
-            alert.message = "{{close}}".into();
+            alert.message = message.into();
             alert.inputs = Some(Box::new(AlertInputs {
                 studies: vec![AlertStudy::new(3, "Busy", Vec::new())],
                 ..Default::default()
@@ -1368,7 +1447,7 @@ mod tests {
             assert_eq!(
                 *delivered.lock().unwrap(),
                 expected,
-                "{wait}, {frequency:?}"
+                "{wait} {condition} {message:?} {frequency:?}"
             );
         }
     }
