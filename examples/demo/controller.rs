@@ -7523,12 +7523,18 @@ mod tests {
                             act(&mut app, "Exchange", Action::Click, None);
                             act(&mut app, "NASDAQ", Action::Click, None);
                         }
-                        "Advance/Decline Line" => act(
-                            &mut app,
-                            "Unchanged symbol",
-                            Action::SetValue,
-                            Some(ActionData::Value("CUSTOM_UNCHANGED".into())),
-                        ),
+                        // The demo's symbol search sets the unchanged issues symbol.
+                        "Advance/Decline Line" => {
+                            act(&mut app, "Unchanged symbol", Action::Click, None);
+                            for _ in 0..2 {
+                                frame(&mut app, vec![]);
+                            }
+                            frame(&mut app, vec![egui::Event::Text("STOCKB".into())]);
+                            for _ in 0..3 {
+                                frame(&mut app, vec![]);
+                            }
+                            act(&mut app, "STOCKB", Action::Click, None);
+                        }
                         "Advance/Decline Ratio" => {}
                         "52W High/Low" => {
                             act(&mut app, "High source", Action::Click, None);
@@ -7592,11 +7598,11 @@ mod tests {
                         "Advance/Decline Line" => {
                             assert_eq!(
                                 value(&mut app, "unchanged_symbol"),
-                                InputValue::Symbol("CUSTOM_UNCHANGED".into())
+                                InputValue::Symbol("STOCKB".into())
                             );
                             assert_eq!(
                                 keys(&mut app),
-                                ["ADVANCING_ISSUES", "DECLINING_ISSUES", "CUSTOM_UNCHANGED"]
+                                ["ADVANCING_ISSUES", "DECLINING_ISSUES", "STOCKB"]
                             );
                         }
                         "Advance/Decline Ratio" => {
