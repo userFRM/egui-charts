@@ -743,6 +743,13 @@ fn scripts_are_refused_at_their_line_and_column() {
             54,
             "curry",
         ),
+        // A method, read on its own line after a comment that a lone carriage return ends.
+        (
+            "// c\rfn g() { 1 } let f = Fn(\"g\"); f = f.curry(f);\nplot(\"x\", 1.0);",
+            2,
+            37,
+            "reserved keyword 'curry' is disabled",
+        ),
         // The 65th choice, as the declaration walks its tokens again for each one.
         (
             choices.as_str(),
@@ -976,7 +983,7 @@ fn scripts_are_refused_at_their_line_and_column() {
 /// Rhai's values and the functions a map holds; and no text, comment or keyword before a `(` is
 /// a call.
 /// An error's span is the name or number at its line and column, counted in characters, or the
-/// single character there, clamped to the text.
+/// single character there, clamped to the text, with lines counted as the engine counts them.
 #[test]
 fn script_error_spans_cover_the_token_at_the_position() {
     let error = |line, column| ScriptError {
@@ -994,6 +1001,18 @@ fn script_error_spans_cover_the_token_at_the_position() {
         ("let x = 1;", 0, 0, 0..0),
         ("a\nb", 3, 1, 3..3),
         ("let x = 1;", 1, 40, 10..10),
+        // A lone carriage return ends a comment and its line, here after a two-byte character.
+        ("// \u{e9}\rlet x = foo(1);", 2, 9, 14..17),
+        // A carriage return and line feed are one line break.
+        ("// c\r\nlet x = foo(1);", 2, 9, 14..17),
+        // In code a lone carriage return is a character of its line, and in a string too, where
+        // two slashes start no comment.
+        ("let a = 1;\rlet x = foo(1);", 1, 20, 19..22),
+        ("let s = \"// c\rd\"; foo", 1, 19, 18..21),
+        // A line ends before its carriage return and line feed, and before the carriage return
+        // that ends its comment.
+        ("let x = 1;\r\nfoo", 1, 40, 10..10),
+        ("// c\rfoo", 1, 40, 4..4),
     ] {
         assert_eq!(
             error(line, column).span(text),
@@ -1001,9 +1020,31 @@ fn script_error_spans_cover_the_token_at_the_position() {
             "{text:?} {line}:{column}"
         );
     }
-    let text = "plot(\"x\", nope(close));";
-    let compiled = Script::compile("t", text, &IndicatorFactory::new()).unwrap_err();
-    assert_eq!(&text[compiled.span(text)], "nope", "{compiled}");
+    // Errors placed by the call check and by the engine, also after a comment that a lone
+    // carriage return ends, which ends its line, and after a lone carriage return in code, which
+    // does not.
+    for text in [
+        "plot(\"x\", nope(close));",
+        "// c\rplot(\"x\", nope(close));",
+        "// c\rplot(\"x\", nope);",
+        "let a = 1;\rplot(\"x\", nope);",
+    ] {
+        let compiled = Script::compile("t", text, &IndicatorFactory::new()).unwrap_err();
+        assert_eq!(&text[compiled.span(text)], "nope", "{text:?}: {compiled}");
+    }
+    // Runtime errors, whose message names the value read on the error's line, after a comment
+    // that a lone carriage return ends, also inside a declaration the bars run without.
+    for text in [
+        "let d = close - open; // c\rplot(\"x\", d[1]);",
+        "input n = length(\"N\", 1, 1, 9 // c\r);\nlet d = close - open; plot(\"x\", d[n]);",
+    ] {
+        let error = compile(text).check(&bars(30, 3)).unwrap_err();
+        assert!(
+            error.message.contains("series d = ..."),
+            "{text:?}: {error}"
+        );
+        assert_eq!(&text[error.span(text)], "[", "{text:?}: {error}");
+    }
 }
 
 #[test]
@@ -1247,6 +1288,75 @@ fn reference_names_compile_as_listed() {
         entry[key].clone()
     };
     let text = |value: ::rhai::Dynamic| value.into_string().unwrap();
+    for name in [
+        "let", "const", "if", "else", "switch", "do", "while", "until", "loop", "for", "in",
+        "continue", "break", "return", "throw", "try", "catch", "fn", "private", "true", "false",
+        "this", "global",
+    ] {
+        let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(entry.kind, EntryKind::Keyword, "{name}");
+        assert_eq!(entry.group, "Language");
+        assert_eq!(entry.signature, name);
+        assert!(!entry.summary.is_empty());
+        assert!(markdown.contains(&format!("- `{name}`:")), "{name}");
+        let entry = listed
+            .iter()
+            .find(|entry| text(field(entry, "name")) == name)
+            .unwrap();
+        assert_eq!(text(field(entry, "kind")), "keyword");
+    }
+    assert!(markdown.contains("\n## Keywords\n"));
+    for (call, options, source) in [
+        (
+            "plot",
+            &[
+                ("color", "color = COLOR"),
+                ("style", "style = STYLE"),
+                ("offset", "offset = INT"),
+            ][..],
+            "plot(\"x\", close, color = \"#112233\", style = \"line\", offset = 0);",
+        ),
+        (
+            "fill",
+            &[("color", "color = COLOR"), ("inverted", "inverted = COLOR")],
+            "plot(\"x\", close); fill(\"x\", 0.0, color = \"#112233\", inverted = \"#445566\");",
+        ),
+        (
+            "display",
+            &[
+                ("overlay", "overlay = BOOL"),
+                ("format", "format = FORMAT"),
+                ("scale", "scale = SCALE"),
+            ],
+            "display(overlay = true, format = \"price\", scale = \"main\"); plot(\"x\", close);",
+        ),
+    ] {
+        let entry = entries.iter().find(|entry| entry.name == call).unwrap();
+        assert_eq!(entry.items.len(), options.len(), "{call}");
+        let json = listed
+            .iter()
+            .find(|entry| text(field(entry, "name")) == call)
+            .unwrap();
+        let json = field(json, "items").into_array().unwrap();
+        assert_eq!(json.len(), options.len());
+        for ((name, signature), (item, json)) in options.iter().zip(entry.items.iter().zip(&json)) {
+            assert_eq!(
+                (item.name.as_str(), item.signature.as_str()),
+                (*name, *signature)
+            );
+            assert_eq!(item.kind, EntryKind::Argument);
+            assert_eq!(item.group, call);
+            assert!(!item.summary.is_empty());
+            assert!(
+                markdown.contains(&format!("- `{signature}`:")),
+                "{call}: {signature}"
+            );
+            assert_eq!(text(field(json, "name")), *name);
+            assert_eq!(text(field(json, "kind")), "argument");
+            assert_eq!(text(field(json, "signature")), *signature);
+        }
+        assert_eq!(compile(source).check(&fixture), Ok(()), "{source}");
+    }
     let host = listed
         .iter()
         .find(|entry| text(field(entry, "name")) == host)
@@ -1308,6 +1418,165 @@ fn completion_follows_the_cursor() {
         let names: Vec<_> = found.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, expected, "{text:?} at {cursor}");
     }
+    use EntryKind::*;
+    for (text, expected) in [
+        ("le", &[("let", Keyword)][..]),
+        ("fo", &[("for", Keyword)]),
+        ("input n = le", &[("length", InputKind)]),
+        (
+            "input len = length(\"Length\", 14, 1, 500); plot(\"x\", sma(close, le",
+            &[("len", LocalInput), ("let", Keyword)],
+        ),
+        (
+            "state persisted = 0; plot(\"x\", pe",
+            &[("persisted", State)],
+        ),
+        (
+            "series sr_fast = close; plot(\"x\", sr_",
+            &[("sr_fast", Series)],
+        ),
+        (
+            "bars day_data = history(\"\", \"1D\"); plot(\"x\", day_",
+            &[("day_data", History)],
+        ),
+        (
+            "let fast = close; plot(\"x\", fa",
+            &[("fast", Variable), ("false", Keyword)],
+        ),
+        ("const fast = 1; fas", &[("fast", Variable)]),
+        (
+            "fn slope(s, n) { (s - s[n]) / n } plot(\"x\", slo",
+            &[("slope", Function)],
+        ),
+        ("fn f(param) { par", &[("param", Variable)]),
+        ("plot(\"x\", close, co", &[("color", Argument)]),
+        ("plot(\"x\", close, st", &[("style", Argument)]),
+        ("plot(\"x\", close, of", &[("offset", Argument)]),
+        ("fill(\"x\", 0.0, co", &[("color", Argument)]),
+        ("fill(\"x\", 0.0, in", &[("inverted", Argument)]),
+        ("display(ov", &[("overlay", Argument)]),
+        ("display(fo", &[("format", Argument)]),
+        ("display(sc", &[("scale", Argument)]),
+        ("let zz_future = 1; zz_f", &[("zz_future", Variable)]),
+        ("// let zz_fake = 1;\nzz_f", &[]),
+        ("\"let zz_fake = 1;\"; zz_f", &[]),
+        ("##\"let zz_fake = 1;\"##; zz_f", &[]),
+        ("/* /* let zz_fake = 1; */ */ zz_f", &[]),
+        ("let zz_real = 1; // zz_r", &[]),
+        ("let zz_real = 1; /* zz_r", &[]),
+        ("let zz_real = 1; \"zz_r", &[]),
+        ("let zz_real = 1; ##\"zz_r", &[]),
+        ("let zz_real = 1; 'zz_r", &[]),
+        ("let zz_real = 1; `zz_r", &[]),
+        ("let zz_real = 1; `${zz_r", &[("zz_real", Variable)]),
+        (
+            "let zz_outer = 1; { let zz_inner = 2; zz_",
+            &[("zz_inner", Variable), ("zz_outer", Variable)],
+        ),
+        (
+            "let zz_outer = 1; { let zz_inner = 2; } zz_",
+            &[("zz_outer", Variable)],
+        ),
+        (
+            "if true { input zz_input = int(\"N\", 1, 0, 2); } zz_",
+            &[("zz_input", LocalInput)],
+        ),
+        (
+            "let zz_outer = 1; state zz_state = 0; fn f(zz_param) { zz_",
+            &[("zz_param", Variable)],
+        ),
+        (
+            "let zz_outer = 1; fn f(zz_param) { let zz_body = 2; } zz_",
+            &[("zz_outer", Variable)],
+        ),
+        ("fn zz_rec(s) { zz_", &[("zz_rec", Function)]),
+        ("fn zz_bad(a, 2) { zz_", &[]),
+        ("fn zz_bad(a zz_b) { zz_", &[]),
+        ("let sma = 1; sm", &[("sma", Variable)]),
+        (
+            "state zz_same = 0; { series zz_same = close; zz_",
+            &[("zz_same", Series)],
+        ),
+        (
+            "state zz_same = 0; { let zz_same = 2; zz_",
+            &[("zz_same", Variable)],
+        ),
+        ("let zz_new = zz_n", &[]),
+        ("let zz_new = 1; let zz_new = zz_n", &[("zz_new", Variable)]),
+        ("let zz_n", &[]),
+        (
+            "let zz_old = if true { 1 } else { 2 }; zz_",
+            &[("zz_old", Variable)],
+        ),
+        ("let zz_holder = #{zz_fake: 1}; zz_f", &[]),
+        ("plot(\"x\", [1, 2][0], co", &[("color", Argument)]),
+        ("plot(\"x\", f(1, 2), co", &[("color", Argument)]),
+        ("plot(\"x\", #{a: 1, b: 2}, co", &[("color", Argument)]),
+        (
+            "plot(\"x\", close, color = close + cl",
+            &[("close", Series), ("clamp", Helper)],
+        ),
+        ("plot(\"x\", close, color = \"#112233\", co", &[]),
+        (
+            "plot(\"x\", close, color = f(color = 1), st",
+            &[("style", Argument)],
+        ),
+        ("display(format = \"price\", sc", &[("scale", Argument)]),
+        ("fill(\"x\", 0, of", &[]),
+        (
+            "let zz_value = 1; study(\"RSI\", period = sma(close, zz_",
+            &[("zz_value", Variable)],
+        ),
+        ("a..le", &[("let", Keyword)]),
+        (
+            "object.plot(\"x\", close, co",
+            &[("const", Keyword), ("continue", Keyword)],
+        ),
+    ] {
+        let found = reference.complete(text, end);
+        let names: Vec<_> = found
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.kind))
+            .collect();
+        assert_eq!(names, expected, "{text:?}");
+    }
+    for (text, cursor) in [
+        ("zz_future; let zz_future = 1;", 9),
+        ("zz_future; fn zz_future() {}", 9),
+        ("study(\"RSI\", period = sma(close, per), per", 35),
+    ] {
+        assert!(
+            reference.complete(text, cursor).is_empty(),
+            "{text:?} at {cursor}"
+        );
+    }
+    for text in [
+        "plot(\"x\", f(1, co",
+        "plot(\"x\", close + co",
+        "plot(\"x\", (co",
+        "plot(\"x\", [1, co",
+        "plot(\"x\", f(], co",
+        "plot(\"x\", close, color = co",
+        "display(format = #{color: 1, other: 2}, co",
+    ] {
+        assert!(
+            reference
+                .complete(text, end)
+                .iter()
+                .all(|entry| entry.kind != Argument),
+            "{text}"
+        );
+    }
+    let deep = format!("let zz_deep = 1; {}zz_d", "(".repeat(2048));
+    let found = reference.complete(&deep, end);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].name.as_str(), found[0].kind),
+        ("zz_deep", Variable)
+    );
+    let found = reference.complete("fn slope(s, n) {} slo", end);
+    assert_eq!(found[0].signature, "fn slope(s, n)");
+    assert!(reference.complete("zz_d", end).is_empty());
 }
 
 /// The classified pieces of a text are its keywords, declarations, built-in names, numbers,
@@ -2272,12 +2541,12 @@ fn history_reads_reach_the_first_loaded_bar() {
 }
 
 /// The profile of a full recalculation counts each line's runtime operations, the helper call
-/// and the plot here, once a bar, and charges the arithmetic between them to the next one. An
-/// update of the last bar and a study of no bars keep it, and the next full recalculation counts
-/// afresh.
+/// and the plot here after a comment that a carriage return ends, once a bar, and charges the
+/// arithmetic between them to the next one. An update of the last bar and a study of no bars
+/// keep it, and the next full recalculation counts afresh.
 #[test]
 fn profile_counts_the_calls_on_each_line_of_a_full_recalculation() {
-    let source = "let a = sma(close, 5);\nlet b = 1.0 + 2.0;\nplot(\"x\", a);";
+    let source = "// c\rlet a = sma(close, 5);\r\nlet b = 1.0 + 2.0;\nplot(\"x\", a);";
     let mut fixture = bars(100, 10);
     let script = compile(source).with_profiling(true);
     let mut study = calculated(&script, &fixture);
@@ -2289,7 +2558,18 @@ fn profile_counts_the_calls_on_each_line_of_a_full_recalculation() {
             .map(|&(line, calls, _)| (line, calls))
             .collect()
     };
-    assert_eq!(calls(&profile), [(1, 100), (3, 100)]);
+    assert_eq!(calls(&profile), [(2, 100), (4, 100)]);
+    // The line of a profile row is the line an error there would point into.
+    let word = |line, column| {
+        let at = ScriptError {
+            message: String::new(),
+            line,
+            column,
+            bar: None,
+        };
+        &source[at.span(source)]
+    };
+    assert_eq!((word(2, 9), word(4, 1)), ("sma", "plot"));
     assert!(
         profile
             .lines()
@@ -2309,7 +2589,7 @@ fn profile_counts_the_calls_on_each_line_of_a_full_recalculation() {
     let profile = script
         .profile()
         .expect("a profile of the second recalculation");
-    assert_eq!(calls(&profile), [(1, 100), (3, 100)]);
+    assert_eq!(calls(&profile), [(2, 100), (4, 100)]);
 
     let unprofiled = compile(source);
     calculated(&unprofiled, &fixture);

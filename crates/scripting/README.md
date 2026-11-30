@@ -587,13 +587,29 @@ as in the native EMA and MACD studies.
 
 ## Reference and completion
 
-`Reference` lists every name a script can use: the declarations with their limits, the input kinds,
-the series, the helpers and the studies of a registry that a script can call, each study with its
-inputs and outputs written as a call takes them. `to_markdown` gives it as one document to read in an
-editor, and `to_json` the same entries for other programs. `complete` gives
-the entries that complete the word before a byte of a script: names, the input kinds after
-`input NAME =`, registry names inside `study("`, and inside a study call the ids of its inputs and,
-after `output = "`, the titles of its outputs:
+`Reference` lists the declarations with their limits and named options, input kinds, price series,
+crate helpers, language keywords and callable registry studies with their inputs and outputs.
+`entries`, `to_markdown` and `to_json` describe the same document-independent names. Rhai standard
+functions can execute in scripts, but their engine-generated listing and completion remain pending.
+
+`complete` also reads declarations before the cursor: `LocalInput` for input names, `State` for
+persistent state, `Series` for declared series, `History` for bars, `Variable` for local variables,
+constants and function parameters, and `Function` for named functions. Variables follow block scope;
+a function body sees its parameters and locals rather than outer variables or custom declarations.
+A local variable is offered after its initializer ends. Matching locals are sorted by name before
+static entries, with one suggestion per name and the nearest binding taking precedence.
+
+The cursor is a byte offset, clamped to the text and moved back to a UTF-8 boundary. Completion
+ignores text after it, comments and ordinary strings. It offers `Keyword` entries in expressions,
+input kinds after `input NAME =`, study names inside `study("`, and the innermost study call's input
+ids and output titles after `output = "`. In a named argument slot, `Argument` entries offer `color`,
+`style` and `offset` for `plot`, `color` and `inverted` for `fill`, and `overlay`, `format` and `scale`
+for `display`, excluding options already assigned in that call. Suggestions insert only their name,
+without assignment punctuation. Member completion and type inference are not provided.
+
+Migration: JSON format 1 retains its keys and now includes `keyword` entries and nested `argument`
+items. Consumers that validate kind strings must accept these values. The local kinds above occur
+only in completion results; persisted scripts and study settings keep their existing behavior.
 
 ```rust
 use egui_charts::studies::IndicatorFactory;
@@ -607,6 +623,18 @@ let names: Vec<_> = reference
     .map(|entry| entry.name)
     .collect();
 assert_eq!(names, ["period"]);
+```
+
+```rust
+use egui_charts::studies::IndicatorFactory;
+use egui_charts_scripting::{EntryKind, Reference};
+
+let reference = Reference::new(&IndicatorFactory::new());
+let text = "let zz_local = close; plot(\"x\", zz_lo";
+let entries = reference.complete(text, text.len());
+assert_eq!(entries.len(), 1);
+assert_eq!(entries[0].name, "zz_local");
+assert_eq!(entries[0].kind, EntryKind::Variable);
 ```
 
 `cargo run --example scripting -- --reference`, from `crates/scripting`, prints the reference for

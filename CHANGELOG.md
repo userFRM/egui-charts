@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Brokers can report a holding with `Position::without_average_price`. Its quantity remains visible, its average stays blank in Positions and CSV, and its chart entry line appears when the broker supplies the price. ([#4614](https://github.com/userFRM/egui-charts/issues/4614))
+
+- Brokers can use `Execution::with_id` to correct a retained fill without adding a second row to account history or its CSV export. Correcting the execution time does not skip unloaded history. Zero quantity cannot bust a fill. Fills without IDs still append and keep their last-price behavior on timestamp ties. Within a history page, tied fills keep broker order even when only some have IDs. ([#4575](https://github.com/userFRM/egui-charts/issues/4575))
+
 - Brokers can set `Capabilities::read_only` to keep a connected account's orders, positions and history visible without allowing order actions. Accounts that do not opt in can still cancel working orders even if they accept no new orders. ([#4553](https://github.com/userFRM/egui-charts/issues/4553))
 
 - `Reply::view_id` and `Sink::view_id` return an opaque `ViewId` for one chart feed attachment, so a feed serving two charts of the same symbol and interval can tie a history reply to its live sink. The id changes with `Chart::set_feed` and is not shared across attachments, but it survives a symbol or interval change: providers still match the request's symbol and interval. ([#4291](https://github.com/userFRM/egui-charts/issues/4291))

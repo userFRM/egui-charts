@@ -24,10 +24,33 @@ pub enum TokenClass {
 }
 
 /// The statement and value keywords of the language.
-const KEYWORDS: [&str; 23] = [
-    "let", "const", "if", "else", "switch", "do", "while", "until", "loop", "for", "in",
-    "continue", "break", "return", "throw", "try", "catch", "fn", "private", "true", "false",
-    "this", "global",
+pub(crate) const KEYWORDS: [(&str, &str); 23] = [
+    ("let", "Declare a local variable."),
+    ("const", "Declare a constant."),
+    (
+        "if",
+        "Choose an expression or block when a condition is true.",
+    ),
+    ("else", "Choose the alternative of an if expression."),
+    ("switch", "Choose a matching case."),
+    ("do", "Run a block before testing its loop condition."),
+    ("while", "Repeat while a condition is true."),
+    ("until", "End a do loop when its condition becomes true."),
+    ("loop", "Repeat a block until break."),
+    ("for", "Iterate over a range or collection."),
+    ("in", "Separate a for binding from its range or collection."),
+    ("continue", "Start the next iteration."),
+    ("break", "Leave the current loop."),
+    ("return", "Return from the current function."),
+    ("throw", "Raise a script error."),
+    ("try", "Begin a block whose errors can be caught."),
+    ("catch", "Handle an error raised by a try block."),
+    ("fn", "Declare a named function."),
+    ("private", "Mark a function private."),
+    ("true", "The true boolean value."),
+    ("false", "The false boolean value."),
+    ("this", "The receiver in a function with a bound receiver."),
+    ("global", "The global namespace keyword."),
 ];
 
 /// The classified pieces of `text`, in order, on character boundaries and without overlap.
@@ -86,7 +109,7 @@ fn name_class(word: &str, call: bool) -> Option<TokenClass> {
         || (call && HELPERS.iter().any(|helper| helper.name == word))
     {
         Some(TokenClass::Builtin)
-    } else if KEYWORDS.contains(&word) {
+    } else if KEYWORDS.iter().any(|(name, _)| *name == word) {
         Some(TokenClass::Keyword)
     } else {
         None
