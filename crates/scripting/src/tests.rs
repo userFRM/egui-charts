@@ -2746,6 +2746,8 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     // The limit is below every low, so nothing fills.
     let waiting = "entry(\"Long\", \"long\", #{ qty: 1, limit: 1.0 });\n\
                    alert(\"Up close\", close > open);";
+    // Study-only raised messages must not add strategy alerts beside the declared conditions.
+    let raised = format!("{waiting}\nraise_alert(\"Close \" + close);");
     let failing = "alert(\"Up close\", close > open);\n\
                    if bar_index == 2 { entry(\"Long\", \"up\"); }";
     let dip = "if bar_index == 2 && position() == 0.0 {\n\
@@ -2790,6 +2792,7 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     for (source, every_update, after_fills, expected, filled, failure) in [
         (holding, false, false, closed_only, long(103.0), None),
         (waiting, true, false, each_update, vec![], None),
+        (raised.as_str(), true, false, each_update, vec![], None),
         (failing, false, false, errored, vec![], wrong_side),
         (dip, true, true, after_fill, long(101.75), None),
     ] {
