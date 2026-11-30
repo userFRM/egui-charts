@@ -1241,6 +1241,75 @@ fn reference_names_compile_as_listed() {
         entry[key].clone()
     };
     let text = |value: ::rhai::Dynamic| value.into_string().unwrap();
+    for name in [
+        "let", "const", "if", "else", "switch", "do", "while", "until", "loop", "for", "in",
+        "continue", "break", "return", "throw", "try", "catch", "fn", "private", "true", "false",
+        "this", "global",
+    ] {
+        let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(entry.kind, EntryKind::Keyword, "{name}");
+        assert_eq!(entry.group, "Language");
+        assert_eq!(entry.signature, name);
+        assert!(!entry.summary.is_empty());
+        assert!(markdown.contains(&format!("- `{name}`:")), "{name}");
+        let entry = listed
+            .iter()
+            .find(|entry| text(field(entry, "name")) == name)
+            .unwrap();
+        assert_eq!(text(field(entry, "kind")), "keyword");
+    }
+    assert!(markdown.contains("\n## Keywords\n"));
+    for (call, options, source) in [
+        (
+            "plot",
+            &[
+                ("color", "color = COLOR"),
+                ("style", "style = STYLE"),
+                ("offset", "offset = INT"),
+            ][..],
+            "plot(\"x\", close, color = \"#112233\", style = \"line\", offset = 0);",
+        ),
+        (
+            "fill",
+            &[("color", "color = COLOR"), ("inverted", "inverted = COLOR")],
+            "plot(\"x\", close); fill(\"x\", 0.0, color = \"#112233\", inverted = \"#445566\");",
+        ),
+        (
+            "display",
+            &[
+                ("overlay", "overlay = BOOL"),
+                ("format", "format = FORMAT"),
+                ("scale", "scale = SCALE"),
+            ],
+            "display(overlay = true, format = \"price\", scale = \"main\"); plot(\"x\", close);",
+        ),
+    ] {
+        let entry = entries.iter().find(|entry| entry.name == call).unwrap();
+        assert_eq!(entry.items.len(), options.len(), "{call}");
+        let json = listed
+            .iter()
+            .find(|entry| text(field(entry, "name")) == call)
+            .unwrap();
+        let json = field(json, "items").into_array().unwrap();
+        assert_eq!(json.len(), options.len());
+        for ((name, signature), (item, json)) in options.iter().zip(entry.items.iter().zip(&json)) {
+            assert_eq!(
+                (item.name.as_str(), item.signature.as_str()),
+                (*name, *signature)
+            );
+            assert_eq!(item.kind, EntryKind::Argument);
+            assert_eq!(item.group, call);
+            assert!(!item.summary.is_empty());
+            assert!(
+                markdown.contains(&format!("- `{signature}`:")),
+                "{call}: {signature}"
+            );
+            assert_eq!(text(field(json, "name")), *name);
+            assert_eq!(text(field(json, "kind")), "argument");
+            assert_eq!(text(field(json, "signature")), *signature);
+        }
+        assert_eq!(compile(source).check(&fixture), Ok(()), "{source}");
+    }
     let host = listed
         .iter()
         .find(|entry| text(field(entry, "name")) == host)
@@ -1302,6 +1371,165 @@ fn completion_follows_the_cursor() {
         let names: Vec<_> = found.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, expected, "{text:?} at {cursor}");
     }
+    use EntryKind::*;
+    for (text, expected) in [
+        ("le", &[("let", Keyword)][..]),
+        ("fo", &[("for", Keyword)]),
+        ("input n = le", &[("length", InputKind)]),
+        (
+            "input len = length(\"Length\", 14, 1, 500); plot(\"x\", sma(close, le",
+            &[("len", LocalInput), ("let", Keyword)],
+        ),
+        (
+            "state persisted = 0; plot(\"x\", pe",
+            &[("persisted", State)],
+        ),
+        (
+            "series sr_fast = close; plot(\"x\", sr_",
+            &[("sr_fast", Series)],
+        ),
+        (
+            "bars day_data = history(\"\", \"1D\"); plot(\"x\", day_",
+            &[("day_data", History)],
+        ),
+        (
+            "let fast = close; plot(\"x\", fa",
+            &[("fast", Variable), ("false", Keyword)],
+        ),
+        ("const fast = 1; fas", &[("fast", Variable)]),
+        (
+            "fn slope(s, n) { (s - s[n]) / n } plot(\"x\", slo",
+            &[("slope", Function)],
+        ),
+        ("fn f(param) { par", &[("param", Variable)]),
+        ("plot(\"x\", close, co", &[("color", Argument)]),
+        ("plot(\"x\", close, st", &[("style", Argument)]),
+        ("plot(\"x\", close, of", &[("offset", Argument)]),
+        ("fill(\"x\", 0.0, co", &[("color", Argument)]),
+        ("fill(\"x\", 0.0, in", &[("inverted", Argument)]),
+        ("display(ov", &[("overlay", Argument)]),
+        ("display(fo", &[("format", Argument)]),
+        ("display(sc", &[("scale", Argument)]),
+        ("let zz_future = 1; zz_f", &[("zz_future", Variable)]),
+        ("// let zz_fake = 1;\nzz_f", &[]),
+        ("\"let zz_fake = 1;\"; zz_f", &[]),
+        ("##\"let zz_fake = 1;\"##; zz_f", &[]),
+        ("/* /* let zz_fake = 1; */ */ zz_f", &[]),
+        ("let zz_real = 1; // zz_r", &[]),
+        ("let zz_real = 1; /* zz_r", &[]),
+        ("let zz_real = 1; \"zz_r", &[]),
+        ("let zz_real = 1; ##\"zz_r", &[]),
+        ("let zz_real = 1; 'zz_r", &[]),
+        ("let zz_real = 1; `zz_r", &[]),
+        ("let zz_real = 1; `${zz_r", &[("zz_real", Variable)]),
+        (
+            "let zz_outer = 1; { let zz_inner = 2; zz_",
+            &[("zz_inner", Variable), ("zz_outer", Variable)],
+        ),
+        (
+            "let zz_outer = 1; { let zz_inner = 2; } zz_",
+            &[("zz_outer", Variable)],
+        ),
+        (
+            "if true { input zz_input = int(\"N\", 1, 0, 2); } zz_",
+            &[("zz_input", LocalInput)],
+        ),
+        (
+            "let zz_outer = 1; state zz_state = 0; fn f(zz_param) { zz_",
+            &[("zz_param", Variable)],
+        ),
+        (
+            "let zz_outer = 1; fn f(zz_param) { let zz_body = 2; } zz_",
+            &[("zz_outer", Variable)],
+        ),
+        ("fn zz_rec(s) { zz_", &[("zz_rec", Function)]),
+        ("fn zz_bad(a, 2) { zz_", &[]),
+        ("fn zz_bad(a zz_b) { zz_", &[]),
+        ("let sma = 1; sm", &[("sma", Variable)]),
+        (
+            "state zz_same = 0; { series zz_same = close; zz_",
+            &[("zz_same", Series)],
+        ),
+        (
+            "state zz_same = 0; { let zz_same = 2; zz_",
+            &[("zz_same", Variable)],
+        ),
+        ("let zz_new = zz_n", &[]),
+        ("let zz_new = 1; let zz_new = zz_n", &[("zz_new", Variable)]),
+        ("let zz_n", &[]),
+        (
+            "let zz_old = if true { 1 } else { 2 }; zz_",
+            &[("zz_old", Variable)],
+        ),
+        ("let zz_holder = #{zz_fake: 1}; zz_f", &[]),
+        ("plot(\"x\", [1, 2][0], co", &[("color", Argument)]),
+        ("plot(\"x\", f(1, 2), co", &[("color", Argument)]),
+        ("plot(\"x\", #{a: 1, b: 2}, co", &[("color", Argument)]),
+        (
+            "plot(\"x\", close, color = close + cl",
+            &[("close", Series), ("clamp", Helper)],
+        ),
+        ("plot(\"x\", close, color = \"#112233\", co", &[]),
+        (
+            "plot(\"x\", close, color = f(color = 1), st",
+            &[("style", Argument)],
+        ),
+        ("display(format = \"price\", sc", &[("scale", Argument)]),
+        ("fill(\"x\", 0, of", &[]),
+        (
+            "let zz_value = 1; study(\"RSI\", period = sma(close, zz_",
+            &[("zz_value", Variable)],
+        ),
+        ("a..le", &[("let", Keyword)]),
+        (
+            "object.plot(\"x\", close, co",
+            &[("const", Keyword), ("continue", Keyword)],
+        ),
+    ] {
+        let found = reference.complete(text, end);
+        let names: Vec<_> = found
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.kind))
+            .collect();
+        assert_eq!(names, expected, "{text:?}");
+    }
+    for (text, cursor) in [
+        ("zz_future; let zz_future = 1;", 9),
+        ("zz_future; fn zz_future() {}", 9),
+        ("study(\"RSI\", period = sma(close, per), per", 35),
+    ] {
+        assert!(
+            reference.complete(text, cursor).is_empty(),
+            "{text:?} at {cursor}"
+        );
+    }
+    for text in [
+        "plot(\"x\", f(1, co",
+        "plot(\"x\", close + co",
+        "plot(\"x\", (co",
+        "plot(\"x\", [1, co",
+        "plot(\"x\", f(], co",
+        "plot(\"x\", close, color = co",
+        "display(format = #{color: 1, other: 2}, co",
+    ] {
+        assert!(
+            reference
+                .complete(text, end)
+                .iter()
+                .all(|entry| entry.kind != Argument),
+            "{text}"
+        );
+    }
+    let deep = format!("let zz_deep = 1; {}zz_d", "(".repeat(2048));
+    let found = reference.complete(&deep, end);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].name.as_str(), found[0].kind),
+        ("zz_deep", Variable)
+    );
+    let found = reference.complete("fn slope(s, n) {} slo", end);
+    assert_eq!(found[0].signature, "fn slope(s, n)");
+    assert!(reference.complete("zz_d", end).is_empty());
 }
 
 /// The classified pieces of a text are its keywords, declarations, built-in names, numbers,
