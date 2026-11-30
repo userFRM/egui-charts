@@ -27,7 +27,7 @@ use limits::{Clock, Limits, Stop};
 use orders::{Decision, OrderCall, Readings};
 use profile::{Lines, Profile};
 use program::{ScriptSpec, Span};
-use series::Columns;
+use series::{Columns, Feed, Field};
 use state::Snapshot;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -67,6 +67,12 @@ pub(crate) struct CallSite {
     pub length: i64,
     /// The last bar the site was fed.
     pub last: usize,
+    /// The bars the call runs over.
+    pub feed: Feed,
+    /// For a call over another history: the bars of it fed to the kernel so far, and the kernel's
+    /// output on the last of them.
+    pub fed: usize,
+    pub value: f64,
 }
 
 /// The last count on this bar of the values in a scope, the top level's or a function call's. A
@@ -363,8 +369,7 @@ impl Run {
     }
 
     /// Prepare bar `bar`: no plot values yet, no helper reached, no order placed, a missing value
-    /// in every declared series, the bar it reads of every other history and the bar's clock not
-    /// started.
+    /// in every declared series and the bar's clock not started.
     fn start_bar(&mut self, bar: usize) {
         self.bar = bar;
         self.row.fill(f64::NAN);
@@ -385,14 +390,6 @@ impl Run {
         self.clock.next_bar();
         for column in &mut self.columns.declared {
             column.push(f64::NAN);
-        }
-        let time = self.columns.bars[bar].time;
-        let last = bar + 1 == self.columns.bars.len();
-        for (history, aligned) in self.columns.histories.iter().zip(&mut self.columns.aligned) {
-            let at = history
-                .as_ref()
-                .and_then(|history| history.data().closed_at(time, last));
-            aligned.push(at.unwrap_or(usize::MAX));
         }
     }
 
@@ -428,9 +425,10 @@ impl Run {
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
     }
 
-    /// Feed streaming helper `name` at call site `site` with `x` (and `b` for the crossings)
-    /// on this bar, feeding missing values for the bars it was not reached on. A new site
-    /// counts against the memory limit.
+    /// Feed streaming helper `name` at call site `site`, which runs over the bars of `feed`, on
+    /// this bar: over the chart's bars `x` (and `b` for the crossings), feeding missing values for
+    /// the bars it was not reached on, and over the bars of another history the fields of each of
+    /// them up to the one this bar reads. A new site counts against the memory limit.
     pub fn step(
         &mut self,
         site: Site,
@@ -438,6 +436,7 @@ impl Run {
         length: i64,
         x: f64,
         b: f64,
+        feed: Feed,
     ) -> Result<f64, String> {
         if length < 0 {
             return Err(format!("{name} length {length} is negative"));
@@ -451,6 +450,9 @@ impl Run {
                     kernel,
                     length,
                     last: bar,
+                    feed,
+                    fed: 0,
+                    value: f64::NAN,
                 })
             }
         };
@@ -460,11 +462,23 @@ impl Run {
                 entry.length
             ));
         }
-        for _ in entry.last + 1..bar {
-            entry.kernel.step(f64::NAN, f64::NAN);
+        if entry.feed != feed {
+            let earlier = entry.feed;
+            return Err(switched(&self.spec, name, earlier, feed));
         }
-        entry.last = bar;
-        let value = entry.kernel.step(x, b);
+        let value = match feed {
+            Feed::Chart => {
+                for _ in entry.last + 1..bar {
+                    entry.kernel.step(f64::NAN, f64::NAN);
+                }
+                entry.last = bar;
+                entry.kernel.step(x, b)
+            }
+            Feed::History { at, x, b } => {
+                entry.last = bar;
+                self.feed_history(site, at, x, b)?
+            }
+        };
         if self.sites.len() > self.sites_counted {
             self.sites_counted = self.sites.len();
             if self.bytes() > self.clock.limits.memory {
@@ -473,6 +487,67 @@ impl Run {
             }
         }
         Ok(value)
+    }
+
+    /// Feed the helper at `site`, which runs over the bars of history `at`, the fields `x` and
+    /// `b` of each bar of it up to the one this bar reads, with a time check between every
+    /// [`BARS_PER_CHECK`](limits::BARS_PER_CHECK) of them, and return its output on that bar:
+    /// missing where this bar reads none.
+    fn feed_history(
+        &mut self,
+        site: Site,
+        at: usize,
+        x: Field,
+        b: Option<Field>,
+    ) -> Result<f64, String> {
+        let aligned = self.columns.aligned.get(at);
+        let to = aligned.and_then(|aligned| aligned.get(self.bar)).copied();
+        let to = to.unwrap_or(usize::MAX);
+        loop {
+            let bars = self.columns.history_bars(at);
+            let Some(entry) = self.sites.get_mut(&site) else {
+                return Ok(f64::NAN);
+            };
+            // Bars in time order never read a bar before those already fed.
+            if to >= bars.len() || to + 1 < entry.fed {
+                return Ok(f64::NAN);
+            }
+            let end = (to + 1).min(entry.fed + limits::BARS_PER_CHECK);
+            for bar in &bars[entry.fed..end] {
+                let b = b.map_or(f64::NAN, |b| b.of(bar));
+                entry.value = entry.kernel.step(x.of(bar), b);
+            }
+            entry.fed = end;
+            if end > to {
+                return Ok(entry.value);
+            }
+            if self.check_time() {
+                return Err(String::new());
+            }
+        }
+    }
+}
+
+/// What refuses helper `name` at a call that runs over the bars of `feed` on this bar and over
+/// those of `earlier` on an earlier bar.
+fn switched(spec: &ScriptSpec, name: &str, earlier: Feed, feed: Feed) -> String {
+    let history = |at: usize| &spec.histories[at].name;
+    let bars = |feed: Feed| match feed {
+        Feed::Chart => "the chart's bars".to_owned(),
+        Feed::History { at, .. } => format!("the bars of {}", history(at)),
+    };
+    match (earlier, feed) {
+        (Feed::History { at, .. }, Feed::History { at: now, .. }) if at == now => format!(
+            "{name} reads other fields of {} on this bar than on an earlier bar; a call reads \
+             the same fields on every bar",
+            history(at)
+        ),
+        _ => format!(
+            "{name} reads {} on this bar and {} on an earlier bar; a call reads the same bars \
+             on every bar",
+            bars(feed),
+            bars(earlier)
+        ),
     }
 }
 
@@ -667,6 +742,7 @@ impl<P: Program> RunState<P> {
                 declared: vec![Vec::new(); spec.series.len()],
                 histories: vec![None; spec.histories.len()],
                 aligned: vec![Vec::new(); spec.histories.len()],
+                changed: vec![usize::MAX; spec.histories.len()],
                 ..Columns::default()
             },
             row: vec![f64::NAN; spec.width()],
@@ -745,8 +821,11 @@ impl<P: Program> RunState<P> {
             column.extend(suffix);
             column
         });
-        for (patch, history) in histories.into_iter().zip(&mut columns.histories) {
+        columns.changed.fill(usize::MAX);
+        let supplied = columns.histories.iter_mut().zip(&mut columns.changed);
+        for (patch, (history, changed)) in histories.into_iter().zip(supplied) {
             if let Some(patch) = patch {
+                *changed = patch.from;
                 patch.apply(history);
             }
         }
@@ -841,6 +920,7 @@ impl<P: Program> RunState<P> {
             self.failed = None;
         }
         run.columns.truncate(start, run.instances.len());
+        run.columns.align();
         run.drawn_bytes.truncate(start);
         run.sites_counted = run.sites.len();
     }
@@ -1066,9 +1146,13 @@ impl Run {
         let helpers: usize = self
             .sites
             .values()
-            .map(|site| std::mem::size_of::<CallSite>() + site.kernel.bytes(len))
+            .map(|site| std::mem::size_of::<CallSite>() + site.kernel.bytes(self.fed_bars(site)))
             .sum();
-        let studies: usize = self.instances.iter().map(|study| study.bytes(len)).sum();
+        let studies: usize = self
+            .instances
+            .iter()
+            .map(|study| study.bytes(len, &self.columns))
+            .sum();
         let native: usize = self.native.iter().map(Native::bytes).sum();
         let histories: usize = self.history_bytes().sum();
         let kept: usize = self.kept.iter().map(|(bytes, _)| bytes).sum();
@@ -1081,6 +1165,15 @@ impl Run {
             + kept
             + values
             + self.decided.len() * std::mem::size_of::<Readings>()
+    }
+
+    /// The bars the helper at `site` may hold one input of: the run's, or those of the history it
+    /// runs over.
+    fn fed_bars(&self, site: &CallSite) -> usize {
+        match site.feed {
+            Feed::Chart => self.columns.bars.len(),
+            Feed::History { at, .. } => self.columns.history_bars(at).len(),
+        }
     }
 
     /// The bytes of the drawings made so far.
@@ -1106,11 +1199,11 @@ impl Run {
         let helpers = self
             .sites
             .iter()
-            .map(|((span, _), site)| (site.kernel.bytes(len), *span));
+            .map(|((span, _), site)| (site.kernel.bytes(self.fed_bars(site)), *span));
         let studies = self
             .instances
             .iter()
-            .map(|study| (study.bytes(len), study.span));
+            .map(|study| (study.bytes(len, &self.columns), study.span));
         let native = (self.native.iter())
             .filter_map(|slot| Some((slot.bytes(), self.requester(&slot.request)?)));
         let histories = self.history_bytes().zip(self.history_spans.iter().copied());

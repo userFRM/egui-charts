@@ -1,9 +1,9 @@
-//! The studies a script calls. Each is computed natively over every bar of the run, once per
-//! call and set of inputs, and read as a series.
+//! The studies a script calls. Each is computed natively over every bar of the run, or of the
+//! other history its source reads, once per call and set of inputs, and read as a series.
 
 use super::limits::Stop;
 use super::program::{Prototype, ScriptSpec, Span};
-use super::series::{Columns, SeriesRef};
+use super::series::{Columns, Field, SeriesRef};
 use super::{ChartContext, Native, Run, data};
 use chrono::{DateTime, Utc};
 use egui_charts::studies::{
@@ -217,7 +217,9 @@ pub(crate) fn takes(kind: &InputKind, columns: bool) -> String {
         InputKind::Timeframe => {
             "an interval such as \"5min\", \"1h\" or \"1D\", or \"\" for the chart's".into()
         }
-        InputKind::Source if columns => "a price, the source input or a study call".into(),
+        InputKind::Source if columns => {
+            "a price, a price of a `bars` history, the source input or a study call".into()
+        }
         InputKind::Source => "a price".into(),
         _ => "no value from a script".into(),
     }
@@ -229,13 +231,16 @@ pub(crate) struct Instance {
     args: Vec<Arg>,
     /// The column its source reads in place of a price.
     source: Option<SeriesRef>,
+    /// For a source of another history, the values of the field it reads on each bar of that
+    /// history.
+    read: Vec<f64>,
     study: Box<dyn Indicator>,
     /// The line the call reads, of how many the study computes.
     line: usize,
     lines: usize,
     /// The histories the study read at its last update, with the revision of each, 0 for one
     /// not supplied.
-    read: Vec<(StudyDataRequest, u64)>,
+    revisions: Vec<(StudyDataRequest, u64)>,
     /// Where the call is.
     pub span: Span,
 }
@@ -262,7 +267,11 @@ impl Instance {
         let decl = &spec.studies[site];
         let name = &decl.name;
         let mut study = decl.prototype.lock().clone_box();
-        chart.apply(&mut *study);
+        // Over the bars of another history the chart's context does not hold.
+        let history = |arg: &Arg| matches!(arg, Arg::Series(SeriesRef::History { .. }));
+        if !args.iter().any(history) {
+            chart.apply(&mut *study);
+        }
         let defaults = study.line_names();
         let mut source = None;
         for (place, (given, arg)) in decl.inputs.iter().zip(&args).enumerate() {
@@ -273,7 +282,14 @@ impl Instance {
             let input = input.ok_or_else(|| fault(format!("study {name:?} has no input {id}")))?;
             let columns = id == "source" && study.source().is_some();
             match arg {
-                Arg::Series(series @ (SeriesRef::Fed | SeriesRef::Study(_))) if columns => {
+                Arg::Series(
+                    series @ (SeriesRef::Fed
+                    | SeriesRef::Study(_)
+                    | SeriesRef::History {
+                        field: Field::Price(_),
+                        ..
+                    }),
+                ) if columns => {
                     source = Some(*series);
                     continue;
                 }
@@ -317,20 +333,25 @@ impl Instance {
             site,
             args,
             source,
+            read: Vec::new(),
             lines: study.line_count(),
             study,
             line,
-            read: Vec::new(),
+            revisions: Vec::new(),
             span,
         })
     }
 
     /// Bring the study up to date after the bars from `from` changed, reading the histories it
-    /// requests of `native`.
+    /// requests of `native`, or for a source of another history after the bars of it that the
+    /// current request changed.
     fn update(&mut self, columns: &Columns, from: usize, native: &[Native]) {
         let bars = &columns.bars;
         let source = match self.source {
             Some(SeriesRef::Study(at)) => columns.studies.get(at),
+            Some(SeriesRef::History { at, field }) => {
+                return self.update_history(columns, at, field);
+            }
             Some(_) => columns.fed.as_ref(),
             None => None,
         };
@@ -341,7 +362,7 @@ impl Instance {
         let requests = self.study.data_requests();
         if requests.is_empty() {
             self.study.update(bars, from);
-            self.read.clear();
+            self.revisions.clear();
             return;
         }
         let slot = |request: &StudyDataRequest| native.iter().find(|slot| slot.request == *request);
@@ -350,8 +371,8 @@ impl Instance {
             .map(|request| (request.clone(), revision(request)))
             .collect();
         // A history read otherwise than at the last update changes the study from its first bar.
-        let from = if read == self.read { from } else { 0 };
-        self.read = read;
+        let from = if read == self.revisions { from } else { 0 };
+        self.revisions = read;
         let sources: Vec<_> = (requests.iter())
             .filter_map(|request| Some(slot(request)?.history.as_ref()?.data_for(request)))
             .collect();
@@ -367,9 +388,31 @@ impl Instance {
         })
     }
 
-    /// The bytes the study holds for `len` bars: its lines and the copy of the one read.
-    pub fn bytes(&self, len: usize) -> usize {
-        std::mem::size_of::<Self>() + (1 + self.lines) * len * 8
+    /// Bring the study up to date over the bars of history `at`, whose `field` its source reads.
+    fn update_history(&mut self, columns: &Columns, at: usize, field: Field) {
+        let bars = columns.history_bars(at);
+        let changed = columns.changed.get(at).copied().unwrap_or(usize::MAX);
+        let from = changed.min(self.read.len()).min(bars.len());
+        // Nothing of the history changed since the study last read it.
+        if from == bars.len() && from == self.read.len() {
+            return;
+        }
+        let values = bars[from..].iter().map(|bar| field.of(bar));
+        self.read.truncate(from);
+        self.read.extend(values);
+        self.study.update_source(bars, from, &self.read);
+    }
+
+    /// The bytes the study holds for `len` bars: its lines and the copy of the one read, and for a
+    /// source of another history its lines and the values it read over the bars of that history.
+    pub fn bytes(&self, len: usize, columns: &Columns) -> usize {
+        let own = match self.source {
+            Some(SeriesRef::History { at, .. }) => {
+                (1 + self.lines) * columns.history_bars(at).len()
+            }
+            _ => self.lines * len,
+        };
+        std::mem::size_of::<Self>() + (own + len) * 8
     }
 }
 
@@ -420,8 +463,18 @@ impl Run {
         let instance = &mut self.instances[at];
         instance.update(&self.columns, from, &self.native);
         let len = self.columns.bars.len();
-        let values = instance.study.values().line(instance.line);
-        let values = &values[..values.len().min(len)];
+        let line = instance.study.values().line(instance.line);
+        // Over another history, each bar takes the value on the bar of that history it reads.
+        let mapped: Vec<f64>;
+        let values = match instance.source {
+            Some(SeriesRef::History { at: history, .. }) => {
+                let aligned = &self.columns.aligned[history];
+                let value = |&bar: &usize| line.get(bar).copied().unwrap_or(f64::NAN);
+                mapped = aligned.iter().take(len).map(value).collect();
+                &mapped[..]
+            }
+            _ => &line[..line.len().min(len)],
+        };
         let column = &mut self.columns.studies[at];
         let changed = !unchanged(column, values);
         column.extend_from_slice(&values[column.len().min(values.len())..]);

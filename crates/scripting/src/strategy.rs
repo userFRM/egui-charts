@@ -224,9 +224,10 @@ impl Strategy for ScriptStrategy {
         let spec = &self.script.compiled.spec;
         if let Some(at) = outcome.rows.len().checked_sub(spec.width()) {
             let conditions = &outcome.rows[at + spec.plots.len()..][..spec.alerts.len()];
-            for (message, &holds) in spec.alerts.iter().zip(conditions) {
+            for (alert, &holds) in spec.alerts.iter().zip(conditions) {
                 if holds == 1.0 {
-                    context.alert(message.as_str(), StrategyAlertFrequency::OncePerBar);
+                    let message = alert.message.as_deref().unwrap_or(&alert.name);
+                    context.alert(message, StrategyAlertFrequency::OncePerBar);
                 }
             }
         }

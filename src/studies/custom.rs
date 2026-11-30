@@ -107,6 +107,9 @@ pub type PlotColorFn = Arc<dyn Fn(usize, usize, &IndicatorValues) -> Option<Colo
 ///     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
 ///         (condition == 0).then(|| self.sums.get(bar).map(|sum| *sum > 5.0)).flatten()
 ///     }
+///     fn alert_condition_message(&self, condition: usize) -> Option<String> {
+///         (condition == 0).then(|| "Sum above 5 at {{close}}".into())
+///     }
 ///     fn plot_color(&self, _line: usize, bar: usize) -> Option<ecolor::Color32> {
 ///         let sum = self.sums.get(bar)?;
 ///         Some(if *sum > 5.0 { ecolor::Color32::GREEN } else { ecolor::Color32::RED })
@@ -140,6 +143,8 @@ pub type PlotColorFn = Arc<dyn Fn(usize, usize, &IndicatorValues) -> Option<Colo
 /// assert_eq!(study.alert_condition(0, 1), Some(false));
 /// assert_eq!(study.alert_condition(0, 2), Some(true));
 /// assert_eq!(study.alert_condition(1, 2), None);
+/// assert_eq!(study.alert_condition_message(0).as_deref(), Some("Sum above 5 at {{close}}"));
+/// assert_eq!(study.alert_condition_message(1), None);
 /// assert_eq!(study.plot_color(0, 1), Some(ecolor::Color32::RED));
 /// assert_eq!(study.plot_color(0, 2), Some(ecolor::Color32::GREEN));
 /// assert_eq!(study.labels()[0].text, "8");
@@ -167,6 +172,12 @@ pub trait Resume: Send + Sync {
     /// [`Indicator::alert_condition`]. `None` for an unknown condition or bar, or one not decided
     /// there, which an alert counts as not holding. `None` by default.
     fn alert_condition(&self, _condition: usize, _bar: usize) -> Option<bool> {
+        None
+    }
+
+    /// The message an alert on condition `condition` starts with, which [`CustomIndicator`]
+    /// gives as [`Indicator::alert_condition_message`]. `None` by default.
+    fn alert_condition_message(&self, _condition: usize) -> Option<String> {
         None
     }
 
@@ -284,6 +295,7 @@ trait ResumeBox: Send + Sync {
     fn resume_box(&mut self, run: ResumeRun<'_>, values: &mut IndicatorValues) -> Calculation;
     fn alert_conditions_box(&self) -> Vec<String>;
     fn alert_condition_box(&self, condition: usize, bar: usize) -> Option<bool>;
+    fn alert_condition_message_box(&self, condition: usize) -> Option<String>;
     fn plot_color_box(&self, line: usize, bar: usize) -> Option<Color32>;
     fn labels_box(&self) -> &[super::StudyLabel];
     fn price_segments_box(&self) -> &[super::StudySegment];
@@ -308,6 +320,9 @@ impl<R: Resume + Clone + 'static> ResumeBox for R {
     }
     fn alert_condition_box(&self, condition: usize, bar: usize) -> Option<bool> {
         self.alert_condition(condition, bar)
+    }
+    fn alert_condition_message_box(&self, condition: usize) -> Option<String> {
+        self.alert_condition_message(condition)
     }
     fn plot_color_box(&self, line: usize, bar: usize) -> Option<Color32> {
         self.plot_color(line, bar)
@@ -843,6 +858,10 @@ impl Indicator for CustomIndicator {
 
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
         self.resume.as_ref()?.alert_condition_box(condition, bar)
+    }
+
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        self.resume.as_ref()?.alert_condition_message_box(condition)
     }
 
     fn source(&self) -> Option<super::StudySource> {

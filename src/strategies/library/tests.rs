@@ -543,6 +543,23 @@ fn study_entries_match_hand_placed_crossings_without_lookahead() {
             ("average", Choice(1)),
         ]
     };
+    let sar_turn = || {
+        vec![
+            [10., 11., 9., 10.],
+            [11., 12., 10., 11.],
+            [11., 12., 8.5, 11.],
+            [11., 11.5, 10., 11.],
+        ]
+    };
+    let sar_rise = || {
+        vec![
+            [10., 11., 9., 10.],
+            [11., 12., 10., 11.],
+            [11.5, 13., 11., 12.5],
+            [12.5, 14., 11.5, 13.5],
+            [13., 13., 9., 9.5],
+        ]
+    };
     let cases = [
         // SMA(2) +/- 0.5 population deviations gives bands 8.5/9.5 at bars 1,2;
         // 10.5/11.5 at bars 3,4; 8.5/9.5 at bars 5,6. Each entry fills at the next open, beyond
@@ -796,6 +813,40 @@ fn study_entries_match_hand_placed_crossings_without_lookahead() {
             ],
             inputs: vec![],
             expected: vec![(3, Sell, 11.), (4, Buy, 9.), (5, Sell, 13.), (6, Buy, 15.)],
+        },
+        // The forecast for bar 2 is 9 + 0.02 * (12 - 9) = 9.06, which bar 2 reaches after its
+        // high.
+        Case {
+            name: "Parabolic SAR",
+            prices: sar_turn(),
+            inputs: vec![("orders", Choice(1))],
+            expected: vec![(2, Sell, 9.06)],
+        },
+        // Stops after a reversal wait for bar 2 to turn below 9 and fill at bar 3's open under
+        // the stop at 12.
+        Case {
+            name: "Parabolic SAR",
+            prices: sar_turn(),
+            inputs: vec![("orders", Choice(0))],
+            expected: vec![(3, Sell, 11.)],
+        },
+        // Reflected, bar 1 starts down and the long stop waits at 21 + 0.02 * (18 - 21) = 20.94.
+        Case {
+            name: "Parabolic SAR",
+            prices: sar_turn()
+                .into_iter()
+                .map(|[open, high, low, close]| [30. - open, 30. - low, 30. - high, 30. - close])
+                .collect(),
+            inputs: vec![("orders", Choice(1))],
+            expected: vec![(2, Buy, 20.94)],
+        },
+        // New highs move the stop to 9.16, then to 9.16 + 0.06 * (14 - 9.16) = 9.4504, where
+        // bar 4 fills.
+        Case {
+            name: "Parabolic SAR",
+            prices: sar_rise(),
+            inputs: vec![("orders", Choice(1))],
+            expected: vec![(4, Sell, 9.4504)],
         },
         // RSI(1) at 1..=7 = 0,100,100,0,0,100,50: leaves its zones at 2,4,6,7.
         Case {
@@ -1243,6 +1294,100 @@ fn study_entries_match_hand_placed_crossings_without_lookahead() {
             "{chart} into {interval}",
         );
     }
+}
+
+#[cfg(feature = "studies")]
+#[test]
+fn parabolic_sar_forecast_stops_wait_for_closed_bars_and_cancel_on_reversal() {
+    use OrderSide::{Buy, Sell};
+    let inputs = [("orders", InputValue::Choice(1))];
+    // Deciding at every historical price point, bar 4's open alone would forecast
+    // 9.4504 + 0.06 * (14 - 9.4504) = 9.723376; the stop stays where bar 3 closed it.
+    let mut backtest = Backtest::new("Parabolic SAR", "TEST", Timeframe::Min1, 10_000.);
+    backtest.settings.recalculate_on_history = true;
+    let rise = bars(&[
+        [10., 11., 9., 10.],
+        [11., 12., 10., 11.],
+        [11.5, 13., 11., 12.5],
+        [12.5, 14., 11.5, 13.5],
+        [13., 13., 9., 9.5],
+    ]);
+    let report = backtest.run(configured("Parabolic SAR", &inputs).as_mut(), &rise, &[]);
+    assert_eq!(entries(&report), [(4, Sell, 9.4504)]);
+    assert_prefixes("Parabolic SAR", &inputs, &rise, &backtest);
+    // Four price points of delay hold bar 1's short stop at 9.06 through bar 2, which turns the
+    // trend down, so the stop is cancelled before bar 3 trades through it. The long stop moves
+    // from 11.93 to 12 + 0.04 * (8 - 12) = 11.84 at bar 3, keeps its price and its delay through
+    // bar 4 and fills on bar 5.
+    let mut backtest = Backtest::new("Parabolic SAR", "TEST", Timeframe::Min1, 10_000.);
+    backtest.settings.order_delay = 4;
+    let reversal = bars(&[
+        [10., 11., 9., 10.],
+        [11., 12., 10., 11.],
+        [11., 12., 8.5, 11.],
+        [11., 11.5, 8., 9.],
+        [9., 9.5, 8.5, 9.],
+        [11., 12.5, 11., 12.],
+    ]);
+    let report = backtest.run(
+        configured("Parabolic SAR", &inputs).as_mut(),
+        &reversal,
+        &[],
+    );
+    assert_eq!(entries(&report), [(5, Buy, 11.84)]);
+    assert_prefixes("Parabolic SAR", &inputs, &reversal, &backtest);
+}
+
+/// Forecast stops take each factor from 0 on its own and in either order with the mode; stops
+/// after a reversal keep the study's bounds through `validate_inputs`.
+#[cfg(feature = "studies")]
+#[test]
+fn parabolic_sar_forecast_inputs_accept_wider_values_independently() {
+    use InputValue::{Choice, Number};
+    let ids = ["initial_af", "af_step", "max_af"];
+    let read = |strategy: &dyn Strategy| {
+        let inputs = strategy.study_inputs();
+        ids.map(|id| number(&inputs, id))
+    };
+    for (index, id) in ids.into_iter().enumerate() {
+        for value in [0., 0.0005, 1.1] {
+            let mut expected = [0.02, 0.02, 0.2];
+            expected[index] = value;
+            let forecast = [("orders", Choice(1)), (id, Number(value))];
+            let reversed = [forecast[1].clone(), forecast[0].clone()];
+            for inputs in [forecast.clone(), reversed] {
+                let strategy = configured("Parabolic SAR", &inputs);
+                assert_eq!(read(strategy.as_ref()), expected, "{inputs:?}");
+                assert_eq!(strategy.validate_inputs(), Ok(()), "{inputs:?}");
+            }
+            let strategy = configured("Parabolic SAR", &forecast[1..]);
+            assert_eq!(read(strategy.as_ref()), expected, "{id} {value}");
+            assert_eq!(
+                strategy.validate_inputs(),
+                Err(
+                    "start, increment and max value must be from 0.001 to 1 for stops after a reversal"
+                ),
+                "{id} {value}"
+            );
+        }
+        let mut strategy = configured("Parabolic SAR", &[("orders", Choice(1))]);
+        for value in [-0.01, f64::NAN, f64::INFINITY] {
+            assert!(
+                strategy.set_input(id, Number(value)).is_err(),
+                "{id} {value}"
+            );
+        }
+    }
+    let above = [("initial_af", Number(0.05)), ("max_af", Number(0.03))];
+    let forecast = [above[0].clone(), above[1].clone(), ("orders", Choice(1))];
+    assert_eq!(
+        configured("Parabolic SAR", &forecast).validate_inputs(),
+        Ok(())
+    );
+    assert_eq!(
+        configured("Parabolic SAR", &above).validate_inputs(),
+        Err("start must not be above max value")
+    );
 }
 
 /// ATR(14) is 2 from bar 13: true ranges are all 2, so the distances are 6, 10 and 4.
