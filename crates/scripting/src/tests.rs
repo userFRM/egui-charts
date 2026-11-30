@@ -981,6 +981,12 @@ fn scripts_are_refused_at_their_line_and_column() {
             7,
             "the name is empty",
         ),
+        (
+            "alert(\"Any raise_alert call\", true);\nraise_alert(\"x\");\nplot(\"x\", 1.0);",
+            1,
+            7,
+            "names the condition of raise_alert",
+        ),
         // The `)` where the condition belongs.
         (
             "alert(\"x\");\nplot(\"x\", 1.0);",
@@ -1897,6 +1903,12 @@ fn run_errors_keep_the_bars_before_them() {
             20,
             "alert \"Up\" takes true or false; got series",
         ),
+        (
+            "plot(\"x\", if bar_index < 20 { close } else { raise_alert(close); close });",
+            46,
+            20,
+            "raise_alert takes a string; got series",
+        ),
         // A colour expression, which a string written in the call does not start.
         (
             "plot(\"x\", close, color = if bar_index < 20 { \"#FF0000\" } else { \"red\" });",
@@ -1955,6 +1967,13 @@ fn run_errors_keep_the_bars_before_them() {
             0,
             20,
             "label draws only when called as label(...) in a script that defines no function label",
+        ),
+        (
+            "plot(\"x\", close); if bar_index == 20 { \"x\".raise_alert(); }",
+            0,
+            20,
+            "raise_alert raises only when called as raise_alert(...) in a script that defines no \
+             function raise_alert",
         ),
         (
             "plot(\"x\", close); if bar_index == 20 { call(Fn(\"label\"), \"y\", bar_index, close, \"t\"); } \
@@ -2057,6 +2076,60 @@ fn alert_conditions_follow_the_last_call_on_each_bar() {
         assert!(study.alert_conditions().is_empty(), "{source}");
         assert_eq!(study.values().line(0), plot, "{source}");
     }
+}
+
+/// Item 2 of "Remaining items for alerts declared in scripts" on #3631: the calls of `raise_alert`
+/// raise one condition after the declared ones, which holds on the bars that call it and carries
+/// the texts of a bar's calls, built from its values, one per line. A forming bar carries those of
+/// its latest run, and a bar that fails carries none.
+#[test]
+fn raised_alerts_carry_the_messages_of_their_bar() {
+    let prices = [(100.0, 101.0), (101.0, 100.5), (100.5, 102.5)];
+    let script = compile(
+        "if close > open { raise_alert(\"Up to \" + close); }\n\
+         if bar_index == 2 { raise_alert(\"Before \" + close[1]); }\n\
+         alert(\"Up\", close > open, \"{{ticker}} rose to {{close}}\");\n\
+         plot(\"Close\", close);",
+    );
+    let messages = |study: &CustomIndicator, condition: usize| -> Vec<Option<String>> {
+        (0..3)
+            .map(|bar| study.alert_message(condition, bar).map(str::to_owned))
+            .collect()
+    };
+    let some = |text: &str| Some(text.to_owned());
+    let mut study = calculated(&script, &opens_closes(&prices));
+    assert_eq!(study.alert_conditions(), ["Up", "Any raise_alert call"]);
+    assert_eq!(
+        study.alert_condition_message(0).as_deref(),
+        Some("{{ticker}} rose to {{close}}")
+    );
+    assert_eq!(study.alert_condition_message(1), None);
+    // Closes 101 above 100, 100.5 below 101, and 102.5 above 100.5 after a close of 100.5.
+    assert_eq!(
+        messages(&study, 1),
+        [some("Up to 101.0"), None, some("Up to 102.5\nBefore 100.5")]
+    );
+    let raised: Vec<_> = (0..3).map(|bar| study.alert_condition(1, bar)).collect();
+    assert_eq!(raised, [Some(true), None, Some(true)]);
+    assert_eq!(messages(&study, 0), [None, None, None]);
+    assert_eq!(study.alert_message(2, 0), None);
+    assert_eq!(study.alert_message(1, 3), None);
+    // The forming bar turns down.
+    let bars = opens_closes(&[(100.0, 101.0), (101.0, 100.5), (100.5, 100.0)]);
+    study.update(&bars, 2);
+    settle(&mut study, &bars);
+    assert_eq!(
+        messages(&study, 1),
+        [some("Up to 101.0"), None, some("Before 100.5")]
+    );
+    let failing = compile(
+        "raise_alert(\"Bar \" + bar_index);\n\
+         if bar_index == 1 { throw \"stop\"; }\n\
+         plot(\"x\", close);",
+    );
+    let study = calculated(&failing, &opens_closes(&prices));
+    assert_eq!(study.alert_conditions(), ["Any raise_alert call"]);
+    assert_eq!(messages(&study, 0), [some("Bar 0.0"), None, None]);
 }
 
 /// Item 1 of "Remaining items for alerts declared in scripts" on #3631: a call gives its
@@ -3310,6 +3383,8 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
         "alert(\"Up close\", close > open)",
         "alert(\"Rising\", close > open, \"Up close\")",
     );
+    // Study-only raised messages must not add strategy alerts beside the declared conditions.
+    let raised = format!("{messaged}\nraise_alert(\"Close \" + close);");
     let failing = "alert(\"Up close\", close > open);\n\
                    if bar_index == 2 { entry(\"Long\", \"up\"); }";
     let dip = "if bar_index == 2 && position() == 0.0 {\n\
@@ -3354,6 +3429,7 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     for (source, every_update, after_fills, expected, filled, failure) in [
         (holding, false, false, closed_only, long(103.0), None),
         (waiting, true, false, each_update, vec![], None),
+        (raised.as_str(), true, false, each_update, vec![], None),
         (messaged.as_str(), true, false, each_update, vec![], None),
         (failing, false, false, errored, vec![], wrong_side),
         (dip, true, true, after_fill, long(101.75), None),
