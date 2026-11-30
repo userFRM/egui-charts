@@ -14,7 +14,7 @@ use egui_charts::ui::study_editor::{
     Completion, Diagnostic, Severity, StudyEditor, StudyEditorAction,
 };
 use egui_charts::widget::SeriesId;
-use egui_charts_scripting::{Profile, Reference, Script, TokenClass};
+use egui_charts_scripting::{Profile, Reference, Script, TokenClass, line_range};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -551,14 +551,16 @@ impl DemoApp {
             && let Some(profile) = script.profile()
             && editor.noted.as_ref() != Some(&profile)
         {
+            let source = editor.editor.text();
             let lines = profile.lines().iter();
             let notes = lines
-                .map(|&(line, calls, time)| {
+                .filter_map(|&(line, calls, time)| {
+                    let start = line_range(source, line)?.start;
                     let ms = time.as_secs_f64() * 1e3;
-                    (line, format!("{calls} calls, {ms:.1} ms"))
+                    Some((start, format!("{calls} calls, {ms:.1} ms")))
                 })
                 .collect();
-            editor.editor.set_line_notes(notes);
+            editor.editor.set_source_notes(notes);
             editor.noted = Some(profile);
         }
     }
@@ -1420,15 +1422,111 @@ mod tests {
 
         // Profiled, each line shows the calls and time of its runtime operations.
         click(&mut app, &ctx, "Profile lines");
-        let average = "let a = sma(close, 5);\nplot(\"x\", a);";
-        app.sample_study.editor.open_document("Profiled", average);
-        click(&mut app, &ctx, "Apply");
-        calculated(&mut app, &ctx);
-        let notes = render(&mut app, &ctx, Vec::new())
-            .into_iter()
-            .filter(|(text, _)| text.starts_with("40 calls, "))
-            .count();
-        assert_eq!(notes, 2);
+        let editor_ctx = egui::Context::default();
+        let boundary = "let a = sma(close, 5); // ccccccccccccc\rplot(\"x\", a);";
+        let line_feed_wrapped = format!(
+            "let a = sma(close, 5); // {}\nplot(\"x\", a);",
+            "c ".repeat(50)
+        );
+        let wrapped = format!(
+            "let a = sma(close, 5); // {}\rplot(\"x\", a);",
+            "c".repeat(400)
+        );
+        let mut failures = Vec::new();
+        for (case, average) in [
+            "let a = sma(close, 5);\nplot(\"x\", a);",
+            line_feed_wrapped.as_str(),
+            "input n = length(\"N\", 1, 1, 9 // c\r);\nlet a = sma(close, 5);\nplot(\"x\", a);",
+            "let a = sma(close, 5); // c\rplot(\"x\", a);",
+            boundary,
+            wrapped.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = format!("Profiled {case}");
+            app.sample_study.editor.open_document(&title, average);
+            click(&mut app, &ctx, "Apply");
+            calculated(&mut app, &ctx);
+            assert_eq!(app.sample_study.applied.as_ref().unwrap().name(), title);
+            let mut output = editor_ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.sample_study.editor.show(ui);
+                },
+            );
+            output.textures_delta.clear();
+            let shapes: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text, shape.clip_rect)),
+                    _ => None,
+                })
+                .collect();
+            let notes: Vec<_> = shapes
+                .iter()
+                .filter(|(text, _)| text.galley.text().starts_with("40 calls, "))
+                .collect();
+            assert_eq!(notes.len(), 2, "{average:?}");
+            let (source, _) = shapes
+                .iter()
+                .find(|(text, _)| text.galley.text() == average)
+                .expect("the profiled source is drawn");
+            if average == wrapped {
+                assert!(source.galley.rows.len() > 1);
+            }
+            if average == boundary {
+                assert!(
+                    source
+                        .galley
+                        .rows
+                        .iter()
+                        .any(|row| row.text().starts_with("plot("))
+                );
+            }
+            for ((note, clip), call) in notes.iter().zip(["let a = sma", "plot"]) {
+                let byte = average.find(call).unwrap();
+                let character = average[..byte].chars().count();
+                let mut start = 0;
+                let row = source
+                    .galley
+                    .rows
+                    .iter()
+                    .find(|row| {
+                        let contains = (start..start + row.glyphs.len()).contains(&character);
+                        start += row.glyphs.len() + usize::from(row.ends_with_newline);
+                        contains
+                    })
+                    .expect("the statement's first glyph is on a displayed row")
+                    .rect()
+                    .translate(source.pos.to_vec2());
+                if !row.y_range().contains(note.pos.y) {
+                    failures.push(format!(
+                        "wrong row for {call}: {average:?}, row {row:?}, note {:?}",
+                        note.pos
+                    ));
+                }
+                assert!(note.pos.x > row.right(), "{call}: {average:?}");
+                let rect = egui::Rect::from_min_size(note.pos, note.galley.size());
+                if !clip.contains_rect(rect) {
+                    failures.push(format!(
+                        "clipped note for {call}: {average:?}, note {rect:?}, clip {clip:?}"
+                    ));
+                }
+            }
+            if notes[0].0.pos.y == notes[1].0.pos.y {
+                assert!(notes[0].0.pos.x + notes[0].0.galley.size().x < notes[1].0.pos.x);
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -1563,6 +1661,61 @@ if bar_index == 6 {
             .collect();
         for key in ["Metric: open_interest", "Open interest"] {
             assert!(keys.iter().any(|kept| kept == key), "{key} not in {keys:?}");
+        }
+    }
+
+    #[test]
+    fn reference_completion_inserts_names() {
+        for theme in [
+            egui_charts::theme::Theme::dark(),
+            egui_charts::theme::Theme::light(),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = editor_app(&ctx);
+            app.theme = theme;
+            app.chart.set_theme(&ctx, &app.theme);
+            // Keep the initial document's click point inside the editor's viewport.
+            app.sample_study
+                .editor
+                .open_document("Completion", LOOKBACK);
+            render(&mut app, &ctx, Vec::new());
+            for (prefix, label, detail, completed) in [
+                ("le", "let", "let: Declare a local variable.", "let"),
+                (
+                    "let zz_local = close; plot(\"x\", zz_lo",
+                    "zz_local",
+                    "let zz_local: Local variable declared before the cursor.",
+                    "let zz_local = close; plot(\"x\", zz_local",
+                ),
+                (
+                    "plot(\"x\", close, co",
+                    "color",
+                    "color = COLOR:",
+                    "plot(\"x\", close, color",
+                ),
+            ] {
+                let old = app.sample_study.editor.text().to_owned();
+                edit(&mut app, &ctx, &old, prefix);
+                assert_eq!(app.sample_study.editor.text(), prefix);
+                let drawn = render(&mut app, &ctx, Vec::new());
+                assert!(drawn.iter().any(|(text, _)| text == label), "{prefix}");
+                assert!(
+                    drawn.iter().any(|(text, _)| text.starts_with(detail)),
+                    "{prefix}: {drawn:?}"
+                );
+                render(
+                    &mut app,
+                    &ctx,
+                    vec![Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+                assert_eq!(app.sample_study.editor.text(), completed);
+            }
         }
     }
 
