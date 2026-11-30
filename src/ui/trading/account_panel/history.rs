@@ -187,13 +187,14 @@ impl AccountPanel {
                 let mut older = unlisted(page, &fills.executions, fills.paged, |fill| {
                     fill.id.as_deref()
                 });
-                // Anonymous fills keep arrival order on a price tie, including within the
-                // page. Identified page fills cannot displace an equally recent live fill.
-                let anonymous = older.iter().filter(|fill| fill.id.is_none());
-                let identified = older.iter().rev().filter(|fill| fill.id.is_some());
-                for fill in anonymous.chain(identified) {
+                // Pages are oldest first. The last row for each symbol sets its page price;
+                // an ID only affects how that price ties with one we already held.
+                let mut priced = HashSet::new();
+                for fill in older.iter().rev() {
                     *fills.filled.entry(fill.order.clone()).or_default() += fill.quantity;
-                    if let Some(symbol) = super::fill_symbol(&fills.orders, fill) {
+                    if let Some(symbol) = super::fill_symbol(&fills.orders, fill)
+                        && priced.insert(symbol)
+                    {
                         super::remember(&mut fills.latest, symbol, fill, fill.id.is_none());
                     }
                 }
@@ -418,6 +419,34 @@ mod tests {
         panel.page(kind, vec![fill(42.0), fill(41.0)], None);
         assert_eq!(panel.fills.price("SYM"), Some(41.0));
         assert_eq!(panel.fills.filled_quantity(&OrderId::new("order")), 3.0);
+    }
+
+    #[test]
+    fn mixed_page_fills_keep_broker_order_on_a_price_tie() {
+        let order = OrderId::new("order");
+        let fill = |price| {
+            let mut fill = Execution::new(order.clone(), at(0), OrderSide::Buy, price, 1.0);
+            fill.symbol = Some("SYM".into());
+            fill
+        };
+        for (identified_last, before, after) in [(true, 42.0, 43.0), (false, 41.0, 41.0)] {
+            let mut panel = AccountPanel::default();
+            let mut page = vec![
+                AccountEvent::Execution(fill(41.0)),
+                AccountEvent::Execution(fill(42.0).with_id("b")),
+            ];
+            if !identified_last {
+                page.reverse();
+            }
+            let kind = HistoryKind::Executions;
+            panel.ask(kind, 1).unwrap();
+            panel.page(kind, page, None);
+            assert_eq!(panel.fills.price("SYM"), Some(before));
+
+            panel.record(&AccountEvent::Execution(fill(43.0).with_id("b")));
+            assert_eq!(panel.fills.price("SYM"), Some(after));
+            assert_eq!(panel.fills.filled_quantity(&order), 2.0);
+        }
     }
 
     #[test]
