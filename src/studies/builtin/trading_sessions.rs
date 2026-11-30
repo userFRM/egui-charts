@@ -188,7 +188,7 @@ impl TradingSessions {
 
     /// Replaces session `slot` (0, 1 or 2; others are ignored) with `name`, open from `start`
     /// to `end` in `zone`. Seconds are dropped, and the name is kept on one line, without control
-    /// characters or surrounding spaces, as the study inputs hold it.
+    /// characters or surrounding spaces.
     pub fn with_session(
         mut self,
         slot: usize,
