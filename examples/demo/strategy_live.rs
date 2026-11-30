@@ -1344,6 +1344,10 @@ mod tests {
             true,
         );
         app.switch_timeframe(Timeframe::Min1);
+        // The runs start in the regular session, the one the chart shows this symbol in after
+        // another symbol, and the one a reopened demo restores.
+        app.timeframe_toolbar.set_session(SessionType::RTH);
+        app.apply_session();
         app.chart.set_feed_paused(false);
         draw_chart(&mut app, &ctx);
         app.run_sample_backtest();
@@ -1457,18 +1461,24 @@ mod tests {
             reopened.live.advance(reopened.live.now());
             show_chart(&mut reopened, &ctx);
             let first = &reopened.live_strategies[0];
+            let view = reopened.chart.symbol() == first.run.symbol
+                && reopened.chart.timeframe() == Some(first.run.timeframe)
+                && reopened.timeframe_toolbar.state.session_type == first.session;
             let end = reopened
                 .chart
                 .bars(SeriesId::MAIN)
                 .last()
                 .map(|bar| bar.time);
-            lagged |= end > first.run.settings.start_time && end < first.computed_to;
+            lagged |= view && end > first.run.settings.start_time && end < first.computed_to;
             reopened.update_live_strategy();
             if !reopened.live.loading() {
                 break;
             }
         }
-        assert!(lagged, "the chart loads inside the first run's history");
+        assert!(
+            lagged,
+            "the chart shows the first run's view and loads inside its history"
+        );
         draw_chart(&mut reopened, &ctx);
         reopened.update_live_strategy();
         reopened.alerts.poll(&ctx, &mut reopened.toasts);
