@@ -12872,6 +12872,104 @@ mod tests {
         }
     }
 
+    /// Adding Seasonality through the browser paints historical averages above its heatmap pane.
+    #[test]
+    fn indicator_browser_adds_historical_seasonality_boxes() {
+        use chrono::TimeZone;
+        use eframe::App;
+
+        let ctx = egui::Context::default();
+        let start = "2026-11-18T15:30:00Z".parse().unwrap();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            start,
+            true,
+        );
+        app.live.set_paused(true);
+        settle(&mut app, &ctx);
+        *app.chart = Chart::new(BarData::new());
+        app.chart.set_timeframe(Timeframe::Day1);
+        let bars = [
+            (2022, 12, 28, 100.0),
+            (2023, 1, 28, 101.0),
+            (2023, 2, 28, 111.1),
+            (2023, 12, 28, 200.0),
+            (2024, 1, 1, 201.0),
+            (2024, 1, 28, 202.0),
+            (2024, 2, 1, 210.0),
+            (2024, 2, 28, 220.0),
+            (2024, 3, 1, 220.0),
+        ]
+        .into_iter()
+        .map(|(y, m, d, c)| {
+            Bar::new(
+                chrono::Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap(),
+                c,
+                c,
+                c,
+                c,
+                1.0,
+            )
+        })
+        .collect::<Vec<_>>();
+        app.chart.set_data(SeriesId::MAIN, bars.clone());
+        app.chart.fit_content();
+        let size = egui::vec2(1440.0, 900.0);
+        app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+        for _ in 0..3 {
+            ui_frame(&ctx, size, vec![], |ui| {
+                app.ui(ui, &mut eframe::Frame::_new_kittest())
+            });
+        }
+        let texts = ui_frame(
+            &ctx,
+            size,
+            vec![egui::Event::Text("Seasonality".into())],
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let row = texts
+            .iter()
+            .find(|(text, _)| text == "Seasonality")
+            .unwrap()
+            .1;
+        ui_click(&ctx, size, row.center(), |ui| {
+            app.ui(ui, &mut eframe::Frame::_new_kittest())
+        });
+        app.indicator_dialog.close();
+        app.chart.price_scale_mut().set_range(190.0, 230.0);
+        for _ in 0..18 {
+            ui_frame(&ctx, size, vec![], |ui| {
+                app.ui(ui, &mut eframe::Frame::_new_kittest())
+            });
+        }
+        let texts = ui_frame(&ctx, size, vec![], |ui| {
+            app.ui(ui, &mut eframe::Frame::_new_kittest())
+        });
+        let (id, study) = app
+            .chart
+            .indicators()
+            .find(|(_, study)| study.name() == "Seasonality")
+            .unwrap();
+        assert_eq!(app.chart.panes().len(), 2);
+        assert_ne!(
+            app.chart.series_pane(id),
+            Some(egui_charts::widget::PaneId::MAIN)
+        );
+        assert!(study.plots_on_price());
+        assert_eq!(app.chart.bars(SeriesId::MAIN), bars);
+        let map = app.chart.get_chart_mapping();
+        let box_rect = egui::Rect::from_two_pos(
+            egui::pos2(map.index_to_x(6.0), map.price_to_y(202.0)),
+            egui::pos2(map.index_to_x(8.0), map.price_to_y(222.2)),
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, rect)| text == "+10.00%" && box_rect.contains_rect(*rect)),
+            "the historical average must be inside its price box"
+        );
+    }
+
     /// Browser additions expose and apply automatic Fibonacci defaults and swing choices.
     #[test]
     fn automatic_fibonacci_settings_reach_the_demo() {
@@ -13379,6 +13477,199 @@ mod tests {
                         assert!((point.price - price).abs() < 1e-9);
                     }
                 }
+            }
+        }
+    }
+
+    /// Study settings recolour a Technical Ratings added from the browser: strong buy, neutral and
+    /// strong sell its table and columns, buy and sell its table alone. Cancel drops what it
+    /// previewed. A Style-tab colour draws solid columns until the declared one returns them to
+    /// the rating colours. A study that keeps its original column colours lists them until they
+    /// are turned off.
+    #[test]
+    fn technical_ratings_colours_reach_the_demo() {
+        use eframe::App;
+        use egui::{Color32, Role};
+        use egui_charts::studies::InputValue;
+
+        type Demo<'a> = Harness<'a, Box<DemoApp>>;
+        // The colour well of an input, or of a plot in the Style tab.
+        fn well<'h>(h: &'h Demo<'_>, name: &'h str) -> egui_kittest::Node<'h> {
+            let Some(plot) = h.query_by_role_and_label(Role::CheckBox, name) else {
+                return h.get_by_role_and_label(Role::ColorWell, name);
+            };
+            let row = plot.rect().y_range();
+            h.get_all_by_role(Role::ColorWell)
+                .find(|well| row.contains(well.rect().center().y))
+                .expect("the plot's colour")
+        }
+        let open = |h: &mut Demo<'_>, tab: &str| {
+            let legend = h.get_by_label("Study controls").rect();
+            h.hover_at(egui::pos2(legend.left() + 8.0, legend.center().y));
+            h.run_steps(3);
+            h.get_by_label("Study settings").click();
+            h.run_steps(3);
+            h.get_by_label(tab).click();
+            h.run_steps(2);
+        };
+        let pick = |h: &mut Demo<'_>, name: &str, color: Color32| {
+            well(h, name).scroll_to_me();
+            h.run_steps(3);
+            well(h, name).click();
+            h.run_steps(3);
+            for (channel, value) in ["R", "G", "B"].into_iter().zip(color.to_array()) {
+                h.get_by_label(channel).set_value_accesskit(value.into());
+                h.run_steps(2);
+            }
+            h.get_by_role_and_label(Role::Label, "Technical Ratings settings")
+                .click();
+            h.run_steps(2);
+        };
+        let close = |h: &mut Demo<'_>, button: &str| {
+            h.get_by_label(button).click();
+            h.run_steps(3);
+            assert!(!h.state().indicator_settings.is_open());
+        };
+        // The colours of the rating cells and of the latest summary column.
+        let drawn = |h: &Demo<'_>| {
+            let mut studies = h.state().chart.indicators();
+            let (_, study) = studies
+                .find(|(_, study)| study.name() == "Technical Ratings")
+                .expect("the browser selection adds Technical Ratings to the chart");
+            let cells = study.table().unwrap().cell_colors[0][1..].to_vec();
+            (cells, study.plot_color(2, 259).unwrap())
+        };
+        // 60 flat bars, 199 unit steps and one of three. Rising, the averages and the summary rate
+        // strong buy and the oscillators buy; falling, strong sell and sell; flat, all neutral.
+        let start: chrono::DateTime<chrono::Utc> = "2026-11-18T15:30:00Z".parse().unwrap();
+        let bars = |direction: i32| {
+            (0..260)
+                .map(|i| {
+                    let step = match i {
+                        ..60 => 0,
+                        259 => 202,
+                        _ => i - 59,
+                    };
+                    let close = f64::from(400 + direction * step);
+                    let time = start + chrono::TimeDelta::minutes(i.into());
+                    Bar::new(time, close, close + 0.25, close - 0.25, close, 1.0)
+                })
+                .collect::<Vec<_>>()
+        };
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+            for theme in [Theme::light(), Theme::dark()] {
+                let ctx = egui::Context::default();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    start,
+                    true,
+                );
+                app.live.set_paused(true);
+                settle(&mut app, &ctx);
+                app.theme_choice = Some(if theme.dark { "dark" } else { "light" }.into());
+                app.theme = theme.clone();
+                app.open_panel = None;
+                *app.chart = Chart::new(BarData::new());
+                app.chart.set_theme(&ctx, &theme);
+                let mut h = Harness::builder()
+                    .with_size(size)
+                    .allow_missing_glyphs()
+                    .with_context_setup(egui_extras::install_image_loaders)
+                    .build_ui_state(
+                        |ui, app: &mut Box<DemoApp>| {
+                            app.ui(ui, &mut eframe::Frame::_new_kittest());
+                        },
+                        app,
+                    );
+                h.run_steps(5);
+                h.get_by_label("Indicators").click();
+                h.run_steps(5);
+                h.get_by_role(Role::TextInput)
+                    .type_text("Technical Ratings");
+                h.run_steps(5);
+                h.get_by_label("Technical Ratings").click();
+                h.run_steps(5);
+                h.state_mut().indicator_dialog.close();
+                // Strong buy, buy, neutral, strong sell and sell, as declared until edited.
+                let mut colors = [
+                    Color32::from_rgb(41, 98, 255),
+                    Color32::from_rgb(91, 156, 246),
+                    Color32::from_rgb(168, 173, 188),
+                    Color32::from_rgb(244, 67, 54),
+                    Color32::from_rgb(239, 154, 154),
+                ];
+                let shaded = Color32::from_rgba_premultiplied;
+                for (at, (name, direction, color)) in [
+                    ("Strong buy colour", 1, Color32::GREEN),
+                    ("Buy colour", 1, Color32::YELLOW),
+                    ("Neutral colour", 0, Color32::BLUE),
+                    ("Strong sell colour", -1, Color32::RED),
+                    ("Sell colour", -1, Color32::MAGENTA),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    h.state_mut()
+                        .chart
+                        .set_data(SeriesId::MAIN, bars(direction));
+                    h.run_steps(2);
+                    open(&mut h, "Inputs");
+                    pick(&mut h, name, color);
+                    close(&mut h, "Apply");
+                    colors[at] = color;
+                    let [strong_buy, buy, neutral, strong_sell, sell] = colors;
+                    let expected = match direction {
+                        1 => ([strong_buy, buy, strong_buy], shaded(0, 153, 0, 153)),
+                        0 => ([neutral; 3], shaded(0, 0, 128, 128)),
+                        _ => ([strong_sell, sell, strong_sell], shaded(153, 0, 0, 153)),
+                    };
+                    assert_eq!(drawn(&h), (expected.0.to_vec(), expected.1), "{name}");
+                }
+                let applied = drawn(&h);
+                let orange = Color32::from_rgb(230, 81, 0);
+                open(&mut h, "Inputs");
+                pick(&mut h, "Strong sell colour", Color32::WHITE);
+                let cells = vec![Color32::WHITE, Color32::MAGENTA, Color32::WHITE];
+                assert_eq!(drawn(&h), (cells.clone(), shaded(153, 153, 153, 153)));
+                h.get_by_label("Style").click();
+                h.run_steps(2);
+                pick(&mut h, "Summary", orange);
+                assert_eq!(drawn(&h), (cells, orange));
+                close(&mut h, "Cancel");
+                assert_eq!(drawn(&h), applied);
+                let declared = Color32::from_rgb(168, 173, 188);
+                for (color, column) in [(orange, orange), (declared, applied.1)] {
+                    open(&mut h, "Style");
+                    pick(&mut h, "Summary", color);
+                    close(&mut h, "Apply");
+                    assert_eq!(drawn(&h), (applied.0.clone(), column));
+                }
+                // As a save from before the rating colours shaded the columns restores it.
+                let chart = &mut h.state_mut().chart;
+                let (id, _) = chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == "Technical Ratings")
+                    .unwrap();
+                chart
+                    .indicator_mut(id)
+                    .unwrap()
+                    .set_input("original_columns", InputValue::Toggle(true))
+                    .unwrap();
+                h.run_steps(2);
+                assert_eq!(drawn(&h), (applied.0.clone(), shaded(146, 40, 32, 153)));
+                let original = "Original column colours";
+                open(&mut h, "Inputs");
+                h.get_by_role_and_label(Role::CheckBox, original)
+                    .click_accesskit();
+                h.run_steps(2);
+                close(&mut h, "Apply");
+                assert_eq!(drawn(&h), applied);
+                open(&mut h, "Inputs");
+                assert!(
+                    h.query_by_role_and_label(Role::CheckBox, original)
+                        .is_none()
+                );
+                close(&mut h, "Cancel");
             }
         }
     }
