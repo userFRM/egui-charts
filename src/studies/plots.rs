@@ -203,6 +203,9 @@ pub(crate) fn drawing_style(
     plot.map(|plot| study.plot_style(plot))
 }
 
+/// Anchor and level prices of drawings reaching the visible `bars`, for all study scales: anchors
+/// where the drawing's anchors and its own extensions reach, Fibonacci levels where their lines
+/// and bands are drawn (see `Drawing::fib_level_x_range`).
 #[cfg(feature = "drawings")]
 pub(crate) fn drawing_prices(
     study: &dyn super::Indicator,
@@ -219,14 +222,13 @@ pub(crate) fn drawing_prices(
             {
                 return None;
             }
-            let levels = drawing.fib_levels();
-            let extent = if levels.is_some() {
-                &drawing.chart_points[..2]
-            } else {
-                &drawing.chart_points
+            let reaches = |extent: &[crate::drawings::ChartPoint], left: bool, right: bool| {
+                let first = extent.iter().map(|p| p.bar_idx).reduce(f32::min);
+                let last = extent.iter().map(|p| p.bar_idx).reduce(f32::max);
+                first.zip(last).is_some_and(|(first, last)| {
+                    (left || first < bars.end as f32) && (right || last >= bars.start as f32)
+                })
             };
-            let first = extent.iter().map(|p| p.bar_idx).reduce(f32::min)?;
-            let last = extent.iter().map(|p| p.bar_idx).reduce(f32::max)?;
             let (mut extend_left, mut extend_right) = (drawing.extend_left, drawing.extend_right);
             if drawing.extends_past_anchors()
                 && let [a, b, ..] = drawing.chart_points.as_slice()
@@ -238,22 +240,26 @@ pub(crate) fn drawing_prices(
                     (extend_left, extend_right) = (false, false);
                 }
             }
-            let left = extend_left
-                || levels
-                    .as_ref()
-                    .is_some_and(|(c, _)| c.extend_left || c.show_background);
-            let right = extend_right
-                || drawing.tool_type == crate::drawings::DrawingToolType::Pitchfork
-                || levels
-                    .as_ref()
-                    .is_some_and(|(c, _)| c.extend_right || c.show_background);
-            if (!left && first >= bars.end as f32) || (!right && last < bars.start as f32) {
+            let anchors = reaches(
+                &drawing.chart_points,
+                extend_left,
+                extend_right || drawing.tool_type == crate::drawings::DrawingToolType::Pitchfork,
+            );
+            let levels = drawing.fib_levels().filter(|(config, _)| {
+                reaches(
+                    drawing.fib_level_anchors(&drawing.chart_points),
+                    config.extend_left,
+                    config.extend_right,
+                )
+            });
+            if !anchors && levels.is_none() {
                 return None;
             }
             Some(
                 drawing
                     .chart_points
                     .iter()
+                    .filter(move |_| anchors)
                     .map(|p| p.price)
                     .chain(levels.into_iter().flat_map(|(_, prices)| prices)),
             )

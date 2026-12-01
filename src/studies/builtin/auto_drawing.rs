@@ -1696,22 +1696,116 @@ mod tests {
                 .is_none()
         );
 
-        // Without bands or extensions, only A..B is painted; C is the projection price.
-        let mut extension = AutoDrawing::new(AutoDrawingKind::FibonacciExtension, 5.0, 3)
-            .with_fibonacci_config(FibonacciConfig {
-                show_background: false,
-                extend_right: false,
-                ..FibonacciConfig::extension_default()
-            });
-        extension.calculate(&bars());
-        for (visible, reaches) in [(0..3, true), (3..5, true), (5..6, false), (6..9, false)] {
-            assert_eq!(
-                crate::studies::plots::drawing_prices(&extension, visible.clone())
-                    .next()
-                    .is_some(),
-                reaches,
-                "{visible:?}"
-            );
+        // Levels fit where they are drawn, between B and C or on to an extended side, whatever
+        // the Background; the anchors fit where the A to B to C trend runs.
+        let data: Vec<_> = (0..80)
+            .map(|i| {
+                let p = 100.0 + (i % 20).min(20 - i % 20) as f64;
+                let time = chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap();
+                Bar::new(time, p, p + 0.5, p - 0.5, p, 1.0)
+            })
+            .collect();
+        let color = [0, 0, 0, 255];
+        // Levels at 110.5 + (99.5 - 110.5) * r: 0.5 for r = 10, 220.5 for r = -10.
+        let (low, high) = (0.5, 220.5);
+        let none = FibonacciConfig {
+            levels: vec![
+                FibonacciLevel::new(10.0, "10", color),
+                FibonacciLevel::new(-10.0, "-10", color),
+            ],
+            show_background: false,
+            extend_left: false,
+            extend_right: false,
+            ..FibonacciConfig::extension_default()
+        };
+        // Views before C's leg, inside it and after it: chart logical range, independent base
+        // bar, and whether the levels fit there.
+        let views = [
+            ("before", 51.0, 59.0, 57),
+            ("inside", 63.0, 67.0, 67),
+            ("after", 72.0, 79.0, 82),
+        ];
+        let configs = [
+            ("none", none.clone(), [false, true, false]),
+            (
+                "extend left",
+                FibonacciConfig {
+                    extend_left: true,
+                    ..none.clone()
+                },
+                [true, true, false],
+            ),
+            (
+                "extend right",
+                FibonacciConfig {
+                    extend_right: true,
+                    ..none.clone()
+                },
+                [false, true, true],
+            ),
+            (
+                "background",
+                FibonacciConfig {
+                    show_background: true,
+                    ..none.clone()
+                },
+                [false, true, false],
+            ),
+        ];
+        for (name, config, fits) in configs {
+            let mut extension = AutoDrawing::catalogue(AutoDrawingKind::FibonacciExtension)
+                .with_fibonacci_config(config);
+            extension.calculate(&data);
+            let anchors: Vec<_> = extension.drawings[0]
+                .chart_points
+                .iter()
+                .map(|p| (p.bar_idx, p.price))
+                .collect();
+            assert_eq!(anchors, [(50.0, 110.5), (60.0, 99.5), (70.0, 110.5)]);
+            for ((view, left, right, base), fits) in views.into_iter().zip(fits) {
+                for scale in ["main", "pane", "independent"] {
+                    let (bottom, top) = if scale == "independent" {
+                        let mut study = ConfiguredStudy::new(Box::new(extension.clone()));
+                        study.set_scale(crate::studies::StudyScale::Independent);
+                        let view = ChartMapping::new(rect, 40.0, 0, base, 0.0, price);
+                        let mapped = crate::chart::rendering::study_mapping(&study, &view);
+                        let (transform, range) = (mapped.price.transform(), mapped.price.range());
+                        (transform.to_price(range.min), transform.to_price(range.max))
+                    } else {
+                        let mut chart =
+                            crate::Chart::new(crate::model::BarData::from_bars(data.clone()));
+                        let id = chart.add_indicator(Box::new(extension.clone()));
+                        if scale == "pane" {
+                            let pane = chart.add_pane();
+                            assert!(chart.move_series_to_pane(id, pane));
+                        }
+                        // A pane also fits the bar whose edge is on its border: before ends at 58.
+                        let right = right - f32::from(scale == "pane" && view == "before");
+                        let ctx = egui::Context::default();
+                        for _ in 0..2 {
+                            chart.set_visible_logical_range(crate::model::LogicalRange::new(
+                                left, right,
+                            ));
+                            crate::widget::test_frames::frame(&ctx, &mut chart, 0.0, Vec::new());
+                        }
+                        let axis =
+                            crate::widget::PaneScale::Named(crate::model::SeriesScale::Right);
+                        let scale = chart
+                            .pane_scale(chart.series_pane(id).unwrap(), axis)
+                            .unwrap();
+                        let (transform, range) = (scale.transform(), scale.range());
+                        (transform.to_price(range.min), transform.to_price(range.max))
+                    };
+                    let row = format!("{scale} {name} {view}: {bottom}..{top}");
+                    assert_eq!(top >= high, fits, "{row}");
+                    if fits {
+                        assert!(bottom <= low, "{row}");
+                    }
+                    if view == "before" && scale != "main" {
+                        assert!(bottom <= 99.5 && top >= 110.5, "{row}");
+                    }
+                }
+            }
         }
     }
 
