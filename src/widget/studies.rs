@@ -730,8 +730,9 @@ fn derived_caption(study: &dyn Indicator) -> String {
         // source goes below.
         .filter(|input| {
             input.is_shown(&inputs)
-                // Leave the default Time aggregation out to keep earlier captions.
-                && (input.id != "aggregation" || input.value != input.default)
+                // Leave the default Time aggregation and fork type out to keep earlier captions.
+                && (!matches!(input.id.as_str(), "aggregation" | "fork_type")
+                    || input.value != input.default)
                 && !input.style
                 && !matches!(
                     input.id.as_str(),
@@ -2263,6 +2264,8 @@ mod tests {
             ("Kicking - Bearish", ""),
             // Its legend names its moving average instead.
             ("Volume", ""),
+            #[cfg(feature = "drawings")]
+            ("Auto Pitchfork", "ATR multiple 3 10 5 10 85"),
         ] {
             assert_eq!(caption(name), expected, "{name}");
         }
@@ -2296,5 +2299,18 @@ mod tests {
             .set_input("aggregation", InputValue::Choice(1))
             .unwrap();
         assert_eq!(chart.indicator_inputs(cvd), Some("Session Ticks"));
+        #[cfg(feature = "drawings")]
+        {
+            let fork = chart.add_indicator(factory.create("Auto Pitchfork").unwrap());
+            chart
+                .indicator_mut(fork)
+                .unwrap()
+                .set_input("fork_type", InputValue::Choice(3))
+                .unwrap();
+            assert_eq!(
+                chart.indicator_inputs(fork),
+                Some("ATR multiple 3 10 5 10 Inside 85")
+            );
+        }
     }
 }

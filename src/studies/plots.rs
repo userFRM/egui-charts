@@ -243,7 +243,13 @@ pub(crate) fn drawing_prices(
                     .as_ref()
                     .is_some_and(|(c, _)| c.extend_left || c.show_background);
             let right = extend_right
-                || drawing.tool_type == crate::drawings::DrawingToolType::Pitchfork
+                || matches!(
+                    drawing.tool_type,
+                    crate::drawings::DrawingToolType::Pitchfork
+                        | crate::drawings::DrawingToolType::SchiffPitchfork
+                        | crate::drawings::DrawingToolType::ModifiedSchiffPitchfork
+                        | crate::drawings::DrawingToolType::InsidePitchfork
+                )
                 || levels
                     .as_ref()
                     .is_some_and(|(c, _)| c.extend_right || c.show_background);
