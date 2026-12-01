@@ -1326,6 +1326,77 @@ mod tests {
         }
     }
 
+    /// A key that a chart shortcut took anchors no drawing at the pointer, also when a held key
+    /// repeats within the pass and when the host dispatches the shortcuts or adds the press itself
+    /// before it shows the chart. A key that no shortcut takes is a click.
+    #[test]
+    fn keys_taken_by_shortcuts_do_not_click_the_chart() {
+        enum Host {
+            Shows,
+            DispatchesFirst,
+            AddsPresses,
+        }
+        use Host::{AddsPresses, DispatchesFirst, Shows};
+        let (plain, alt) = (Modifiers::NONE, Modifiers::ALT);
+        for (name, key, modifiers, presses, host, taken) in [
+            ("Enter", Key::Enter, plain, 1, Shows, true),
+            ("Space", Key::Space, plain, 1, Shows, true),
+            ("held Space", Key::Space, plain, 2, Shows, true),
+            ("held Alt+Enter", Key::Enter, alt, 2, Shows, true),
+            ("dispatched", Key::Space, plain, 2, DispatchesFirst, true),
+            ("added", Key::Space, plain, 1, AddsPresses, true),
+            ("unbound", Key::Space, plain, 1, Shows, false),
+        ] {
+            let ctx = Context::default();
+            let mut chart = chart(&[10.0], &[20.0]);
+            if !taken {
+                let bindings = &mut chart.shortcuts_mut().bindings;
+                bindings.retain(|(shortcut, _)| shortcut.logical_key != key);
+            }
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let map = chart.get_chart_mapping();
+            let pos = egui::pos2(map.idx_to_x(50), map.price_to_y(14.0));
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: plain,
+            };
+            // The click gives the chart the keyboard focus, and the pointer stays on the plot.
+            frame(&ctx, &mut chart, 1.0, vec![Event::PointerMoved(pos)]);
+            frame(&ctx, &mut chart, 1.1, vec![button(true)]);
+            frame(&ctx, &mut chart, 1.2, vec![button(false)]);
+            chart
+                .drawings_mut()
+                .set_active_tool(Some(DrawingToolType::TrendLine));
+            let press = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let (events, added) = match host {
+                AddsPresses => (vec![], vec![press; presses]),
+                _ => (vec![press; presses], vec![]),
+            };
+            let input = egui::RawInput {
+                time: Some(2.0),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.input_mut(|input| input.events.extend(added.clone()));
+                if matches!(host, DispatchesFirst) {
+                    chart.dispatch_shortcuts(ui.ctx());
+                }
+                egui::CentralPanel::default().show(ui, |ui| chart.show(ui));
+            })
+            .drop_without_applying_deltas();
+            assert_eq!(chart.drawings().curr_drawing.is_none(), taken, "{name}");
+        }
+    }
+
     /// Shift-click on empty space uses the ruler without persisting it or bypassing availability.
     #[test]
     fn shift_click_on_empty_space_measures_until_the_next_click() {

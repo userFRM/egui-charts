@@ -910,14 +910,30 @@ impl Chart {
         self.request_focus_if_needed(&mut time_response);
 
         // Handle keyboard shortcuts
-        let activation_key = |ui: &Ui| {
-            ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
+        let presses = |events: &[egui::Event]| {
+            use egui::Key::{Enter, Space};
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Enter | Space,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+                .count()
         };
-        let key_click = activation_key(ui);
+        // `raw` keeps the presses a host dispatched before showing the chart; only `events` has
+        // those it added itself.
+        let pressed = ui.input(|i| presses(&i.raw.events).max(presses(&i.events)));
         self.handle_keyboard_shortcuts(ui, &time_response, chart_width, chart_rect.min.x);
         // egui reads Enter or Space on the focused chart as a click. A key a shortcut took, such as
-        // Enter finishing a path, is not also a click at the pointer.
-        if key_click && !activation_key(ui) {
+        // Enter finishing a path, is not also a click at the pointer, nor are the repeats of a held
+        // key that came with it.
+        if ui.input(|i| presses(&i.events)) < pressed {
             for taken in [&mut response, &mut shown, &mut time_response] {
                 taken
                     .flags
