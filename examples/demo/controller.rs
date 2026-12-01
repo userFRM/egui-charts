@@ -7358,7 +7358,7 @@ mod tests {
     #[test]
     fn breadth_and_week52_inputs_reach_the_demo() {
         use eframe::App;
-        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
         use egui_charts::model::Instrument;
         use egui_charts::studies::{InputValue, StudyCell};
 
@@ -7582,6 +7582,7 @@ mod tests {
                         assert!(app.indicator_settings.is_open());
                     };
                     open_settings(&mut app);
+                    let mut styles = None;
                     match name {
                         "Cumulative Volume Index" => {
                             act(&mut app, "Exchange", Action::Click, None);
@@ -7623,6 +7624,50 @@ mod tests {
                             assert_eq!(
                                 control(&nodes, "Automatic interval").1.toggled(),
                                 Some(egui::accesskit::Toggled::True)
+                            );
+                            act(&mut app, "Calculation", Action::Click, None);
+                            act(&mut app, "True Range", Action::Click, None);
+                            act(&mut app, "Display Heikin Ashi values", Action::Click, None);
+                            act(&mut app, "Use daily-based values", Action::Click, None);
+                            // The Fill swatch of the Up plot edits only that plot's inside.
+                            styles = Some(app.chart.indicator_mut(id).unwrap().settings());
+                            act(&mut app, "Style", Action::Click, None);
+                            let (nodes, _) = frame(&mut app, vec![]);
+                            let middle = |node: &egui::accesskit::Node| {
+                                let bounds = node.bounds().unwrap();
+                                (bounds.y0 + bounds.y1) / 2.0
+                            };
+                            let fill = &nodes
+                                .iter()
+                                .find(|(_, node)| {
+                                    node.role() == Role::Label
+                                        && node.label().or(node.value()) == Some("Fill")
+                                })
+                                .expect("Fill row")
+                                .1;
+                            let well = nodes
+                                .iter()
+                                .filter(|(_, node)| node.role() == Role::ColorWell)
+                                .min_by(|(_, a), (_, b)| {
+                                    let a = (middle(a) - middle(fill)).abs();
+                                    a.total_cmp(&(middle(b) - middle(fill)).abs())
+                                })
+                                .expect("Fill swatch")
+                                .0;
+                            frame(
+                                &mut app,
+                                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                    action: Action::Click,
+                                    target_tree: TreeId::ROOT,
+                                    target_node: well,
+                                    data: None,
+                                })],
+                            );
+                            act(
+                                &mut app,
+                                "R",
+                                Action::SetValue,
+                                Some(ActionData::NumericValue(12.0)),
                             );
                         }
                         _ => unreachable!(),
@@ -7758,8 +7803,33 @@ mod tests {
                             assert_eq!(study.candles().len(), 2);
                             assert_eq!(study.candles()[0].bars, 0..2);
                             assert_eq!(study.candles()[1].bars, 2..4);
-                            assert_eq!(study.candles()[0].bar.close, 11.0);
-                            assert_eq!(study.candles()[1].bar.close, 13.0);
+                            for (id, expected) in [
+                                ("calculation", InputValue::Choice(3)),
+                                ("heikin_ashi", InputValue::Toggle(true)),
+                                ("daily_based", InputValue::Toggle(true)),
+                            ] {
+                                assert_eq!(
+                                    study
+                                        .inputs()
+                                        .iter()
+                                        .find(|input| input.id == id)
+                                        .unwrap()
+                                        .value,
+                                    expected
+                                );
+                            }
+                            assert!(study.data_requests().is_empty());
+                            assert_eq!(study.candles()[0].bar.close, 10.5);
+                            assert_eq!(study.candles()[1].bar.close, 12.5);
+                            assert_eq!(study.candle_box(0), Some([11.0, 10.0]));
+                            assert_eq!(study.candle_box(1), Some([13.0, 10.5]));
+                            let before = styles.take().unwrap();
+                            let after = study.settings();
+                            assert_ne!(after.plot_variants[0], before.plot_variants[0]);
+                            assert_eq!(after.plot_variants[1], before.plot_variants[1]);
+                            for (after, before) in after.plots.iter().zip(&before.plots) {
+                                assert_eq!(after.color, before.color);
+                            }
                         }
                         _ => unreachable!(),
                     }
