@@ -307,6 +307,27 @@ impl LiveFeed {
         feed
     }
 
+    /// A copy of `symbol`'s execution stream in `session` and on the price basis of `conversion`
+    /// (`None`, "adjusted", "cents" or "cents-adjusted"), that advances only when its owner
+    /// advances it, as [`Self::detached`] gives for a chart showing that view.
+    pub(super) fn detached_for(
+        &self,
+        symbol: &str,
+        session: SessionType,
+        conversion: Option<&str>,
+    ) -> Self {
+        // The fork keeps the shared market, so another symbol gets the history its charts get.
+        let mut feed = self.fork();
+        feed.set_symbol(symbol);
+        feed.set_view(
+            session,
+            matches!(conversion, Some("adjusted" | "cents-adjusted")),
+        );
+        feed.set_price_unit(conversion.is_some_and(|conversion| conversion.starts_with("cents")));
+        feed.2 = None;
+        feed
+    }
+
     pub(super) fn view(&self, extended_hours: bool) -> (SessionType, bool) {
         let sim = self.state();
         (sim.session(extended_hours), sim.adjusted)
