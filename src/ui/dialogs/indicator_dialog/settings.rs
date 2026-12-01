@@ -3871,14 +3871,21 @@ mod tests {
                 15,
                 &["Call wall", "Put wall"],
             ),
-            // Developing only styles the boundaries of formations not yet confirmed.
+            // Developing only styles the boundaries of formations not yet confirmed, and the
+            // other two the paths through their anchors.
             (
                 Box::new(ChartPatterns::all()),
                 None,
-                &["Bullish", "Bearish", "Developing"],
-                3,
+                &[
+                    "Bullish",
+                    "Bearish",
+                    "Developing",
+                    "Formation path",
+                    "In Progress leg",
+                ],
+                5,
                 2,
-                3,
+                5,
                 &[],
             ),
             // The chart draws the targets dotted at a fixed width.

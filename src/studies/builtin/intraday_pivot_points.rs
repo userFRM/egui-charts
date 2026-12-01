@@ -14,8 +14,8 @@
 //!
 //! Eleven lines, `[P, R1, S1, R2, S2, R3, S3, R4, S4, R5, S5]`, constant within a block. A line is
 //! not drawn across the change from one block to the next. Each level is labelled with its name,
-//! and optionally its price, at its left or right end. Overlay indicator. The default is
-//! Traditional pivots from 60-minute blocks.
+//! its price in parentheses, or both, beside its left or right end and centred on the level.
+//! Overlay indicator. The default is Traditional pivots from 60-minute blocks.
 //!
 //! # Example
 //!
