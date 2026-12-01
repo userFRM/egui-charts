@@ -290,6 +290,7 @@ fn partial_initial_history_allows_older_loading_and_survives_resume() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(5), true));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -411,6 +412,7 @@ fn frozen_partial_coverage_is_independent_of_rebinding_the_same_row_owner() {
     frames.run(&mut chart);
     next.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     next.page().send(page(bars(5), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
@@ -741,6 +743,7 @@ fn chart_paints_an_entirely_partial_page_without_fallback_candles() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         let mut ohlc = bars(5);
         // Unique extremes identify a fallback candle at the marked bar independently
         // of the timestamp alignment, volume bars and the last-price line.
@@ -823,6 +826,7 @@ fn partial_trading_dates_are_sealed_and_raw_replay_excludes_their_evening_execut
         frames.run(&mut chart);
         for _ in 0..2 {
             feed.resolve().send(Ok(futures.clone()));
+            frames.run(&mut chart);
             feed.page().send(page(Vec::new(), true));
             frames.run(&mut chart);
             frames.run(&mut chart);

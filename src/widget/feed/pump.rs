@@ -193,12 +193,19 @@ impl Chart {
                 Request::Resolve => match result::<Instrument>(answer) {
                     Ok(instrument) => self.subscribe(&mut link, instrument),
                     Err(error) => {
-                        // History asked in the meantime is in the choice's currency or unit,
-                        // which the failed instrument cannot label.
-                        if self.conversion.is_some() && !error.is_recoverable() {
+                        let final_failure = !error.is_recoverable();
+                        // Converted history needs the instrument's labels: show none without it.
+                        if self.conversion.is_some() && final_failure {
                             self.rule_out(&mut link);
                         }
+                        // Without an instrument nothing rules the interval out.
+                        let unknown = final_failure
+                            && self.conversion.is_none()
+                            && self.legend_instrument.is_none();
                         self.request_failed(&mut link, request, failures, error, now);
+                        if unknown {
+                            self.request_latest(&mut link);
+                        }
                     }
                 },
                 Request::History {
@@ -692,10 +699,11 @@ impl Chart {
         }
         let reply = link.reply(Request::Resolve);
         resolve(&*link.feed, &self.symbol, self.conversion.as_deref(), reply);
-        if supports(self.legend_instrument.as_ref(), timeframe) {
-            self.request_latest(link);
-        } else {
-            self.rule_out(link);
+        match &self.legend_instrument {
+            // The answer may rule the interval out: its history waits for it.
+            None => self.feed.loading_history = true,
+            Some(known) if supports(known, timeframe) => self.request_latest(link),
+            Some(_) => self.rule_out(link),
         }
     }
 
@@ -722,7 +730,7 @@ impl Chart {
     }
 
     /// Shows no bars for an interval the instrument rules out, and drops any history requested
-    /// for it before the instrument was known.
+    /// for it under the previous answer.
     fn rule_out(&mut self, link: &mut FeedLink) {
         let history = |request: &Request| matches!(request, Request::History { .. });
         link.pending.retain(|(_, request, _)| !history(request));
@@ -733,8 +741,9 @@ impl Chart {
         self.feed.last_error = Some(FeedError::NotSupported);
     }
 
-    /// Subscribes to live updates once the symbol resolved, and starts eager trade history.
-    /// An interval the instrument rules out gets neither.
+    /// Subscribes to live updates once the symbol resolved, asks for the latest page unless the
+    /// previous answer already did, and starts eager trade history. An interval the instrument
+    /// rules out gets none of them.
     fn subscribe(&mut self, link: &mut FeedLink, instrument: Instrument) {
         self.state
             .price_scale_mut()
@@ -743,7 +752,10 @@ impl Chart {
             .price_scale_mut()
             .set_instrument_ticks(Some(&instrument));
         let timeframe = self.timeframe.unwrap_or_default();
-        let withheld = !supports(self.legend_instrument.as_ref(), timeframe);
+        // `reload` asked for the latest page only when the previous answer allowed the interval.
+        let requested =
+            (self.legend_instrument.as_ref()).is_some_and(|known| supports(known, timeframe));
+        let allowed = supports(&instrument, timeframe);
         link.instrument = Some(instrument);
         self.readout_revision = crate::model::next_revision();
         if link.footprint.as_ref().is_some_and(|flow| {
@@ -758,12 +770,11 @@ impl Chart {
             link.footprint_unavailable.clear();
         }
         link.rebuild_bubbles(&self.state.data().bars);
-        if !supports(link.instrument.as_ref(), timeframe) {
+        if !allowed {
             self.rule_out(link);
             return;
         }
-        // The previous answer for the symbol ruled the interval out; this one allows it.
-        if withheld {
+        if !requested {
             self.request_latest(link);
         }
         let tick_size = link.instrument.as_ref().and_then(|i| i.tick_size);
@@ -1335,10 +1346,11 @@ pub(super) fn non_progressing(
     })
 }
 
-/// Whether `instrument` allows asking for bars of `timeframe`. An unknown instrument allows any.
-fn supports(instrument: Option<&Instrument>, timeframe: Timeframe) -> bool {
+/// Whether `instrument` allows asking for bars of `timeframe`.
+fn supports(instrument: &Instrument, timeframe: Timeframe) -> bool {
     instrument
-        .and_then(|instrument| instrument.supported_timeframes.as_ref())
+        .supported_timeframes
+        .as_ref()
         .is_none_or(|supported| supported.contains(&timeframe))
 }
 
