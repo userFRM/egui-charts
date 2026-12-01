@@ -107,10 +107,12 @@ impl TemplatesButton {
                         );
                         ui.space_md();
 
-                        ui.label(l10n::text(ui.ctx(), "Template name:"));
+                        let name_label = ui.label(l10n::text(ui.ctx(), "Template name:"));
                         ui.space_sm();
 
-                        let text_response = ui.text_edit_singleline(name_input);
+                        let text_response = ui
+                            .text_edit_singleline(name_input)
+                            .labelled_by(name_label.id);
 
                         let focus_in_dialog = ui
                             .memory(|m| m.focused())
