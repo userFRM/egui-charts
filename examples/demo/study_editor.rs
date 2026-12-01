@@ -4,7 +4,7 @@
 
 use super::DemoApp;
 use egui_charts::services::StoreKind;
-use egui_charts::strategies::StrategyFactory;
+use egui_charts::strategies::{Strategy, StrategyFactory};
 use egui_charts::studies::{
     Calculation, ConfiguredStudy, CustomIndicator, Indicator, IndicatorFactory, IndicatorValue,
     InputKind, InputValue, StudyInput,
@@ -125,6 +125,26 @@ impl SampleStudyEditor {
             factory.register(title, move || Box::new(script.strategy()));
         }
         factory
+    }
+
+    /// The saved text of the strategy script `title`, which a live run keeps so that later edits
+    /// leave it as it started. `None` for anything else, built-in strategies included.
+    pub(super) fn strategy_source(&self, title: &str) -> Option<String> {
+        self.scripts
+            .get(title)
+            .filter(|script| script.places_orders())?;
+        let document = self.store.entries().get(title)?;
+        Some(document.source.clone())
+    }
+
+    /// `source` compiled as the strategy script `title`, as start-up compiles saved scripts.
+    pub(super) fn compile_strategy(title: &str, source: &str) -> Result<Box<dyn Strategy>, String> {
+        let script = Script::compile(title, source, &IndicatorFactory::new())
+            .map_err(|error| error.to_string())?;
+        if !script.places_orders() {
+            return Err("its script no longer places orders".into());
+        }
+        Ok(Box::new(script.strategy()))
     }
 
     /// What the editor's text is, read again only when it changed.
@@ -1916,5 +1936,65 @@ if bar_index == 6 {
                 .map(|section| section.format.color)
         };
         assert_ne!(colour_at("input fast"), colour_at("fast ="));
+    }
+
+    /// A strategy script's live run resumes after a restart with the text it started with, not
+    /// with an edit saved since.
+    #[test]
+    fn editor_strategy_runs_resume_with_the_script_they_started_with() {
+        let ctx = egui::Context::default();
+        let at = "2026-10-27T19:29:50Z".parse().unwrap();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            at,
+            true,
+        );
+        app.execute_search_command(&ctx, "sample-study");
+        for _ in 0..4 {
+            super::super::tests::finish_feed(&app.live);
+            render(&mut app, &ctx, Vec::new());
+        }
+        assert!(!app.chart.bars(SeriesId::MAIN).is_empty());
+        let script = "if close > close[1] && position() == 0.0 {\n    entry(\"Long\", \"long\", #{ qty: 1.0 });\n} else if close < close[1] && position() > 0.0 {\n    exit_order(\"Close\");\n}";
+        app.sample_study.editor.open_document("Qty script", script);
+        click(&mut app, &ctx, "Apply");
+        click(&mut app, &ctx, "Add alert");
+        // The modal places its controls from its second frame on.
+        render(&mut app, &ctx, Vec::new());
+        click(&mut app, &ctx, "Save alert");
+        let edited = script.replace("qty: 1.0", "qty: 2.0");
+        edit(&mut app, &ctx, script, &edited);
+        click(&mut app, &ctx, "Apply");
+        assert_eq!(app.sample_study.strategy_source("Qty script"), Some(edited));
+
+        let mut saved = Memory::default();
+        app.save(&mut saved);
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.storage = Some(&saved);
+        let mut restored = DemoApp::new_at(&cc, at, true);
+        for _ in 0..10_000 {
+            if (restored.live_strategies.iter()).all(|live| live.run.report().is_some()) {
+                break;
+            }
+            restored.advance_live_strategy_source(restored.live.now());
+            restored.update_live_strategy();
+        }
+        let [live] = restored.live_strategies.as_slice() else {
+            panic!("{} runs resumed", restored.live_strategies.len());
+        };
+        let report = live
+            .run
+            .report()
+            .expect("the run computes its history again");
+        assert!(!report.trades.is_empty(), "the history fills orders");
+        assert!(
+            report.trades.iter().all(|trade| trade.quantity == 1.0),
+            "{:?}",
+            report
+                .trades
+                .iter()
+                .map(|trade| trade.quantity)
+                .collect::<Vec<_>>()
+        );
     }
 }
