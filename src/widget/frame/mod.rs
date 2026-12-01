@@ -910,7 +910,20 @@ impl Chart {
         self.request_focus_if_needed(&mut time_response);
 
         // Handle keyboard shortcuts
+        let activation_key = |ui: &Ui| {
+            ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
+        };
+        let key_click = activation_key(ui);
         self.handle_keyboard_shortcuts(ui, &time_response, chart_width, chart_rect.min.x);
+        // egui reads Enter or Space on the focused chart as a click. A key a shortcut took, such as
+        // Enter finishing a path, is not also a click at the pointer.
+        if key_click && !activation_key(ui) {
+            for taken in [&mut response, &mut shown, &mut time_response] {
+                taken
+                    .flags
+                    .remove(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
+        }
         // The market order keys press the buttons of the frame the user saw; this frame sets
         // the flag again where it draws them.
         self.quote_buttons = false;
