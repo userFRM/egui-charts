@@ -105,6 +105,7 @@ impl IndicatorInfo {
             "Bear Flag" => &["Chart Pattern Bearish Flag"],
             "Bear Pennant" => &["Chart Pattern Bearish Pennant"],
             "Booker Reversal" => &["Rob Booker Reversal", "Rob Booker - Reversal"],
+            "Bull Bear Power" => &["BBP"],
             "Bull Flag" => &["Chart Pattern Bullish Flag"],
             "Bull Pennant" => &["Chart Pattern Bullish Pennant"],
             "C2C Vol" => &["Volatility Close-to-Close"],

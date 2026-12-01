@@ -317,6 +317,7 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         level_fill_color,
         mfi_auto_range: false,
         tsi_unit_range: false,
+        seasonality_month_boxes: false,
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -661,6 +662,9 @@ pub struct StudySettings {
     /// both stay hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) tsi_unit_range: bool,
+    /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) seasonality_month_boxes: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -713,6 +717,7 @@ impl Default for StudySettings {
             level_fill_color: Color32::TRANSPARENT,
             mfi_auto_range: false,
             tsi_unit_range: false,
+            seasonality_month_boxes: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -1238,6 +1243,17 @@ pub(crate) const CHART_INPUT_IDS: [&str; 4] = [
     "wait_for_close",
 ];
 
+/// Restore only the built-in mode, including explicitly nested presentation wrappers.
+#[cfg(feature = "studies")]
+fn restore_seasonality_boxes(study: &mut (dyn Indicator + 'static), enabled: bool) {
+    if let Some(study) = study.concrete_mut::<super::Seasonality>() {
+        study.set_month_boxes(enabled);
+    } else if let Some(study) = study.concrete_mut::<ConfiguredStudy>() {
+        study.settings.seasonality_month_boxes = enabled;
+        restore_seasonality_boxes(study.study.as_mut(), enabled);
+    }
+}
+
 impl Indicator for ConfiguredStudy {
     fn projections(&self) -> &[super::StudyProjection] {
         // Fractional and future source anchors have no chart position in the span map.
@@ -1246,6 +1262,18 @@ impl Indicator for ConfiguredStudy {
         } else {
             self.study.projections()
         }
+    }
+
+    fn projection_text(&self, projection: &super::StudyProjection) -> Option<&str> {
+        if self.aligned.is_some() {
+            None
+        } else {
+            self.study.projection_text(projection)
+        }
+    }
+
+    fn projections_closed(&self) -> bool {
+        self.study.projections_closed()
     }
 
     fn table(&self) -> Option<&super::StudyTable> {
@@ -1528,6 +1556,30 @@ impl Indicator for ConfiguredStudy {
             .into_iter()
             .find(|(_, made)| made == request)
             .and_then(|(own, _)| self.study.data_start(&own))
+    }
+    fn set_history_complete(
+        &mut self,
+        request: Option<&super::StudyDataRequest>,
+        complete: bool,
+    ) -> bool {
+        if self.calculation_symbol.is_empty() && self.calculation_timeframe.is_none() {
+            return self.study.set_history_complete(request, complete);
+        }
+        // On another symbol or interval the chart's own bars are not read: the calculation bars
+        // are the study's own, and each other history keeps its original request.
+        let Some(request) = request else {
+            return false;
+        };
+        let mut changed = false;
+        if *request == self.calculation_request() {
+            changed |= self.study.set_history_complete(None, complete);
+        }
+        for (own, made) in self.requests_on_other_bars() {
+            if made == *request {
+                changed |= self.study.set_history_complete(Some(&own), complete);
+            }
+        }
+        changed
     }
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[super::StudyData<'_>]) {
         self.kept = None;
@@ -2101,6 +2153,11 @@ impl Indicator for ConfiguredStudy {
             }
             Ok(())
         })?;
+        #[cfg(feature = "studies")]
+        restore_seasonality_boxes(
+            self.study.as_mut(),
+            snapshot.settings.seasonality_month_boxes,
+        );
         self.study.set_colors(snapshot.colors.clone());
         self.study.set_visible(snapshot.visible);
         self.study.set_label_precision(snapshot.settings.precision);
@@ -2261,6 +2318,8 @@ impl Indicator for ConfiguredStudy {
                 edited.study.set_color(line, plot.color);
             }
         }
+        #[cfg(feature = "studies")]
+        restore_seasonality_boxes(edited.study.as_mut(), settings.seasonality_month_boxes);
         // Bands these inputs remove take their styles with them. A study left with none keeps
         // them, since it may declare its bands only once it has data and these inputs can
         // recalculate it without bars.
@@ -2348,6 +2407,9 @@ impl Indicator for ConfiguredStudy {
     }
     fn legend_lines(&self) -> Vec<usize> {
         self.study.legend_lines()
+    }
+    fn style_lines(&self) -> Vec<usize> {
+        self.study.style_lines()
     }
     fn legend_visible(&self, line: usize) -> bool {
         // The style tab shows or hides a readout that the chart never draws.
@@ -2799,6 +2861,61 @@ mod tests {
                 "added on {added_on:?}, dialog {dialog}"
             );
         }
+    }
+
+    /// On another symbol the study is told the end of its calculation bars as that of its own
+    /// bars, and nothing of the chart's, which it does not read.
+    #[test]
+    fn configured_study_passes_history_ends_to_the_bars_it_reads() {
+        use crate::model::BarClock;
+        use chrono::TimeZone;
+        // From 1 March 2025: 80 on the first day, 100 after and 120 on 30 March.
+        let bars: Vec<_> = (1..=30)
+            .map(|day| {
+                let close = match day {
+                    1 => 80.0,
+                    30 => 120.0,
+                    _ => 100.0,
+                };
+                let time = chrono::Utc.with_ymd_and_hms(2025, 3, day, 0, 0, 0).unwrap();
+                Bar::new(time, close, close, close, close, 1.0)
+            })
+            .collect();
+        let mut inner = performance_alone();
+        inner
+            .set_input("periods", InputValue::Text("12M".into()))
+            .unwrap();
+        let mut study = ConfiguredStudy::new(Box::new(inner));
+        study.set_timeframe(Timeframe::Day1);
+        study
+            .set_input("calculation_symbol", InputValue::Symbol("NEW".into()))
+            .unwrap();
+        let calculation = study.data_requests().remove(0);
+        let year = |study: &mut ConfiguredStudy| {
+            let source = super::super::StudyData {
+                request: calculation.clone(),
+                bars: &bars,
+                clock: BarClock::new(Timeframe::Day1),
+                instrument: None,
+                timeframe: Timeframe::Day1,
+                chart: None,
+            };
+            study.update_data(&bars, 0, &[source]);
+            let table = study.table().unwrap();
+            (table.rows[0][1].clone(), table.cell_tooltips[0][1].clone())
+        };
+        let missing = super::super::StudyCell::Text("No data".into());
+        assert_eq!(year(&mut study), (missing, String::new()));
+        assert!(!study.set_history_complete(None, true));
+        assert!(study.set_history_complete(Some(&calculation), true));
+        // From the first close: 100 * (120 - 80) / 80 = 50.
+        assert_eq!(
+            year(&mut study),
+            (
+                super::super::StudyCell::Percent(Some(50.0)),
+                "01 Mar 2025".to_owned()
+            )
+        );
     }
 
     /// A study on a daily chart keeps the Interval it accepted once it has run on those bars,

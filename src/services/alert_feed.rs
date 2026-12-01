@@ -225,6 +225,7 @@ impl AlertFeed {
                 self.origins.clear();
             }
             self.live = true;
+            self.end = data.history_complete;
             self.ready = true;
             self.bars.clear();
             self.bars.extend_from_slice(data.bars);
@@ -249,6 +250,12 @@ impl AlertFeed {
     #[cfg(feature = "studies")]
     pub(super) fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Whether the feed, or the chart lending its bars, reported that no older history remains.
+    #[cfg(feature = "studies")]
+    pub(super) fn history_complete(&self) -> bool {
+        self.ready && self.end
     }
 
     /// Calendar shared by history, streaming aggregation and study calculation.
