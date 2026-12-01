@@ -13192,6 +13192,61 @@ mod tests {
         check_order(&capture(&mut app));
     }
 
+    /// Pivot points added from the browser on an intraday chart take their levels from the feed's
+    /// daily history, label them with their prices and run the current period's past the last bar.
+    #[test]
+    fn indicator_browser_adds_pivot_points_from_the_daily_history() {
+        use eframe::App;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.live.set_paused(true);
+        settle(&mut app, &ctx);
+        app.switch_timeframe(Timeframe::Min5);
+        settle(&mut app, &ctx);
+
+        let size = egui::vec2(1440.0, 900.0);
+        app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+        for _ in 0..3 {
+            ui_frame(&ctx, size, vec![], |ui| {
+                app.ui(ui, &mut eframe::Frame::_new_kittest())
+            });
+        }
+        let name = "Pivot Points Standard";
+        let texts = ui_frame(&ctx, size, vec![egui::Event::Text(name.into())], |ui| {
+            app.ui(ui, &mut eframe::Frame::_new_kittest())
+        });
+        let row = texts.iter().find(|(text, _)| text == name).unwrap().1;
+        ui_click(&ctx, size, row.center(), |ui| {
+            app.ui(ui, &mut eframe::Frame::_new_kittest())
+        });
+        app.indicator_dialog.close();
+        settle(&mut app, &ctx);
+
+        let last = app.chart.bars(SeriesId::MAIN).len() - 1;
+        let (_, study) = app
+            .chart
+            .indicators()
+            .find(|(_, study)| study.name() == name)
+            .unwrap();
+        let requested: Vec<_> = study.data_requests().iter().map(|r| r.timeframe).collect();
+        assert_eq!(requested, [Some(Timeframe::Day1)]);
+        let pivots: Vec<_> = study.labels().iter().filter(|l| l.plot == 0).collect();
+        assert!(!pivots.is_empty());
+        for label in pivots {
+            assert_eq!(label.text, format!("P ({:.2})", label.price));
+        }
+        let levels = study.price_segments();
+        assert_eq!(levels.len(), 11);
+        for level in levels {
+            assert!(level.start_bar == last && level.end_bar > last, "{level:?}");
+        }
+    }
+
     /// The browser adds the study to the chart, where touched and contained bases are filtered.
     #[test]
     fn auto_trend_line_browser_reaches_both_filters() {
