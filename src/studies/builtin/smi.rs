@@ -16,6 +16,10 @@ use egui::Color32;
 ///
 /// The pane shades above 40 in green and below -40 in red, from transparent to half opacity at
 /// 120 and -120. Values read in the chart symbol's price format.
+///
+/// Edits take a %K Length (`period`) from 1 to 15000, and a %D Length (`smoothing`, or `smooth1`
+/// and `smooth2` when they differ) and an EMA Length (`signal_period`) from 1 to 4999. A study
+/// saved with a longer length restores with it.
 #[derive(Clone, Debug)]
 pub struct StochasticMomentumIndex {
     /// Lookback period (typically 10)
@@ -57,6 +61,15 @@ impl StochasticMomentumIndex {
         self.colors = colors;
         self
     }
+
+    /// The largest length an edit of input `id` takes, or `None` for an input the study lacks.
+    fn max_length(id: &str) -> Option<usize> {
+        match id {
+            "period" => Some(15000),
+            "smoothing" | "smooth1" | "smooth2" | "signal_period" => Some(4999),
+            _ => None,
+        }
+    }
 }
 
 impl Default for StochasticMomentumIndex {
@@ -69,17 +82,18 @@ impl Indicator for StochasticMomentumIndex {
     fn inputs(&self) -> Vec<crate::studies::StudyInput> {
         use crate::studies::{InputKind, InputValue, StudyInput};
         let length = |id, label, value, default| {
-            StudyInput::new(
+            let max = Self::max_length(id).expect("a declared SMI length");
+            crate::studies::inputs::holding(StudyInput::new(
                 id,
                 label,
                 InputValue::Length(value),
-                InputKind::Length(1, usize::MAX),
-            )
+                InputKind::Length(1, max),
+            ))
             .with_default(InputValue::Length(default))
         };
-        let mut inputs = vec![length("period", "Range length", self.period, 10)];
+        let mut inputs = vec![length("period", "%K Length", self.period, 10)];
         if self.smooth1 == self.smooth2 {
-            inputs.push(length("smoothing", "Smoothing length", self.smooth1, 3));
+            inputs.push(length("smoothing", "%D Length", self.smooth1, 3));
         } else {
             // Retain independently chosen lengths from constructors and older saved studies.
             inputs.push(length("smooth1", "First smoothing length", self.smooth1, 3));
@@ -90,12 +104,7 @@ impl Indicator for StochasticMomentumIndex {
                 3,
             ));
         }
-        inputs.push(length(
-            "signal_period",
-            "Signal length",
-            self.signal_period,
-            3,
-        ));
+        inputs.push(length("signal_period", "EMA Length", self.signal_period, 3));
         inputs
     }
 
@@ -105,27 +114,36 @@ impl Indicator for StochasticMomentumIndex {
         value: crate::studies::InputValue,
     ) -> Result<(), crate::studies::StudyError> {
         use crate::studies::{InputValue, StudyError};
-        if !matches!(
-            id,
-            "period" | "smoothing" | "smooth1" | "smooth2" | "signal_period"
-        ) {
+        let Some(max) = Self::max_length(id) else {
             return Err(StudyError::UnknownInput(id.into()));
-        }
-        let InputValue::Length(value) = value else {
+        };
+        let InputValue::Length(length) = value else {
             return Err(StudyError::invalid_input(id));
         };
-        if value == 0 {
+        // The length held, applied unchanged, and a saved one being restored may lie outside the
+        // range of an edit.
+        let held = match id {
+            "period" => Some(self.period),
+            "smoothing" => (self.smooth1 == self.smooth2).then_some(self.smooth1),
+            "smooth1" => Some(self.smooth1),
+            "smooth2" => Some(self.smooth2),
+            _ => Some(self.signal_period),
+        };
+        if Some(length) != held
+            && !(1..=max).contains(&length)
+            && !crate::studies::inputs::restores(id, &value)
+        {
             return Err(StudyError::invalid_input(id));
         }
         match id {
-            "period" => self.period = value,
+            "period" => self.period = length,
             "smoothing" => {
-                self.smooth1 = value;
-                self.smooth2 = value;
+                self.smooth1 = length;
+                self.smooth2 = length;
             }
-            "smooth1" => self.smooth1 = value,
-            "smooth2" => self.smooth2 = value,
-            "signal_period" => self.signal_period = value,
+            "smooth1" => self.smooth1 = length,
+            "smooth2" => self.smooth2 = length,
+            "signal_period" => self.signal_period = length,
             _ => unreachable!(),
         }
         self.calculate(&[]);
