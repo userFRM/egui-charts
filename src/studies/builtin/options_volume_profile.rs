@@ -902,7 +902,7 @@ fn exposure_walls(exposure: Option<&ExposureProfile>) -> [Option<f64>; 2] {
                 .rows
                 .iter()
                 .filter_map(|row| {
-                    let value = if puts { row.puts?.abs() } else { row.calls? };
+                    let value = if puts { row.puts? } else { row.calls? }.abs();
                     Some((value, row.strike))
                 })
                 .filter(|(value, _)| *value != 0.0)
@@ -2575,6 +2575,8 @@ mod tests {
             ([1.0, 3.0], [0.0, 0.0], [Some(110.0), None]),
             ([0.0, 0.0], [3.0, 1.0], [None, Some(100.0)]),
             ([1.0, 1.0], [1.0, 1.0], [Some(100.0), Some(100.0)]),
+            ([-100.0, -10.0], [0.0, 0.0], [Some(100.0), None]),
+            ([1.0, -3.0], [0.0, 0.0], [Some(110.0), None]),
         ] {
             let rows = [100.0, 110.0]
                 .into_iter()
@@ -2588,15 +2590,17 @@ mod tests {
                             kind,
                             time,
                         );
-                        row.gamma = Some(0.05);
-                        row.multiplier = Some(100.0);
-                        row.underlying_price = Some(105.0);
-                        // One contract gives 0.05 * 100 * 105² * 0.01 = 551.25.
-                        row.open_interest = Some(if kind == OptionKind::Call {
+                        let contracts = if kind == OptionKind::Call {
                             calls[index]
                         } else {
                             puts[index]
-                        });
+                        };
+                        row.multiplier = Some(100.0);
+                        row.underlying_price = Some(105.0);
+                        // One contract gives 0.05 * 100 * 105² * 0.01 = 551.25; a negative count
+                        // is negative gamma, which makes that side's exposure negative.
+                        row.gamma = Some(0.05_f64.copysign(contracts));
+                        row.open_interest = Some(contracts.abs());
                         row
                     })
                 })
