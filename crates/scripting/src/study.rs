@@ -2,18 +2,22 @@
 //! plots, fills and data requests, and its calculation resumes from the last bars away from the
 //! UI thread.
 
+use crate::runtime::bindings;
 use crate::runtime::data::{self, History, Patch};
 use crate::runtime::drawings::{self, Drawings};
 use crate::runtime::program::DrawingCalls;
 use crate::runtime::worker::{Poll, Runner};
-use crate::runtime::{Outcome, Request, RunState};
+use crate::runtime::{ChartContext, Outcome, Request, RunState};
 use crate::{Script, ScriptError};
+use chrono::{DateTime, Utc};
 use ecolor::Color32;
 use egui_charts::model::Bar;
 use egui_charts::studies::{
     Calculation, CustomIndicator, IndicatorMarker, IndicatorValues, InputValue, Resume, ResumeRun,
-    StudyData, StudyFill, StudyInput, StudyLabel, StudySegment, StudyZone, palette,
+    StudyData, StudyDataRequest, StudyFill, StudyInput, StudyLabel, StudySegment, StudyZone,
+    palette,
 };
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The colour of a plot that names none.
@@ -132,6 +136,8 @@ fn calculate(script: &Script, bars: &[Bar]) -> Result<(), ScriptError> {
         reset: true,
         profile: false,
         decision: None,
+        chart: Arc::default(),
+        native: Vec::new(),
     });
     let outcome = state.advance(None).expect("a run without a slice ends");
     match (outcome.result, outcome.error) {
@@ -151,6 +157,17 @@ struct ScriptState {
     fed: Option<Vec<f64>>,
     histories: Vec<Supplied>,
     inputs: Option<Vec<InputValue>>,
+    /// The requests of the declarations under those inputs.
+    declared: Vec<StudyDataRequest>,
+    /// The histories the studies called in the latest run that ended request, in its order, as
+    /// the chart supplied them last, and the oldest time those studies read of each.
+    native: Vec<(StudyDataRequest, Supplied)>,
+    starts: Vec<Option<DateTime<Utc>>>,
+    /// The runs that ended and are not published yet, in order, since the latest requested a
+    /// history the chart had not offered.
+    held: Vec<Outcome>,
+    /// The chart's context as last recorded, which the studies called see.
+    chart: Arc<ChartContext>,
     /// The first bar changed since the bars of the latest run request.
     changed: Option<usize>,
     /// Whether a run is in progress.
@@ -181,23 +198,25 @@ struct Supplied {
 }
 
 impl Supplied {
-    /// Take `new` in place of the history supplied before, and return the first bar of `chart`
-    /// that may read it otherwise, if one may.
-    fn replace(&mut self, new: Option<&StudyData<'_>>, chart: &[Bar]) -> Option<usize> {
-        let old = self.history.as_ref();
-        let changed = match (old, new) {
-            (None, None) => return None,
+    /// The first bar from which `new` differs from the history supplied before, 0 when their
+    /// intervals or the chart bars they are read on differ, or `None` when they are the same.
+    fn changed_from(&self, new: Option<&StudyData<'_>>) -> Option<usize> {
+        match (self.history.as_ref(), new) {
+            (None, None) => None,
             (Some(old), Some(new))
                 if old.clock == new.clock
                     && old.timeframe == new.timeframe
                     && old.chart == new.chart =>
             {
-                first_change(&old.bars, new.bars, 0, same_bar)?
+                first_change(&old.bars, new.bars, 0, same_bar)
             }
-            _ => 0,
-        };
-        let data = old.map(History::data);
-        let affected = data::first_affected(data.as_ref(), new, changed, chart);
+            _ => Some(0),
+        }
+    }
+
+    /// Take `new` in place of the history supplied before, which differ from their bar `changed`
+    /// on.
+    fn store(&mut self, new: Option<&StudyData<'_>>, changed: usize) {
         let bars = self.history.take().map_or_else(Vec::new, |old| old.bars);
         self.history = new.map(|new| {
             let mut bars = bars;
@@ -208,10 +227,35 @@ impl Supplied {
                 clock: new.clock.clone(),
                 timeframe: new.timeframe,
                 chart: new.chart.clone(),
+                instrument: new.instrument.cloned(),
             }
         });
         self.changed = Some(self.changed.map_or(changed, |first| first.min(changed)));
+    }
+
+    /// Take `new` in place of the history supplied before, and return the first bar of `chart`
+    /// that may read it otherwise, if one may.
+    fn replace(&mut self, new: Option<&StudyData<'_>>, chart: &[Bar]) -> Option<usize> {
+        let changed = self.changed_from(new)?;
+        let data = self.history.as_ref().map(History::data);
+        let affected = data::first_affected(data.as_ref(), new, changed, chart);
+        self.store(new, changed);
         Some(affected)
+    }
+
+    /// Take `new` in place of the history supplied before, whose instrument a called study reads
+    /// too, and return whether it changed.
+    fn refresh(&mut self, new: Option<&StudyData<'_>>) -> bool {
+        let instrument = self
+            .history
+            .as_ref()
+            .and_then(|old| old.instrument.as_ref());
+        let changed = match self.changed_from(new) {
+            None if instrument == new.and_then(|new| new.instrument) => return false,
+            changed => changed.unwrap_or(0),
+        };
+        self.store(new, changed);
+        true
     }
 
     /// The change since the latest run request, the whole history with `reset`.
@@ -225,6 +269,7 @@ impl Supplied {
                 clock: history.clock.clone(),
                 timeframe: history.timeframe,
                 chart: history.chart.clone(),
+                instrument: history.instrument.clone(),
             }),
         })
     }
@@ -242,6 +287,11 @@ impl ScriptState {
                 .take(histories)
                 .collect(),
             inputs: None,
+            declared: Vec::new(),
+            native: Vec::new(),
+            starts: Vec::new(),
+            held: Vec::new(),
+            chart: Arc::default(),
             changed: None,
             running: false,
             reset: true,
@@ -256,6 +306,7 @@ impl ScriptState {
     /// Record `run`'s changes since the bars sent last: the first bar that differs, trusting
     /// `run.data[..run.from]` unless `from` is 0, and whether the inputs differ. A history changes
     /// with a `from` of 0, but for its end, which a replay moves; any other call may leave it out.
+    /// A change of the chart's context or of a history a called study reads also starts a run.
     fn record(&mut self, run: &ResumeRun<'_>) -> bool {
         let inputs: Vec<_> = run.inputs.iter().map(|input| input.value.clone()).collect();
         let inputs_changed = self.inputs.as_ref() != Some(&inputs);
@@ -282,6 +333,16 @@ impl ScriptState {
                 first = first.into_iter().chain(affected).min();
             }
         }
+        self.declared = requests;
+        if self.record_native(run, all) {
+            // The studies called decide which bars read the change; the run starts over from
+            // bar 0 when it changed an earlier one.
+            let last = run.data.len().saturating_sub(1);
+            first = Some(first.map_or(last, |first| first.min(last)));
+        }
+        if self.record_chart(run) && !self.script.compiled.spec.studies.is_empty() {
+            first = Some(0);
+        }
         if inputs_changed {
             first = Some(0);
             self.inputs = Some(inputs);
@@ -300,66 +361,132 @@ impl ScriptState {
         inputs_changed
     }
 
-    /// Apply a run's outcome to `values`.
-    fn install(&mut self, outcome: Outcome, values: &mut IndicatorValues) -> Calculation {
+    /// Take the histories the studies called request from `run`, each when `all` and otherwise
+    /// those whose number of bars changed, as for the declarations, and return whether one
+    /// changed.
+    fn record_native(&mut self, run: &ResumeRun<'_>, all: bool) -> bool {
+        let mut changed = false;
+        for (request, supplied) in &mut self.native {
+            let new = run.histories.iter().find(|data| data.request == *request);
+            let seen = supplied.history.as_ref().map(|seen| seen.bars.len());
+            if all || new.is_some_and(|new| seen != Some(new.bars.len())) {
+                changed |= supplied.refresh(new);
+            }
+        }
+        changed
+    }
+
+    /// Take the chart's context from `run`, and return whether it changed.
+    fn record_chart(&mut self, run: &ResumeRun<'_>) -> bool {
+        let chart = &*self.chart;
+        let changed = chart.timeframe != run.timeframe
+            || chart.instrument.as_ref() != run.instrument
+            || chart.symbol != run.symbol
+            || chart.events != run.events
+            || chart.clock.as_ref() != run.clock;
+        if changed {
+            self.chart = Arc::new(ChartContext {
+                timeframe: run.timeframe,
+                instrument: run.instrument.cloned(),
+                symbol: run.symbol.to_owned(),
+                events: run.events.to_vec(),
+                clock: run.clock.cloned(),
+            });
+        }
+        changed
+    }
+
+    /// Take a run's outcome and publish it to `values`, unless the run requested a history the
+    /// chart has not offered yet: it is then held and the study still running. The chart offers a
+    /// study the histories it holds from the call after the one in which the study requests them,
+    /// also those that another of its studies reads, which it then holds unchanged and so
+    /// recalculates nothing for.
+    fn install(&mut self, mut outcome: Outcome, values: &mut IndicatorValues) -> Calculation {
         self.running = false;
-        let mut last_error = self
-            .script
-            .last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut offered = true;
         let calculation = match outcome.result {
             Ok(took) => {
-                values.truncate(outcome.start);
-                let spec = &self.script.compiled.spec;
-                let (plots, alerts) = (spec.plots.len(), spec.alerts.len());
-                self.conditions.truncate(outcome.start * alerts);
-                self.colors.truncate(outcome.start * spec.coloured());
-                let width = spec.width();
-                // A script without a plot, as a strategy may be, still keeps a row per bar.
-                for bar in 0..outcome.bars {
-                    let row = &outcome.rows[bar * width..][..width];
-                    values.push_lines(&row[..plots]);
-                    self.conditions
-                        .extend_from_slice(&row[plots..plots + alerts]);
-                    self.colors.extend_from_slice(&row[plots + alerts..]);
-                }
-                self.drawings.replace(outcome.start, outcome.drawn);
-                let kept = self
-                    .messages
-                    .partition_point(|(bar, _)| *bar < outcome.start);
-                self.messages.truncate(kept);
-                self.messages.extend(outcome.raised);
-                match outcome.error {
-                    Some(error) => *last_error = Some(error),
-                    // A study built on no bars, as a layout check builds one, measures nothing:
-                    // it leaves the error and the profile of the script's studies as they are.
-                    None if outcome.start == 0 && !self.bars.is_empty() => {
-                        *last_error = None;
-                        if outcome.profile.is_some() {
-                            let profile = self.script.profile.lock();
-                            *profile.unwrap_or_else(|e| e.into_inner()) = outcome.profile;
-                        }
-                    }
-                    None => {}
-                }
+                // Each history the studies called still request keeps what the chart supplied.
+                let mut seen = std::mem::take(&mut self.native);
+                (self.native, self.starts) = (outcome.requests.drain(..))
+                    .map(|(request, start)| {
+                        let supplied = match seen.iter().position(|(known, _)| *known == request) {
+                            Some(at) => seen.swap_remove(at).1,
+                            None => {
+                                offered = false;
+                                Supplied::default()
+                            }
+                        };
+                        ((request, supplied), start)
+                    })
+                    .unzip();
+                // The run replaces what those before it calculated from its first bar on.
+                self.held.retain(|held| held.start < outcome.start);
+                self.held.push(outcome);
                 Calculation::Done(took)
             }
             Err(error) => {
                 // The run keeps nothing, so the next one starts from bar 0.
                 self.reset = true;
+                self.held.clear();
                 let mut message = error.message.clone();
                 if error.line > 0 {
                     message += &format!(" at line {}", error.line);
                 } else if let Some(bar) = error.bar {
                     message += &format!(" on bar {bar}");
                 }
-                *last_error = Some(error);
+                let last_error = self.script.last_error.lock();
+                *last_error.unwrap_or_else(|e| e.into_inner()) = Some(error);
                 Calculation::Stopped(message)
             }
         };
         self.last = Some(calculation.clone());
+        if !offered {
+            return Calculation::Running(1.0);
+        }
+        self.publish(values);
         calculation
+    }
+
+    /// Apply the runs held to `values` and to what the study answers beside them.
+    fn publish(&mut self, values: &mut IndicatorValues) {
+        let spec = &self.script.compiled.spec;
+        let (plots, alerts) = (spec.plots.len(), spec.alerts.len());
+        let width = spec.width();
+        for outcome in self.held.drain(..) {
+            values.truncate(outcome.start);
+            self.conditions.truncate(outcome.start * alerts);
+            self.colors.truncate(outcome.start * spec.coloured());
+            // A script without a plot, as a strategy may be, still keeps a row per bar.
+            for bar in 0..outcome.bars {
+                let row = &outcome.rows[bar * width..][..width];
+                values.push_lines(&row[..plots]);
+                self.conditions
+                    .extend_from_slice(&row[plots..plots + alerts]);
+                self.colors.extend_from_slice(&row[plots + alerts..]);
+            }
+            self.drawings.replace(outcome.start, outcome.drawn);
+            let kept = self
+                .messages
+                .partition_point(|(bar, _)| *bar < outcome.start);
+            self.messages.truncate(kept);
+            self.messages.extend(outcome.raised);
+            let last_error = self.script.last_error.lock();
+            let mut last_error = last_error.unwrap_or_else(|e| e.into_inner());
+            match outcome.error {
+                Some(error) => *last_error = Some(error),
+                // A study built on no bars, as a layout check builds one, measures nothing: it
+                // leaves the error and the profile of the script's studies as they are.
+                None if outcome.start == 0 && !self.bars.is_empty() => {
+                    *last_error = None;
+                    if outcome.profile.is_some() {
+                        let profile = self.script.profile.lock();
+                        *profile.unwrap_or_else(|e| e.into_inner()) = outcome.profile;
+                    }
+                }
+                None => {}
+            }
+        }
     }
 }
 
@@ -397,7 +524,8 @@ impl Resume for ScriptState {
                 Poll::Running(done) => return Calculation::Running(done),
                 Poll::Done(outcome) => {
                     let calculation = self.install(*outcome, values);
-                    if self.changed.is_none() {
+                    // A run for a change recorded meanwhile waits for the histories requested.
+                    if self.changed.is_none() || matches!(calculation, Calculation::Running(_)) {
                         return calculation;
                     }
                 }
@@ -413,6 +541,8 @@ impl Resume for ScriptState {
             return Calculation::Stopped(message.clone());
         }
         let Some(changed) = self.changed.take() else {
+            // The chart offered none of the histories requested.
+            self.publish(values);
             return self
                 .last
                 .clone()
@@ -433,6 +563,10 @@ impl Resume for ScriptState {
             reset: self.reset,
             profile: self.script.profiling,
             decision: None,
+            chart: self.chart.clone(),
+            native: (self.native.iter_mut())
+                .map(|(request, supplied)| (request.clone(), supplied.patch(self.reset)))
+                .collect(),
         };
         self.reset = false;
         self.running = true;
@@ -441,6 +575,23 @@ impl Resume for ScriptState {
             Poll::Running(done) => Calculation::Running(done),
             Poll::Done(outcome) => self.install(*outcome, values),
         }
+    }
+
+    fn data_requests(&self) -> Vec<StudyDataRequest> {
+        self.native
+            .iter()
+            .map(|(request, _)| request.clone())
+            .collect()
+    }
+
+    fn data_start(&self, request: &StudyDataRequest) -> Option<DateTime<Utc>> {
+        let at = self.native.iter().position(|(made, _)| made == request)?;
+        if self.declared.contains(request) {
+            // A declaration reads the same history from the chart's first bar.
+            let first = self.bars.first().map(|bar| bar.time);
+            return bindings::earliest(None, self.starts[at], first);
+        }
+        self.starts[at]
     }
 
     fn alert_conditions(&self) -> Vec<String> {

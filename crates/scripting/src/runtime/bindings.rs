@@ -4,9 +4,11 @@
 use super::limits::Stop;
 use super::program::{Prototype, ScriptSpec, Span};
 use super::series::{Columns, Field, SeriesRef};
-use super::{Run, data};
+use super::{ChartContext, Native, Run, data};
+use chrono::{DateTime, Utc};
 use egui_charts::studies::{
-    ConfiguredStudy, Indicator, IndicatorFactory, InputKind, InputValue, StudySource,
+    ConfiguredStudy, Indicator, IndicatorFactory, InputKind, InputValue, StudyDataRequest,
+    StudySource,
 };
 use std::sync::{Arc, Mutex};
 
@@ -123,14 +125,26 @@ pub(crate) fn unreadable(name: &str, study: &dyn Indicator) -> Option<String> {
 }
 
 /// Why study `name`, with the inputs a call gives, cannot run on a script's bars, checked on the
-/// first bar the call runs: it needs data that only the chart supplies.
+/// first bar the call runs: it needs order flow, which only the chart supplies. The histories a
+/// study requests, the script's study requests from the chart in turn.
 pub(crate) fn unsupplied(name: &str, study: &dyn Indicator) -> Option<String> {
-    if !study.data_requests().is_empty() {
-        Some(format!("{name} needs histories a script cannot supply"))
-    } else if !study.order_flow_inputs().is_empty() {
-        Some(format!("{name} needs order flow a script cannot supply"))
-    } else {
-        None
+    (!study.order_flow_inputs().is_empty())
+        .then(|| format!("{name} needs order flow a script cannot supply"))
+}
+
+/// The earlier of two times a study reads a history from, `None` standing for `first`, the time
+/// of the first bar, which is what a study that states no time reads from.
+pub(crate) fn earliest(
+    a: Option<DateTime<Utc>>,
+    b: Option<DateTime<Utc>>,
+    first: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(start), None) | (None, Some(start)) => {
+            first.is_none_or(|first| start < first).then_some(start)
+        }
+        (None, None) => None,
     }
 }
 
@@ -224,6 +238,9 @@ pub(crate) struct Instance {
     /// The line the call reads, of how many the study computes.
     line: usize,
     lines: usize,
+    /// The histories the study read at its last update, with the revision of each, 0 for one
+    /// not supplied.
+    revisions: Vec<(StudyDataRequest, u64)>,
     /// Where the call is.
     pub span: Span,
 }
@@ -237,11 +254,24 @@ impl std::fmt::Debug for Instance {
 }
 
 impl Instance {
-    /// Study call `site` of `spec` with the inputs `args`, made at `span` and not yet calculated.
-    fn new(spec: &ScriptSpec, site: usize, args: Vec<Arg>, span: Span) -> Result<Self, Refusal> {
+    /// Study call `site` of `spec` with the inputs `args`, made at `span` on bars of `chart`, in
+    /// a `strategy` or a study, and not yet calculated.
+    fn new(
+        spec: &ScriptSpec,
+        site: usize,
+        args: Vec<Arg>,
+        span: Span,
+        chart: &ChartContext,
+        strategy: bool,
+    ) -> Result<Self, Refusal> {
         let decl = &spec.studies[site];
         let name = &decl.name;
         let mut study = decl.prototype.lock().clone_box();
+        // Over the bars of another history the chart's context does not hold.
+        let history = |arg: &Arg| matches!(arg, Arg::Series(SeriesRef::History { .. }));
+        if !args.iter().any(history) {
+            chart.apply(&mut *study);
+        }
         let defaults = study.line_names();
         let mut source = None;
         for (place, (given, arg)) in decl.inputs.iter().zip(&args).enumerate() {
@@ -283,6 +313,11 @@ impl Instance {
                 .map_err(|error| fault(error.to_string()))?;
         }
         let refuse = |message: String| Err((None, message));
+        if strategy && !study.data_requests().is_empty() {
+            return refuse(format!(
+                "{name} needs other histories, which a strategy script cannot read"
+            ));
+        }
         if let Some(message) = unsupplied(name, &*study) {
             return refuse(message);
         }
@@ -302,13 +337,15 @@ impl Instance {
             lines: study.line_count(),
             study,
             line,
+            revisions: Vec::new(),
             span,
         })
     }
 
-    /// Bring the study up to date after the bars from `from` changed, or for a source of another
-    /// history after the bars of it that the current request changed.
-    fn update(&mut self, columns: &Columns, from: usize) {
+    /// Bring the study up to date after the bars from `from` changed, reading the histories it
+    /// requests of `native`, or for a source of another history after the bars of it that the
+    /// current request changed.
+    fn update(&mut self, columns: &Columns, from: usize, native: &[Native]) {
         let bars = &columns.bars;
         let source = match self.source {
             Some(SeriesRef::Study(at)) => columns.studies.get(at),
@@ -318,10 +355,37 @@ impl Instance {
             Some(_) => columns.fed.as_ref(),
             None => None,
         };
-        match source {
-            Some(source) => self.study.update_source(bars, from, source),
-            None => self.study.update(bars, from),
+        if let Some(source) = source {
+            self.study.update_source(bars, from, source);
+            return;
         }
+        let requests = self.study.data_requests();
+        if requests.is_empty() {
+            self.study.update(bars, from);
+            self.revisions.clear();
+            return;
+        }
+        let slot = |request: &StudyDataRequest| native.iter().find(|slot| slot.request == *request);
+        let revision = |request: &StudyDataRequest| slot(request).map_or(0, |slot| slot.revision);
+        let read: Vec<_> = (requests.iter())
+            .map(|request| (request.clone(), revision(request)))
+            .collect();
+        // A history read otherwise than at the last update changes the study from its first bar.
+        let from = if read == self.revisions { from } else { 0 };
+        self.revisions = read;
+        let sources: Vec<_> = (requests.iter())
+            .filter_map(|request| Some(slot(request)?.history.as_ref()?.data_for(request)))
+            .collect();
+        self.study.update_data(bars, from, &sources);
+    }
+
+    /// The histories the study requests, each with the oldest time it reads of it.
+    fn requests(&self) -> impl Iterator<Item = (StudyDataRequest, Option<DateTime<Utc>>)> + '_ {
+        let requests = self.study.data_requests();
+        requests.into_iter().map(|request| {
+            let start = self.study.data_start(&request);
+            (request, start)
+        })
     }
 
     /// Bring the study up to date over the bars of history `at`, whose `field` its source reads.
@@ -377,7 +441,9 @@ impl Run {
             return Err(stopped);
         }
         let spec = self.spec.clone();
-        self.instances.push(Instance::new(&spec, site, args, span)?);
+        let strategy = self.decision.is_some();
+        let instance = Instance::new(&spec, site, args, span, &self.chart, strategy)?;
+        self.instances.push(instance);
         self.columns.studies.push(Vec::new());
         if self.bytes() > self.clock.limits.memory {
             self.halt(Stop::Memory);
@@ -395,7 +461,7 @@ impl Run {
     /// has read.
     pub fn update_study(&mut self, at: usize, from: usize) -> bool {
         let instance = &mut self.instances[at];
-        instance.update(&self.columns, from);
+        instance.update(&self.columns, from, &self.native);
         let len = self.columns.bars.len();
         let line = instance.study.values().line(instance.line);
         // Over another history, each bar takes the value on the bar of that history it reads.
@@ -414,6 +480,29 @@ impl Run {
         column.extend_from_slice(&values[column.len().min(values.len())..]);
         column.resize(len, f64::NAN);
         changed
+    }
+
+    /// The histories the studies called request, each once in the order they were first called,
+    /// with the oldest time any of them reads of it.
+    pub fn requests(&self) -> Vec<(StudyDataRequest, Option<DateTime<Utc>>)> {
+        let first = self.columns.bars.first().map(|bar| bar.time);
+        let mut requests: Vec<(StudyDataRequest, Option<DateTime<Utc>>)> = Vec::new();
+        for (request, start) in self.instances.iter().flat_map(Instance::requests) {
+            match requests.iter_mut().find(|(known, _)| *known == request) {
+                Some((_, known)) => *known = earliest(*known, start, first),
+                None => requests.push((request, start)),
+            }
+        }
+        requests
+    }
+
+    /// The call site that requests `request` first, if one does.
+    pub fn requester(&self, request: &StudyDataRequest) -> Option<Span> {
+        let reads = |instance: &&Instance| instance.study.data_requests().contains(request);
+        self.instances
+            .iter()
+            .find(reads)
+            .map(|instance| instance.span)
     }
 }
 
