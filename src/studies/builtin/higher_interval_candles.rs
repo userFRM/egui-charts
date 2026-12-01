@@ -226,8 +226,10 @@ impl HigherIntervalCandles {
         let daily_open = |clock: &BarClock, label| clock.open_on_date(calendar.trading_date(label));
         let daily_periods = daily.filter(|_| reads_daily).and_then(|daily| {
             let clock = daily.clock.for_timeframe(interval);
-            let bars: Vec<_> = daily
-                .bars
+            // Only the periods from the first rebuilt one on are read.
+            let first = daily_open(&clock, periods.first()?.1.time)?;
+            let from = daily.bars.partition_point(|bar| bar.time < first);
+            let bars: Vec<_> = daily.bars[from..]
                 .iter()
                 .filter(|bar| crate::data::merge::valid(bar))
                 .cloned()
