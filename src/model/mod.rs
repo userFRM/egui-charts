@@ -189,6 +189,115 @@ mod tests {
     }
 
     #[test]
+    fn price_based_transforms_skip_whitespace_bars() {
+        fn minute(m: i64) -> DateTime<Utc> {
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap() + Duration::minutes(m)
+        }
+        fn at(time: DateTime<Utc>) -> i64 {
+            (time - minute(0)).num_minutes()
+        }
+        // (open, high, low, close) at minutes 1, 3 and 5
+        let priced: Vec<Bar> = [
+            (10.0, 11.0, 10.0, 11.0),
+            (11.0, 12.0, 11.0, 12.0),
+            (12.0, 12.0, 9.0, 9.0),
+        ]
+        .into_iter()
+        .zip([1, 3, 5])
+        .map(|((o, h, l, c), m)| Bar::new(minute(m), o, h, l, c, 0.0))
+        .collect();
+        // (first price, last price, minute) of each element; the minute is its newest time.
+        type Element = (f64, f64, i64);
+        type Run = dyn Fn(&[Bar]) -> Vec<Element>;
+        let cases: [(&str, &Run, &[Element]); 6] = [
+            (
+                "line break",
+                &|b| {
+                    to_line_break_lines(b, &LineBreakConfig::new(3))
+                        .iter()
+                        .map(|e| (e.open, e.close, at(e.ts)))
+                        .collect()
+                },
+                &[(10.0, 11.0, 1), (11.0, 12.0, 3), (11.0, 9.0, 5)],
+            ),
+            (
+                "kagi",
+                &|b| {
+                    to_kagi_lines(b, &KagiConfig::new(0.5))
+                        .iter()
+                        .map(|e| (e.start_price, e.end_price, at(e.ts)))
+                        .collect()
+                },
+                &[(11.0, 12.0, 5), (12.0, 9.0, 5)],
+            ),
+            (
+                "point and figure",
+                &|b| {
+                    to_pnf_columns(b, &PointFigureConfig::new(1.0, 3))
+                        .iter()
+                        .map(|e| (e.start_price, e.end_price, at(e.end_time)))
+                        .collect()
+                },
+                &[(11.0, 12.0, 3), (11.0, 9.0, 5)],
+            ),
+            // ATR over two bars: true ranges 1 and 3 give boxes of 2.
+            (
+                "point and figure, ATR 2",
+                &|b| {
+                    to_pnf_columns(b, &PointFigureConfig::new(1.0, 3).with_atr(2))
+                        .iter()
+                        .map(|e| (e.start_price, e.end_price, at(e.end_time)))
+                        .collect()
+                },
+                &[(10.0, 12.0, 3)],
+            ),
+            // Three priced bars are too few for ATR 4, so the box stays 1.
+            (
+                "point and figure, ATR 4",
+                &|b| {
+                    to_pnf_columns(b, &PointFigureConfig::new(1.0, 3).with_atr(4))
+                        .iter()
+                        .map(|e| (e.start_price, e.end_price, at(e.end_time)))
+                        .collect()
+                },
+                &[(11.0, 12.0, 3), (11.0, 9.0, 5)],
+            ),
+            (
+                "range bars, ATR 2",
+                &|b| {
+                    to_range_bars_from_ohlc(b, &RangeBarConfig::new(10.0).with_atr(2, 1.0))
+                        .iter()
+                        .map(|e| (e.open, e.close, at(e.end_time)))
+                        .collect()
+                },
+                &[(10.0, 12.0, 3), (12.0, 10.0, 5), (10.0, 9.0, 5)],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, run, want) in cases {
+            // (where, index and minute of the whitespace bar)
+            for (place, gap) in [
+                ("none", None),
+                ("leading", Some((0, 0))),
+                ("middle", Some((2, 4))),
+                ("trailing", Some((3, 6))),
+            ] {
+                let mut bars = priced.clone();
+                if let Some((index, m)) = gap {
+                    bars.insert(index, Bar::whitespace(minute(m)));
+                }
+                let got = run(&bars);
+                if got != want {
+                    failures.push(format!(
+                        "{name}, {place} whitespace: {got:?}, want {want:?}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn price_based_charts_keep_their_newest_elements_over_the_limit() {
         let alternating = |n: usize| flat_bars((0..n).map(|i| [100.0, 110.0][i % 2]));
         // Each series produces more elements than the limit, twice as many for Renko and range bars.
