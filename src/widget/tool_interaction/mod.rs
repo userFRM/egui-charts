@@ -1326,9 +1326,10 @@ mod tests {
         }
     }
 
-    /// A key that a chart shortcut took anchors no drawing at the pointer, also when a held key
-    /// repeats within the pass and when the host dispatches the shortcuts or adds the press itself
-    /// before it shows the chart. A key that no shortcut takes is a click.
+    /// A key that a chart shortcut took anchors no drawing at the pointer and keeps live edge
+    /// tracking, also when a held key repeats within the pass and when the host dispatches the
+    /// shortcuts or adds the press itself before it shows the chart. A key that no shortcut takes
+    /// is a click.
     #[test]
     fn keys_taken_by_shortcuts_do_not_click_the_chart() {
         enum Host {
@@ -1369,6 +1370,7 @@ mod tests {
             chart
                 .drawings_mut()
                 .set_active_tool(Some(DrawingToolType::TrendLine));
+            chart.enable_tracking_mode();
             let press = Event::Key {
                 key,
                 physical_key: None,
@@ -1394,6 +1396,7 @@ mod tests {
             })
             .drop_without_applying_deltas();
             assert_eq!(chart.drawings().curr_drawing.is_none(), taken, "{name}");
+            assert_eq!(chart.is_tracking_mode_active(), taken, "{name}");
         }
     }
 

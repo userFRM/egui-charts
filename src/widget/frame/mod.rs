@@ -903,8 +903,6 @@ impl Chart {
         let mut time_response =
             shared_plot.map_or_else(|| response.clone(), |plot| response.union(plot.clone()));
         time_response.flags.remove(readout_flags);
-        // Handle tracking mode
-        self.handle_tracking_mode(ui, &time_response);
 
         // Request focus on hover for keyboard shortcuts
         self.request_focus_if_needed(&mut time_response);
@@ -940,6 +938,8 @@ impl Chart {
                     .remove(egui::response::Flags::FAKE_PRIMARY_CLICKED);
             }
         }
+        // Handle tracking mode, after the keys: one a shortcut took is not a click that ends it.
+        self.handle_tracking_mode(ui, &time_response);
         // The market order keys press the buttons of the frame the user saw; this frame sets
         // the flag again where it draws them.
         self.quote_buttons = false;
