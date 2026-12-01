@@ -54,6 +54,8 @@ pub struct IndicatorSettingsDialog {
     inputs: Vec<StudyInput>,
     /// Inputs as staged that the previewed study no longer lists, for when it lists them again.
     withdrawn: Vec<StudyInput>,
+    /// Ids of the inputs the study has listed right after a preview, before it ran again.
+    listed: std::collections::BTreeSet<String>,
     /// The edited study's name, for the title.
     study: String,
     line_names: Vec<String>,
@@ -232,6 +234,7 @@ impl IndicatorSettingsDialog {
         });
         self.inputs = study.inputs();
         self.withdrawn.clear();
+        self.listed.clear();
         self.study = study.name().to_owned();
         self.read_plots(study);
         self.gradient_names = study.gradients().iter().map(|fill| fill.name).collect();
@@ -264,33 +267,43 @@ impl IndicatorSettingsDialog {
             .collect();
     }
 
-    /// Offers the inputs `study` lists while it previews `staged`, as inputs can add or remove
-    /// others, such as the multipliers of a band count. Inputs offered before stay as staged,
-    /// with the defaults they opened with.
+    /// Offers the inputs the last edit of `staged` adds to the list of the previewed `study`, such
+    /// as the multipliers of a band count, and withdraws those it removes. Inputs offered before
+    /// stay as staged, with the defaults they opened with. The study has not run since the edit
+    /// and can list other inputs once it has, so only what differs from the lists read after
+    /// earlier previews changes the rows.
     fn read_inputs(&mut self, study: &dyn Indicator, staged: &[(String, InputValue)]) {
         let listed = study.inputs();
-        // A row whose own value ends its listing stays while it is edited.
-        let before = (self.previewed.as_ref()).map_or(staged, |edit| edit.inputs.as_slice());
-        let mut edited = staged
-            .iter()
-            .filter(|input| !before.contains(input))
-            .peekable();
-        if edited.peek().is_some()
-            && !edited.any(|(id, _)| listed.iter().any(|input| input.id == *id))
-        {
-            return;
-        }
-        let mut known = std::mem::take(&mut self.inputs);
-        known.append(&mut self.withdrawn);
-        for input in listed {
-            if let Some(at) = known.iter().position(|kept| kept.id == input.id) {
-                self.inputs.push(known.remove(at));
-            } else if !CHART_INPUT_IDS.contains(&input.id.as_str()) {
-                // The chart's inputs can be listed only until the study has run on its bars.
-                self.inputs.push(input);
+        if let Some(before) = &self.previewed {
+            let lists = |id: &str| listed.iter().any(|input| input.id == id);
+            let mut edited = staged.iter().filter(|input| !before.inputs.contains(input));
+            // A row whose own value ends its listing stays while it is edited.
+            if !edited.any(|(id, _)| lists(id)) {
+                return;
+            }
+            let gone =
+                |input: &mut StudyInput| self.listed.contains(&input.id) && !lists(&input.id);
+            self.withdrawn.extend(self.inputs.extract_if(.., gone));
+            let mut at = 0;
+            for input in &listed {
+                let same = |row: &StudyInput| row.id == input.id;
+                if let Some(row) = self.inputs.iter().position(same) {
+                    at = row;
+                } else if let Some(row) = self.withdrawn.iter().position(same) {
+                    self.inputs.insert(at, self.withdrawn.remove(row));
+                } else if !self.listed.contains(&input.id)
+                    // Apply would refuse a calculation input added here once a later edit
+                    // withdraws it. Offset is 0 by then, which always applies.
+                    && !CHART_INPUT_IDS[1..].contains(&input.id.as_str())
+                {
+                    self.inputs.insert(at, input.clone());
+                } else {
+                    continue;
+                }
+                at += 1;
             }
         }
-        self.withdrawn = known;
+        self.listed.extend(listed.into_iter().map(|input| input.id));
     }
 
     /// Open on a chart study and offer other studies' outputs, excluding cycles, to the input
@@ -997,8 +1010,9 @@ mod tests {
     use super::*;
     use crate::studies::{ConfiguredStudy, SMA};
 
-    /// Stages `inputs`, shows the previewing dialog until it settles, then clicks `press` if
-    /// given. Returns how many of the Band 1 to 3 multipliers it offered and the applied edit.
+    /// Shows the previewing dialog, stages `inputs` after its first frame and clicks `press`, if
+    /// given, once it has settled. Returns how many of the Band 1 to 3 multipliers it offered
+    /// and the applied edit.
     fn show_preview(
         dialog: &mut IndicatorSettingsDialog,
         chart: &mut crate::widget::Chart,
@@ -1007,17 +1021,18 @@ mod tests {
     ) -> (usize, Option<StudyEdit>) {
         use egui_kittest::{Harness, kittest::Queryable};
 
-        for (id, value) in inputs {
-            let input = dialog.inputs.iter_mut().find(|input| input.id == *id);
-            input.unwrap().value = value.clone();
-        }
         let mut applied = None;
+        let mut edits = inputs.iter();
         let mut harness = Harness::builder()
             .with_context_setup(egui_extras::install_image_loaders)
             .with_size(egui::vec2(1440.0, 900.0))
             .build_ui(|ui| {
                 if let Some(edit) = dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), chart) {
                     applied = Some(edit);
+                }
+                for (id, value) in edits.by_ref() {
+                    let input = dialog.inputs.iter_mut().find(|input| input.id == *id);
+                    input.unwrap().value = value.clone();
                 }
             });
         harness.run();
@@ -1101,18 +1116,17 @@ mod tests {
         assert_eq!(study(&chart).1, Some(Number(3.0)));
     }
 
-    /// The offered inputs follow the study's list, even for a study that refuses those it does
-    /// not list. A row being edited stays, the chart's inputs listed only until the study has
-    /// run are not offered, and Apply keeps the edit of one withdrawn since.
+    /// Edits add and withdraw the inputs they change in the study's list, even for a study that
+    /// refuses those it does not list. A row being edited stays, as do inputs listed only once
+    /// the study has run, and those listed only until then are not offered. Apply keeps the edit
+    /// of a chart input withdrawn since.
     #[test]
-    fn previews_keep_the_row_being_edited_and_the_chart_inputs() {
-        use crate::studies::{
-            IndicatorFactory, IndicatorValues, StochasticMomentumIndex, StudyDataRequest,
-        };
-        use InputValue::{Choice, Integer, Length};
+    fn previews_change_only_the_inputs_an_edit_adds_or_removes() {
+        use crate::studies::{IndicatorFactory, IndicatorValues, StochasticMomentumIndex};
+        use InputValue::{Choice, Integer, Length, Text};
 
-        /// A host's study with a slot per count. Once it has run it requests a history it cannot
-        /// follow to another interval.
+        /// A host's study with a slot per count and an input to set up or, once it has run, for
+        /// what it found.
         #[derive(Default)]
         struct Slots {
             count: usize,
@@ -1141,13 +1155,8 @@ mod tests {
                     ..Slots::default()
                 })
             }
-            fn data_requests(&self) -> Vec<StudyDataRequest> {
-                let request = StudyDataRequest {
-                    symbol: String::new(),
-                    timeframe: Some(Timeframe::Hour1),
-                    metric: None,
-                };
-                self.ran.then_some(request).into_iter().collect()
+            fn draws_on_other_bars(&self) -> bool {
+                false
             }
             fn inputs(&self) -> Vec<StudyInput> {
                 let length = |id: String, value| {
@@ -1155,12 +1164,13 @@ mod tests {
                 };
                 std::iter::once(length("count".into(), self.count))
                     .chain((1..=self.count).map(|slot| length(format!("slot_{slot}"), slot)))
+                    .chain([length(if self.ran { "found" } else { "setup" }.into(), 1)])
                     .collect()
             }
             fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), StudyError> {
                 match value {
                     Length(count) if id == "count" => self.count = count,
-                    _ if self.inputs().iter().any(|input| input.id == id) => {}
+                    _ if id == "found" || self.inputs().iter().any(|input| input.id == id) => {}
                     _ => return Err(StudyError::UnknownInput(id.into())),
                 }
                 Ok(())
@@ -1175,16 +1185,23 @@ mod tests {
 
         let id = chart.add_indicator(Box::new(Slots::default()));
         assert!(dialog.open_for_chart(&chart, id));
-        for count in [3, 1] {
+        for (count, slots) in [(3, vec!["slot_1", "slot_2", "slot_3"]), (1, vec!["slot_1"])] {
             show_preview(&mut dialog, &mut chart, &[("count", Length(count))], None);
-            assert_eq!(offers(&dialog, "slot_3"), count == 3, "{count}");
-            assert!(!offers(&dialog, "calculation_timeframe"), "{count}");
+            let ids = dialog.inputs.iter().map(|input| input.id.as_str());
+            assert!(
+                ids.eq(["count"].into_iter().chain(slots).chain(["found"])),
+                "{count}"
+            );
         }
+        assert_eq!(
+            dialog.inputs[0].default,
+            Length(0),
+            "as the dialog opened it"
+        );
 
         // Equal smoothing lengths are listed as one input.
         let id = chart.add_indicator(Box::new(StochasticMomentumIndex::new(10, 2, 4, 3)));
         assert!(dialog.open_for_chart(&chart, id));
-        show_preview(&mut dialog, &mut chart, &[], None);
         for length in [2, 25, 2] {
             show_preview(
                 &mut dialog,
@@ -1214,6 +1231,30 @@ mod tests {
         let study = chart.indicator_mut(id).unwrap();
         study.apply_settings(&edit.inputs, edit.settings).unwrap();
         assert!(!study.inputs().iter().any(|input| input.id == "plot_offset"));
+        // Without a pair Offset is offered at once.
+        assert!(dialog.open_for_chart(&chart, id));
+        show_preview(&mut dialog, &mut chart, &[("cross_first", Choice(0))], None);
+        let offset = [("plot_offset", Integer(3))];
+        let (_, edit) = show_preview(&mut dialog, &mut chart, &offset, Some("Apply"));
+        let edit = edit.unwrap();
+        let study = chart.indicator_mut(id).unwrap();
+        study.apply_settings(&edit.inputs, edit.settings).unwrap();
+        let mut inputs = study.inputs().into_iter();
+        assert!(inputs.any(|input| input.id == "plot_offset" && input.value == Integer(3)));
+
+        // An empty symbol list makes the chart's Symbol available, and the next one withdraws it.
+        let mut study = IndicatorFactory::new().create("Performance").unwrap();
+        study.set_input("symbols", Text("AAA".into())).unwrap();
+        let id = chart.add_indicator(study);
+        assert!(dialog.open_for_chart(&chart, id));
+        for symbols in ["", "BBB"] {
+            let edit = [("symbols", Text(symbols.into()))];
+            show_preview(&mut dialog, &mut chart, &edit, None);
+        }
+        let (_, edit) = show_preview(&mut dialog, &mut chart, &[], Some("Apply"));
+        let edit = edit.unwrap();
+        let study = chart.indicator_mut(id).unwrap();
+        study.apply_settings(&edit.inputs, edit.settings).unwrap();
     }
 
     /// A source edit must change the basis without flattening Keltner's range bars. All three
