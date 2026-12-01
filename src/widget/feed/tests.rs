@@ -7367,7 +7367,7 @@ fn trading_hours_reload_history_paging_and_subscription_together() {
 
 /// A symbol asks for nothing but its instrument until resolve answers, then asks for history and
 /// live updates only in an interval the answer allows. A failed resolve loads history without a
-/// subscription.
+/// subscription. Metadata the host supplies meanwhile changes none of this.
 #[test]
 fn intervals_the_instrument_rules_out_are_not_requested() {
     fn daily() -> Instrument {
@@ -7479,6 +7479,74 @@ fn intervals_the_instrument_rules_out_are_not_requested() {
     let calls = feed.calls();
     assert_eq!(calls[0], history("B", Timeframe::Min5, None));
     assert!(matches!(calls[1], Call::Subscribe(..)), "{calls:?}");
+
+    // What a load asks for follows the previous answer and this one, not the metadata the host
+    // supplies while this one is outstanding, and it asks for the latest page at most once.
+    let allows = || Instrument::new("A");
+    let fails = || Err(FeedError::SymbolNotFound("A".into()));
+    for (name, previous, supplied, answer, pages) in [
+        ("first load", None, Some(allows()), Ok(allows()), 1),
+        ("first load fails", None, Some(allows()), fails(), 1),
+        ("allowed, cleared", Some(allows()), None, Ok(allows()), 1),
+        ("allowed, cleared, fails", Some(allows()), None, fails(), 1),
+        (
+            "allowed, host rules out",
+            Some(allows()),
+            Some(daily()),
+            Ok(allows()),
+            1,
+        ),
+        (
+            "ruled out, host allows",
+            Some(daily()),
+            Some(allows()),
+            Ok(allows()),
+            1,
+        ),
+        ("ruled out, cleared, fails", Some(daily()), None, fails(), 0),
+    ] {
+        let feed = Arc::new(Script::default());
+        let answer_pages = || {
+            for reply in std::mem::take(&mut *feed.pages.lock().unwrap()) {
+                reply.send(page(bars(10), true));
+            }
+        };
+        let mut chart = fed(&feed, Some("A"));
+        let mut frames = Frames::new();
+        frames.run(&mut chart);
+        if let Some(previous) = previous {
+            feed.resolve().send(Ok(previous));
+            frames.run(&mut chart);
+            answer_pages();
+            frames.run(&mut chart);
+            chart.reload_feed();
+            feed.calls();
+            frames.run(&mut chart);
+        }
+        chart.set_instrument(supplied);
+        feed.resolve().send(answer.clone());
+        frames.run(&mut chart);
+        let mut calls = feed.calls();
+        calls.retain(|call| matches!(call, Call::History(_) | Call::Subscribe(..)));
+        let asked = calls
+            .iter()
+            .take_while(|call| matches!(call, Call::History(_)));
+        assert_eq!(asked.count(), pages, "{name}: {calls:?}");
+        // Live updates follow the page, and a failed resolve has none.
+        assert_eq!(
+            calls.len() - pages,
+            usize::from(answer.is_ok()),
+            "{name}: {calls:?}"
+        );
+        answer_pages();
+        frames.run(&mut chart);
+        let state = chart.feed_state(SeriesId::MAIN).unwrap();
+        assert!(!state.loading_history, "{name}");
+        assert_eq!(chart.bars(SeriesId::MAIN).is_empty(), pages == 0, "{name}");
+        if let Err(error) = answer {
+            assert_eq!(state.last_error, Some(error), "{name}");
+        }
+    }
 }
 
 /// Resolving an exchange zone must realign history, live aggregation and the countdown

@@ -115,6 +115,7 @@ pub(crate) struct FeedLink {
     )>,
     trade_cursor: Option<chrono::DateTime<chrono::Utc>>,
     initial_trades: InitialTrades,
+    latest_page: LatestPage,
     depth_cursor: Option<chrono::DateTime<chrono::Utc>>,
     /// No older trades remain to be loaded.
     trades_complete: bool,
@@ -137,6 +138,18 @@ enum InitialTrades {
     Waiting,
     Wanted,
     Requested,
+}
+
+/// What the last reload did about the latest page of history, read once its resolve request is
+/// answered. The instrument the chart shows cannot tell: the host may replace it meanwhile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LatestPage {
+    /// Not asked for: without a previous answer the page waits for this one.
+    Waiting,
+    /// Asked for: the previous answer allows the interval.
+    Requested,
+    /// Not asked for: the previous answer rules the interval out.
+    RuledOut,
 }
 
 #[derive(Clone)]
@@ -263,6 +276,7 @@ impl FeedLink {
             bar_cursor: None,
             trade_cursor: None,
             initial_trades: InitialTrades::Waiting,
+            latest_page: LatestPage::Waiting,
             depth_cursor: None,
             trades_complete: false,
             heatmap: self.heatmap.is_some().then(Default::default),
@@ -661,6 +675,7 @@ impl Chart {
             bar_cursor: None,
             trade_cursor: None,
             initial_trades: InitialTrades::Waiting,
+            latest_page: LatestPage::Waiting,
             depth_cursor: None,
             trades_complete: false,
             heatmap: None,

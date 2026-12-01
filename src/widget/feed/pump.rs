@@ -2,8 +2,8 @@
 //! feed for, how the answers are applied and how failed requests are retried.
 
 use super::{
-    FeedLink, InitialTrades, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN, TRADE_CAPACITY,
-    lock, resolve, retry_delay,
+    FeedLink, InitialTrades, LatestPage, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN,
+    TRADE_CAPACITY, lock, resolve, retry_delay,
 };
 use crate::data::inbox::Answer;
 use crate::data::merge::{Origin, same_values};
@@ -203,7 +203,7 @@ impl Chart {
                         // Without an instrument nothing rules the interval out.
                         let unknown = final_failure
                             && self.conversion.is_none()
-                            && self.legend_instrument.is_none();
+                            && link.latest_page == LatestPage::Waiting;
                         self.request_failed(&mut link, request, failures, error, now);
                         if unknown {
                             self.request_latest(&mut link);
@@ -637,8 +637,14 @@ impl Chart {
         if link.initial_trades == InitialTrades::Requested {
             link.initial_trades = InitialTrades::Waiting;
         }
+        let timeframe = self.timeframe.unwrap_or_default();
         // A changed symbol or conversion drops the instrument of the earlier request: this one
         // describes the chart's symbol, whatever its own `symbol` holds.
+        link.latest_page = match &link.instrument {
+            None => LatestPage::Waiting,
+            Some(known) if supports(known, timeframe) => LatestPage::Requested,
+            Some(_) => LatestPage::RuledOut,
+        };
         self.legend_instrument = link.instrument.take();
         self.state.price_scale_mut().set_instrument_precision(None);
         self.state.price_scale_mut().set_instrument_ticks(None);
@@ -681,7 +687,6 @@ impl Chart {
         link.trades.from_start &= retain_trades;
         self.set_quote(None);
         link.paging_stopped = false;
-        let timeframe = self.timeframe.unwrap_or_default();
         link.clock = clock;
         link.rebuild_bubbles(&[]);
         if resume {
@@ -706,11 +711,11 @@ impl Chart {
         }
         let reply = link.reply(Request::Resolve);
         resolve(&*link.feed, &self.symbol, self.conversion.as_deref(), reply);
-        match &self.legend_instrument {
+        match link.latest_page {
             // The answer may rule the interval out: its history waits for it.
-            None => self.feed.loading_history = true,
-            Some(known) if supports(known, timeframe) => self.request_latest(link),
-            Some(_) => self.rule_out(link),
+            LatestPage::Waiting => self.feed.loading_history = true,
+            LatestPage::Requested => self.request_latest(link),
+            LatestPage::RuledOut => self.rule_out(link),
         }
     }
 
@@ -748,9 +753,9 @@ impl Chart {
         self.feed.last_error = Some(FeedError::NotSupported);
     }
 
-    /// Subscribes to live updates once the symbol resolved, asks for the latest page unless the
-    /// previous answer already did, and starts eager trade history. An interval the instrument
-    /// rules out gets none of them.
+    /// Subscribes to live updates once the symbol resolved, asks for the latest page unless
+    /// `reload` already did, and starts eager trade history. An interval the instrument rules out
+    /// gets none of them.
     fn subscribe(&mut self, link: &mut FeedLink, instrument: Instrument) {
         self.state
             .price_scale_mut()
@@ -759,9 +764,6 @@ impl Chart {
             .price_scale_mut()
             .set_instrument_ticks(Some(&instrument));
         let timeframe = self.timeframe.unwrap_or_default();
-        // `reload` asked for the latest page only when the previous answer allowed the interval.
-        let requested =
-            (self.legend_instrument.as_ref()).is_some_and(|known| supports(known, timeframe));
         let allowed = supports(&instrument, timeframe);
         link.instrument = Some(instrument);
         self.readout_revision = crate::model::next_revision();
@@ -781,7 +783,7 @@ impl Chart {
             self.rule_out(link);
             return;
         }
-        if !requested {
+        if link.latest_page != LatestPage::Requested {
             self.request_latest(link);
         }
         let tick_size = link.instrument.as_ref().and_then(|i| i.tick_size);
