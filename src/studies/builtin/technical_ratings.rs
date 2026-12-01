@@ -47,12 +47,15 @@
 //! neutral towards strong buy as the score rises to 0.2 and towards strong sell as it falls to
 //! -0.2, at half opacity plus a tenth for each of up to five preceding bars over which the score
 //! kept moving away from zero. Buy and sell colours fill table cells only. A Style-tab plot
-//! colour draws that plot in one colour; its declared colour, #A8ADBC, restores rating colours.
-//! The table lists its interval first and each chosen additional interval once, with the rating of each group
-//! the basis uses, each cell on its rating colour, followed by coverage. Other intervals
-//! default to 1h, 4h, 1D, 1W and 1M; a slot left at Chart interval adds no row. Host-supplied
-//! histories are requested from 2000 periods before the latest rated bar. The plot can wait
-//! for interval close while the table's first row shows the latest rating.
+//! colour draws that plot in one colour; its declared colour, #A8ADBC, restores the shading.
+//! A study saved with other rating colours before those shaded its columns keeps the columns it
+//! drew until its Original column colours input, listed while it is on, is turned off.
+//!
+//! The table lists its interval first and each chosen additional interval once, with the rating
+//! of each group the basis uses, each cell on its rating colour, followed by coverage. Other
+//! intervals default to 1h, 4h, 1D, 1W and 1M; a slot left at Chart interval adds no row.
+//! Host-supplied histories are requested from 2000 periods before the latest rated bar. The plot
+//! can wait for interval close while the table's first row shows the latest rating.
 
 use crate::model::{Bar, Timeframe};
 use crate::studies::palette;
@@ -310,6 +313,9 @@ pub struct TechnicalRatings {
     table_neutral_color: Color32,
     table_sell_color: Color32,
     table_strong_sell_color: Color32,
+    /// Shade the columns in [`ORIGINAL_COLORS`](Self::ORIGINAL_COLORS) instead of the rating
+    /// colours, as a study saved before those shaded them does. Listed while it is on.
+    original_columns: bool,
     table_header_color: Color32,
     table_text_color: Color32,
     /// The interval the rating is calculated on: the chart's, or its Interval's.
@@ -331,6 +337,14 @@ pub struct TechnicalRatings {
 }
 
 impl TechnicalRatings {
+    /// The neutral, positive and negative colours of the columns before the rating colours shaded
+    /// them, each with the id of the input that does now.
+    pub(crate) const ORIGINAL_COLORS: [(&'static str, Color32); 3] = [
+        ("table_neutral_color", palette::DISABLED),
+        ("table_strong_buy_color", palette::BLUE),
+        ("table_strong_sell_color", palette::BRIGHT_RED),
+    ];
+
     /// Ratings of the fixed components, with the table showing the rating's interval alone.
     ///
     /// ```
@@ -355,6 +369,7 @@ impl TechnicalRatings {
             table_neutral_color: palette::DISABLED,
             table_sell_color: Color32::from_rgb(239, 154, 154),
             table_strong_sell_color: palette::BRIGHT_RED,
+            original_columns: false,
             table_header_color: Color32::from_rgb(41, 91, 121),
             table_text_color: Color32::WHITE,
             timeframe: None,
@@ -709,6 +724,8 @@ impl Indicator for TechnicalRatings {
         table_neutral_color: color("Neutral colour"),
         table_sell_color: color("Sell colour"),
         table_strong_sell_color: color("Strong sell colour"),
+        original_columns: toggle("Original column colours")
+            if table_intervals in if self.original_columns { vec![0, 1] } else { Vec::new() },
         table_header_color: color("Table header colour"),
         table_text_color: color("Table text colour")
     ; {
@@ -889,14 +906,21 @@ impl Indicator for TechnicalRatings {
         if let Some(color) = self.plot_colors[line] {
             return Some(color);
         }
-        let endpoint = if value >= 0.0 {
-            self.table_strong_buy_color
+        let [neutral, strong_buy, strong_sell] = if self.original_columns {
+            Self::ORIGINAL_COLORS.map(|(_, color)| color)
         } else {
-            self.table_strong_sell_color
+            [
+                self.table_neutral_color,
+                self.table_strong_buy_color,
+                self.table_strong_sell_color,
+            ]
         };
-        let color = self
-            .table_neutral_color
-            .lerp_to_gamma(endpoint, (value.abs() / 0.2).min(1.0) as f32);
+        let endpoint = if value >= 0.0 {
+            strong_buy
+        } else {
+            strong_sell
+        };
+        let color = neutral.lerp_to_gamma(endpoint, (value.abs() / 0.2).min(1.0) as f32);
         let mut previous = value;
         let mut streak = 0;
         for at in (0..bar).rev().take(5) {

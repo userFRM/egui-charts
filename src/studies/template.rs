@@ -4,7 +4,7 @@ use crate::model::Timeframe;
 use crate::studies::{
     BollingerBands, CCI, ConfiguredStudy, EMA, Indicator, IndicatorFactory, InputValue, MACD,
     MARibbon, MoneyFlowIndex, OnBalanceVolume, RSI, Stochastic, StochasticRSI, StudyInput,
-    StudyScale, StudySettings, Volume, WilliamsAlligator,
+    StudyScale, StudySettings, TechnicalRatings, Volume, WilliamsAlligator,
 };
 
 /// Serializable inputs and presentation of one study. Hosts may resolve `name` through their
@@ -504,6 +504,23 @@ impl StudyTemplate {
         crate::studies::inputs::restoring(saved, || {
             study.apply_settings(&inputs, settings.clone())
         })?;
+        // Technical Ratings shaded its columns in fixed colours before its rating colours did. A
+        // study saved then keeps them where those colours differ. Its save lists its basis, or the
+        // lengths it had before that, while a host's defaults for new studies may list the colours
+        // alone.
+        let listed = |id: &str| self.inputs.iter().any(|(saved, _)| saved == id);
+        if study.name() == "Technical Ratings"
+            && !listed("original_columns")
+            && (listed("basis") || listed("fast"))
+            && study.inputs().iter().any(|input| {
+                TechnicalRatings::ORIGINAL_COLORS
+                    .iter()
+                    .any(|(id, color)| input.id == *id && input.value != InputValue::Color(*color))
+            })
+        {
+            // A host study of that name may not take the input.
+            let _ = study.set_input("original_columns", InputValue::Toggle(true));
+        }
         study.set_visible(template.visible);
         if let Some(scale) = template.scale {
             study.set_scale(scale);
@@ -1672,6 +1689,16 @@ impl StudyTemplate {
             template
                 .inputs
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
+            changed = true;
+        }
+        // A pane stored before the study had this input holds it whichever columns it draws.
+        if study == "Technical Ratings"
+            && !has("original_columns")
+            && let Some(input) = own.iter().find(|input| input.id == "original_columns")
+        {
+            template
+                .inputs
+                .push((input.id.clone(), input.value.clone()));
             changed = true;
         }
         // Restore the preset before explicit sources so saved symbols win over its side effects.
@@ -4835,21 +4862,15 @@ mod tests {
                 "Coverage"
             ]
         );
+        let older = saved;
         // The same study as saved once it had table inputs, its buy and neutral colours edited,
-        // shades its columns from the saved neutral colour; buy colours its table cells only.
+        // keeps the colours of its columns: those inputs colour its table alone.
         let saved: StudyTemplate = serde_json::from_str(
             r#"{"name":"Technical Ratings","inputs":[["fast",{"Length":10}],["medium",{"Length":50}],["slow",{"Length":200}],["simple",{"Toggle":true}],["exponential",{"Toggle":true}],["rsi",{"Toggle":true}],["rsi_period",{"Length":14}],["stochastic",{"Toggle":true}],["stochastic_period",{"Length":14}],["cci",{"Toggle":true}],["cci_period",{"Length":20}],["macd",{"Toggle":true}],["macd_fast",{"Length":12}],["macd_slow",{"Length":26}],["macd_signal",{"Length":9}],["momentum",{"Toggle":true}],["momentum_period",{"Length":10}],["basis",{"Choice":0}],["table_intervals",{"Toggle":false}],["table_position",{"Choice":8}],["table_size",{"Choice":2}],["table_strong_buy_color",{"Color":[41,98,255,255]}],["table_buy_color",{"Color":[0,255,0,255]}],["table_neutral_color",{"Color":[255,215,0,255]}],["table_sell_color",{"Color":[239,154,154,255]}],["table_strong_sell_color",{"Color":[244,67,54,255]}],["table_header_color",{"Color":[41,91,121,255]}],["table_text_color",{"Color":[255,255,255,255]}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TechnicalRatings.html","plots":[{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false}],"precision":2,"hidden_intervals":[],"interval_range":"All","levels":[{"value":null,"color":[46,78,123,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,77,77,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[11,11,12,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
         )
         .unwrap();
         let mut restored = saved.create().unwrap();
         restored.calculate(&bars);
-        fresh
-            .set_input("table_neutral_color", InputValue::Color(Color32::GOLD))
-            .unwrap();
-        fresh
-            .set_input("table_buy_color", InputValue::Color(Color32::GREEN))
-            .unwrap();
-        fresh.calculate(&bars);
         for at in 0..bars.len() {
             assert_eq!(
                 restored.plot_color(2, at),
@@ -4867,6 +4888,85 @@ mod tests {
                 Color32::GOLD
             ]]
         );
+        // So does one saved on origin/main 4a2355d72, once its components had no inputs, with its
+        // neutral colour edited to gold and its moving averages shown in orange, and the one from
+        // before the table inputs where a host's constructor sets that neutral colour. They keep
+        // them when it is edited again. A study saved with its rating colours unedited, saved since
+        // or created under host defaults that name a colour alone shades its columns in them. Flat
+        // bars score zero, which draws the neutral colour at half opacity.
+        let later: StudyTemplate = serde_json::from_str(
+            r#"{"name":"Technical Ratings","inputs":[["basis",{"Choice":0}],["table_intervals",{"Toggle":false}],["table_timeframes [0]",{"Timeframe":"Hour1"}],["table_timeframes [1]",{"Timeframe":"Hour4"}],["table_timeframes [2]",{"Timeframe":"Day1"}],["table_timeframes [3]",{"Timeframe":"Week1"}],["table_timeframes [4]",{"Timeframe":"Month1"}],["table_position",{"Choice":8}],["table_size",{"Choice":2}],["table_strong_buy_color",{"Color":[41,98,255,255]}],["table_buy_color",{"Color":[91,156,246,255]}],["table_neutral_color",{"Color":[255,215,0,255]}],["table_sell_color",{"Color":[239,154,154,255]}],["table_strong_sell_color",{"Color":[244,67,54,255]}],["table_header_color",{"Color":[41,91,121,255]}],["table_text_color",{"Color":[255,255,255,255]}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TechnicalRatings.html","plots":[{"color":[230,81,0,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[46,78,123,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,77,77,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[11,11,12,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        )
+        .unwrap();
+        let recolored = || {
+            let mut study =
+                ConfiguredStudy::new(Box::new(crate::studies::TechnicalRatings::default()));
+            let gold = InputValue::Color(Color32::GOLD);
+            study.set_input("table_neutral_color", gold).unwrap();
+            study
+        };
+        let mut host = IndicatorFactory::new();
+        host.register("Technical Ratings", move || Box::new(recolored()));
+        let mut defaults = StudyTemplate::from_study(&recolored());
+        defaults
+            .inputs
+            .retain(|(id, _)| id == "table_neutral_color");
+        let mut themed = IndicatorFactory::new();
+        themed.set_defaults(&[defaults]).unwrap();
+        let mut flat = bars.clone();
+        for bar in &mut flat {
+            (bar.open, bar.high, bar.low, bar.close) = (100.0, 100.25, 99.75, 100.0);
+        }
+        let drawn = |study: &mut Box<dyn Indicator>| {
+            study.calculate(&flat);
+            assert_eq!(study.values().value(2, 259), Some(0.0));
+            [0, 2].map(|line| study.plot_color(line, 259).unwrap())
+        };
+        let orange = Color32::from_rgb(230, 81, 0);
+        let grey = Color32::from_rgba_premultiplied(84, 87, 94, 128);
+        let gold = Color32::from_rgba_premultiplied(128, 108, 0, 128);
+        let red = Color32::from_rgba_premultiplied(128, 0, 0, 128);
+        for (mut study, columns, kept) in [
+            (older.create().unwrap(), [grey, orange], false),
+            (saved.create().unwrap(), [grey, grey], true),
+            (later.create().unwrap(), [orange, grey], true),
+            (older.create_with(&host).unwrap(), [grey, orange], true),
+            (
+                StudyTemplate::from_study(&recolored()).create().unwrap(),
+                [gold, gold],
+                false,
+            ),
+            (
+                themed.create("Technical Ratings").unwrap(),
+                [gold, gold],
+                false,
+            ),
+        ] {
+            // As restored or created, then saved and restored again.
+            for _ in 0..2 {
+                assert_eq!(drawn(&mut study), columns);
+                let json = serde_json::to_string(&StudyTemplate::from_study(study.as_ref()));
+                let saved: StudyTemplate = serde_json::from_str(&json.unwrap()).unwrap();
+                study = saved.create().unwrap();
+            }
+            study
+                .set_input("table_neutral_color", InputValue::Color(Color32::RED))
+                .unwrap();
+            let edited = columns.map(|color| if kept || color == orange { color } else { red });
+            assert_eq!(drawn(&mut study), edited);
+        }
+        // A drawing stored in that study's pane on origin/main finds the study restored, and the
+        // one a host recolours itself.
+        #[cfg(all(feature = "widget", feature = "drawings"))]
+        for study in [later.create().unwrap(), Box::new(recolored())] {
+            let pane = serde_json::from_str(
+                r#"{"studies":[["Technical Ratings",[["basis",{"Choice":0}],["table_intervals",{"Toggle":false}],["table_timeframes [0]",{"Timeframe":"Hour1"}],["table_timeframes [1]",{"Timeframe":"Hour4"}],["table_timeframes [2]",{"Timeframe":"Day1"}],["table_timeframes [3]",{"Timeframe":"Week1"}],["table_timeframes [4]",{"Timeframe":"Month1"}],["table_position",{"Choice":8}],["table_size",{"Choice":2}],["table_strong_buy_color",{"Color":[41,98,255,255]}],["table_buy_color",{"Color":[91,156,246,255]}],["table_neutral_color",{"Color":[255,215,0,255]}],["table_sell_color",{"Color":[239,154,154,255]}],["table_strong_sell_color",{"Color":[244,67,54,255]}],["table_header_color",{"Color":[41,91,121,255]}],["table_text_color",{"Color":[255,255,255,255]}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]]]],"rank":0}"#,
+            )
+            .unwrap();
+            let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+            let id = chart.add_indicator(study);
+            assert_eq!(chart.stored_pane_owner(&pane), Some(id.0));
+        }
         for basis in [0, 1, 2] {
             let mut study =
                 ConfiguredStudy::new(Box::new(crate::studies::TechnicalRatings::default()));
