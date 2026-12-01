@@ -844,13 +844,23 @@ impl IndicatorPane {
             max_val = max_val.max(price);
         }
 
-        for candle in indicator.candles().iter().filter(|candle| {
-            candle.bars.end > visible_range.start
-                && candle.bars.start < visible_range.end
-                && indicator.plot_style(candle.plot).visible
-        }) {
-            min_val = min_val.min(candle.bar.low);
-            max_val = max_val.max(candle.bar.high);
+        for (index, candle) in indicator
+            .candles()
+            .iter()
+            .enumerate()
+            .filter(|(_, candle)| {
+                candle.bars.end > visible_range.start
+                    && candle.bars.start < visible_range.end
+                    && indicator.plot_style(candle.plot).visible
+            })
+        {
+            let [low, high] = indicator
+                .candle_box(index)
+                .map_or([candle.bar.low, candle.bar.high], |[upper, lower]| {
+                    [lower, upper]
+                });
+            min_val = min_val.min(low);
+            max_val = max_val.max(high);
         }
 
         for plot in indicator.volume_profiles(visible_range.clone()) {
@@ -966,6 +976,25 @@ mod tests {
         settings.plots[0].visible = false;
         study.apply_settings(&[], settings).unwrap();
         assert_eq!(pane.calculate_y_range(&study, &(0..3)), (0.0, 100.0));
+        settings = study.settings();
+        settings.plots[0].visible = true;
+        study.apply_settings(&[], settings).unwrap();
+        study
+            .set_input("calculation", crate::studies::InputValue::Choice(3))
+            .unwrap();
+        study.calculate(&[
+            Bar::new(start, 10.0, 20.0, 9.0, 19.0, 1.0),
+            Bar::new(
+                start + chrono::TimeDelta::days(1),
+                10.0,
+                12.0,
+                8.0,
+                11.0,
+                1.0,
+            ),
+        ]);
+        let (low, high) = pane.calculate_y_range(&study, &(1..2));
+        assert!(low <= 8.0 && high >= 19.0, "previous close: {low}..{high}");
     }
 
     /// A fitted pane keeps a study's levels in view when its values lie between them, and a
