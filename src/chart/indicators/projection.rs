@@ -7,12 +7,7 @@ pub(crate) fn projection_rect(
     coords: &crate::chart::coords::ChartMapping,
     price_to_y: impl Fn(f64) -> f32,
 ) -> Option<egui::Rect> {
-    if !projection.bars.start.is_finite()
-        || !projection.bars.end.is_finite()
-        || !projection.top.is_finite()
-        || !projection.bottom.is_finite()
-        || projection.bars.start >= projection.bars.end
-    {
+    if projection.bars.start >= projection.bars.end {
         return None;
     }
     let rect = egui::Rect::from_two_pos(
