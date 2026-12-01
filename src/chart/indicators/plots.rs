@@ -160,10 +160,11 @@ pub(crate) fn zone_rect(
 
 pub(crate) fn candle_geometry(
     candle: &StudyCandle,
+    boxed: Option<[f64; 2]>,
     coords: &crate::chart::coords::ChartMapping,
     bar_spacing: f32,
     price_to_y: impl Fn(f64) -> f32,
-) -> Option<(egui::Rect, [egui::Pos2; 2])> {
+) -> Option<(egui::Rect, Option<[egui::Pos2; 2]>)> {
     use egui::{Pos2, Rect};
     if candle.bars.is_empty() {
         return None;
@@ -173,14 +174,16 @@ pub(crate) fn candle_geometry(
     let left = coords.idx_to_x(candle.bars.start) - half + inset;
     let right = coords.idx_to_x(candle.bars.end - 1) + half - inset;
     let x = (left + right) * 0.5;
-    let (open, close) = (price_to_y(candle.bar.open), price_to_y(candle.bar.close));
-    let wick = [
-        Pos2::new(x, price_to_y(candle.bar.high)),
-        Pos2::new(x, price_to_y(candle.bar.low)),
-    ];
-    if ![left, right, open, close, wick[0].y, wick[1].y]
-        .iter()
-        .all(|v| v.is_finite())
+    let [upper, lower] = boxed.unwrap_or([candle.bar.open, candle.bar.close]);
+    let (open, close) = (price_to_y(upper), price_to_y(lower));
+    let wick = boxed.is_none().then(|| {
+        [
+            Pos2::new(x, price_to_y(candle.bar.high)),
+            Pos2::new(x, price_to_y(candle.bar.low)),
+        ]
+    });
+    if ![left, right, open, close].iter().all(|v| v.is_finite())
+        || wick.is_some_and(|w| !w[0].is_finite() || !w[1].is_finite())
     {
         return None;
     }
@@ -202,6 +205,15 @@ pub(crate) fn paint_candles(
     let bar_spacing = coords.bar_spacing_for_width();
     let candles = study.candles();
     let solid = study.solid_candles();
+    let fills: Vec<Option<egui::Color32>> = (0..study.line_count())
+        .map(|plot| {
+            let variant = study.candle_fill_variant(plot)?;
+            study
+                .plot_variants(plot)
+                .get(variant)
+                .map(|state| state.color)
+        })
+        .collect();
     let start = candles
         .partition_point(|c| c.bars.end <= coords.x_to_idx(context.rect.left()).saturating_sub(1));
     for (index, candle) in candles.iter().enumerate().skip(start) {
@@ -214,18 +226,26 @@ pub(crate) fn paint_candles(
         }
         let color = study.candle_color(index).unwrap_or(style.color);
         if let Some((body, wick)) =
-            candle_geometry(candle, coords, bar_spacing, |p| price.price_to_y(p))
+            candle_geometry(candle, study.candle_box(index), coords, bar_spacing, |p| {
+                price.price_to_y(p)
+            })
         {
             if solid {
                 painter.rect_filled(body, 0.0, color);
                 continue;
             }
             let stroke = egui::Stroke::new(style.width, color);
-            painter.line_segment(wick, stroke);
+            if let Some(wick) = wick {
+                painter.line_segment(wick, stroke);
+            }
             painter.rect(
                 body,
                 0.0,
-                color.gamma_multiply_u8(77),
+                fills
+                    .get(candle.plot)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| color.gamma_multiply_u8(77)),
                 stroke,
                 egui::StrokeKind::Inside,
             );
