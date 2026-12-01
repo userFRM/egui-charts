@@ -995,6 +995,12 @@ impl Chart {
             textures_delta.append(output.textures_delta);
             shapes = output.shapes;
         }
+        // A loader repaints the context that asked for a picture first. Where that was this one,
+        // the screen may be waiting for the picture too. The observer sees each such request, a
+        // repaint callback only the first.
+        let repaint = ctx.clone();
+        let viewport = ctx.viewport_id();
+        image_ctx.set_repaint_observer(move |_| repaint.request_repaint_of(viewport));
         #[cfg(feature = "drawings")]
         if let Some(UnpaintedPicture(Some(error))) =
             image_ctx.data(|data| data.get_temp(egui::Id::NULL))
@@ -3039,11 +3045,17 @@ mod tests {
     fn images_show_pictures_from_the_host_loaders() {
         use crate::widget::test_frames::{chart, frame};
         use egui::load::{BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError};
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// Reads a picture of a single colour from its three bytes. The late one is pending the
-        /// first two times it is asked for.
-        struct Pictures(AtomicUsize);
+        /// first two times it is asked for. A loader repaints the context that asked for a
+        /// pending picture first, so that one is kept.
+        #[derive(Default)]
+        struct Pictures {
+            late: AtomicUsize,
+            asked: Mutex<Option<egui::Context>>,
+        }
         impl ImageLoader for Pictures {
             fn id(&self) -> &str {
                 "pictures"
@@ -3051,10 +3063,12 @@ mod tests {
             fn load(&self, ctx: &egui::Context, uri: &str, _: egui::SizeHint) -> ImageLoadResult {
                 let pending = match uri.strip_prefix("bytes://test/") {
                     None => return Err(LoadError::NotSupported),
-                    Some("late") => self.0.fetch_add(1, Ordering::Relaxed) < 2,
+                    Some("late") => self.late.fetch_add(1, Ordering::Relaxed) < 2,
                     Some(name) => name == "pending",
                 };
                 if pending {
+                    let mut asked = self.asked.lock().unwrap();
+                    asked.get_or_insert_with(|| ctx.clone());
                     return Ok(ImagePoll::Pending { size: None });
                 }
                 match ctx.try_load_bytes(uri)? {
@@ -3078,7 +3092,8 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
-        ctx.add_image_loader(Arc::new(Pictures(AtomicUsize::new(0))));
+        let loader = Arc::new(Pictures::default());
+        ctx.add_image_loader(loader.clone());
         ctx.include_bytes("bytes://test/picture", &[201u8, 17, 233]);
         ctx.include_bytes("bytes://test/late", &[201u8, 17, 233]);
         ctx.include_bytes("bytes://test/broken", b"corrupt");
@@ -3151,6 +3166,9 @@ mod tests {
             panic!("an image drawing has one anchor")
         };
         let (inside, below) = (pane.center().y, pane.bottom() + 20.0);
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&woken);
+        ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.viewport_id));
         for (uri, y, expected) in [
             (
                 "bytes://test/broken",
@@ -3177,6 +3195,13 @@ mod tests {
                 "{uri} at {y}"
             );
         }
+        // The images left the screen alone. Each time a picture that one of them asked for first
+        // has loaded, the screen repaints too, as it may be waiting for that picture.
+        assert!(woken.lock().unwrap().is_empty());
+        let asked = loader.asked.lock().unwrap().take().unwrap();
+        asked.request_repaint();
+        asked.request_repaint();
+        assert_eq!(*woken.lock().unwrap(), [egui::ViewportId::ROOT; 2]);
     }
 
     /// An export uses the same scales as the widget, so a main series that reserves 60 and 70
