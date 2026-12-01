@@ -2799,12 +2799,14 @@ impl Chart {
                     rendering::PlotLayer::Foreground,
                 );
             }
-            crate::chart::indicators::plots::paint_price_segments(
-                &clipped_painter,
-                study.as_ref(),
-                &price_map,
-                &coords,
-            );
+            if study.segments_on_price() {
+                crate::chart::indicators::plots::paint_price_segments(
+                    &clipped_painter,
+                    study.as_ref(),
+                    &price_map,
+                    &coords,
+                );
+            }
             if study.labels_on_price() {
                 crate::chart::indicators::plots::paint_labels(
                     &clipped_painter,

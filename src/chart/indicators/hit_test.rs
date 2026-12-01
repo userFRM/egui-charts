@@ -3,7 +3,7 @@
 //! Detects clicks on indicator lines (SMA, EMA, etc.) on the main chart
 //! and on indicator panes (RSI, MACD, etc.).
 
-use super::plots::{candle_geometry, zone_rect};
+use super::plots::{candle_geometry, plot_segments, segment_points, zone_rect};
 use super::projection::projection_rect;
 use crate::chart::coords::ChartMapping;
 use crate::chart::hit_test::{HIT_TOLERANCE, point_to_segment_distance};
@@ -80,6 +80,7 @@ where
                 .iter()
                 .map(|projection| projection.plot),
         )
+        .chain(plot_segments(indicator).iter().map(|segment| segment.plot))
         .filter(|&plot| plot >= line_count)
         .collect();
     auxiliary.sort_unstable();
@@ -195,6 +196,14 @@ where
         })
     {
         return Some(projection.bars.start as usize);
+    }
+    if let Some(segment) = plot_segments(indicator).iter().find(|segment| {
+        segment.plot == line_idx
+            && segment_points(segment, coords, &value_to_y).is_some_and(|[start, end]| {
+                point_to_segment_distance(click_pos, start, end) <= HIT_TOLERANCE + plot.width * 0.5
+            })
+    }) {
+        return Some(segment.start_bar);
     }
     if plot.plot_type == PlotType::Columns
         || (indicator.is_volume() && plot.plot_type == PlotType::Histogram)
