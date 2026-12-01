@@ -172,7 +172,8 @@ impl Chart {
                 .retain(|(_, request, _)| !matches!(request, Request::Footprints(_)));
         }
         let mut paged_rates = false;
-        for (key, answer) in drained.answers {
+        let mut answers = std::collections::VecDeque::from(drained.answers);
+        while let Some((key, answer)) = answers.pop_front() {
             let Some(at) = link
                 .pending
                 .iter()
@@ -181,6 +182,7 @@ impl Chart {
                 continue;
             };
             let (_, request, failures) = link.pending.swap_remove(at);
+            let resolved = matches!(request, Request::Resolve);
             match request.clone() {
                 Request::Capabilities => match result::<FeedCapabilities>(answer) {
                     Ok(capabilities) => link.capabilities = Some(capabilities),
@@ -274,6 +276,11 @@ impl Chart {
                         link.trades_complete = true;
                     }
                 },
+            }
+            // A feed that answers at once has already answered the history the resolve asked
+            // for: it applies in this frame, as it did when history was asked before resolve.
+            if resolved {
+                answers.extend(link.inbox.take_answers());
             }
         }
         if paged_rates && !reset {

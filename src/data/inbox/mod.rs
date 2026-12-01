@@ -313,6 +313,14 @@ impl Inbox {
         Drained { answers, updates }
     }
 
+    /// Takes the answers that arrived since the last drain, leaving live updates for the next.
+    #[cfg(feature = "widget")]
+    pub(crate) fn take_answers(&self) -> Vec<(u64, Answer)> {
+        let mut state = self.state();
+        state.streamed.clear();
+        std::mem::take(&mut state.answers)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         // A panic on one feed thread must not take every other producer and the chart with it.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
