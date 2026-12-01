@@ -76,11 +76,12 @@ impl<T: Clone + Serialize + DeserializeOwned> TemplateDialog<T> {
                     .show(ui, |ui| {
                         let ready = self.templates.ready();
                         if self.current.is_some() {
-                            ui.label(l10n::text(ui.ctx(), "Template name"));
+                            let name_label = ui.label(l10n::text(ui.ctx(), "Template name"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.name)
                                     .desired_width(ui.available_width()),
-                            );
+                            )
+                            .labelled_by(name_label.id);
                             if let Some(current) = &mut self.current {
                                 choices(ui, current);
                             }
