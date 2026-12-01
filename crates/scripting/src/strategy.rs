@@ -171,6 +171,8 @@ impl Strategy for ScriptStrategy {
                 price: context.price(),
                 after_fill: context.is_after_fill(),
             }),
+            chart: Default::default(),
+            native: Vec::new(),
         };
         let started = Instant::now();
         let outcome = runner.decide(request);

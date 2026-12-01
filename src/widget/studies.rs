@@ -118,6 +118,14 @@ impl Chart {
             self.replay_time(),
             self.replay_newest_closed(),
         );
+        let requests = indicator.data_requests();
+        self.study_data.set_history_ends(
+            indicator.as_mut(),
+            &requests,
+            self.feed.history_complete,
+            &self.symbol,
+            self.timeframe,
+        );
         indicator
     }
 
@@ -510,6 +518,7 @@ impl Chart {
         let bars = &self.state.data().bars;
         let events = held_events(&self.time_scale_events, self.frozen_source_events);
         let (replay, newest_closed) = (self.replay_time(), self.replay_newest_closed());
+        let mut requests = Vec::new();
         for (at, study) in self.studies.indicators_mut().iter_mut().enumerate() {
             let instrument_changed = study.set_instrument(instrument.as_ref());
             let symbol_changed = study.set_chart_symbol(&self.symbol);
@@ -532,13 +541,20 @@ impl Chart {
                 self.element_studies.dirty = true;
                 self.readout_revision = crate::model::next_revision();
             }
+            let declared = study.data_requests();
+            if self.study_data.set_history_ends(
+                study.as_mut(),
+                &declared,
+                self.feed.history_complete,
+                &self.symbol,
+                self.timeframe,
+            ) {
+                self.pending_from[at] = Some(0);
+                self.element_studies.dirty = true;
+                self.readout_revision = crate::model::next_revision();
+            }
+            requests.extend(declared);
         }
-        let requests = self
-            .studies
-            .indicators()
-            .iter()
-            .flat_map(|study| study.data_requests())
-            .collect();
         let sources =
             self.study_data
                 .data(requests, &self.symbol, self.timeframe, self.replay_time());
@@ -589,6 +605,7 @@ impl Chart {
     pub(super) fn recalculate_studies(&mut self) {
         self.readout_revision = crate::model::next_revision();
         let (replay, newest_closed) = (self.replay_time(), self.replay_newest_closed());
+        let mut requests = Vec::new();
         for study in self.studies.indicators_mut() {
             self.study_data.set_replay_cut(
                 study.as_mut(),
@@ -597,13 +614,16 @@ impl Chart {
                 replay,
                 newest_closed,
             );
+            let declared = study.data_requests();
+            self.study_data.set_history_ends(
+                study.as_mut(),
+                &declared,
+                self.feed.history_complete,
+                &self.symbol,
+                self.timeframe,
+            );
+            requests.extend(declared);
         }
-        let requests = self
-            .studies
-            .indicators()
-            .iter()
-            .flat_map(|study| study.data_requests())
-            .collect();
         let sources =
             self.study_data
                 .data(requests, &self.symbol, self.timeframe, self.replay_time());
@@ -2257,7 +2277,7 @@ mod tests {
             ("Vol Profile Session", "24 70 Up / down Trading day"),
             ("Time Weighted Average Price", "Session"),
             ("Trend Strength Index", "14 close"),
-            ("Higher Interval Candles", "1D"),
+            ("Higher Interval Candles", "1D OHLC"),
             ("Accelerator Oscillator", "hl2"),
             // Their body average start is left out.
             ("Hammer - Bullish", "SMA50"),

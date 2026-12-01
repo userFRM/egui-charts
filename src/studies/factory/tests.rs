@@ -661,6 +661,41 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
                 (Length(2001), false),
             ],
         ),
+        ("DMI", "adx_smoothing", "ADX Smoothing", vec![]),
+        ("DMI", "period", "DI Length", vec![]),
+        (
+            "SMI",
+            "period",
+            "%K Length",
+            vec![
+                (Length(0), false),
+                (Length(1), true),
+                (Length(15000), true),
+                (Length(15001), false),
+            ],
+        ),
+        (
+            "SMI",
+            "smoothing",
+            "%D Length",
+            vec![
+                (Length(0), false),
+                (Length(1), true),
+                (Length(4999), true),
+                (Length(5000), false),
+            ],
+        ),
+        (
+            "SMI",
+            "signal_period",
+            "EMA Length",
+            vec![
+                (Length(0), false),
+                (Length(1), true),
+                (Length(4999), true),
+                (Length(5000), false),
+            ],
+        ),
         (
             "VWAP",
             "plot_offset",

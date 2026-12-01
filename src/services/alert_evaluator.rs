@@ -232,6 +232,8 @@ impl Evaluation {
             .collect()
     }
 
+    /// Calculates every study on `bars` and `data`, the histories it requests, telling it which
+    /// of them hold no older bars: `bars` when `chart_complete`, and each request in `complete`.
     fn calculate(
         &mut self,
         symbol: &str,
@@ -239,6 +241,8 @@ impl Evaluation {
         clock: &BarClock,
         instrument: Option<&Instrument>,
         data: &[StudyData<'_>],
+        chart_complete: bool,
+        complete: &[StudyDataRequest],
     ) {
         let mut pending: Vec<_> = self.studies.iter().map(|(id, _)| *id).collect();
         while !pending.is_empty() {
@@ -285,6 +289,11 @@ impl Evaluation {
             if matches!(source, Some(StudySource::Study { .. })) {
                 study.update_source(bars, 0, values.as_deref().unwrap_or(&[]));
             } else {
+                // The study is calculated from bar 0 in any case.
+                study.set_history_complete(None, chart_complete);
+                for request in study.data_requests() {
+                    study.set_history_complete(Some(&request), complete.contains(&request));
+                }
                 study.update_data(bars, 0, data);
             }
         }
@@ -472,7 +481,15 @@ impl AlertEvaluator {
             run.start.get_or_insert(first.time);
             if !run.initialized {
                 // Establish the main span for data_start; these outputs are never evaluated.
-                run.calculate(symbol, bars, reader.clock(), reader.instrument(), &[]);
+                run.calculate(
+                    symbol,
+                    bars,
+                    reader.clock(),
+                    reader.instrument(),
+                    &[],
+                    false,
+                    &[],
+                );
                 run.initialized = true;
             }
             let requests = run.requests(first.time);
@@ -520,7 +537,25 @@ impl AlertEvaluator {
                     }
                 })
                 .collect();
-            run.calculate(symbol, bars, reader.clock(), reader.instrument(), &data);
+            // A span that starts after the reader's first bar is no whole history.
+            let chart_complete = reader.history_complete()
+                && all.first().map(|bar| bar.time) == bars.first().map(|bar| bar.time);
+            let complete: Vec<_> = requests
+                .iter()
+                .filter(|(request, _)| {
+                    self.feeds[&run.subject(symbol, Some(request))].history_complete()
+                })
+                .map(|(request, _)| request.clone())
+                .collect();
+            run.calculate(
+                symbol,
+                bars,
+                reader.clock(),
+                reader.instrument(),
+                &data,
+                chart_complete,
+                &complete,
+            );
             // A bar that closes meanwhile would be read once without the study's values, so the
             // alert waits for the run, polled again on the next frame with the same bars.
             if run.calculating() {
@@ -1680,6 +1715,74 @@ mod tests {
             ),
             ["NASDAQ:AAPL closed at 300"]
         );
+    }
+
+    /// Performance measures a period that starts before every bar of a history whose feed
+    /// reported its end from the first close, so an alert on its 1Y plot fires: on daily bars
+    /// from the alert's own, below a day from the daily bars it requests. The bars of a saved span
+    /// that starts after the first are no whole history, and it does not.
+    #[test]
+    fn alerts_measure_performance_from_the_first_close_of_a_whole_history() {
+        use crate::model::{AlertCondition, AlertStudy, InputValue, TimezoneId};
+        /// The whole history, all closed before the evaluation at 00:16:40: 30 daily bars from
+        /// 2 December 1969, 80 on the first day, 100 after and 120 on 31 December, and below a
+        /// day the bar that opens 31 December.
+        struct Listing;
+        impl Datafeed for Listing {
+            fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+                let first = DateTime::from_timestamp(-30 * 86_400, 0).unwrap();
+                let days = if request.timeframe == Timeframe::Day1 {
+                    0..30
+                } else {
+                    29..30
+                };
+                let bars = days
+                    .map(|day| {
+                        let close = match day {
+                            0 => 80.0,
+                            29 => 120.0,
+                            _ => 100.0,
+                        };
+                        let time = first + chrono::Duration::days(day);
+                        Bar::new(time, close, close, close, close, 10.0)
+                    })
+                    .collect();
+                reply.send(Ok(HistoryPage::new(bars, true)));
+            }
+        }
+        // 1Y on 31 December from 2 December: 100 * (120 - 80) / 80 = 50.
+        for (timeframe, start, fired) in [
+            (Timeframe::Day1, None, 1),
+            (
+                Timeframe::Day1,
+                DateTime::from_timestamp(-29 * 86_400, 0),
+                0,
+            ),
+            (Timeframe::Hour1, None, 1),
+        ] {
+            let mut alert = Alert::new("NEW", AlertCondition::Above(0.0));
+            alert.source = AlertSource::Study {
+                id: "1".into(),
+                output: 5,
+            };
+            alert.timeframe = Some(timeframe);
+            alert.inputs = Some(Box::new(AlertInputs {
+                timezone: Some(TimezoneId::utc()),
+                start,
+                // As saved now: a save without the switch restores the original calculation.
+                studies: vec![AlertStudy {
+                    id: 1,
+                    name: "Performance".into(),
+                    inputs: vec![
+                        ("symbols".into(), InputValue::Text(String::new())),
+                        ("original_calculation".into(), InputValue::Toggle(false)),
+                    ],
+                }],
+                ..Default::default()
+            }));
+            let messages = fired_messages(Arc::new(Listing), &IndicatorFactory::new(), alert);
+            assert_eq!(messages.len(), fired, "{timeframe:?}, start {start:?}");
+        }
     }
 
     /// A detector alert follows the signals of a chart lent to the evaluator: a signal anchored
