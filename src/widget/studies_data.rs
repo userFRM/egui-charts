@@ -233,6 +233,39 @@ impl StudyDataCache {
         )
     }
 
+    /// Tells `study` whether the chart's own bars, `chart`, and each of `requests`, the histories
+    /// it declares, hold no older bars: a history whose connected feed reported its end without
+    /// an error. A history the host supplies counts as possibly longer. Returns whether that
+    /// changes what the study calculates.
+    pub(super) fn set_history_ends(
+        &self,
+        study: &mut (dyn crate::studies::Indicator + 'static),
+        requests: &[StudyDataRequest],
+        chart: bool,
+        symbol: &str,
+        timeframe: Option<Timeframe>,
+    ) -> bool {
+        let mut changed = study.set_history_complete(None, chart);
+        for request in requests {
+            let timeframe = request.timeframe.or(timeframe).unwrap_or_default();
+            let symbol = if request.symbol.is_empty() {
+                symbol
+            } else {
+                request.symbol.as_str()
+            };
+            // Compared in place, as `resolved` would allocate on every frame.
+            let ended = self.series.iter().any(|series| {
+                series.request.metric == request.metric
+                    && series.request.timeframe == Some(timeframe)
+                    && series.request.symbol == symbol
+                    && series.error.is_none()
+                    && series.stream.as_ref().is_some_and(|stream| stream.end)
+            });
+            changed |= study.set_history_complete(Some(request), ended);
+        }
+        changed
+    }
+
     pub(super) fn data(
         &self,
         requests: Vec<StudyDataRequest>,
@@ -2662,6 +2695,147 @@ pub(super) mod tests {
                 (changes, pages),
                 (vec![Some(100.0); 6], 2),
                 "{chart_type:?}"
+            );
+        }
+    }
+
+    /// 30 daily bars from 1 March 2025 at 00:00 UTC: 80 on the first day, 100 after and `last` on
+    /// 30 March.
+    fn march_2025(last: f64) -> Vec<Bar> {
+        let first: DateTime<chrono::Utc> = "2025-03-01T00:00:00Z".parse().unwrap();
+        (0..30)
+            .map(|day| {
+                let close = match day {
+                    0 => 80.0,
+                    29 => last,
+                    _ => 100.0,
+                };
+                Bar::new(first + Duration::days(day), close, close, close, close, 1.0)
+            })
+            .collect()
+    }
+
+    /// The changes of the first row of the table of study `id`, with their tooltips.
+    fn first_row(
+        chart: &Chart,
+        id: crate::widget::SeriesId,
+    ) -> Vec<(crate::studies::StudyCell, String)> {
+        let study = chart.indicators().find(|(at, _)| *at == id).unwrap().1;
+        let table = study.table().unwrap();
+        table.rows[0]
+            .iter()
+            .cloned()
+            .zip(table.cell_tooltips[0].iter().cloned())
+            .skip(1)
+            .collect()
+    }
+
+    /// On a one-minute chart a period that starts before the first daily bar has no value while
+    /// older daily bars may still load. Once the feed answers the page before it with the end of
+    /// the history, the period is measured from that bar's close, and paging stops.
+    #[test]
+    fn performance_measures_from_the_first_daily_close_once_history_ends() {
+        use crate::studies::{Indicator, StudyCell};
+        let open: DateTime<chrono::Utc> = "2025-03-31T13:30:00Z".parse().unwrap();
+        let minutes = (0..390)
+            .map(|minute| {
+                let time = open + Duration::minutes(minute);
+                Bar::new(time, 120.0, 120.0, 120.0, 120.0, 1.0)
+            })
+            .collect();
+        let mut chart = Chart::new(crate::model::BarData::from_bars(minutes));
+        chart.set_symbol("MAIN");
+        chart.set_timeframe(Timeframe::Min1);
+        let mut study = crate::studies::Performance::new();
+        for (id, text) in [("symbols", ""), ("periods", "1W, 12M, 5Y")] {
+            study.set_input(id, InputValue::Text(text.into())).unwrap();
+        }
+        let id = chart.add_indicator(Box::new(study));
+        let feed = Arc::new(RetryFeed::default());
+        let ctx = egui::Context::default();
+        let mut frame = 0.0;
+        let mut pump = |chart: &mut Chart| {
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .drop_without_applying_deltas();
+            chart.pump_study_data(&ctx, Some(feed.clone()));
+            frame += 1.0;
+            chart.refresh_studies(frame);
+        };
+        pump(&mut chart);
+        let resolve = feed.resolves.lock().unwrap().pop().unwrap();
+        resolve.send(Ok(Instrument::new("MAIN")));
+        pump(&mut chart);
+        assert_eq!(
+            feed.answer(false, Ok(HistoryPage::new(march_2025(100.0), false)))
+                .0,
+            None
+        );
+        pump(&mut chart);
+        // 1W from 24 March: 100 * (120 - 100) / 100 = 20.
+        let week = (StudyCell::Percent(Some(20.0)), "24 Mar 2025".to_owned());
+        let missing = (StudyCell::Text("No data".into()), String::new());
+        assert_eq!(
+            first_row(&chart, id),
+            [week.clone(), missing.clone(), missing]
+        );
+        // The 5Y start lies before the first daily bar, so the page before it is asked for.
+        assert_eq!(feed.pending(false), 1);
+        let first: DateTime<chrono::Utc> = "2025-03-01T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            feed.answer(false, Ok(HistoryPage::new(Vec::new(), true))).0,
+            Some(first)
+        );
+        pump(&mut chart);
+        // 12M and 5Y from 1 March: 100 * (120 - 80) / 80 = 50.
+        let whole = (StudyCell::Percent(Some(50.0)), "01 Mar 2025".to_owned());
+        assert_eq!(first_row(&chart, id), [week, whole.clone(), whole]);
+        pump(&mut chart);
+        assert_eq!(feed.pending(false), 0);
+    }
+
+    /// On a daily chart a period that starts before the first bar is measured from its close once
+    /// the chart's feed reports the end of its history, and has no value while it has not.
+    #[test]
+    fn performance_on_a_daily_chart_follows_the_end_of_its_bars() {
+        use crate::studies::{Indicator, StudyCell};
+        for (end, expected) in [
+            (false, (StudyCell::Text("No data".into()), "")),
+            // From the first close: 100 * (120 - 80) / 80 = 50.
+            (true, (StudyCell::Percent(Some(50.0)), "01 Mar 2025")),
+        ] {
+            let feed = Arc::new(RetryFeed::default());
+            let mut chart = ChartBuilder::new()
+                .with_feed(feed.clone())
+                .with_symbol("NEW")
+                .with_timeframe(Timeframe::Day1)
+                .build();
+            let mut study = crate::studies::Performance::new();
+            for (id, text) in [("symbols", ""), ("periods", "12M")] {
+                study.set_input(id, InputValue::Text(text.into())).unwrap();
+            }
+            let id = chart.add_indicator(Box::new(study));
+            let ctx = egui::Context::default();
+            for frame in 0..8 {
+                shapes(&ctx, &mut chart, frame as f64, Vec::new());
+                for reply in feed.resolves.lock().unwrap().drain(..) {
+                    reply.send(Ok(Instrument::new("NEW")));
+                }
+                // Only the latest page is answered: older bars, if asked for, stay loading.
+                let latest = {
+                    let mut histories = feed.histories.lock().unwrap();
+                    let at = histories
+                        .iter()
+                        .position(|(request, _)| request.before.is_none());
+                    at.map(|at| histories.remove(at).1)
+                };
+                if let Some(reply) = latest {
+                    reply.send(Ok(HistoryPage::new(march_2025(120.0), end)));
+                }
+            }
+            assert_eq!(
+                first_row(&chart, id),
+                [(expected.0, expected.1.to_owned())],
+                "end {end}"
             );
         }
     }
