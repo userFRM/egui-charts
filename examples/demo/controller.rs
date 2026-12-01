@@ -8012,6 +8012,256 @@ mod tests {
         }
     }
 
+    /// The demo's settings preview, cancel, apply and undo the fork type and left extension of Auto
+    /// Pitchfork. Studies, template sets and layouts restore both, and those saved without them
+    /// keep an Original fork that does not reach back, whatever a host's defaults are.
+    #[test]
+    fn auto_pitchfork_inputs_preview_apply_and_restore() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::drawings::DrawingToolType as Tool;
+        use egui_charts::studies::{Indicator, IndicatorFactory, InputValue, StudyTemplate};
+        use egui_charts::widget::SavedLayout;
+
+        const NAME: &str = "Auto Pitchfork";
+        fn study(app: &DemoApp) -> (SeriesId, &dyn Indicator) {
+            let mut studies = app.chart.indicators();
+            studies.find(|(_, study)| study.name() == NAME).unwrap()
+        }
+        // The tool, left extension and last pivot of the only drawing. The rest never changes.
+        fn fork(study: &dyn Indicator) -> (Tool, bool, f64) {
+            let [drawing] = study.drawings() else {
+                panic!("{:?}", study.drawings());
+            };
+            let config = drawing.pitchfork.as_ref().unwrap();
+            let levels = config.levels.iter().filter(|level| level.visible);
+            assert_eq!(
+                levels.map(|level| level.value).collect::<Vec<_>>(),
+                [0.0, 0.5, 1.0]
+            );
+            assert!(config.extend_lines);
+            assert_eq!(config.background_opacity, 38);
+            let pivots = &drawing.chart_points;
+            let last = pivots.last().unwrap().price;
+            assert_eq!(
+                pivots
+                    .iter()
+                    .map(|p| (p.bar_idx, p.price))
+                    .collect::<Vec<_>>(),
+                [(3.0, 113.0), (5.0, 100.0), (9.0, last)]
+            );
+            (drawing.tool_type, drawing.extend_left, last)
+        }
+        // The values and defaults of the two inputs.
+        fn inputs(study: &dyn Indicator) -> [(InputValue, InputValue); 2] {
+            ["fork_type", "fork_extend_left"].map(|id| {
+                let mut inputs = study.inputs().into_iter();
+                let input = inputs.find(|input| input.id == id).unwrap();
+                (input.value, input.default)
+            })
+        }
+        let standard = (Tool::Pitchfork, false, 118.0);
+        let inside = (Tool::InsidePitchfork, true, 118.0);
+        let moved = (Tool::InsidePitchfork, true, 122.0);
+        let pairs = |choice, left| {
+            [
+                (InputValue::Choice(choice), InputValue::Choice(0)),
+                (InputValue::Toggle(left), InputValue::Toggle(false)),
+            ]
+        };
+        let (unset, chosen) = (pairs(0, false), pairs(3, true));
+        for theme in [Theme::light(), Theme::dark()] {
+            for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    start,
+                    true,
+                );
+                app.live.set_paused(true);
+                app.chart.set_feed_paused(true);
+                settle(&mut app, &ctx);
+                app.theme = theme.clone();
+                app.chart.set_theme(&ctx, &app.theme);
+                let older_bars: Vec<_> = [
+                    100.0, 104.0, 107.0, 112.0, 104.0, 100.0, 106.0, 109.0, 113.0, 117.0,
+                ]
+                .into_iter()
+                .zip(0..)
+                .map(|(low, minute)| {
+                    let time = start + chrono::TimeDelta::minutes(minute);
+                    Bar::new(time, low, low + 1.0, low, low, 1.0)
+                })
+                .collect();
+                let mut bars = older_bars.clone();
+                bars[9].high = 122.0;
+                app.chart.set_data(SeriesId::MAIN, older_bars.clone());
+                app.chart.fit_content();
+
+                let frame = |app: &mut DemoApp, events| {
+                    let output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+                    );
+                    let update = output.platform_output.accesskit_update.as_ref();
+                    let nodes = update.unwrap().nodes.clone();
+                    output.drop_without_applying_deltas();
+                    nodes
+                };
+                let frames = |app: &mut DemoApp| {
+                    for _ in 0..3 {
+                        frame(app, vec![]);
+                    }
+                };
+                let request = |action, target_node| {
+                    vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action,
+                        target_tree: TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    })]
+                };
+                let click = |app: &mut DemoApp, label: &str| {
+                    let nodes = frame(app, vec![]);
+                    let target = control(&nodes, label).0;
+                    frame(app, request(Action::ScrollIntoView, target));
+                    frame(app, vec![]);
+                    let nodes = frame(app, vec![]);
+                    let (target, node) = control(&nodes, label);
+                    let bounds = node.bounds().unwrap();
+                    assert!(
+                        bounds.x0 >= 0.0
+                            && bounds.y0 >= 0.0
+                            && bounds.x1 <= f64::from(size.x)
+                            && bounds.y1 <= f64::from(size.y),
+                        "{label} outside {size:?}: {bounds:?}"
+                    );
+                    frame(app, request(Action::Click, *target));
+                    frames(app);
+                };
+                // Chooses Inside with a left extension, which the chart previews until `close`.
+                let edit = |app: &mut DemoApp, close: &str| {
+                    let id = study(app).0;
+                    app.open_indicator_settings(id);
+                    frames(app);
+                    for label in ["Type", "Inside", "Extend left"] {
+                        click(app, label);
+                    }
+                    assert_eq!(fork(study(app).1), inside, "preview before {close}");
+                    click(app, close);
+                    assert!(!app.indicator_settings.is_open(), "{close}");
+                };
+                // A study, template set and layout as files, `older` ones without the two inputs.
+                let save = |app: &mut DemoApp, older: bool| {
+                    let mut single = StudyTemplate::from_study(study(app).1);
+                    let mut set = app.chart.study_template_set();
+                    let mut layout = app.capture_layout().unwrap();
+                    let charts = layout.charts.iter_mut();
+                    let studies = charts.flat_map(|chart| &mut chart.studies);
+                    for saved in studies
+                        .map(|saved| &mut saved.study)
+                        .chain(&mut set.studies)
+                        .chain([&mut single])
+                    {
+                        saved.inputs.retain(|(id, _)| {
+                            !older || !matches!(id.as_str(), "fork_type" | "fork_extend_left")
+                        });
+                    }
+                    (
+                        serde_json::to_string(&single).unwrap(),
+                        serde_json::to_string(&set).unwrap(),
+                        layout.to_json().unwrap(),
+                    )
+                };
+
+                app.handle_top_toolbar(&ctx, TopToolbarAction::AddIndicator(NAME.into()));
+                let id = study(&app).0;
+                let added = app.chart.indicator_mut(id).unwrap();
+                added
+                    .set_input("swing_size", InputValue::Choice(1))
+                    .unwrap();
+                added.set_input("depth", InputValue::Length(3)).unwrap();
+                frames(&mut app);
+                assert_eq!(fork(study(&app).1), standard);
+                let older = save(&mut app, true);
+                let before = study(&app).1.snapshot_settings();
+                edit(&mut app, "Cancel");
+                assert_eq!(fork(study(&app).1), standard);
+                assert!(study(&app).1.snapshot_settings() == before);
+                edit(&mut app, "Apply");
+                assert_eq!(fork(study(&app).1), inside);
+                for (step, want) in [
+                    (TopToolbarAction::Undo, standard),
+                    (TopToolbarAction::Redo, inside),
+                ] {
+                    app.handle_top_toolbar(&ctx, step);
+                    frames(&mut app);
+                    assert_eq!(fork(study(&app).1), want);
+                }
+                assert_eq!(inputs(study(&app).1), chosen);
+                app.chart.update(SeriesId::MAIN, bars[9].clone());
+                frames(&mut app);
+                assert_eq!(fork(study(&app).1), moved);
+                let newer = save(&mut app, false);
+
+                // Each route restores the older save, then the newer one, so every restore changes
+                // the fork that is shown.
+                for route in ["study", "set", "layout"] {
+                    for ((single, set_file, layout), bars, want, want_inputs) in [
+                        (&older, &older_bars, standard, &unset),
+                        (&newer, &bars, moved, &chosen),
+                    ] {
+                        let saved: StudyTemplate = serde_json::from_str(single).unwrap();
+                        let restored = match route {
+                            "study" => {
+                                let factory = app.indicator_dialog.factory();
+                                let mut restored = saved.create_with(factory).unwrap();
+                                restored.calculate(bars);
+                                restored
+                            }
+                            "set" => {
+                                app.chart.set_data(SeriesId::MAIN, bars.clone());
+                                app.load_study_template(&serde_json::from_str(set_file).unwrap());
+                                frames(&mut app);
+                                study(&app).1.clone_box()
+                            }
+                            _ => {
+                                let layout = SavedLayout::from_json(layout).unwrap();
+                                let name = format!("Fork {}", want.2);
+                                assert!(app.restore_layout(name, layout, Ok(Vec::new())));
+                                settle(&mut app, &ctx);
+                                app.chart.set_data(SeriesId::MAIN, bars.clone());
+                                frames(&mut app);
+                                study(&app).1.clone_box()
+                            }
+                        };
+                        assert_eq!(fork(restored.as_ref()), want, "{route}");
+                        assert_eq!(inputs(restored.as_ref()), *want_inputs, "{route}");
+                        assert_eq!(restored.settings(), saved.settings, "{route}");
+                    }
+                }
+
+                let [older, newer]: [StudyTemplate; 2] =
+                    [older.0, newer.0].map(|single| serde_json::from_str(&single).unwrap());
+                let mut host = IndicatorFactory::new();
+                host.set_defaults(&[newer]).unwrap();
+                let mut new = host.create(NAME).unwrap();
+                new.calculate(&older_bars);
+                assert_eq!(fork(new.as_ref()), inside);
+                let mut restored = older.create_with(&host).unwrap();
+                restored.calculate(&older_bars);
+                assert_eq!(fork(restored.as_ref()), standard);
+                assert_eq!(inputs(restored.as_ref()), unset);
+            }
+        }
+    }
+
     /// Every corporate anchor chosen through the dialog uses the loaded symbol's demo events.
     #[test]
     fn vwap_auto_anchored_starts_at_earnings_in_the_demo() {

@@ -20,6 +20,14 @@ const MIN_RETRACEMENT: f64 = 0.236;
 /// The most Fibonacci levels that the study inputs can hold.
 const MAX_FIB_LEVELS: usize = 24;
 
+/// The pitchfork's type choices and the drawing tool of each, in the order `fork_type` saves.
+const FORK_TYPES: [(&str, DrawingToolType); 4] = [
+    ("Original", DrawingToolType::Pitchfork),
+    ("Schiff", DrawingToolType::SchiffPitchfork),
+    ("Modified Schiff", DrawingToolType::ModifiedSchiffPitchfork),
+    ("Inside", DrawingToolType::InsidePitchfork),
+];
+
 /// The fields of each Fibonacci level among the inputs, as in `fib_ratio_2`.
 const LEVEL_FIELDS: [&str; 5] = [
     "fib_visible",
@@ -52,7 +60,8 @@ pub enum AutoDrawingKind {
     /// it, stepping back one pivot at a time until three qualify; the levels project the first
     /// leg from the third pivot.
     FibonacciExtension,
-    /// Last three pivots, with the median from the first to the midpoint of the other two.
+    /// Last three pivots, drawn as the chosen fork type, by default the original fork with the
+    /// median from the first to the midpoint of the other two.
     Pitchfork,
 }
 
@@ -214,7 +223,10 @@ fn extension_anchors(
 /// a retracement uses the latest accepted leg. An extension uses the latest three confirmed
 /// pivots whose last leg takes back 23.6% to 100% of the leg before it, steps back one pivot at a
 /// time until three qualify and draws nothing when none do; its levels project the first leg
-/// from the third pivot. A pitchfork follows the latest three pivots. Updating or replacing bars
+/// from the third pivot. A pitchfork follows the latest three pivots as an Original, Schiff,
+/// Modified Schiff or Inside fork, chosen by the `fork_type` input in that order (Original by
+/// default), and runs its median and tines back to the pane's left edge when the
+/// `fork_extend_left` toggle is on (off by default). Updating or replacing bars
 /// rebuilds the anchors; generated drawings belong to the study, not the editable drawing list.
 /// Output 0 contains anchor prices for scaling and readouts; the drawing renderer paints the
 /// construction instead of joining these values. Its colour, width and visibility use plot 0.
@@ -230,6 +242,10 @@ pub struct AutoDrawing {
     fibonacci: FibonacciConfig,
     fork_colors: [Color32; 2],
     fork_transparency: usize,
+    /// Index of the chosen fork type in `FORK_TYPES`.
+    fork_type: usize,
+    /// Whether the fork's median and tines run back to the pane's left edge.
+    fork_extend_left: bool,
     /// The swings found by bars, for [`SwingSize::Bars`].
     bar_swings: Stepper<Swings>,
     /// The accepted pivots for [`SwingSize::AtrPivots`].
@@ -266,6 +282,8 @@ impl AutoDrawing {
                 crate::studies::palette::BLUE,
             ],
             fork_transparency: 85,
+            fork_type: 0,
+            fork_extend_left: false,
             bar_swings: Stepper::default(),
             legs: Stepper::default(),
             anchors: Vec::new(),
@@ -369,7 +387,7 @@ impl Indicator for AutoDrawing {
     /// Swing detection, including symmetric ATR-filtered pivots for retracement and Bars for
     /// extension, ATR multiple and period, fixed reversal deviation and depth, and Fibonacci
     /// options, its number of levels and each level's visibility, ratio, label, colour and price
-    /// label, or the pitchfork's background transparency.
+    /// label, or the pitchfork's type, left extension and background transparency.
     fn inputs(&self) -> Vec<StudyInput> {
         let sizes = self.kind.swing_sizes();
         let choice = |size| sizes.iter().position(|&(mode, _)| mode == size).unwrap();
@@ -413,7 +431,21 @@ impl Indicator for AutoDrawing {
             .with_default(InputValue::Length(10)),
         );
         if self.kind == AutoDrawingKind::Pitchfork {
-            inputs.push(
+            inputs.extend([
+                StudyInput::new(
+                    "fork_type",
+                    "Type",
+                    InputValue::Choice(self.fork_type),
+                    InputKind::Choice(FORK_TYPES.map(|(label, _)| label.to_owned()).to_vec()),
+                )
+                .with_default(InputValue::Choice(0)),
+                StudyInput::new(
+                    "fork_extend_left",
+                    "Extend left",
+                    InputValue::Toggle(self.fork_extend_left),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(false)),
                 StudyInput::new(
                     "fork_transparency",
                     "Background transparency",
@@ -421,7 +453,7 @@ impl Indicator for AutoDrawing {
                     InputKind::Length(0, 100),
                 )
                 .with_default(InputValue::Length(85)),
-            );
+            ]);
         }
         if !self.kind.fibonacci() {
             return inputs;
@@ -592,6 +624,8 @@ impl Indicator for AutoDrawing {
             ("fork_transparency", InputValue::Length(transparency)) => {
                 self.fork_transparency = transparency;
             }
+            ("fork_type", InputValue::Choice(index)) => self.fork_type = index,
+            ("fork_extend_left", InputValue::Toggle(on)) => self.fork_extend_left = on,
             ("atr_multiple", InputValue::Number(multiple)) => self.atr_multiple = multiple,
             ("depth", InputValue::Length(depth)) => self.zigzag.set_depth(depth),
             ("atr_period", InputValue::Length(period)) => {
@@ -816,7 +850,12 @@ impl Indicator for AutoDrawing {
             AutoDrawingKind::FibonacciRetracement => &[0, 1],
             AutoDrawingKind::FibonacciExtension | AutoDrawingKind::Pitchfork => &[0, 1, 2],
         };
-        let mut drawing = Drawing::new(0, self.kind.tool());
+        let tool = if self.kind == AutoDrawingKind::Pitchfork {
+            FORK_TYPES[self.fork_type].1
+        } else {
+            self.kind.tool()
+        };
+        let mut drawing = Drawing::new(0, tool);
         drawing.completed = true;
         drawing.color = self.zigzag.colors()[0].to_srgba_unmultiplied();
         drawing.chart_points = order
@@ -833,6 +872,7 @@ impl Indicator for AutoDrawing {
         }
         if self.kind == AutoDrawingKind::Pitchfork {
             drawing.pitchfork = Some(self.fork_config());
+            drawing.extend_left = self.fork_extend_left;
         }
         self.drawings.push(drawing);
     }
@@ -1809,12 +1849,99 @@ mod tests {
         }
     }
 
+    /// Each fork type draws what its placed tool draws on the same pivots with Extend lines on, and
+    /// Extend left runs the median and every tine back to the pane's left edge.
+    #[test]
+    fn auto_pitchfork_types_draw_as_the_fork_tools() {
+        use DrawingToolType as T;
+        use egui::{Rect, pos2};
+        let rect = Rect::from_min_max(pos2(-100.0, -1000.0), pos2(200.0, 1000.0));
+        let outline = |drawing: &Drawing| {
+            let mut drawing = drawing.clone();
+            drawing.update_screen_coords(|bar| bar * 10.0, |price| (120.0 - price) as f32 * 10.0);
+            drawing.outline(rect).unwrap()
+        };
+        let anchors = [(3.0, 113.0), (5.0, 100.0), (9.0, 118.0)];
+        // Pivots at (30, 70), (50, 200) and (90, 20): where the median starts, and its heights at
+        // the pane's left and right edges.
+        for (choice, tool, start, left, right) in [
+            (0, T::Pitchfork, pos2(30.0, 70.0), -60.0, 240.0),
+            (1, T::SchiffPitchfork, pos2(30.0, 135.0), 216.25, 28.75),
+            // Falls 25 over 30: 135 + 140 * 25 / 30 and 135 - 160 * 25 / 30.
+            (
+                2,
+                T::ModifiedSchiffPitchfork,
+                pos2(40.0, 135.0),
+                251.66667,
+                1.66667,
+            ),
+            // Falls 115 over 50: 110 + 170 * 115 / 50 and 110 - 130 * 115 / 50.
+            (3, T::InsidePitchfork, pos2(70.0, 110.0), 501.0, -189.0),
+        ] {
+            for extend_left in [false, true] {
+                let row = format!("{tool:?}, extend left {extend_left}");
+                let mut study =
+                    ConfiguredStudy::new(IndicatorFactory::new().create("Auto Pitchfork").unwrap());
+                for (id, value) in [
+                    ("swing_size", InputValue::Choice(1)),
+                    ("depth", InputValue::Length(3)),
+                    ("fork_type", InputValue::Choice(choice)),
+                    ("fork_extend_left", InputValue::Toggle(extend_left)),
+                ] {
+                    study.set_input(id, value).unwrap();
+                }
+                study.calculate(&bars());
+                let [drawing] = study.drawings() else {
+                    panic!("{row}: {:?}", study.drawings());
+                };
+                assert_eq!(drawing.tool_type, tool, "{row}");
+                let points: Vec<_> = drawing
+                    .chart_points
+                    .iter()
+                    .map(|p| (p.bar_idx, p.price))
+                    .collect();
+                assert_eq!(points, anchors, "{row}");
+
+                let drawn = outline(drawing);
+                let mut placed = Drawing::new(1, tool);
+                placed.chart_points = anchors
+                    .map(|(bar, price)| ChartPoint::new(bar, price))
+                    .to_vec();
+                placed.extend_left = extend_left;
+                placed.pitchfork.as_mut().unwrap().extend_lines = true;
+                let placed = outline(&placed);
+                assert_eq!(drawn.lines, placed.lines, "{row}");
+                assert_eq!(drawn.areas, placed.areas, "{row}");
+
+                let start = if extend_left {
+                    pos2(-100.0, left)
+                } else {
+                    start
+                };
+                let median = drawn.lines[0];
+                for (got, want) in median.into_iter().zip([start, pos2(200.0, right)]) {
+                    assert!(got.distance(want) < 1e-3, "{row}: {median:?}");
+                }
+                // The median, the half-distance pair and the tines, before the construction legs.
+                for line in &drawn.lines[..5] {
+                    assert_eq!(
+                        (line[0].x + 100.0).abs() < 1e-3,
+                        extend_left,
+                        "{row}: {line:?}"
+                    );
+                    assert!((line[1].x - 200.0).abs() < 1e-3, "{row}: {line:?}");
+                }
+            }
+        }
+    }
+
     /// A study's trend line, ray, extended line, info line or trend angle extends past the anchor each side
     /// names. Drawn right to left from bar 9 to bar 3, Right runs on past bar 3 towards bar 0
     /// and Left past bar 9 towards later bars, so its prices count in a view over bars 0..2 or
     /// in one over bars 20..30, never both, and always in bars 4..6 between its anchors. A
     /// vertical one at bar 5 extends along the price axis and reaches neither view. A rectangle
-    /// extends towards the pane's sides whichever way it was drawn.
+    /// extends towards the pane's sides whichever way it was drawn. A pitchfork of any type runs
+    /// on past its last pivot, and back past its first only with Extend left.
     #[test]
     fn study_lines_drawn_right_to_left_scale_to_the_side_they_extend() {
         use crate::drawings::DrawingToolType as T;
@@ -1857,6 +1984,39 @@ mod tests {
                         Vec::new()
                     };
                     assert_eq!(prices, want, "{tool:?} {anchors:?} {flags:?} {bars:?}");
+                }
+            }
+        }
+        for tool in [
+            T::Pitchfork,
+            T::SchiffPitchfork,
+            T::ModifiedSchiffPitchfork,
+            T::InsidePitchfork,
+        ] {
+            for extend_left in [false, true] {
+                let mut drawing = Drawing::new(1, tool);
+                drawing.chart_points = [(3.0, 113.0), (5.0, 100.0), (9.0, 118.0)]
+                    .map(|(bar, price)| ChartPoint::new(bar, price))
+                    .to_vec();
+                drawing.pitchfork.as_mut().unwrap().extend_lines = true;
+                drawing.extend_left = extend_left;
+                drawing.completed = true;
+                let mut study = AutoDrawing::new(AutoDrawingKind::Pitchfork, 5.0, 3);
+                study.drawings = vec![drawing];
+                for (bars, visible) in [
+                    (0..2, extend_left),
+                    (4..6, true),
+                    (20..30, true),
+                    (4..4, false),
+                ] {
+                    let prices: Vec<_> =
+                        crate::studies::plots::drawing_prices(&study, bars.clone()).collect();
+                    let want = if visible {
+                        vec![113.0, 100.0, 118.0]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(prices, want, "{tool:?} {extend_left} {bars:?}");
                 }
             }
         }
@@ -1974,10 +2134,12 @@ mod tests {
     // Literal study saves from the previous defaults.
     const LEGACY_FIBONACCI: &str = r#"{"name":"Auto Fibonacci Extension","inputs":[["swing_size",{"Choice":0}],["atr_multiple",{"Number":3.0}],["atr_period",{"Length":10}],["deviation_percent",{"Number":5.0}],["depth",{"Length":10}],["fib_show_prices",{"Choice":0}],["fib_show_levels",{"Choice":0}],["fib_levels_as_percent",{"Toggle":false}],["fib_labels_on_left",{"Toggle":true}],["fib_reverse",{"Toggle":false}],["fib_extend_left",{"Toggle":false}],["fib_extend_right",{"Toggle":true}],["fib_background",{"Toggle":true}],["fib_background_opacity",{"Length":51}],["fib_logarithmic",{"Toggle":false}],["fib_level_count",{"Length":24}],["fib_visible_0",{"Toggle":true}],["fib_ratio_0",{"Number":0.0}],["fib_label_0",{"Text":""}],["fib_color_0",{"Color":[128,128,128,255]}],["fib_price_0",{"Toggle":true}],["fib_visible_1",{"Toggle":true}],["fib_ratio_1",{"Number":0.23600000143051147}],["fib_label_1",{"Text":""}],["fib_color_1",{"Color":[242,54,69,255]}],["fib_price_1",{"Toggle":true}],["fib_visible_2",{"Toggle":true}],["fib_ratio_2",{"Number":0.38199999928474426}],["fib_label_2",{"Text":""}],["fib_color_2",{"Color":[255,152,0,255]}],["fib_price_2",{"Toggle":true}],["fib_visible_3",{"Toggle":true}],["fib_ratio_3",{"Number":0.5}],["fib_label_3",{"Text":""}],["fib_color_3",{"Color":[76,175,80,255]}],["fib_price_3",{"Toggle":true}],["fib_visible_4",{"Toggle":true}],["fib_ratio_4",{"Number":0.6179999709129333}],["fib_label_4",{"Text":""}],["fib_color_4",{"Color":[8,153,129,255]}],["fib_price_4",{"Toggle":true}],["fib_visible_5",{"Toggle":true}],["fib_ratio_5",{"Number":0.7860000133514404}],["fib_label_5",{"Text":""}],["fib_color_5",{"Color":[0,188,212,255]}],["fib_price_5",{"Toggle":true}],["fib_visible_6",{"Toggle":true}],["fib_ratio_6",{"Number":1.0}],["fib_label_6",{"Text":""}],["fib_color_6",{"Color":[128,128,128,255]}],["fib_price_6",{"Toggle":true}],["fib_visible_7",{"Toggle":true}],["fib_ratio_7",{"Number":1.6180000305175781}],["fib_label_7",{"Text":""}],["fib_color_7",{"Color":[41,98,255,255]}],["fib_price_7",{"Toggle":true}],["fib_visible_8",{"Toggle":true}],["fib_ratio_8",{"Number":2.618000030517578}],["fib_label_8",{"Text":""}],["fib_color_8",{"Color":[242,54,69,255]}],["fib_price_8",{"Toggle":true}],["fib_visible_9",{"Toggle":true}],["fib_ratio_9",{"Number":3.618000030517578}],["fib_label_9",{"Text":""}],["fib_color_9",{"Color":[156,39,176,255]}],["fib_price_9",{"Toggle":true}],["fib_visible_10",{"Toggle":true}],["fib_ratio_10",{"Number":4.236000061035156}],["fib_label_10",{"Text":""}],["fib_color_10",{"Color":[233,30,99,255]}],["fib_price_10",{"Toggle":true}],["fib_visible_11",{"Toggle":false}],["fib_ratio_11",{"Number":1.2719999551773071}],["fib_label_11",{"Text":""}],["fib_color_11",{"Color":[255,152,0,255]}],["fib_price_11",{"Toggle":true}],["fib_visible_12",{"Toggle":false}],["fib_ratio_12",{"Number":1.4140000343322754}],["fib_label_12",{"Text":""}],["fib_color_12",{"Color":[242,54,69,255]}],["fib_price_12",{"Toggle":true}],["fib_visible_13",{"Toggle":false}],["fib_ratio_13",{"Number":2.2720000743865967}],["fib_label_13",{"Text":""}],["fib_color_13",{"Color":[255,152,0,255]}],["fib_price_13",{"Toggle":true}],["fib_visible_14",{"Toggle":false}],["fib_ratio_14",{"Number":2.4140000343322754}],["fib_label_14",{"Text":""}],["fib_color_14",{"Color":[76,175,80,255]}],["fib_price_14",{"Toggle":true}],["fib_visible_15",{"Toggle":false}],["fib_ratio_15",{"Number":2.0}],["fib_label_15",{"Text":""}],["fib_color_15",{"Color":[8,153,129,255]}],["fib_price_15",{"Toggle":true}],["fib_visible_16",{"Toggle":false}],["fib_ratio_16",{"Number":3.0}],["fib_label_16",{"Text":""}],["fib_color_16",{"Color":[0,188,212,255]}],["fib_price_16",{"Toggle":true}],["fib_visible_17",{"Toggle":false}],["fib_ratio_17",{"Number":3.2720000743865967}],["fib_label_17",{"Text":""}],["fib_color_17",{"Color":[128,128,128,255]}],["fib_price_17",{"Toggle":true}],["fib_visible_18",{"Toggle":false}],["fib_ratio_18",{"Number":3.4140000343322754}],["fib_label_18",{"Text":""}],["fib_color_18",{"Color":[41,98,255,255]}],["fib_price_18",{"Toggle":true}],["fib_visible_19",{"Toggle":false}],["fib_ratio_19",{"Number":4.0}],["fib_label_19",{"Text":""}],["fib_color_19",{"Color":[242,54,69,255]}],["fib_price_19",{"Toggle":true}],["fib_visible_20",{"Toggle":false}],["fib_ratio_20",{"Number":4.271999835968018}],["fib_label_20",{"Text":""}],["fib_color_20",{"Color":[156,39,176,255]}],["fib_price_20",{"Toggle":true}],["fib_visible_21",{"Toggle":false}],["fib_ratio_21",{"Number":4.414000034332275}],["fib_label_21",{"Text":""}],["fib_color_21",{"Color":[233,30,99,255]}],["fib_price_21",{"Toggle":true}],["fib_visible_22",{"Toggle":false}],["fib_ratio_22",{"Number":4.618000030517578}],["fib_label_22",{"Text":""}],["fib_color_22",{"Color":[255,152,0,255]}],["fib_price_22",{"Toggle":true}],["fib_visible_23",{"Toggle":false}],["fib_ratio_23",{"Number":4.763999938964844}],["fib_label_23",{"Text":""}],["fib_color_23",{"Color":[8,153,129,255]}],["fib_price_23",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
     const OMITTED_FIBONACCI: &str = r#"{"name":"Auto Fibonacci Retracement","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+    const LEGACY_PITCHFORK: &str = r#"{"name":"Auto Pitchfork","inputs":[["swing_size",{"Choice":1}],["atr_multiple",{"Number":3.0}],["atr_period",{"Length":10}],["deviation_percent",{"Number":5.0}],["depth",{"Length":3}],["fork_transparency",{"Length":60}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,4,3,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
 
-    /// Older complete and partial saves retain their levels, options and drawing pane identity.
+    /// Older complete and partial saves retain their levels, options and drawing pane identity, and
+    /// a pitchfork saved before its fork type stays Original without a left extension.
     #[test]
-    fn automatic_fibonacci_saves_keep_explicit_and_omitted_inputs() {
+    fn automatic_drawing_saves_keep_explicit_and_omitted_inputs() {
         use crate::studies::{CustomIndicator, StudyTemplate, StudyTemplateSet};
         use crate::{Chart, model::BarData};
         use InputValue::{Choice, Color, Length, Number, Text, Toggle};
@@ -2005,6 +2167,27 @@ mod tests {
                 .map(|i| (i.id, i.value))
                 .collect::<Vec<_>>()
         };
+        let fork: StudyTemplate = serde_json::from_str(LEGACY_PITCHFORK).unwrap();
+        let mut restored = fork.create().unwrap();
+        restored.calculate(&bars());
+        let inputs = restored.inputs();
+        for (id, value) in fork.inputs.iter().cloned().chain([
+            ("fork_type".to_owned(), Choice(0)),
+            ("fork_extend_left".to_owned(), Toggle(false)),
+        ]) {
+            let input = inputs.iter().find(|input| input.id == id);
+            assert_eq!(input.map(|input| &input.value), Some(&value), "{id}");
+        }
+        assert_eq!(restored.settings(), fork.settings);
+        let [drawing] = restored.drawings() else {
+            panic!("{:?}", restored.drawings());
+        };
+        assert_eq!(drawing.tool_type, DrawingToolType::Pitchfork);
+        assert!(!drawing.extend_left);
+        let config = drawing.pitchfork.as_ref().unwrap();
+        assert!(config.extend_lines);
+        assert_eq!(config.background_opacity, 102);
+
         for name in ["Auto Fibonacci Retracement", "Auto Fibonacci Extension"] {
             let mut legacy = complete.clone();
             legacy.name = name.into();
