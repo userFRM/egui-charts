@@ -583,11 +583,7 @@ impl IndicatorRenderer {
         for line_idx in 0..line_count {
             // Replaced values remain available to readouts and scales.
             #[cfg(feature = "drawings")]
-            if indicator.drawing_replaces_plot(line_idx)
-                || (line_idx == 0
-                    && !indicator.drawings().is_empty()
-                    && indicator.drawings_use_plot_style())
-            {
+            if crate::chart::indicators::plots::drawings_replace_plot(indicator, line_idx) {
                 continue;
             }
             let mut plot = indicator.plot_style(line_idx);

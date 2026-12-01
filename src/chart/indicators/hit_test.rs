@@ -143,11 +143,7 @@ where
 {
     // Replaced plots are hit through their drawings, which the callers test first.
     #[cfg(feature = "drawings")]
-    if indicator.drawing_replaces_plot(line_idx)
-        || (line_idx == 0
-            && !indicator.drawings().is_empty()
-            && indicator.drawings_use_plot_style())
-    {
+    if crate::chart::indicators::plots::drawings_replace_plot(indicator, line_idx) {
         return None;
     }
     let mut plot = indicator.plot_style(line_idx);

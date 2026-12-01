@@ -1030,12 +1030,13 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
-    /// Whether drawing geometry replaces rendering and hit testing of output `line`.
-    /// Values still supply readouts, scale tags and alerts. Return true even without current
-    /// geometry when historical values should stay undrawn. While a study that replaces a line
-    /// and requests no histories runs on another symbol or interval, it is calculated through the
-    /// last bar whose values the chart reads, so that its drawings end there too. False by
-    /// default; the plot-0 replacement of `drawings_use_plot_style` applies independently.
+    /// Whether drawing geometry replaces rendering, hit testing and selection handles of output
+    /// `line`. Values still supply readouts, scale tags and alerts. Return true even without
+    /// current geometry when historical values should stay undrawn. While a study that replaces
+    /// a line and requests no histories runs on another symbol or interval, it is calculated
+    /// through the last bar whose values the chart reads, so that its drawings end there too.
+    /// False by default; the plot-0 replacement of `drawings_use_plot_style` applies
+    /// independently.
     #[cfg(feature = "drawings")]
     fn drawing_replaces_plot(&self, line: usize) -> bool {
         let _ = line;

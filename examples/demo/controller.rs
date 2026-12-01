@@ -13252,7 +13252,8 @@ mod tests {
         }
     }
 
-    /// Browser-created wedges paint each styled boundary once and select before discovery.
+    /// Browser-created wedges paint each styled boundary once, select before discovery and, while
+    /// selected, show handles on their boundaries and none once they are withdrawn.
     #[test]
     fn indicator_browser_draws_wedges_from_their_pivots() {
         use eframe::App;
@@ -13314,6 +13315,23 @@ mod tests {
                 collect(&shape.shape, color, &mut out);
             }
             out
+        }
+
+        fn handles(app: &DemoApp, shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Pos2> {
+            let chart = app.chart.get_rendered_price_rect();
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(dot)
+                        if dot.radius == 4.0
+                            && dot.fill == egui::Color32::WHITE
+                            && chart.contains(dot.center) =>
+                    {
+                        Some(dot.center)
+                    }
+                    _ => None,
+                })
+                .collect()
         }
         for (name, sign) in [("Rising Wedge", 1.0), ("Falling Wedge", -1.0)] {
             for light in [false, true] {
@@ -13387,13 +13405,15 @@ mod tests {
                             .iter()
                             .any(|i| i.id == "touches" && i.value == InputValue::Length(2))
                     );
-                    let capture = |app: &mut DemoApp| {
+                    let capture = |app: &mut DemoApp, selected: bool| {
                         for _ in 0..18 {
                             ui_frame(&ctx, size, vec![], |ui| {
                                 app.ui(ui, &mut eframe::Frame::_new_kittest())
                             });
                         }
-                        app.chart.clear_selection();
+                        if !selected {
+                            app.chart.clear_selection();
+                        }
                         let mut output = ctx.run_ui(
                             egui::RawInput {
                                 screen_rect: Some(egui::Rect::from_min_size(
@@ -13409,7 +13429,7 @@ mod tests {
                         output.drop_without_applying_deltas();
                         shapes
                     };
-                    let shapes = capture(&mut app);
+                    let shapes = capture(&mut app, false);
                     let map = app.chart.get_chart_mapping();
                     let mark_color = app.chart.indicator_mut(id).unwrap().plot_style(2).color;
                     assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "breakout triangle");
@@ -13435,6 +13455,25 @@ mod tests {
                     assert_eq!(
                         app.chart.selected_element(),
                         Some(ChartElementId::Indicator(id))
+                    );
+                    let shapes = capture(&mut app, true);
+                    let map = app.chart.get_chart_mapping();
+                    // The first pivot and the breakout of both boundaries, whose lower end marks
+                    // the breakout too.
+                    let anchors = [(6, 18.5), (60, 25.25), (6, 10.0), (60, 19.0)].map(
+                        |(bar, price): (usize, f64)| {
+                            egui::pos2(map.idx_to_x(bar), map.price.price_to_y(sign * price))
+                        },
+                    );
+                    let dots = handles(&app, &shapes);
+                    let on = |points: &[egui::Pos2], of: &[egui::Pos2]| {
+                        points
+                            .iter()
+                            .all(|point| of.iter().any(|other| point.distance(*other) < 0.5))
+                    };
+                    assert!(
+                        on(&anchors, &dots) && on(&dots, &anchors),
+                        "{name}: handles {dots:?} on {anchors:?}"
                     );
                     app.chart.clear_selection();
 
@@ -13517,7 +13556,7 @@ mod tests {
                     click(&mut app, "Dashed");
                     click(&mut app, "Apply");
                     assert!(!app.indicator_settings.is_open());
-                    let shapes = capture(&mut app);
+                    let shapes = capture(&mut app, false);
                     for (plot, color) in colors.iter().enumerate() {
                         let settings = app.chart.indicator_mut(id).unwrap().settings();
                         assert_eq!(settings.plots[plot].color, *color);
@@ -13546,7 +13585,7 @@ mod tests {
                     click(&mut app, "Style");
                     click(&mut app, "Upper Line");
                     click(&mut app, "Apply");
-                    let shapes = capture(&mut app);
+                    let shapes = capture(&mut app, false);
                     assert!(segments(&shapes, colors[0]).is_empty());
                     assert_eq!(segments(&shapes, colors[1]).len(), 1);
                     app.open_indicator_settings(id);
@@ -13556,11 +13595,16 @@ mod tests {
                     click(&mut app, "Style");
                     click(&mut app, "Confirmed Breakout");
                     click(&mut app, "Apply");
-                    let shapes = capture(&mut app);
+                    let shapes = capture(&mut app, false);
                     let map = app.chart.get_chart_mapping();
                     assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "hidden breakout triangle");
                     assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && (t.pos.x-map.idx_to_x(60)).abs()<140.0 && (t.pos.y-map.price.price_to_y(sign*19.0)).abs()<40.0)));
                     assert_eq!(segments(&shapes, colors[1]).len(), 1);
+                    let lower = sign * if sign > 0.0 { 11.0 } else { 19.25 };
+                    let drawn = egui::pos2(map.idx_to_x(12), map.price.price_to_y(lower));
+                    ui_click(&ctx, size, drawn, |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
                     let mut invalidated = bars;
                     for (bar, close) in invalidated
                         .iter_mut()
@@ -13574,7 +13618,14 @@ mod tests {
                         bar.close = close;
                     }
                     app.chart.set_data(SeriesId::MAIN, invalidated);
-                    let shapes = capture(&mut app);
+                    let shapes = capture(&mut app, true);
+                    assert_eq!(
+                        app.chart.selected_element(),
+                        Some(ChartElementId::Indicator(id))
+                    );
+                    let dots = handles(&app, &shapes);
+                    assert!(dots.is_empty(), "{name}: handles once withdrawn {dots:?}");
+                    let shapes = capture(&mut app, false);
                     assert!(app.chart.indicator_mut(id).unwrap().drawings().is_empty());
                     assert!(
                         segments(&shapes, colors[1]).is_empty(),
