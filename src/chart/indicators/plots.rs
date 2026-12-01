@@ -429,6 +429,14 @@ pub(crate) fn paint_price_segments(
     }
 }
 
+/// Whether the study's drawings stand in for the values of output `line` where they are painted,
+/// hit and selected.
+#[cfg(feature = "drawings")]
+pub(crate) fn drawings_replace_plot(study: &dyn crate::studies::Indicator, line: usize) -> bool {
+    study.drawing_replaces_plot(line)
+        || (line == 0 && !study.drawings().is_empty() && study.drawings_use_plot_style())
+}
+
 /// Anchor and level prices of drawings reaching the visible bars, for all study scales.
 #[cfg(feature = "drawings")]
 pub(crate) fn mapped_drawings(
