@@ -207,8 +207,10 @@ let source = r#"
     let strength = study("RSI", period = 14);
     let lower = study("BB", std_dev = 2.5, output = "BB Lower");
     let smooth = study("RSI", source = study("EMA", period = 10));
+    let breadth = study("Advance/Decline Ratio", timeframe = "1D");
     plot("Below the band", if close < lower { strength } else { na });
     plot("Rising", if smooth > smooth[1] { smooth } else { na });
+    plot("Breadth", breadth);
 "#;
 Script::compile("Band strength", source, &IndicatorFactory::new())?;
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -246,9 +248,16 @@ A study is computed once for each call in the source and each set of inputs give
 and over every bar, so `study(...)[1]` is the study's value on the bar before, whether the call ran
 on that bar or not. A script computes at most 64, so an input that changes on every bar fails on the
 65th bar. Some studies cannot be called: those that calculate on their own, such as another script,
-those without a line, those that need order flow and those that need other histories, as any study
-does with the inputs `calculation_symbol` or `calculation_timeframe`. A called study sees the bars
-alone: no symbol, instrument, session, interval or events of the chart.
+those without a line and those that need order flow. A called study sees what the chart's own study
+sees: the chart's symbol, instrument, sessions, interval and events. One computed over the bars of a
+`bars` history sees none of these, since they are the chart's. A study that reads other histories,
+such as Advance/Decline Line, Advance/Decline Ratio, Cumulative Volume Index and Performance,
+requests them from the chart through the script's study once a run has called it, and computes on
+them as the chart's own study does, also as they update; until the chart supplies them it computes
+as the chart's study does without them. A script whose `source` input reads another study's output
+reads no other histories, and a strategy script cannot call such a study. Inputs such as Wait for
+interval close are the called study's own:
+`study("Advance/Decline Ratio", timeframe = "1D", wait_for_close = false)`.
 
 A few studies change the values of earlier bars once later ones arrive, as a zigzag does when it
 moves its last point. A script that calls one reads on every bar the values of the latest
@@ -301,7 +310,8 @@ keeps its length.
 
 A study of a script with `bars` reads prices alone in its input `source`, since the chart supplies a
 study either histories or another study's output. `Script::check` calculates without other
-histories.
+histories. Histories the studies it calls request are requested the same way and count against the
+memory limit with the declared ones.
 
 ## Strategies
 
