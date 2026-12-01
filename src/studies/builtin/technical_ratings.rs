@@ -43,12 +43,19 @@
 //! coverages; the coverages are hidden by default. The rating basis decides which groups the
 //! summary averages: both by default, or only the moving averages or only the oscillators.
 //!
-//! The pane plots only the summary, which follows the rating basis. The table lists its
-//! interval first and each chosen additional interval once, with the rating of each group
-//! the basis uses, each cell on its rating colour, followed by coverage. Other intervals
-//! default to 1h, 4h, 1D, 1W and 1M; a slot left at Chart interval adds no row. Host-supplied
-//! histories are requested from 2000 periods before the latest rated bar. The plot can wait
-//! for interval close while the table's first row shows the latest rating.
+//! The pane plots only the summary, which follows the rating basis. Its columns shade from
+//! neutral towards strong buy as the score rises to 0.2 and towards strong sell as it falls to
+//! -0.2, at half opacity plus a tenth for each of up to five preceding bars over which the score
+//! kept moving away from zero. Buy and sell colours fill table cells only. A Style-tab plot
+//! colour draws that plot in one colour; its declared colour, #A8ADBC, restores the shading.
+//! A study saved with other rating colours before those shaded its columns keeps the columns it
+//! drew until its Original column colours input, listed while it is on, is turned off.
+//!
+//! The table lists its interval first and each chosen additional interval once, with the rating
+//! of each group the basis uses, each cell on its rating colour, followed by coverage. Other
+//! intervals default to 1h, 4h, 1D, 1W and 1M; a slot left at Chart interval adds no row.
+//! Host-supplied histories are requested from 2000 periods before the latest rated bar. The plot
+//! can wait for interval close while the table's first row shows the latest rating.
 
 use crate::model::{Bar, Timeframe};
 use crate::studies::palette;
@@ -78,6 +85,9 @@ const TABLE_TIMEFRAMES: [Option<Timeframe>; 5] = [
 /// Periods of a table interval before the latest bar from which its bars are requested: the
 /// 200 bars of the slowest average where the market trades a tenth of the time.
 const TABLE_HISTORY: i64 = 2000;
+
+/// The declared plot colour restores rating colours, including for saves of unedited plots.
+const PLOT_COLOR: Color32 = palette::DISABLED;
 
 /// The groups whose ratings the summary averages. The `Debug` names are the choices its
 /// input lists.
@@ -303,6 +313,9 @@ pub struct TechnicalRatings {
     table_neutral_color: Color32,
     table_sell_color: Color32,
     table_strong_sell_color: Color32,
+    /// Shade the columns in [`ORIGINAL_COLORS`](Self::ORIGINAL_COLORS) instead of the rating
+    /// colours, as a study saved before those shaded them does. Listed while it is on.
+    original_columns: bool,
     table_header_color: Color32,
     table_text_color: Color32,
     /// The interval the rating is calculated on: the chart's, or its Interval's.
@@ -318,11 +331,20 @@ pub struct TechnicalRatings {
     sources: Vec<usize>,
     values: IndicatorValues,
     table: StudyTable,
-    colors: Vec<Color32>,
+    /// The colour chosen for each score plot and its coverage; `None` shades columns in rating colours.
+    plot_colors: [Option<Color32>; 3],
     visible: bool,
 }
 
 impl TechnicalRatings {
+    /// The neutral, positive and negative colours of the columns before the rating colours shaded
+    /// them, each with the id of the input that does now.
+    pub(crate) const ORIGINAL_COLORS: [(&'static str, Color32); 3] = [
+        ("table_neutral_color", palette::DISABLED),
+        ("table_strong_buy_color", palette::BLUE),
+        ("table_strong_sell_color", palette::BRIGHT_RED),
+    ];
+
     /// Ratings of the fixed components, with the table showing the rating's interval alone.
     ///
     /// ```
@@ -347,6 +369,7 @@ impl TechnicalRatings {
             table_neutral_color: palette::DISABLED,
             table_sell_color: Color32::from_rgb(239, 154, 154),
             table_strong_sell_color: palette::BRIGHT_RED,
+            original_columns: false,
             table_header_color: Color32::from_rgb(41, 91, 121),
             table_text_color: Color32::WHITE,
             timeframe: None,
@@ -369,17 +392,7 @@ impl TechnicalRatings {
                 .to_vec(),
                 ..Default::default()
             },
-            colors: vec![
-                palette::DISABLED,
-                palette::DISABLED,
-                palette::DISABLED,
-                palette::BLUE,
-                palette::BLUE,
-                palette::BLUE,
-                palette::BRIGHT_RED,
-                palette::BRIGHT_RED,
-                palette::BRIGHT_RED,
-            ],
+            plot_colors: [None; 3],
             visible: true,
         }
     }
@@ -706,11 +719,13 @@ impl Indicator for TechnicalRatings {
         table_timeframes[4]: timeframe("Table interval 5"),
         table_position: choice("Table position", TablePosition::ALL),
         table_size: choice("Table size", TableTextSize::ALL),
-        table_strong_buy_color: color("Table strong buy colour"),
-        table_buy_color: color("Table buy colour"),
-        table_neutral_color: color("Table neutral colour"),
-        table_sell_color: color("Table sell colour"),
-        table_strong_sell_color: color("Table strong sell colour"),
+        table_strong_buy_color: color("Strong buy colour"),
+        table_buy_color: color("Buy colour"),
+        table_neutral_color: color("Neutral colour"),
+        table_sell_color: color("Sell colour"),
+        table_strong_sell_color: color("Strong sell colour"),
+        original_columns: toggle("Original column colours")
+            if table_intervals in if self.original_columns { vec![0, 1] } else { Vec::new() },
         table_header_color: color("Table header colour"),
         table_text_color: color("Table text colour")
     ; {
@@ -855,7 +870,7 @@ impl Indicator for TechnicalRatings {
 
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
         crate::studies::PlotStyle {
-            color: self.colors[line % 3],
+            color: self.plot_colors[line % 3].unwrap_or(PLOT_COLOR),
             width: 1.0,
             pattern: crate::model::LineStyle::Solid,
             plot_type: crate::studies::PlotType::Columns,
@@ -868,26 +883,18 @@ impl Indicator for TechnicalRatings {
     }
 
     fn colors(&self) -> Vec<Color32> {
-        self.colors.clone()
+        (0..6).map(|line| self.plot_style(line).color).collect()
     }
 
     fn set_colors(&mut self, colors: Vec<Color32>) {
-        if colors.len() < 9 {
-            for (line, color) in colors.into_iter().take(3).enumerate() {
-                self.set_color(line, color);
-            }
-        } else {
-            for (old, new) in self.colors.iter_mut().zip(colors) {
-                *old = new;
-            }
+        for (line, color) in colors.into_iter().take(3).enumerate() {
+            self.set_color(line, color);
         }
     }
 
     fn set_color(&mut self, line: usize, color: Color32) {
-        if line < 3 {
-            for slot in [line, line + 3, line + 6] {
-                self.colors[slot] = color;
-            }
+        if let Some(slot) = self.plot_colors.get_mut(line) {
+            *slot = (color != PLOT_COLOR).then_some(color);
         }
     }
 
@@ -896,11 +903,23 @@ impl Indicator for TechnicalRatings {
             return None;
         }
         let value = self.values.value(line, bar)?;
-        let neutral = self.colors[line];
-        let endpoint = self.colors[line + if value >= 0.0 { 3 } else { 6 }];
-        if neutral == endpoint {
-            return Some(neutral);
+        if let Some(color) = self.plot_colors[line] {
+            return Some(color);
         }
+        let [neutral, strong_buy, strong_sell] = if self.original_columns {
+            Self::ORIGINAL_COLORS.map(|(_, color)| color)
+        } else {
+            [
+                self.table_neutral_color,
+                self.table_strong_buy_color,
+                self.table_strong_sell_color,
+            ]
+        };
+        let endpoint = if value >= 0.0 {
+            strong_buy
+        } else {
+            strong_sell
+        };
         let color = neutral.lerp_to_gamma(endpoint, (value.abs() / 0.2).min(1.0) as f32);
         let mut previous = value;
         let mut streak = 0;
@@ -1363,6 +1382,7 @@ mod tests {
     /// above 20 on both trends, so it buys the rise but does not sell the fall.
     /// A flat stretch has no CCI, and an RSI without a loss stays at 100, so the flat stretch and
     /// the rise have no Stochastic RSI: their votes are missing.
+    /// The last summary column uses its strong buy, strong sell or neutral colour, or an explicit plot colour.
     #[test]
     fn scores_coverage_and_ratings_follow_the_votes() {
         let fixture = |direction: f64| {
@@ -1420,6 +1440,13 @@ mod tests {
                 RatingBasis::Oscillators,
             ] {
                 let mut study = TechnicalRatings::new().with_basis(basis);
+                for (id, color) in [
+                    ("table_strong_buy_color", Color32::GREEN),
+                    ("table_neutral_color", Color32::BLUE),
+                    ("table_strong_sell_color", Color32::RED),
+                ] {
+                    study.set_input(id, InputValue::Color(color)).unwrap();
+                }
                 study.calculate(&bars);
                 let expected: Vec<_> = [direction; 15]
                     .into_iter()
@@ -1462,6 +1489,32 @@ mod tests {
                         "direction {direction}, {basis:?}, line {line}"
                     );
                 }
+                let rgb = |study: &TechnicalRatings| {
+                    study.plot_color(2, 259).unwrap().to_srgba_unmultiplied()[..3].to_vec()
+                };
+                let rating = if direction > 0.0 {
+                    [0, 255, 0]
+                } else if direction < 0.0 {
+                    [255, 0, 0]
+                } else {
+                    [0, 0, 255]
+                };
+                assert_eq!(rgb(&study), rating, "direction {direction}, {basis:?}");
+                study.set_colors(study.colors());
+                assert_eq!(
+                    rgb(&study),
+                    rating,
+                    "restored colours, direction {direction}, {basis:?}"
+                );
+                let orange = Color32::from_rgb(230, 81, 0);
+                study.set_color(2, orange);
+                assert_eq!(study.plot_color(2, 259), Some(orange));
+                study.set_color(2, palette::DISABLED);
+                assert_eq!(
+                    rgb(&study),
+                    rating,
+                    "declared colour, direction {direction}, {basis:?}"
+                );
                 if basis == RatingBasis::Oscillators && direction != 0.0 {
                     let (label, fill) = if direction > 0.0 {
                         ("Buy", Color32::from_rgb(91, 156, 246))
