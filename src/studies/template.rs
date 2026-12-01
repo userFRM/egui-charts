@@ -448,7 +448,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 20] = [
+        const NARROWED: [(&str, &str, InputValue); 25] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
@@ -469,6 +469,11 @@ impl StudyTemplate {
             ("CHOP", "offset", Integer(i32::MIN)),
             ("Volume", "period", Length(1)),
             ("ZigZag", "depth", Length(1)),
+            ("SMI", "period", Length(1)),
+            ("SMI", "smoothing", Length(1)),
+            ("SMI", "smooth1", Length(1)),
+            ("SMI", "smooth2", Length(1)),
+            ("SMI", "signal_period", Length(1)),
         ];
         let saved = inputs
             .iter()
@@ -3231,6 +3236,25 @@ mod tests {
                 vec![("plot_offset", Integer(-600))],
                 vec![("plot_offset", Integer(-600))],
             ),
+            (
+                "SMI",
+                vec![
+                    ("period", Length(20000)),
+                    ("smoothing", Length(5000)),
+                    ("signal_period", Length(5000)),
+                ],
+                vec![
+                    ("period", Length(20000)),
+                    ("smoothing", Length(5000)),
+                    ("signal_period", Length(5000)),
+                ],
+            ),
+            // A pair saved apart keeps both lengths.
+            (
+                "SMI",
+                vec![("smooth1", Length(5000)), ("smooth2", Length(6000))],
+                vec![("smooth1", Length(5000)), ("smooth2", Length(6000))],
+            ),
             // Saved under the earlier name.
             (
                 "RankCorr",
@@ -3686,6 +3710,7 @@ mod tests {
                 "Volatility Stop" => Some(("multiplier", Number(0.125))),
                 "ASI" => Some(("limit_move", Number(0.075))),
                 "Advance/Decline" => Some(("period", Length(2001))),
+                "SMI" => Some(("period", Length(15001))),
                 _ => None,
             };
             if let Some((id, value)) = refused {
@@ -3749,6 +3774,15 @@ mod tests {
                 vec![
                     ("show_prices", Toggle(false)),
                     ("daily_bars", Toggle(false)),
+                ],
+            ),
+            // Saved on origin/main b6346e7a9 with lengths longer than an edit takes now.
+            (
+                r#"{"name":"SMI","inputs":[["period",{"Length":20000}],["smoothing",{"Length":5000}],["signal_period",{"Length":5000}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.StochasticMomentumIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[60,62,67,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[4,10,26,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[{"colors":[[38,88,40,128],[0,0,0,0]],"visible":true},{"colors":[[0,0,0,0],[121,27,35,128]],"visible":true}]},"visible":true,"scale":"Independent"}"#,
+                vec![
+                    ("period", Length(20000)),
+                    ("smoothing", Length(5000)),
+                    ("signal_period", Length(5000)),
                 ],
             ),
         ] {
