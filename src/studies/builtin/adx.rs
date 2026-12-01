@@ -308,16 +308,18 @@ mod tests {
                 study.set_input(id, InputValue::Length(value)).unwrap();
             }
             let name = format!("{} {applied:?}", study.name());
-            let inputs: Vec<_> = study
+            let mut inputs: Vec<_> = study
                 .inputs()
                 .into_iter()
                 .map(|input| (input.id, input.value))
                 .collect();
+            // The DMI lists its ADX smoothing first, the ADX its DI period.
+            inputs.sort_by_key(|(id, _)| id.clone());
             assert_eq!(
                 inputs,
                 [
-                    ("period".to_owned(), InputValue::Length(10)),
                     ("adx_smoothing".to_owned(), InputValue::Length(20)),
+                    ("period".to_owned(), InputValue::Length(10)),
                 ],
                 "{name}"
             );

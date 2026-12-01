@@ -12866,6 +12866,104 @@ mod tests {
         }
     }
 
+    /// Adding Seasonality through the browser paints historical averages above its heatmap pane.
+    #[test]
+    fn indicator_browser_adds_historical_seasonality_boxes() {
+        use chrono::TimeZone;
+        use eframe::App;
+
+        let ctx = egui::Context::default();
+        let start = "2026-11-18T15:30:00Z".parse().unwrap();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            start,
+            true,
+        );
+        app.live.set_paused(true);
+        settle(&mut app, &ctx);
+        *app.chart = Chart::new(BarData::new());
+        app.chart.set_timeframe(Timeframe::Day1);
+        let bars = [
+            (2022, 12, 28, 100.0),
+            (2023, 1, 28, 101.0),
+            (2023, 2, 28, 111.1),
+            (2023, 12, 28, 200.0),
+            (2024, 1, 1, 201.0),
+            (2024, 1, 28, 202.0),
+            (2024, 2, 1, 210.0),
+            (2024, 2, 28, 220.0),
+            (2024, 3, 1, 220.0),
+        ]
+        .into_iter()
+        .map(|(y, m, d, c)| {
+            Bar::new(
+                chrono::Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap(),
+                c,
+                c,
+                c,
+                c,
+                1.0,
+            )
+        })
+        .collect::<Vec<_>>();
+        app.chart.set_data(SeriesId::MAIN, bars.clone());
+        app.chart.fit_content();
+        let size = egui::vec2(1440.0, 900.0);
+        app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+        for _ in 0..3 {
+            ui_frame(&ctx, size, vec![], |ui| {
+                app.ui(ui, &mut eframe::Frame::_new_kittest())
+            });
+        }
+        let texts = ui_frame(
+            &ctx,
+            size,
+            vec![egui::Event::Text("Seasonality".into())],
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let row = texts
+            .iter()
+            .find(|(text, _)| text == "Seasonality")
+            .unwrap()
+            .1;
+        ui_click(&ctx, size, row.center(), |ui| {
+            app.ui(ui, &mut eframe::Frame::_new_kittest())
+        });
+        app.indicator_dialog.close();
+        app.chart.price_scale_mut().set_range(190.0, 230.0);
+        for _ in 0..18 {
+            ui_frame(&ctx, size, vec![], |ui| {
+                app.ui(ui, &mut eframe::Frame::_new_kittest())
+            });
+        }
+        let texts = ui_frame(&ctx, size, vec![], |ui| {
+            app.ui(ui, &mut eframe::Frame::_new_kittest())
+        });
+        let (id, study) = app
+            .chart
+            .indicators()
+            .find(|(_, study)| study.name() == "Seasonality")
+            .unwrap();
+        assert_eq!(app.chart.panes().len(), 2);
+        assert_ne!(
+            app.chart.series_pane(id),
+            Some(egui_charts::widget::PaneId::MAIN)
+        );
+        assert!(study.plots_on_price());
+        assert_eq!(app.chart.bars(SeriesId::MAIN), bars);
+        let map = app.chart.get_chart_mapping();
+        let box_rect = egui::Rect::from_two_pos(
+            egui::pos2(map.index_to_x(6.0), map.price_to_y(202.0)),
+            egui::pos2(map.index_to_x(8.0), map.price_to_y(222.2)),
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, rect)| text == "+10.00%" && box_rect.contains_rect(*rect)),
+            "the historical average must be inside its price box"
+        );
+    }
+
     /// Browser additions expose and apply automatic Fibonacci defaults and swing choices.
     #[test]
     fn automatic_fibonacci_settings_reach_the_demo() {
