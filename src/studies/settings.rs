@@ -509,6 +509,60 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
         }));
 }
 
+/// Fits `settings` to the plots and bands of `study` after its inputs changed them from `lines`
+/// plots named `names` and `bands` bands. Styles and tags of the plots before keep their place,
+/// and plots the inputs add start with the study's own style and tag. Plots that keep their
+/// names at the end, behind plots the inputs add or remove, keep theirs under those names.
+/// Settings without one style per plot before are left as they are. Bands the inputs remove
+/// take their styles with them. A study left with none keeps them, since it may declare its
+/// bands only once it has data and inputs can recalculate it without bars.
+fn fit_to_inputs(
+    settings: &mut StudySettings,
+    study: &dyn Indicator,
+    lines: usize,
+    names: &[String],
+    bands: usize,
+) {
+    if settings.plots.len() == lines && study.line_count() != lines {
+        let defaults = study.settings();
+        let (old, new) = (lines, defaults.plots.len());
+        let after = study.line_names();
+        let moved = if (names.len(), after.len()) == (old, new) {
+            let same = |(a, b): &(&String, &String)| a == b;
+            let head = names.iter().zip(&after).take_while(same).count();
+            let (before, after) = (names[head..].iter().rev(), after[head..].iter().rev());
+            before.zip(after).take_while(same).count()
+        } else {
+            0
+        };
+        // The plot before the edit that plot `line` continues.
+        let was = |line: usize| {
+            if line + moved >= new {
+                Some(old - (new - line))
+            } else {
+                (line + moved < old).then_some(line)
+            }
+        };
+        let flagged = |flags: &[usize], declared: &[usize]| -> Vec<usize> {
+            (0..new)
+                .filter(|&line| match was(line) {
+                    Some(from) => flags.contains(&from),
+                    None => declared.contains(&line),
+                })
+                .collect()
+        };
+        settings.untagged_plots = flagged(&settings.untagged_plots, &defaults.untagged_plots);
+        settings.price_line_plots = flagged(&settings.price_line_plots, &[]);
+        settings.plots = (0..new)
+            .map(|line| was(line).map_or(defaults.plots[line], |from| settings.plots[from]))
+            .collect();
+    }
+    let declared = study.fills().len();
+    if declared > 0 && declared < bands {
+        settings.fills.truncate(declared);
+    }
+}
+
 /// Guides as [`StudyPane::levels`](super::StudyPane::levels) declares them.
 type Guides = Vec<(f64, Color32, &'static str)>;
 
@@ -847,6 +901,10 @@ impl StudySettingsSnapshot {
 
 /// A study with editable presentation, used automatically by the chart.
 /// Hosts composing their own chart can wrap built-in or custom studies the same way.
+///
+/// An input that changes the number of plots, through [`set_input`](Indicator::set_input) or
+/// [`apply_settings`](Indicator::apply_settings), keeps the styles of the plots that remain, and
+/// added plots start with the study's own style.
 ///
 /// Calculated on another interval or symbol, a study's volume profiles, zones and candles span
 /// the chart bars that share time with their bars. Each candle keeps the colour of its first
@@ -1513,9 +1571,31 @@ impl Indicator for ConfiguredStudy {
                 }
             }
             let format = self.study.value_format();
+            let (lines, names, bands) = (
+                self.study.line_count(),
+                self.study.line_names(),
+                self.study.fills().len(),
+            );
             self.study.set_input(id, value)?;
             if self.study.value_format() != format {
                 self.formatter = None;
+            }
+            // As `apply_settings` does, plots the input adds or removes take their styles along.
+            let plots = self.study.line_count();
+            if plots != lines {
+                fit_to_inputs(
+                    &mut self.settings,
+                    self.study.as_ref(),
+                    lines,
+                    &names,
+                    bands,
+                );
+                for (line, plot) in self.settings.plots.iter().enumerate().take(plots) {
+                    if plot.color != self.study.plot_style(line).color {
+                        self.study.set_color(line, plot.color);
+                    }
+                }
+                match_declared_styles(self.study.as_ref(), &mut self.settings);
             }
             self.aligned = None;
             self.kept = None;
@@ -2259,43 +2339,13 @@ impl Indicator for ConfiguredStudy {
         for (id, value) in inputs {
             edited.set_input(id, value.clone())?;
         }
-        // Styles and tags of the plots before the inputs changed their number keep their place,
-        // and plots they add start with the study's own style and tag. Plots that keep their
-        // names at the end, behind plots the inputs add or remove, keep theirs under those names.
-        if settings.plots.len() == self.line_count() && edited.line_count() != self.line_count() {
-            let defaults = edited.study.settings();
-            let (old, new) = (settings.plots.len(), defaults.plots.len());
-            let (before, after) = (self.line_names(), edited.line_names());
-            let moved = if (before.len(), after.len()) == (old, new) {
-                let same = |(a, b): &(&String, &String)| a == b;
-                let head = before.iter().zip(&after).take_while(same).count();
-                let (before, after) = (before[head..].iter().rev(), after[head..].iter().rev());
-                before.zip(after).take_while(same).count()
-            } else {
-                0
-            };
-            // The plot of the study before the edit that plot `line` continues.
-            let was = |line: usize| {
-                if line + moved >= new {
-                    Some(old - (new - line))
-                } else {
-                    (line + moved < old).then_some(line)
-                }
-            };
-            let flagged = |flags: &[usize], declared: &[usize]| -> Vec<usize> {
-                (0..new)
-                    .filter(|&line| match was(line) {
-                        Some(from) => flags.contains(&from),
-                        None => declared.contains(&line),
-                    })
-                    .collect()
-            };
-            settings.untagged_plots = flagged(&settings.untagged_plots, &defaults.untagged_plots);
-            settings.price_line_plots = flagged(&settings.price_line_plots, &[]);
-            settings.plots = (0..new)
-                .map(|line| was(line).map_or(defaults.plots[line], |from| settings.plots[from]))
-                .collect();
-        }
+        fit_to_inputs(
+            &mut settings,
+            edited.study.as_ref(),
+            self.line_count(),
+            &self.line_names(),
+            self.study.fills().len(),
+        );
         if settings.plots.len() != edited.line_count() {
             return Err(super::StudyError::PlotCount {
                 expected: edited.line_count(),
@@ -2320,13 +2370,6 @@ impl Indicator for ConfiguredStudy {
         }
         #[cfg(feature = "studies")]
         restore_seasonality_boxes(edited.study.as_mut(), settings.seasonality_month_boxes);
-        // Bands these inputs remove take their styles with them. A study left with none keeps
-        // them, since it may declare its bands only once it has data and these inputs can
-        // recalculate it without bars.
-        let bands = edited.study.fills().len();
-        if bands > 0 && bands < self.study.fills().len() {
-            settings.fills.truncate(bands);
-        }
         // A band saved before its style alone decided whether it is drawn was not drawn while
         // a boundary plot was hidden, so it keeps that look with its own switch off.
         let declared = edited.study.fills();
