@@ -1187,43 +1187,121 @@ mod tests {
         #[cfg(feature = "drawings")]
         {
             use crate::model::{BarClock, Timeframe};
-            use crate::studies::{StudyData, StudyDataRequest};
-            let bars = flat_bars(&[
+            use crate::studies::StudyData;
+            let mut closes = vec![
                 12.0, 10.0, 15.0, 20.0, 17.0, 14.0, 19.0, 23.0, 21.0, 20.0, 17.5,
-            ]);
-            let mut study = ConfiguredStudy::new(Box::new(RisingWedge::new(1, 1, 2, 0, 100, 5)));
-            study.calculate(&bars);
-            assert_eq!(study.drawings().len(), 2);
-            assert!(study.drawing_replaces_plot(0));
-            assert!(study.drawing_replaces_plot(1));
-            assert!(!study.drawing_replaces_plot(2));
-            study.set_timeframe(Timeframe::Day1);
-            study
-                .set_input("calculation_symbol", InputValue::Symbol("OTHER".into()))
-                .unwrap();
-            study
-                .set_input("wait_for_close", InputValue::Toggle(false))
-                .unwrap();
-            study.update_data(
-                &bars,
-                0,
-                &[StudyData {
-                    request: StudyDataRequest {
-                        symbol: "OTHER".into(),
-                        timeframe: None,
-                        metric: None,
-                    },
-                    bars: &bars,
+            ];
+            let bars = flat_bars(&closes);
+            let halves: Vec<_> = bars
+                .iter()
+                .flat_map(|bar| {
+                    [0, 12].map(|hours| {
+                        let mut half = bar.clone();
+                        half.time += chrono::TimeDelta::hours(hours);
+                        half
+                    })
+                })
+                .collect();
+            closes.insert(4, f64::NAN);
+            let gapped = flat_bars(&closes);
+            let symbol = ("calculation_symbol", InputValue::Symbol("OTHER".into()));
+            let day = (
+                "calculation_timeframe",
+                InputValue::Timeframe(Some(Timeframe::Day1)),
+            );
+            let half_day: Timeframe = "12h".parse().unwrap();
+            // What the chart draws of the upper and the lower line, by the chart's own bars.
+            type Lines = [Vec<(f32, f64)>; 2];
+            type Row<'a> = (
+                &'a str,
+                (&'a str, InputValue),
+                (Timeframe, &'a [Bar]),
+                &'a [Bar],
+                bool,
+                Lines,
+            );
+            let rows: [Row; 4] = [
+                (
+                    "a symbol with the chart's bar times",
+                    symbol.clone(),
+                    (Timeframe::Day1, &bars),
+                    &bars,
+                    true,
+                    [
+                        vec![(1.0, 18.5), (10.0, 25.25)],
+                        vec![(1.0, 10.0), (10.0, 19.0)],
+                    ],
+                ),
+                (
+                    "a longer interval, on the last chart bar of each of its bars",
+                    day.clone(),
+                    (half_day, &halves),
+                    &bars,
+                    false,
+                    [
+                        vec![(3.0, 18.5), (21.0, 25.25)],
+                        vec![(3.0, 10.0), (21.0, 19.0)],
+                    ],
+                ),
+                (
+                    "a longer interval whose last bar, the breakout, has not closed",
+                    day,
+                    (half_day, &halves),
+                    &bars,
+                    true,
+                    [
+                        vec![(3.0, 18.5), (19.0, 24.5)],
+                        vec![(3.0, 10.0), (19.0, 18.0)],
+                    ],
+                ),
+                (
+                    "a gapped symbol whose first pivot lies before the chart",
+                    symbol,
+                    (Timeframe::Day1, &gapped[2..]),
+                    &gapped,
+                    true,
+                    [
+                        vec![(1.0, 20.0), (3.0, 20.75), (9.0, 25.25)],
+                        vec![(1.0, 12.0), (3.0, 13.0), (9.0, 19.0)],
+                    ],
+                ),
+            ];
+            for (name, (id, value), (timeframe, chart), history, wait, lines) in rows {
+                let mut study =
+                    ConfiguredStudy::new(Box::new(RisingWedge::new(1, 1, 2, 0, 100, 5)));
+                study.set_timeframe(timeframe);
+                study.set_input(id, value).unwrap();
+                study
+                    .set_input("wait_for_close", InputValue::Toggle(wait))
+                    .unwrap();
+                let source = StudyData {
+                    request: study.data_requests().remove(0),
+                    bars: history,
                     clock: BarClock::new(Timeframe::Day1),
                     instrument: None,
                     timeframe: Timeframe::Day1,
                     chart: None,
-                }],
-            );
-            assert_eq!(study.values().value(2, 10), Some(19.0));
-            assert!(study.drawings().is_empty());
-            assert!(!study.drawing_replaces_plot(0));
-            assert!(!study.drawing_replaces_plot(1));
+                };
+                study.update_data(chart, 0, &[source]);
+                let expected: Vec<_> = lines
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(plot, line)| line.windows(2).map(move |p| (Some(plot), p.to_vec())))
+                    .collect();
+                for study in [&study, &study.clone()] {
+                    let mut drawn = geometry(study);
+                    let mut drawings = study.drawings().iter();
+                    drawn.retain(|_| drawings.next().unwrap().visible);
+                    assert_eq!(drawn, expected, "{name}");
+                    assert_eq!(
+                        [0, 1, 2].map(|line| study.drawing_replaces_plot(line)),
+                        [true, true, false],
+                        "{name}"
+                    );
+                }
+                study.update_data(chart, 0, &[]);
+                assert!(study.drawings().is_empty(), "{name}: no history");
+            }
         }
     }
 

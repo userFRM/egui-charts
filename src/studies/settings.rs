@@ -845,9 +845,11 @@ impl StudySettingsSnapshot {
 ///
 /// Calculated on another interval or symbol, a study's volume profiles, zones and candles span
 /// the chart bars that share time with their bars. Each candle keeps the colour of its first
-/// source bar. Its markers sit on the last such chart bar once the values on the chart reach
-/// their bar, and its labels, price segments, drawings and projections are hidden. Its visible
-/// range is the range of its own bars that share time with the chart bars in view.
+/// source bar. Its markers and the anchors of its drawings sit on the last such chart bar once
+/// the values on the chart reach their bar. A drawing with an anchor between bars, on a bar no
+/// chart bar shares time with or not reached yet is hidden, as are the study's labels, price
+/// segments and projections. Its visible range is the range of its own bars that share time with
+/// the chart bars in view.
 pub struct ConfiguredStudy {
     study: Box<dyn Indicator>,
     /// The stable factory key, independent of the wrapped study's display name.
@@ -883,6 +885,10 @@ pub struct ConfiguredStudy {
     aligned_candles: Vec<super::StudyCandle>,
     /// The original candle for each mapped candle, retaining its first source bar.
     aligned_candle_sources: Vec<usize>,
+    /// Every drawing of the study in its order, which `drawing_plot` counts in, hidden where an
+    /// anchor has no chart bar.
+    #[cfg(feature = "drawings")]
+    aligned_drawings: Vec<crate::drawings::Drawing>,
     /// The values kept on the bars that remain after the chart evicted the oldest bars, until
     /// the study is calculated again.
     kept: Option<Kept>,
@@ -987,6 +993,8 @@ impl ConfiguredStudy {
             aligned_zones: self.aligned_zones.clone(),
             aligned_candles: self.aligned_candles.clone(),
             aligned_candle_sources: self.aligned_candle_sources.clone(),
+            #[cfg(feature = "drawings")]
+            aligned_drawings: self.aligned_drawings.clone(),
             kept: self.kept.clone(),
             input_defaults: self.input_defaults.clone(),
             newest_closed: self.newest_closed,
@@ -1062,6 +1070,8 @@ impl ConfiguredStudy {
             aligned_zones: Vec::new(),
             aligned_candles: Vec::new(),
             aligned_candle_sources: Vec::new(),
+            #[cfg(feature = "drawings")]
+            aligned_drawings: Vec::new(),
             kept: None,
             input_defaults: Vec::new(),
             newest_closed: false,
@@ -1556,6 +1566,8 @@ impl Indicator for ConfiguredStudy {
             self.aligned_zones.clear();
             self.aligned_candles.clear();
             self.aligned_candle_sources.clear();
+            #[cfg(feature = "drawings")]
+            self.aligned_drawings.clear();
             return;
         };
         self.instrument_precision = source
@@ -1577,9 +1589,44 @@ impl Indicator for ConfiguredStudy {
             self.study
                 .set_visible_range(source_bars(&self.spans, visible));
         }
+        let longer = (self.clock.timeframe())
+            .is_some_and(|chart| source.timeframe.duration_ms() > chart.duration_ms());
+        // A replay leaves out the longer bar its cursor is inside; the chart bars it holds read
+        // the bars closed before it, as they did live, and are no gap.
+        let forming = (self.replay_forming)
+            .filter(|_| longer)
+            .map(|time| source.clock.bar_open(time));
+        self.aligned_bars.clear();
+        for (at, bar) in data.iter().enumerate() {
+            let held = source.bar_on(&self.clock, bar.time).is_some()
+                || forming.is_some_and(|open| source.slot_on(&self.clock, bar.time) == open);
+            let output = held
+                .then(|| {
+                    source.closed_on(
+                        &self.clock,
+                        self.wait_for_close,
+                        bar.time,
+                        at + 1 == data.len() && !self.newest_closed,
+                    )
+                })
+                .flatten();
+            self.aligned_bars.push(output);
+        }
+        let shown = self.aligned_bars.iter().flatten().max().copied();
         let read = self.requests_on_other_bars();
         if read.is_empty() {
-            self.update_price(source.bars, 0);
+            let bars = source.bars;
+            // Drawings in place of values end with the values the chart reads. Through the bars
+            // after them, a line to the newest bar would stay hidden while that bar forms.
+            #[cfg(feature = "drawings")]
+            let bars = if (0..self.study.line_count())
+                .any(|line| self.study.drawing_replaces_plot(line))
+            {
+                &bars[..shown.map_or(0, |bar| bar + 1)]
+            } else {
+                bars
+            };
+            self.update_price(bars, 0);
         } else if read.iter().all(|(own, made)| own == made) {
             let sources: Vec<_> = sources
                 .iter()
@@ -1605,28 +1652,7 @@ impl Indicator for ConfiguredStudy {
             self.study.update_data(source.bars, 0, &histories);
         }
         let mut aligned = IndicatorValues::new();
-        self.aligned_bars.clear();
-        let longer = (self.clock.timeframe())
-            .is_some_and(|chart| source.timeframe.duration_ms() > chart.duration_ms());
-        // A replay leaves out the longer bar its cursor is inside; the chart bars it holds read
-        // the bars closed before it, as they did live, and are no gap.
-        let forming = (self.replay_forming)
-            .filter(|_| longer)
-            .map(|time| source.clock.bar_open(time));
-        for (at, bar) in data.iter().enumerate() {
-            let held = source.bar_on(&self.clock, bar.time).is_some()
-                || forming.is_some_and(|open| source.slot_on(&self.clock, bar.time) == open);
-            let output = held
-                .then(|| {
-                    source.closed_on(
-                        &self.clock,
-                        self.wait_for_close,
-                        bar.time,
-                        at + 1 == data.len() && !self.newest_closed,
-                    )
-                })
-                .flatten();
-            self.aligned_bars.push(output);
+        for output in &self.aligned_bars {
             let values: Vec<_> = (0..self.study.line_count())
                 .map(|line| {
                     output
@@ -1637,21 +1663,37 @@ impl Indicator for ConfiguredStudy {
             aligned.push(super::IndicatorValue::Multiple(values));
         }
         self.aligned = Some(aligned);
-        // A marker appears once the values on the chart reach its bar (Wait for interval close).
-        let shown = self.aligned_bars.iter().flatten().max().copied();
+        // A marker or an anchor appears once the values on the chart reach its bar (Wait for
+        // interval close).
+        let chart_bar = |bar: usize| {
+            let bars = chart_bars(&self.spans, &(bar..bar.saturating_add(1)))?;
+            (shown >= Some(bar)).then_some(bars.end - 1)
+        };
         self.aligned_markers = self
             .study
             .markers()
             .iter()
-            .filter(|marker| shown >= Some(marker.bar))
             .filter_map(|marker| {
-                let bars = chart_bars(&self.spans, &(marker.bar..marker.bar.saturating_add(1)))?;
                 Some(super::IndicatorMarker {
-                    bar: bars.end - 1,
+                    bar: chart_bar(marker.bar)?,
                     ..*marker
                 })
             })
             .collect();
+        #[cfg(feature = "drawings")]
+        {
+            self.aligned_drawings = self.study.drawings().to_vec();
+            for drawing in &mut self.aligned_drawings {
+                for point in &mut drawing.chart_points {
+                    // An anchor between bars has no chart position in the span map.
+                    let bar = point.bar_idx as usize;
+                    match chart_bar(bar).filter(|_| bar as f32 == point.bar_idx) {
+                        Some(at) => point.bar_idx = at as f32,
+                        None => drawing.visible = false,
+                    }
+                }
+            }
+        }
         self.aligned_zones = self
             .study
             .zones()
@@ -1790,9 +1832,8 @@ impl Indicator for ConfiguredStudy {
     }
     #[cfg(feature = "drawings")]
     fn drawings(&self) -> &[crate::drawings::Drawing] {
-        // Source bars of a study on another interval or symbol are not chart bars.
         if self.aligned.is_some() {
-            &[]
+            &self.aligned_drawings
         } else {
             self.study.drawings()
         }
@@ -1807,7 +1848,7 @@ impl Indicator for ConfiguredStudy {
     }
     #[cfg(feature = "drawings")]
     fn drawing_replaces_plot(&self, line: usize) -> bool {
-        self.aligned.is_none() && self.study.drawing_replaces_plot(line)
+        self.study.drawing_replaces_plot(line)
     }
     fn candles(&self) -> &[super::StudyCandle] {
         if self.aligned.is_some() {
@@ -3500,7 +3541,6 @@ mod tests {
 
     /// Guards #3898: every catalogue study that lists Symbol draws, on a symbol whose history
     /// has the chart's bar times, every kind of output it draws on the chart's own bars.
-    /// Drawings replacing value plots can fall back to those same values on the other bars.
     #[test]
     fn studies_listing_symbol_keep_every_output_on_it() {
         use crate::model::BarClock;
@@ -3562,18 +3602,6 @@ mod tests {
             }
             study.update_data(&bars, 0, &[]);
             let own = kinds(&study);
-            #[cfg(feature = "drawings")]
-            let replacements: Vec<_> = (0..study.line_count())
-                .filter(|&line| study.drawing_replaces_plot(line))
-                .map(|line| {
-                    (
-                        line,
-                        (0..bars.len())
-                            .map(|bar| study.values().value(line, bar))
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
             study
                 .set_input("calculation_symbol", InputValue::Symbol("X".into()))
                 .unwrap();
@@ -3587,24 +3615,9 @@ mod tests {
             };
             study.update_data(&bars, 0, &[source]);
             let other = kinds(&study);
-            #[cfg(feature = "drawings")]
-            let numeric_fallback = !replacements.is_empty()
-                && replacements.iter().all(|(line, expected)| {
-                    !study.drawing_replaces_plot(*line)
-                        && expected.iter().any(Option::is_some)
-                        && (0..bars.len())
-                            .map(|bar| study.values().value(*line, bar))
-                            .eq(expected.iter().copied())
-                });
             let missing: Vec<_> = own
                 .into_iter()
-                .filter(|kind| {
-                    #[cfg(feature = "drawings")]
-                    if *kind == "drawings" && numeric_fallback {
-                        return false;
-                    }
-                    !other.contains(kind)
-                })
+                .filter(|kind| !other.contains(kind))
                 .collect();
             if !missing.is_empty() {
                 lost.push((name, missing));
@@ -3942,9 +3955,10 @@ mod tests {
         }
     }
 
-    /// Volume profiles, zones, candles and markers calculated on a finer or a coarser interval
-    /// lie on the chart bars that share time with their bars, a marker once the values on the chart
-    /// reach its bar. Projections are hidden, and no marks remain when the history is missing.
+    /// Volume profiles, zones, candles, markers and drawings calculated on a finer or a coarser
+    /// interval lie on the chart bars that share time with their bars, a marker and a drawing once
+    /// the values on the chart reach them. Projections and drawings anchored between bars are
+    /// hidden, and no marks remain when the history is missing.
     #[test]
     fn profiles_zones_and_markers_of_another_interval_lie_on_their_chart_bars() {
         use super::super::{
@@ -3959,6 +3973,8 @@ mod tests {
             zones: Vec<StudyZone>,
             candles: Vec<StudyCandle>,
             projections: Vec<StudyProjection>,
+            #[cfg(feature = "drawings")]
+            drawings: Vec<crate::drawings::Drawing>,
             variants: bool,
         }
         impl Indicator for Marks {
@@ -3999,6 +4015,20 @@ mod tests {
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                #[cfg(feature = "drawings")]
+                {
+                    use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
+                    // To the last bar, to the bar before it and from between two bars.
+                    let last = last as f32;
+                    self.drawings = [[1.0, last], [1.0, last - 1.0], [0.5, 1.0]]
+                        .map(|anchors| {
+                            let mut line = Drawing::new(0, DrawingToolType::TrendLine);
+                            line.chart_points =
+                                anchors.map(|bar| ChartPoint::new(bar, 100.0)).to_vec();
+                            line
+                        })
+                        .to_vec();
+                }
             }
             fn values(&self) -> &IndicatorValues {
                 &self.values
@@ -4035,6 +4065,10 @@ mod tests {
             fn projections(&self) -> &[StudyProjection] {
                 &self.projections
             }
+            #[cfg(feature = "drawings")]
+            fn drawings(&self) -> &[crate::drawings::Drawing] {
+                &self.drawings
+            }
             fn clone_box(&self) -> Box<dyn Indicator> {
                 Box::new(self.clone())
             }
@@ -4061,7 +4095,18 @@ mod tests {
                 })
                 .collect()
         };
-        for (name, [chart, other], sessions, (view, visible), markers, zones, levels, candles) in [
+        // The chart bars each line joins; `None` while it is hidden.
+        type Lines = [Option<[f32; 2]>; 3];
+        for (
+            name,
+            [chart, other],
+            sessions,
+            (view, visible),
+            (markers, lines),
+            zones,
+            levels,
+            candles,
+        ) in [
             (
                 "finer",
                 [(4, Timeframe::Min5), (20, Timeframe::Min1)],
@@ -4070,7 +4115,10 @@ mod tests {
                     (2..4, 110.0, 120.0, vec![10.0]),
                 ],
                 (1..3, (1..3, 105.0, 115.0, vec![10.0])),
-                vec![0, 3],
+                (
+                    vec![0, 3],
+                    [Some([0.0, 3.0]), Some([0.0, 3.0]), None] as Lines,
+                ),
                 0..4,
                 (2..4, 105.0),
                 (0..20).map(|i| i / 5..i / 5 + 1).collect::<Vec<_>>(),
@@ -4083,7 +4131,7 @@ mod tests {
                     (10..20, 102.0, 104.0, vec![2.0]),
                 ],
                 (3..12, (0..15, 100.0, 103.0, vec![3.0])),
-                vec![9],
+                (vec![9], [None, Some([9.0, 14.0]), None]),
                 5..20,
                 (10..20, 101.0),
                 (0..4).map(|i| 5 * i..5 * i + 5).collect(),
@@ -4133,6 +4181,22 @@ mod tests {
                 .map(|marker| marker.bar)
                 .collect();
             assert_eq!(marked, markers, "{name}");
+            #[cfg(feature = "drawings")]
+            {
+                let drawn: Vec<_> = studies[2]
+                    .drawings()
+                    .iter()
+                    .map(|line| {
+                        let [a, b] = line.chart_points[..] else {
+                            panic!("{name}: two anchors");
+                        };
+                        line.visible.then_some([a.bar_idx, b.bar_idx])
+                    })
+                    .collect();
+                assert_eq!(drawn, lines, "{name}");
+            }
+            #[cfg(not(feature = "drawings"))]
+            let _ = lines;
             let zone = StudyZone {
                 bars: zones,
                 top: 101.0,
@@ -4236,6 +4300,8 @@ mod tests {
                         && study.candles().is_empty(),
                     "{name}"
                 );
+                #[cfg(feature = "drawings")]
+                assert!(study.drawings().is_empty(), "{name}");
             }
         }
     }
