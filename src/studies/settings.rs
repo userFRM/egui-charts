@@ -1825,6 +1825,16 @@ impl Indicator for ConfiguredStudy {
             .map(|variant| variant.color)
             .or_else(|| self.study.candle_color(index))
     }
+    fn candle_box(&self, index: usize) -> Option<[f64; 2]> {
+        if self.aligned.is_none() {
+            return self.study.candle_box(index);
+        }
+        self.study
+            .candle_box(*self.aligned_candle_sources.get(index)?)
+    }
+    fn candle_fill_variant(&self, plot: usize) -> Option<usize> {
+        self.study.candle_fill_variant(plot)
+    }
     fn solid_candles(&self) -> bool {
         self.study.solid_candles()
     }
@@ -4252,24 +4262,31 @@ mod tests {
             .collect::<Vec<_>>();
         let higher = vec![(0..2, 8), (2..6, 12), (6..10, 16)];
         let higher_bollinger = higher.iter().flat_map(|c| [c.clone(), c.clone()]).collect();
-        for (inner, interval, history, expected) in [
+        let mut range_candles = HigherIntervalCandles::new(Timeframe::Hour4);
+        range_candles
+            .set_input("calculation", InputValue::Choice(0))
+            .unwrap();
+        for (inner, interval, history, expected, boxes) in [
             (
                 Box::new(BollingerBars::new()) as Box<dyn Indicator>,
                 None,
                 &hourly[..20],
                 bollinger,
+                vec![],
             ),
             (
-                Box::new(HigherIntervalCandles::new(Timeframe::Hour4)),
+                Box::new(range_candles),
                 None,
                 &hourly[..20],
                 higher,
+                vec![[101.0, 99.0], [102.0, 99.0], [106.0, 101.0]],
             ),
             (
                 Box::new(BollingerBars::new()),
                 Some(Timeframe::Hour4),
                 &four_hourly[..],
                 higher_bollinger,
+                vec![],
             ),
         ] {
             let mut study = ConfiguredStudy::new(inner);
@@ -4314,8 +4331,24 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
+            let check_boxes = |study: &ConfiguredStudy| {
+                let expected: Vec<_> = if boxes.is_empty() {
+                    vec![None; study.candles().len()]
+                } else {
+                    boxes.iter().copied().map(Some).collect()
+                };
+                assert_eq!(
+                    (0..study.candles().len())
+                        .map(|i| study.candle_box(i))
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{name} boxes"
+                );
+            };
             assert_eq!(candles(&study), expected, "{name}");
+            check_boxes(&study);
             assert_eq!(candles(&study.clone()), expected, "{name} clone");
+            check_boxes(&study.clone());
 
             study.update_data(chart, 0, &[]);
             assert!(study.candles().is_empty(), "{name}");
@@ -4333,6 +4366,7 @@ mod tests {
             assert!(study.candles().is_empty(), "{name} empty history");
             study.update_data(chart, 0, &[source]);
             assert_eq!(candles(&study), expected, "{name} restored history");
+            check_boxes(&study);
 
             study.set_input(id, cleared).unwrap();
             study.update_data(history, 0, &[]);
