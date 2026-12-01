@@ -1390,7 +1390,7 @@ fn bar_end(timeframe: Timeframe, bar: &Bar, next: Option<&Bar>) -> Option<DateTi
     }
 }
 
-pub(super) fn valid_bar(bar: &Bar) -> bool {
+pub(crate) fn valid_bar(bar: &Bar) -> bool {
     [bar.open, bar.high, bar.low, bar.close]
         .iter()
         .all(|price| price.is_finite())

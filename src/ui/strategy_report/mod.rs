@@ -10,7 +10,7 @@ mod properties;
 #[cfg(feature = "strategies")]
 mod tester;
 #[cfg(feature = "strategies")]
-pub use tester::{StrategyHistoryRequest, StrategyTester, StrategyTesterAction};
+pub use tester::{BarDetail, StrategyHistoryRequest, StrategyTester, StrategyTesterAction};
 #[cfg(test)]
 mod tests;
 
