@@ -425,11 +425,17 @@ impl DemoApp {
         }
     }
 
-    /// The live runs to resume in the next session, in the order they started. A run whose Add
-    /// alert dialog is still open is left out, since its alert was never saved.
+    /// The live runs to resume in the next session, in the order they started: the Forward test,
+    /// which has its own Stop button, and each run an alert watches, even a disabled or fired one.
+    /// A run without an alert, as while its Add alert dialog is open or after its alerts were
+    /// removed, is left out: nothing would deliver from it and no control would stop it.
     pub(super) fn saved_live_runs(&self) -> Vec<SavedLiveRun> {
+        let alerts = self.alert_host.engine().alerts();
         (self.live_strategies.iter())
-            .filter(|live| !live.awaiting_alert)
+            .filter(|live| {
+                let fills = AlertCondition::StrategyFills(live.id.clone());
+                live.forward_test || alerts.iter().any(|alert| alert.condition == fills)
+            })
             .map(|live| SavedLiveRun {
                 id: live.id.clone(),
                 name: live.run.name.clone(),
@@ -1332,7 +1338,9 @@ mod tests {
     /// settings, symbol, interval and view whatever the chart then shows, notifies none of the
     /// history it runs through again, and then delivers what the session that kept running
     /// delivers. The run of a cancelled dialog is not resumed, and the alerts of a run that can no
-    /// longer start, or that a save made before runs were kept lacks, are stopped with a notice.
+    /// longer start, or that a save made before runs were kept lacks, are stopped with a notice
+    /// that counts the active ones. A run that no alert watches any more is not saved, unless it
+    /// is the Forward test.
     #[test]
     fn saved_live_runs_resume_after_a_restart_without_repeating_notifications() {
         let ctx = egui::Context::default();
@@ -1525,7 +1533,14 @@ mod tests {
         }
 
         // One run can no longer start, and the Forward test is missing, as from a save made
-        // before runs were kept.
+        // before runs were kept. One of its two alerts was paused before that save, so only the
+        // other one is stopped.
+        let mut paused = (app.alert_host.engine().alerts().into_iter())
+            .find(|alert| alert.condition == AlertCondition::CustomEvents(turns.clone()))
+            .unwrap();
+        paused.status = AlertStatus::Disabled;
+        app.alerts.save(paused);
+        eframe::App::save(&mut *app, &mut storage);
         let mut runs: Vec<SavedLiveRun> =
             eframe::get_value(&storage, "live_strategy_runs").unwrap();
         runs.pop();
@@ -1534,7 +1549,7 @@ mod tests {
         };
         *name = "Missing strategy".into();
         eframe::set_value(&mut storage, "live_strategy_runs", &runs);
-        let partly = reopen(&ctx, &storage, at(600));
+        let partly = reopen(&ctx, &storage, at(1200));
         assert_eq!(
             (partly.live_strategies.iter())
                 .map(|live| &live.id)
@@ -1553,8 +1568,8 @@ mod tests {
         for notice in [
             "Consecutive Up/Down live 2 could not resume: Missing strategy is no longer available. \
              Its alerts were stopped; add them again from the strategy tester.",
-            "2 strategy alerts were stopped: their live runs ended when the demo closed. \
-             Add them again from the strategy tester.",
+            "A strategy alert was stopped: its live run ended when the demo closed. \
+             Add it again from the strategy tester.",
         ] {
             assert!(
                 notices(&partly).iter().any(|shown| shown == notice),
@@ -1562,5 +1577,26 @@ mod tests {
                 notices(&partly)
             );
         }
+
+        // Pausing the first run's alert keeps its run, removing the second run's alert drops
+        // that run, and the Forward test is kept without the alert on its fills.
+        for mut alert in app.alert_host.engine().alerts() {
+            let AlertCondition::StrategyFills(run) = &alert.condition else {
+                continue;
+            };
+            if *run == ids[0] {
+                alert.status = AlertStatus::Disabled;
+                app.alerts.save(alert);
+            } else if let Some(id) = alert.id {
+                let (_, reply) = egui_charts::data::ReplyReader::new();
+                egui_charts::services::Alerts::remove(&*app.alert_host, id, reply);
+            }
+        }
+        assert_eq!(
+            (app.saved_live_runs().into_iter())
+                .map(|run| run.id)
+                .collect::<Vec<_>>(),
+            [ids[0].clone(), ids[2].clone()]
+        );
     }
 }
