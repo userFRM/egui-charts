@@ -110,8 +110,6 @@ struct State {
     candidate: Option<Candidate>,
     confirmed: VecDeque<Confirmed>,
     #[cfg(feature = "drawings")]
-    source_len: usize,
-    #[cfg(feature = "drawings")]
     last_usable: Option<(usize, usize)>,
 }
 
@@ -322,11 +320,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
         let mut values = std::mem::take(&mut self.values);
         stepper.run(data, from, &mut values, |state, bar| {
             #[cfg(feature = "drawings")]
-            let source_index = {
-                let index = state.source_len;
-                state.source_len += 1;
-                index
-            };
+            let source_index = state.swings.position + state.swings.skipped;
             if ![bar.high, bar.low, bar.close].iter().all(|v| v.is_finite()) {
                 state.swings.skip();
                 return IndicatorValue::None;
