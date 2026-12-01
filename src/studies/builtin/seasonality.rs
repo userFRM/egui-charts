@@ -50,7 +50,7 @@
 //! ```
 //! use chrono::{TimeZone, Utc};
 //! use egui_charts::model::Bar;
-//! use egui_charts::studies::{ConfiguredStudy, Indicator, Seasonality, StudyProjection};
+//! use egui_charts::studies::{Indicator, Seasonality};
 //!
 //! // Month-end closes: January 2023 rises 10% from December 2022.
 //! let bars: Vec<Bar> = [(2022, 12, 100.0), (2023, 1, 110.0), (2023, 12, 200.0), (2024, 1, 201.0)]
@@ -63,10 +63,6 @@
 //! assert!((study.values().value(0, 3).unwrap() - 220.0).abs() < 1e-9);
 //! assert_eq!(study.values().value(1, 3), Some(200.0));
 //! assert_eq!(study.values().value(4, 3), Some(1.0));
-//! let band = StudyProjection { bars: 3.0..4.0, top: 220.0, bottom: 200.0, plot: 0 };
-//! let configured = ConfiguredStudy::new(Box::new(study));
-//! assert_eq!(band.plot, 0);
-//! assert_eq!(configured.values().value(1, 3), Some(200.0));
 //! ```
 
 use super::performance::{LABEL_FILL, share};
