@@ -223,8 +223,9 @@ pub struct Instrument {
     pub native_timeframes: Option<Vec<Timeframe>>,
     /// Intervals [`Datafeed::history`](crate::data::Datafeed::history) answers, native or
     /// derived. `None` allows every interval. A chart asks for a symbol's history and live
-    /// updates once the symbol resolves, and never in another interval. Pass the list to `ui::top_toolbar::TimeframeSelector::set_supported_timeframes`
-    /// so that the interval picker offers only these.
+    /// updates once the symbol resolves, and never in another interval. Pass the list to
+    /// `ui::top_toolbar::TimeframeSelector::set_supported_timeframes` so that the interval picker
+    /// offers only these.
     pub supported_timeframes: Option<Vec<Timeframe>>,
     /// Optional services supplied for this symbol, narrowing the feed's
     /// [`services`](crate::data::FeedCapabilities::services). `None` defers to the feed's list;
