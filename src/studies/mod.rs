@@ -32,11 +32,14 @@
 //! # #[cfg(feature = "studies")] {
 //! use ecolor::Color32;
 //! use egui_charts::studies::{
-//!     AutoDrawing, AutoDrawingKind, AverageLine, AverageType, CVD, CVDMode, FootprintStudyConfig,
+//!     AverageLine, AverageType, CVD, CVDMode, FootprintStudyConfig,
 //!     MACD, MACombination, OscillatorAverage, RelativeVolumeAnchor, RelativeVolumeAtTime, Volume,
 //!     VolumeAverage, ZigZag, ZigZagMode,
 //! };
 //!
+//! #[cfg(feature = "drawings")]
+//! use egui_charts::studies::{AutoDrawing, AutoDrawingKind};
+//! #[cfg(feature = "drawings")]
 //! let channel = AutoDrawing::new(AutoDrawingKind::ParallelChannel, 5.0, 10);
 //! let delta = CVD::new().with_mode(CVDMode::BodyRatio);
 //! let reversal = egui_charts::studies::BookerReversal::new(12, 26, 70, 10);

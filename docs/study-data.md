@@ -34,8 +34,11 @@ connected feed pages the daily bars back to the start of the oldest period's dat
 bar's trading date with the default periods, and stops there or at the end of its history,
 whatever its page size and the chart's first bar. This also applies on price-based charts such as Renko: a study's stated
 start before the first chart bar is honored, while a later start loads to the first chart bar
-because the source study has no view of the rendered elements. Missing history and zero
-reference prices show No data.
+because the source study has no view of the rendered elements. A period that starts before the
+symbol's first close is measured from that close, with its date as the tooltip, once the feed
+reports the end of that history (the daily bars wherever they are requested, the chart's own bars
+on a daily chart). While older bars may still load, such a period shows No data, as does a zero
+reference price.
 
 Each symbol in Performance's Symbol list adds a row measured from that symbol's own latest daily
 close: the study requests the symbol's daily bars on every interval, from the oldest date any
