@@ -205,23 +205,24 @@ impl PnfColumn {
 /// Convert bar data to Point and Figure columns
 ///
 /// Returns no columns when the box size is not a positive finite number or the reversal is zero
-/// boxes.
+/// boxes. Whitespace bars are skipped, as the chart skips them.
 ///
 /// # Safety Limits
 /// - At most the newest 5,000 columns
 pub fn to_pnf_columns(data: &[Bar], config: &PointFigureConfig) -> Vec<PnfColumn> {
     // The box size, from ATR when the config asks for it
-    let box_size = if config.use_atr && data.len() >= config.atr_period {
+    let atr = if config.use_atr {
         calculate_atr(data, config.atr_period)
     } else {
-        config.box_size
+        None
     };
+    let box_size = atr.unwrap_or(config.box_size);
     if data.is_empty() || !(box_size > 0.0 && box_size.is_finite()) || config.reversal_boxes == 0 {
         return Vec::new();
     }
 
     let mut builder = PnfBuilder::new(box_size, config);
-    for bar in data {
+    for bar in data.iter().filter(|bar| !bar.is_whitespace()) {
         builder.push(bar);
     }
     builder.elements()

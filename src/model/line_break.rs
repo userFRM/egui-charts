@@ -95,6 +95,8 @@ impl LineBreakLine {
 
 /// Convert bar data to Line Break lines
 ///
+/// Whitespace bars are skipped, as the chart skips them.
+///
 /// # Safety Limits
 /// - At most the newest 10,000 lines
 ///
@@ -107,7 +109,7 @@ impl LineBreakLine {
 /// ```
 pub fn to_line_break_lines(data: &[Bar], config: &LineBreakConfig) -> Vec<LineBreakLine> {
     let mut builder = LineBreakBuilder::new(config);
-    for bar in data {
+    for bar in data.iter().filter(|bar| !bar.is_whitespace()) {
         builder.push(bar);
     }
     builder.elements()
