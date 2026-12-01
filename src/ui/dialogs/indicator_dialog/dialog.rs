@@ -2379,6 +2379,7 @@ mod tests {
             ("DC", &["Donchian"], &[]),
             ("ADR", &["Average Daily Range"], &[]),
             ("PMO", &["Price Momentum Oscillator"], &[]),
+            ("BBP", &["Bull Bear Power"], &[]),
             ("TPO", &["Time Price Opportunity"], &[]),
             ("Variable Index Dynamic Average", &["VIDYA"], &[]),
             ("Price Channel", &["Price Channel"], &["Donchian"]),

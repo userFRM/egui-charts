@@ -17,7 +17,10 @@
 //!
 //! The values are constant within a month, so the Expected and Previous close lines draw a box
 //! over the month from the previous close to the projected close, filled in the positive
-//! colour when the average change is zero or more and in the negative colour otherwise. A month
+//! colour when the average change is zero or more and in the negative colour otherwise. New
+//! boxes use 10% to 50% opacity up to the cutoff, dashed sign-coloured borders by default and
+//! signed two-decimal average captions when the visible box fits them. Older saves retain
+//! their historical bands and open-left remaining-month projection. A month
 //! without a previous close or without a change in an earlier year has no value. Months are
 //! calendar months of the bar's UTC date, the date a feed gives a daily or longer bar.
 //!
@@ -36,7 +39,7 @@
 //! Starting year defaults to 2015. Ignored months accepts comma-separated YYYY-MM entries,
 //! excluded from averages, deviations, percentages and projections and shown as Skipped.
 //! Positive colour and Negative colour, `#089981` and `#F23645` by default, set rising and
-//! falling cells, Expected line segments and the remaining-month box. Historical bands keep
+//! falling cells, price line segments and monthly boxes. Older saved historical bands keep
 //! their own Style tab colours.
 //! Colour intensity cutoff (%) defaults to 10. Show averages, Show standard deviation and
 //! Show percent positive default to on. Table position defaults to bottom centre; Table
@@ -95,6 +98,10 @@ pub struct Seasonality {
     before_last_year: Option<i32>,
     table: StudyTable,
     projection: Vec<StudyProjection>,
+    /// Complete monthly boxes; false retains saved legacy bands.
+    month_boxes: bool,
+    /// Cached captions in projection order.
+    projection_texts: Vec<String>,
     /// One per line: Expected, Previous close, Average, Standard deviation, Months.
     colors: [Color32; 5],
     /// Colour of a rising or unchanged month's line, box and cells.
@@ -161,6 +168,8 @@ impl Seasonality {
                 ..Default::default()
             },
             projection: Vec::new(),
+            month_boxes: true,
+            projection_texts: Vec::new(),
             colors: [palette::UP, gray, gray, gray, gray],
             positive_color: palette::UP,
             negative_color: palette::DOWN,
@@ -181,14 +190,36 @@ impl Seasonality {
         self
     }
 
-    /// Colours of rising or unchanged months and of falling months: their Expected line,
-    /// remaining-month box and cells.
+    /// Colours of rising or unchanged months and of falling months: their price lines,
+    /// monthly boxes and cells. Older saved historical bands retain their Style colours.
     pub fn with_colors(mut self, positive: Color32, negative: Color32) -> Self {
         self.colors[0] = positive;
         self.positive_color = positive;
         self.negative_color = negative;
         self
     }
+
+    /// Select the presentation stored by templates and settings snapshots.
+    pub(in crate::studies) fn set_month_boxes(&mut self, enabled: bool) {
+        self.month_boxes = enabled;
+    }
+}
+
+/// Match the time axis: interpolate within history, extrapolate the last distinct spacing.
+fn month_end_index(data: &[Bar], end: chrono::DateTime<chrono::Utc>) -> f64 {
+    let right = data
+        .partition_point(|bar| bar.time < end)
+        .min(data.len() - 1);
+    let left = data[..right]
+        .iter()
+        .rposition(|bar| bar.time < data[right].time)
+        .unwrap_or(right);
+    let step = if left == right {
+        1.0
+    } else {
+        (data[right].time - data[left].time).as_seconds_f64() / (right - left) as f64
+    };
+    right as f64 + (end - data[right].time).as_seconds_f64() / step
 }
 
 impl Default for Seasonality {
@@ -504,39 +535,62 @@ impl Indicator for Seasonality {
         self.table.width = share(self.table_width);
         self.table.height = share(self.table_height);
         self.projection.clear();
-        if let Some(i) = self.stepper.state().latest_source
+        self.projection_texts.clear();
+        if self.month_boxes {
+            for &year in self.year_counts.keys() {
+                for month in 1..=12 {
+                    let Some(start) = chrono::NaiveDate::from_ymd_opt(year, month, 1) else {
+                        continue;
+                    };
+                    let Some(end) = start.checked_add_months(Months::new(1)) else {
+                        continue;
+                    };
+                    let (Some(start), Some(end)) =
+                        (start.and_hms_opt(0, 0, 0), end.and_hms_opt(0, 0, 0))
+                    else {
+                        continue;
+                    };
+                    let first = data.partition_point(|bar| bar.time < start.and_utc());
+                    let last = data.partition_point(|bar| bar.time < end.and_utc());
+                    let Some((i, expected, base, average)) = (first..last).find_map(|i| {
+                        let expected = self.values.value(0, i)?;
+                        let base = self.values.value(1, i)?;
+                        let average = self.values.value(2, i)?;
+                        (expected.is_finite() && base.is_finite() && average.is_finite())
+                            .then_some((i, expected, base, average))
+                    }) else {
+                        continue;
+                    };
+                    let to = month_end_index(data, end.and_utc());
+                    if to.is_finite() && to > i as f64 {
+                        self.projection.push(StudyProjection {
+                            bars: i as f64..to,
+                            top: expected.max(base),
+                            bottom: expected.min(base),
+                            plot: 0,
+                        });
+                        let average = if average == 0.0 { 0.0 } else { average };
+                        self.projection_texts.push(format!("{average:+.2}%"));
+                    }
+                }
+            }
+        } else if let Some(i) = self.stepper.state().latest_source
             && let (Some(expected), Some(base)) = (self.values.value(0, i), self.values.value(1, i))
-        {
-            let last = &data[i];
-            if let Some(end) = last
+            && let Some(end) = data[i]
                 .time
                 .date_naive()
                 .with_day(1)
                 .and_then(|day| day.checked_add_months(Months::new(1)))
                 .and_then(|day| day.and_hms_opt(0, 0, 0))
-            {
-                // Match the time axis: interpolate inside history, extrapolate its last spacing.
-                let right = data
-                    .partition_point(|bar| bar.time < end.and_utc())
-                    .min(data.len() - 1);
-                let left = data[..right]
-                    .iter()
-                    .rposition(|bar| bar.time < data[right].time)
-                    .unwrap_or(right);
-                let step = if left == right {
-                    1.0
-                } else {
-                    (data[right].time - data[left].time).as_seconds_f64() / (right - left) as f64
-                };
-                let to = right as f64 + (end.and_utc() - data[right].time).as_seconds_f64() / step;
-                if to.is_finite() && to > i as f64 {
-                    self.projection.push(StudyProjection {
-                        bars: i as f64..to,
-                        top: expected.max(base),
-                        bottom: expected.min(base),
-                        plot: 0,
-                    });
-                }
+        {
+            let to = month_end_index(data, end.and_utc());
+            if to.is_finite() && to > i as f64 {
+                self.projection.push(StudyProjection {
+                    bars: i as f64..to,
+                    top: expected.max(base),
+                    bottom: expected.min(base),
+                    plot: 0,
+                });
             }
         }
     }
@@ -553,13 +607,48 @@ impl Indicator for Seasonality {
         &self.projection
     }
 
+    fn settings(&self) -> crate::studies::StudySettings {
+        let mut settings = crate::studies::settings::declared_settings(self);
+        settings.seasonality_month_boxes = self.month_boxes;
+        settings
+    }
+
+    fn projection_text(&self, projection: &StudyProjection) -> Option<&str> {
+        if !self.month_boxes || !projection.bars.start.is_finite() {
+            return None;
+        }
+        let i = self
+            .projection
+            .binary_search_by(|band| band.bars.start.total_cmp(&projection.bars.start))
+            .ok()?;
+        let band = self.projection.get(i)?;
+        if band.bars != projection.bars
+            || band.top != projection.top
+            || band.bottom != projection.bottom
+            || band.plot != projection.plot
+        {
+            return None;
+        }
+        self.projection_texts.get(i).map(String::as_str)
+    }
+
+    fn projections_closed(&self) -> bool {
+        self.month_boxes
+    }
+
     fn projection_fill_color(&self, projection: &StudyProjection) -> Color32 {
         let average = self
             .values
             .value(2, projection.bars.start as usize)
             .unwrap_or(0.0);
-        let alpha =
-            ((0.1 + 0.4 * (average.abs() / self.color_cutoff).min(1.0)) * 255.0).round() as u8;
+        let opacity = (0.1 + 0.4 * (average.abs() / self.color_cutoff).min(1.0)) * 255.0;
+        // Percentage arithmetic can put a half-byte tie just below it; retain old saves' rounding.
+        let opacity = if self.month_boxes {
+            opacity + 8.0 * f64::EPSILON * opacity
+        } else {
+            opacity
+        };
+        let alpha = opacity.round() as u8;
         (if average < 0.0 {
             self.negative_color
         } else {
@@ -583,7 +672,7 @@ impl Indicator for Seasonality {
     }
 
     fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
-        if line != 0 {
+        if line != 0 && !(self.month_boxes && line == 1) {
             return None;
         }
         Some(if self.values.value(2, bar)? < 0.0 {
@@ -594,6 +683,9 @@ impl Indicator for Seasonality {
     }
 
     fn fills(&self) -> Vec<crate::studies::StudyFill> {
+        if self.month_boxes {
+            return Vec::new();
+        }
         let tint =
             |color: Color32| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 51);
         vec![crate::studies::StudyFill {
@@ -626,7 +718,7 @@ impl Indicator for Seasonality {
         self.visible = visible;
     }
 
-    // Its remaining-month projection cannot follow source bars onto another symbol or interval.
+    // Monthly projections cannot follow source bars onto another symbol or interval.
     fn draws_on_other_bars(&self) -> bool {
         false
     }
@@ -706,7 +798,16 @@ mod tests {
         let previous_close: Vec<_> = painted
             .iter()
             .filter_map(|shape| match shape {
-                egui::Shape::LineSegment { points, stroke } if stroke.color == palette::GRAY => {
+                egui::Shape::LineSegment { points, .. }
+                    if points.iter().all(|point| {
+                        (point.y
+                            - chart
+                                .get_chart_mapping()
+                                .price_to_y(study.values().value(1, 38).unwrap()))
+                        .abs()
+                            < 0.5
+                    }) =>
+                {
                     Some(points)
                 }
                 _ => None,
@@ -766,6 +867,32 @@ mod tests {
                 close,
                 close,
                 close,
+                1.0,
+            )
+        })
+        .collect()
+    }
+
+    fn monthly_box_bars() -> Vec<Bar> {
+        [
+            (2022, 12, 28, 100.0),
+            (2023, 1, 28, 101.0),
+            (2023, 2, 28, 111.1),
+            (2023, 12, 28, 200.0),
+            (2024, 1, 1, 201.0),
+            (2024, 1, 28, 202.0),
+            (2024, 2, 1, 210.0),
+            (2024, 2, 28, 220.0),
+            (2024, 3, 1, 220.0),
+        ]
+        .into_iter()
+        .map(|(y, m, d, c)| {
+            Bar::new(
+                Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap(),
+                c,
+                c,
+                c,
+                c,
                 1.0,
             )
         })
@@ -854,6 +981,127 @@ mod tests {
             );
             assert_eq!(study.settings().plots[0].color, Color32::RED);
         }
+
+        // Literal settings accepted on origin/main before monthly box captions existed.
+        let bars = monthly_box_bars();
+        for text in [
+            r#"{"name":"Seasonality","inputs":[["start_year",{"Integer":2015}],["ignored_months",{"Text":""}],["positive_color",{"Color":[8,153,129,255]}],["negative_color",{"Color":[242,54,69,255]}],["color_cutoff",{"Number":10.0}],["show_averages",{"Toggle":true}],["show_std_dev",{"Toggle":true}],["show_positive",{"Toggle":true}],["table_position",{"Choice":7}],["table_width",{"Number":100.0}],["table_height",{"Number":95.0}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":2.0,"pattern":"Dotted","plot_type":"JoinedStepLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dashed","plot_type":"JoinedStepLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":3,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,0,0,0],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[],[],[]],"background":null,"background_visible":true,"fills":[{"color":[18,25,36,77],"inverted_color":[29,12,4,89],"visible":true,"independent":true}],"gradients":[]},"visible":true,"scale":"None"}"#,
+            r#"{"name":"Seasonality","inputs":[["start_year",{"Integer":2015}],["ignored_months",{"Text":""}],["positive_color",{"Color":[8,153,129,255]}],["negative_color",{"Color":[242,54,69,255]}],["color_cutoff",{"Number":10.0}],["show_averages",{"Toggle":true}],["show_std_dev",{"Toggle":true}],["show_positive",{"Toggle":true}],["table_position",{"Choice":7}],["table_width",{"Number":100.0}],["table_height",{"Number":95.0}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":2.0,"pattern":"Dotted","plot_type":"JoinedStepLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dashed","plot_type":"JoinedStepLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":3,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,0,0,0],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[],[],[]],"background":null,"background_visible":true,"fills":[{"color":[18,25,36,77],"inverted_color":[29,12,4,89],"visible":false,"independent":true}],"gradients":[]},"visible":true,"scale":"None"}"#,
+            r#"{"name":"Seasonality","inputs":[["start_year",{"Integer":2015}],["positive_color",{"Color":[8,153,129,255]}],["negative_color",{"Color":[242,54,69,255]}],["color_cutoff",{"Number":10.0}],["table_position",{"Choice":7}],["table_width",{"Number":100.0}],["table_height",{"Number":95.0}],["source",{"Source":{"Price":"Close"}}]],"settings":{"plots":[{"color":[41,98,255,255],"width":2.0,"pattern":"Dotted","plot_type":"JoinedStepLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dashed","plot_type":"JoinedStepLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":3,"hidden_intervals":[]},"visible":true,"scale":"Main"}"#,
+        ] {
+            let saved: StudyTemplate = serde_json::from_str(text).unwrap();
+            let mut restored = saved.create().unwrap();
+            for _ in 0..2 {
+                restored.calculate(&bars[..8]);
+                assert_eq!(restored.projections().len(), 1);
+                assert_eq!(restored.projections()[0].bars.start, 7.0);
+                assert_eq!(
+                    restored
+                        .projection_fill_color(&restored.projections()[0])
+                        .a(),
+                    127
+                );
+                assert_eq!(restored.plot_color(1, 6), None);
+                assert_eq!(restored.settings().plots, saved.settings.plots);
+                let style = restored.settings().fills[0];
+                let old = saved.settings.fills.first();
+                assert_eq!(style.color.a(), old.map_or(51, |fill| fill.color.a()));
+                assert_eq!(style.visible, old.is_none_or(|fill| fill.visible));
+                if let Some(old) = old {
+                    assert_eq!(style, *old);
+                }
+                assert_eq!(restored.fills().is_empty(), !style.visible);
+                assert!(!restored.projections_closed());
+                assert_eq!(restored.projection_text(&restored.projections()[0]), None);
+                restored = StudyTemplate::from_study(restored.as_ref())
+                    .create()
+                    .unwrap();
+            }
+        }
+        let mut fresh = ConfiguredStudy::new(Box::new(Seasonality::new()));
+        fresh.calculate(&bars);
+        let text = serde_json::to_string(&StudyTemplate::from_study(&fresh)).unwrap();
+        let saved: StudyTemplate = serde_json::from_str(&text).unwrap();
+        let mut restored = saved.create().unwrap();
+        restored.calculate(&bars);
+        assert_eq!(restored.projections().len(), 2);
+        assert!(restored.fills().is_empty());
+        assert!(restored.projections_closed());
+        assert_eq!(
+            restored.projection_text(&restored.projections()[0]),
+            Some("+1.00%")
+        );
+        assert_eq!(
+            restored.projection_text(&restored.projections()[1]),
+            Some("+10.00%")
+        );
+        let before = fresh.snapshot_settings();
+        let mut legacy = fresh.settings();
+        legacy.seasonality_month_boxes = false;
+        fresh
+            .apply_settings(
+                &[
+                    ("positive_color".into(), InputValue::Color(Color32::GOLD)),
+                    ("color_cutoff".into(), InputValue::Number(2.0)),
+                ],
+                legacy,
+            )
+            .unwrap();
+        fresh.calculate(&bars);
+        assert!(fresh.projections().is_empty());
+        fresh.restore_settings(&before).unwrap();
+        fresh.calculate(&bars);
+        assert_eq!(fresh.projections().len(), 2);
+        assert_eq!(
+            fresh.projection_text(&fresh.projections()[0]),
+            Some("+1.00%")
+        );
+        assert_eq!(fresh.projection_fill_color(&fresh.projections()[0]).a(), 36);
+        assert_eq!(fresh.plot_color(1, 4), Some(palette::UP));
+        let mut refused = fresh.settings();
+        refused.seasonality_month_boxes = false;
+        assert!(
+            fresh
+                .apply_settings(
+                    &[("ignored_months".into(), InputValue::Text("bad".into()))],
+                    refused
+                )
+                .is_err()
+        );
+        fresh.calculate(&bars);
+        assert_eq!(fresh.projections().len(), 2);
+        assert_eq!(fresh.settings(), before.settings);
+        let mut nested =
+            ConfiguredStudy::new(Box::new(ConfiguredStudy::new(Box::new(Seasonality::new()))));
+        let mut legacy = nested.settings();
+        legacy.seasonality_month_boxes = false;
+        nested.apply_settings(&[], legacy).unwrap();
+        nested.calculate(&bars[..8]);
+        assert_eq!(nested.projections().len(), 1);
+        assert!(!nested.projections_closed());
+        let saved = StudyTemplate::from_study(&nested);
+        assert!(!saved.settings.seasonality_month_boxes);
+        assert!(!saved.create().unwrap().projections_closed());
+        // A host constructor may reuse this registered name without being the built-in.
+        let mut factory = IndicatorFactory::new();
+        factory.register("Seasonality", || {
+            Box::new(
+                CustomIndicator::new("Seasonality", |bars| {
+                    vec![IndicatorValue::Multiple(vec![1.0; 5]); bars.len()]
+                })
+                .with_line_count(5),
+            )
+        });
+        let host = factory.create("Seasonality").unwrap();
+        let mut host = StudyTemplate::from_study(host.as_ref())
+            .create_with(&factory)
+            .unwrap();
+        let mut settings = host.settings();
+        settings.seasonality_month_boxes = true;
+        host.apply_settings(&[], settings).unwrap();
+        host.calculate(&bars);
+        assert!(!host.projections_closed());
+        assert_eq!(host.values().value(0, 4), Some(1.0));
     }
 
     /// Row switches, exclusions and the cutoff affect the calculated heatmap; malformed
@@ -992,7 +1240,18 @@ mod tests {
             assert_eq!(row[1], StudyCell::Percent(None));
         }
         assert_eq!(study.values().value(4, 5), None);
-        assert!(study.projections().is_empty());
+        assert!(
+            study
+                .projections()
+                .iter()
+                .all(|band| band.bars.start != 5.0)
+        );
+        assert!(
+            study
+                .projections()
+                .iter()
+                .any(|band| band.bars.start == 4.0)
+        );
         study
             .set_input(
                 "ignored_months",
@@ -1152,6 +1411,102 @@ mod tests {
         assert!((zone.bars.end - (4.0 + 17.0 / 18.0)).abs() < 1e-10);
         assert!((zone.top - 220.0).abs() < 1e-9);
         assert_eq!(zone.bottom, 200.0);
+        let mut history = monthly_box_bars();
+        let check = |study: &dyn Indicator, jan: f64, feb: f64, captions: [&str; 2]| {
+            assert_eq!(study.projections().len(), 2);
+            for (band, (range, base, expected), caption) in study
+                .projections()
+                .iter()
+                .zip([(4.0..6.0, 200.0, jan), (6.0..8.0, 202.0, feb)])
+                .zip(captions)
+                .map(|((band, values), caption)| (band, values, caption))
+            {
+                assert_eq!(band.bars, range);
+                assert!((band.top - expected.max(base)).abs() < 1e-9);
+                assert!((band.bottom - expected.min(base)).abs() < 1e-9);
+                assert_eq!(study.projection_text(band), Some(caption));
+            }
+        };
+        let mut monthly = ConfiguredStudy::new(Box::new(Seasonality::new()));
+        monthly.calculate(&history[..8]);
+        monthly.update(&history, 8);
+        check(&monthly, 202.0, 222.2, ["+1.00%", "+10.00%"]);
+        monthly.update(&history, history.len());
+        check(&monthly, 202.0, 222.2, ["+1.00%", "+10.00%"]);
+        // Replacing a value-bearing opening tick removes its geometry and cached caption.
+        monthly.calculate(&history[..5]);
+        assert_eq!(monthly.projections().len(), 1);
+        let opening = history[4].clone();
+        history[4] = Bar::whitespace(opening.time);
+        monthly.update(&history[..5], 4);
+        assert!(monthly.projections().is_empty());
+        monthly.update(&history[..6], 5);
+        assert_eq!(monthly.projections()[0].bars.start, 5.0);
+        assert_eq!(
+            monthly.projection_text(&monthly.projections()[0]),
+            Some("+1.00%")
+        );
+        history[4] = opening;
+        monthly.update(&history, 4);
+        check(&monthly, 202.0, 222.2, ["+1.00%", "+10.00%"]);
+        history[8] = Bar::whitespace(history[8].time);
+        monthly.update(&history, 8);
+        check(&monthly, 202.0, 222.2, ["+1.00%", "+10.00%"]);
+        history[8] = Bar::new(history[8].time, 220.0, 220.0, 220.0, 220.0, 1.0);
+        monthly.update(&history, 8);
+        check(&monthly, 202.0, 222.2, ["+1.00%", "+10.00%"]);
+        history[1] = Bar::new(history[1].time, 102.0, 102.0, 102.0, 102.0, 1.0);
+        monthly.update(&history, 1);
+        check(&monthly, 204.0, 220.02156862745096, ["+2.00%", "+8.92%"]);
+        let stale = monthly.projections()[0].clone();
+        monthly.calculate(&history[..4]);
+        assert!(monthly.projections().is_empty());
+        assert_eq!(monthly.projection_text(&stale), None);
+        // The average's sign is independent of the base price and price-box orientation.
+        let mut negative_base = monthly_box_bars();
+        for bar in &mut negative_base[3..] {
+            bar.open = -bar.open;
+            bar.high = -bar.high;
+            bar.low = -bar.low;
+            bar.close = -bar.close;
+        }
+        monthly.calculate(&negative_base);
+        assert_eq!(monthly.projections()[0].top, -200.0);
+        assert!((monthly.projections()[0].bottom + 202.0).abs() < 1e-9);
+        assert_eq!(
+            monthly.projection_text(&monthly.projections()[0]),
+            Some("+1.00%")
+        );
+        assert_eq!(monthly.plot_color(1, 4), Some(palette::UP));
+        // Equal-valued adjacent months still have distinct calendar boxes, including leap February.
+        for bar in &mut history {
+            bar.open = 100.0;
+            bar.high = 100.0;
+            bar.low = 100.0;
+            bar.close = 100.0;
+        }
+        monthly.calculate(&history);
+        assert_eq!(
+            monthly
+                .projections()
+                .iter()
+                .map(|band| band.bars.clone())
+                .collect::<Vec<_>>(),
+            [4.0..6.0, 6.0..8.0]
+        );
+        assert!(monthly.projections().iter().all(|band| band.top == 100.0
+            && band.bottom == 100.0
+            && monthly.projection_text(band) == Some("+0.00%")));
+        history[6] = Bar::whitespace(history[6].time);
+        history[7] = Bar::whitespace(history[7].time);
+        monthly.calculate(&history);
+        assert_eq!(monthly.projections()[0].bars, 4.0..6.0);
+        assert!(
+            monthly
+                .projections()
+                .iter()
+                .all(|band| band.bars.start != 6.0)
+        );
         #[cfg(feature = "widget")]
         {
             use crate::chart::{coords::ChartMapping, indicators::hit_test_indicator};
