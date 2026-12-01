@@ -1,5 +1,6 @@
 //! Account and execution settings for the tester.
 
+use super::tester::BarDetail;
 use crate::{
     localization as l10n,
     model::{ChartType, OrderSide, Timeframe},
@@ -113,6 +114,14 @@ fn choice(ui: &mut egui::Ui, label: &str, index: &mut usize, choices: &[&str]) {
     ui.end_row();
 }
 
+/// The form's name for `detail`.
+fn detail_label(detail: BarDetail) -> &'static str {
+    match detail {
+        BarDetail::Default => "Default",
+        BarDetail::High => "High",
+    }
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     settings: &mut BacktestSettings,
@@ -120,6 +129,7 @@ pub(super) fn show(
     end: &mut String,
     lower: &mut bool,
     lower_timeframe: &mut Timeframe,
+    bar_detail: &mut BarDetail,
 ) -> bool {
     let before = (
         settings.clone(),
@@ -127,6 +137,7 @@ pub(super) fn show(
         end.clone(),
         *lower,
         *lower_timeframe,
+        *bar_detail,
     );
     crate::ui_kit::FormGrid::new("backtest_settings").show(ui, |ui| {
         number(
@@ -281,6 +292,24 @@ pub(super) fn show(
             .response
             .labelled_by(label.id);
         ui.end_row();
+        let label = ui.label(l10n::text(ui.ctx(), "Bar detail"));
+        // Lower-interval fills name their own interval; the choice applies again without them.
+        ui.add_enabled_ui(!*lower, |ui| {
+            egui::ComboBox::from_id_salt("bar_detail")
+                .selected_text(l10n::text(ui.ctx(), detail_label(*bar_detail)))
+                .show_ui(ui, |ui| {
+                    for detail in [BarDetail::Default, BarDetail::High] {
+                        ui.selectable_value(
+                            bar_detail,
+                            detail,
+                            l10n::text(ui.ctx(), detail_label(detail)),
+                        );
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+        ui.end_row();
         if settings.chart_type.transforms_data() {
             settings.recalculate_on_history = false;
         }
@@ -345,5 +374,6 @@ pub(super) fn show(
             end.clone(),
             *lower,
             *lower_timeframe,
+            *bar_detail,
         )
 }
