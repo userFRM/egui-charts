@@ -166,11 +166,12 @@ pub fn to_range_bars_from_ticks(ticks: &[Tick], config: &RangeBarConfig) -> Vec<
 /// - At most the newest 5,000 range bars
 pub fn to_range_bars_from_ohlc(data: &[Bar], config: &RangeBarConfig) -> Vec<RangeBar> {
     // The range size, from ATR when the config asks for it
-    let range_size = if config.use_atr && data.len() >= config.atr_period {
-        calculate_atr(data, config.atr_period) * config.atr_multiplier
+    let atr = if config.use_atr {
+        calculate_atr(data, config.atr_period)
     } else {
-        config.range_size
+        None
     };
+    let range_size = atr.map_or(config.range_size, |atr| atr * config.atr_multiplier);
     if data.is_empty() || !(range_size > 0.0 && range_size.is_finite()) {
         return Vec::new();
     }
@@ -458,31 +459,34 @@ pub(crate) fn work_start(bars: &[Bar], size: f64) -> usize {
     0
 }
 
-/// Calculate ATR for range size
-pub(super) fn calculate_atr(data: &[Bar], period: usize) -> f64 {
-    if data.len() < 2 {
-        return 1.0;
+/// The average true range of the last `period` bars, of all of them when there are fewer true
+/// ranges, or 1 for a single bar; `None` when fewer than `period` bars have prices. Whitespace
+/// bars are skipped, as the builders skip them.
+pub(super) fn calculate_atr(data: &[Bar], period: usize) -> Option<f64> {
+    let priced: Vec<&Bar> = data.iter().filter(|bar| !bar.is_whitespace()).collect();
+    if priced.len() < period {
+        return None;
+    }
+    if priced.len() < 2 {
+        return Some(1.0);
     }
 
-    let mut tr_values = Vec::new();
-
-    for i in 1..data.len() {
-        let high = data[i].high;
-        let low = data[i].low;
-        let prev_close = data[i - 1].close;
-
-        let tr = (high - low)
-            .max((high - prev_close).abs())
-            .max((low - prev_close).abs());
-        tr_values.push(tr);
-    }
+    let tr_values: Vec<f64> = priced
+        .windows(2)
+        .map(|pair| {
+            let (prev_close, high, low) = (pair[0].close, pair[1].high, pair[1].low);
+            (high - low)
+                .max((high - prev_close).abs())
+                .max((low - prev_close).abs())
+        })
+        .collect();
 
     if tr_values.len() < period {
-        return tr_values.iter().sum::<f64>() / tr_values.len() as f64;
+        return Some(tr_values.iter().sum::<f64>() / tr_values.len() as f64);
     }
 
     let sum: f64 = tr_values.iter().rev().take(period).sum();
-    sum / period as f64
+    Some(sum / period as f64)
 }
 
 #[cfg(test)]
