@@ -30,7 +30,8 @@ use std::ops::Range;
 /// requested from the feed and passed to [`Indicator::update_data`]. Without that history there
 /// are no candles. Daily values can differ from chart-built periods, for example when they omit
 /// extended hours or include official prices that differ from intraday bars. Include extended
-/// hours does not apply to them; periods shorter than a day ignore the daily-based switch.
+/// hours does not apply to them. Periods that are not a whole number of days cannot be made of
+/// daily bars: they ignore the daily-based switch and build from the chart's bars.
 ///
 /// Calculation draws the high-low range, the open-close range, OHLC (an open-close body with a
 /// high-low wick, the default), or True Range, which extends the high-low range to the previous
@@ -133,7 +134,8 @@ impl HigherIntervalCandles {
         Some(interval)
     }
     fn reads_daily(&self, interval: Timeframe) -> bool {
-        self.daily_based && interval.duration_ms() >= Timeframe::Day1.duration_ms()
+        let day = Timeframe::Day1.duration_ms();
+        self.daily_based && interval.duration_ms() >= day && interval.duration_ms() % day == 0
     }
     fn daily_request() -> StudyDataRequest {
         StudyDataRequest {
@@ -882,18 +884,20 @@ mod tests {
         study
             .set_input("auto_interval", InputValue::Toggle(false))
             .unwrap();
-        study
-            .set_input("interval", interval_index(&study, Timeframe::Hour4))
-            .unwrap();
-        assert!(study.data_requests().is_empty());
-        study.update_data(&data, 0, &[]);
-        check(
-            &study,
-            &[
-                (0..2, [10.0, 14.0, 7.0, 8.0]),
-                (2..3, [11.0, 15.0, 11.0, 13.0]),
-            ],
-        );
+        // Intervals that are not whole days cannot be made of daily bars.
+        let hours = Timeframe::Custom(NonZeroU64::new(36 * 3600).unwrap());
+        for interval in [Timeframe::Hour4, hours] {
+            study.interval = interval;
+            assert!(study.data_requests().is_empty());
+            study.update_data(&data, 0, &[]);
+            check(
+                &study,
+                &[
+                    (0..2, [10.0, 14.0, 7.0, 8.0]),
+                    (2..3, [11.0, 15.0, 11.0, 13.0]),
+                ],
+            );
+        }
         // New Year's Day labels a weekly/monthly chart bar, but its daily history starts later.
         let longer = [bar("2024-01-01T00:00:00Z", [10.0, 14.0, 7.0, 8.0])];
         let trading_days = [
