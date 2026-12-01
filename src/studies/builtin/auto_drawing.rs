@@ -2043,7 +2043,7 @@ mod tests {
     const LEGACY_PITCHFORK: &str = r#"{"name":"Auto Pitchfork","inputs":[["swing_size",{"Choice":1}],["atr_multiple",{"Number":3.0}],["atr_period",{"Length":10}],["deviation_percent",{"Number":5.0}],["depth",{"Length":3}],["fork_transparency",{"Length":60}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,4,3,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
 
     /// Older complete and partial saves retain their levels, options and drawing pane identity, and
-    /// a pitchfork saved before its fork type stays Standard without a left extension.
+    /// a pitchfork saved before its fork type stays Original without a left extension.
     #[test]
     fn automatic_drawing_saves_keep_explicit_and_omitted_inputs() {
         use crate::studies::{CustomIndicator, StudyTemplate, StudyTemplateSet};

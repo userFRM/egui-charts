@@ -8014,7 +8014,7 @@ mod tests {
 
     /// The demo's settings preview, cancel, apply and undo the fork type and left extension of Auto
     /// Pitchfork. Studies, template sets and layouts restore both, and those saved without them
-    /// keep a Standard fork that does not reach back, whatever a host's defaults are.
+    /// keep an Original fork that does not reach back, whatever a host's defaults are.
     #[test]
     fn auto_pitchfork_inputs_preview_apply_and_restore() {
         use eframe::App;

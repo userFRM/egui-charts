@@ -750,9 +750,9 @@ fn derived_caption(study: &dyn Indicator) -> String {
         // source goes below.
         .filter(|input| {
             input.is_shown(&inputs)
-                // Leave the default Time aggregation and fork type out to keep earlier captions.
+                // Leave Time aggregation and the Original fork out to keep earlier captions.
                 && (!matches!(input.id.as_str(), "aggregation" | "fork_type")
-                    || input.value != input.default)
+                    || input.value != InputValue::Choice(0))
                 && !input.style
                 && !matches!(
                     input.id.as_str(),
@@ -2322,11 +2322,10 @@ mod tests {
         #[cfg(feature = "drawings")]
         {
             let fork = chart.add_indicator(factory.create("Auto Pitchfork").unwrap());
-            chart
-                .indicator_mut(fork)
-                .unwrap()
-                .set_input("fork_type", InputValue::Choice(3))
-                .unwrap();
+            let study = chart.indicator_mut(fork).unwrap();
+            // A host's default does not hide the type.
+            study.set_input_defaults(&[("fork_type".into(), InputValue::Choice(3))]);
+            study.set_input("fork_type", InputValue::Choice(3)).unwrap();
             assert_eq!(
                 chart.indicator_inputs(fork),
                 Some("ATR multiple 3 10 5 10 Inside 85")
