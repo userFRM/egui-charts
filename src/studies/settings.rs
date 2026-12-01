@@ -2532,6 +2532,9 @@ impl Indicator for ConfiguredStudy {
             self.study.price_segments()
         }
     }
+    fn segments_on_price(&self) -> bool {
+        self.study.segments_on_price()
+    }
     fn set_label_precision(&mut self, precision: Option<usize>) {
         self.study.set_label_precision(precision);
     }

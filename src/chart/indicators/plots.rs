@@ -1,6 +1,6 @@
 //! Mapped study geometry shared by painting and hit testing.
 
-use crate::studies::{StudyCandle, StudyZone};
+use crate::studies::{StudyCandle, StudySegment, StudyZone};
 
 /// Per-bar colour at a displayed value, excluding a fully transparent connecting segment.
 /// With no displayed bar (a latest output displaced before the history), read the latest source.
@@ -337,6 +337,8 @@ pub(crate) fn paint_labels(
             LabelPlacement::AboveLeft => (Align2::RIGHT_BOTTOM, vec2(-LABEL_GAP, -LABEL_GAP)),
             LabelPlacement::Above => (Align2::CENTER_BOTTOM, vec2(0.0, -LABEL_GAP)),
             LabelPlacement::Below => (Align2::CENTER_TOP, vec2(0.0, LABEL_GAP)),
+            LabelPlacement::Left => (Align2::RIGHT_CENTER, vec2(-LABEL_GAP, 0.0)),
+            LabelPlacement::Right => (Align2::LEFT_CENTER, vec2(LABEL_GAP, 0.0)),
         };
         let mut rect = anchor.anchor_size(point + offset, galley.size());
         // Every axis tag starts right of the plot, so a label inside it clears them. A label whose
@@ -351,7 +353,33 @@ pub(crate) fn paint_labels(
     }
 }
 
-/// A study's straight lines on the main price chart, in the style of their outputs.
+/// The straight lines that are part of a study's plots, rather than on the main price chart.
+pub(crate) fn plot_segments(study: &dyn crate::studies::Indicator) -> &[StudySegment] {
+    if study.segments_on_price() {
+        &[]
+    } else {
+        study.price_segments()
+    }
+}
+
+/// Both ends of a straight line on screen, `None` unless they are finite.
+pub(crate) fn segment_points(
+    segment: &StudySegment,
+    coords: &crate::chart::coords::ChartMapping,
+    value_to_y: impl Fn(f64) -> f32,
+) -> Option<[egui::Pos2; 2]> {
+    let points = [
+        (segment.start_bar, segment.start_price),
+        (segment.end_bar, segment.end_price),
+    ]
+    .map(|(bar, price)| egui::pos2(coords.idx_to_x(bar), value_to_y(price)));
+    (segment.start_price.is_finite()
+        && segment.end_price.is_finite()
+        && points.iter().all(|point| point.is_finite()))
+    .then_some(points)
+}
+
+/// A study's straight lines, in the style of their outputs.
 pub(crate) fn paint_price_segments(
     painter: &egui::Painter,
     study: &dyn crate::studies::Indicator,
@@ -361,20 +389,10 @@ pub(crate) fn paint_price_segments(
     let clip = painter.clip_rect();
     for segment in study.price_segments() {
         let style = study.plot_style(segment.plot);
-        let points = [
-            egui::pos2(
-                coords.idx_to_x(segment.start_bar),
-                price.price_to_y(segment.start_price),
-            ),
-            egui::pos2(
-                coords.idx_to_x(segment.end_bar),
-                price.price_to_y(segment.end_price),
-            ),
-        ];
+        let Some(points) = segment_points(segment, coords, |value| price.price_to_y(value)) else {
+            continue;
+        };
         if !style.visible
-            || !segment.start_price.is_finite()
-            || !segment.end_price.is_finite()
-            || !points.iter().all(|point| point.is_finite())
             || !egui::Rect::from_two_pos(points[0], points[1]).intersects(clip.expand(style.width))
         {
             continue;
@@ -549,13 +567,21 @@ mod tests {
         type Case<'a> = (Box<dyn Indicator>, &'a [crate::model::Bar], f64, bool);
         let cases: [Case; 6] = [
             (
-                Box::new(PivotPoints::new().with_timeframe(PivotTimeframe::Daily)),
+                Box::new(
+                    PivotPoints::new()
+                        .with_timeframe(PivotTimeframe::Daily)
+                        .with_daily_bars(false),
+                ),
                 &bars[..48],
                 320.0 / 3.0,
                 false,
             ),
             (
-                Box::new(PivotPoints::new().with_timeframe(PivotTimeframe::Daily)),
+                Box::new(
+                    PivotPoints::new()
+                        .with_timeframe(PivotTimeframe::Daily)
+                        .with_daily_bars(false),
+                ),
                 &bars[..49],
                 356.0 / 3.0,
                 true,
@@ -737,6 +763,75 @@ mod tests {
             assert_eq!(pieces.len(), count, "{pattern:?}: {pieces:?}");
             assert!(close(pieces[0], first), "{pattern:?}: {pieces:?}");
             assert!(close(pieces[count - 1], last), "{pattern:?}: {pieces:?}");
+        }
+    }
+
+    /// Bar `i` is centred at x = 100i + 49 and price `p` at y = 100 - p. The daily P of the second
+    /// day, 31/3, spans bars 2 and 3, and that of the third day, 35/3, starts at bar 4. A Left
+    /// label ends 4 px before the first bar of its level and a Right label starts 4 px after the
+    /// last, both centred on the level. The Right label of the current period is left out, as it
+    /// follows the end of that period.
+    #[test]
+    fn pivot_labels_sit_beside_their_levels_centred_on_the_price() {
+        use crate::studies::{PivotLabelSide, PivotPoints, PivotTimeframe};
+        use chrono::TimeZone;
+        let hour = |day, h| chrono::Utc.with_ymd_and_hms(2026, 3, day, h, 0, 0).unwrap();
+        let bars: Vec<_> = [
+            (hour(2, 9), 10.0, 8.0, 9.0),
+            (hour(2, 10), 12.0, 9.0, 11.0),
+            (hour(3, 9), 11.0, 9.0, 10.0),
+            (hour(3, 10), 14.0, 10.0, 12.0),
+            (hour(4, 9), 12.0, 10.0, 11.0),
+        ]
+        .into_iter()
+        .map(|(time, high, low, close)| crate::model::Bar::new(time, close, high, low, close, 1.0))
+        .collect();
+        let price = PriceMap::new(
+            PriceTransform::default(),
+            PriceRange::new(0.0, 100.0),
+            0.0,
+            100.0,
+            false,
+        );
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 100.0));
+        let coords = ChartMapping::new(rect, 100.0, 0, 5, 0.0, price);
+        let (second, third): (f32, f32) = (100.0 - 31.0 / 3.0, 100.0 - 35.0 / 3.0);
+        for (side, expected) in [
+            (PivotLabelSide::Left, vec![(245.0, second), (445.0, third)]),
+            (PivotLabelSide::Right, vec![(353.0, second)]),
+        ] {
+            let mut study = PivotPoints::new()
+                .with_timeframe(PivotTimeframe::Daily)
+                .with_labels(true, false)
+                .with_label_side(side);
+            study.set_timeframe(crate::model::Timeframe::Hour1);
+            study.calculate(&bars);
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                paint_labels(&ui.painter().with_clip_rect(rect), &study, &price, &coords);
+            });
+            // The x of the side facing the level and the centre's y, of each P label.
+            let painted: Vec<(f32, f32)> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "P" => {
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        match side {
+                            PivotLabelSide::Left => Some((rect.right(), rect.center().y)),
+                            _ => (rect.left() < 400.0).then_some((rect.left(), rect.center().y)),
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            assert_eq!(painted.len(), expected.len(), "{side:?}: {painted:?}");
+            for ((x, y), (want_x, want_y)) in painted.iter().zip(&expected) {
+                assert!(
+                    (x - want_x).abs() < 1e-3 && (y - want_y).abs() < 1e-3,
+                    "{side:?}: {painted:?}"
+                );
+            }
         }
     }
 }

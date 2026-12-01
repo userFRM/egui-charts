@@ -1026,6 +1026,14 @@ impl IndicatorRenderer {
             ];
             painter.add(egui::Shape::convex_polygon(triangle, color, Stroke::NONE));
         }
+        if !indicator.segments_on_price() {
+            crate::chart::indicators::plots::paint_price_segments(
+                &painter,
+                indicator,
+                price_scale,
+                coords,
+            );
+        }
         if !indicator.labels_on_price() {
             crate::chart::indicators::plots::paint_labels(&painter, indicator, price_scale, coords);
         }
@@ -1198,6 +1206,139 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The current period's levels of Pivot Points Standard continue past the last bar beside their
+    /// lines: on the main scale, on another scale of the price pane or none, and in the study's own
+    /// pane, which leaves nothing of the study on the price chart. A click there selects the study.
+    /// Sixty hourly bars from a Monday end on Wednesday at 11:00, so each level runs twelve slots
+    /// on, to 23:00. Knoxville's lines join prices, so they stay on the price chart from any pane.
+    #[test]
+    fn extended_pivot_levels_are_drawn_where_their_lines_are() {
+        use crate::model::{BarData, SeriesScale, Timeframe};
+        use crate::studies::{KnoxvilleDivergence, PivotPoints, PivotTimeframe, StudyScale};
+        use crate::widget::{Chart, ChartElementId, SeriesId, test_frames::run};
+        use egui::epaint::ColorMode;
+
+        let bars = |prices: Vec<f64>| -> Vec<Bar> {
+            let start = Utc.with_ymd_and_hms(2026, 11, 23, 0, 0, 0).unwrap();
+            let hours = prices.into_iter().zip(0..);
+            hours
+                .map(|(p, i)| Bar::new(start + chrono::TimeDelta::hours(i), p, p, p, p, 1.0))
+                .collect()
+        };
+        let in_color = |shape: &Shape, color: Color32| match shape {
+            Shape::Path(path) => path.stroke.color == ColorMode::Solid(color),
+            Shape::LineSegment { stroke, .. } => stroke.color == color,
+            Shape::Text(text) => {
+                let mut sections = text.galley.job.sections.iter();
+                sections.any(|section| section.format.color == color)
+            }
+            _ => false,
+        };
+        let place = |chart: &mut Chart, id: SeriesId, scale: Option<StudyScale>| match scale {
+            Some(scale) => chart.set_indicator_scale(id, scale),
+            None => chart.move_indicator_to_pane(id, id),
+        };
+        let placements = [
+            ("main scale", Some(StudyScale::Main)),
+            ("pinned left", Some(StudyScale::Shared(SeriesScale::Left))),
+            ("no scale", Some(StudyScale::None)),
+            ("own pane", None),
+        ];
+        let mut wrong = Vec::new();
+        for (name, scale) in placements {
+            let color = crate::studies::palette::DARK_ORANGE;
+            let waves = (0..60).map(|i| 100.0 + 10.0 * (f64::from(i) / 7.0).sin());
+            let mut chart = Chart::new(BarData::from_bars(bars(waves.collect())));
+            chart.set_timeframe(Timeframe::Hour1);
+            let id = chart.add_indicator(Box::new(
+                PivotPoints::new()
+                    .with_timeframe(PivotTimeframe::Daily)
+                    .with_daily_bars(false),
+            ));
+            assert!(place(&mut chart, id, scale), "{name}");
+            let ctx = Context::default();
+            run(&ctx, &mut chart, 0.0, Vec::new());
+            chart.state.time_scale_mut().set_right_offset(16.0);
+            let painted = run(&ctx, &mut chart, 0.1, Vec::new()).0;
+            let [last, end] = [59.0, 71.0].map(|bar| chart.index_to_x(bar).unwrap());
+            let at = |x: f32, want: f32| (x - want).abs() < 0.5;
+            // The clip and height of each line at the last bar, and of each continuation from it.
+            let (mut lines, mut extended) = (Vec::new(), Vec::new());
+            for (clip, shape) in &painted {
+                if let Shape::Path(path) = shape
+                    && in_color(shape, color)
+                    && let [first, .., to] = path.points[..]
+                {
+                    if at(to.x, last) {
+                        lines.push((to.y, *clip));
+                    } else if at(first.x, last) && at(to.x, end) && first.y == to.y {
+                        extended.push((to.y, *clip));
+                    }
+                }
+            }
+            for found in [&mut lines, &mut extended] {
+                found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+            if lines.len() != 11 || extended != lines {
+                wrong.push(format!("{name}: lines {lines:?}, extended {extended:?}"));
+            }
+            let price = chart.get_rendered_price_rect();
+            let strays = painted.iter().filter(|(clip, shape)| {
+                let seen = shape.visual_bounding_rect().intersect(*clip);
+                in_color(shape, color) && seen.is_positive() && price.contains(seen.center())
+            });
+            let strays = strays.count();
+            if scale.is_none() && strays > 0 {
+                wrong.push(format!("{name}: {strays} shapes on the price chart"));
+            }
+            // Halfway along the continuation of P.
+            let Some(&(y, _)) = lines.get(lines.len() / 2) else {
+                continue;
+            };
+            let pos = Pos2::new((last + end) * 0.5, y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(&ctx, &mut chart, 0.2, vec![egui::Event::PointerMoved(pos)]);
+            run(&ctx, &mut chart, 0.3, vec![button(true), button(false)]);
+            if chart.selected_element() != Some(ChartElementId::Indicator(id)) {
+                wrong.push(format!("{name}: {:?} selected", chart.selected_element()));
+            }
+        }
+        // One bearish divergence, from 14.5 on bar 4 to 14.6 on bar 6.
+        for (name, scale) in placements {
+            let closes = vec![10.0, 12.0, 14.0, 11.0, 14.5, 12.5, 14.6];
+            let mut chart = Chart::new(BarData::from_bars(bars(closes)));
+            let study = KnoxvilleDivergence::new(1, 2, 10);
+            let color = study.colors()[2];
+            let id = chart.add_indicator(Box::new(study));
+            assert!(place(&mut chart, id, scale), "{name}");
+            let ctx = Context::default();
+            run(&ctx, &mut chart, 0.0, Vec::new());
+            let painted = run(&ctx, &mut chart, 0.1, Vec::new()).0;
+            let map = chart.get_chart_mapping();
+            let want = [(4, 14.5), (6, 14.6)]
+                .map(|(bar, price)| Pos2::new(map.idx_to_x(bar), map.price_to_y(price)));
+            let price = chart.get_rendered_price_rect();
+            let drawn = painted.iter().filter(|(clip, shape)| {
+                matches!(shape, Shape::Path(path) if in_color(shape, color)
+                    && price.contains_rect(*clip)
+                    && path.points.len() == 2
+                    && path.points.iter().zip(want).all(|(p, want)| p.distance(want) < 0.5))
+            });
+            let drawn = drawn.count();
+            if drawn != 1 {
+                wrong.push(format!(
+                    "Knoxville, {name}: {drawn} lines on the price chart"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// The label at the last bar reaches past the plot unless it is moved back, and the axis tags
     /// start right of the plot. The Zig Zag series has a pivot low of 100 on every bar 1 mod 4 and
     /// a pivot high of 110 on every bar 3 mod 4: the last confirmed pivot is the low at bar 97, the
@@ -1208,7 +1349,8 @@ mod tests {
         chart.add_indicator(Box::new(
             crate::studies::PivotPoints::new()
                 .with_timeframe(crate::studies::PivotTimeframe::Daily)
-                .with_labels(true, true),
+                .with_labels(true, true)
+                .with_daily_bars(false),
         ));
         let ctx = Context::default();
         let shapes = shapes(&ctx, &mut chart, 0.0, Vec::new());
