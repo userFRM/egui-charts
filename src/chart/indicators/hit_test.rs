@@ -142,9 +142,9 @@ fn hit_test_indicator_line<F>(
 where
     F: Fn(f64) -> f32,
 {
-    // Plot 0 is hit through the drawings it styles, which the callers test first.
+    // Replaced plots are hit through their drawings, which the callers test first.
     #[cfg(feature = "drawings")]
-    if line_idx == 0 && !indicator.drawings().is_empty() && indicator.drawings_use_plot_style() {
+    if crate::chart::indicators::plots::drawings_replace_plot(indicator, line_idx) {
         return None;
     }
     let mut plot = indicator.plot_style(line_idx);
