@@ -2,7 +2,7 @@
 
 use super::vwap::trading_day;
 use crate::model::{Bar, Instrument, SessionWindow, TimezoneId};
-use chrono::{Datelike, NaiveDate, NaiveTime, Offset, TimeZone};
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Offset, TimeZone, Utc};
 
 /// A calendar period of trading days.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +126,37 @@ impl ExchangeDays {
             |(zone, windows)| (zone.clone(), windows.as_slice()),
         );
         trading_day(bar.time, &zone, windows)
+    }
+
+    /// When regular trading before trading day `next` last closes: the latest close of a session
+    /// window in the week before it, or its midnight in the exchange time zone when none closes
+    /// then. Its UTC midnight for `daily`, which has no windows.
+    pub(super) fn close_before(&self, next: NaiveDate, daily: bool) -> Option<DateTime<Utc>> {
+        let midnight = |date: NaiveDate| date.and_time(NaiveTime::MIN);
+        if daily {
+            return Some(midnight(next).and_utc());
+        }
+        let (zone, windows) = self
+            .0
+            .as_ref()
+            .map_or((TimezoneId::utc(), &[][..]), |(zone, windows)| {
+                (zone.clone(), windows.as_slice())
+            });
+        let instant = |local| crate::model::local_instant(zone.clone(), local);
+        let mut latest = None;
+        for back in 1..=7 {
+            let date = next.checked_sub_days(Days::new(back))?;
+            for window in windows.iter().filter(|w| w.days.contains(&date.weekday())) {
+                // A window from 00:00 to 00:00 lies within its opening day.
+                let close = if window.open == NaiveTime::MIN && window.close == NaiveTime::MIN {
+                    midnight(date.succ_opt()?)
+                } else {
+                    date.and_time(window.close)
+                };
+                latest = latest.max(instant(close));
+            }
+        }
+        latest.or_else(|| instant(midnight(next)))
     }
 }
 
