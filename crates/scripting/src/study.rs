@@ -180,6 +180,8 @@ struct ScriptState {
     /// The alert conditions of the bars calculated, one row of every condition per bar: NaN where
     /// no call stored one, else 1 or 0.
     conditions: Vec<f64>,
+    /// The messages `raise_alert` built on the bars calculated, with their bar, in bar order.
+    messages: Vec<(usize, String)>,
     /// The colours of the bars calculated, one row of every plot coloured by an expression per
     /// bar, as [`drawings::encode`] writes them.
     colors: Vec<f64>,
@@ -295,6 +297,7 @@ impl ScriptState {
             reset: true,
             last: None,
             conditions: Vec::new(),
+            messages: Vec::new(),
             colors: Vec::new(),
             drawings: Drawings::default(),
         }
@@ -463,6 +466,11 @@ impl ScriptState {
                 self.colors.extend_from_slice(&row[plots + alerts..]);
             }
             self.drawings.replace(outcome.start, outcome.drawn);
+            let kept = self
+                .messages
+                .partition_point(|(bar, _)| *bar < outcome.start);
+            self.messages.truncate(kept);
+            self.messages.extend(outcome.raised);
             let last_error = self.script.last_error.lock();
             let mut last_error = last_error.unwrap_or_else(|e| e.into_inner());
             match outcome.error {
@@ -485,10 +493,11 @@ impl ScriptState {
 impl Clone for ScriptState {
     /// A clone keeps the script and starts its own calculation from bar 0 on its first call;
     /// the study it belongs to keeps drawing the values cloned with it until then, and answers
-    /// its alert conditions, colours and drawings from them.
+    /// its alert conditions, messages, colours and drawings from them.
     fn clone(&self) -> Self {
         Self {
             conditions: self.conditions.clone(),
+            messages: self.messages.clone(),
             colors: self.colors.clone(),
             drawings: self.drawings.clone(),
             ..Self::new(&self.script)
@@ -604,6 +613,18 @@ impl Resume for ScriptState {
             .conditions
             .get(bar.checked_mul(alerts)?.checked_add(condition)?)?;
         (!value.is_nan()).then_some(value != 0.0)
+    }
+
+    fn alert_message(&self, condition: usize, bar: usize) -> Option<&str> {
+        let spec = &self.script.compiled.spec;
+        if !spec.raises() || condition != spec.alerts.len() - 1 {
+            return None;
+        }
+        let at = self
+            .messages
+            .binary_search_by_key(&bar, |(bar, _)| *bar)
+            .ok()?;
+        Some(&self.messages[at].1)
     }
 
     fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {

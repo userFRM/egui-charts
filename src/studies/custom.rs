@@ -175,6 +175,13 @@ pub trait Resume: Send + Sync {
         None
     }
 
+    /// The message condition `condition` carries at source bar `bar` as of the values the last
+    /// [`resume`](Self::resume) call left, which [`CustomIndicator`] gives as
+    /// [`Indicator::alert_message`]. `None` by default.
+    fn alert_message(&self, _condition: usize, _bar: usize) -> Option<&str> {
+        None
+    }
+
     /// The message an alert on condition `condition` starts with, which [`CustomIndicator`]
     /// gives as [`Indicator::alert_condition_message`]. `None` by default.
     fn alert_condition_message(&self, _condition: usize) -> Option<String> {
@@ -295,6 +302,7 @@ trait ResumeBox: Send + Sync {
     fn resume_box(&mut self, run: ResumeRun<'_>, values: &mut IndicatorValues) -> Calculation;
     fn alert_conditions_box(&self) -> Vec<String>;
     fn alert_condition_box(&self, condition: usize, bar: usize) -> Option<bool>;
+    fn alert_message_box(&self, condition: usize, bar: usize) -> Option<&str>;
     fn alert_condition_message_box(&self, condition: usize) -> Option<String>;
     fn plot_color_box(&self, line: usize, bar: usize) -> Option<Color32>;
     fn labels_box(&self) -> &[super::StudyLabel];
@@ -321,6 +329,10 @@ impl<R: Resume + Clone + 'static> ResumeBox for R {
     fn alert_condition_box(&self, condition: usize, bar: usize) -> Option<bool> {
         self.alert_condition(condition, bar)
     }
+    fn alert_message_box(&self, condition: usize, bar: usize) -> Option<&str> {
+        self.alert_message(condition, bar)
+    }
+
     fn alert_condition_message_box(&self, condition: usize) -> Option<String> {
         self.alert_condition_message(condition)
     }
@@ -858,6 +870,10 @@ impl Indicator for CustomIndicator {
 
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
         self.resume.as_ref()?.alert_condition_box(condition, bar)
+    }
+
+    fn alert_message(&self, condition: usize, bar: usize) -> Option<&str> {
+        self.resume.as_ref()?.alert_message_box(condition, bar)
     }
 
     fn alert_condition_message(&self, condition: usize) -> Option<String> {

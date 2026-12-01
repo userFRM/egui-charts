@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// The native sample study, still registered so that charts saved with it open.
 const TITLE: &str = "Sample close difference";
-const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
+const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
     pub open: bool,
@@ -1253,8 +1253,9 @@ mod tests {
         }
     }
 
-    /// Add alert and Quick alert offer an applied script's condition, keep its default message
-    /// and study, deliver the expanded message, and restore the saved alert after a restart.
+    /// Add alert and Quick alert offer the declared and raised conditions, deliver default and
+    /// per-bar messages, and restore each saved alert and its study after a restart, as well as a
+    /// script saved before `raise_alert` that declares its condition's name.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
         use egui_charts::model::{AlertCondition, AlertFrequency, AlertSource};
@@ -1272,18 +1273,33 @@ mod tests {
         app.sample_study.editor.open_document(
             "Positive close",
             "alert(\"Close above zero\", close > 0.0, \"{{ticker}} closed above zero\");\n\
+             if close > 0.0 { raise_alert(\"Close \" + close); }\n\
              plot(\"Close\", close);",
         );
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
+        // A script saved before `raise_alert` may name its condition as `raise_alert` does now.
+        app.sample_study.store.poll(&ctx);
+        app.sample_study
+            .store
+            .save(
+                "Older close",
+                super::ScriptDocument {
+                    source:
+                        "alert(\"Any raise_alert call\", close > 0.0);\nplot(\"Close\", close);"
+                            .to_owned(),
+                },
+            )
+            .unwrap();
+        app.sample_study.store.poll(&ctx);
 
         let inputs = app.chart.alert_inputs();
-        // The script's condition is the only one, so "Study condition" chooses it.
+        // "Study condition" chooses the first declared condition by default.
         let conditions: Vec<_> = (inputs.sources.iter())
             .filter(|(source, _)| matches!(source, AlertSource::StudyCondition { .. }))
             .cloned()
             .collect();
-        let [(source, name)] = conditions.as_slice() else {
+        let [(source, name), (raised, raised_name)] = conditions.as_slice() else {
             panic!("{conditions:?}");
         };
         assert!(matches!(
@@ -1292,18 +1308,29 @@ mod tests {
         ));
         assert_eq!(name.to_string(), "Positive close: Close above zero");
         assert_eq!(name.default_message(), Some("{{ticker}} closed above zero"));
-        let source = source.clone();
+        assert!(matches!(
+            raised,
+            AlertSource::StudyCondition { condition: 1, .. }
+        ));
+        assert_eq!(
+            raised_name.to_string(),
+            "Positive close: Any raise_alert call"
+        );
+        assert_eq!(raised_name.default_message(), None);
         let study = inputs
             .studies
             .iter()
             .find(|study| study.name == "Positive close")
             .expect("the applied script's study");
         assert!(
-            matches!(&source, AlertSource::StudyCondition { id, .. } if *id == study.id.to_string())
+            matches!(source, AlertSource::StudyCondition { id, .. } if *id == study.id.to_string())
         );
         // Quick alert goes first so opening the dialog cannot supply its sources or inputs.
         app.sample_study.open = false;
-        for quick in [true, false] {
+        for (number, quick) in [(0, true), (0, false), (1, false)] {
+            let (source, name) = &conditions[number];
+            let source = source.clone();
+            let message = name.default_message().unwrap_or_default();
             let created = app.alert_host.engine().alerts().len();
             let fired = app.alerts.log().len();
             if quick {
@@ -1320,10 +1347,14 @@ mod tests {
                 render(&mut app, &ctx, Vec::new());
                 activate(&mut app, &ctx, "Condition");
                 activate(&mut app, &ctx, "Study condition");
+                if number == 1 {
+                    activate(&mut app, &ctx, "Source");
+                    activate(&mut app, &ctx, "Positive close: Any raise_alert call");
+                }
                 let chosen = &app.alert_dialog.alert;
                 assert_eq!(chosen.source, source);
                 assert_eq!(chosen.condition, AlertCondition::Holds);
-                assert_eq!(chosen.message, "{{ticker}} closed above zero");
+                assert_eq!(chosen.message, message);
                 activate(&mut app, &ctx, "Frequency");
                 activate(&mut app, &ctx, "Once per bar close");
                 click(&mut app, &ctx, "Save alert");
@@ -1333,7 +1364,7 @@ mod tests {
             let alert = alerts.last().unwrap().clone();
             assert_eq!(alert.source, source);
             assert_eq!(alert.condition, AlertCondition::Holds);
-            assert_eq!(alert.message, "{{ticker}} closed above zero");
+            assert_eq!(alert.message, message);
             assert_eq!(
                 alert.frequency,
                 if quick {
@@ -1353,7 +1384,7 @@ mod tests {
                     .unwrap()
                     .1
                     .default_message(),
-                Some("{{ticker}} closed above zero")
+                name.default_message()
             );
 
             // Every close of the generated feed is above zero, so each alert fires once.
@@ -1372,7 +1403,20 @@ mod tests {
             assert_eq!(app.alerts.log().len(), fired + 1);
             let delivered = app.alerts.log().back().unwrap();
             assert_eq!(Some(&delivered.id), alert.id.as_ref());
-            assert_eq!(delivered.message, "SAMPLE closed above zero");
+            if number == 0 {
+                assert_eq!(delivered.message, "SAMPLE closed above zero");
+            } else {
+                let close = delivered
+                    .message
+                    .strip_prefix("Close ")
+                    .and_then(|close| close.parse::<f64>().ok());
+                assert!(
+                    close.is_some_and(|close| close > 0.0),
+                    "{}",
+                    delivered.message
+                );
+                assert_eq!(close, delivered.price);
+            }
             if !quick {
                 let bars = app.alert_live.snapshot(
                     alert.timeframe.unwrap(),
@@ -1392,7 +1436,7 @@ mod tests {
             app.save(&mut saved);
             let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
             cc.storage = Some(&saved);
-            let restored = DemoApp::new(&cc);
+            let mut restored = DemoApp::new(&cc);
             let restored_alerts = restored.alert_host.engine().alerts();
             let kept = restored_alerts
                 .iter()
@@ -1403,6 +1447,18 @@ mod tests {
             assert_eq!(kept.message, alert.message);
             assert_eq!(kept.inputs, alert.inputs);
             assert!(restored.indicator_dialog.factory().has("Positive close"));
+            if number == 1 {
+                let older = restored.indicator_dialog.factory().create("Older close");
+                restored.chart.add_indicator(older.unwrap());
+                calculated(&mut restored, &ctx);
+                let id = study_id(&restored.chart, "Older close");
+                let (_, older) = (restored.chart.indicators())
+                    .find(|(candidate, _)| *candidate == id)
+                    .unwrap();
+                assert_eq!(older.alert_conditions(), ["Any raise_alert call"]);
+                let last = restored.chart.bars(SeriesId::MAIN).len() - 1;
+                assert_eq!(older.alert_condition(0, last), Some(true));
+            }
             app.open_panel = None;
         }
     }

@@ -107,8 +107,11 @@ pub(crate) struct Run {
     pub row: Vec<f64>,
     /// The drawings of the bar being calculated, in call order.
     pub drawn: Vec<Drawn>,
-    /// The bytes of the drawings made up to and including each bar calculated, the bar being
-    /// calculated last.
+    /// The message `raise_alert` built on the bar being calculated, its calls' texts on lines of
+    /// their own.
+    pub raised: Option<String>,
+    /// The bytes of the drawings and alert messages made up to and including each bar calculated,
+    /// the bar being calculated last.
     drawn_bytes: Vec<usize>,
     /// The bytes each value kept between bars holds after the last bar, with where it is
     /// declared; the front end sets them after each bar, and a restored snapshot sets those of
@@ -374,6 +377,7 @@ impl Run {
         self.bar = bar;
         self.row.fill(f64::NAN);
         self.drawn.clear();
+        self.raised = None;
         let made = self.drawn_bytes.last().copied().unwrap_or(0);
         self.drawn_bytes.push(made);
         if let Some(decision) = &mut self.decision {
@@ -406,9 +410,37 @@ impl Run {
         self.stop.is_some()
     }
 
-    /// Drop the drawings of the bar being calculated, which failed.
+    /// Raise the script's raised alert condition on the bar being calculated with `message`, after
+    /// the messages of the bar's earlier calls on a line of their own, and whether the study then
+    /// holds more than the memory limit, which stops the run. Only for a script that raises
+    /// ([`ScriptSpec::raises`]), whose last alert column is the raised one.
+    pub fn raise(&mut self, message: &str) -> bool {
+        let column = self.spec.plots.len() + self.spec.alerts.len() - 1;
+        self.row[column] = 1.0;
+        let bytes = match &mut self.raised {
+            Some(raised) => {
+                raised.push('\n');
+                raised.push_str(message);
+                message.len() + 1
+            }
+            None => {
+                self.raised = Some(message.to_owned());
+                std::mem::size_of::<(usize, String)>() + message.len()
+            }
+        };
+        if let Some(made) = self.drawn_bytes.last_mut() {
+            *made += bytes;
+        }
+        if self.stop.is_none() && self.bytes() > self.clock.limits.memory {
+            self.halt(Stop::Memory);
+        }
+        self.stop.is_some()
+    }
+
+    /// Drop the drawings and alert message of the bar being calculated, which failed.
     fn forget_drawn(&mut self) {
         self.drawn.clear();
+        self.raised = None;
         let before = self
             .bar
             .checked_sub(1)
@@ -681,6 +713,8 @@ pub(crate) struct Outcome {
     pub rows: Vec<f64>,
     /// The drawings of the bars from `start`, with the bar that made each.
     pub drawn: Vec<(usize, Drawn)>,
+    /// The alert messages of the bars from `start`, with the bar that raised each, in bar order.
+    pub raised: Vec<(usize, String)>,
     /// The bars the rows cover, from `start`.
     pub bars: usize,
     /// How long the run took, or the limit that stopped it, whose rows are empty.
@@ -706,6 +740,7 @@ struct Flight {
     next: usize,
     rows: Vec<f64>,
     drawn: Vec<(usize, Drawn)>,
+    raised: Vec<(usize, String)>,
     error: Option<ScriptError>,
     /// The time spent running it, summed over its slices.
     took: Duration,
@@ -747,6 +782,7 @@ impl<P: Program> RunState<P> {
             },
             row: vec![f64::NAN; spec.width()],
             drawn: Vec::new(),
+            raised: None,
             drawn_bytes: Vec::new(),
             kept: Vec::new(),
             spec,
@@ -900,6 +936,7 @@ impl<P: Program> RunState<P> {
             next: start,
             rows: Vec::new(),
             drawn: Vec::new(),
+            raised: Vec::new(),
             error: None,
             took: Duration::ZERO,
         });
@@ -1007,6 +1044,9 @@ impl<P: Program> RunState<P> {
                             flight
                                 .drawn
                                 .extend(run.drawn.drain(..).map(|drawn| (i, drawn)));
+                            flight
+                                .raised
+                                .extend(run.raised.take().map(|text| (i, text)));
                         });
                     }
                     Err(error) => {
@@ -1034,6 +1074,7 @@ impl<P: Program> RunState<P> {
                 start: flight.start,
                 rows: Vec::new(),
                 drawn: Vec::new(),
+                raised: Vec::new(),
                 bars: 0,
                 result: Err(ScriptError::at(self.run.clock.message(limit), span, bar)),
                 error: None,
@@ -1058,6 +1099,7 @@ impl<P: Program> RunState<P> {
             start: flight.start,
             rows: flight.rows,
             drawn: flight.drawn,
+            raised: flight.raised,
             bars: len - flight.start,
             result: Ok(flight.took),
             error: flight.error,
@@ -1081,6 +1123,7 @@ pub(crate) fn lost() -> Outcome {
         start: 0,
         rows: Vec::new(),
         drawn: Vec::new(),
+        raised: Vec::new(),
         bars: 0,
         result: Err(ScriptError::at(
             "the calculation ended unexpectedly".to_owned(),
@@ -1103,6 +1146,7 @@ impl Run {
             bar: 0,
             row: Vec::new(),
             drawn: Vec::new(),
+            raised: None,
             drawn_bytes: Vec::new(),
             kept: Vec::new(),
             sites: HashMap::new(),
@@ -1129,10 +1173,10 @@ impl Run {
     }
 
     /// The bytes the study holds once every bar of the run is calculated: the bars, the fed
-    /// column, the declared series, the plot, alert condition and colour columns, the drawings,
-    /// the studies called and the histories they request, the other histories with the bars
-    /// read of them, the helpers and the values kept between bars, the last two again for the
-    /// snapshot's copy, and the readings each bar of a strategy was decided with.
+    /// column, the declared series, the plot, alert condition and colour columns, the drawings and
+    /// alert messages, the studies called and the histories they request, the other histories with
+    /// the bars read of them, the helpers and the values kept between bars, the last two again for
+    /// the snapshot's copy, and the readings each bar of a strategy was decided with.
     fn bytes(&self) -> usize {
         self.holding(self.kept.iter().map(|(bytes, _)| bytes).sum())
     }
@@ -1176,7 +1220,7 @@ impl Run {
         }
     }
 
-    /// The bytes of the drawings made so far.
+    /// The bytes of the drawings and alert messages made so far.
     fn drawings(&self) -> usize {
         self.drawn_bytes.last().copied().unwrap_or(0)
     }
@@ -1191,8 +1235,8 @@ impl Run {
     }
 
     /// Where the declaration or call site holding the most memory is, the first of equals, or
-    /// `running`, where the bar was when the count of its running values or a drawing stopped
-    /// it, if those held more.
+    /// `running`, where the bar was when the count of its running values, a drawing or an alert
+    /// message stopped it, if those held more.
     fn largest(&self, running: Span) -> Span {
         let len = self.columns.bars.len();
         let series = self.series_spans.first().map(|span| (len * 8, *span));
