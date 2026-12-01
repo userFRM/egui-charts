@@ -9,7 +9,7 @@ use crate::studies::IndicatorValues;
 use egui::Color32;
 
 // All existing Indicator implementations (including borrowed and unsized ones) receive
-// this private supertrait. Only chart-owned 'static instances are inspected. Erasing the
+// this private supertrait. Only owned 'static instances are inspected. Erasing the
 // *conversion function*, rather than coercing an arbitrary ?Sized self into dyn Any, keeps
 // that blanket implementation unconstrained. No study can override its concrete identity.
 pub(crate) trait ConcreteStudy {
@@ -17,7 +17,7 @@ pub(crate) trait ConcreteStudy {
     fn concrete_study(&self, cast: &dyn std::any::Any) -> Option<&dyn std::any::Any>
     where
         Self: 'static;
-    #[cfg(feature = "widget")]
+    #[cfg(any(feature = "widget", feature = "studies"))]
     fn concrete_study_mut(&mut self, cast: &dyn std::any::Any) -> Option<&mut dyn std::any::Any>
     where
         Self: 'static;
@@ -32,7 +32,7 @@ impl<T: ?Sized> ConcreteStudy for T {
         cast.downcast_ref::<fn(&T) -> &dyn std::any::Any>()
             .map(|cast| cast(self))
     }
-    #[cfg(feature = "widget")]
+    #[cfg(any(feature = "widget", feature = "studies"))]
     fn concrete_study_mut(&mut self, cast: &dyn std::any::Any) -> Option<&mut dyn std::any::Any>
     where
         Self: 'static,
@@ -221,6 +221,17 @@ pub trait Indicator: Send + ConcreteStudy {
         &[]
     }
 
+    /// Optional caption inside a projected band. The painter omits it when the visible
+    /// band cannot fit the text. Keep captions from the last calculation.
+    fn projection_text(&self, _projection: &super::StudyProjection) -> Option<&str> {
+        None
+    }
+
+    /// Close the left edge of projected bands. False preserves the open-left outline.
+    fn projections_closed(&self) -> bool {
+        false
+    }
+
     /// A labelled table of the latest study statistics, drawn independently of the plots.
     fn table(&self) -> Option<&super::StudyTable> {
         None
@@ -338,6 +349,14 @@ pub trait Indicator: Send + ConcreteStudy {
     /// The output lines the legend lists, in the order it lists them: all of them in plot order
     /// by default. A study whose leading reading is not its first output lists that one first.
     fn legend_lines(&self) -> Vec<usize> {
+        (0..self.line_count()).collect()
+    }
+
+    /// The output lines the Style tab lists, in the order it lists them: all of them in plot
+    /// order by default. Like [`legend_lines`](Self::legend_lines) it changes only the order
+    /// shown; saved styles, alerts and studies on this one keep addressing outputs by position.
+    /// A line missing here is listed after the others, in plot order.
+    fn style_lines(&self) -> Vec<usize> {
         (0..self.line_count()).collect()
     }
 
@@ -733,6 +752,23 @@ pub trait Indicator: Send + ConcreteStudy {
     ) -> Option<chrono::DateTime<chrono::Utc>> {
         let _ = request;
         None
+    }
+
+    /// Whether no history older than the bars supplied remains: of the chart's own bars when
+    /// `request` is `None`, otherwise of that one of [`data_requests`](Indicator::data_requests),
+    /// as declared. The chart and alerts call this before calculating, with the end their
+    /// connected feed reports; a history the host supplies counts as possibly longer. A host that
+    /// calls [`update_data`](Indicator::update_data) itself calls this for the histories it knows
+    /// to be whole. Until called, every history counts as possibly longer. Returns `true` if the
+    /// caller must recalculate from bar 0. Studies that read nothing from a history's oldest bar
+    /// keep the default.
+    fn set_history_complete(
+        &mut self,
+        request: Option<&super::StudyDataRequest>,
+        complete: bool,
+    ) -> bool {
+        let _ = (request, complete);
+        false
     }
 
     /// Update with requested histories. Studies using only chart bars keep the default.
@@ -1296,9 +1332,9 @@ pub trait Indicator: Send + ConcreteStudy {
     }
 }
 
-#[cfg(feature = "widget")]
+#[cfg(any(feature = "widget", feature = "studies"))]
 impl dyn Indicator {
-    #[cfg(feature = "studies")]
+    #[cfg(all(feature = "widget", feature = "studies"))]
     pub(crate) fn concrete<T: 'static>(&self) -> Option<&T> {
         let cast: fn(&T) -> &dyn std::any::Any = |value| value;
         ConcreteStudy::concrete_study(self, &cast)?.downcast_ref()
