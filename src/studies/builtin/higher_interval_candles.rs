@@ -183,6 +183,9 @@ impl HigherIntervalCandles {
             .collect();
         let bars: Vec<_> = indices.iter().map(|&i| data[i].clone()).collect();
         let target = self.clock.for_timeframe(interval);
+        // A period's label carries its date in the chart's calendar, sessions included; the
+        // daily history labels that date in its own calendar.
+        let calendar = target.sessions();
         let periods = if source.duration_ms() > Timeframe::Day1.duration_ms() {
             calendar_periods(&bars, &target)
         } else {
@@ -217,42 +220,31 @@ impl HigherIntervalCandles {
             return;
         };
         let reads_daily = self.reads_daily(interval);
-        let intraday = source.duration_ms() < Timeframe::Day1.duration_ms();
         if start == 0 && reads_daily {
             self.daily_start = periods.first().map(|(_, bar)| bar.time);
         }
+        let daily_open = |clock: &BarClock, label| clock.open_on_date(calendar.trading_date(label));
         let daily_periods = daily.filter(|_| reads_daily).and_then(|daily| {
+            let clock = daily.clock.for_timeframe(interval);
             let bars: Vec<_> = daily
                 .bars
                 .iter()
                 .filter(|bar| crate::data::merge::valid(bar))
                 .cloned()
                 .collect();
-            let clock = daily.clock.for_timeframe(interval);
             let periods = calendar_periods(&bars, &clock)?;
             Some((clock, periods))
         });
         for (range, mut bar) in periods {
             if reads_daily {
-                let Some((clock, periods)) = &daily_periods else {
+                // A weekly or monthly label can fall on a day without a daily bar.
+                let Some(source) = daily_periods.as_ref().and_then(|(clock, periods)| {
+                    let open = daily_open(clock, bar.time)?;
+                    let i = periods.binary_search_by_key(&open, |(_, p)| p.time).ok()?;
+                    Some(&periods[i].1)
+                }) else {
                     continue;
                 };
-                let daily = daily.unwrap();
-                let source = indices[range.clone()].iter().find_map(|&i| {
-                    // Intraday instants join their trading date; longer bars carry date labels.
-                    let daily_open = if intraday {
-                        daily.clock.instant_open(data[i].time)
-                    } else {
-                        daily.clock.bar_open(data[i].time)
-                    };
-                    // A weekly or monthly label can fall on a day without a daily bar.
-                    let open = clock.bar_open(daily_open);
-                    periods
-                        .iter()
-                        .find(|(_, period)| period.time == open)
-                        .map(|(_, bar)| bar)
-                });
-                let Some(source) = source else { continue };
                 bar = Bar {
                     time: bar.time,
                     ..source.clone()
@@ -974,6 +966,69 @@ mod tests {
             check(&period, &[(0..1, [10.0, 20.0, 5.0, 9.0])]);
             assert_eq!(period.candles()[0].bar.time, monday[0].time);
             assert_eq!(period.data_start(&request), Some(monday[0].time));
+        }
+        // East of UTC a chart's local Monday midnight is Sunday in UTC; its week still reads
+        // Monday's daily bars, not the week before.
+        let flat = |time: &str, price| bar(time, [price; 4]);
+        let daily = [
+            flat("2024-02-02T00:00:00Z", 20.0),
+            flat("2024-02-05T00:00:00Z", 50.0),
+            flat("2024-02-06T00:00:00Z", 60.0),
+            flat("2024-02-12T00:00:00Z", 120.0),
+        ];
+        for name in ["Europe/Berlin", "Asia/Tokyo"] {
+            let zone = TimezoneId::named(name).unwrap();
+            let midnight = |date: &str| {
+                let date: chrono::NaiveDate = date.parse().unwrap();
+                let time = crate::model::local_instant(zone.clone(), date.and_time(NaiveTime::MIN));
+                Bar::new(time.unwrap(), 1.0, 1.0, 1.0, 1.0, 1.0)
+            };
+            let mut daily_clocks = vec![
+                (Timeframe::Hour1, BarClock::new(Timeframe::Day1)),
+                (Timeframe::Day1, BarClock::new(Timeframe::Day1)),
+            ];
+            #[cfg(feature = "widget")]
+            daily_clocks.push((
+                Timeframe::Day1,
+                BarClock::new(Timeframe::Day1).with_trading_zone(zone.clone()),
+            ));
+            for (timeframe, clock) in daily_clocks {
+                let (data, rows) = if timeframe == Timeframe::Day1 {
+                    let dates = ["2024-02-05", "2024-02-06", "2024-02-12"];
+                    (dates.map(midnight).to_vec(), [0..2, 2..3])
+                } else {
+                    let dates = ["2024-02-05", "2024-02-12"];
+                    (dates.map(midnight).to_vec(), [0..1, 1..2])
+                };
+                let mut period = HigherIntervalCandles::new(Timeframe::Week1);
+                period.set_bar_clock(&BarClock::new(timeframe).with_timezone(zone.clone()));
+                period
+                    .set_input("daily_based", InputValue::Toggle(true))
+                    .unwrap();
+                period.update_data(
+                    &data,
+                    0,
+                    &[StudyData {
+                        request: request.clone(),
+                        bars: &daily,
+                        clock,
+                        instrument: None,
+                        timeframe: Timeframe::Day1,
+                        chart: None,
+                    }],
+                );
+                let [first, second] = rows;
+                check(
+                    &period,
+                    &[
+                        (first.clone(), [50.0, 60.0, 50.0, 60.0]),
+                        (second.clone(), [120.0; 4]),
+                    ],
+                );
+                for (candle, range) in period.candles().iter().zip([first, second]) {
+                    assert_eq!(candle.bar.time, data[range.start].time);
+                }
+            }
         }
     }
 
