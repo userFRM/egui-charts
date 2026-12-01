@@ -2595,11 +2595,11 @@ mod tests {
                     egui::Color32::from_rgba_premultiplied(128, 64, 32, 128),
                 );
             }
-            // A round image, as instrument logos are painted.
+            // A rounded image, as instrument logos are. egui limits a radius to half the shorter side.
             ui.painter().add(
                 egui::epaint::RectShape::filled(
-                    egui::Rect::from_min_size(egui::pos2(256.0, 8.0), egui::vec2(18.0, 18.0)),
-                    9.0,
+                    egui::Rect::from_min_size(egui::pos2(256.0, 8.0), egui::vec2(36.0, 18.0)),
+                    12.0,
                     egui::Color32::WHITE,
                 )
                 .with_texture(
@@ -2612,10 +2612,10 @@ mod tests {
         let svg = chart.export_layout_svg(&ctx, &supplied, layout).unwrap();
         assert!(svg.contains("LAYOUT TOOLBAR") && svg.contains("WATERMARK"));
         let (clips, _) = svg
-            .split_once(r#""><rect x="256" y="8" width="18" height="18" rx="9"/></clipPath>"#)
-            .expect("the round image's clip");
+            .split_once(r#""><rect x="256" y="8" width="36" height="18" rx="9"/></clipPath>"#)
+            .expect("the rounded image's clip");
         let (_, clip) = clips.rsplit_once(r#"<clipPath id=""#).unwrap();
-        let clipped = format!(r##"<g clip-path="url(#{clip})"><svg x="256" y="8" width="18""##);
+        let clipped = format!(r##"<g clip-path="url(#{clip})"><svg x="256" y="8" width="36""##);
         assert!(svg.contains(&clipped), "{clipped}");
         // egui's clockwise -90 degrees is SVG's clockwise rotate(-90), about the text's position.
         let (_, group) = svg.split_once(r#"<g transform="rotate("#).unwrap();

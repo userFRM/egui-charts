@@ -247,7 +247,7 @@ impl Svg {
                         r.rect.min.y,
                         r.rect.width(),
                         r.rect.height(),
-                        radius.nw
+                        f32::from(radius.nw).min(r.rect.size().min_elem() / 2.0)
                     );
                     let _ = write!(self.body, r#"<g clip-path="url(#c{id})">"#);
                     self.image(brush.fill_texture_id, r.rect, brush.uv, r.fill)?;
