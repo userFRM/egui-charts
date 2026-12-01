@@ -5,7 +5,7 @@ use crate::{
     EntryKind, Limits, Profile, Reference, Script, ScriptError, TokenClass, examples, tokens,
 };
 use ecolor::Color32;
-use egui_charts::model::{Bar, BarClock, PriceSource, Timeframe};
+use egui_charts::model::{Bar, BarClock, Instrument, PriceSource, Timeframe};
 use egui_charts::studies::{
     Calculation, ConfiguredStudy, CrossDirection, CustomIndicator, Indicator, IndicatorFactory,
     IndicatorValue, InputKind, InputValue, LabelPlacement, MACD, PlotType, RSI, Stochastic,
@@ -73,6 +73,56 @@ fn settle(study: &mut dyn Indicator, bars: &[Bar]) -> Option<Calculation> {
         study.update(bars, bars.len());
     }
     study.calculation()
+}
+
+/// Render frames of `chart`, a second apart from `time` on, until four pass in a row in which no
+/// study calculates and the chart requests no history it had not requested before. `supply`
+/// gives the bars of each new request it answers, which come with `instrument`; `answered` holds
+/// the requests seen. At most 30 seconds.
+fn settle_chart(
+    ctx: &egui::Context,
+    chart: &mut egui_charts::Chart,
+    time: &mut f64,
+    answered: &mut Vec<StudyDataRequest>,
+    supply: &dyn Fn(&StudyDataRequest) -> Option<Vec<Bar>>,
+    instrument: Option<&Instrument>,
+) {
+    let started = std::time::Instant::now();
+    let mut quiet = 0;
+    while quiet < 4 {
+        *time += 1.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(*time),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                chart.show(ui);
+            });
+        });
+        output.drop_without_applying_deltas();
+        let mut busy = (chart.indicators())
+            .any(|(_, study)| matches!(study.calculation(), Some(Calculation::Running(_))));
+        for request in chart.study_data_requests() {
+            if !answered.contains(&request) {
+                if let Some(bars) = supply(&request) {
+                    chart.set_study_data(request.clone(), bars, instrument.cloned());
+                    busy = true;
+                }
+                answered.push(request);
+            }
+        }
+        quiet = if busy { 0 } else { quiet + 1 };
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the studies kept running"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn compile(source: &str) -> Script {
@@ -459,7 +509,7 @@ fn other_histories_align_to_chart_bars() {
 /// A helper given a field of a `bars` history, and a crossing given two fields of one, run over
 /// the bars of that history, and so does a study whose source is a price of one: each chart bar
 /// reads the result on the bar of the history that the field reads there, whether the study waits
-/// for the interval to close or not.
+/// for the interval to close or not. The chart's interval and time zone do not reach that study.
 #[test]
 fn history_fields_run_helpers_and_study_sources_on_their_own_bars() {
     let at = |day: i64, hour: i64| {
@@ -477,6 +527,8 @@ fn history_fields_run_helpers_and_study_sources_on_their_own_bars() {
         .into_iter()
         .map(|(day, hour)| Bar::new(at(day, hour), 1.0, 1.0, 1.0, 1.0, 1.0))
         .collect();
+    let west = egui_charts::model::TimezoneId::fixed_offset(-5 * 3600).unwrap();
+    let west = Instrument::new("MAIN").with_time_zone(west);
     let na = f64::NAN;
     // From the averages of the gains and of the losses over two days, after the third and the
     // fourth day.
@@ -502,6 +554,12 @@ fn history_fields_run_helpers_and_study_sources_on_their_own_bars() {
             "study(\"RSI\", period = 2, source = day.close)",
             [na, na, na, na, na, third, third],
             [na, na, na, na, na, third, fourth],
+        ),
+        // The mean of the week's daily closes, from the Monday that is Sunday in the chart's zone.
+        (
+            "study(\"VWAP\", anchor = \"Week\", source = day.close)",
+            [na, 10.0, 10.0, 15.0, 15.0, 15.0, 15.0],
+            [na, 10.0, 10.0, 15.0, 15.0, 15.0, 18.75],
         ),
         // The second and the fourth day close above their opens after one below.
         (
@@ -530,6 +588,8 @@ fn history_fields_run_helpers_and_study_sources_on_their_own_bars() {
                 }),
             };
             let mut study = script.study();
+            study.set_timeframe(Timeframe::Hour1);
+            study.set_instrument(Some(&west));
             study.update_data(&chart, 0, &[history]);
             settle(&mut study, &chart);
             let values = study.values().line(0);
@@ -539,6 +599,337 @@ fn history_fields_run_helpers_and_study_sources_on_their_own_bars() {
                 script.last_error()
             );
         }
+    }
+}
+
+/// A study a script calls that reads other histories requests them through the script's study,
+/// and its line equals that of the chart's own study with the same inputs on every bar, with Wait
+/// for interval close on and off: after the first load, a tick and new bars of the chart, a date
+/// one history has and the other lacks, a tick of a history and a correction of an earlier bar.
+/// The values on chosen bars are worked out by hand from the breadth and performance rules.
+#[test]
+fn native_history_calls_equal_the_chart_study() {
+    use egui_charts::model::TimezoneId;
+    use egui_charts::widget::SeriesId;
+    // Hour `hour` of day `day` from Monday 5 January 2026 in UTC.
+    let t = |day: i64, hour: i64| {
+        let monday = chrono::DateTime::parse_from_rfc3339("2026-01-05T00:00:00Z").unwrap();
+        monday.to_utc() + chrono::Duration::days(day) + chrono::Duration::hours(hour)
+    };
+    let bar = |time, close: f64| Bar::new(time, close, close, close, close, 1.0);
+    let daily = |closes: &[f64]| -> Vec<Bar> {
+        let days = closes.iter().enumerate();
+        days.map(|(day, &close)| bar(t(day as i64, 0), close))
+            .collect()
+    };
+    // The hours from `from` to `to`, (day, hour) both, closing at `close` of their day.
+    let hours = |from: (i64, i64), to: (i64, i64), close: &dyn Fn(i64) -> f64| -> Vec<Bar> {
+        (from.0 * 24 + from.1..=to.0 * 24 + to.1)
+            .map(|hour| bar(t(0, hour), close(hour / 24)))
+            .collect()
+    };
+    let line = |chart: &egui_charts::Chart, id: SeriesId| -> Vec<f64> {
+        let (_, study) = chart.indicators().find(|(at, _)| *at == id).unwrap();
+        study.values().line(0).to_vec()
+    };
+    // The chart's study on the bars of `anchors`, then the script's line on every bar.
+    let check = |chart: &egui_charts::Chart,
+                 (native, script): (SeriesId, SeriesId),
+                 anchors: &[(usize, Option<f64>)],
+                 what: &str| {
+        let native = line(chart, native);
+        for &(at, expected) in anchors {
+            let value = Some(native[at]).filter(|value| !value.is_nan());
+            assert_eq!(value, expected, "{what}: the chart's study on bar {at}");
+        }
+        let script = line(chart, script);
+        assert!(
+            same(&script, &native),
+            "{what}\nscript {script:?}\nchart  {native:?}"
+        );
+    };
+    let ctx = egui::Context::default();
+    // The values of days 0 to 2, then of day 3 once the advancing history has it and of day 0
+    // once its advancing count is corrected to 330: advancing 300, 200, 100 and 400, declining
+    // 100, 100 and 200, unchanged 0, 3 and 1.
+    for (name, days, day3, corrected) in [
+        (
+            "Advance/Decline Ratio",
+            [300.0 / 100.0, 200.0 / 100.0, 100.0 / 200.0],
+            400.0 / 200.0,
+            330.0 / 100.0,
+        ),
+        // The adjusted line adds the signed root of (up - down) / (unchanged + 1) each day.
+        (
+            "Advance/Decline Line",
+            [
+                200f64.sqrt(),
+                200f64.sqrt() + 5.0,
+                200f64.sqrt() + 5.0 - 50f64.sqrt(),
+            ],
+            200f64.sqrt() + 5.0 - 50f64.sqrt() + 10.0,
+            230f64.sqrt(),
+        ),
+        (
+            "Cumulative Volume Index",
+            [200.0, 300.0, 200.0],
+            400.0,
+            230.0,
+        ),
+    ] {
+        for wait in [true, false] {
+            let what = |step: &str| format!("{name}, wait {wait}, {step}");
+            let mut chart = egui_charts::ChartBuilder::new()
+                .with_symbol("MAIN")
+                .with_timeframe(Timeframe::Hour1)
+                .build();
+            chart.set_data(SeriesId::MAIN, hours((0, 0), (2, 11), &|_| 1.0));
+            let mut native = IndicatorFactory::new().create(name).unwrap();
+            native
+                .set_input("timeframe", InputValue::Timeframe(Some(Timeframe::Day1)))
+                .unwrap();
+            native
+                .set_input("wait_for_close", InputValue::Toggle(wait))
+                .unwrap();
+            // Advancing, declining and, for the line, unchanged issues or volume.
+            let requests = native.data_requests();
+            let native = chart.add_indicator(native);
+            let first = [
+                [300.0, 200.0, 100.0],
+                [100.0, 100.0, 200.0],
+                [0.0, 3.0, 1.0],
+            ];
+            let supply = |asked: &StudyDataRequest| {
+                let at = requests.iter().position(|request| request == asked)?;
+                Some(daily(&first[at]))
+            };
+            let (mut time, mut answered) = (0.0, Vec::new());
+            settle_chart(&ctx, &mut chart, &mut time, &mut answered, &supply, None);
+            // A history the chart already holds for its own study.
+            let source = format!(
+                "plot(\"x\", study({name:?}, timeframe = \"1D\", wait_for_close = {wait}));"
+            );
+            let script = chart.add_indicator(Box::new(compile(&source).study()));
+            let ids = (native, script);
+            let mut settle = |chart: &mut egui_charts::Chart| {
+                settle_chart(&ctx, chart, &mut time, &mut answered, &supply, None);
+            };
+            settle(&mut chart);
+            // An hour reads the day before; the hour before midnight closes its day, and the
+            // last hour reads the latest day closed by its open, or the forming day without
+            // waiting.
+            let last = |waited: f64, forming: f64| Some(if wait { waited } else { forming });
+            let anchors = [
+                (22, None),
+                (23, Some(days[0])),
+                (47, Some(days[1])),
+                (58, Some(days[1])),
+                (59, last(days[1], days[2])),
+            ];
+            check(&chart, ids, &anchors, &what("first load"));
+            chart.update(SeriesId::MAIN, bar(t(2, 11), 2.0));
+            settle(&mut chart);
+            check(&chart, ids, &[], &what("tick"));
+            chart.update(SeriesId::MAIN, bar(t(2, 12), 1.0));
+            settle(&mut chart);
+            check(&chart, ids, &[], &what("new bar"));
+            for hour in hours((2, 13), (3, 5), &|_| 1.0) {
+                chart.update(SeriesId::MAIN, hour);
+            }
+            let advancing = daily(&[300.0, 200.0, 100.0, 400.0]);
+            chart.set_study_data(requests[0].clone(), advancing, None);
+            settle(&mut chart);
+            let anchors = [(71, Some(days[2])), (77, last(days[2], day3))];
+            check(&chart, ids, &anchors, &what("a day of one history"));
+            let declining = daily(&[100.0, 100.0, 250.0]);
+            chart.set_study_data(requests[1].clone(), declining, None);
+            settle(&mut chart);
+            check(&chart, ids, &[], &what("history tick"));
+            let advancing = daily(&[330.0, 200.0, 100.0, 400.0]);
+            chart.set_study_data(requests[0].clone(), advancing, None);
+            settle(&mut chart);
+            check(&chart, ids, &[(23, Some(corrected))], &what("correction"));
+        }
+    }
+
+    // A week's change on an hourly chart reads the daily closes of the chart's symbol, 100 to
+    // 103 from 5 January, on the trading dates of its instrument: in UTC, and five hours west,
+    // where the first five hours fall on 11 January, which has no close a week before.
+    let west = Instrument::new("MAIN").with_time_zone(TimezoneId::fixed_offset(-5 * 3600).unwrap());
+    for (zone, instrument) in [("UTC", None), ("UTC-5", Some(west))] {
+        let what = |step: &str| format!("Performance in {zone}, {step}");
+        let mut chart = egui_charts::ChartBuilder::new()
+            .with_symbol("MAIN")
+            .with_timeframe(Timeframe::Hour1)
+            .build();
+        chart.set_instrument(instrument.clone());
+        chart.set_data(
+            SeriesId::MAIN,
+            hours((7, 0), (9, 23), &|day| 100.0 + day as f64),
+        );
+        let request = StudyDataRequest {
+            symbol: "MAIN".into(),
+            timeframe: Some(Timeframe::Day1),
+            metric: None,
+        };
+        // The five compared symbols stay unanswered.
+        let supply = |asked: &StudyDataRequest| {
+            (*asked == request).then(|| daily(&[100.0, 101.0, 102.0, 103.0]))
+        };
+        let native = IndicatorFactory::new().create("Performance").unwrap();
+        let native = chart.add_indicator(native);
+        let (mut time, mut answered) = (0.0, Vec::new());
+        settle_chart(
+            &ctx,
+            &mut chart,
+            &mut time,
+            &mut answered,
+            &supply,
+            instrument.as_ref(),
+        );
+        let source = "plot(\"x\", study(\"Performance\", output = \"1W\"));";
+        let script = chart.add_indicator(Box::new(compile(source).study()));
+        let ids = (native, script);
+        let mut settle = |chart: &mut egui_charts::Chart| {
+            settle_chart(
+                &ctx,
+                chart,
+                &mut time,
+                &mut answered,
+                &supply,
+                instrument.as_ref(),
+            );
+        };
+        settle(&mut chart);
+        let mut anchors = match instrument {
+            None => vec![(0, Some(100.0 * (107.0 - 100.0) / 100.0))],
+            Some(_) => vec![
+                (0, None),
+                (4, None),
+                (5, Some(100.0 * (107.0 - 100.0) / 100.0)),
+            ],
+        };
+        anchors.push((71, Some(100.0 * (109.0 - 102.0) / 102.0)));
+        check(&chart, ids, &anchors, &what("first load"));
+        chart.update(SeriesId::MAIN, bar(t(9, 23), 110.0));
+        settle(&mut chart);
+        let anchors = [(71, Some(100.0 * (110.0 - 102.0) / 102.0))];
+        check(&chart, ids, &anchors, &what("tick"));
+        // 15 January in both, a week after the last daily close.
+        chart.update(SeriesId::MAIN, bar(t(10, 6), 111.0));
+        settle(&mut chart);
+        let anchors = [(72, Some(100.0 * (111.0 - 103.0) / 103.0))];
+        check(&chart, ids, &anchors, &what("new bar"));
+        let ticked = daily(&[100.0, 101.0, 102.0, 103.5]);
+        chart.set_study_data(request.clone(), ticked, instrument.clone());
+        settle(&mut chart);
+        let anchors = [(72, Some(100.0 * (111.0 - 103.5) / 103.5))];
+        check(&chart, ids, &anchors, &what("history tick"));
+        let corrected = daily(&[100.0, 101.0, 104.0, 103.5]);
+        chart.set_study_data(request.clone(), corrected, instrument.clone());
+        settle(&mut chart);
+        let anchors = [(71, Some(100.0 * (110.0 - 104.0) / 104.0))];
+        check(&chart, ids, &anchors, &what("correction"));
+    }
+}
+
+/// A run that requests a history the chart has not offered yet leaves the output before it in
+/// place while the study runs, its values, colours, alert conditions, alert messages and drawings:
+/// until a run has read the history, until the chart offers none, and for good when the run that
+/// reads it stops. A tick while the requesting run is in flight changes none of that.
+#[test]
+fn discovery_keeps_the_last_published_output() {
+    let source = r##"input target = symbol("Symbol", "");
+input slow = bool("Slow", false);
+// Longer than the call that starts the run waits for it.
+if slow && bar_index == 0 { let i = 0; while i < 50000 { i += 1; } }
+let value = study("SMA", period = 1, calculation_symbol = target);
+if value > 100.0 { loop {} }
+plot("x", value, color = if is_na(value) { "#FF0000" } else { "#00FF00" });
+alert("Read", !is_na(value));
+if !is_na(value) { raise_alert("At " + value); }
+label("x", bar_index, value, "read");
+segment("x", bar_index, value, bar_index, close);
+zone("x", bar_index, bar_index, value + 1.0, value);
+marker(bar_index, value, "up");"##;
+    let closes = |first: f64| opens_closes(&[0.0, 1.0, 2.0].map(|i| (first + i, first + i)));
+    let output = |study: &CustomIndicator| {
+        let bars = 0..study.values().len();
+        let colors: Vec<_> = bars.clone().map(|bar| study.plot_color(0, bar)).collect();
+        let alert = |bar| (study.alert_condition(0, bar), study.alert_message(1, bar));
+        let alerts: Vec<_> = bars.map(alert).collect();
+        let (line, labels, markers) = (study.values().line(0), study.labels(), study.markers());
+        let (segments, zones) = (study.price_segments(), study.zones());
+        format!("{line:?} {colors:?} {alerts:?} {labels:?} {markers:?} {segments:?} {zones:?}")
+    };
+    // Whether the requesting run is slow and a tick arrives meanwhile, the first close of the
+    // history where the chart holds it, the limit of a bar, which the run that reads the last
+    // history passes, and the line at the end.
+    let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
+    for (slow, history, bar, expected) in [
+        (false, Some(4.0), long, [4.0, 5.0, 6.0]),
+        (false, None, long, [f64::NAN; 3]),
+        (true, Some(4.0), long, [4.0, 5.0, 6.0]),
+        (true, None, long, [f64::NAN; 3]),
+        (false, Some(400.0), short, [1.0, 2.0, 3.0]),
+    ] {
+        let row = format!("slow {slow}, history {history:?}");
+        let limits = Limits {
+            bar,
+            ..Limits::default()
+        };
+        let mut chart = closes(1.0);
+        let mut study = calculated(&limited(source, limits), &chart);
+        assert_eq!(study.values().line(0), [1.0, 2.0, 3.0], "{row}");
+        let drawn = [
+            study.labels().len(),
+            study.markers().len(),
+            study.price_segments().len(),
+            study.zones().len(),
+        ];
+        assert_eq!(drawn, [3; 4], "{row}");
+        assert_eq!(study.alert_message(1, 2), Some("At 3.0"), "{row}");
+        let before = output(&study);
+        let symbol = InputValue::Symbol("OTHER".into());
+        study.set_input("target", symbol).unwrap();
+        study.set_input("slow", InputValue::Toggle(slow)).unwrap();
+        let held = history.map(closes);
+        let clock = BarClock::new(Timeframe::Min1);
+        let started = std::time::Instant::now();
+        let mut from = 0;
+        loop {
+            // A chart offers a study the histories requested before the call that it holds.
+            let requests = study.data_requests().into_iter();
+            let offered = requests.zip(held.iter()).map(|(request, bars)| StudyData {
+                request,
+                bars,
+                clock: clock.clone(),
+                instrument: None,
+                timeframe: Timeframe::Min1,
+                chart: Some(StudyChart {
+                    clock: clock.clone(),
+                    wait_for_close: true,
+                }),
+            });
+            study.update_data(&chart, from, &offered.collect::<Vec<_>>());
+            let Some(Calculation::Running(_)) = study.calculation() else {
+                break;
+            };
+            assert_eq!(output(&study), before, "{row}");
+            assert!(started.elapsed() < Duration::from_secs(30), "{row}");
+            std::thread::sleep(Duration::from_millis(1));
+            from = chart.len();
+            if slow && chart[2].close == 3.0 {
+                from = 2;
+                chart[2].close = 2.5;
+            }
+        }
+        let line = study.values().line(0);
+        assert!(same(line, &expected), "{row}: {line:?}");
+        let calculation = study.calculation();
+        let done = matches!(calculation, Some(Calculation::Done(_)));
+        assert_eq!(done, bar == long, "{row}: {calculation:?}");
+        assert!(done || output(&study) == before, "{row}");
     }
 }
 
@@ -1264,15 +1655,10 @@ fn reference_names_compile_as_listed() {
             study.calculate(&[]);
             study.line_count() > 0
                 && study.calculation().is_none()
-                && study.data_requests().is_empty()
                 && study.order_flow_inputs().is_empty()
         })
     };
     let mut expected: Vec<_> = factory.list().into_iter().filter(callable).collect();
-    // Its list of compared symbols requests their histories; a call can empty it.
-    expected.push("Performance".into());
-    // They read the feed's daily bars by default; a call can turn Use Daily Bars off.
-    expected.extend(["Pivot Points Standard", "Projected Pivot Points"].map(String::from));
     expected.sort();
     let studies: Vec<_> = entries
         .iter()
@@ -1282,6 +1668,8 @@ fn reference_names_compile_as_listed() {
     assert_eq!(names, expected);
     for (name, listed) in [
         ("RSI", true),
+        ("Advance/Decline Line", true),
+        ("Cumulative Volume Index", true),
         ("Time Price Opportunity", false),
         ("Book Size", false),
     ] {
@@ -1318,15 +1706,12 @@ fn reference_names_compile_as_listed() {
             panic!("{source}: {error}");
         }
     }
+    // The script's study requests the histories of its compared symbols from the chart.
     let performance = studies.iter().find(|study| study.name == "Performance");
     let summary = &performance.unwrap().summary;
-    assert!(summary.contains("A call gives symbols = \"\""), "{summary}");
-    let call = |inputs: &str| {
-        let source = format!("plot(\"x\", study(\"Performance\"{inputs}));");
-        compile(&source).check(&bars(30, 11))
-    };
-    assert_eq!(call(", symbols = \"\""), Ok(()));
-    assert!(call("").unwrap_err().message.contains("needs histories"));
+    assert!(!summary.contains("A call gives"), "{summary}");
+    let call = compile("plot(\"x\", study(\"Performance\"));").check(&bars(30, 11));
+    assert_eq!(call, Ok(()));
 
     let fixture = bars(30, 11);
     for entry in entries
@@ -1869,12 +2254,6 @@ fn run_errors_keep_the_bars_before_them() {
             93,
             20,
             "cannot read the series d",
-        ),
-        (
-            "plot(\"x\", if bar_index < 20 { close } else { study(\"RSI\", calculation_symbol = \"SPY\") });",
-            52,
-            20,
-            "RSI needs histories a script cannot supply",
         ),
         (
             "plot(\"x\", if bar_index < 20 { close } else { study(\"Trade Rate\") });",
@@ -3260,6 +3639,16 @@ fn script_orders_and_readings_reach_the_backtest() {
             "entry(\"Long\", \"long\", #{ qty: true });",
             Limits::default(),
             Err((1, "column 1: qty takes a number; got bool, on bar 0")),
+        ),
+        // The backtester supplies no other histories.
+        (
+            "if study(\"Advance/Decline Ratio\") > 1.0 { entry(\"Long\", \"long\"); }",
+            Limits::default(),
+            Err((
+                1,
+                ": Advance/Decline Ratio needs other histories, which a strategy script cannot \
+                 read, on bar 0",
+            )),
         ),
         // The entry of bar 1 filled before the stop at bar 3, which withholds the report. The
         // column is that of the operation the clock was read at.

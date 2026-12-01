@@ -12,8 +12,11 @@
 //! than a day, which are dated by their first day, it measures from daily closes alone: each bar
 //! counts as closed on the date of the last daily close inside it, and without daily bars a
 //! period has no value. A connected feed loads those daily bars back to the oldest period's date,
-//! five years before the latest with the default periods. Missing history and a zero reference
-//! close have no value.
+//! five years before the latest with the default periods. A period that starts before a symbol's
+//! first close is measured from that close, with its date, once the feed reports that no older
+//! bars exist: the daily bars wherever they are requested, the chart's own bars on a daily chart.
+//! While older bars may still load, and under the original calculation, it has no value, as does
+//! a zero reference close.
 //!
 //! The table has a row for the chart symbol and one for each other symbol of the Symbol list,
 //! whose daily bars the study requests on every interval and measures from that symbol's own
@@ -139,6 +142,11 @@ pub struct Performance {
     chart_description: Option<String>,
     /// The compared symbols daily bars were last supplied or found missing for, in list order.
     compared: Vec<Compared>,
+    /// Whether no chart bars older than those supplied remain, as last told through
+    /// [`Indicator::set_history_complete`].
+    chart_complete: bool,
+    /// The requests whose histories hold no older bars, as last told.
+    complete: Vec<StudyDataRequest>,
 }
 
 /// A finite close on its trading date.
@@ -201,6 +209,8 @@ impl Performance {
             chart_symbol: String::new(),
             chart_description: None,
             compared: Vec::new(),
+            chart_complete: false,
+            complete: Vec::new(),
         }
     }
 
@@ -209,6 +219,18 @@ impl Performance {
         self.timeframe
             .filter(|timeframe| timeframe.duration_ms() != Timeframe::Day1.duration_ms())
             .map(|_| daily_bars(""))
+    }
+
+    /// Whether a chart symbol's period that starts before every close may start from the first
+    /// close of its history: the daily bars wherever they are requested, else the chart's own
+    /// bars, once that history is known to hold no older bars, and never under the original
+    /// calculation.
+    fn chart_whole(&self) -> bool {
+        !self.original_calculation
+            && match self.daily_request() {
+                Some(request) => self.complete.contains(&request),
+                None => self.chart_complete,
+            }
     }
 
     /// Whether each chart bar spans more than a day. Such a bar is dated by its first day and
@@ -262,10 +284,11 @@ impl Performance {
     /// in its listed place or first when unlisted, labelled with its description when it has one,
     /// under a column for each listed period. Each change is written in its sign's colour over
     /// that colour at 10% opacity, growing to 30% at the cutoff, with the date of the close it is
-    /// measured from as its tooltip; a change without a value reads "No data".
+    /// measured from, or from the first close of a whole history, as its tooltip; a change without
+    /// a value reads "No data".
     fn fill_table(&mut self) {
         let periods = table_periods(&self.periods);
-        let changes = |latest: Option<&Close>, histories: [&[Close]; 2]| {
+        let changes = |latest: Option<&Close>, histories: [&[Close]; 2], first: Option<Close>| {
             periods
                 .iter()
                 .map(|&(_, period)| {
@@ -275,6 +298,7 @@ impl Performance {
                             close.date,
                             period,
                             histories,
+                            first,
                             self.original_calculation,
                         )
                     })
@@ -298,7 +322,16 @@ impl Performance {
                 ..close
             });
             let own = if long { &[][..] } else { &self.history[..] };
-            (label, changes(latest.as_ref(), [own, &self.daily[..]]))
+            let first = if self.daily_request().is_some() {
+                self.daily.first()
+            } else {
+                own.first()
+            };
+            let first = first.copied().filter(|_| self.chart_whole());
+            (
+                label,
+                changes(latest.as_ref(), [own, &self.daily[..]], first),
+            )
         });
         let listed = self.compared_symbols();
         if self.original_calculation || !listed.contains(&self.chart_symbol.as_str()) {
@@ -316,7 +349,13 @@ impl Performance {
                 .and_then(|supplied| supplied.description.as_deref())
                 .unwrap_or(symbol);
             let closes = supplied.map_or(&[][..], |supplied| &supplied.closes[..]);
-            rows.push((label.to_owned(), changes(closes.last(), [closes, &[]])));
+            let first = closes.first().copied().filter(|_| {
+                !self.original_calculation && self.complete.contains(&daily_bars(symbol))
+            });
+            rows.push((
+                label.to_owned(),
+                changes(closes.last(), [closes, &[]], first),
+            ));
         }
         let table = &mut self.table;
         table.title = if self.original_calculation {
@@ -438,12 +477,15 @@ fn description(instrument: Option<&Instrument>) -> Option<String> {
 
 /// The percentage change to `close` on `date` from the latest close on or before the start of
 /// `period` in either history, the second one's on the same date, and the date of that close;
-/// `None` without such a close, from a zero close or when the change is not finite.
+/// `None` without such a close, from a zero close or when the change is not finite. `first`, the
+/// first close of a history known to hold no older bars, starts a period that begins before every
+/// close of both histories, when it lies on or before `date`.
 fn change(
     close: f64,
     date: NaiveDate,
     period: Period,
     histories: [&[Close]; 2],
+    first: Option<Close>,
     original: bool,
 ) -> Option<(f64, NaiveDate)> {
     let mut target = period.target(date, original)?;
@@ -469,7 +511,8 @@ fn change(
             let at = history.partition_point(|close| close.date <= target);
             at.checked_sub(1).map(|at| history[at])
         })
-        .max_by_key(|close| close.date)?;
+        .max_by_key(|close| close.date)
+        .or(first.filter(|first| first.date <= date))?;
     let change = 100.0 * (close - reference.value) / reference.value;
     (reference.value != 0.0 && change.is_finite()).then_some((change, reference.date))
 }
@@ -607,6 +650,22 @@ impl Indicator for Performance {
             .map(|target| target.and_time(NaiveTime::MIN).and_utc())
     }
 
+    /// A period that starts before the first close of a history known to hold no older bars is
+    /// measured from that close, unless the study keeps its original calculation.
+    fn set_history_complete(&mut self, request: Option<&StudyDataRequest>, complete: bool) -> bool {
+        let Some(request) = request else {
+            return std::mem::replace(&mut self.chart_complete, complete) != complete;
+        };
+        match self.complete.iter().position(|known| known == request) {
+            None if complete => self.complete.push(request.clone()),
+            Some(at) if !complete => {
+                self.complete.swap_remove(at);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
         if from == 0 {
             let supplied = |request: &StudyDataRequest| {
@@ -654,6 +713,8 @@ impl Indicator for Performance {
         } else if start < len {
             self.history.truncate(self.before_last_history);
         }
+        // The chart's own first close may only be pushed below, so it is read on each bar.
+        let (daily, whole) = (self.daily_request().is_some(), self.chart_whole());
         loop {
             self.stepper
                 .run(data, from, &mut self.values, |state, bar| {
@@ -682,12 +743,19 @@ impl Indicator for Performance {
                     } else {
                         (date, &self.history[..])
                     };
+                    let first = if daily {
+                        self.daily.first()
+                    } else {
+                        own.first()
+                    };
+                    let first = first.copied().filter(|_| whole);
                     for (line, (_, period)) in PERIODS.into_iter().enumerate() {
                         state.latest[line] = change(
                             bar.close,
                             closed,
                             period,
                             [own, &self.daily[..]],
+                            first,
                             self.original_calculation,
                         )
                         .map(|(change, _)| change);
@@ -1676,6 +1744,124 @@ mod tests {
                 .find(|input| input.id == "negative_color")
                 .map(|input| &input.value),
             Some(&InputValue::Color(Color32::from_rgb(242, 55, 69)))
+        );
+    }
+
+    /// A period that starts before every close of a history known to hold no older bars is
+    /// measured from its first close, dated by it: the chart's own bars on a daily chart, and a
+    /// compared symbol's daily bars, each once its own history is whole. While older bars may
+    /// still load, and under the original calculation, the change reads "No data".
+    #[test]
+    fn performance_measures_from_the_first_close_of_a_whole_history() {
+        use crate::model::{BarClock, Timeframe};
+        let bars = |days: std::ops::RangeInclusive<u32>, first: f64, middle: f64, last: f64| {
+            let (start, end) = (*days.start(), *days.end());
+            days.map(|day| {
+                let close = if day == start {
+                    first
+                } else if day == end {
+                    last
+                } else {
+                    middle
+                };
+                let time = Utc.with_ymd_and_hms(2025, 3, day, 0, 0, 0).unwrap();
+                Bar::new(time, close, close, close, close, 1.0)
+            })
+            .collect::<Vec<_>>()
+        };
+        // NEW, the chart symbol, from 1 March; OLD's daily bars from 11 March.
+        let chart = bars(1..=30, 80.0, 100.0, 120.0);
+        let old = bars(11..=30, 26.0, 50.0, 65.0);
+        let request = StudyDataRequest {
+            symbol: "OLD".into(),
+            timeframe: Some(Timeframe::Day1),
+            metric: None,
+        };
+        let sources = [StudyData {
+            request: request.clone(),
+            bars: &old,
+            clock: BarClock::new(Timeframe::Day1),
+            instrument: None,
+            timeframe: Timeframe::Day1,
+            chart: None,
+        }];
+        let mut study = Performance::new();
+        study.set_chart_symbol("NEW");
+        study
+            .set_input("symbols", InputValue::Text("OLD".into()))
+            .unwrap();
+        study
+            .set_input("periods", InputValue::Text("1W, 12M, YTD, 5Y".into()))
+            .unwrap();
+        // Each row's label, and each change with the date of the close it is measured from.
+        let rows = |study: &mut Performance| {
+            study.update_data(&chart, 0, &sources);
+            let table = study.table().unwrap();
+            table
+                .rows
+                .iter()
+                .zip(&table.cell_tooltips)
+                .map(|(cells, tooltips)| {
+                    let [StudyCell::Text(label), changes @ ..] = &cells[..] else {
+                        panic!("a labelled row")
+                    };
+                    let changes = changes.iter().zip(&tooltips[1..]).map(|(cell, date)| {
+                        let change = match cell {
+                            StudyCell::Percent(Some(change)) => Some(*change),
+                            StudyCell::Text(text) if text == "No data" => None,
+                            _ => panic!("a change cell"),
+                        };
+                        (change, date.clone())
+                    });
+                    (label.clone(), changes.collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        // 1W from 23 March, then 12M, YTD and 5Y from the first close or without a value.
+        let row = |label: &str, week: f64, first: Option<(f64, &str)>| {
+            let (change, date) = first.map_or((None, ""), |(change, date)| (Some(change), date));
+            let mut changes = vec![(Some(week), "23 Mar 2025".to_owned())];
+            changes.extend(std::iter::repeat_n((change, date.to_owned()), 3));
+            (label.to_owned(), changes)
+        };
+        // 1W: 100 * (120 - 100) / 100 = 20 and 100 * (65 - 50) / 50 = 30. The other periods
+        // start before both histories: from 1 March, 100 * (120 - 80) / 80 = 50; from 11 March,
+        // 100 * (65 - 26) / 26 = 150.
+        let (new_whole, old_whole) = (Some((50.0, "01 Mar 2025")), Some((150.0, "11 Mar 2025")));
+        assert_eq!(
+            rows(&mut study),
+            [row("NEW", 20.0, None), row("OLD", 30.0, None)]
+        );
+        assert!(study.set_history_complete(None, true));
+        assert!(!study.set_history_complete(None, true));
+        assert_eq!(
+            rows(&mut study),
+            [row("NEW", 20.0, new_whole), row("OLD", 30.0, None)]
+        );
+        // The 1Y and YTD plots of the last bar, and the 1Y plot of the first, measured from itself.
+        assert_eq!(
+            [(5, 29), (4, 29), (5, 0)].map(|(line, bar)| study.values().value(line, bar)),
+            [Some(50.0), Some(50.0), Some(0.0)]
+        );
+        assert!(study.set_history_complete(Some(&request), true));
+        assert_eq!(
+            rows(&mut study),
+            [row("NEW", 20.0, new_whole), row("OLD", 30.0, old_whole)]
+        );
+        // Older chart bars may load again.
+        assert!(study.set_history_complete(None, false));
+        assert_eq!(
+            rows(&mut study),
+            [row("NEW", 20.0, None), row("OLD", 30.0, old_whole)]
+        );
+        // The original calculation keeps them without a value, as studies saved with it read.
+        study.set_history_complete(None, true);
+        study
+            .set_input("original_calculation", InputValue::Toggle(true))
+            .unwrap();
+        assert_eq!(
+            rows(&mut study),
+            [row("NEW", 20.0, None), row("OLD", 30.0, None)]
         );
     }
 }
