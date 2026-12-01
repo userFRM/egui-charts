@@ -400,12 +400,19 @@ impl ChartState {
                         study
                             .candles()
                             .iter()
-                            .filter(|candle| {
+                            .enumerate()
+                            .filter(|(_, candle)| {
                                 candle.bars.end > study_start
                                     && candle.bars.start < study_end
                                     && study.plot_style(candle.plot).visible
                             })
-                            .flat_map(|candle| [candle.bar.low, candle.bar.high]),
+                            .flat_map(|(index, candle)| {
+                                study
+                                    .candle_box(index)
+                                    .map_or([candle.bar.low, candle.bar.high], |[upper, lower]| {
+                                        [lower, upper]
+                                    })
+                            }),
                     )
                     .chain(
                         study
