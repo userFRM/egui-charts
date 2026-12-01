@@ -1096,12 +1096,20 @@ pub trait Indicator: Send + ConcreteStudy {
     }
 
     /// Straight lines on the main price chart, in the main series' price scale, also when the
-    /// study has its own pane. Each uses the colour, width and pattern of its
-    /// [`plot`](super::StudySegment::plot) while that output is visible. Empty by default. Keep
-    /// lines from the last calculation: they are drawn every frame. A study calculated on
-    /// another interval or symbol draws none, as its bars and prices are not the chart's.
+    /// study has its own pane, unless [`segments_on_price`](Self::segments_on_price) is off. Each
+    /// uses the colour, width and pattern of its [`plot`](super::StudySegment::plot) while that
+    /// output is visible. Empty by default. Keep lines from the last calculation: they are drawn
+    /// every frame. A study calculated on another interval or symbol draws none, as its bars and
+    /// prices are not the chart's.
     fn price_segments(&self) -> &[super::StudySegment] {
         &[]
+    }
+
+    /// Draw [`price_segments`](Self::price_segments) on the main price chart, wherever the study
+    /// is. Off, they are part of its plots: drawn in the study's pane, in its value scale and
+    /// place in the visual order, and selected like them. On by default.
+    fn segments_on_price(&self) -> bool {
+        true
     }
 
     /// The decimal places the study's presentation settings set for the prices in
