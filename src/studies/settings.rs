@@ -317,6 +317,7 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         level_fill_color,
         mfi_auto_range: false,
         tsi_unit_range: false,
+        seasonality_month_boxes: false,
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -661,6 +662,9 @@ pub struct StudySettings {
     /// both stay hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) tsi_unit_range: bool,
+    /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) seasonality_month_boxes: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -713,6 +717,7 @@ impl Default for StudySettings {
             level_fill_color: Color32::TRANSPARENT,
             mfi_auto_range: false,
             tsi_unit_range: false,
+            seasonality_month_boxes: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -1238,6 +1243,17 @@ pub(crate) const CHART_INPUT_IDS: [&str; 4] = [
     "wait_for_close",
 ];
 
+/// Restore only the built-in mode, including explicitly nested presentation wrappers.
+#[cfg(feature = "studies")]
+fn restore_seasonality_boxes(study: &mut (dyn Indicator + 'static), enabled: bool) {
+    if let Some(study) = study.concrete_mut::<super::Seasonality>() {
+        study.set_month_boxes(enabled);
+    } else if let Some(study) = study.concrete_mut::<ConfiguredStudy>() {
+        study.settings.seasonality_month_boxes = enabled;
+        restore_seasonality_boxes(study.study.as_mut(), enabled);
+    }
+}
+
 impl Indicator for ConfiguredStudy {
     fn projections(&self) -> &[super::StudyProjection] {
         // Fractional and future source anchors have no chart position in the span map.
@@ -1246,6 +1262,18 @@ impl Indicator for ConfiguredStudy {
         } else {
             self.study.projections()
         }
+    }
+
+    fn projection_text(&self, projection: &super::StudyProjection) -> Option<&str> {
+        if self.aligned.is_some() {
+            None
+        } else {
+            self.study.projection_text(projection)
+        }
+    }
+
+    fn projections_closed(&self) -> bool {
+        self.study.projections_closed()
     }
 
     fn table(&self) -> Option<&super::StudyTable> {
@@ -2101,6 +2129,11 @@ impl Indicator for ConfiguredStudy {
             }
             Ok(())
         })?;
+        #[cfg(feature = "studies")]
+        restore_seasonality_boxes(
+            self.study.as_mut(),
+            snapshot.settings.seasonality_month_boxes,
+        );
         self.study.set_colors(snapshot.colors.clone());
         self.study.set_visible(snapshot.visible);
         self.study.set_label_precision(snapshot.settings.precision);
@@ -2261,6 +2294,8 @@ impl Indicator for ConfiguredStudy {
                 edited.study.set_color(line, plot.color);
             }
         }
+        #[cfg(feature = "studies")]
+        restore_seasonality_boxes(edited.study.as_mut(), settings.seasonality_month_boxes);
         // Bands these inputs remove take their styles with them. A study left with none keeps
         // them, since it may declare its bands only once it has data and these inputs can
         // recalculate it without bars.
