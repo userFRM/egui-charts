@@ -55,11 +55,14 @@ fn format_price(price: f64, decimals: Option<u8>) -> String {
         return format_fixed_price(price, min);
     }
 
-    // The shortest decimal avoids exposing binary noise in prices such as 1000000000.123.
     let mut text = price.to_string();
-    let places = text.split_once('.').map_or(0, |(_, digits)| digits.len());
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let places = fraction.len();
     let min = usize::from(min);
-    let max = usize::from(MAX_AUTO_DECIMALS);
+    // Only the extra decimals share the f64 digit budget with the integer part.
+    let max = (f64::DIGITS as usize)
+        .saturating_sub(whole.trim_start_matches('-').len())
+        .clamp(min, usize::from(MAX_AUTO_DECIMALS));
     if places < min {
         if places == 0 {
             text.push('.');
@@ -406,6 +409,8 @@ mod tests {
             (-100.125, 2, "-100.125"),
             (100.1, 2, "100.10"),
             (1_000_000_000.123, 2, "1000000000.123"),
+            (1_000_000_000.1 + 0.2, 2, "1000000000.30"),
+            (0.01 * 10_000_000_007.0, 2, "100000000.07"),
             (0.1 + 0.2, 2, "0.30"),
             (1.0 / 512.0, 2, "0.00195312"),
             (9.999_999_999, 0, "10"),
