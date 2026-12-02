@@ -243,7 +243,14 @@ pub(crate) fn drawing_prices(
             let anchors = reaches(
                 &drawing.chart_points,
                 extend_left,
-                extend_right || drawing.tool_type == crate::drawings::DrawingToolType::Pitchfork,
+                extend_right
+                    || matches!(
+                        drawing.tool_type,
+                        crate::drawings::DrawingToolType::Pitchfork
+                            | crate::drawings::DrawingToolType::SchiffPitchfork
+                            | crate::drawings::DrawingToolType::ModifiedSchiffPitchfork
+                            | crate::drawings::DrawingToolType::InsidePitchfork
+                    ),
             );
             let levels = drawing.fib_levels().filter(|(config, _)| {
                 reaches(

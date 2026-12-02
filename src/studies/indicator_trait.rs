@@ -448,15 +448,16 @@ pub trait Indicator: Send + ConcreteStudy {
     }
 
     /// Whether everything the study draws can follow a calculation on another symbol or interval:
-    /// plots, bands, fills, markers, zones, candles and profiles, which a chart places on its
-    /// own bars that share their time. Return false for a study that can draw drawings,
-    /// [`labels`](Self::labels), [`projections`](Self::projections) or
-    /// [`price_segments`](Self::price_segments) under any of its inputs, or whose output the
-    /// chart draws from its own bars or symbol, such as a [`tpo`](Self::tpo) profile. Such a
-    /// study offers no Symbol, Interval or Wait for interval close input, and restoring it drops
-    /// saved values of them. The answer must not depend on the inputs, so that saved inputs
-    /// restore in any order. True by default; while a study that returns true runs on other
-    /// bars, its drawings, labels, projections and price segments are not drawn.
+    /// plots, bands, fills, markers, zones, candles, profiles and drawings anchored on bars, which
+    /// a chart places on its own bars that share their time. Return false for a study that can
+    /// draw [`labels`](Self::labels), [`projections`](Self::projections),
+    /// [`price_segments`](Self::price_segments) or drawings anchored between or past its bars
+    /// under any of its inputs, or whose output the chart draws from its own bars or symbol, such
+    /// as a [`tpo`](Self::tpo) profile. Such a study offers no Symbol, Interval or Wait for
+    /// interval close input, and restoring it drops saved values of them. The answer must not
+    /// depend on the inputs, so that saved inputs restore in any order. True by default; while a
+    /// study that returns true runs on other bars, its labels, projections and price segments are
+    /// not drawn, nor is a drawing while one of its anchors has no bar on the chart.
     fn draws_on_other_bars(&self) -> bool {
         true
     }
@@ -1081,6 +1082,19 @@ pub trait Indicator: Send + ConcreteStudy {
     fn drawing_plot(&self, index: usize) -> Option<usize> {
         let _ = index;
         None
+    }
+
+    /// Whether drawing geometry replaces rendering, hit testing and selection handles of output
+    /// `line`. Values still supply readouts, scale tags and alerts. Return true even without
+    /// current geometry when historical values should stay undrawn. While a study that replaces
+    /// a line and requests no histories runs on another symbol or interval, it is calculated
+    /// through the last bar whose values the chart reads, so that its drawings end there too.
+    /// False by default; the plot-0 replacement of `drawings_use_plot_style` applies
+    /// independently.
+    #[cfg(feature = "drawings")]
+    fn drawing_replaces_plot(&self, line: usize) -> bool {
+        let _ = line;
+        false
     }
 
     /// Market Profile settings of a study whose session profiles the chart builds with
