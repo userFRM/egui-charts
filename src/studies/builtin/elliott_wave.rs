@@ -1904,6 +1904,24 @@ mod tests {
                 }
             }
         }
+        // Saved on origin/main at 168b02d50, before main waves: restored, it draws its sub-waves
+        // alone, sized here by price as in the first row.
+        let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Elliott Wave","inputs":[["legacy_impulses",{"Toggle":false}],["invert",{"Toggle":false}],["swing_mode",{"Choice":0}],["left",{"Length":1}],["right",{"Length":1}],["swing_move",{"Number":5.0}],["history",{"Length":5}],["show_developing",{"Toggle":true}],["projections",{"Toggle":false}],["as_drawings",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ElliottWave.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Dashed","plot_type":"Circles","visible":true},{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let mut study = saved.create().unwrap();
+        for (id, value) in [
+            ("swing_mode", InputValue::Choice(1)),
+            ("swing_move", InputValue::Number(2.0)),
+        ] {
+            study.set_input(id, value).unwrap();
+        }
+        let (bars, _) = run(impulses);
+        study.calculate(&bars);
+        let labels: Vec<_> = study.labels().iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(labels, ["1", "2", "3", "4", "5", "1", "2", "3"]);
+        assert_eq!(
+            study.table().unwrap().rows[0][0],
+            StudyCell::Text("Bullish, wave 3".into())
+        );
     }
 
     /// The chart paints the five legs of a confirmed impulse end to end in the colour of the
