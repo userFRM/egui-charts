@@ -479,6 +479,8 @@ impl Indicator for VolumeWeightedAvgPrice {
                     next += 1;
                     next as f64
                 });
+                // Removed bands take their colours along, so added ones start with their own.
+                self.colors.truncate(self.line_count());
                 self.fit_colors();
             }
             ("event_time_zone", InputValue::TimeZone(name)) => {
@@ -1441,6 +1443,55 @@ mod tests {
             .map(|i| i.value)
             .collect();
         assert_eq!(bands, [0.5, 2.5, 3.0].map(InputValue::Number));
+    }
+
+    /// A band count set through the study's input keeps one style per line, as one applied with
+    /// the settings does: a colour set on an added band is the one drawn, and fewer bands keep
+    /// the styles of the lines that remain.
+    #[test]
+    fn band_count_input_keeps_one_style_per_line() {
+        use crate::studies::{ConfiguredStudy, InputValue::Length};
+        let olive = Color32::from_rgb(128, 128, 0);
+        let upper = Color32::from_rgb(1, 2, 3);
+        let mut study = ConfiguredStudy::new(Box::new(VolumeWeightedAvgPrice::default()));
+        let mut settings = study.settings();
+        settings.plots[0].width = 3.0;
+        settings.plots[1].color = upper;
+        settings.fills[0].visible = false;
+        study.apply_settings(&[], settings).unwrap();
+
+        study.set_input("band_count", Length(3)).unwrap();
+        let settings = study.settings();
+        let colours: Vec<_> = settings.plots.iter().map(|plot| plot.color).collect();
+        assert_eq!(
+            colours,
+            [
+                palette::BLUE,
+                upper,
+                palette::GREEN,
+                olive,
+                olive,
+                palette::TEAL,
+                palette::TEAL
+            ]
+        );
+        assert_eq!(settings.plots[0].width, 3.0);
+        assert_eq!(settings.untagged_plots, [3, 4, 5, 6]);
+        assert_eq!(settings.fills.len(), 3);
+        assert!(!settings.fills[0].visible);
+        study.set_color(6, Color32::MAGENTA);
+        // The colour the renderer draws the line in.
+        assert_eq!(study.plot_style(6).color, Color32::MAGENTA);
+        assert_eq!(study.plot_style(5).color, palette::TEAL);
+
+        study.set_input("band_count", Length(1)).unwrap();
+        let settings = study.settings();
+        let colours: Vec<_> = settings.plots.iter().map(|plot| plot.color).collect();
+        assert_eq!(colours, [palette::BLUE, upper, palette::GREEN]);
+        assert_eq!(settings.plots[0].width, 3.0);
+        assert!(settings.untagged_plots.is_empty());
+        assert_eq!(settings.fills.len(), 1);
+        assert!(!settings.fills[0].visible);
     }
 
     /// A study from the factory, as the indicators dialog adds it, has one band of multiplier 1,

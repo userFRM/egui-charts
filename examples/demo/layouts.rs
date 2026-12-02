@@ -1010,6 +1010,7 @@ impl DemoApp {
         }
         let toolbar = &self.drawing_toolbar.state;
         settings.drawing_favorites = toolbar.favorites.clone();
+        settings.custom_drawing_favorites = toolbar.custom_favorites.clone();
         settings.cursor_favorites = toolbar.cursor_favorites.clone();
         settings.drawing_favorites_hidden = !toolbar.floating_visible;
         settings.drawing_favorites_pos = toolbar.floating_pos.map(|pos| (pos.x, pos.y));
@@ -1055,6 +1056,7 @@ impl DemoApp {
         }
         let toolbar = &mut self.drawing_toolbar.state;
         toolbar.favorites = settings.drawing_favorites;
+        toolbar.custom_favorites = settings.custom_drawing_favorites;
         toolbar.cursor_favorites = settings.cursor_favorites;
         toolbar.floating_visible = !settings.drawing_favorites_hidden;
         toolbar.floating_pos = settings
