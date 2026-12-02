@@ -1,4 +1,4 @@
-//! Least-squares maths shared by studies and drawings.
+//! Price statistics shared by studies and drawings.
 
 use crate::model::{Bar, PriceSource};
 
@@ -94,6 +94,41 @@ impl Moments {
             r_squared: if flat { 1.0 } else { 1.0 - residual / self.syy },
             correlation: (!flat).then(|| self.sxy / (self.sxx * self.syy).sqrt()),
         })
+    }
+}
+
+/// Volume-weighted mean of prices and the volume-weighted sum of squared deviations from
+/// it, kept as running values so that a spread far below the price level does not cancel.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WeightedPrices {
+    volume: f64,
+    price_volume: f64,
+    /// Sum of volume times squared deviation from the current mean.
+    squared_deviations: f64,
+}
+
+impl WeightedPrices {
+    /// Adds `volume` traded at `price`.
+    pub(crate) fn add(&mut self, price: f64, volume: f64) {
+        let before = self.mean();
+        self.volume += volume;
+        self.price_volume += price * volume;
+        // West (1979): the volume times the deviations from the means before and after it.
+        if let (Some(before), Some(after)) = (before, self.mean()) {
+            self.squared_deviations += volume * (price - before) * (price - after);
+        }
+    }
+
+    /// `sum(price * volume) / sum(volume)`; `None` while the volume sums to zero.
+    pub(crate) fn mean(&self) -> Option<f64> {
+        (self.volume != 0.0).then(|| self.price_volume / self.volume)
+    }
+
+    /// Volume-weighted population standard deviation of the prices about their mean; `None`
+    /// while the volume sums to zero.
+    pub(crate) fn deviation(&self) -> Option<f64> {
+        // Clamped: rounding can leave a tiny negative sum.
+        (self.volume != 0.0).then(|| (self.squared_deviations / self.volume).max(0.0).sqrt())
     }
 }
 

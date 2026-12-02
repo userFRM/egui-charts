@@ -14,7 +14,7 @@
 //! VWAP = Sum(Source * Volume) / Sum(Volume) from the anchor bar, Source = (High + Low + Close) / 3
 //! by default; no value until volume trades from the anchor bar.
 //! Band = VWAP +/- k * multiplier * unit for k = 1, 2 and 3, where the unit is sigma,
-//! sigma^2 = Sum(Volume * Source^2) / Sum(Volume) - VWAP^2, or one percent of the absolute VWAP.
+//! sigma^2 = Sum(Volume * (Source - VWAP)^2) / Sum(Volume), or one percent of the absolute VWAP.
 //!
 //! # Example
 //! ```
@@ -31,6 +31,7 @@
 
 use super::anchor_period::{AnchorPeriod, ExchangeDays};
 use super::vwap::BAND_COLORS;
+use crate::model::math::WeightedPrices;
 use crate::model::{Bar, EventKind, Instrument, PriceSource, TimeScaleEvent, Timeframe};
 use crate::studies::stepper::Stepper;
 use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
@@ -174,13 +175,9 @@ struct State {
     candidates: std::collections::VecDeque<Point>,
 }
 
-/// The volume-weighted sums of the bars from the anchor bar.
+/// The volume-weighted prices of the bars from the anchor bar.
 #[derive(Clone, Copy, Debug, Default)]
-struct Sums {
-    volume: f64,
-    weighted: f64,
-    squared: f64,
-}
+struct Sums(WeightedPrices);
 
 impl Sums {
     /// Adds a bar and returns the VWAP, then the upper and lower band at one, two and three
@@ -192,16 +189,11 @@ impl Sums {
         percentage: bool,
         multiplier: f64,
     ) -> IndicatorValue {
-        self.volume += volume;
-        self.weighted += price * volume;
-        self.squared += price * price * volume;
+        self.0.add(price, volume);
         // No volume has traded from the anchor yet, so there is no average.
-        if self.volume == 0.0 {
+        let (Some(vwap), Some(sigma)) = (self.0.mean(), self.0.deviation()) else {
             return IndicatorValue::None;
-        }
-        let vwap = self.weighted / self.volume;
-        // Clamped: cancellation can leave a tiny negative variance.
-        let sigma = (self.squared / self.volume - vwap * vwap).max(0.0).sqrt();
+        };
         let width = multiplier
             * if percentage {
                 vwap.abs() / 100.0
@@ -700,6 +692,31 @@ mod tests {
         assert_eq!(got, [None, None, Some(102.0), Some(102.0)]);
         for line in 1..7 {
             assert_eq!(study.values().value(line, 3), Some(102.0), "line {line}");
+        }
+    }
+
+    /// Typical prices 6000 and 6000.0001 at equal volume in one session: the VWAP is
+    /// 6000.00005 and the deviation 0.00005, so the bands sit 0.00005, 0.0001 and 0.00015 away.
+    #[test]
+    fn bands_keep_a_spread_far_below_the_price() {
+        let bars: Vec<_> = [6000.0, 6000.0001]
+            .into_iter()
+            .zip(0..)
+            .map(|(price, hour)| {
+                let time =
+                    chrono::DateTime::from_timestamp(1_772_409_600 + 3600 * hour, 0).unwrap();
+                Bar::new(time, price, price, price, price, 1000.0)
+            })
+            .collect();
+        let mut study = VwapAutoAnchored::new().with_anchor(AutoAnchor::Session);
+        study.set_timeframe(Timeframe::Hour1);
+        study.calculate(&bars);
+        let want = [
+            6000.00005, 6000.0001, 6000.0, 6000.00015, 5999.99995, 6000.0002, 5999.9999,
+        ];
+        for (line, want) in want.into_iter().enumerate() {
+            let got = study.values().value(line, 1).unwrap();
+            assert!((got - want).abs() < 1e-9, "line {line}: {got}, want {want}");
         }
     }
 }

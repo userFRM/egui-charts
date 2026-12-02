@@ -8,6 +8,7 @@ use crate::drawings::domain::Drawing;
 use crate::drawings::domain::DrawingToolType;
 use crate::drawings::domain::{VwapBandLine, VwapBandMode, VwapConfig, VwapPlotType};
 use crate::drawings::rendering::{ChartView, MAX_CACHED_SPANS, bars_between};
+use crate::model::math::WeightedPrices;
 use crate::model::{Bar, LineStyle, PriceSource, ProfileResolution, Timeframe};
 use crate::painting::span_cache::{SpanCache, SpanFingerprint};
 use crate::painting::volume_profile::ProfileStyle;
@@ -579,13 +580,10 @@ impl Drawing {
     }
 }
 
-/// Running sums of volume, source price times volume, and squared source
-/// price times volume.
+/// Running volume-weighted source prices.
 #[derive(Clone, Copy, Default)]
 struct VwapSums {
-    volume: f64,
-    price_volume: f64,
-    square_volume: f64,
+    prices: WeightedPrices,
 }
 
 impl VwapSums {
@@ -595,9 +593,7 @@ impl VwapSums {
         if !price.is_finite() || !bar.volume.is_finite() {
             return false;
         }
-        self.volume += bar.volume;
-        self.price_volume += price * bar.volume;
-        self.square_volume += price * price * bar.volume;
+        self.prices.add(price, bar.volume);
         true
     }
 
@@ -605,10 +601,7 @@ impl VwapSums {
     fn add_executions(&mut self, rows: FootprintBarView<'_>, step: f64, tick_size: f64) {
         let offset = (step - tick_size) / 2.0;
         for (&level, row) in rows.levels.iter() {
-            let (price, volume) = (level as f64 * step + offset, row.volume());
-            self.volume += volume;
-            self.price_volume += price * volume;
-            self.square_volume += price * price * volume;
+            self.prices.add(level as f64 * step + offset, row.volume());
         }
     }
 
@@ -631,13 +624,10 @@ impl VwapSums {
 
     /// VWAP and the unit of its bands in `mode`; `None` until volume trades.
     fn value(&self, mode: VwapBandMode) -> Option<(f64, f64)> {
-        (self.volume > 0.0).then(|| {
-            let vwap = self.price_volume / self.volume;
-            let variance = self.square_volume / self.volume - vwap * vwap;
-            match mode {
-                VwapBandMode::Deviation => (vwap, variance.max(0.0).sqrt()),
-                VwapBandMode::Percentage => (vwap, vwap.abs() / 100.0),
-            }
+        let vwap = self.prices.mean()?;
+        Some(match mode {
+            VwapBandMode::Deviation => (vwap, self.prices.deviation()?),
+            VwapBandMode::Percentage => (vwap, vwap.abs() / 100.0),
         })
     }
 }
@@ -1582,9 +1572,8 @@ mod tests {
         for (got, (vwap, sigma)) in got.into_iter().zip(want) {
             let (got_vwap, got_sigma) = got.unwrap();
             assert_close(got_vwap, vwap);
-            // One-pass variance cancels to about 1e-14, so its root is near 1e-7.
             assert!(
-                (got_sigma - sigma).abs() < 1e-6,
+                (got_sigma - sigma).abs() < 1e-12,
                 "sigma {got_sigma}, want {sigma}"
             );
         }

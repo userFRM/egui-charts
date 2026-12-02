@@ -13,7 +13,7 @@
 //! # Calculation
 //! VWAP = Sum(Typical Price * Volume) / Sum(Volume) since the start of the period
 //! Typical Price = (High + Low + Close) / 3
-//! Band = VWAP +/- k * sigma, where sigma^2 = Sum(Volume * Typical Price^2) / Sum(Volume) - VWAP^2
+//! Band = VWAP +/- k * sigma, where sigma^2 = Sum(Volume * (Typical Price - VWAP)^2) / Sum(Volume)
 //!
 //! # Example
 //! ```
@@ -36,6 +36,7 @@
 //! ```
 
 use super::clamp_param;
+use crate::model::math::WeightedPrices;
 use crate::model::{Bar, EventKind, Session, SessionWindow, TimeScaleEvent, Timeframe, TimezoneId};
 use crate::studies::palette;
 use crate::studies::stepper::Stepper;
@@ -212,9 +213,7 @@ pub struct VolumeWeightedAvgPrice {
 struct State {
     period: Option<(i32, u32)>,
     events: usize,
-    volume: f64,
-    tp_volume: f64,
-    tp2_volume: f64,
+    prices: WeightedPrices,
 }
 
 impl VolumeWeightedAvgPrice {
@@ -591,23 +590,15 @@ impl Indicator for VolumeWeightedAvgPrice {
                 if current != state.period || events != state.events {
                     state.events = events;
                     state.period = current;
-                    (state.volume, state.tp_volume, state.tp2_volume) = (0.0, 0.0, 0.0);
+                    state.prices = WeightedPrices::default();
                 }
 
-                let tp = bar.typical_price();
-                state.volume += bar.volume;
-                state.tp_volume += tp * bar.volume;
-                state.tp2_volume += tp * tp * bar.volume;
-
+                state.prices.add(bar.typical_price(), bar.volume);
                 // No volume has traded in the period yet, so it has no average.
-                if state.volume == 0.0 {
+                let (Some(vwap), Some(sigma)) = (state.prices.mean(), state.prices.deviation())
+                else {
                     return IndicatorValue::None;
-                }
-                let vwap = state.tp_volume / state.volume;
-                // Clamped: cancellation can leave a tiny negative variance.
-                let sigma = (state.tp2_volume / state.volume - vwap * vwap)
-                    .max(0.0)
-                    .sqrt();
+                };
                 let band_unit = if self.percentage_bands {
                     vwap.abs() / 100.0
                 } else {
@@ -1006,6 +997,28 @@ mod tests {
                     &[],
                     &[103.0, 103.0, 103.0, 103.0, 103.0],
                     &[103.0, 103.0, 103.0, 103.0, 103.0],
+                ],
+            },
+            Case {
+                // Typical prices 6000 and 6000.0001 at equal volume: the VWAP is 6000.00005 and
+                // the deviation 0.00005, far below the price.
+                name: "bands of a spread far below the price",
+                zone: None,
+                window: None,
+                anchor: VwapAnchor::Session,
+                bands: &[1.0, 2.0, 3.0],
+                bars: &[
+                    ("2026-03-02 10:00", [6000.0, 6000.0, 6000.0, 1000.0]),
+                    (
+                        "2026-03-02 10:01",
+                        [6000.0001, 6000.0001, 6000.0001, 1000.0],
+                    ),
+                ],
+                want: &[
+                    &[6000.0; 7],
+                    &[
+                        6000.00005, 6000.0001, 6000.0, 6000.00015, 5999.99995, 6000.0002, 5999.9999,
+                    ],
                 ],
             },
         ];
