@@ -277,7 +277,8 @@ impl OptionsVolumeProfile {
 
     /// Draw a shared option-chain subscription for `symbol` and the feed's listed expiries.
     /// The chain query must cover those expiries. Expiry inputs default to the first listed
-    /// date on or after the current UTC day; a date equal to today is still eligible.
+    /// date on or after the current UTC day; a date equal to today is still eligible. Through
+    /// date defaults to the last listed date.
     /// Volume and interest need every selected contract's figure; missing values are never zero.
     /// Max pain needs every selected contract's open interest and multiplier. It minimises
     /// their combined intrinsic payout over listed strikes, choosing the lower strike on ties.
@@ -1585,6 +1586,9 @@ impl Indicator for OptionsVolumeProfile {
                 InputValue::Text(self.through_date.to_string()),
                 InputKind::Text,
             )
+            .with_default(InputValue::Text(
+                dates.last().expect("listed expiry").to_string(),
+            ))
             .shown_when("expiry", vec![1 + dates.len()]),
         );
         inputs.push(
@@ -3549,6 +3553,10 @@ mod tests {
         let mut profile = OptionsVolumeProfile::from_chain(chain, "SAMPLE", vec![expiry]).unwrap();
         profile.set_input("expiry", InputValue::Choice(1)).unwrap();
         profile.set_input("measure", InputValue::Choice(1)).unwrap();
+        // Hidden while Expiry names a date; the chain's only expiry is 1 April.
+        profile
+            .set_input("through_date", InputValue::Text("2024-03-29".into()))
+            .unwrap();
         for (theme, width, reset) in [
             (crate::theme::Theme::dark(), 1440.0, false),
             (crate::theme::Theme::light(), 1440.0, true),
@@ -3592,19 +3600,24 @@ mod tests {
             drop(harness);
             let edit = edit.expect("an applied profile edit");
             let original = study.inputs();
-            for (id, label) in [("expiry_label", "Nearest"), ("measure_label", "Volume")] {
+            let date = if reset { "2024-04-01" } else { "2024-03-29" };
+            for (id, default, text) in [
+                ("expiry_label", "Nearest", "Nearest"),
+                ("measure_label", "Volume", "Volume"),
+                ("through_date", "2024-04-01", date),
+            ] {
                 assert_eq!(
                     original
                         .iter()
                         .find(|input| input.id == id)
                         .unwrap()
                         .default,
-                    InputValue::Text(label.into()),
+                    InputValue::Text(default.into()),
                     "default {id}"
                 );
                 assert_eq!(
                     edit.inputs.iter().find(|(saved, _)| saved == id).unwrap().1,
-                    InputValue::Text(label.into()),
+                    InputValue::Text(text.into()),
                     "reset {reset}: {id}"
                 );
             }
@@ -3617,6 +3630,98 @@ mod tests {
                     "reset {reset}: {id}"
                 );
             }
+        }
+    }
+
+    /// Every input declares as its default the value a new profile on the same chain starts with,
+    /// which Reset inputs restores, once each is edited and once a template restores the edits as
+    /// saved. After the reset, Through date sums every listed expiry.
+    #[test]
+    fn edited_inputs_declare_the_values_a_new_profile_starts_with() {
+        use InputValue::{Choice, Color, Length, Number, Text, Toggle};
+        let listed = |study: &dyn Indicator| -> Vec<(String, InputValue, InputValue)> {
+            (study.inputs().into_iter())
+                .map(|input| (input.id, input.value, input.default))
+                .collect()
+        };
+        let dates = [2, 9, 16].map(|day| NaiveDate::from_ymd_opt(2099, 1, day).unwrap());
+        // The measure picked, whether the chain reports volume, and the calls Through date sums
+        // after the reset: volume 20 + 30 + 70, or an open interest of 4 at each expiry.
+        for (measure, volume, calls) in [
+            ("Open interest", true, 120.0),
+            ("Gamma exposure", true, 120.0),
+            ("Gamma exposure", false, 12.0),
+        ] {
+            let feed = ChainFeed::default();
+            let query = OptionChainQuery::new("SAMPLE", dates[0]..=dates[2]);
+            let chain = OptionChain::new(&feed, query, || {}).unwrap();
+            let rows = dates.into_iter().zip([20.0, 30.0, 70.0]);
+            let rows = rows.map(|(expiry, figure)| {
+                let (symbol, time) = (expiry.to_string(), Utc::now());
+                let mut row = OptionQuote::new(symbol, expiry, 100.0, OptionKind::Call, time);
+                row.volume = volume.then_some(figure);
+                row.open_interest = Some(4.0);
+                row.multiplier = Some(100.0);
+                row
+            });
+            let sink = feed.0.lock().unwrap().clone().unwrap();
+            sink.push(rows.collect()).unwrap();
+            // A provider's exposure lists Gamma exposure and, once it is picked, Zero gamma.
+            let kind = OptionExposureKind::Gamma;
+            let query = OptionExposureQuery::new("SAMPLE", dates[0]..=dates[2], kind);
+            let exposure = OptionExposureHandle::new(&feed, query, || {}).unwrap();
+            let mut row = OptionExposureRow::new(dates[0], 100.0);
+            row.net = Some(5.0);
+            let snapshot = OptionExposure::new(kind, Utc::now(), "host units", vec![row]);
+            let sink = feed.1.lock().unwrap().clone().unwrap();
+            sink.push(snapshot).unwrap();
+            let mut factory = crate::studies::IndicatorFactory::new();
+            factory.register("Options Volume Profile", move || {
+                let profile =
+                    OptionsVolumeProfile::from_chain(chain.clone(), "SAMPLE", dates.to_vec());
+                Box::new(profile.unwrap().with_exposure(exposure.clone()).unwrap())
+            });
+            let new = || factory.create("Options Volume Profile").unwrap();
+            let mut study = crate::studies::ConfiguredStudy::new(new());
+            study
+                .set_input("measure_label", Text(measure.into()))
+                .unwrap();
+            // What a new profile starts with, and what it lists once the measure is picked.
+            let start: std::collections::HashMap<_, _> = (listed(&study).into_iter())
+                .chain(listed(&*new()))
+                .map(|(id, value, _)| (id, value))
+                .collect();
+            for input in study.inputs() {
+                let edit = match (input.id.as_str(), &input.kind, input.value) {
+                    ("measure" | "measure_label" | "expiry_label", ..) => continue,
+                    ("through_date", ..) => Text("2099-01-02".into()),
+                    (_, InputKind::Choice(choices), Choice(at)) => Choice((at + 1) % choices.len()),
+                    (_, _, Length(count)) => Length(count + 1),
+                    (_, _, Number(number)) => Number(number - 1.5),
+                    (_, _, Toggle(on)) => Toggle(!on),
+                    (_, _, Color(_)) => Color(Color32::from_rgb(1, 2, 3)),
+                    (id, ..) => panic!("no edit for {id}"),
+                };
+                study.set_input(&input.id, edit).unwrap();
+            }
+            let edited = listed(&study);
+            let saved = crate::studies::StudyTemplate::from_study(&study);
+            let restored = saved.create_with(&factory).unwrap();
+            assert_eq!(listed(&*restored), edited, "{measure}: restored");
+            for (id, value, default) in edited {
+                assert_ne!(value, start[&id], "{measure}: {id} edited");
+                assert_eq!(default, start[&id], "{measure}: {id}");
+            }
+            // Reset inputs leaves the Style tab as it is.
+            let inputs = study.inputs();
+            let reset: Vec<_> = (inputs.iter())
+                .filter(|input| !input.style)
+                .map(|input| (input.id.as_str(), input.default.clone()))
+                .collect();
+            apply_edits(&mut study, &reset);
+            apply_edits(&mut study, &[("layout", Choice(0)), ("expiry", Choice(4))]);
+            let plot = study.volume_profiles(0..1).remove(0);
+            assert_eq!(plot.profile.up(), [calls], "{measure}: reset");
         }
     }
 

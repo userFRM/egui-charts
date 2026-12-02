@@ -60,4 +60,7 @@ or
 [`export_layout_png`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.export_layout_png)
 to draw a supplied layout into the export. Supply host texture pixels through
 [`ImageExportOptions::textures`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.ImageExportOptions.html#structfield.textures)
-when required; custom paint callbacks can be unsupported.
+when required; custom paint callbacks can be unsupported. Pictures of
+image drawings load through the byte and image loaders installed on the context
+passed to the export; a picture that fails to load or is still loading is
+reported as an error.

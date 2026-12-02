@@ -1357,6 +1357,22 @@ impl StudyTemplate {
             }
             _ => changed = false,
         }
+        // Older wedges keep post-discovery lines and unnamed marks, including omitted defaults.
+        if builtin_source
+            && matches!(study, "Rising Wedge" | "Falling Wedge")
+            && declares("draw_pattern")
+            && !has("draw_pattern")
+        {
+            template
+                .inputs
+                .push(("draw_pattern".to_owned(), InputValue::Toggle(false)));
+            if !has("touches") {
+                template
+                    .inputs
+                    .push(("touches".to_owned(), InputValue::Length(3)));
+            }
+            changed = true;
+        }
         // Omitted Fibonacci fields keep the study defaults they were saved with, including
         // the input identities used to place ordinary drawings on their study panes.
         #[cfg(feature = "drawings")]

@@ -8012,6 +8012,256 @@ mod tests {
         }
     }
 
+    /// The demo's settings preview, cancel, apply and undo the fork type and left extension of Auto
+    /// Pitchfork. Studies, template sets and layouts restore both, and those saved without them
+    /// keep an Original fork that does not reach back, whatever a host's defaults are.
+    #[test]
+    fn auto_pitchfork_inputs_preview_apply_and_restore() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::drawings::DrawingToolType as Tool;
+        use egui_charts::studies::{Indicator, IndicatorFactory, InputValue, StudyTemplate};
+        use egui_charts::widget::SavedLayout;
+
+        const NAME: &str = "Auto Pitchfork";
+        fn study(app: &DemoApp) -> (SeriesId, &dyn Indicator) {
+            let mut studies = app.chart.indicators();
+            studies.find(|(_, study)| study.name() == NAME).unwrap()
+        }
+        // The tool, left extension and last pivot of the only drawing. The rest never changes.
+        fn fork(study: &dyn Indicator) -> (Tool, bool, f64) {
+            let [drawing] = study.drawings() else {
+                panic!("{:?}", study.drawings());
+            };
+            let config = drawing.pitchfork.as_ref().unwrap();
+            let levels = config.levels.iter().filter(|level| level.visible);
+            assert_eq!(
+                levels.map(|level| level.value).collect::<Vec<_>>(),
+                [0.0, 0.5, 1.0]
+            );
+            assert!(config.extend_lines);
+            assert_eq!(config.background_opacity, 38);
+            let pivots = &drawing.chart_points;
+            let last = pivots.last().unwrap().price;
+            assert_eq!(
+                pivots
+                    .iter()
+                    .map(|p| (p.bar_idx, p.price))
+                    .collect::<Vec<_>>(),
+                [(3.0, 113.0), (5.0, 100.0), (9.0, last)]
+            );
+            (drawing.tool_type, drawing.extend_left, last)
+        }
+        // The values and defaults of the two inputs.
+        fn inputs(study: &dyn Indicator) -> [(InputValue, InputValue); 2] {
+            ["fork_type", "fork_extend_left"].map(|id| {
+                let mut inputs = study.inputs().into_iter();
+                let input = inputs.find(|input| input.id == id).unwrap();
+                (input.value, input.default)
+            })
+        }
+        let standard = (Tool::Pitchfork, false, 118.0);
+        let inside = (Tool::InsidePitchfork, true, 118.0);
+        let moved = (Tool::InsidePitchfork, true, 122.0);
+        let pairs = |choice, left| {
+            [
+                (InputValue::Choice(choice), InputValue::Choice(0)),
+                (InputValue::Toggle(left), InputValue::Toggle(false)),
+            ]
+        };
+        let (unset, chosen) = (pairs(0, false), pairs(3, true));
+        for theme in [Theme::light(), Theme::dark()] {
+            for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                let mut app = DemoApp::new_at(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    start,
+                    true,
+                );
+                app.live.set_paused(true);
+                app.chart.set_feed_paused(true);
+                settle(&mut app, &ctx);
+                app.theme = theme.clone();
+                app.chart.set_theme(&ctx, &app.theme);
+                let older_bars: Vec<_> = [
+                    100.0, 104.0, 107.0, 112.0, 104.0, 100.0, 106.0, 109.0, 113.0, 117.0,
+                ]
+                .into_iter()
+                .zip(0..)
+                .map(|(low, minute)| {
+                    let time = start + chrono::TimeDelta::minutes(minute);
+                    Bar::new(time, low, low + 1.0, low, low, 1.0)
+                })
+                .collect();
+                let mut bars = older_bars.clone();
+                bars[9].high = 122.0;
+                app.chart.set_data(SeriesId::MAIN, older_bars.clone());
+                app.chart.fit_content();
+
+                let frame = |app: &mut DemoApp, events| {
+                    let output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+                    );
+                    let update = output.platform_output.accesskit_update.as_ref();
+                    let nodes = update.unwrap().nodes.clone();
+                    output.drop_without_applying_deltas();
+                    nodes
+                };
+                let frames = |app: &mut DemoApp| {
+                    for _ in 0..3 {
+                        frame(app, vec![]);
+                    }
+                };
+                let request = |action, target_node| {
+                    vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action,
+                        target_tree: TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    })]
+                };
+                let click = |app: &mut DemoApp, label: &str| {
+                    let nodes = frame(app, vec![]);
+                    let target = control(&nodes, label).0;
+                    frame(app, request(Action::ScrollIntoView, target));
+                    frame(app, vec![]);
+                    let nodes = frame(app, vec![]);
+                    let (target, node) = control(&nodes, label);
+                    let bounds = node.bounds().unwrap();
+                    assert!(
+                        bounds.x0 >= 0.0
+                            && bounds.y0 >= 0.0
+                            && bounds.x1 <= f64::from(size.x)
+                            && bounds.y1 <= f64::from(size.y),
+                        "{label} outside {size:?}: {bounds:?}"
+                    );
+                    frame(app, request(Action::Click, *target));
+                    frames(app);
+                };
+                // Chooses Inside with a left extension, which the chart previews until `close`.
+                let edit = |app: &mut DemoApp, close: &str| {
+                    let id = study(app).0;
+                    app.open_indicator_settings(id);
+                    frames(app);
+                    for label in ["Type", "Inside", "Extend left"] {
+                        click(app, label);
+                    }
+                    assert_eq!(fork(study(app).1), inside, "preview before {close}");
+                    click(app, close);
+                    assert!(!app.indicator_settings.is_open(), "{close}");
+                };
+                // A study, template set and layout as files, `older` ones without the two inputs.
+                let save = |app: &mut DemoApp, older: bool| {
+                    let mut single = StudyTemplate::from_study(study(app).1);
+                    let mut set = app.chart.study_template_set();
+                    let mut layout = app.capture_layout().unwrap();
+                    let charts = layout.charts.iter_mut();
+                    let studies = charts.flat_map(|chart| &mut chart.studies);
+                    for saved in studies
+                        .map(|saved| &mut saved.study)
+                        .chain(&mut set.studies)
+                        .chain([&mut single])
+                    {
+                        saved.inputs.retain(|(id, _)| {
+                            !older || !matches!(id.as_str(), "fork_type" | "fork_extend_left")
+                        });
+                    }
+                    (
+                        serde_json::to_string(&single).unwrap(),
+                        serde_json::to_string(&set).unwrap(),
+                        layout.to_json().unwrap(),
+                    )
+                };
+
+                app.handle_top_toolbar(&ctx, TopToolbarAction::AddIndicator(NAME.into()));
+                let id = study(&app).0;
+                let added = app.chart.indicator_mut(id).unwrap();
+                added
+                    .set_input("swing_size", InputValue::Choice(1))
+                    .unwrap();
+                added.set_input("depth", InputValue::Length(3)).unwrap();
+                frames(&mut app);
+                assert_eq!(fork(study(&app).1), standard);
+                let older = save(&mut app, true);
+                let before = study(&app).1.snapshot_settings();
+                edit(&mut app, "Cancel");
+                assert_eq!(fork(study(&app).1), standard);
+                assert!(study(&app).1.snapshot_settings() == before);
+                edit(&mut app, "Apply");
+                assert_eq!(fork(study(&app).1), inside);
+                for (step, want) in [
+                    (TopToolbarAction::Undo, standard),
+                    (TopToolbarAction::Redo, inside),
+                ] {
+                    app.handle_top_toolbar(&ctx, step);
+                    frames(&mut app);
+                    assert_eq!(fork(study(&app).1), want);
+                }
+                assert_eq!(inputs(study(&app).1), chosen);
+                app.chart.update(SeriesId::MAIN, bars[9].clone());
+                frames(&mut app);
+                assert_eq!(fork(study(&app).1), moved);
+                let newer = save(&mut app, false);
+
+                // Each route restores the older save, then the newer one, so every restore changes
+                // the fork that is shown.
+                for route in ["study", "set", "layout"] {
+                    for ((single, set_file, layout), bars, want, want_inputs) in [
+                        (&older, &older_bars, standard, &unset),
+                        (&newer, &bars, moved, &chosen),
+                    ] {
+                        let saved: StudyTemplate = serde_json::from_str(single).unwrap();
+                        let restored = match route {
+                            "study" => {
+                                let factory = app.indicator_dialog.factory();
+                                let mut restored = saved.create_with(factory).unwrap();
+                                restored.calculate(bars);
+                                restored
+                            }
+                            "set" => {
+                                app.chart.set_data(SeriesId::MAIN, bars.clone());
+                                app.load_study_template(&serde_json::from_str(set_file).unwrap());
+                                frames(&mut app);
+                                study(&app).1.clone_box()
+                            }
+                            _ => {
+                                let layout = SavedLayout::from_json(layout).unwrap();
+                                let name = format!("Fork {}", want.2);
+                                assert!(app.restore_layout(name, layout, Ok(Vec::new())));
+                                settle(&mut app, &ctx);
+                                app.chart.set_data(SeriesId::MAIN, bars.clone());
+                                frames(&mut app);
+                                study(&app).1.clone_box()
+                            }
+                        };
+                        assert_eq!(fork(restored.as_ref()), want, "{route}");
+                        assert_eq!(inputs(restored.as_ref()), *want_inputs, "{route}");
+                        assert_eq!(restored.settings(), saved.settings, "{route}");
+                    }
+                }
+
+                let [older, newer]: [StudyTemplate; 2] =
+                    [older.0, newer.0].map(|single| serde_json::from_str(&single).unwrap());
+                let mut host = IndicatorFactory::new();
+                host.set_defaults(&[newer]).unwrap();
+                let mut new = host.create(NAME).unwrap();
+                new.calculate(&older_bars);
+                assert_eq!(fork(new.as_ref()), inside);
+                let mut restored = older.create_with(&host).unwrap();
+                restored.calculate(&older_bars);
+                assert_eq!(fork(restored.as_ref()), standard);
+                assert_eq!(inputs(restored.as_ref()), unset);
+            }
+        }
+    }
+
     /// Every corporate anchor chosen through the dialog uses the loaded symbol's demo events.
     #[test]
     fn vwap_auto_anchored_starts_at_earnings_in_the_demo() {
@@ -13476,6 +13726,402 @@ mod tests {
                         assert_eq!(point.bar_idx, bar);
                         assert!((point.price - price).abs() < 1e-9);
                     }
+                }
+            }
+        }
+    }
+
+    /// Browser-created wedges paint each styled boundary once, select before discovery and, while
+    /// selected, show handles on their boundaries and none once they are withdrawn.
+    #[test]
+    fn indicator_browser_draws_wedges_from_their_pivots() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, TreeId};
+        use egui_charts::studies::InputValue;
+        use egui_charts::widget::ChartElementId;
+
+        fn plot_control(
+            nodes: &[(NodeId, Node)],
+            plot: &str,
+            accepts: impl Fn(&Node) -> bool,
+        ) -> NodeId {
+            let row = control(nodes, plot).1.bounds().unwrap();
+            let row_y = (row.y0 + row.y1) / 2.0;
+            let distance = |node: &Node| {
+                let bounds = node.bounds().unwrap();
+                ((bounds.y0 + bounds.y1) / 2.0 - row_y).abs()
+            };
+            nodes
+                .iter()
+                .filter(|(_, node)| accepts(node))
+                .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+                .expect("control beside its plot label")
+                .0
+        }
+
+        fn segments(
+            shapes: &[egui::epaint::ClippedShape],
+            color: egui::Color32,
+        ) -> Vec<([egui::Pos2; 2], f32)> {
+            fn collect(
+                shape: &egui::Shape,
+                color: egui::Color32,
+                out: &mut Vec<([egui::Pos2; 2], f32)>,
+            ) {
+                match shape {
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            collect(shape, color, out);
+                        }
+                    }
+                    egui::Shape::LineSegment { points, stroke } if stroke.color == color => {
+                        out.push((*points, stroke.width));
+                    }
+                    egui::Shape::Path(path)
+                        if path.stroke.color == egui::epaint::ColorMode::Solid(color) =>
+                    {
+                        out.extend(
+                            path.points
+                                .windows(2)
+                                .map(|p| ([p[0], p[1]], path.stroke.width)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for shape in shapes {
+                collect(&shape.shape, color, &mut out);
+            }
+            out
+        }
+
+        fn handles(app: &DemoApp, shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Pos2> {
+            let chart = app.chart.get_rendered_price_rect();
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(dot)
+                        if dot.radius == 4.0
+                            && dot.fill == egui::Color32::WHITE
+                            && chart.contains(dot.center) =>
+                    {
+                        Some(dot.center)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        for (name, sign) in [("Rising Wedge", 1.0), ("Falling Wedge", -1.0)] {
+            for light in [false, true] {
+                for inverted in [false, true] {
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+                    let start = "2026-11-18T15:30:00Z".parse().unwrap();
+                    let mut app = DemoApp::new_at(
+                        &eframe::CreationContext::_new_kittest(ctx.clone()),
+                        start,
+                        true,
+                    );
+                    app.live.set_paused(true);
+                    settle(&mut app, &ctx);
+                    app.theme_choice = Some(if light { "light" } else { "dark" }.into());
+                    app.theme = if light { Theme::light() } else { Theme::dark() };
+                    *app.chart = Chart::new(BarData::new());
+                    app.chart.set_theme(&ctx, &app.theme);
+                    app.chart.price_scale_mut().options_mut().invert_scale = inverted;
+                    let path = [12.0, 10.0, 15.0, 20.0, 17.0, 14.0, 19.0, 23.0, 21.0, 20.0];
+                    let mut closes: Vec<_> = (0..=54)
+                        .map(|i| {
+                            let at = (i / 6).min(8);
+                            path[at] + (path[at + 1] - path[at]) * (i - at * 6) as f64 / 6.0
+                        })
+                        .collect();
+                    closes.extend([19.8, 19.6, 19.4, 19.2, 19.0, 17.5]);
+                    let bars: Vec<_> = closes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            let c = c * sign;
+                            Bar::new(
+                                start + chrono::TimeDelta::minutes(i as i64),
+                                c,
+                                c,
+                                c,
+                                c,
+                                1.0,
+                            )
+                        })
+                        .collect();
+                    app.chart.set_data(SeriesId::MAIN, bars.clone());
+                    app.chart.fit_content();
+                    let size = egui::vec2(1440.0, 900.0);
+                    app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+                    for _ in 0..3 {
+                        ui_frame(&ctx, size, vec![], |ui| {
+                            app.ui(ui, &mut eframe::Frame::_new_kittest())
+                        });
+                    }
+                    let texts = ui_frame(&ctx, size, vec![egui::Event::Text(name.into())], |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    let row = texts.iter().find(|(text, _)| text == name).unwrap().1;
+                    ui_click(&ctx, size, row.center(), |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    app.indicator_dialog.close();
+                    let id = app
+                        .chart
+                        .indicators()
+                        .find(|(_, study)| study.name() == name)
+                        .unwrap()
+                        .0;
+                    assert!(
+                        app.chart
+                            .indicator_mut(id)
+                            .unwrap()
+                            .inputs()
+                            .iter()
+                            .any(|i| i.id == "touches" && i.value == InputValue::Length(2))
+                    );
+                    let capture = |app: &mut DemoApp, selected: bool| {
+                        for _ in 0..18 {
+                            ui_frame(&ctx, size, vec![], |ui| {
+                                app.ui(ui, &mut eframe::Frame::_new_kittest())
+                            });
+                        }
+                        if !selected {
+                            app.chart.clear_selection();
+                        }
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    size,
+                                )),
+                                events: vec![egui::Event::PointerGone],
+                                ..Default::default()
+                            },
+                            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+                        );
+                        let shapes = std::mem::take(&mut output.shapes);
+                        output.drop_without_applying_deltas();
+                        shapes
+                    };
+                    let shapes = capture(&mut app, false);
+                    let map = app.chart.get_chart_mapping();
+                    let mark_color = app.chart.indicator_mut(id).unwrap().plot_style(2).color;
+                    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "breakout triangle");
+                    let early = egui::pos2(map.idx_to_x(12), map.price.price_to_y(sign * 19.25));
+                    let color = app
+                        .chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .plot_style(if sign > 0.0 { 0 } else { 1 })
+                        .color;
+                    assert!(
+                        segments(&shapes, color)
+                            .iter()
+                            .any(|(p, _)| p[0].x <= map.idx_to_x(6) + 0.01
+                                && p[1].x >= map.idx_to_x(60) - 0.01),
+                        "{name} spans its pivots"
+                    );
+                    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && (t.pos.x - map.idx_to_x(60)).abs() < 140.0 && (t.pos.y - map.price.price_to_y(sign * 19.0)).abs() < 40.0)), "breakout caption near its mark");
+                    app.chart.clear_selection();
+                    ui_click(&ctx, size, early, |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    assert_eq!(
+                        app.chart.selected_element(),
+                        Some(ChartElementId::Indicator(id))
+                    );
+                    let shapes = capture(&mut app, true);
+                    let map = app.chart.get_chart_mapping();
+                    // The first pivot and the breakout of both boundaries, whose lower end marks
+                    // the breakout too.
+                    let anchors = [(6, 18.5), (60, 25.25), (6, 10.0), (60, 19.0)].map(
+                        |(bar, price): (usize, f64)| {
+                            egui::pos2(map.idx_to_x(bar), map.price.price_to_y(sign * price))
+                        },
+                    );
+                    let dots = handles(&app, &shapes);
+                    let on = |points: &[egui::Pos2], of: &[egui::Pos2]| {
+                        points
+                            .iter()
+                            .all(|point| of.iter().any(|other| point.distance(*other) < 0.5))
+                    };
+                    assert!(
+                        on(&anchors, &dots) && on(&dots, &anchors),
+                        "{name}: handles {dots:?} on {anchors:?}"
+                    );
+                    app.chart.clear_selection();
+
+                    app.open_indicator_settings(id);
+                    for _ in 0..3 {
+                        draw(&ctx, &mut app, vec![]);
+                    }
+                    let act = |app: &mut DemoApp, target_node, action, data| {
+                        draw(
+                            &ctx,
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action,
+                                target_tree: TreeId::ROOT,
+                                target_node,
+                                data,
+                            })],
+                        );
+                    };
+                    let click = |app: &mut DemoApp, label: &str| {
+                        let nodes = draw(&ctx, app, vec![]);
+                        act(app, control(&nodes, label).0, Action::Click, None);
+                    };
+                    click(&mut app, "Style");
+                    let colors = [
+                        egui::Color32::from_rgba_unmultiplied(255, 0, 255, 128),
+                        egui::Color32::from_rgb(0, 255, 255),
+                    ];
+                    for (plot, color) in colors.iter().enumerate() {
+                        let plot_name = ["Upper Line", "Lower Line"][plot];
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let target =
+                            plot_control(&nodes, plot_name, |node| node.role() == Role::ColorWell);
+                        act(&mut app, target, Action::Click, None);
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let mut channels: Vec<_> = nodes
+                            .iter()
+                            .filter(|(_, n)| {
+                                n.role() == Role::SpinButton && n.label() != Some("Line width")
+                            })
+                            .collect();
+                        assert_eq!(channels.len(), 4, "RGBA controls");
+                        channels.sort_by(|a, b| {
+                            a.1.bounds()
+                                .unwrap()
+                                .x0
+                                .total_cmp(&b.1.bounds().unwrap().x0)
+                        });
+                        for ((node, _), value) in
+                            channels.into_iter().zip(color.to_srgba_unmultiplied())
+                        {
+                            act(
+                                &mut app,
+                                *node,
+                                Action::SetValue,
+                                Some(ActionData::NumericValue(f64::from(value))),
+                            );
+                        }
+                        // Clicking the same colour well closes its popup without cancelling the edit.
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let well =
+                            plot_control(&nodes, plot_name, |node| node.role() == Role::ColorWell);
+                        act(&mut app, well, Action::Click, None);
+                        let nodes = draw(&ctx, &mut app, vec![]);
+                        let width = plot_control(&nodes, plot_name, |node| {
+                            node.label() == Some("Line width")
+                        });
+                        act(
+                            &mut app,
+                            width,
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(if plot == 0 { 3.0 } else { 5.0 })),
+                        );
+                    }
+                    let nodes = draw(&ctx, &mut app, vec![]);
+                    let pattern = plot_control(&nodes, "Upper Line", |node| {
+                        node.label() == Some("Line pattern")
+                    });
+                    act(&mut app, pattern, Action::Click, None);
+                    click(&mut app, "Dashed");
+                    click(&mut app, "Apply");
+                    assert!(!app.indicator_settings.is_open());
+                    let shapes = capture(&mut app, false);
+                    for (plot, color) in colors.iter().enumerate() {
+                        let settings = app.chart.indicator_mut(id).unwrap().settings();
+                        assert_eq!(settings.plots[plot].color, *color);
+                        let lines = segments(&shapes, *color);
+                        assert!(
+                            !lines.is_empty(),
+                            "{name}, light={light}, inverted={inverted}, plot={plot}"
+                        );
+                        assert!(
+                            lines
+                                .iter()
+                                .all(|(_, w)| *w == if plot == 0 { 3.0 } else { 5.0 })
+                        );
+                        // A solid lower boundary is one stroke; a dashed upper has disjoint segments.
+                        if plot == 1 {
+                            assert_eq!(lines.len(), 1, "no numerical overpaint");
+                        } else {
+                            assert!(lines.len() > 2);
+                            assert!(lines.windows(2).all(|p| p[0].0[1].x < p[1].0[0].x));
+                        }
+                    }
+                    app.open_indicator_settings(id);
+                    for _ in 0..3 {
+                        draw(&ctx, &mut app, vec![]);
+                    }
+                    click(&mut app, "Style");
+                    click(&mut app, "Upper Line");
+                    click(&mut app, "Apply");
+                    let shapes = capture(&mut app, false);
+                    assert!(segments(&shapes, colors[0]).is_empty());
+                    assert_eq!(segments(&shapes, colors[1]).len(), 1);
+                    app.open_indicator_settings(id);
+                    for _ in 0..3 {
+                        draw(&ctx, &mut app, vec![]);
+                    }
+                    click(&mut app, "Style");
+                    click(&mut app, "Confirmed Breakout");
+                    click(&mut app, "Apply");
+                    let shapes = capture(&mut app, false);
+                    let map = app.chart.get_chart_mapping();
+                    assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "hidden breakout triangle");
+                    assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && (t.pos.x-map.idx_to_x(60)).abs()<140.0 && (t.pos.y-map.price.price_to_y(sign*19.0)).abs()<40.0)));
+                    assert_eq!(segments(&shapes, colors[1]).len(), 1);
+                    let lower = sign * if sign > 0.0 { 11.0 } else { 19.25 };
+                    let drawn = egui::pos2(map.idx_to_x(12), map.price.price_to_y(lower));
+                    ui_click(&ctx, size, drawn, |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    let mut invalidated = bars;
+                    for (bar, close) in invalidated
+                        .iter_mut()
+                        .enumerate()
+                        .skip(49)
+                        .map(|(i, b)| (b, sign * (30.0 + i as f64)))
+                    {
+                        bar.open = close;
+                        bar.high = close;
+                        bar.low = close;
+                        bar.close = close;
+                    }
+                    app.chart.set_data(SeriesId::MAIN, invalidated);
+                    let shapes = capture(&mut app, true);
+                    assert_eq!(
+                        app.chart.selected_element(),
+                        Some(ChartElementId::Indicator(id))
+                    );
+                    let dots = handles(&app, &shapes);
+                    assert!(dots.is_empty(), "{name}: handles once withdrawn {dots:?}");
+                    let shapes = capture(&mut app, false);
+                    assert!(app.chart.indicator_mut(id).unwrap().drawings().is_empty());
+                    assert!(
+                        segments(&shapes, colors[1]).is_empty(),
+                        "old numerical tail stays undrawn"
+                    );
+                    let map = app.chart.get_chart_mapping();
+                    let old = egui::pos2(
+                        map.idx_to_x(47),
+                        map.price.price_to_y(sign * (10.0 + (47.0 - 6.0) / 6.0)),
+                    );
+                    ui_click(&ctx, size, old, |ui| {
+                        app.ui(ui, &mut eframe::Frame::_new_kittest())
+                    });
+                    assert_ne!(
+                        app.chart.selected_element(),
+                        Some(ChartElementId::Indicator(id))
+                    );
                 }
             }
         }
