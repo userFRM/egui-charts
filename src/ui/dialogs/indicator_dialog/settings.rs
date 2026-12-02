@@ -56,6 +56,9 @@ pub struct IndicatorSettingsDialog {
     withdrawn: Vec<StudyInput>,
     /// Ids of the inputs the study has listed right after a preview, before it ran again.
     listed: std::collections::BTreeSet<String>,
+    /// For each preview that offered inputs the study had not listed, the staged inputs and
+    /// then those inputs with the values they held. The opening settings do not hold them.
+    offered: Vec<Vec<(String, InputValue)>>,
     /// The edited study's name, for the title.
     study: String,
     line_names: Vec<String>,
@@ -235,6 +238,7 @@ impl IndicatorSettingsDialog {
         self.inputs = study.inputs();
         self.withdrawn.clear();
         self.listed.clear();
+        self.offered.clear();
         self.study = study.name().to_owned();
         self.read_plots(study);
         self.gradient_names = study.gradients().iter().map(|fill| fill.name).collect();
@@ -284,6 +288,7 @@ impl IndicatorSettingsDialog {
             let gone =
                 |input: &mut StudyInput| self.listed.contains(&input.id) && !lists(&input.id);
             self.withdrawn.extend(self.inputs.extract_if(.., gone));
+            let mut offered = staged.to_vec();
             let mut at = 0;
             for input in &listed {
                 let same = |row: &StudyInput| row.id == input.id;
@@ -296,11 +301,15 @@ impl IndicatorSettingsDialog {
                     // withdraws it. Offset is 0 by then, which always applies.
                     && !CHART_INPUT_IDS[1..].contains(&input.id.as_str())
                 {
+                    offered.push((input.id.clone(), input.value.clone()));
                     self.inputs.insert(at, input.clone());
                 } else {
                     continue;
                 }
                 at += 1;
+            }
+            if offered.len() > staged.len() {
+                self.offered.push(offered);
             }
         }
         self.listed.extend(listed.into_iter().map(|input| input.id));
@@ -387,7 +396,8 @@ impl IndicatorSettingsDialog {
     /// Preview staged values on the chart without recording history. Closing or cancelling
     /// restores the opening settings on the current bars. Apply restores them too, then returns
     /// the final edit for the host to commit in one [`Chart::user_action`](crate::widget::Chart::user_action).
-    /// Inputs that add or remove other inputs, such as a band count, update the rows at once.
+    /// Inputs that add or remove other inputs, such as a band count, update the rows at once, and
+    /// the restore sets the inputs only the preview listed back to the values they held.
     /// Call this every frame from opening until the dialog closes, using the same chart.
     pub fn show_preview_for_chart(
         &mut self,
@@ -405,6 +415,12 @@ impl IndicatorSettingsDialog {
             {
                 // The host can revoke editing while a preview is open.
                 let enabled = study.user_edit_enabled();
+                // Inputs listed only in the preview are set back while the edits that offered
+                // them list them, last first.
+                for inputs in self.offered.drain(..).rev() {
+                    let settings = study.settings();
+                    preview(study, &StudyEdit::new(id, inputs, settings)).ok();
+                }
                 study.restore_settings(&original).ok()?;
                 if let Some(interval) = self.current_interval {
                     study.set_timeframe(interval);
@@ -424,9 +440,16 @@ impl IndicatorSettingsDialog {
             .iter()
             .map(|input| (input.id.clone(), input.value.clone()))
             .collect();
+        // The study holds the last preview. An input the edit unlists keeps what it held there.
+        let mut changed = pending.clone();
+        if let Some(before) = &self.previewed {
+            changed
+                .inputs
+                .retain(|input| !before.inputs.contains(input));
+        }
         if self.previewed.as_ref() != Some(&pending)
             && let Some(study) = chart.preview_indicator_mut(id)
-            && preview(study, &pending).is_ok()
+            && preview(study, &changed).is_ok()
         {
             // Inputs can change the number of plots and the declared guide values.
             pending.settings = study.settings();
@@ -1120,11 +1143,17 @@ mod tests {
     /// refuses those it does not list. A row being edited stays, as do inputs listed only once
     /// the study has run, and those listed only until then are not offered. Apply keeps the edit
     /// of a chart input withdrawn since, and the inputs an edit adds before the input that adds
-    /// them.
+    /// them. Cancel restores what the study holds for an input it listed only in the preview.
     #[test]
     fn previews_change_only_the_inputs_an_edit_adds_or_removes() {
-        use crate::studies::{IndicatorFactory, IndicatorValues, StochasticMomentumIndex};
-        use InputValue::{Choice, Integer, Length, Text};
+        use crate::data::{
+            Datafeed, HistoryPage, HistoryRequest, OptionChain, OptionChainQuery, OptionChainSink,
+            OptionKind, OptionQuote,
+        };
+        use crate::studies::{
+            IndicatorFactory, IndicatorValues, OptionsVolumeProfile, StochasticMomentumIndex,
+        };
+        use InputValue::{Choice, Integer, Length, Text, Toggle};
 
         /// A host's study with a slot per count, listed after or before the count, and an input
         /// to set up or, once it has run, for what it found.
@@ -1273,6 +1302,67 @@ mod tests {
         let edit = edit.unwrap();
         let study = chart.indicator_mut(id).unwrap();
         study.apply_settings(&edit.inputs, edit.settings).unwrap();
+
+        // An options profile keeps Max pain while Gamma exposure does not list it.
+        #[derive(Default)]
+        struct Feed(std::sync::Mutex<Option<OptionChainSink>>);
+        impl Datafeed for Feed {
+            fn history(&self, _: HistoryRequest, reply: crate::data::Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::default()));
+            }
+            fn option_chain(&self, _: OptionChainQuery, sink: OptionChainSink) {
+                *self.0.lock().unwrap() = Some(sink);
+            }
+        }
+        let feed = Feed::default();
+        let expiry = chrono::Utc::now().date_naive().succ_opt().unwrap();
+        let query = OptionChainQuery::new("SAMPLE", expiry..=expiry);
+        let chain = OptionChain::new(&feed, query, || {}).unwrap();
+        let rows = [OptionKind::Call, OptionKind::Put].map(|kind| {
+            let time = chrono::Utc::now();
+            let mut row = OptionQuote::new(format!("{kind:?}"), expiry, 100.0, kind, time);
+            row.volume = Some(10.0);
+            row.open_interest = Some(4.0);
+            row.gamma = Some(0.05);
+            row.multiplier = Some(100.0);
+            row.underlying_price = Some(100.0);
+            row
+        });
+        let sink = feed.0.lock().unwrap().take().unwrap();
+        sink.push(rows.into()).unwrap();
+        let profile = OptionsVolumeProfile::from_chain(chain, "SAMPLE", vec![expiry]).unwrap();
+        let mut study = ConfiguredStudy::new(Box::new(profile));
+        study.set_input("measure", Choice(2)).unwrap();
+        let id = chart.add_indicator(Box::new(study));
+        let opened = chart.indicator_mut(id).unwrap().snapshot_settings();
+        let volume = [
+            ("measure", Choice(0)),
+            ("measure_label", Text("Volume".into())),
+        ];
+        let gamma = [
+            ("measure", Choice(2)),
+            ("measure_label", Text("Gamma exposure".into())),
+        ];
+        let mut cancelled = Vec::new();
+        for withdraw in [false, true] {
+            assert!(dialog.open_for_chart(&chart, id));
+            show_preview(&mut dialog, &mut chart, &volume, None);
+            show_preview(&mut dialog, &mut chart, &[("max_pain", Toggle(true))], None);
+            if withdraw {
+                show_preview(&mut dialog, &mut chart, &gamma, None);
+            }
+            show_preview(&mut dialog, &mut chart, &[], Some("Cancel"));
+            let study = chart.indicator_mut(id).unwrap();
+            let restored = study.snapshot_settings() == opened;
+            study.set_input("measure", Choice(0)).unwrap();
+            let mut inputs = study.inputs().into_iter();
+            let max_pain = inputs
+                .find(|input| input.id == "max_pain")
+                .map(|input| input.value);
+            cancelled.push((restored, max_pain));
+            study.restore_settings(&opened).unwrap();
+        }
+        assert_eq!(cancelled, vec![(true, Some(Toggle(false))); 2]);
     }
 
     /// A source edit must change the basis without flattening Keltner's range bars. All three
