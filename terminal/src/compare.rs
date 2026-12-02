@@ -7,7 +7,7 @@ use egui_charts::localization as l10n;
 use egui_charts::model::{ChartType, SeriesScale, SymbolType};
 use egui_charts::scales::PriceScaleMode;
 use egui_charts::services::{StoreKind, SymbolExpression, UserSettings};
-use egui_charts::studies::StudyTemplateSet;
+use egui_charts::studies::{StudyScale, StudyTemplateSet};
 use egui_charts::ui::Control;
 use egui_charts::ui::dialogs::templates::TemplateDialog;
 use egui_charts::ui::floating_replay_control::ReplayControlAction;
@@ -201,10 +201,13 @@ impl Terminal {
         let color = colors[count % colors.len()];
         let chart = self.chart_mut();
         let scale = match placement {
-            // The lowest additional scale id no series uses yet.
+            // The lowest additional scale id no series or study uses yet.
             ComparePlacement::NewPriceScale => (1..).map(SeriesScale::Separate).find(|scale| {
                 chart.series_scale(SeriesId::MAIN) != Some(*scale)
                     && !chart.series().any(|(_, series)| series.scale == *scale)
+                    && !chart
+                        .indicators()
+                        .any(|(_, study)| study.scale() == StudyScale::Shared(*scale))
             }),
             ComparePlacement::NewPane => Some(SeriesScale::Right),
             _ => None,
@@ -426,6 +429,41 @@ mod tests {
                 "{placement:?}"
             );
         }
+    }
+
+    #[test]
+    fn new_comparison_price_scale_keeps_the_study_axis_separate() {
+        let mut terminal = terminal();
+        settle(&mut terminal);
+        let study = terminal.chart_mut().add_indicator(Box::new(EMA::new(5)));
+        let study_scale = StudyScale::Shared(SeriesScale::Separate(1));
+        assert!(terminal.chart_mut().set_indicator_scale(study, study_scale));
+        settle(&mut terminal);
+
+        assert!(
+            terminal
+                .run(Action::Compare(CompareAction::AddSymbol(
+                    "EURUSD".into(),
+                    ComparePlacement::NewPriceScale,
+                )))
+                .is_none()
+        );
+        settle(&mut terminal);
+
+        let [(comparison, _)] = <[_; 1]>::try_from(compared(&terminal)).expect("one comparison");
+        let chart = terminal.chart();
+        assert!(!chart.bars(comparison).is_empty());
+        assert_eq!(
+            chart.series_scale(comparison),
+            Some(SeriesScale::Separate(2))
+        );
+        assert_eq!(
+            chart
+                .indicators()
+                .find(|(id, _)| *id == study)
+                .map(|(_, study)| study.scale()),
+            Some(study_scale)
+        );
     }
 
     #[test]
