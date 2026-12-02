@@ -10,8 +10,8 @@ use egui::{RichText, Sense, Ui, vec2};
 
 use super::ROW_HEIGHT;
 use super::controls::{self, cell, choices, chosen, row};
+use super::format_price;
 use super::symbol_details::zone_label;
-use super::{format_price, price_decimals};
 use crate::data::inbox::Inbox;
 use crate::data::{Datafeed, FeedError, HotlistEntry, HotlistQuery};
 use crate::icons::icons;
@@ -409,12 +409,9 @@ impl HotlistsPanel {
             .entries
             .iter()
             .map(|entry| {
-                let decimals = entry
-                    .price_decimals
-                    .unwrap_or_else(|| price_decimals(entry.last));
                 let mut texts = vec![
                     entry.symbol.clone(),
-                    format_price(entry.last, Some(decimals)),
+                    format_price(entry.last, entry.price_decimals),
                     format!("{}%", grouped(entry.change_percent, 2, true)),
                 ];
                 if heading.is_some() {

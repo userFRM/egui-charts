@@ -10,7 +10,7 @@ use crate::icons::icons;
 use crate::theme::ThemeExt;
 use crate::ui_kit::IconButton;
 
-use super::super::format_price;
+use super::super::format_fixed_price;
 use super::types::{DataWindowInfo, DataWindowSeries};
 use crate::ui_kit::ext::UiExt;
 
@@ -259,10 +259,9 @@ pub fn show_data_window(ui: &mut Ui, data: &DataWindowInfo, expanded: bool) -> b
 /// Render the OHLCV grid
 fn show_ohlcv_grid(ui: &mut Ui, data: &DataWindowInfo) {
     // Without an instrument, prices take the status line's decimals for the close.
-    let decimals = Some(
-        data.price_decimals
-            .unwrap_or_else(|| crate::scales::price_decimals(data.close) as u8),
-    );
+    let decimals = data
+        .price_decimals
+        .unwrap_or_else(|| crate::scales::price_decimals(data.close) as u8);
     let change_color = if data.is_bullish() {
         ui.active_theme().chart.candle_up
     } else {
@@ -278,7 +277,7 @@ fn show_ohlcv_grid(ui: &mut Ui, data: &DataWindowInfo) {
             ui.label(l10n::text(
                 ui.ctx(),
                 data.formatted_prices.as_ref().map_or_else(
-                    || format_price(data.open, decimals),
+                    || format_fixed_price(data.open, decimals),
                     |values| values[0].clone(),
                 ),
             ));
@@ -287,7 +286,7 @@ fn show_ohlcv_grid(ui: &mut Ui, data: &DataWindowInfo) {
             ui.label(l10n::text(
                 ui.ctx(),
                 data.formatted_prices.as_ref().map_or_else(
-                    || format_price(data.high, decimals),
+                    || format_fixed_price(data.high, decimals),
                     |values| values[1].clone(),
                 ),
             ));
@@ -297,7 +296,7 @@ fn show_ohlcv_grid(ui: &mut Ui, data: &DataWindowInfo) {
             ui.label(l10n::text(
                 ui.ctx(),
                 data.formatted_prices.as_ref().map_or_else(
-                    || format_price(data.low, decimals),
+                    || format_fixed_price(data.low, decimals),
                     |values| values[2].clone(),
                 ),
             ));
@@ -307,7 +306,7 @@ fn show_ohlcv_grid(ui: &mut Ui, data: &DataWindowInfo) {
                 RichText::new(l10n::text(
                     ui.ctx(),
                     data.formatted_prices.as_ref().map_or_else(
-                        || format_price(data.close, decimals),
+                        || format_fixed_price(data.close, decimals),
                         |values| values[3].clone(),
                     ),
                 ))
