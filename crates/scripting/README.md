@@ -208,9 +208,11 @@ let source = r#"
     let lower = study("BB", std_dev = 2.5, output = "BB Lower");
     let smooth = study("RSI", source = study("EMA", period = 10));
     let breadth = study("Advance/Decline Ratio", timeframe = "1D");
+    let daily = study("RSI", calculation_timeframe = "1D");
     plot("Below the band", if close < lower { strength } else { na });
     plot("Rising", if smooth > smooth[1] { smooth } else { na });
     plot("Breadth", breadth);
+    plot("Daily strength", daily);
 "#;
 Script::compile("Band strength", source, &IndicatorFactory::new())?;
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -254,9 +256,15 @@ sees: the chart's symbol, instrument, sessions, interval and events. One compute
 such as Advance/Decline Line, Advance/Decline Ratio, Cumulative Volume Index and Performance,
 requests them from the chart through the script's study once a run has called it, and computes on
 them as the chart's own study does, also as they update; until the chart supplies them it computes
-as the chart's study does without them. A script whose `source` input reads another study's output
-reads no other histories, and a strategy script cannot call such a study. Inputs such as Wait for
-interval close are the called study's own:
+as the chart's study does without them. So does a call that gives `calculation_symbol` or
+`calculation_timeframe`, the Symbol and Interval of the settings dialog, `""` for the chart's: the
+study is computed on the bars of that symbol and interval, and each chart bar reads it as the
+chart shows the same study, the value on the latest bar closed when the chart bar closes; the latest
+chart bar, which is still forming, reads the newest value, but of a longer interval the latest
+closed by its open, unless Wait for interval close is off. Its values are missing until the chart
+supplies those bars, and its input `source` takes a price. A script whose `source` input reads
+another study's output reads no other histories, and a strategy script cannot call such a study.
+Inputs such as Wait for interval close are the called study's own:
 `study("Advance/Decline Ratio", timeframe = "1D", wait_for_close = false)`.
 
 A few studies change the values of earlier bars once later ones arrive, as a zigzag does when it
