@@ -52,7 +52,7 @@ impl TradeSizeFilter {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct TimeAndSalesConfig {
-    /// Decimals of prices, as `Instrument::price_decimals`. `None` chooses them from each price.
+    /// Minimum price decimals. A fill can add decimals up to eight; `None` uses the price's magnitude.
     pub price_decimals: Option<u8>,
     /// Decimals of sizes, as `Instrument::volume_decimals`.
     pub size_decimals: Option<u8>,
@@ -706,7 +706,7 @@ mod tests {
                 });
                 let mut trade = Tick::new(
                     "2024-03-15T23:59:59.123456789Z".parse().unwrap(),
-                    6100.25,
+                    6100.125,
                     20.0,
                     Some(OrderSide::Buy),
                 );
@@ -718,12 +718,12 @@ mod tests {
                     .with_context_setup(crate::icons::install_loader)
                     .build_ui_state(|ui, panel: &mut TimeAndSalesPanel| panel.show(ui), panel);
                 h.run();
-                h.hover_at(h.get_by_label("6100.25").rect().center());
+                h.hover_at(h.get_by_label("6100.125").rect().center());
                 h.run_steps(90);
                 h.get_by_label(local);
                 if id.is_some() {
                     h.get_by_label("Order 7: 20 in 1 fills");
-                    h.get_by_label("Order 9: 20 at 6100.25");
+                    h.get_by_label("Order 9: 20 at 6100.125");
                 } else {
                     assert!(h.query_by_label("20 in 1 fills").is_none());
                 }
