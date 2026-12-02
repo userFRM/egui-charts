@@ -895,13 +895,15 @@ impl<P: Program> RunState<P> {
             self.run.decided.truncate(from);
             self.run.decided.resize(len, readings);
         }
-        // A bar reads the other histories differently while it is the last, so another number of
-        // bars changes the one that was or becomes the last.
-        let from = if columns.histories.is_empty() || len == self.done {
-            from
-        } else {
-            from.min(self.done.min(len).saturating_sub(1))
-        };
+        // A bar reads the other histories, its own or those of the studies it calls, differently
+        // while it is the last, so another number of bars changes the one that was or becomes the
+        // last.
+        let from =
+            if (columns.histories.is_empty() && self.run.native.is_empty()) || len == self.done {
+                from
+            } else {
+                from.min(self.done.min(len).saturating_sub(1))
+            };
         let start = if reset
             || fed_changed
             || chart_changed
