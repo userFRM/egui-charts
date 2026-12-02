@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Action, Market, OrderPreset, OrderTicket, Tab, confirmation, levels_accepted, order_quantity,
-    summary,
+    Action, Kind, Market, OrderPreset, OrderTicket, Tab, confirmation, levels_accepted,
+    order_quantity, summary,
 };
 use crate::icons::{Icon, icons};
 use crate::localization as l10n;
@@ -56,6 +56,15 @@ impl OrderTicket {
         }
         if !market.rules.time_in_force.contains(&self.time_in_force) {
             self.time_in_force = market.rules.time_in_force[0];
+        }
+        // The type tabs offer only the types the account accepts. Until the account reports
+        // them, none is accepted and the requested type stays.
+        if !self.kind.accepted(&market.capabilities)
+            && let Some((kind, _)) = Kind::ALL
+                .into_iter()
+                .find(|(kind, _)| kind.accepted(&market.capabilities))
+        {
+            self.select_kind(kind, market);
         }
         if self
             .preset_notice
@@ -1114,6 +1123,73 @@ mod tests {
                 harness.get_by_role_and_label(egui::Role::Switch, "Activation price");
                 harness.get_by_label("Buy 1 ES TRAIL 10 ticks");
             }
+        }
+    }
+
+    /// Guards the type a ticket opens on: Buy asks for a market order, and on an account
+    /// without market orders the ticket selects the first type it accepts, keeping the side,
+    /// quantity and price, as it does when the account withdraws the selected type. Before
+    /// the account reports what it accepts, the requested type stays. A regression opens the
+    /// ticket with no type tab selected and a Buy button that cannot send.
+    #[test]
+    fn the_ticket_selects_a_type_the_account_accepts() {
+        let rules = TradingRules::new("ES");
+        let mut ticket = OrderTicket::default();
+        ticket.open(&OrderRequest::new(
+            "ES",
+            OrderSide::Buy,
+            1.0,
+            OrderType::Market,
+        ));
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(vec2(340.0, 1200.0))
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, (ticket, capabilities): &mut (OrderTicket, Capabilities)| {
+                    let mut market = super::super::tests::market(&rules);
+                    market.capabilities = *capabilities;
+                    ticket.show(
+                        ui,
+                        &market,
+                        &mut BTreeMap::new(),
+                        &mut false,
+                        &mut false,
+                        &mut false,
+                    );
+                },
+                (ticket, Capabilities::default()),
+            );
+        harness.run();
+        assert_eq!(harness.state().0.kind, Kind::Market);
+        let limit_and_stop = Capabilities {
+            limit: true,
+            stop: true,
+            brackets: true,
+            ..Capabilities::default()
+        };
+        for (capabilities, tab, order) in [
+            (limit_and_stop, "Limit", "Buy 1 ES @ 100.00 LIMIT"),
+            (
+                Capabilities {
+                    limit: false,
+                    ..limit_and_stop
+                },
+                "Stop",
+                "Buy 1 ES @ 100.00 STOP",
+            ),
+        ] {
+            harness.state_mut().1 = capabilities;
+            harness.run();
+            assert_eq!(
+                harness.get_by_label(tab).accesskit_node().toggled(),
+                Some(egui::accesskit::Toggled::True),
+                "{tab}"
+            );
+            assert!(
+                !harness.get_by_label(order).accesskit_node().is_disabled(),
+                "{order}"
+            );
         }
     }
 
