@@ -232,6 +232,7 @@ on every host.
 | choice | string, the label chosen |
 | text, symbol | string |
 | interval | string, as for `bars` |
+| interval a study picks, such as Lower interval | string, as for interval, or `""` for the one the study picks |
 | source | price series, or a price of a `bars` history |
 
 A series given to an input of another kind stands for its value on the current bar. The input
@@ -239,7 +240,7 @@ A series given to an input of another kind stands for its value on the current b
 column it reads, and a price of a `bars` history, such as `day.close`: the study is then computed
 over the bars of that history, and on each chart bar the call reads its value on the bar of the
 history that `day.close` reads there. It takes no declared series, which the script computes bar
-by bar: the helpers read those. Colours, times of day, time zones and the intervals a study picks itself take no value.
+by bar: the helpers read those. Colours, times of day and time zones take no value.
 
 `output` is the title of a line as the chart shows it, such as `"BB Lower(20, 2.5)"`, or that title
 without its last part in parentheses, `"BB Lower"`, where no other line has the same. Where several
@@ -250,8 +251,8 @@ A study is computed once for each call in the source and each set of inputs give
 and over every bar, so `study(...)[1]` is the study's value on the bar before, whether the call ran
 on that bar or not. A script computes at most 64, so an input that changes on every bar fails on the
 65th bar. Some studies cannot be called: those that calculate on their own, such as another script,
-those without a line and those that need order flow. A called study sees what the chart's own study
-sees: the chart's symbol, instrument, sessions, interval and events. One computed over the bars of a
+those without a line and those that need order flow other than the volume studies below. A called
+study sees what the chart's own study sees: the chart's symbol, instrument, sessions, interval and events. One computed over the bars of a
 `bars` history sees none of these, since they are the chart's. A study that reads other histories,
 such as Advance/Decline Line, Advance/Decline Ratio, Cumulative Volume Index and Performance,
 requests them from the chart through the script's study once a run has called it, and computes on
@@ -266,6 +267,28 @@ supplies those bars, and its input `source` takes a price. A script whose `sourc
 another study's output reads no other histories, and a strategy script cannot call such a study.
 Inputs such as Wait for interval close are the called study's own:
 `study("Advance/Decline Ratio", timeframe = "1D", wait_for_close = false)`.
+
+Volume Delta, Cumulative Volume Delta and Up/Down Volume read lower-interval candles of the chart's
+symbol. With `aggregation = "Ticks"`, the first two read the chart's executions. The script's study
+requests the candles and connects the executions once its calculation makes the call; its values
+are `na` until the chart supplies them. Each call then gives the same values as the study on the
+chart. Once executions are connected, the settings no longer offer another interval or symbol for
+the script. `lower_interval = ""` uses the interval the study picks; setting an interval enables
+Use custom timeframe, whose `custom_interval` input can turn it off while keeping that choice.
+
+```rust
+use egui_charts::studies::IndicatorFactory;
+use egui_charts_scripting::Script;
+
+let source = r#"
+    let delta = study("Cumulative Volume Delta", lower_interval = "5min");
+    let flow = study("Volume Delta", aggregation = "Ticks");
+    plot("Delta", delta);
+    plot("Executions", flow);
+"#;
+Script::compile("Delta", source, &IndicatorFactory::new())?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
 
 A few studies change the values of earlier bars once later ones arrive, as a zigzag does when it
 moves its last point. A script that calls one reads on every bar the values of the latest
@@ -320,6 +343,8 @@ A study of a script with `bars` reads prices alone in its input `source`, since 
 study either histories or another study's output. `Script::check` calculates without other
 histories. Histories the studies it calls request are requested the same way and count against the
 memory limit with the declared ones.
+The lower-interval candles of the volume study calls are requested without a `bars` declaration;
+Wait for interval close does not change how those candles are read.
 
 ## Strategies
 

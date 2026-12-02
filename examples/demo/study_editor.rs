@@ -1012,6 +1012,26 @@ mod tests {
         assert_eq!(restored_study(&restored), [saved_version]);
         // A layout saved before those edits opens too.
         assert!(restored.restore_layout("Before the edits".into(), layout, Ok(Vec::new())));
+
+        // A template saved on 9e84e7444 keeps the Offset of a script that discovers histories.
+        let (source, saved) = (
+            r#"plot("Delta", study("Volume Delta"));"#,
+            r#"{"name":"Older delta","inputs":[["plot_offset",{"Integer":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        );
+        let mut factory = IndicatorFactory::new();
+        let script =
+            egui_charts_scripting::Script::compile("Older delta", source, &factory).unwrap();
+        factory.register("Older delta", move || Box::new(script.study()));
+        let older: egui_charts::studies::StudyTemplate = serde_json::from_str(saved).unwrap();
+        let restored = older.create_with(&factory).unwrap();
+        assert_eq!(restored.plot_offset(0), 3);
+        let roundtrip = egui_charts::studies::StudyTemplate::from_study(restored.as_ref());
+        assert_eq!(roundtrip.inputs, older.inputs);
+        assert_eq!(roundtrip.settings, older.settings);
+        assert_eq!(
+            (roundtrip.visible, roundtrip.scale),
+            (older.visible, older.scale)
+        );
     }
 
     #[test]
@@ -1485,6 +1505,8 @@ mod tests {
 
     #[test]
     fn editor_runs_study_calls_histories_and_the_profiler_on_the_active_chart() {
+        use egui_charts::model::Timeframe;
+
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
         // The chart's feed serves the daily history the script reads.
@@ -1512,6 +1534,27 @@ mod tests {
         calculated(&mut app, &ctx);
         let native = values(&app.chart, performance);
         assert_eq!(values(&app.chart, study_id(&app.chart, "Week")), native);
+        assert!(native.last().copied().flatten().is_some(), "{native:?}");
+
+        // Lower-interval candles reach a study applied through the editor on its feed-backed chart.
+        let delta = "plot(\"Delta\", study(\"Volume Delta\", lower_interval = \"1min\"));";
+        app.sample_study.editor.open_document("Delta", delta);
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let mut delta = IndicatorFactory::new().create("Volume Delta").unwrap();
+        delta
+            .set_input(
+                "lower_interval",
+                InputValue::Timeframe(Some(Timeframe::Min1)),
+            )
+            .unwrap();
+        let delta = app.chart.add_indicator(delta);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let native = values(&app.chart, delta);
+        assert_eq!(values(&app.chart, study_id(&app.chart, "Delta")), native);
         assert!(native.last().copied().flatten().is_some(), "{native:?}");
 
         // A study call gives the values of the built-in study on the chart's bars.

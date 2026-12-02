@@ -837,9 +837,12 @@ impl Indicator for CustomIndicator {
     }
 
     fn draws_only_plots(&self) -> bool {
-        // A study reading histories of its own keeps its inputs.
-        self.data_requests.is_none()
-            && (self.resume.as_ref()).is_none_or(|resume| resume.draws_only_plots_box())
+        // Resumed calls can discover histories while still drawing only movable plots.
+        let histories = self
+            .data_requests
+            .as_ref()
+            .is_some_and(|requests| self.resume.is_none() || !requests(&self.inputs).is_empty());
+        !histories && (self.resume.as_ref()).is_none_or(|resume| resume.draws_only_plots_box())
     }
 
     fn draws_on_other_bars(&self) -> bool {
@@ -1119,7 +1122,7 @@ mod tests {
             InputValue::Source(StudySource::Price(crate::model::PriceSource::Close)),
             InputKind::Source,
         );
-        let mut study = CustomIndicator::new("Probe", |_| Vec::new())
+        let study = CustomIndicator::new("Probe", |_| Vec::new())
             .with_inputs(vec![source], |_, _, _, _| Vec::new())
             .unwrap()
             .with_resume(Probe {
@@ -1129,8 +1132,13 @@ mod tests {
             });
         assert!(study.order_flow_inputs()[0].same_source(&flow));
         assert!(study.needs_order_flow());
-        assert_eq!(study.data_requests(), [request.clone()]);
+        assert_eq!(study.data_requests(), std::slice::from_ref(&request));
         assert_eq!(study.source(), None);
+        let mut study = study.with_data_requests(|_| Vec::new());
+        assert!(
+            study.draws_only_plots(),
+            "discovered histories keep movable plots"
+        );
         let bars = [Bar::from_value(chrono::DateTime::UNIX_EPOCH, 10.0)];
         study.update(&bars, 0);
         let hour = BarClock::new(Timeframe::Hour1);

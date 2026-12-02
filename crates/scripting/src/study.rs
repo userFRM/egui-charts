@@ -11,6 +11,7 @@ use crate::runtime::{ChartContext, Outcome, Request, RunState};
 use crate::{Script, ScriptError};
 use chrono::{DateTime, Utc};
 use ecolor::Color32;
+use egui_charts::data::OrderFlowInput;
 use egui_charts::model::Bar;
 use egui_charts::studies::{
     Calculation, CustomIndicator, IndicatorMarker, IndicatorValues, InputValue, Resume, ResumeRun,
@@ -76,7 +77,7 @@ pub(crate) fn build(script: &Script) -> CustomIndicator {
     if let Some(scale) = spec.display.scale {
         study = study.with_scale(scale);
     }
-    if !spec.histories.is_empty() {
+    if spec.reads_histories() {
         let spec = spec.clone();
         study = study
             .with_data_requests(move |inputs| {
@@ -163,6 +164,8 @@ struct ScriptState {
     /// the chart supplied them last, and the oldest time those studies read of each.
     native: Vec<(StudyDataRequest, Supplied)>,
     starts: Vec<Option<DateTime<Utc>>>,
+    /// The execution inputs the studies called in the latest completed run read.
+    flows: Vec<OrderFlowInput>,
     /// The runs that ended and are not published yet, in order, since the latest requested a
     /// history the chart had not offered.
     held: Vec<Outcome>,
@@ -290,6 +293,7 @@ impl ScriptState {
             declared: Vec::new(),
             native: Vec::new(),
             starts: Vec::new(),
+            flows: Vec::new(),
             held: Vec::new(),
             chart: Arc::default(),
             changed: None,
@@ -322,6 +326,9 @@ impl ScriptState {
             (Some(bars), Some(fed)) => Some(bars.min(fed)),
             (bars, fed) => bars.or(fed),
         };
+        if run.order_flow_changed && !self.flows.is_empty() {
+            first = Some(first.map_or(run.from, |first| first.min(run.from)));
+        }
         let all = run.from == 0 || self.inputs.is_none();
         let requests = data::requests(&self.script.compiled.spec, run.inputs);
         for (request, supplied) in requests.iter().zip(&mut self.histories) {
@@ -385,6 +392,11 @@ impl ScriptState {
             || chart.events != run.events
             || chart.clock.as_ref() != run.clock;
         if changed {
+            if chart.clock.as_ref() != run.clock {
+                // Automatic lower intervals belong to the calendar of the run that found them.
+                self.native.clear();
+                self.starts.clear();
+            }
             self.chart = Arc::new(ChartContext {
                 timeframe: run.timeframe,
                 instrument: run.instrument.cloned(),
@@ -406,6 +418,7 @@ impl ScriptState {
         let mut offered = true;
         let calculation = match outcome.result {
             Ok(took) => {
+                self.flows = std::mem::take(&mut outcome.flows);
                 // Each history the studies called still request keeps what the chart supplied.
                 let mut seen = std::mem::take(&mut self.native);
                 (self.native, self.starts) = (outcome.requests.drain(..))
@@ -582,6 +595,10 @@ impl Resume for ScriptState {
             .iter()
             .map(|(request, _)| request.clone())
             .collect()
+    }
+
+    fn order_flow_inputs(&self) -> &[OrderFlowInput] {
+        &self.flows
     }
 
     fn data_start(&self, request: &StudyDataRequest) -> Option<DateTime<Utc>> {

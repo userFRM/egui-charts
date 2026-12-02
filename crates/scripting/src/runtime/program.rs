@@ -167,6 +167,16 @@ pub(crate) struct ScriptSpec {
 }
 
 impl ScriptSpec {
+    /// Whether the script declares histories or calls a study whose lower candles or executions
+    /// the chart supplies, so it offers history settings before its first calculation.
+    pub fn reads_histories(&self) -> bool {
+        !self.histories.is_empty()
+            || self
+                .studies
+                .iter()
+                .any(|call| super::bindings::relayed(&**call.prototype.lock()))
+    }
+
     /// The plots coloured by an expression.
     pub fn coloured(&self) -> usize {
         (self.plots.iter())

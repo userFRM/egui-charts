@@ -100,7 +100,7 @@ impl Strategy for ScriptStrategy {
     }
 
     fn validate_inputs(&self) -> Result<(), &'static str> {
-        if self.script.compiled.spec.histories.is_empty() {
+        if !self.script.compiled.spec.reads_histories() {
             Ok(())
         } else {
             Err("a strategy script cannot read other histories")
