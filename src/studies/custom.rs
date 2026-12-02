@@ -846,7 +846,8 @@ impl Indicator for CustomIndicator {
     }
 
     fn draws_on_other_bars(&self) -> bool {
-        (self.resume.as_ref()).is_none_or(|resume| resume.draws_on_other_bars_box())
+        !self.needs_order_flow()
+            && (self.resume.as_ref()).is_none_or(|resume| resume.draws_on_other_bars_box())
     }
 
     fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
@@ -1082,20 +1083,26 @@ mod tests {
         #[derive(Clone)]
         struct Probe {
             flows: Vec<OrderFlowInput>,
-            request: StudyDataRequest,
+            request: Option<StudyDataRequest>,
             seen: Arc<Mutex<Vec<Record>>>,
         }
         impl Resume for Probe {
-            fn resume(&mut self, run: ResumeRun<'_>, _: &mut IndicatorValues) -> Calculation {
+            fn resume(&mut self, run: ResumeRun<'_>, values: &mut IndicatorValues) -> Calculation {
                 self.seen.lock().unwrap().push((
                     run.clock.cloned(),
                     run.order_flow_changed,
                     run.from,
                 ));
+                if let Some(source) = run.source {
+                    values.clear();
+                    for value in source {
+                        values.push_lines(&[*value]);
+                    }
+                }
                 Calculation::Done(Duration::ZERO)
             }
             fn data_requests(&self) -> Vec<StudyDataRequest> {
-                vec![self.request.clone()]
+                self.request.iter().cloned().collect()
             }
             fn order_flow_inputs(&self) -> &[OrderFlowInput] {
                 &self.flows
@@ -1118,11 +1125,11 @@ mod tests {
             InputKind::Source,
         );
         let study = CustomIndicator::new("Probe", |_| Vec::new())
-            .with_inputs(vec![source], |_, _, _, _| Vec::new())
+            .with_inputs(vec![source.clone()], |_, _, _, _| Vec::new())
             .unwrap()
             .with_resume(Probe {
                 flows: vec![flow.clone()],
-                request: request.clone(),
+                request: Some(request.clone()),
                 seen: seen.clone(),
             });
         assert!(study.order_flow_inputs()[0].same_source(&flow));
@@ -1149,7 +1156,7 @@ mod tests {
         // A new source at the same revision still changes what the calculation reads.
         let mut study = study.with_resume(Probe {
             flows: vec![flow.frozen()],
-            request,
+            request: Some(request),
             seen: seen.clone(),
         });
         study.update(&bars, 1);
@@ -1163,6 +1170,66 @@ mod tests {
                 (Some(hour), true, 1),
             ]
         );
+
+        // Known executions bind the calculation to chart bars while keeping its Source usable.
+        for executions in [true, false] {
+            let custom = CustomIndicator::new("Source probe", |_| Vec::new())
+                .with_inputs(vec![source.clone()], |_, _, _, _| Vec::new())
+                .unwrap()
+                .with_resume(Probe {
+                    flows: if executions {
+                        vec![flow.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                    request: None,
+                    seen: seen.clone(),
+                });
+            let mut study = crate::studies::ConfiguredStudy::new(Box::new(custom));
+            assert_eq!(study.needs_order_flow(), executions);
+            assert!(study.data_requests().is_empty());
+            assert_eq!(
+                study.source(),
+                Some(StudySource::Price(crate::model::PriceSource::Close))
+            );
+            for (id, value) in [
+                ("calculation_symbol", InputValue::Symbol("OTHER".into())),
+                (
+                    "calculation_timeframe",
+                    InputValue::Timeframe(Some(Timeframe::Hour1)),
+                ),
+            ] {
+                assert_eq!(
+                    study.inputs().iter().any(|input| input.id == id),
+                    !executions,
+                    "{id} with executions={executions}"
+                );
+                assert_eq!(study.set_input(id, value).is_ok(), !executions, "{id}");
+            }
+            if !executions {
+                study
+                    .set_input("calculation_symbol", InputValue::Symbol(String::new()))
+                    .unwrap();
+                study
+                    .set_input("calculation_timeframe", InputValue::Timeframe(None))
+                    .unwrap();
+            }
+            let link = StudySource::Study { id: 7, plot: 0 };
+            study.set_input("source", InputValue::Source(link)).unwrap();
+            assert_eq!(study.source(), Some(link));
+            assert_eq!(
+                study
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "source")
+                    .unwrap()
+                    .value,
+                InputValue::Source(link)
+            );
+            study.update_source(&bars, 0, &[25.0]);
+            assert_eq!(study.values().value(0, 0), Some(25.0));
+            assert_eq!(study.source(), Some(link));
+        }
     }
 
     #[test]
