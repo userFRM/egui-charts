@@ -425,6 +425,7 @@ impl ElliottWave {
                 .map(|construction| (construction, if construction.bullish() { 1 } else { 2 }))
                 .chain(developing.map(|construction| (construction, 0)));
             for (construction, plot) in shown {
+                #[cfg(feature = "drawings")]
                 let points: Vec<_> = construction
                     .anchors
                     .iter()
