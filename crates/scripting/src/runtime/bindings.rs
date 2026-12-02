@@ -321,6 +321,12 @@ impl Instance {
         if let Some(message) = unsupplied(name, &*study) {
             return refuse(message);
         }
+        // Over other histories the study reads prices of its own bars, not the script's columns.
+        if source.is_some() && !study.data_requests().is_empty() {
+            return refuse(format!(
+                "{name} reads other histories, so its input source takes a price"
+            ));
+        }
         let names = study.line_names();
         let line = match &decl.output {
             None => 0,
