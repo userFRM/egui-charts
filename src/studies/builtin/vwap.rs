@@ -734,7 +734,7 @@ impl Indicator for VolumeWeightedAvgPrice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studies::InputValue;
+    use crate::studies::{AutoAnchor, InputValue, VwapAutoAnchored};
     use chrono::{NaiveDateTime, NaiveTime, TimeZone, Weekday};
 
     struct Case {
@@ -1099,6 +1099,54 @@ mod tests {
                         .all(|(g, w)| (g - w).abs() <= 1e-12 * w.abs());
                 if !close {
                     failures.push(format!("{} bar {i}: got {got:?}, want {want:?}", case.name));
+                }
+            }
+        }
+        // For two prices, sigma = |p2 - p1| * sqrt(v1 * v2) / (v1 + v2), even when
+        // the second volume is large enough to round the displayed VWAP onto its price.
+        let bars: Vec<_> = [(6000.0, 1000.0), (6000.0001, 1_000_000_000_000.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(minute, (price, volume))| {
+                let time = Utc
+                    .with_ymd_and_hms(2026, 3, 2, 10, minute as u32, 0)
+                    .unwrap();
+                Bar::new(time, price, price, price, price, volume)
+            })
+            .collect();
+        let sigma = (6000.0001_f64 - 6000.0) * (1000.0_f64 * 1e12).sqrt() / (1000.0 + 1e12);
+        let studies: [Box<dyn Indicator>; 2] = [
+            Box::new(VolumeWeightedAvgPrice::new().with_std_dev_bands([1.0, 2.0, 3.0])),
+            Box::new(VwapAutoAnchored::new().with_anchor(AutoAnchor::Session)),
+        ];
+        for mut study in studies {
+            study.set_timeframe(Timeframe::Min1);
+            for mode in ["full", "append", "replace"] {
+                match mode {
+                    "full" => study.calculate(&bars),
+                    "append" => {
+                        study.calculate(&bars[..1]);
+                        study.update(&bars, 1);
+                    }
+                    _ => {
+                        let mut previous = bars.clone();
+                        previous[1].volume = 1000.0;
+                        study.calculate(&previous);
+                        study.update(&bars, 1);
+                    }
+                }
+                let center = study.values().value(0, 1).unwrap();
+                for (pair, k) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+                    for line in [1 + 2 * pair, 2 + 2 * pair] {
+                        let width = (study.values().value(line, 1).unwrap() - center).abs();
+                        if !width.is_finite() || (width - k * sigma).abs() >= 1e-10 {
+                            failures.push(format!(
+                                "{} {mode}, line {line}: width {width}, want {}",
+                                study.name(),
+                                k * sigma
+                            ));
+                        }
+                    }
                 }
             }
         }

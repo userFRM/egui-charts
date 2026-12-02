@@ -103,6 +103,9 @@ impl Moments {
 pub(crate) struct WeightedPrices {
     volume: f64,
     price_volume: f64,
+    origin: f64,
+    /// Running mean relative to the first traded price, independent of the displayed VWAP.
+    mean_offset: f64,
     /// Sum of volume times squared deviation from the current mean.
     squared_deviations: f64,
 }
@@ -110,12 +113,18 @@ pub(crate) struct WeightedPrices {
 impl WeightedPrices {
     /// Adds `volume` traded at `price`.
     pub(crate) fn add(&mut self, price: f64, volume: f64) {
-        let before = self.mean();
+        let before_volume = self.volume;
         self.volume += volume;
         self.price_volume += price * volume;
-        // West (1979): the volume times the deviations from the means before and after it.
-        if let (Some(before), Some(after)) = (before, self.mean()) {
-            self.squared_deviations += volume * (price - before) * (price - after);
+        if before_volume == 0.0 {
+            self.origin = price;
+            self.mean_offset = 0.0;
+        } else if volume != 0.0 && self.volume != 0.0 {
+            let delta = (price - self.origin) - self.mean_offset;
+            let weight = volume / self.volume;
+            self.mean_offset += weight * delta;
+            // Equivalent to West's update without subtracting the rounded updated mean.
+            self.squared_deviations += delta * (before_volume * weight) * delta;
         }
     }
 
