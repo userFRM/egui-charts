@@ -326,6 +326,11 @@ impl TimeAndSalesPanel {
             Stroke::new(1.0, theme.ui.border),
         );
 
+        if self.trades.is_empty() {
+            EmptyState::new("No trades yet").fill_height().show(ui);
+            return;
+        }
+
         let mut listed: Vec<TapeRow> = Vec::new();
         for (index, trade) in self.trades.iter().enumerate() {
             if self.combine_fills
@@ -349,7 +354,9 @@ impl TimeAndSalesPanel {
         listed.retain(|row| smallest.is_none_or(|min| row.size >= min));
         listed.reverse();
         if listed.is_empty() {
-            EmptyState::new("No trades yet").fill_height().show(ui);
+            EmptyState::new("No trades match the size filter")
+                .fill_height()
+                .show(ui);
             return;
         }
         egui::ScrollArea::vertical()
@@ -507,6 +514,39 @@ fn size_text(size: f64, decimals: Option<u8>) -> String {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn size_filter_distinguishes_hidden_trades_from_an_empty_tape() {
+        let mut panel = TimeAndSalesPanel::new(TimeAndSalesConfig {
+            price_decimals: Some(2),
+            ..Default::default()
+        });
+        panel.filters.push(TradeSizeFilter::new(10.0));
+        let mut h = Harness::builder()
+            .with_size(vec2(300.0, 400.0))
+            .with_context_setup(crate::icons::install_loader)
+            .build_ui_state(|ui, panel: &mut TimeAndSalesPanel| panel.show(ui), panel);
+        h.run();
+        h.get_by_label("No trades yet");
+
+        for (price, size) in [(101.25, 4.0), (102.75, 6.0)] {
+            h.state_mut()
+                .push(Tick::new(chrono::DateTime::UNIX_EPOCH, price, size, None));
+        }
+        h.run();
+        h.get_by_label("No trades match the size filter");
+        assert!(h.query_by_label("No trades yet").is_none());
+        assert!(h.query_by_label("101.25").is_none());
+
+        h.get_by_label("Remove filter").click();
+        h.run();
+        h.get_by_label("101.25");
+        h.get_by_label("102.75");
+        assert!(
+            h.query_by_label("No trades match the size filter")
+                .is_none()
+        );
+    }
 
     #[test]
     fn push_reports_the_largest_matching_sound_filter_and_drops_invalid_trades() {
