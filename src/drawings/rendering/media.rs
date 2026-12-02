@@ -28,16 +28,23 @@ struct Card {
     open: Option<(Pos2, Arc<Galley>)>,
 }
 
+/// The first picture an image export could not paint, with the reason. An export puts the
+/// default into its context's temporary data under [`egui::Id::NULL`] as each pass starts, so
+/// only exports record pictures that are missing from their frame.
+#[derive(Clone, Default)]
+pub(crate) struct UnpaintedPicture(pub(crate) Option<String>);
+
 /// Paints the picture at `uri`, loaded through the host's egui image loaders, fitted inside
 /// `frame` without stretching, and returns where; otherwise the line saying that it is loading or
-/// could not be loaded. The loaders repaint once a pending load finishes.
+/// could not be loaded, which an image export reports with the address as its
+/// [`UnpaintedPicture`]. The loaders repaint once a pending load finishes.
 fn paint_fitted(
     painter: &egui::Painter,
     uri: &str,
     frame: Rect,
     tint: Color32,
 ) -> Result<Rect, &'static str> {
-    match painter.ctx().try_load_texture(
+    let (status, reason) = match painter.ctx().try_load_texture(
         uri,
         egui::TextureOptions::LINEAR,
         egui::SizeHint::default(),
@@ -51,11 +58,25 @@ fn paint_fitted(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 tint,
             );
-            Ok(rect)
+            return Ok(rect);
         }
-        Ok(TexturePoll::Pending { .. }) => Err("Loading image…"),
-        _ => Err("Could not load image"),
+        Ok(TexturePoll::Pending { .. }) => ("Loading image…", "is still loading".to_owned()),
+        Ok(TexturePoll::Ready { .. }) => ("Could not load image", "has no pixels".to_owned()),
+        Err(error) => (
+            "Could not load image",
+            format!("could not be loaded: {error}"),
+        ),
+    };
+    // A picture outside the view is missing from no image.
+    if frame.intersects(painter.clip_rect()) {
+        painter.ctx().data_mut(|data| {
+            if let Some(UnpaintedPicture(None)) = data.get_temp(egui::Id::NULL) {
+                let missing = format!("The picture at {uri} {reason}");
+                data.insert_temp(egui::Id::NULL, UnpaintedPicture(Some(missing)));
+            }
+        });
     }
+    Err(status)
 }
 
 impl Drawing {
