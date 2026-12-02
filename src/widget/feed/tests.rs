@@ -9292,7 +9292,8 @@ fn host_studies_read_footprints_and_books_as_of_the_replay_cutoff() {
     assert_eq!(lines(&chart), live, "after replay");
 }
 
-/// A drawing's actual frame view reads shared prepared rows and keeps incomplete joins marked.
+/// A drawing's actual frame view reads shared prepared rows and falls back to the chart bars over
+/// an incomplete join.
 #[cfg(feature = "drawings")]
 #[test]
 fn profile_drawings_read_shared_prepared_rows() {
@@ -9387,40 +9388,43 @@ fn profile_drawings_read_shared_prepared_rows() {
             drawing.custom_tool = Some("capture".into());
             drawing.chart_points = vec![ChartPoint::new(0.0, 100.0), ChartPoint::new(1.0, 100.0)];
             chart.drawings_mut().drawings.push(drawing);
+            // The chart bars are flat at 100 to 104 with volume 1 each, which a span of several
+            // counts as up volume.
+            let executed = ProfileSource::Executions { complete: true };
+            let estimated = vec![1.0, 1.0, 1.0, 1.0];
             for kind in [ChartType::VolumeFootprint, ChartType::Candles] {
                 chart.set_chart_type(kind);
                 chart.drawings_mut().drawings[0].tool_type =
                     DrawingToolType::FixedRangeVolumeProfile;
-                for (first, last, complete, volume, up, down) in [
+                for (first, last, source, volume, up, down) in [
                     (
                         0.0,
                         1.0,
-                        true,
+                        executed,
                         vec![2.0, 3.0],
                         vec![2.0, 0.0],
                         vec![0.0, 3.0],
                     ),
-                    (
-                        0.0,
-                        3.0,
-                        !gap,
-                        if gap {
-                            vec![2.0, 3.0, 0.0, 7.0]
-                        } else {
-                            vec![2.0, 3.0, 12.0]
-                        },
-                        if gap {
-                            vec![2.0, 0.0, 0.0, 7.0]
-                        } else {
-                            vec![2.0, 0.0, 7.0]
-                        },
-                        if gap {
-                            vec![0.0, 3.0, 0.0, 0.0]
-                        } else {
-                            vec![0.0, 3.0, 0.0]
-                        },
-                    ),
-                    (1.0, 1.0, true, vec![3.0], vec![0.0], vec![3.0]),
+                    if gap {
+                        (
+                            0.0,
+                            3.0,
+                            ProfileSource::Estimated,
+                            estimated.clone(),
+                            estimated.clone(),
+                            vec![0.0; 4],
+                        )
+                    } else {
+                        (
+                            0.0,
+                            3.0,
+                            executed,
+                            vec![2.0, 3.0, 12.0],
+                            vec![2.0, 0.0, 7.0],
+                            vec![0.0, 3.0, 0.0],
+                        )
+                    },
+                    (1.0, 1.0, executed, vec![3.0], vec![0.0], vec![3.0]),
                 ] {
                     chart.drawings_mut().drawings[0].chart_points =
                         vec![ChartPoint::new(first, 100.0), ChartPoint::new(last, 100.0)];
@@ -9433,7 +9437,7 @@ fn profile_drawings_read_shared_prepared_rows() {
                         .expect("drawing callback ran");
                     assert_eq!(
                         got.source(),
-                        ProfileSource::Executions { complete },
+                        source,
                         "shared={shared} gap={gap} {kind:?} {first}..={last}"
                     );
                     assert_eq!(got.volume(), volume);
@@ -9445,34 +9449,29 @@ fn profile_drawings_read_shared_prepared_rows() {
                 drawing.chart_points = vec![ChartPoint::new(1.0, 100.0)];
                 frames.run(&mut chart);
                 let got = captured.lock().unwrap().take().unwrap();
-                assert_eq!(got.source(), ProfileSource::Executions { complete: !gap });
-                assert_eq!(
-                    got.volume(),
-                    if gap {
-                        vec![3.0, 0.0, 7.0]
-                    } else {
-                        vec![3.0, 12.0]
-                    }
-                );
+                if gap {
+                    assert_eq!(got.source(), ProfileSource::Estimated);
+                    assert_eq!(got.volume(), estimated);
+                } else {
+                    assert_eq!(got.source(), executed);
+                    assert_eq!(got.volume(), [3.0, 12.0]);
+                }
             }
             let mut frozen = chart.export_snapshot(&frames.ctx, &Default::default());
             feed.sink()
                 .push_tick(Tick::new(at(241), 102.0, 8.0, None).with_id(2));
             frames.run(&mut chart);
             let live = captured.lock().unwrap().take().unwrap();
+            // With the gap: bars 1 to 3 and the live bar 4, 1 + 1 + 1 + 9.
             assert_eq!(
                 live.volume().iter().sum::<f64>(),
-                if gap { 18.0 } else { 23.0 }
+                if gap { 12.0 } else { 23.0 }
             );
             frames.run(&mut frozen);
             let saved = captured.lock().unwrap().take().unwrap();
             assert_eq!(
                 saved.volume(),
-                if gap {
-                    vec![3.0, 0.0, 7.0]
-                } else {
-                    vec![3.0, 12.0]
-                }
+                if gap { estimated } else { vec![3.0, 12.0] }
             );
         }
     }

@@ -1011,8 +1011,13 @@ impl StudyTemplate {
             }
             // An Elliott Wave saved before its swings could be sized by price counted bars, showed
             // the developing wave and drew no projections or impulse drawings. One saved before
-            // Invert pattern found impulses in both directions and no corrections.
-            "Elliott Wave" if !has("swing_mode") || (declares("invert") && !has("invert")) => {
+            // Invert pattern found impulses in both directions and no corrections, and one saved
+            // before main waves drew its sub-waves alone.
+            "Elliott Wave"
+                if !has("swing_mode")
+                    || (declares("invert") && !has("invert"))
+                    || (declares("main_waves") && !has("main_waves")) =>
+            {
                 let mut added = vec![
                     ("swing_mode", InputValue::Choice(0)),
                     ("swing_move", InputValue::Number(5.0)),
@@ -1020,8 +1025,11 @@ impl StudyTemplate {
                     ("projections", InputValue::Toggle(false)),
                     ("as_drawings", InputValue::Toggle(false)),
                 ];
-                if declares("invert") {
+                if declares("invert") && !has("invert") {
                     added.push(("legacy_impulses", InputValue::Toggle(true)));
+                }
+                if declares("main_waves") {
+                    added.push(("main_waves", InputValue::Toggle(false)));
                 }
                 for (id, value) in added {
                     if !has(id) {
@@ -3626,6 +3634,7 @@ mod tests {
                     ("as_drawings", Toggle(false)),
                     ("invert", Toggle(false)),
                     ("legacy_impulses", Toggle(true)),
+                    ("main_waves", Toggle(false)),
                 ],
             ),
             // Saved before corrections.
@@ -3648,6 +3657,65 @@ mod tests {
                     ("as_drawings", Toggle(true)),
                     ("invert", Toggle(false)),
                     ("legacy_impulses", Toggle(true)),
+                    ("main_waves", Toggle(false)),
+                ],
+            ),
+            // Saved before main waves, which draws its sub-waves alone.
+            (
+                "Elliott Wave",
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                ],
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(false)),
+                ],
+            ),
+            (
+                "Elliott Wave",
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
+                ],
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
                 ],
             ),
             // Saved without a source while the study read the close: restored on the close.
