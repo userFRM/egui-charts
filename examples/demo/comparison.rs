@@ -764,7 +764,11 @@ pub(super) fn copy(
 fn copy_series(chart: &mut Chart, source: &Chart, id: SeriesId) -> Option<SeriesId> {
     let (_, options) = source.series().find(|(current, _)| *current == id)?;
     let next = chart.add_series(options.clone());
-    if let Some(pane) = source.series_pane(id).filter(|pane| *pane != PaneId::MAIN) {
+    // A series beside the source's main series stays beside the copy's.
+    if let Some(pane) = source
+        .series_pane(id)
+        .filter(|pane| *pane != PaneId::MAIN && Some(*pane) != source.series_pane(SeriesId::MAIN))
+    {
         let target = chart.add_pane();
         chart.move_series_to_pane(next, target);
         if let Some(factor) = source.pane_stretch_factor(pane) {
@@ -1079,7 +1083,7 @@ impl DemoApp {
                             [self.live_comparisons().count() % COMPARISON_COLORS.len()],
                     );
                 let scale = match placement {
-                    // The lowest additional scale id no series uses yet.
+                    // The lowest additional scale id no series or study uses yet.
                     ComparePlacement::NewPriceScale => {
                         (1..).map(SeriesScale::Separate).find(|scale| {
                             self.chart.series_scale(SeriesId::MAIN) != Some(*scale)
@@ -1087,6 +1091,10 @@ impl DemoApp {
                                     .chart
                                     .series()
                                     .any(|(_, series)| series.scale == *scale)
+                                && !self.chart.indicators().any(|(_, study)| {
+                                    study.scale()
+                                        == egui_charts::studies::StudyScale::Shared(*scale)
+                                })
                         })
                     }
                     ComparePlacement::NewPane => Some(SeriesScale::Right),
@@ -1102,9 +1110,22 @@ impl DemoApp {
                         }),
                         None => chart.add_comparison(symbol.clone(), color),
                     };
-                    if placement == ComparePlacement::NewPane {
-                        let pane = chart.add_pane();
-                        chart.move_series_to_pane(id, pane);
+                    match placement {
+                        ComparePlacement::NewPane => {
+                            let pane = chart.add_pane();
+                            chart.move_series_to_pane(id, pane);
+                        }
+                        // add_series leaves it in the original price pane; it joins the main
+                        // series instead.
+                        ComparePlacement::NewPriceScale => {
+                            if let Some(pane) = chart
+                                .series_pane(SeriesId::MAIN)
+                                .filter(|pane| chart.series_pane(id) != Some(*pane))
+                            {
+                                chart.move_series_to_pane(id, pane);
+                            }
+                        }
+                        _ => {}
                     }
                     refresh(chart, id, &feed);
                     id
@@ -1621,6 +1642,73 @@ mod tests {
         app.poll_storage(&ctx);
         assert_eq!(app.chart.series().count(), 3);
         check(&app);
+    }
+
+    /// Overlay placements join the main series in the pane it moved to, on its percent scale or
+    /// on a scale that no study uses; New pane still opens a pane of its own. One undo removes
+    /// the comparison, and a layout copy keeps an overlay comparison beside the copy's main
+    /// series.
+    #[test]
+    fn comparisons_join_the_main_series_pane() {
+        use egui_charts::studies::StudyScale;
+        for placement in [
+            ComparePlacement::SamePercentScale,
+            ComparePlacement::NewPriceScale,
+            ComparePlacement::NewPane,
+        ] {
+            let new = || {
+                DemoApp::new(&eframe::CreationContext::_new_kittest(
+                    egui::Context::default(),
+                ))
+            };
+            let mut app = new();
+            assert_eq!(
+                app.chart.series_scale(SeriesId::MAIN),
+                Some(SeriesScale::Right)
+            );
+            let pane = app.chart.add_pane();
+            assert!(app.chart.move_series_to_pane(SeriesId::MAIN, pane));
+            let study = app
+                .chart
+                .add_indicator(Box::new(egui_charts::studies::SMA::new(7)));
+            let study_scale = StudyScale::Shared(SeriesScale::Separate(1));
+            assert!(app.chart.set_indicator_scale(study, study_scale));
+            app.handle_comparison(CompareAction::AddSymbol("STOCKA".into(), placement));
+            let id = app.comparisons[0].1;
+            let scale = app.chart.series_scale(id);
+            match placement {
+                ComparePlacement::SamePercentScale => assert!(std::ptr::eq(
+                    app.chart.series_price_scale(id).unwrap(),
+                    app.chart.series_price_scale(SeriesId::MAIN).unwrap(),
+                )),
+                ComparePlacement::NewPriceScale => {
+                    assert_eq!(scale, Some(SeriesScale::Separate(2)))
+                }
+                _ => assert_eq!(scale, Some(SeriesScale::Right)),
+            }
+            let study_kept = app
+                .chart
+                .indicators()
+                .find(|(current, _)| *current == study)
+                .map(|(_, indicator)| indicator.scale());
+            assert_eq!(study_kept, Some(study_scale), "{placement:?}");
+            let joined = app.chart.series_pane(id);
+            if placement == ComparePlacement::NewPane {
+                assert!(joined.is_some_and(|joined| joined != pane && joined != PaneId::MAIN));
+            } else {
+                assert_eq!(joined, Some(pane), "{placement:?}");
+            }
+            let mut other = new();
+            let copied = super::copy(&mut other.chart, &app.chart, &app.comparisons)[0].1;
+            assert_eq!(
+                other.chart.series_pane(copied) == other.chart.series_pane(SeriesId::MAIN),
+                placement != ComparePlacement::NewPane,
+                "{placement:?}"
+            );
+            assert!(app.chart.undo());
+            assert!(app.chart.series_order(id).is_none(), "{placement:?}");
+            assert_eq!(app.chart.series_pane(SeriesId::MAIN), Some(pane));
+        }
     }
 
     /// Pointer frames keep loaded comparisons intact; trades and view changes still refresh

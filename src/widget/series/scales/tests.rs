@@ -2233,6 +2233,30 @@ fn heikin_ashi_fit_uses_the_transformed_visible_candles() {
     }
 }
 
+/// A comparison joins the pane the main series moved to while the original price pane stays,
+/// on the main series' percent scale: 100 -> 110 and 200 -> 220 are both +10%.
+#[test]
+fn comparison_joins_the_main_series_pane() {
+    let ctx = egui::Context::default();
+    let mut chart = Chart::new(BarData::from_bars(bars(&[100.0, 110.0, 120.0])));
+    let pane = chart.add_pane();
+    assert!(chart.move_series_to_pane(SeriesId::MAIN, pane));
+    assert!(chart.panes().contains(&PaneId::MAIN));
+    let id = chart.add_comparison("Other", Color32::BLUE);
+    assert_eq!(chart.series_pane(id), Some(pane));
+    assert!(!chart.pane_series(PaneId::MAIN).contains(&id));
+    chart.set_data(id, bars(&[200.0, 220.0, 240.0]));
+    frame(&ctx, &mut chart, 0.0, vec![]);
+    let main = chart.series_price_scale(SeriesId::MAIN).unwrap();
+    assert!(std::ptr::eq(chart.series_price_scale(id).unwrap(), main));
+    assert_eq!(main.options().mode, PriceScaleMode::Percentage);
+    let (main, other) = (
+        chart.series_price_map(SeriesId::MAIN).unwrap(),
+        chart.series_price_map(id).unwrap(),
+    );
+    assert!((other.price_to_y(220.0) - main.price_to_y(110.0)).abs() < 1e-4);
+}
+
 /// Percent compares returns, not absolute prices: 100 -> 110 and 200 -> 220
 /// coincide at +10%; 200 -> 240 extends the shared range to 20%. The main scale leaves
 /// 10% of the pane above and 8% below, so its span is 20 / 0.82.
