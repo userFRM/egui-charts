@@ -1336,10 +1336,11 @@ mod tests {
     }
 
     /// Hand geometry with one bar on each side. The confirmed impulse is numbered 1 to 5 at its
-    /// pivots, its start unlabelled; up to bar 10 the same anchors to wave 4 are developing. Projected wave 5 is
-    /// 115 + min(10, 21) = 125, two bars (as wave 1 took) after bar 9. Up to bar 8, wave 4 is
-    /// 125 - 0.382 * 21 = 116.978, two bars (as wave 2 took) after bar 7. In the last row the
-    /// 38.2% retracement of the 100 to 112 wave would pass the end of wave 1, so it stops at 110.
+    /// pivots, its start unlabelled; up to bar 10 the same anchors to wave 4 are developing.
+    /// Projected wave 5 is 115 + min(10, 21) = 125, two bars (as wave 1 took) after bar 9. Up to
+    /// bar 8, wave 4 is 125 - 0.382 * 21 = 116.978, two bars (as wave 2 took) after bar 7. In the
+    /// last row the 38.2% retracement of the 100 to 112 wave would pass the end of wave 1, so it
+    /// stops at 110.
     /// The correction from the impulse's end is named a to c on the Confirmed Bearish Correction
     /// plot, or drawn as an Elliott correction wave drawing.
     #[cfg(feature = "drawings")]
@@ -1923,9 +1924,10 @@ mod tests {
     }
 
     /// The chart paints the five legs of a confirmed impulse end to end in the colour of the
-    /// Confirmed Bullish Impulse plot, in light and dark themes, with each wave's end numbered above
-    /// a high and below a low and its start not numbered. Gaps keep developing markers on their pivots, in their direction's
-    /// colour, and preserve enabled latest-value lines when the study is restored.
+    /// Confirmed Bullish Impulse plot, in light and dark themes, with each wave's end numbered
+    /// above a high and below a low and its start not numbered. Gaps keep developing markers on
+    /// their pivots, in their direction's colour, and preserve enabled latest-value lines when the
+    /// study is restored.
     #[cfg(feature = "drawings")]
     #[test]
     fn confirmed_impulse_paints_labelled_legs_on_the_chart() {
