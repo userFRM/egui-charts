@@ -456,7 +456,7 @@ fn same_study(a: &dyn Indicator, b: &dyn Indicator) -> bool {
         template.inputs.sort_by(|a, b| a.0.cmp(&b.0));
         (template.name, template.inputs)
     };
-    saved(a) == saved(b)
+    saved(a) == saved(b) && a.metric().map(|m| &m.id) == b.metric().map(|m| &m.id)
 }
 
 #[cfg(test)]
