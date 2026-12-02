@@ -391,8 +391,8 @@ impl Chart {
             })
             .collect();
         for (template, study) in set.studies.iter().zip(studies) {
-            let unkept = template.inputs.iter().any(|(_, value)| {
-                matches!(value, InputValue::Source(StudySource::Study { id, .. })
+            let unkept = study.inputs().iter().any(|input| {
+                matches!(&input.value, InputValue::Source(StudySource::Study { id, .. })
                     if studies.get(*id).is_some_and(|parent| !keep.adds(parent.as_ref()))
                         && kept_as[*id].is_none())
             });
@@ -771,6 +771,74 @@ mod tests {
             before
         );
         assert!(!other.can_undo());
+    }
+
+    /// A legacy output that reconstruction replaces with a price default needs no kept parent.
+    #[test]
+    fn chosen_sets_validate_the_restored_source_inputs() {
+        use crate::model::PriceSource;
+        use crate::studies::{
+            CustomIndicator, IndicatorFactory, IndicatorValue, InputKind, InputValue, StudyInput,
+        };
+
+        let mut factory = IndicatorFactory::new();
+        factory.register("Echo", || {
+            Box::new(
+                CustomIndicator::new("Echo", |_| Vec::new())
+                    .with_inputs(
+                        vec![StudyInput::new(
+                            "basis",
+                            "Basis",
+                            InputValue::Source(StudySource::Price(PriceSource::Open)),
+                            InputKind::Source,
+                        )],
+                        |bars, inputs, _, _| {
+                            let InputValue::Source(StudySource::Price(basis)) = inputs[0].value
+                            else {
+                                unreachable!()
+                            };
+                            bars.iter()
+                                .map(|bar| {
+                                    IndicatorValue::Single(
+                                        basis.compute(bar.open, bar.high, bar.low, bar.close),
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .unwrap(),
+            )
+        });
+        let mut source = test_frames::chart(&[1.0], &[5.0]);
+        let rsi = source.add_indicator(Box::new(RSI::new(2)));
+        assert!(source.set_indicator_user_edit_enabled(rsi, false));
+        source.add_indicator(factory.create("Echo").unwrap());
+        let mut set = source.study_template_set();
+        set.studies[1]
+            .inputs
+            .iter_mut()
+            .find(|(id, _)| id == "basis")
+            .unwrap()
+            .1 = InputValue::Source(StudySource::Study { id: 0, plot: 0 });
+        let set = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+
+        let mut chart = test_frames::chart(&[1.0], &[5.0]);
+        let ids = chart
+            .apply_chosen_study_template_set_with(&set, &factory)
+            .expect("a restored price source needs no kept parent");
+        assert_eq!(ids.len(), 1);
+        let (_, echo) = chart.indicators().next().unwrap();
+        assert_eq!(
+            echo.inputs()
+                .into_iter()
+                .find(|input| input.id == "basis")
+                .unwrap()
+                .value,
+            InputValue::Source(StudySource::Price(PriceSource::Open))
+        );
+        assert_eq!(echo.values().value(0, 99), Some(1.0));
+        assert!(chart.undo());
+        assert_eq!(chart.indicators().count(), 0);
     }
 
     #[test]
