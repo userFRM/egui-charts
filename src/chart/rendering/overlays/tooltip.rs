@@ -203,7 +203,7 @@ pub fn render_tooltip_with_options(
 /// or not at all.
 /// The `instrument`'s symbol heads the grid.
 /// Held values use the horizontal value, OHLC and total volume instead of the hover change row;
-/// study rows follow these values while `show_indicators` is on. Their card sits beside the bar centred at
+/// study rows follow while `show_indicators` is on. Their card sits beside the bar centred at
 /// `hover_pos.x`, 15 px from that line or clear of the `bar_spacing` slot when it is wider, on
 /// the right unless only the left has room, with its top at the pointer and values in semibold.
 pub fn render_floating_tooltip(
