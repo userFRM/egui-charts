@@ -904,7 +904,8 @@ impl StudySettingsSnapshot {
 ///
 /// An input that changes the number of plots, through [`set_input`](Indicator::set_input) or
 /// [`apply_settings`](Indicator::apply_settings), keeps the styles of the plots that remain, and
-/// added plots start with the study's own style.
+/// added plots start with the study's own style. `apply_settings` sets an input the study
+/// refuses as unknown again after the others, which can add it.
 ///
 /// Calculated on another interval or symbol, a study's volume profiles, zones and candles span
 /// the chart bars that share time with their bars. Each candle keeps the colour of its first
@@ -2336,8 +2337,24 @@ impl Indicator for ConfiguredStudy {
                 _ => 2,
             });
         }
-        for (id, value) in inputs {
-            edited.set_input(id, value.clone())?;
+        // An input can list inputs that come before it, such as slots before their count.
+        while !inputs.is_empty() {
+            let tried = inputs.len();
+            let mut unknown = None;
+            let mut refused = Vec::new();
+            for input in inputs {
+                match edited.set_input(&input.0, input.1.clone()) {
+                    Err(error @ super::StudyError::UnknownInput(_)) => {
+                        unknown.get_or_insert(error);
+                        refused.push(input);
+                    }
+                    result => result?,
+                }
+            }
+            if refused.len() == tried {
+                return Err(unknown.expect("a refused input failed to apply"));
+            }
+            inputs = refused;
         }
         fit_to_inputs(
             &mut settings,

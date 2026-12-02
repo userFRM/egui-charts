@@ -1119,17 +1119,19 @@ mod tests {
     /// Edits add and withdraw the inputs they change in the study's list, even for a study that
     /// refuses those it does not list. A row being edited stays, as do inputs listed only once
     /// the study has run, and those listed only until then are not offered. Apply keeps the edit
-    /// of a chart input withdrawn since.
+    /// of a chart input withdrawn since, and the inputs an edit adds before the input that adds
+    /// them.
     #[test]
     fn previews_change_only_the_inputs_an_edit_adds_or_removes() {
         use crate::studies::{IndicatorFactory, IndicatorValues, StochasticMomentumIndex};
         use InputValue::{Choice, Integer, Length, Text};
 
-        /// A host's study with a slot per count and an input to set up or, once it has run, for
-        /// what it found.
+        /// A host's study with a slot per count, listed after or before the count, and an input
+        /// to set up or, once it has run, for what it found.
         #[derive(Default)]
         struct Slots {
             count: usize,
+            count_last: bool,
             ran: bool,
             values: IndicatorValues,
         }
@@ -1152,6 +1154,7 @@ mod tests {
             fn clone_box(&self) -> Box<dyn Indicator> {
                 Box::new(Slots {
                     count: self.count,
+                    count_last: self.count_last,
                     ..Slots::default()
                 })
             }
@@ -1162,10 +1165,13 @@ mod tests {
                 let length = |id: String, value| {
                     StudyInput::new(id.clone(), id, Length(value), InputKind::Length(0, 10))
                 };
-                std::iter::once(length("count".into(), self.count))
-                    .chain((1..=self.count).map(|slot| length(format!("slot_{slot}"), slot)))
-                    .chain([length(if self.ran { "found" } else { "setup" }.into(), 1)])
-                    .collect()
+                let mut inputs: Vec<_> = (1..=self.count)
+                    .map(|slot| length(format!("slot_{slot}"), slot))
+                    .collect();
+                let count = length("count".into(), self.count);
+                inputs.insert(if self.count_last { inputs.len() } else { 0 }, count);
+                inputs.push(length(if self.ran { "found" } else { "setup" }.into(), 1));
+                inputs
             }
             fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), StudyError> {
                 match value {
@@ -1183,21 +1189,33 @@ mod tests {
         let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
         let mut dialog = IndicatorSettingsDialog::default();
 
-        let id = chart.add_indicator(Box::new(Slots::default()));
-        assert!(dialog.open_for_chart(&chart, id));
-        for (count, slots) in [(3, vec!["slot_1", "slot_2", "slot_3"]), (1, vec!["slot_1"])] {
-            show_preview(&mut dialog, &mut chart, &[("count", Length(count))], None);
-            let ids = dialog.inputs.iter().map(|input| input.id.as_str());
-            assert!(
-                ids.eq(["count"].into_iter().chain(slots).chain(["found"])),
-                "{count}"
-            );
+        for count_last in [false, true] {
+            let slots = Slots {
+                count_last,
+                ..Slots::default()
+            };
+            let id = chart.add_indicator(Box::new(slots));
+            assert!(dialog.open_for_chart(&chart, id));
+            for (count, mut ids) in [(3, vec!["slot_1", "slot_2", "slot_3"]), (1, vec!["slot_1"])] {
+                show_preview(&mut dialog, &mut chart, &[("count", Length(count))], None);
+                ids.insert(if count_last { ids.len() } else { 0 }, "count");
+                ids.push("found");
+                let rows = dialog.inputs.iter().map(|input| input.id.as_str());
+                assert!(rows.eq(ids), "{count_last} {count}");
+            }
+            let count = dialog.inputs.iter().find(|input| input.id == "count");
+            assert_eq!(count.unwrap().default, Length(0), "as the dialog opened it");
+            let raise = [("count", Length(3))];
+            let (_, edit) = show_preview(&mut dialog, &mut chart, &raise, Some("Apply"));
+            let edit = edit.unwrap();
+            let study = chart.indicator_mut(id).unwrap();
+            study.apply_settings(&edit.inputs, edit.settings).unwrap();
+            let slots = study
+                .inputs()
+                .into_iter()
+                .filter(|input| input.id.starts_with("slot_"));
+            assert_eq!(slots.count(), 3, "{count_last}");
         }
-        assert_eq!(
-            dialog.inputs[0].default,
-            Length(0),
-            "as the dialog opened it"
-        );
 
         // Equal smoothing lengths are listed as one input.
         let id = chart.add_indicator(Box::new(StochasticMomentumIndex::new(10, 2, 4, 3)));
