@@ -920,13 +920,8 @@ impl Indicator for CustomIndicator {
     }
 
     fn source(&self) -> Option<super::StudySource> {
-        // The chart supplies either histories or a source column to a study.
-        if self.data_requests.is_some()
-            || self
-                .resume
-                .as_ref()
-                .is_some_and(|resume| !resume.data_requests_box().is_empty())
-        {
+        // Declared histories read prices; discovery must not withdraw an existing Source link.
+        if self.data_requests.is_some() {
             return None;
         }
         self.price_source().map(super::StudySource::Price)
@@ -1133,7 +1128,10 @@ mod tests {
         assert!(study.order_flow_inputs()[0].same_source(&flow));
         assert!(study.needs_order_flow());
         assert_eq!(study.data_requests(), std::slice::from_ref(&request));
-        assert_eq!(study.source(), None);
+        assert_eq!(
+            study.source(),
+            Some(StudySource::Price(crate::model::PriceSource::Close))
+        );
         let mut study = study.with_data_requests(|_| Vec::new());
         assert!(
             study.draws_only_plots(),

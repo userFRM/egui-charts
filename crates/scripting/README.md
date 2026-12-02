@@ -264,7 +264,9 @@ chart shows the same study, the value on the latest bar closed when the chart ba
 chart bar, which is still forming, reads the newest value, but of a longer interval the latest
 closed by its open, unless Wait for interval close is off. Its values are missing until the chart
 supplies those bars, and its input `source` takes a price. A script whose `source` input reads
-another study's output reads no other histories, and a strategy script cannot call such a study.
+another study's output retains that Source when a call discovers histories and reports that the
+combination cannot run. Choose the script's default price Source or disable the history call to
+resume it. A strategy script cannot call a study that reads other histories.
 Inputs such as Wait for interval close are the called study's own:
 `study("Advance/Decline Ratio", timeframe = "1D", wait_for_close = false)`.
 

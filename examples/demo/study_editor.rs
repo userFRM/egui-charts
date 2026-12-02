@@ -1032,6 +1032,109 @@ mod tests {
             (roundtrip.visible, roundtrip.scale),
             (older.visible, older.scale)
         );
+
+        // Older scripts retain a study-output Source even when a disabled call needs candles.
+        let saved = r#"{"name":"Linked delta","inputs":[["source",{"Source":{"Study":{"id":0,"plot":0}}}],["delta",{"Toggle":false}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
+        for called in ["Volume Delta", "Cumulative Volume Delta", "Up/Down Volume"] {
+            use egui_charts::studies::{StudySource, StudyTemplate, StudyTemplateSet};
+
+            let mut factory = IndicatorFactory::new();
+            let source = format!(
+                "input source = source(\"Source\", close); input delta = bool(\"Delta\", false); \
+                 plot(\"x\", if delta {{ study({called:?}) }} else {{ source }});"
+            );
+            let script =
+                egui_charts_scripting::Script::compile("Linked delta", &source, &factory).unwrap();
+            factory.register("Linked delta", move || Box::new(script.study()));
+            let older: StudyTemplate = serde_json::from_str(saved).unwrap();
+            let mut set = StudyTemplateSet::default();
+            set.studies = vec![
+                StudyTemplate::from_study(&egui_charts::studies::SMA::new(2)),
+                older.clone(),
+            ];
+            *app.chart =
+                egui_charts::Chart::new(BarData::from_bars(minute_bars([100.0, 103.0, 101.0])));
+            let ids = app
+                .chart
+                .apply_study_template_set_with(&set, &factory)
+                .unwrap();
+            let link = StudySource::Study {
+                id: ids[0].0,
+                plot: 0,
+            };
+            let linked = || {
+                let (_, study) = app
+                    .chart
+                    .indicators()
+                    .find(|(id, _)| *id == ids[1])
+                    .unwrap();
+                assert_eq!(study.source(), Some(link), "{called}");
+                let restored = StudyTemplate::from_study(study);
+                for (id, value) in &older.inputs {
+                    let expected = if id == "source" {
+                        InputValue::Source(link)
+                    } else {
+                        value.clone()
+                    };
+                    assert_eq!(
+                        restored.inputs.iter().find(|(key, _)| key == id),
+                        Some(&(id.clone(), expected)),
+                        "{called}: {id}"
+                    );
+                }
+                assert_eq!(restored.settings, older.settings);
+                assert_eq!(restored.visible, older.visible);
+                assert_eq!(restored.scale, older.scale);
+            };
+            linked();
+            calculated(&mut app, &ctx);
+            let expected = vec![None, Some(101.5), Some(102.0)];
+            assert_eq!(values(&app.chart, ids[0]), expected);
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            app.chart
+                .indicator_mut(ids[1])
+                .unwrap()
+                .set_input("delta", InputValue::Toggle(true))
+                .unwrap();
+            calculated(&mut app, &ctx);
+            let (_, study) = app
+                .chart
+                .indicators()
+                .find(|(id, _)| *id == ids[1])
+                .unwrap();
+            assert!(!study.data_requests().is_empty(), "{called}");
+            assert_eq!(study.source(), Some(link), "{called}");
+            assert!(
+                matches!(study.calculation(), Some(Calculation::Stopped(message))
+                    if message.contains("Source") && message.contains("histories")),
+                "{called}: {:?}",
+                study.calculation()
+            );
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            let active = app.chart.study_template_set();
+            assert_eq!(
+                active.studies[1]
+                    .inputs
+                    .iter()
+                    .find(|(id, _)| id == "source"),
+                older.inputs.iter().find(|(id, _)| id == "source")
+            );
+            app.chart
+                .indicator_mut(ids[1])
+                .unwrap()
+                .set_input("delta", InputValue::Toggle(false))
+                .unwrap();
+            calculated(&mut app, &ctx);
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            let (_, study) = app
+                .chart
+                .indicators()
+                .find(|(id, _)| *id == ids[1])
+                .unwrap();
+            assert_eq!(study.source(), Some(link));
+            assert!(study.data_requests().is_empty());
+            assert!(matches!(study.calculation(), Some(Calculation::Done(_))));
+        }
     }
 
     #[test]

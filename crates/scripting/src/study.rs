@@ -77,19 +77,20 @@ pub(crate) fn build(script: &Script) -> CustomIndicator {
     if let Some(scale) = spec.display.scale {
         study = study.with_scale(scale);
     }
-    if spec.reads_histories() {
+    if !spec.histories.is_empty() {
         let spec = spec.clone();
-        study = study
-            .with_data_requests(move |inputs| {
-                let mut requests = Vec::new();
-                for request in data::requests(&spec, inputs) {
-                    if !requests.contains(&request) {
-                        requests.push(request);
-                    }
+        study = study.with_data_requests(move |inputs| {
+            let mut requests = Vec::new();
+            for request in data::requests(&spec, inputs) {
+                if !requests.contains(&request) {
+                    requests.push(request);
                 }
-                requests
-            })
-            .with_wait_for_close();
+            }
+            requests
+        });
+    }
+    if spec.reads_histories() {
+        study = study.with_wait_for_close();
     }
     study
 }
@@ -433,6 +434,16 @@ impl ScriptState {
                         ((request, supplied), start)
                     })
                     .unzip();
+                // Source routing must stay intact when a call discovers incompatible histories.
+                if self.fed.is_some() && !self.native.is_empty() {
+                    self.held.clear();
+                    self.reset = true;
+                    let calculation = Calculation::Stopped(
+                        "This Source cannot be combined with requested histories; use the script's default price Source or disable the history call".into(),
+                    );
+                    self.last = Some(calculation.clone());
+                    return calculation;
+                }
                 // The run replaces what those before it calculated from its first bar on.
                 self.held.retain(|held| held.start < outcome.start);
                 self.held.push(outcome);
