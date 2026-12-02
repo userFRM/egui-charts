@@ -148,8 +148,11 @@ impl Chart {
     /// [user action](Self::user_action) that a single undo reverses. The studies whose
     /// [user edits](Self::set_indicator_user_edit_enabled) are off stay, since no user command
     /// removes them, and count against the [study caps](Self::set_study_limit), and the set's own
-    /// such studies are left out, so that applying it again adds none of them twice. The set's
-    /// other studies replace the chart's others and are placed beside the kept ones as
+    /// such studies are left out, so that applying it again adds none of them twice. A study of
+    /// the set that reads one of those reads the chart's kept study with the same name and inputs
+    /// instead, and joins its pane where the set placed them together; a set where no such study
+    /// is kept fails without changing the chart. The set's other studies replace the chart's
+    /// others and are placed beside the kept ones as
     /// [`apply_study_template_set_with`](Self::apply_study_template_set_with) places them, each
     /// additional scale of theirs numbered apart from those the kept studies use. Returns the ids
     /// of the studies it added, in the set's order, and fails as
@@ -176,7 +179,9 @@ impl Chart {
     /// Adds the studies of `set` that `keep` adds in place of the chart's own, but for those
     /// `keep` keeps, which count against the study caps with them. Returns the id of each study of
     /// the set by its position, `None` for those left out, and fails as
-    /// [`apply_study_template_set_with`](Self::apply_study_template_set_with) does.
+    /// [`apply_study_template_set_with`](Self::apply_study_template_set_with) does. A link to a
+    /// study `keep` leaves out reads the kept study that stands for it, as
+    /// [`kept_counterparts`](Self::kept_counterparts) pairs them.
     pub(super) fn place_study_template_set(
         &mut self,
         set: &StudyTemplateSet,
@@ -190,7 +195,7 @@ impl Chart {
                 _ => return Err("Study template panes name a missing or repeated study".into()),
             }
         }
-        let mut studies = set
+        let studies = set
             .studies
             .iter()
             .enumerate()
@@ -205,9 +210,16 @@ impl Chart {
                         study.set_scale(scale);
                     }
                 }
-                Ok(keep.adds(study.as_ref()).then_some(study))
+                Ok(study)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let kept_as = self
+            .kept_counterparts(set, &studies, keep)
+            .map_err(|study| format!("{study} reads a study this chart does not keep"))?;
+        let mut studies: Vec<_> = studies
+            .into_iter()
+            .map(|study| keep.adds(study.as_ref()).then_some(study))
+            .collect();
         let kept = self
             .indicators()
             .filter(|(_, study)| keep.keeps(*study))
@@ -262,7 +274,11 @@ impl Chart {
             };
             for (input, value) in &template.inputs {
                 if let InputValue::Source(StudySource::Study { id: parent, plot }) = value {
-                    let parent = ids.get(*parent).copied().flatten();
+                    let parent = ids
+                        .get(*parent)
+                        .copied()
+                        .flatten()
+                        .or_else(|| kept_as.get(*parent).copied().flatten());
                     let plot = self
                         .indicators()
                         .find(|(study, _)| Some(*study) == parent)
@@ -292,6 +308,19 @@ impl Chart {
             self.move_series_keeping_layers(id, self.main_series_pane());
         }
         for pane in &set.panes {
+            // Added studies that shared a pane with a kept study join it, off the price pane.
+            let main = self.main_series_pane();
+            let joined = pane
+                .iter()
+                .filter_map(|&at| kept_as[at])
+                .find_map(|id| self.series_pane(id))
+                .filter(|pane| *pane != PaneId::MAIN && *pane != main);
+            if let Some(joined) = joined {
+                for id in pane.iter().filter_map(|&at| ids[at]) {
+                    self.move_series_keeping_layers(id, joined);
+                }
+                continue;
+            }
             let pane: Vec<_> = pane.iter().filter_map(|&at| ids[at]).collect();
             if let Some((&first, rest)) = pane.split_first() {
                 self.move_to_new_pane_keeping_layers(first);
@@ -335,6 +364,45 @@ impl Chart {
         Ok(ids)
     }
 
+    /// For each study of `set`, built in `studies`, that `keep` leaves out, the chart's kept
+    /// study that stands for it: the first one not taken yet with the same name and inputs,
+    /// links to other studies aside. Fails with the name of the first study the set adds that
+    /// reads a left-out study without one.
+    pub(super) fn kept_counterparts(
+        &self,
+        set: &StudyTemplateSet,
+        studies: &[Box<dyn Indicator>],
+        keep: Keep,
+    ) -> Result<Vec<Option<SeriesId>>, String> {
+        let mut free: Vec<_> = self
+            .indicators()
+            .filter(|(_, study)| keep.keeps(*study))
+            .collect();
+        let kept_as: Vec<_> = studies
+            .iter()
+            .map(|study| {
+                if keep.adds(study.as_ref()) {
+                    return None;
+                }
+                let at = free
+                    .iter()
+                    .position(|(_, kept)| same_study(*kept, study.as_ref()))?;
+                Some(free.remove(at).0)
+            })
+            .collect();
+        for (template, study) in set.studies.iter().zip(studies) {
+            let unkept = template.inputs.iter().any(|(_, value)| {
+                matches!(value, InputValue::Source(StudySource::Study { id, .. })
+                    if studies.get(*id).is_some_and(|parent| !keep.adds(parent.as_ref()))
+                        && kept_as[*id].is_none())
+            });
+            if keep.adds(study.as_ref()) && unkept {
+                return Err(template.name.clone());
+            }
+        }
+        Ok(kept_as)
+    }
+
     /// Gives each additional scale of `studies` a number this chart does not use yet, keeping
     /// its own where it is free, as the studies' numbers come from another chart or a template.
     /// Studies that share a scale still share one, and only with each other.
@@ -373,6 +441,22 @@ impl Chart {
             study.set_scale(StudyScale::Shared(to));
         }
     }
+}
+
+/// Whether `a` and `b` are the same study with the same inputs, links to other studies aside,
+/// which name a chart's id on one and a position in a set on the other.
+fn same_study(a: &dyn Indicator, b: &dyn Indicator) -> bool {
+    let saved = |study: &dyn Indicator| {
+        let mut template = StudyTemplate::from_study(study);
+        for (_, value) in &mut template.inputs {
+            if let InputValue::Source(StudySource::Study { id, .. }) = value {
+                *id = NO_STUDY;
+            }
+        }
+        template.inputs.sort_by(|a, b| a.0.cmp(&b.0));
+        (template.name, template.inputs)
+    };
+    saved(a) == saved(b)
 }
 
 #[cfg(test)]
@@ -625,6 +709,68 @@ mod tests {
         let mut legacy: StudyTemplate = saved.studies[0].clone();
         legacy.inputs.clear();
         assert_eq!(legacy.create_with(&factory).unwrap().plot_offset(0), 0);
+    }
+
+    /// A study reading a study whose user edits are off keeps reading the kept study, in its
+    /// pane, when a chosen set is applied, and a set whose link finds no kept study is refused.
+    #[test]
+    fn chosen_sets_keep_links_to_kept_studies() {
+        const MEAN: egui::Color32 = egui::Color32::from_rgb(20, 160, 60);
+        // 100 bars whose closes rise from 100 to 199.
+        let closes: Vec<f64> = (0..100).map(|i| 100.0 + f64::from(i)).collect();
+        let opens: Vec<f64> = closes.iter().map(|close| close - 1.0).collect();
+        let mut chart = test_frames::chart(&opens, &closes);
+        chart.config_mut().show_volume = false;
+        let rsi = chart.add_indicator(Box::new(RSI::new(2)));
+        let mean = chart.add_indicator(Box::new(SMA::new(3).with_color(MEAN)));
+        chart
+            .set_indicator_source(mean, StudySource::Study { id: rsi.0, plot: 0 })
+            .unwrap();
+        assert!(chart.move_indicator_to_pane(mean, rsi));
+        assert!(chart.set_indicator_user_edit_enabled(rsi, false));
+        let ctx = egui::Context::default();
+        test_frames::frame(&ctx, &mut chart, 0.0, vec![]);
+        let set = chart.study_template_set();
+        let state = |chart: &Chart| {
+            let (id, study) = chart.indicators().nth(1).unwrap();
+            (
+                chart.indicators().map(|(id, _)| id).collect::<Vec<_>>(),
+                study.source(),
+                chart.series_pane(id),
+                study.values().value(0, 99),
+            )
+        };
+        let before = state(&chart);
+
+        let ids = chart.apply_chosen_study_template_set(&set).unwrap();
+        let (studies, source, pane, value) = state(&chart);
+        assert_eq!(studies, [rsi, ids[0]]);
+        assert_eq!(source, Some(StudySource::Study { id: rsi.0, plot: 0 }));
+        assert_eq!(pane, chart.series_pane(rsi));
+        // Closes that only rise have an RSI of 100, and so its 3-bar mean.
+        assert_eq!(value, Some(100.0));
+        #[cfg(feature = "ui")]
+        {
+            let painted = test_frames::shapes(&ctx, &mut chart, 1.0, vec![]);
+            assert!(test_frames::painted_colors(&painted).contains(&MEAN));
+        }
+        assert!(chart.undo());
+        assert_eq!(state(&chart), before);
+
+        // Another chart keeps an RSI of another length, so the mean has nothing to read.
+        let mut other = test_frames::chart(&opens, &closes);
+        let own = other.add_indicator(Box::new(RSI::new(14)));
+        assert!(other.set_indicator_user_edit_enabled(own, false));
+        let before = other.indicators().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(
+            other.apply_chosen_study_template_set(&set),
+            Err("SMA reads a study this chart does not keep".to_owned())
+        );
+        assert_eq!(
+            other.indicators().map(|(id, _)| id).collect::<Vec<_>>(),
+            before
+        );
+        assert!(!other.can_undo());
     }
 
     #[test]

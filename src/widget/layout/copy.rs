@@ -24,9 +24,10 @@ pub enum LayoutCopy {
     /// shared panes and input captions, as [`Chart::apply_study_template_set_with`] does, but
     /// for the studies whose [user edits](Chart::set_indicator_user_edit_enabled) are off: each
     /// chart keeps its own, which count against its study cap, and the source's are not copied,
-    /// so that copying again adds none of them twice. The source's other studies are added
-    /// beside the kept ones, their additional scales numbered apart from those the kept studies
-    /// use.
+    /// so that copying again adds none of them twice. A copied study that reads one of the
+    /// source's reads the chart's kept study with the same name and inputs, and the chart is
+    /// skipped when it keeps none. The source's other studies are added beside the kept ones,
+    /// their additional scales numbered apart from those the kept studies use.
     Studies,
     /// Applies these settings to every chart, the source included. Each other chart takes the
     /// source's look for every chart type: the chart type styles; the footprint colours, columns,
@@ -78,6 +79,10 @@ pub enum LayoutCopyIssueKind {
     /// The chart is skipped: this study reads another study's output, which a copy of it alone
     /// would not have. Copy the whole set with [`LayoutCopy::Studies`] instead.
     LinkedInput(String),
+    /// The chart is skipped: this study reads a study whose user edits are off on the source,
+    /// which is not copied, and the chart keeps no study of its own with the same name and
+    /// inputs to read in its place.
+    MissingSource(String),
     /// The chart is skipped: this study cannot be built, for the given reason, for example a
     /// name the factory does not know.
     UnsupportedStudy {
@@ -110,6 +115,9 @@ impl std::fmt::Display for LayoutCopyIssueKind {
             Self::ShortHistory(study) => write!(f, "too little history to draw {study}"),
             Self::LinkedInput(study) => {
                 write!(f, "skipped: {study} reads another study's output")
+            }
+            Self::MissingSource(study) => {
+                write!(f, "skipped: {study} reads a study this chart does not keep")
             }
             Self::UnsupportedStudy { study, reason } => write!(f, "skipped: {study}: {reason}"),
             Self::StudyLimit => write!(f, "skipped: study limit reached"),
@@ -249,6 +257,16 @@ impl CopiedStudies {
                     ids.push(SeriesId(at));
                 }
             }
+        }
+        if let Ok(studies) = self
+            .set
+            .studies
+            .iter()
+            .map(|template| template.create_with(factory))
+            .collect::<Result<Vec<_>, _>>()
+            && let Err(study) = chart.kept_counterparts(&self.set, &studies, self.keep)
+        {
+            issues.push(LayoutCopyIssueKind::MissingSource(study));
         }
         let requests = built
             .iter()
@@ -1019,6 +1037,20 @@ mod tests {
             layout.apply_copy(&mut charts, 0, &LayoutCopy::Studies, &factory);
             assert_eq!(names(charts[1]), ["EMA", "RSI", "SMA"]);
         }
+        // A copied study reading the source's read-only EMA(3) has none to read on a chart that
+        // keeps an EMA(9), so that chart is skipped.
+        charts[0]
+            .set_indicator_source(child, StudySource::Study { id: own.0, plot: 0 })
+            .unwrap();
+        let kept = names(charts[1]);
+        assert_eq!(
+            layout.apply_copy(&mut charts, 0, &LayoutCopy::Studies, &factory),
+            [LayoutCopyIssue {
+                slot: 1,
+                kind: LayoutCopyIssueKind::MissingSource("SMA".into())
+            }]
+        );
+        assert_eq!(names(charts[1]), kept);
     }
 
     /// A copied study on an additional scale gets one apart from the scales the other chart
