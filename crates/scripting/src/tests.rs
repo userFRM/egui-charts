@@ -965,6 +965,297 @@ fn native_history_calls_equal_the_chart_study() {
     }
 }
 
+/// Lower candles and execution-only updates give the same lines as the chart's studies, with
+/// independent requests and execution sources when the script study is cloned onto another chart.
+#[test]
+fn volume_delta_calls_equal_the_chart_study_through_the_widget() {
+    use egui_charts::model::{OrderSide, Tick};
+    use egui_charts::widget::SeriesId;
+
+    let start = "2026-01-02T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let candle = |minute, open: f64, close: f64, volume| {
+        Bar::new(
+            start + chrono::Duration::minutes(minute),
+            open,
+            open.max(close),
+            open.min(close),
+            close,
+            volume,
+        )
+    };
+    let candles = [
+        candle(0, 10.0, 11.0, 5.0),
+        candle(1, 11.0, 10.5, 3.0),
+        candle(60, 10.5, 10.5, 4.0),
+        candle(90, 10.5, 12.0, 6.0),
+        candle(120, 12.0, 11.0, 2.0),
+    ];
+    let chart_bars: Vec<_> = [0, 60, 120]
+        .map(|minute| candle(minute, 10.0, 11.0, 10.0))
+        .into();
+    let trades: Vec<_> = [
+        (10, 10.0, 5.0, Some(OrderSide::Buy)),
+        (20, 10.0, 3.0, Some(OrderSide::Sell)),
+        (70, 11.0, 4.0, None),
+        (80, 11.0, 1.0, Some(OrderSide::Sell)),
+        (130, 10.0, 2.0, Some(OrderSide::Sell)),
+        (150, 12.0, 5.0, Some(OrderSide::Buy)),
+    ]
+    .into_iter()
+    .map(|(minute, price, size, side)| {
+        Tick::new(start + chrono::Duration::minutes(minute), price, size, side)
+    })
+    .collect();
+    let line = |chart: &egui_charts::Chart, id| {
+        chart
+            .indicators()
+            .find(|(at, _)| *at == id)
+            .unwrap()
+            .1
+            .values()
+            .line(0)
+            .to_vec()
+    };
+    let flows = |chart: &egui_charts::Chart, id| {
+        chart
+            .indicators()
+            .find(|(at, _)| *at == id)
+            .unwrap()
+            .1
+            .order_flow_inputs()
+            .to_vec()
+    };
+    let ctx = egui::Context::default();
+    for (name, ticks) in [
+        ("Volume Delta", false),
+        ("Cumulative Volume Delta", false),
+        ("Up/Down Volume", false),
+        ("Volume Delta", true),
+        ("Cumulative Volume Delta", true),
+    ] {
+        for wait in [true, false] {
+            let what = format!("{name}, ticks {ticks}, wait {wait}");
+            let mut chart = egui_charts::ChartBuilder::new()
+                .with_symbol("MAIN")
+                .with_timeframe(Timeframe::Hour1)
+                .build();
+            chart.set_data(SeriesId::MAIN, chart_bars.clone());
+            let args = if ticks {
+                ", aggregation = \"Ticks\""
+            } else {
+                ""
+            };
+            let source = format!("plot(\"x\", study({name:?}{args}));");
+            let script = compile(&source);
+            assert_eq!(script.check(&chart_bars), Ok(()), "{what}");
+            let mut study = ConfiguredStudy::new(Box::new(script.study()));
+            study
+                .set_input("wait_for_close", InputValue::Toggle(wait))
+                .unwrap();
+            let scripted = chart.add_indicator(Box::new(study));
+            let (mut time, mut answered) = (0.0, Vec::new());
+            let mut settle = |chart: &mut egui_charts::Chart| {
+                settle_chart(&ctx, chart, &mut time, &mut answered, &|_| None, None);
+            };
+            settle(&mut chart);
+            if ticks {
+                assert_eq!(flows(&chart, scripted).len(), 1, "{what}");
+            } else {
+                let requests = chart.study_data_requests();
+                assert_eq!(requests.len(), 1, "{what}: {requests:?}");
+                assert_eq!(requests[0].timeframe, Some(Timeframe::Min1), "{what}");
+            }
+            let mut native = IndicatorFactory::new().create(name).unwrap();
+            if ticks {
+                native
+                    .set_input("aggregation", InputValue::Choice(1))
+                    .unwrap();
+            }
+            let native = chart.add_indicator(native);
+            let check = |chart: &egui_charts::Chart, expected: &[f64], step| {
+                let got = line(chart, scripted);
+                let own = line(chart, native);
+                assert!(
+                    same(&own, expected),
+                    "{what}, {step}: native {own:?}, expected {expected:?}"
+                );
+                assert!(
+                    same(&got, &own),
+                    "{what}, {step}: script {got:?}, native {own:?}"
+                );
+            };
+            if ticks {
+                let push = |chart: &egui_charts::Chart, trade: &Tick| {
+                    for id in [native, scripted] {
+                        for flow in flows(chart, id) {
+                            flow.push_trade(&BarClock::new(Timeframe::Hour1), trade);
+                        }
+                    }
+                };
+                for trade in &trades[..5] {
+                    push(&chart, trade);
+                }
+                for id in [native, scripted] {
+                    chart.indicator_mut(id).unwrap();
+                }
+                settle(&mut chart);
+                let cumulative = name == "Cumulative Volume Delta";
+                check(
+                    &chart,
+                    &if cumulative {
+                        [2.0, 5.0, 3.0]
+                    } else {
+                        [2.0, 3.0, -2.0]
+                    },
+                    "executions only",
+                );
+                push(&chart, &trades[5]);
+                chart.update(SeriesId::MAIN, candle(120, 10.0, 12.0, 15.0));
+                settle(&mut chart);
+                check(
+                    &chart,
+                    &if cumulative {
+                        [2.0, 5.0, 8.0]
+                    } else {
+                        [2.0, 3.0, 3.0]
+                    },
+                    "live execution",
+                );
+
+                let cloned = chart
+                    .indicators()
+                    .find(|(id, _)| *id == scripted)
+                    .unwrap()
+                    .1
+                    .clone_box();
+                let mut other = egui_charts::ChartBuilder::new()
+                    .with_symbol("OTHER")
+                    .with_timeframe(Timeframe::Hour1)
+                    .build();
+                other.set_data(SeriesId::MAIN, chart_bars.clone());
+                let clone = other.add_indicator(cloned);
+                settle(&mut other);
+                let inputs = flows(&other, clone);
+                assert_eq!(inputs.len(), 1);
+                inputs[0].push_trade(
+                    &BarClock::new(Timeframe::Hour1),
+                    &Tick::new(start, 1.0, 99.0, Some(OrderSide::Buy)),
+                );
+                other.indicator_mut(clone).unwrap();
+                settle(&mut other);
+                assert_eq!(line(&other, clone)[0], 99.0, "{what}: independent clone");
+                chart.indicator_mut(scripted).unwrap();
+                settle(&mut chart);
+                check(
+                    &chart,
+                    &if cumulative {
+                        [2.0, 5.0, 8.0]
+                    } else {
+                        [2.0, 3.0, 3.0]
+                    },
+                    "other chart's executions",
+                );
+            } else {
+                let request = chart
+                    .study_data_requests()
+                    .into_iter()
+                    .find(|r| r.timeframe == Some(Timeframe::Min1))
+                    .unwrap();
+                chart.set_study_data(request.clone(), candles.to_vec(), None);
+                settle(&mut chart);
+                let (initial, ticked, corrected): (&[f64], &[f64], &[f64]) = match name {
+                    "Volume Delta" => (&[2.0, 2.0, -2.0], &[2.0, 2.0, 1.0], &[4.0, 2.0, 1.0]),
+                    "Cumulative Volume Delta" => {
+                        (&[2.0, 4.0, 2.0], &[2.0, 4.0, 5.0], &[4.0, 6.0, 7.0])
+                    }
+                    _ => (&[5.0, 6.0, 0.0], &[5.0, 6.0, 2.0], &[7.0, 6.0, 2.0]),
+                };
+                check(&chart, initial, "candles supplied");
+                chart.update(SeriesId::MAIN, candle(120, 10.0, 12.0, 10.0));
+                settle(&mut chart);
+                check(&chart, initial, "chart tick");
+                let mut changed = candles.to_vec();
+                changed[4] = candle(120, 12.0, 13.0, 2.0);
+                changed.push(candle(121, 13.0, 12.5, 1.0));
+                chart.set_study_data(request.clone(), changed.clone(), None);
+                settle(&mut chart);
+                check(&chart, ticked, "candle tick");
+                changed[0].volume = 7.0;
+                chart.set_study_data(request, changed, None);
+                settle(&mut chart);
+                check(&chart, corrected, "correction");
+                chart.update(SeriesId::MAIN, candle(180, 10.0, 11.0, 10.0));
+                settle(&mut chart);
+                let mut appended = corrected.to_vec();
+                appended.push(f64::NAN);
+                check(&chart, &appended, "new chart bar without candles");
+                if name == "Volume Delta" {
+                    let cloned = chart
+                        .indicators()
+                        .find(|(id, _)| *id == scripted)
+                        .unwrap()
+                        .1
+                        .clone_box();
+                    let mut other = egui_charts::ChartBuilder::new()
+                        .with_symbol("MAIN")
+                        .with_timeframe(Timeframe::Day1)
+                        .build();
+                    other.set_data(SeriesId::MAIN, vec![chart_bars[0].clone()]);
+                    other.add_indicator(cloned);
+                    for _ in 0..2 {
+                        settle(&mut other);
+                        settle(&mut chart);
+                    }
+                    assert!(
+                        other
+                            .study_data_requests()
+                            .iter()
+                            .all(|r| r.timeframe == Some(Timeframe::Min5))
+                    );
+                    assert!(!other.study_data_requests().is_empty());
+                    assert!(
+                        chart
+                            .study_data_requests()
+                            .iter()
+                            .all(|r| r.timeframe == Some(Timeframe::Min1))
+                    );
+                }
+            }
+            let before = line(&chart, scripted);
+            for id in [native, scripted] {
+                chart.indicator_mut(id).unwrap();
+            }
+            settle(&mut chart);
+            check(&chart, &before, "full recalculation");
+            // A fresh calculation also checks the script, which skips unchanged update calls.
+            let fresh = chart
+                .indicators()
+                .find(|(id, _)| *id == scripted)
+                .unwrap()
+                .1
+                .clone_box();
+            let fresh = chart.add_indicator(fresh);
+            settle(&mut chart);
+            if ticks {
+                for flow in flows(&chart, fresh) {
+                    for trade in &trades {
+                        flow.push_trade(&BarClock::new(Timeframe::Hour1), trade);
+                    }
+                }
+                chart.indicator_mut(fresh).unwrap();
+                settle(&mut chart);
+            }
+            let full = line(&chart, fresh);
+            assert_eq!(full.len(), before.len(), "{what}: fresh calculation");
+            for (bar, (full, before)) in full.iter().zip(&before).enumerate() {
+                assert_eq!(full.to_bits(), before.to_bits(), "{what}: fresh bar {bar}");
+            }
+        }
+    }
+}
+
 /// A run that requests a history the chart has not offered yet leaves the output before it in
 /// place while the study runs, its values, colours, alert conditions, alert messages and drawings:
 /// until a run has read the history, until the chart offers none, and for good when the run that
@@ -1802,6 +2093,9 @@ fn reference_names_compile_as_listed() {
         ("RSI", true),
         ("Advance/Decline Line", true),
         ("Cumulative Volume Index", true),
+        ("Volume Delta", true),
+        ("Cumulative Volume Delta", true),
+        ("Up/Down Volume", true),
         ("Time Price Opportunity", false),
         ("Book Size", false),
     ] {
@@ -1844,6 +2138,22 @@ fn reference_names_compile_as_listed() {
     assert!(!summary.contains("A call gives"), "{summary}");
     let call = compile("plot(\"x\", study(\"Performance\"));").check(&bars(30, 11));
     assert_eq!(call, Ok(()));
+
+    for name in ["Volume Delta", "Cumulative Volume Delta", "Up/Down Volume"] {
+        let entry = studies.iter().find(|study| study.name == name).unwrap();
+        let lower = entry
+            .items
+            .iter()
+            .find(|item| item.name == "lower_interval")
+            .unwrap();
+        let default = if name == "Up/Down Volume" { "1min" } else { "" };
+        assert_eq!(lower.signature, format!("lower_interval = {default:?}"));
+        assert!(!entry.summary.contains("A call gives"));
+        for interval in ["", "1min", "5min"] {
+            let source = format!("plot(\"x\", study({name:?}, lower_interval = {interval:?}));");
+            assert_eq!(compile(&source).check(&bars(3, 11)), Ok(()));
+        }
+    }
 
     let fixture = bars(30, 11);
     for entry in entries
@@ -2392,6 +2702,12 @@ fn run_errors_keep_the_bars_before_them() {
             52,
             20,
             "Trade Rate needs order flow a script cannot supply",
+        ),
+        (
+            "plot(\"x\", if bar_index < 20 { close } else { study(\"Volume Delta\", lower_interval = 5) });",
+            85,
+            20,
+            "Volume Delta input lower_interval takes an interval such as \"1min\" or \"5min\", or \"\" for the one the study picks; got 5",
         ),
         (
             "plot(\"x\", if bar_index < 20 { close } else { \
@@ -3699,6 +4015,21 @@ fn bars_run_again_keep_the_readings_they_were_decided_with() {
 /// bars; an error or a limit ends the orders and withholds the report with its line and bar.
 #[test]
 fn script_orders_and_readings_reach_the_backtest() {
+    use egui_charts::strategies::Strategy;
+    for call in [
+        "study(\"Volume Delta\")",
+        "study(\"Volume Delta\", aggregation = \"Ticks\")",
+        "study(\"Cumulative Volume Delta\")",
+        "study(\"Up/Down Volume\")",
+    ] {
+        let source = format!("if {call} > 0.0 {{ entry(\"Long\", \"long\"); }}");
+        assert_eq!(
+            compile(&source).strategy().validate_inputs(),
+            Err("a strategy script cannot read other histories"),
+            "{call}"
+        );
+    }
+
     // (open, high, low, close) of six one-minute bars.
     let ladder: Vec<_> = [
         (100.0, 100.0, 100.0, 100.0),
