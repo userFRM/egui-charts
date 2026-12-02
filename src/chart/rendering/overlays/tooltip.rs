@@ -203,7 +203,7 @@ pub fn render_tooltip_with_options(
 /// or not at all.
 /// The `instrument`'s symbol heads the grid.
 /// Held values use the horizontal value, OHLC and total volume instead of the hover change row;
-/// optional study rows follow these values. Their card sits beside the bar centred at
+/// study rows follow these values while `show_indicators` is on. Their card sits beside the bar centred at
 /// `hover_pos.x`, 15 px from that line or clear of the `bar_spacing` slot when it is wider, on
 /// the right unless only the left has room, with its top at the pointer and values in semibold.
 pub fn render_floating_tooltip(
@@ -283,18 +283,20 @@ pub fn render_floating_tooltip(
             (label, value, value_color)
         })
         .collect();
-    rows.extend(studies.iter().map(|study| {
-        (
-            study.translated_label(painter.ctx()),
-            study.formatted_value(),
-            // A fully transparent colour holds no RGB, so it has no opaque form.
-            if study.color.a() == 0 {
-                options.text_color
-            } else {
-                study.color.to_opaque()
-            },
-        )
-    }));
+    if options.show_indicators {
+        rows.extend(studies.iter().map(|study| {
+            (
+                study.translated_label(painter.ctx()),
+                study.formatted_value(),
+                // A fully transparent colour holds no RGB, so it has no opaque form.
+                if study.color.a() == 0 {
+                    options.text_color
+                } else {
+                    study.color.to_opaque()
+                },
+            )
+        }));
+    }
 
     if rows.is_empty() {
         return;
@@ -444,6 +446,7 @@ pub fn render_floating_tooltip(
 
 /// Renders tracking tooltip as horizontal bar at top of chart
 /// Shows: SYMBOL  O: xxx  H: xxx  L: xxx  C: xxx  Vol: xxx  (+x.xx%)
+/// and, while `show_indicators` is on, each study plot's value after the volume.
 pub fn render_tracking_tooltip(
     painter: &Painter,
     chart_rect: Rect,
@@ -509,13 +512,15 @@ pub fn render_tracking_tooltip(
         ));
     }
 
-    parts.extend(studies.iter().map(|study| {
-        format!(
-            "{}: {}",
-            study.translated_label(painter.ctx()),
-            study.formatted_value()
-        )
-    }));
+    if options.show_indicators {
+        parts.extend(studies.iter().map(|study| {
+            format!(
+                "{}: {}",
+                study.translated_label(painter.ctx()),
+                study.formatted_value()
+            )
+        }));
+    }
 
     if options.show_change {
         let change_pct = percent_change(candle.open, candle.close);
