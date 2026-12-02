@@ -1827,10 +1827,7 @@ mod tests {
                     if row == 0 {
                         assert!(alone.labels().iter().all(|l| !l.text.contains('(')));
                         assert_eq!(alone.labels()[4].text, "5", "{case}");
-                        assert_eq!(
-                            study.values().value(1, 6),
-                            Some(130.0).filter(|_| sign > 0.0)
-                        );
+                        assert_eq!(study.values().value(1, 6), (sign > 0.0).then_some(130.0));
                     }
                     let mut streamed = study.clone();
                     streamed.calculate(&[]);
