@@ -5,6 +5,7 @@
 
 use egui::text::TextFormat;
 use egui::{Color32, FontId};
+use std::fmt::Write as _;
 
 pub(crate) mod alerts_panel;
 pub(crate) mod calendar;
@@ -37,14 +38,43 @@ fn weighted(size: f32, weight: f32, color: Color32) -> TextFormat {
     format
 }
 
-/// Format price with decimals chosen by its magnitude, so a negative price
-/// keeps the decimals of the positive price of the same size
-fn format_price(price: f64, decimals: Option<u8>) -> String {
-    if !price.is_finite() {
-        return "\u{2014}".to_owned();
+const MAX_AUTO_DECIMALS: u8 = 8;
+
+fn format_fixed_price(price: f64, decimals: u8) -> String {
+    if price.is_finite() {
+        format!("{:.*}", usize::from(decimals), price)
+    } else {
+        "\u{2014}".to_owned()
     }
-    let decimals = decimals.unwrap_or_else(|| price_decimals(price));
-    format!("{:.*}", usize::from(decimals), price)
+}
+
+/// Keep the instrument's decimals as a minimum, or use the magnitude rule without an instrument.
+fn format_price(price: f64, decimals: Option<u8>) -> String {
+    let min = decimals.unwrap_or_else(|| price_decimals(price));
+    if decimals.is_none() || min >= MAX_AUTO_DECIMALS || !price.is_finite() {
+        return format_fixed_price(price, min);
+    }
+
+    // The shortest decimal avoids exposing binary noise in prices such as 1000000000.123.
+    let mut text = price.to_string();
+    let places = text.split_once('.').map_or(0, |(_, digits)| digits.len());
+    let min = usize::from(min);
+    let max = usize::from(MAX_AUTO_DECIMALS);
+    if places < min {
+        if places == 0 {
+            text.push('.');
+        }
+        text.extend(std::iter::repeat_n('0', min - places));
+    } else if places > max {
+        text.clear();
+        write!(text, "{price:.max$}").unwrap();
+        let floor = text.len() - (max - min);
+        text.truncate(floor + text[floor..].trim_end_matches('0').len());
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
 }
 
 /// Decimals of a price label without instrument precision, chosen by the price's magnitude
@@ -55,7 +85,7 @@ fn price_decimals(price: f64) -> u8 {
         m if m >= 10.0 => 2,
         m if m >= 1.0 => 4,
         m if m >= 0.001 => 6,
-        _ => 8,
+        _ => MAX_AUTO_DECIMALS,
     }
 }
 
@@ -81,7 +111,8 @@ mod tests {
         fn hotlist(&self, _: HotlistQuery, reply: Reply<Vec<HotlistEntry>>) {
             let mut first = HotlistEntry::new("AAA", 123.45, 12.34);
             first.figure = Some(("Volume".into(), "123.4M".into()));
-            let mut wide = HotlistEntry::new("C", 10.0, 0.0);
+            let mut wide = HotlistEntry::new("C", 10.125, 0.0);
+            wide.price_decimals = Some(2);
             wide.figure = Some(("Volume".into(), "1,234,567,890.00".into()));
             reply.send(Ok(vec![first, HotlistEntry::new("B", 10.0, 0.0), wide]));
         }
@@ -296,6 +327,7 @@ mod tests {
                                 "Volume",
                                 "+12.34%",
                                 "123.4M",
+                                "10.125",
                                 "All exchanges",
                                 "All countries",
                             ] {
@@ -362,11 +394,22 @@ mod tests {
         assert_eq!(format_price(50000.0, None), "50000");
         assert_eq!(format_price(1234.5, None), "1234.5");
         assert_eq!(format_price(99.99, None), "99.99");
+        assert_eq!(format_price(100.125, None), "100.12");
         assert_eq!(format_price(1.2345, None), "1.2345");
         assert_eq!(format_price(0.001234, None), "0.001234");
         assert_eq!(format_price(-37.63, None), "-37.63");
         for (price, decimals, expected) in [
             (50000.25, 2, "50000.25"),
+            (100.25, 2, "100.25"),
+            (100.125, 2, "100.125"),
+            (100.125, 0, "100.125"),
+            (-100.125, 2, "-100.125"),
+            (100.1, 2, "100.10"),
+            (1_000_000_000.123, 2, "1000000000.123"),
+            (0.1 + 0.2, 2, "0.30"),
+            (1.0 / 512.0, 2, "0.00195312"),
+            (9.999_999_999, 0, "10"),
+            (1.25, 10, "1.2500000000"),
             (-37.625, 3, "-37.625"),
             (0.0, 2, "0.00"),
             (1.2345, 4, "1.2345"),

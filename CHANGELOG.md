@@ -28,6 +28,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))
+
 - Time and sales now distinguishes an empty tape from trades hidden by the size filter. Removing the filter shows the retained trades. ([#4658](https://github.com/userFRM/egui-charts/issues/4658))
 
 - Opening a News or Highlights notification shows the original publication and keeps it open across feed refreshes. ([#4387](https://github.com/userFRM/egui-charts/issues/4387))
