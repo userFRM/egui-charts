@@ -5,7 +5,9 @@ use super::{ChartLayout, MAX_CHARTS};
 use crate::chart::overlays::BubbleGrouping;
 use crate::config::ChartConfig;
 use crate::model::{Bar, ChartType, ChartTypeParams, FootprintIntensity, TradeProfileSettings};
-use crate::studies::{Indicator, IndicatorFactory, InputValue, StudySource, StudyTemplateSet};
+use crate::studies::{
+    Indicator, IndicatorFactory, InputValue, StudySource, StudyTemplate, StudyTemplateSet,
+};
 use crate::widget::settings::ChartSettingsState;
 use crate::widget::studies::reads_study;
 use crate::widget::study_templates::{Keep, NO_STUDY};
@@ -236,7 +238,7 @@ impl CopiedStudies {
             issues.push(LayoutCopyIssueKind::NoHistory);
         }
         let mut built: Vec<Box<dyn Indicator>> = Vec::new();
-        let mut ids = Vec::new();
+        let mut positions = Vec::new();
         for (at, template) in self.set.studies.iter().enumerate() {
             let linked = template.inputs.iter().any(|(_, value)| {
                 matches!(value, InputValue::Source(StudySource::Study { id, .. }) if *id != NO_STUDY)
@@ -253,20 +255,67 @@ impl CopiedStudies {
                 Ok(study) if !self.keep.adds(study.as_ref()) => {}
                 Ok(study) => {
                     built.push(chart.configure_indicator(study));
-                    // The set's links name a study by its position in the set.
-                    ids.push(SeriesId(at));
+                    positions.push(at);
                 }
             }
         }
+        // Keep destination ids for kept studies and put copied studies above them.
+        let mut ids: Vec<_> = positions
+            .iter()
+            .map(|&at| SeriesId(chart.next_series + at))
+            .collect();
         if let Ok(studies) = self
             .set
             .studies
             .iter()
             .map(|template| template.create_with(factory))
             .collect::<Result<Vec<_>, _>>()
-            && let Err(study) = chart.kept_counterparts(&self.set, &studies, self.keep)
         {
-            issues.push(LayoutCopyIssueKind::MissingSource(study));
+            match chart.kept_counterparts(&self.set, &studies, self.keep) {
+                Err(study) => issues.push(LayoutCopyIssueKind::MissingSource(study)),
+                Ok(kept_as) => {
+                    let parents: Vec<_> = studies
+                        .iter()
+                        .zip(kept_as)
+                        .enumerate()
+                        .map(|(at, (study, kept))| {
+                            if self.keep.adds(study.as_ref()) {
+                                Some((SeriesId(chart.next_series + at), study.as_ref()))
+                            } else {
+                                kept.and_then(|id| chart.indicators().find(|(own, _)| *own == id))
+                            }
+                        })
+                        .collect();
+                    for study in &mut built {
+                        for input in study.inputs() {
+                            if let InputValue::Source(StudySource::Study { id, plot }) = input.value
+                            {
+                                let (id, plot) = parents
+                                    .get(id)
+                                    .copied()
+                                    .flatten()
+                                    .map_or((usize::MAX, plot), |(id, read)| {
+                                        (id.0, StudyTemplate::upgraded_output(read, plot))
+                                    });
+                                study
+                                    .set_input(
+                                        &input.id,
+                                        InputValue::Source(StudySource::Study { id, plot }),
+                                    )
+                                    .expect("validated study source");
+                            }
+                        }
+                    }
+                    // Include kept dependencies in both calculation and waiting propagation.
+                    for (id, study) in chart
+                        .indicators()
+                        .filter(|(_, study)| self.keep.keeps(*study))
+                    {
+                        ids.push(id);
+                        built.push(study.clone_box());
+                    }
+                }
+            }
         }
         let requests = built
             .iter()
@@ -302,9 +351,9 @@ impl CopiedStudies {
                     .iter()
                     .any(|request| sources.iter().all(|source| &source.request != request));
         }
-        for ((study, id), waiting) in built.iter().zip(&ids).zip(waiting) {
-            if self.draws[id.0] && !no_bars && !unbuilt && !waiting && !draws(study.as_ref()) {
-                let name = self.set.studies[id.0].name.clone();
+        for ((study, &at), waiting) in built.iter().zip(&positions).zip(waiting) {
+            if self.draws[at] && !no_bars && !unbuilt && !waiting && !draws(study.as_ref()) {
+                let name = self.set.studies[at].name.clone();
                 issues.push(LayoutCopyIssueKind::ShortHistory(name));
             }
         }
@@ -1937,31 +1986,63 @@ mod tests {
     /// as a study reading prices is.
     #[test]
     fn short_history_is_reported_for_a_linked_study() {
-        let (mut a, mut short, mut long) = (chart(50), chart(20), chart(50));
-        let rsi = a.add_indicator(Box::new(RSI::new(5)));
-        let mean = a.add_indicator(Box::new(SMA::new(30)));
-        a.set_indicator_source(mean, StudySource::Study { id: rsi.0, plot: 0 })
-            .unwrap();
-        a.move_indicator_to_pane(mean, rsi);
-        a.recalculate_studies();
-        assert!(a.indicators().all(|(_, study)| draws(study)));
-        let factory = IndicatorFactory::new();
-        let mut layout = layout();
-        let mut charts = [&mut a, &mut short, &mut long];
-        // RSI(5) has values from the sixth bar, so an SMA of 30 of them needs 35 bars.
-        assert_eq!(
-            layout.apply_copy(&mut charts, 0, &LayoutCopy::Studies, &factory),
-            [LayoutCopyIssue {
-                slot: 1,
-                kind: LayoutCopyIssueKind::ShortHistory("SMA".into()),
-            }],
-        );
-        charts[1].recalculate_studies();
-        let drawn: Vec<_> = charts[1]
-            .indicators()
-            .map(|(_, study)| (study.name().to_owned(), draws(study)))
-            .collect();
-        assert_eq!(drawn, [("RSI".to_owned(), true), ("SMA".to_owned(), false)]);
+        // RSI(5) starts on bar six: its 3-bar mean needs eight bars, its 30-bar mean 35.
+        for (protected, length, short_bars) in [(false, 30, 20), (true, 3, 7), (true, 30, 20)] {
+            let (mut a, mut short, mut long) = (chart(50), chart(short_bars), chart(50));
+            let rsi = a.add_indicator(Box::new(RSI::new(5)));
+            let mean = a.add_indicator(Box::new(SMA::new(length)));
+            a.set_indicator_source(mean, StudySource::Study { id: rsi.0, plot: 0 })
+                .unwrap();
+            a.move_indicator_to_pane(mean, rsi);
+            if protected {
+                assert!(a.set_indicator_user_edit_enabled(rsi, false));
+                for destination in [&mut short, &mut long] {
+                    // Give the kept source a different chart id from the source's RSI.
+                    destination.add_indicator(Box::new(SMA::new(2)));
+                    let own = destination.add_indicator(Box::new(RSI::new(5)));
+                    assert!(destination.set_indicator_user_edit_enabled(own, false));
+                }
+            }
+            a.recalculate_studies();
+            assert!(a.indicators().all(|(_, study)| draws(study)));
+            let factory = IndicatorFactory::new();
+            let mut layout = layout();
+            let mut charts = [&mut a, &mut short, &mut long];
+            assert_eq!(
+                layout.apply_copy(&mut charts, 0, &LayoutCopy::Studies, &factory),
+                [LayoutCopyIssue {
+                    slot: 1,
+                    kind: LayoutCopyIssueKind::ShortHistory("SMA".into()),
+                }],
+                "protected {protected}, length {length}",
+            );
+            for (slot, expected) in [(1, false), (2, true)] {
+                charts[slot].recalculate_studies();
+                let studies: Vec<_> = charts[slot].indicators().collect();
+                assert_eq!(studies.len(), 2);
+                assert!(draws(studies[0].1));
+                assert_eq!(draws(studies[1].1), expected);
+                assert_eq!(
+                    studies[1].1.source(),
+                    Some(StudySource::Study {
+                        id: studies[0].0.0,
+                        plot: 0
+                    }),
+                );
+                if expected {
+                    assert_eq!(
+                        studies[1].1.values().value(0, 49),
+                        charts[0]
+                            .indicators()
+                            .last()
+                            .unwrap()
+                            .1
+                            .values()
+                            .value(0, 49)
+                    );
+                }
+            }
+        }
     }
 
     /// A study copied to a Renko chart draws on its bricks, not its bars: it is reported when they
@@ -2049,6 +2130,14 @@ mod tests {
             .unwrap();
         charts[0].recalculate_studies();
         assert!(charts[0].indicators().all(|(_, study)| draws(study)));
+        let issues = pair().copy_issues(&charts, 0, &LayoutCopy::Studies, &factory);
+        assert_eq!(issues, []);
+
+        // Waiting also propagates through a kept source whose id differs on the destination.
+        assert!(charts[0].set_indicator_user_edit_enabled(delta, false));
+        charts[1].add_indicator(Box::new(RSI::new(5)));
+        let own = charts[1].add_indicator(Box::new(crate::studies::VolumeDelta::new()));
+        assert!(charts[1].set_indicator_user_edit_enabled(own, false));
         let issues = pair().copy_issues(&charts, 0, &LayoutCopy::Studies, &factory);
         assert_eq!(issues, []);
     }
