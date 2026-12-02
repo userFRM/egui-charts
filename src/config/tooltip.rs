@@ -107,6 +107,7 @@ pub struct TooltipOptions {
 
     /// Include volume study plot details in held values, in addition to total volume.
     /// Other study values and hover readouts retain their existing visibility.
+    /// Has no effect while `show_indicators` is off.
     #[serde(default)]
     pub show_volume_details: bool,
 
@@ -116,7 +117,8 @@ pub struct TooltipOptions {
     /// Show ts
     pub show_time: bool,
 
-    /// Show indicator values (if indicators are present)
+    /// Show the values of visible study plots in the floating and tracking readouts.
+    /// The legend and the data window are not affected. Default: true.
     pub show_indicators: bool,
 
     /// Magnifier zoom level (2.0 = 2x zoom, 3.0 = 3x zoom), drawn within 0.1 to 100 (NaN as 0.1)
