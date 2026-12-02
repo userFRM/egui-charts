@@ -601,6 +601,7 @@ fn pending_resolution_and_changed_instrument_have_distinct_refusals() {
         .send(Ok(FeedCapabilities::default()));
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(0.5)));
+    frames.run(&mut chart);
     feed.page().send(page(Vec::new(), true));
     frames.run(&mut chart);
     feed.trades

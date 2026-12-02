@@ -16,6 +16,21 @@ fn resolve(feed: &Script) {
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
 }
 
+// Loads candles, then reloads the known instrument as a footprint chart: its page is asked for
+// before resolve answers again, so the first prepared page can see the history it answers.
+#[cfg(any(feature = "drawings", feature = "studies"))]
+fn reload_known(chart: &mut Chart, feed: &Script, frames: &mut Frames, history: &[Bar]) {
+    chart.set_chart_type(ChartType::Candles);
+    frames.run(chart);
+    resolve(feed);
+    frames.run(chart);
+    feed.page().send(page(history.to_vec(), true));
+    frames.run(chart);
+    chart.set_chart_type(ChartType::VolumeFootprint);
+    chart.reload_feed();
+    frames.run(chart);
+}
+
 fn request(feed: &Script) -> FootprintRequest {
     let requests = footprint_requests(feed);
     assert_eq!(requests.len(), 1, "one prepared page: {requests:?}");
@@ -52,8 +67,9 @@ fn bounded_latest_page_preserves_the_live_join_and_loads_an_older_view() {
     let history = bars(400);
     let mut frames = Frames::new();
     frames.run(&mut chart);
-    feed.page().send(page(history.clone(), true));
     resolve(&feed);
+    frames.run(&mut chart);
+    feed.page().send(page(history.clone(), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
     let latest = request(&feed);
@@ -112,8 +128,9 @@ fn loaded_latest(
     let (mut chart, feed) = chart_and_feed();
     let mut frames = Frames::new();
     frames.run(&mut chart);
-    feed.page().send(page(history.to_vec(), true));
     resolve(&feed);
+    frames.run(&mut chart);
+    feed.page().send(page(history.to_vec(), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
     let latest = request(&feed);
@@ -247,6 +264,7 @@ fn restoring_a_view_and_new_clock_in_the_pane_waits_for_rebinding() {
 
     frames.run(&mut chart);
     resolve(&feed);
+    frames.run(&mut chart);
     feed.page().send(page(history, true));
     frames.run(&mut chart);
     frames.run(&mut chart);
@@ -282,6 +300,7 @@ fn delayed_candles_without_a_layout_do_not_stall_or_certify_missing_rows() {
     answer(&feed, &pending, &history, cutoff);
     frames.run(&mut chart);
     resolve(&next);
+    frames.run(&mut chart);
     next.page().send(page(history.clone(), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
@@ -302,7 +321,7 @@ fn visible_profile_anchor_widens_the_first_page() {
     let (mut chart, feed) = chart_and_feed();
     let history = bars(400);
     let mut frames = Frames::new();
-    frames.run(&mut chart);
+    reload_known(&mut chart, &feed, &mut frames, &history);
     feed.page().send(page(history.clone(), true));
     frames.run(&mut chart);
     let mut drawing = Drawing::new(1, DrawingToolType::AnchoredVolumeProfile);
@@ -353,7 +372,7 @@ fn fixed_study_profile_keeps_its_offscreen_execution_volume() {
     let (mut chart, feed) = chart_and_feed();
     let history = bars(400);
     let mut frames = Frames::new();
-    frames.run(&mut chart);
+    reload_known(&mut chart, &feed, &mut frames, &history);
     feed.page().send(page(history.clone(), true));
     let study =
         crate::studies::VolProfileFixed::new(4).with_range(history[75].time, history[399].time);

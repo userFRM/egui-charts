@@ -903,14 +903,43 @@ impl Chart {
         let mut time_response =
             shared_plot.map_or_else(|| response.clone(), |plot| response.union(plot.clone()));
         time_response.flags.remove(readout_flags);
-        // Handle tracking mode
-        self.handle_tracking_mode(ui, &time_response);
 
         // Request focus on hover for keyboard shortcuts
         self.request_focus_if_needed(&mut time_response);
 
         // Handle keyboard shortcuts
+        let presses = |events: &[egui::Event]| {
+            use egui::Key::{Enter, Space};
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Enter | Space,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        // `raw` keeps the presses a host dispatched before showing the chart; only `events` has
+        // those it added itself.
+        let pressed = ui.input(|i| presses(&i.raw.events).max(presses(&i.events)));
         self.handle_keyboard_shortcuts(ui, &time_response, chart_width, chart_rect.min.x);
+        // egui reads Enter or Space on the focused chart as a click. A key a shortcut took, such as
+        // Enter finishing a path, is not also a click at the pointer, nor are the repeats of a held
+        // key that came with it.
+        if ui.input(|i| presses(&i.events)) < pressed {
+            for taken in [&mut response, &mut shown, &mut time_response] {
+                taken
+                    .flags
+                    .remove(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
+        }
+        // Handle tracking mode, after the keys: one a shortcut took is not a click that ends it.
+        self.handle_tracking_mode(ui, &time_response);
         // The market order keys press the buttons of the frame the user saw; this frame sets
         // the flag again where it draws them.
         self.quote_buttons = false;
