@@ -6,6 +6,7 @@ use super::program::{Prototype, ScriptSpec, Span};
 use super::series::{Columns, Field, SeriesRef};
 use super::{ChartContext, Native, Run, data};
 use chrono::{DateTime, Utc};
+use egui_charts::data::OrderFlowInput;
 use egui_charts::studies::{
     ConfiguredStudy, Indicator, IndicatorFactory, InputKind, InputValue, StudyDataRequest,
     StudySource,
@@ -125,11 +126,16 @@ pub(crate) fn unreadable(name: &str, study: &dyn Indicator) -> Option<String> {
 }
 
 /// Why study `name`, with the inputs a call gives, cannot run on a script's bars, checked on the
-/// first bar the call runs: it needs order flow, which only the chart supplies. The histories a
-/// study requests, the script's study requests from the chart in turn.
+/// first bar the call runs: it needs order flow other than that of [`relayed`] studies. The
+/// histories a study requests, the script's study requests from the chart in turn.
 pub(crate) fn unsupplied(name: &str, study: &dyn Indicator) -> Option<String> {
-    (!study.order_flow_inputs().is_empty())
+    (!relayed(study) && !study.order_flow_inputs().is_empty())
         .then(|| format!("{name} needs order flow a script cannot supply"))
+}
+
+/// Whether the chart supplies the lower-interval candles and executions for this study's calls.
+pub(crate) fn relayed(study: &dyn Indicator) -> bool {
+    ["Volume Delta", "Cumulative Volume Delta", "Up/Down Volume"].contains(&study.registered_name())
 }
 
 /// The earlier of two times a study reads a history from, `None` standing for `first`, the time
@@ -184,6 +190,9 @@ fn value(kind: &InputKind, arg: &Arg) -> Option<InputValue> {
         (InputKind::Text, Arg::Text(text)) => InputValue::Text(text.clone()),
         (InputKind::Symbol, Arg::Text(text)) => InputValue::Symbol(text.clone()),
         (InputKind::Timeframe, Arg::Text(text)) => InputValue::Timeframe(data::interval(text)?),
+        (InputKind::AutoTimeframe(_), Arg::Text(text)) => {
+            InputValue::Timeframe(data::interval(text)?)
+        }
         (InputKind::Source, Arg::Series(SeriesRef::Price(price))) => {
             InputValue::Source(StudySource::Price(*price))
         }
@@ -216,6 +225,9 @@ pub(crate) fn takes(kind: &InputKind, columns: bool) -> String {
         InputKind::Symbol => "one line of text without spaces around it".into(),
         InputKind::Timeframe => {
             "an interval such as \"5min\", \"1h\" or \"1D\", or \"\" for the chart's".into()
+        }
+        InputKind::AutoTimeframe(_) => {
+            "an interval such as \"1min\" or \"5min\", or \"\" for the one the study picks".into()
         }
         InputKind::Source if columns => {
             "a price, a price of a `bars` history, the source input or a study call".into()
@@ -261,12 +273,13 @@ impl Instance {
         site: usize,
         args: Vec<Arg>,
         span: Span,
+        template: &Prototype,
         chart: &ChartContext,
         strategy: bool,
     ) -> Result<Self, Refusal> {
         let decl = &spec.studies[site];
         let name = &decl.name;
-        let mut study = decl.prototype.lock().clone_box();
+        let mut study = template.lock().clone_box();
         // Over the bars of another history the chart's context does not hold.
         let history = |arg: &Arg| matches!(arg, Arg::Series(SeriesRef::History { .. }));
         if !args.iter().any(history) {
@@ -448,7 +461,13 @@ impl Run {
         }
         let spec = self.spec.clone();
         let strategy = self.decision.is_some();
-        let instance = Instance::new(&spec, site, args, span, &self.chart, strategy)?;
+        let template = self.templates[site].get_or_insert_with(|| {
+            // Calls at one site keep the same independent inputs across recomputations.
+            Prototype(Arc::new(Mutex::new(
+                spec.studies[site].prototype.lock().clone_for_export(),
+            )))
+        });
+        let instance = Instance::new(&spec, site, args, span, template, &self.chart, strategy)?;
         self.instances.push(instance);
         self.columns.studies.push(Vec::new());
         if self.bytes() > self.clock.limits.memory {
@@ -509,6 +528,20 @@ impl Run {
             .iter()
             .find(reads)
             .map(|instance| instance.span)
+    }
+
+    /// The execution inputs of the studies called, once per call site, in call order.
+    pub fn flows(&self) -> Vec<OrderFlowInput> {
+        let mut sites = Vec::new();
+        let mut flows = Vec::new();
+        for instance in &self.instances {
+            let inputs = instance.study.order_flow_inputs();
+            if !inputs.is_empty() && !sites.contains(&instance.site) {
+                sites.push(instance.site);
+                flows.extend_from_slice(inputs);
+            }
+        }
+        flows
     }
 }
 

@@ -768,7 +768,7 @@ fn written(kind: &InputKind, value: &InputValue) -> Option<String> {
         (InputKind::Choice(labels), InputValue::Choice(at)) => format!("{:?}", labels.get(*at)?),
         (InputKind::Text, InputValue::Text(text))
         | (InputKind::Symbol, InputValue::Symbol(text)) => format!("{text:?}"),
-        (InputKind::Timeframe, InputValue::Timeframe(interval)) => {
+        (InputKind::Timeframe | InputKind::AutoTimeframe(_), InputValue::Timeframe(interval)) => {
             format!(
                 "{:?}",
                 interval.map_or_else(String::new, |interval| interval.to_string())
