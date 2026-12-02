@@ -1041,7 +1041,7 @@ mod tests {
             let mut factory = IndicatorFactory::new();
             let source = format!(
                 "input source = source(\"Source\", close); input delta = bool(\"Delta\", false); \
-                 plot(\"x\", if delta {{ study({called:?}) }} else {{ source }});"
+                 plot(\"x\", if delta {{ source + study({called:?}) }} else {{ source }});"
             );
             let script =
                 egui_charts_scripting::Script::compile("Linked delta", &source, &factory).unwrap();
@@ -1134,6 +1134,108 @@ mod tests {
             assert_eq!(study.source(), Some(link));
             assert!(study.data_requests().is_empty());
             assert!(matches!(study.calculation(), Some(Calculation::Done(_))));
+
+            // A saved price Source reaches the calculation before and after history discovery.
+            use egui_charts::model::{BarClock, PriceSource, Timeframe};
+            use egui_charts::studies::{Indicator, StudyData};
+            let mut priced = older.clone();
+            let open = StudySource::Price(PriceSource::Open);
+            priced
+                .inputs
+                .iter_mut()
+                .find(|(id, _)| id == "source")
+                .unwrap()
+                .1 = InputValue::Source(open);
+            let mut study = priced.create_with(&factory).unwrap();
+            study.set_timeframe(Timeframe::Hour1);
+            study.set_bar_clock(&BarClock::new(Timeframe::Hour1));
+            let mut bar = Bar::from_value(chrono::DateTime::UNIX_EPOCH, 10.0);
+            bar.high = 20.0;
+            bar.close = 20.0;
+            bar.volume = 5.0;
+            let bars = [bar];
+            let mut candle = bars[0].clone();
+            candle.high = 11.0;
+            candle.close = 11.0;
+            let candles = [candle];
+            let calculate = |study: &mut dyn Indicator, histories: &[StudyData<'_>]| {
+                let until = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    study.update_data(&bars, 0, histories);
+                    match study.calculation() {
+                        Some(Calculation::Running(_)) => {
+                            assert!(std::time::Instant::now() < until, "{called}: timed out");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Some(Calculation::Done(_)) => break,
+                        other => panic!("{called}: {other:?}"),
+                    }
+                }
+                assert_eq!(study.source(), Some(open));
+            };
+            calculate(study.as_mut(), &[]);
+            assert_eq!(study.values().value(0, 0), Some(10.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(true)).unwrap();
+            calculate(study.as_mut(), &[]);
+            let requests = study.data_requests();
+            assert_eq!(requests.len(), 1, "{called}");
+            assert_eq!(requests[0].timeframe, Some(Timeframe::Min1));
+            let history = StudyData {
+                request: requests[0].clone(),
+                bars: &candles,
+                clock: BarClock::new(Timeframe::Min1),
+                instrument: None,
+                timeframe: Timeframe::Min1,
+                chart: None,
+            };
+            calculate(study.as_mut(), std::slice::from_ref(&history));
+            assert_eq!(study.values().value(0, 0), Some(15.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(false)).unwrap();
+            calculate(study.as_mut(), std::slice::from_ref(&history));
+            assert_eq!(study.values().value(0, 0), Some(10.0), "{called}");
+            let restored = StudyTemplate::from_study(study.as_ref());
+            assert_eq!(restored.inputs.len(), priced.inputs.len());
+            for input in &priced.inputs {
+                assert_eq!(
+                    restored.inputs.iter().find(|(id, _)| id == &input.0),
+                    Some(input),
+                    "{called}: {}",
+                    input.0
+                );
+            }
+            assert_eq!(restored.settings, priced.settings);
+
+            // Supplying candles cannot silently replace an incompatible study-output Source.
+            study.set_input("source", InputValue::Source(link)).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                study.update_source(&bars, 0, &[30.0]);
+                match study.calculation() {
+                    Some(Calculation::Running(_)) => {
+                        assert!(std::time::Instant::now() < until, "{called}: timed out");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Some(Calculation::Done(_)) => break,
+                    other => panic!("{called}: {other:?}"),
+                }
+            }
+            assert_eq!(study.values().value(0, 0), Some(30.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(true)).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                study.update_data(&bars, 0, std::slice::from_ref(&history));
+                if !matches!(study.calculation(), Some(Calculation::Running(_))) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "{called}: timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                matches!(study.calculation(), Some(Calculation::Stopped(message))
+                if message.contains("Source") && message.contains("histories"))
+            );
+            assert_eq!(study.source(), Some(link));
+            assert_eq!(study.values().value(0, 0), Some(30.0), "{called}");
         }
     }
 

@@ -434,12 +434,12 @@ impl ScriptState {
                         ((request, supplied), start)
                     })
                     .unzip();
-                // Source routing must stay intact when a call discovers incompatible histories.
+                // Price selections stay in the inputs; a fed study output cannot read histories.
                 if self.fed.is_some() && !self.native.is_empty() {
                     self.held.clear();
                     self.reset = true;
                     let calculation = Calculation::Stopped(
-                        "This Source cannot be combined with requested histories; use the script's default price Source or disable the history call".into(),
+                        "This Source cannot be combined with requested histories; choose a price Source or disable the history call".into(),
                     );
                     self.last = Some(calculation.clone());
                     return calculation;
