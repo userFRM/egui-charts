@@ -12096,6 +12096,10 @@ mod tests {
             let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
             cc.storage = Some(&storage);
             let mut app = DemoApp::new(&cc);
+            assert!(
+                app.drawing_toolbar.state.custom_favorites.is_empty(),
+                "{document:?}"
+            );
             assert_eq!(
                 app.drawing_toolbar.state.cursor_favorites, expected,
                 "{document:?}"

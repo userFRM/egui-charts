@@ -80,7 +80,8 @@ mod tests {
     use egui::accesskit::Role;
 
     /// The registered pin is picked from quick search and from its toolbar flyout, drawn,
-    /// edited in its properties dialog, undone, redone and opened again after a restart: #4162.
+    /// edited in its properties dialog, undone, redone and opened again after a restart, and
+    /// its star kept: #4162, #4638.
     #[test]
     fn registered_pin_is_picked_drawn_edited_undone_and_reopened() {
         let ctx = egui::Context::default();
@@ -177,6 +178,8 @@ mod tests {
         assert_eq!(app.chart.drawings().active_custom_tool(), None);
 
         click(&mut app, Role::Button, "Text");
+        click(&mut app, Role::Button, "Favourite Pin marker");
+        assert_eq!(app.drawing_toolbar.state.custom_favorites, [PIN]);
         click(&mut app, Role::MenuItem, "Pin marker");
         assert_eq!(app.chart.drawings().active_custom_tool(), Some(PIN));
 
@@ -231,6 +234,19 @@ mod tests {
         let mut app = DemoApp::new(&cc);
         app.poll_storage(&ctx);
         settle(&mut app, &ctx);
+        assert_eq!(app.drawing_toolbar.state.custom_favorites, [PIN]);
+        assert_eq!(app.drawing_toolbar.state.sel_custom_tool, None);
+        let output = frame(&mut app, vec![]);
+        let on_strip = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::Button && node.label() == Some("Pin marker"));
+        output.drop_without_applying_deltas();
+        assert!(on_strip, "the starred pin is on the favourites strip");
         let reopened = pins(&app);
         assert_eq!(reopened.len(), 1);
         assert_eq!(reopened[0].custom_settings, large);
