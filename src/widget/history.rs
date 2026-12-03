@@ -263,6 +263,7 @@ struct MainSeries {
 struct StudyChange {
     id: SeriesId,
     before: Option<Study>,
+    replaced: bool,
 }
 
 struct Study {
@@ -782,7 +783,7 @@ impl Chart {
         action.studies.retain(
             |change| match (&change.before, Study::capture(self, change.id)) {
                 (None, None) => false,
-                (Some(before), Some(after)) => !before.same(&after),
+                (Some(before), Some(after)) => change.replaced || !before.same(&after),
                 _ => true,
             },
         );
@@ -1013,7 +1014,27 @@ impl Chart {
                 .unwrap()
                 .before
                 .studies
-                .push(StudyChange { id, before });
+                .push(StudyChange {
+                    id,
+                    before,
+                    replaced: false,
+                });
+        }
+    }
+
+    /// Keeps the original implementation for a replacement whose series id did not change.
+    pub(super) fn retain_replaced_study(&mut self, id: SeriesId, indicator: Box<dyn Indicator>) {
+        if let Some(change) = self.history.pending.as_mut().and_then(|pending| {
+            pending
+                .before
+                .studies
+                .iter_mut()
+                .find(|change| change.id == id)
+        }) && !change.replaced
+            && let Some(before) = &mut change.before
+        {
+            change.replaced = true;
+            before.indicator = Some(indicator);
         }
     }
 
@@ -1034,7 +1055,10 @@ impl Chart {
                 .flat_map(|action| &mut action.studies)
                 .find(|change| change.id == id && change.before.is_some())
         };
-        if let Some(study) = change.and_then(|change| change.before.as_mut()) {
+        if let Some(study) = change
+            .filter(|change| !change.replaced)
+            .and_then(|change| change.before.as_mut())
+        {
             study.indicator = Some(indicator);
         }
     }
@@ -1260,15 +1284,19 @@ impl Chart {
         let restore: Option<Vec<_>> = action
             .studies
             .iter()
-            .filter_map(|change| change.before.as_ref().map(|study| (change.id, study)))
-            .map(|(id, study)| {
-                let original = self
+            .filter_map(|change| change.before.as_ref().map(|study| (change, study)))
+            .map(|(change, study)| {
+                let id = change.id;
+                let current = self
                     .study_ids
                     .iter()
                     .position(|candidate| *candidate == id)
-                    .map(|at| self.studies.indicators()[at].as_ref())
-                    .or(study.indicator.as_deref())
-                    .or_else(|| {
+                    .map(|at| self.studies.indicators()[at].as_ref());
+                let stored = study.indicator.as_deref();
+                let original = if change.replaced {
+                    stored
+                } else {
+                    current.or(stored).or_else(|| {
                         self.history
                             .undo
                             .iter()
@@ -1276,11 +1304,13 @@ impl Chart {
                             .flat_map(|action| &action.studies)
                             .filter(|change| change.id == id)
                             .find_map(|change| change.before.as_ref()?.indicator.as_deref())
-                    })?;
+                    })
+                }?;
                 let mut indicator = original.clone_box();
                 let mut settings = study.settings.clone();
                 // Editing permission belongs to the host, independently of user history.
-                settings.settings.user_edit_enabled = original.settings().user_edit_enabled;
+                settings.settings.user_edit_enabled =
+                    current.unwrap_or(original).settings().user_edit_enabled;
                 indicator.restore_settings(&settings).ok()?;
                 Some((
                     id,
@@ -1475,7 +1505,7 @@ impl Chart {
         let show_price_targets = self.show_price_targets;
         for (change, current) in action.studies.iter().zip(&mut current) {
             let indicator = self.take_study(change.id);
-            if change.before.is_none()
+            if (change.before.is_none() || change.replaced)
                 && let Some(current) = current
             {
                 current.indicator = indicator;

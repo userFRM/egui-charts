@@ -370,36 +370,19 @@ impl Terminal {
     }
 
     fn replace_applied_study(&mut self, title: &str, script: &Script) -> Result<(), String> {
-        let chart = self.chart();
-        let previous: Vec<_> = chart
+        let previous = self
+            .chart()
             .indicators()
-            .filter(|(_, study)| study.registered_name() == title)
-            .map(|(id, _)| id)
-            .collect();
-        if previous.is_empty() {
+            .find(|(_, study)| study.registered_name() == title)
+            .map(|(id, _)| id);
+        let Some(id) = previous else {
             return self.try_add_study(Box::new(script.study()));
-        }
-
-        // A script made with its default inputs does not read another chart study.
-        // Check room for its replacement before touching the current chart.
-        let kept = chart.indicators().count() - previous.len();
-        if chart.study_limit().is_some_and(|limit| kept >= limit) {
-            return Err("Study limit reached".to_owned());
-        }
-        if previous
-            .iter()
-            .any(|&id| !chart.indicator_user_edit_enabled(id))
-        {
-            return Err(format!("The study {title} is read-only."));
-        }
+        };
         self.user_action(|terminal| {
-            let chart = terminal.chart_mut();
-            for id in previous {
-                chart.remove_series(id);
-            }
-            chart.add_indicator(Box::new(script.study()));
-        });
-        Ok(())
+            terminal
+                .chart_mut()
+                .try_replace_indicator(id, Box::new(script.study()))
+        })
     }
 
     pub(super) fn open_study_script(&mut self) {
@@ -703,33 +686,77 @@ mod tests {
                 .chart()
                 .indicators()
                 .filter(|(_, study)| study.registered_name() == title)
-                .map(|(id, study)| (id, study.line_names()[0].clone()))
+                .map(|(id, _)| id)
                 .collect::<Vec<_>>()
         };
+        let wait_for = |terminal: &mut Terminal, id: SeriesId, expected| {
+            for _ in 0..100 {
+                frame(terminal, SIZE, vec![]);
+                if terminal.chart().indicators().any(|(study_id, study)| {
+                    study_id == id && study.values().line(0).last() == Some(&expected)
+                }) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("study {id:?} did not compute {expected}");
+        };
 
-        apply_editor_script(&mut terminal, title, "plot(\"Original\", 7.0);");
-        let original = current(&terminal);
-        assert_eq!(original.len(), 1);
-        apply_editor_script(&mut terminal, title, "plot(\"Edited\", 11.0);");
-        let edited = current(&terminal);
-        assert_eq!(edited.len(), 1);
-        assert_eq!(edited[0].1, "Edited");
+        apply_editor_script(
+            &mut terminal,
+            title,
+            "plot(\"Value\", 7.0); plot(\"Extra\", 70.0);",
+        );
+        let [id] = current(&terminal).try_into().unwrap();
+        let pane = terminal.chart().series_pane(id);
+        let chained = terminal.chart_mut().add_indicator(Box::new(SMA::new(1)));
+        terminal
+            .chart_mut()
+            .set_indicator_source(chained, StudySource::Study { id: id.0, plot: 1 })
+            .unwrap();
+        wait_for(&mut terminal, chained, 70.0);
+
+        apply_editor_script(
+            &mut terminal,
+            title,
+            "plot(\"Value\", 11.0); plot(\"Extra\", 110.0);",
+        );
+        assert_eq!(current(&terminal), [id]);
+        assert_eq!(terminal.chart().series_pane(id), pane);
+        wait_for(&mut terminal, id, 11.0);
+        wait_for(&mut terminal, chained, 110.0);
         assert!(terminal.chart_mut().undo());
-        assert_eq!(current(&terminal), original);
+        assert_eq!(current(&terminal), [id]);
+        wait_for(&mut terminal, id, 7.0);
+        wait_for(&mut terminal, chained, 70.0);
         assert!(terminal.chart_mut().redo());
-        assert_eq!(current(&terminal), edited);
+        wait_for(&mut terminal, id, 11.0);
+        wait_for(&mut terminal, chained, 110.0);
+
+        apply_editor_script(&mut terminal, title, "plot(\"Value\", 13.0);");
+        wait_for(&mut terminal, id, 11.0);
+        wait_for(&mut terminal, chained, 110.0);
 
         let count = terminal.chart().indicators().count();
         terminal.chart_mut().set_study_limit(Some(count));
-        apply_editor_script(&mut terminal, title, "plot(\"At limit\", 15.0);");
-        let at_limit = current(&terminal);
-        assert_eq!(at_limit.len(), 1);
-        assert_eq!(at_limit[0].1, "At limit");
+        apply_editor_script(
+            &mut terminal,
+            title,
+            "plot(\"Value\", 15.0); plot(\"Extra\", 150.0);",
+        );
+        wait_for(&mut terminal, id, 15.0);
+        wait_for(&mut terminal, chained, 150.0);
         terminal.chart_mut().set_study_limit(Some(count - 1));
-        apply_editor_script(&mut terminal, title, "plot(\"Refused\", 17.0);");
-        assert_eq!(current(&terminal), at_limit);
+        apply_editor_script(
+            &mut terminal,
+            title,
+            "plot(\"Value\", 17.0); plot(\"Extra\", 170.0);",
+        );
+        wait_for(&mut terminal, id, 15.0);
+        wait_for(&mut terminal, chained, 150.0);
         assert!(terminal.chart_mut().undo());
-        assert_eq!(current(&terminal), edited);
+        wait_for(&mut terminal, id, 11.0);
+        wait_for(&mut terminal, chained, 110.0);
     }
 
     #[test]

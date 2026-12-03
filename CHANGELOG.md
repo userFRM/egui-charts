@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
-- The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. With host storage, applied scripts reopen with saved layouts. Hosts can register personal studies with `IndicatorDialog::register_personal_study` or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))
+- The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. Applying an edit keeps the study in its pane and restores its earlier calculation on Undo. With host storage, applied scripts reopen with saved layouts. Hosts can replace a study's calculation with `Chart::try_replace_indicator`, register personal studies with `IndicatorDialog::register_personal_study`, or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))
 
 - Brokers can report a holding with `Position::without_average_price`. Its quantity remains visible, its average stays blank in Positions and CSV, and its chart entry line appears when the broker supplies the price. ([#4614](https://github.com/userFRM/egui-charts/issues/4614))
 

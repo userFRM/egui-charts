@@ -92,6 +92,58 @@ impl Chart {
         Ok(self.add_indicator(indicator))
     }
 
+    /// Replaces an editable study's calculation while keeping its id, pane and price scale.
+    /// The replacement must not read another study's output, and must provide the plots
+    /// other studies read from `id`. Refusal leaves the chart unchanged. Within a
+    /// [`user_action`](Self::user_action), undo and redo restore the two calculations.
+    pub fn try_replace_indicator(
+        &mut self,
+        id: SeriesId,
+        indicator: Box<dyn Indicator>,
+    ) -> Result<(), String> {
+        let at = self
+            .study_ids
+            .iter()
+            .position(|candidate| *candidate == id)
+            .ok_or_else(|| StudyError::UnknownStudyId(id.0).to_string())?;
+        let previous = &self.studies.indicators()[at];
+        if !previous.user_edit_enabled() {
+            return Err(format!("The study {} is read-only.", previous.name()));
+        }
+        if self
+            .study_limit
+            .is_some_and(|limit| self.study_ids.len() > limit)
+        {
+            return Err("Study limit reached".to_owned());
+        }
+        if reads_study(indicator.as_ref()) {
+            return Err("The replacement cannot read another study's output.".to_owned());
+        }
+        if self.indicators().any(|(_, study)| {
+            matches!(study.source(), Some(StudySource::Study { id: source, plot })
+                if source == id.0 && plot >= indicator.line_count())
+        }) {
+            return Err("The replacement removes a plot another study reads.".to_owned());
+        }
+        let (overlay, scale, visible) = (
+            previous.is_overlay(),
+            previous.scale(),
+            previous.is_visible(),
+        );
+        let mut indicator = self.configure_indicator(indicator);
+        if (indicator.is_overlay() != overlay && !indicator.set_overlay(overlay))
+            || (indicator.scale() != scale && !indicator.set_scale(scale))
+        {
+            return Err("The replacement cannot use the study's pane and scale.".to_owned());
+        }
+        indicator.set_visible(visible);
+        self.record_study(id);
+        let previous = std::mem::replace(&mut self.studies.indicators_mut()[at], indicator);
+        self.retain_replaced_study(id, previous);
+        self.edit_study(at);
+        Ok(())
+    }
+
     /// `indicator` set to this chart's interval, instrument and events, not yet computed.
     pub(super) fn configure_indicator(
         &self,
