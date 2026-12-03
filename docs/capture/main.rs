@@ -49,6 +49,7 @@ const SAMPLE: &str = "SAMPLE";
 const MAX_BYTES: u64 = 400_000;
 
 enum Step {
+    Symbol(&'static str),
     /// Pick an interval in the top toolbar's interval menu.
     Interval(Timeframe),
     /// Pick a style in the top toolbar's chart type menu.
@@ -74,6 +75,9 @@ enum Step {
     Ticket,
     Dom,
     Heatmap,
+    DepthPanel,
+    OutlinedBubbles,
+    PersistentLiquidity,
 }
 
 struct Scene {
@@ -111,6 +115,17 @@ fn scenes() -> Vec<Scene> {
         steps
     };
     vec![
+        scene(
+            "liquidity",
+            vec![
+                ClearStudies,
+                Symbol("INDEXFZ2026"),
+                Interval(Timeframe::Sec1),
+                Heatmap,
+                Visible(1500),
+                DepthPanel,
+            ],
+        ),
         scene(
             "studies",
             vec![
@@ -204,6 +219,7 @@ fn scenes() -> Vec<Scene> {
 
 fn apply(app: &mut DemoApp, ctx: &Context, step: &Step) {
     match step {
+        Step::Symbol(symbol) => app.switch_symbol(symbol),
         Step::Interval(tf) => app.handle_top_toolbar(ctx, TopToolbarAction::IntervalSelected(*tf)),
         Step::ChartType(t) => {
             let mut params = app.chart.chart_type_params().clone();
@@ -248,7 +264,25 @@ fn apply(app: &mut DemoApp, ctx: &Context, step: &Step) {
         Step::Visible(count) => app.chart.set_visible_bars(*count),
         Step::Indicators => app.handle_top_toolbar(ctx, TopToolbarAction::OpenIndicators),
         Step::Paper => app.connect_paper(),
-        Step::Position | Step::Limit | Step::Ticket | Step::Dom | Step::Heatmap => {}
+        Step::OutlinedBubbles => {
+            app.chart
+                .set_volume_bubbles(Some(egui_charts::chart::overlays::VolumeBubblesConfig {
+                    min_size_filter: Some(120.0),
+                    ..egui_charts::chart::overlays::VolumeBubblesConfig::outlined()
+                }));
+        }
+        Step::PersistentLiquidity => {
+            // A ten-minute age scale suits this 25-minute streaming sample.
+            let mut config = egui_charts::chart::overlays::LiquidityHeatmapConfig::default();
+            config.persistence_seconds = Some(600.0);
+            app.chart.set_liquidity_heatmap_config(config);
+        }
+        Step::Position
+        | Step::Limit
+        | Step::Ticket
+        | Step::Dom
+        | Step::Heatmap
+        | Step::DepthPanel => {}
     }
 }
 
@@ -412,10 +446,19 @@ fn prepare(
                 h.get_by_label("DOM").click();
                 h.get_by_label("Orders 3").click();
             }
+            Step::DepthPanel => {
+                h.get_by_label("Menu").click();
+                h.run_steps(2);
+                h.get_by_label("Depth").click();
+            }
             Step::Heatmap => {
                 h.state_mut().chart.set_liquidity_heatmap(true);
                 let start: chrono::DateTime<chrono::Utc> = "2026-10-27T19:29:50Z".parse().unwrap();
                 for minute in 1..=25 {
+                    // A still needs fewer expensive second-bar rebuilds; 300 samples fit the queue.
+                    if !animated && scene.name == "liquidity" && minute % 5 != 0 {
+                        continue;
+                    }
                     h.state_mut()
                         .advance_sample_to(start + chrono::Duration::minutes(minute));
                     h.run_steps(2);
@@ -552,11 +595,74 @@ fn save_frame(
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
+/// Reuses one warmed stream so style, zoom and first-trade stills share the same data.
+fn liquidity_stills(h: &mut Harness<'static, pointer::CaptureApp>, theme: &str, out: &Path) {
+    let save = |h: &mut Harness<'_, pointer::CaptureApp>, name: &str| {
+        save_frame(
+            h,
+            &out.join(format!("{name}-{theme}.png")),
+            CompressionType::Best,
+            FilterType::Adaptive,
+        );
+    };
+    let ctx = h.ctx.clone();
+    apply(h.state_mut(), &ctx, &Step::ChartType(ModelChartType::Line));
+    apply(h.state_mut(), &ctx, &Step::AddStudy("Vol Profile VR"));
+    h.run_steps(8);
+    wait_for_history(h);
+    save(h, "liquidity-line");
+    apply(h.state_mut(), &ctx, &Step::OutlinedBubbles);
+    h.run_steps(3);
+    save(h, "liquidity-outlined");
+    apply(h.state_mut(), &ctx, &Step::PersistentLiquidity);
+    h.run_steps(3);
+    save(h, "liquidity-persistence");
+    apply(h.state_mut(), &ctx, &Step::ClearStudies);
+    h.run_steps(3);
+    save(h, "liquidity-persistence-book");
+    h.state_mut().chart.set_visible_bars(600);
+    h.run_steps(3);
+    save(h, "liquidity-persistence-zoom");
+    h.state_mut().chart.scroll_to_position(-300.0, false);
+    h.run_steps(3);
+    save(h, "liquidity-persistence-scroll");
+    h.state_mut().chart.scroll_to_position(0.0, false);
+    h.state_mut()
+        .chart
+        .set_liquidity_heatmap_config(Default::default());
+    h.state_mut().chart.set_visible_bars(1500);
+    h.run_steps(3);
+    save(h, "liquidity-outlined-book");
+    let previous = h.state().chart.trades(SeriesId::MAIN).last().unwrap().ts;
+    let start: chrono::DateTime<chrono::Utc> = "2026-10-27T19:54:50Z".parse().unwrap();
+    let mut changed = false;
+    for step in 1..=100 {
+        h.state_mut()
+            .advance_sample_to(start + chrono::TimeDelta::milliseconds(step * 100));
+        h.run_steps(2);
+        if h.state().chart.trades(SeriesId::MAIN).last().unwrap().ts > previous {
+            changed = true;
+            break;
+        }
+    }
+    assert!(changed, "the streaming scene must receive a new execution");
+    save(h, "liquidity-trade");
+    h.state_mut().chart.set_visible_bars(600);
+    h.run_steps(3);
+    save(h, "liquidity-trade-zoom");
+    h.state_mut().chart.scroll_to_position(-600.0, false);
+    h.run_steps(3);
+    save(h, "liquidity-scroll");
+}
+
 fn shoot(scene: &Scene, light: bool, scale: f32, out: &Path) {
     let mut h = prepare(scene, light, scale, false);
     let theme = if light { "light" } else { "dark" };
     let path = out.join(format!("{}-{theme}.png", scene.name));
     save_frame(&mut h, &path, CompressionType::Best, FilterType::Adaptive);
+    if scene.name == "liquidity" {
+        liquidity_stills(&mut h, theme, out);
+    }
     let bytes = std::fs::metadata(&path).unwrap().len();
     if bytes > MAX_BYTES {
         eprintln!(

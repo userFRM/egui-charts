@@ -21,3 +21,13 @@ The other README images are stills. Every scene waits for the active chart's his
 ```sh
 cargo run --release --manifest-path docs/capture/Cargo.toml -- /tmp/egui-charts-stills
 ```
+
+
+The `liquidity` still scene uses the synthetic order-level future on a one-second clock. It
+warms 25 minutes in five-minute batches, keeping fewer than 600 pending depth columns, then
+reuses that stream for line, outlined-bubble, size-duration, profile, zoom, scroll and first-trade
+stills in both themes. The duration still uses a ten-minute age scale to fit the short sample;
+the settings dialog starts the option at six hours. The existing animated scenes keep their
+minute-by-minute warmup. To speed up a local still build while reusing graphics dependencies,
+`--config profile.dev.package.egui-charts.opt-level=1` and
+`--config profile.dev.package.egui-charts-capture.opt-level=1` optimize the two hot packages.
