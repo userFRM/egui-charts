@@ -598,7 +598,7 @@ impl Terminal {
 
         state
             .indicators
-            .set_metric_source(Some(self.feed.clone()), chart.symbol());
+            .set_metric_source(chart.feed().cloned(), chart.symbol());
         state
             .indicators
             .set_feed_capabilities(chart.feed_capabilities(), chart.instrument());
@@ -658,7 +658,7 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{self, MemoryStorage, SIZE, TestFeed, click, frame};
+    use crate::test_support::{self, MemoryStorage, PlainFeed, SIZE, TestFeed, click, frame};
     use egui::{Color32, Event, PointerButton, Pos2};
     use egui_charts::config::BackgroundStyle;
     use egui_charts::model::LineStyle;
@@ -1224,6 +1224,59 @@ mod tests {
                 .find(|input| input.id == "move_method")
                 .unwrap()
                 .is_shown(&inputs)
+        );
+    }
+
+    /// Rebinding the active chart to a feed with option chains asks that feed for expiries
+    /// instead of the terminal's original feed.
+    #[test]
+    fn terminal_options_profile_follows_rebound_chart_feed() {
+        use egui_charts::data::FeedService;
+
+        let mut terminal = Terminal::new(Arc::new(PlainFeed)).with_symbol("AAPL");
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the original feed resolves AAPL");
+        assert!(
+            !terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+
+        terminal.chart_mut().set_feed(Arc::new(TestFeed));
+        for _ in 0..8 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the replacement feed resolves AAPL");
+        assert!(
+            terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+
+        open_profiles_dialog(&mut terminal);
+        let row = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Options Volume Profile"))
+            .expect("the chooser follows the rebound chart feed");
+        click(&mut terminal, SIZE, row);
+        assert!(
+            terminal
+                .chart()
+                .indicators()
+                .any(|(_, study)| study.name() == "Options Volume Profile")
         );
     }
 

@@ -689,6 +689,13 @@ impl Chart {
         });
     }
 
+    /// The feed this chart currently loads from, or the market replay driver while replay runs.
+    /// `None` only without a feed. The handle can answer services that the chart itself does not
+    /// consume, such as option chains for a study chooser.
+    pub fn feed(&self) -> Option<&Arc<dyn Datafeed>> {
+        self.feed_link.as_ref().map(|link| &link.feed)
+    }
+
     /// What the feed offers as a whole, once it has answered [`Datafeed::capabilities`]. Pass it
     /// to the interval and symbol selectors before a symbol resolves. `None` without a feed or
     /// before the answer.

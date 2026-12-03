@@ -163,6 +163,24 @@ impl Datafeed for TestFeed {
     }
 }
 
+/// A history-only feed that resolves `AAPL` without the option-chain service, so a test can
+/// rebind a chart to [`TestFeed`] and observe the chooser follow the active feed.
+pub(super) struct PlainFeed;
+
+impl Datafeed for PlainFeed {
+    fn capabilities(&self, reply: Reply<FeedCapabilities>) {
+        reply.send(Ok(FeedCapabilities::new()));
+    }
+
+    fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
+        reply.send(Ok(TestFeed::instrument(symbol).with_services([])));
+    }
+
+    fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+        TestFeed.history(request, reply);
+    }
+}
+
 /// Documents held in memory with a revision each, answered at once unless held.
 #[derive(Default)]
 pub(super) struct MemoryStorage {

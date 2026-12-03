@@ -22,6 +22,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Chart data tables can have independent window IDs and display a fixed symbol without intercepting typed input. ([#4156](https://github.com/userFRM/egui-charts/issues/4156))
 
+- `Chart::feed` returns the feed the chart currently loads from, or its market replay driver, so a host can reach services the chart itself does not consume. ([#4684](https://github.com/userFRM/egui-charts/issues/4684))
+
 ### Changed
 
 - With viewport-sized footprint history enabled, panning into missing rows starts the same bounded request on the pan frame instead of waiting for the next feed pump. ([#4238](https://github.com/userFRM/egui-charts/issues/4238))
@@ -29,6 +31,8 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking:** Migrate matches from `NotificationsAction::OpenStory(id)` to `NotificationsAction::OpenStory { id, time }`. Resolve the story by its stable ID and publication time.
 
 ### Fixed
+
+- The terminal Indicators chooser follows the active chart's current feed and instrument, so rebinding a chart with `Chart::set_feed` to a feed that supplies option chains offers the existing Options Volume Profile. ([#4684](https://github.com/userFRM/egui-charts/issues/4684))
 
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
 
