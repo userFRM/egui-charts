@@ -847,15 +847,18 @@ fn fed(feed: &Arc<Script>, symbol: Option<&str>) -> Chart {
 }
 
 fn prepared_chart() -> (Arc<Script>, Chart, Frames) {
-    prepared_chart_with_trade_policy(false)
+    prepared_chart_with_trade_policy(ChartType::VolumeFootprint, false)
 }
 
-fn prepared_chart_with_trade_policy(on_demand: bool) -> (Arc<Script>, Chart, Frames) {
+fn prepared_chart_with_trade_policy(
+    kind: ChartType,
+    on_demand: bool,
+) -> (Arc<Script>, Chart, Frames) {
     let feed = Arc::new(Script::default());
     feed.prepared_footprints.store(true, Ordering::Relaxed);
     let mut chart = fed(&feed, Some("A"));
     chart.set_trade_history_on_demand(on_demand);
-    chart.set_chart_type(ChartType::VolumeFootprint);
+    chart.set_chart_type(kind);
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve()
@@ -896,10 +899,99 @@ fn prepared_view(chart: &Chart) -> FootprintView<'_> {
         .view()
 }
 
+/// Both ways into the standalone chart show the same bid × ask totals at each price.
+/// An incomplete last execution bar excludes its sells but not either earlier buy.
+#[cfg(feature = "studies")]
+#[test]
+fn session_volume_profile_paints_prepared_rows_directly_and_after_footprint() {
+    use crate::model::ChartType::{SessionVolumeProfile, VolumeFootprint};
+    use crate::model::OrderSide::{Buy, Sell};
+    use crate::model::{ProfileRows, TradeProfileSettings};
+
+    let start = bars(1)[0].time;
+    let at = |minute| start + TimeDelta::minutes(minute);
+    let tape = [
+        Tick::new(at(0), 100.0, 23.0, Some(Buy)),
+        Tick::new(at(1), 103.0, 5.0, Some(Buy)),
+        Tick::new(at(2), 100.0, 7.0, Some(Sell)),
+        Tick::new(at(2) + TimeDelta::seconds(1), 103.0, 11.0, Some(Sell)),
+    ];
+    let full = || prepared_page(&tape, at(5), true);
+    let partial = || FootprintPage::partial(full().bars, at(5), true, vec![at(2)]);
+    let buys = [(100, "0 × 23"), (103, "0 × 5")];
+    let totals = [(100, "7 × 23"), (103, "11 × 5")];
+    for (initial, answer, expected) in [
+        (SessionVolumeProfile, Ok(full()), totals),
+        (VolumeFootprint, Ok(full()), totals),
+        (SessionVolumeProfile, Ok(partial()), buys),
+        (VolumeFootprint, Ok(partial()), buys),
+        (SessionVolumeProfile, Err(FeedError::NotSupported), totals),
+    ] {
+        let fallback = answer.is_err();
+        let partial = answer.as_ref().is_ok_and(|p| p.partial_slots().is_some());
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(initial, true);
+        feed.footprints
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("prepared history requested")
+            .send(answer);
+        frames.run(&mut chart);
+        if fallback {
+            feed.trades
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("trade fallback requested")
+                .send(Ok(TradePage::new(tape.to_vec(), true)));
+        }
+        chart.set_chart_type(SessionVolumeProfile);
+        chart.set_trade_profile_settings(TradeProfileSettings {
+            rows: ProfileRows::Feed,
+            values: true,
+            ..Default::default()
+        });
+        chart.apply_synced_time_scale(80.0, 1.0);
+        frames.run(&mut chart);
+        let painted = shapes(&frames.ctx, &mut chart, frames.time + 1.0 / 60.0, vec![]);
+        let map = chart.get_chart_mapping();
+        let mut rows: Vec<_> = painted
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(" × ") => {
+                    let center = t.pos.y + t.galley.size().y * 0.5;
+                    Some((map.y_to_price(center).round() as i64, t.galley.text()))
+                }
+                _ => None,
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows, expected,
+            "{initial:?}, fallback={fallback}, partial={partial}"
+        );
+        if partial {
+            assert!(painted.iter().any(|shape| matches!(shape,
+                egui::Shape::Text(t) if t.galley.text() == "Partial executions")));
+        } else if !fallback {
+            assert!(feed.trades.lock().unwrap().is_empty(), "{initial:?}");
+        }
+    }
+}
+
+#[cfg(not(feature = "studies"))]
+#[test]
+fn session_volume_profile_without_studies_does_not_request_executions() {
+    let (feed, _, _) = prepared_chart_with_trade_policy(ChartType::SessionVolumeProfile, true);
+    assert!(feed.footprints.lock().unwrap().is_empty());
+    assert!(feed.trades.lock().unwrap().is_empty());
+}
+
 #[cfg(feature = "studies")]
 #[test]
 fn prepared_rows_wait_for_real_executions_to_fill_trade_rate() {
-    let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(true);
+    let (feed, mut chart, mut frames) =
+        prepared_chart_with_trade_policy(ChartType::VolumeFootprint, true);
     let start = bars(1)[0].time;
     let tape = vec![
         Tick::new(start + TimeDelta::seconds(2), 100.0, 3.0, None),
@@ -3753,6 +3845,7 @@ fn footprint_trade_intervals_follow_pages_streams_and_interval_changes() {
                 continue;
             }
             let feed = Arc::new(Script::default());
+            feed.prepared_footprints.store(true, Ordering::Relaxed);
             let canonical = interval == "2t" && chart_type == ChartType::VolumeFootprint;
             let instrument =
                 || Instrument::new(if canonical { "EX:A" } else { "A" }).with_tick_size(1.0);
@@ -3950,6 +4043,10 @@ fn footprint_trade_intervals_follow_pages_streams_and_interval_changes() {
                     "a different hours choice reloads its executions"
                 );
             }
+            assert!(
+                feed.footprints.lock().unwrap().is_empty(),
+                "{chart_type:?} {interval}"
+            );
         }
     }
 }

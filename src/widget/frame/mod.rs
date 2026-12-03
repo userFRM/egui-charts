@@ -436,10 +436,8 @@ impl Chart {
         if footprint_range.is_some_and(|before| before != self.state.visible_range())
             && !ui.ctx().will_discard()
             && self.can_scroll_prepared_footprints()
-            && let Some(mut link) = self.feed_link.take()
         {
-            self.scroll_footprints(&mut link);
-            self.feed_link = Some(link);
+            self.scroll_footprints();
         }
         self.record_host_events(ui);
         let needs_info = response.clicked()
@@ -1207,20 +1205,25 @@ impl Chart {
             ui.ctx().pixels_per_point(),
         );
 
-        #[cfg(feature = "studies")]
-        let execution_profiles = self
+        let session_flow = self
             .feed_link
             .as_ref()
             .and_then(|link| link.footprint.as_ref())
             .map(|flow| flow.view())
             .filter(|_| {
-                self.main_series_visible
+                cfg!(feature = "studies")
+                    && self.main_series_visible
                     && footprint.is_none()
                     && self.replay.is_none()
                     && self.chart_type == ChartType::SessionVolumeProfile
-            })
-            .and_then(|flow| {
-                let first = flow.complete_from()?;
+            });
+        // A missing join does not invalidate complete profile rows before it.
+        let first_profile_bar =
+            session_flow.and_then(|flow| flow.complete_bars(..).next().map(|bar| bar.time));
+        #[cfg(feature = "studies")]
+        let execution_profiles = session_flow
+            .zip(first_profile_bar)
+            .and_then(|(flow, first)| {
                 let candles = self.state.shown()[..end_idx].partition_point(|bar| bar.time < first);
                 let settings = self.trade_profile_settings();
                 let extend = settings.extend_poc || settings.extend_vah || settings.extend_val;
@@ -2085,7 +2088,7 @@ impl Chart {
             })
             .map(|(flow, config)| {
                 let first = if session_profiles {
-                    flow.complete_from()
+                    first_profile_bar
                 } else {
                     flow.bars(..)
                         .find(|bar| flow.complete_at(bar.time) || flow.partial_at(bar.time))
@@ -2609,10 +2612,10 @@ impl Chart {
                 paint_series(&data, params, merged.as_ref().map(|(merged, _)| merged));
                 if let Some((flow, config, candles)) = executions {
                     let has_cells = |bar: &crate::model::Bar| {
-                        session_profiles
-                            || flow.bar_at(bar.time).is_some_and(|source| {
-                                flow.complete_at(source.time) || flow.partial_at(source.time)
-                            })
+                        flow.bar_at(bar.time).is_some_and(|source| {
+                            flow.complete_at(source.time)
+                                || (!session_profiles && flow.partial_at(source.time))
+                        })
                     };
                     let mut first = start_idx + candles;
                     // A bar nothing traded in shows its candle among the cells.

@@ -368,6 +368,31 @@ fn visible_profile_anchor_widens_the_first_page() {
 
 #[cfg(feature = "studies")]
 #[test]
+fn session_profile_loads_offscreen_rows_in_its_session_but_not_the_previous_one() {
+    let mut history = bars(200);
+    for bar in &mut history[100..] {
+        bar.time += TimeDelta::days(3);
+    }
+    let cutoff = history[199].time + TimeDelta::minutes(1);
+    let (mut chart, feed, mut frames, _) = loaded_latest(&history, cutoff);
+    let open = history[100].time;
+    assert!(prepared_view(&chart).bar_at(open).is_none());
+
+    chart.set_chart_type(ChartType::SessionVolumeProfile);
+    frames.run(&mut chart);
+    let older = request(&feed);
+    assert_eq!(older.since, Some(open));
+    answer(&feed, &older, &history, cutoff);
+    frames.run(&mut chart);
+
+    let rows = prepared_view(&chart);
+    assert_eq!(rows.profile(open, history[199].time).volume(), 100.0 * 23.0);
+    assert!(rows.bar_at(history[99].time).is_none());
+    assert!(feed.trades.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "studies")]
+#[test]
 fn fixed_study_profile_keeps_its_offscreen_execution_volume() {
     let (mut chart, feed) = chart_and_feed();
     let history = bars(400);

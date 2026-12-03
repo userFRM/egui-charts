@@ -49,7 +49,7 @@ variants. “Added” describes `SeriesOptions::chart_type` on a normal time-bas
 | `Range` | Retained executions, after an OHLC path approximation of the bars before the one holding the first; that approximation alone without executions; range size | Converted to `Line` |
 | `TimePriceOpportunity` | Timestamped OHLC ranges, session rules and TPO row/period settings; counts time at price | Converted to `Line` |
 | `VolumeFootprint` | Executions with aggressor side and instrument tick size, plus bars | Candles only |
-| `SessionVolumeProfile` | Same execution inputs as footprint, session rules and the `studies` feature | Candles only |
+| `SessionVolumeProfile` | Complete prepared footprint rows or individual executions, instrument tick size, bars, session rules and the `studies` feature | Candles only |
 
 The [order-flow guide](../../../../order-flow.md) explains execution history,
 aggressor sides, tick sizes, session profiles and TPO. OHLCV totals do not contain
