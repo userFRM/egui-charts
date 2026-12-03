@@ -237,6 +237,7 @@ pub(super) struct Frame {
     pub(super) actions: Vec<Action>,
     labels: Vec<(String, Pos2)>,
     painted_labels: Vec<(String, Pos2)>,
+    pub(super) text_input: Option<Pos2>,
 }
 
 impl Frame {
@@ -285,20 +286,28 @@ pub(super) fn frame_with(
     input(&mut raw);
     let mut actions = Vec::new();
     let output = ctx.run_ui(raw, |ui| actions = terminal.show(ui));
-    let labels = output
+    let mut labels = Vec::new();
+    let mut text_input = None;
+    for (_, node) in output
         .platform_output
         .accesskit_update
         .iter()
         .flat_map(|update| &update.nodes)
-        .filter_map(|(_, node)| {
-            let bounds = node.bounds()?;
-            let centre = Pos2::new(
-                ((bounds.x0 + bounds.x1) / 2.0) as f32,
-                ((bounds.y0 + bounds.y1) / 2.0) as f32,
-            );
-            Some((node.label()?.to_owned(), centre))
-        })
-        .collect();
+    {
+        let Some(bounds) = node.bounds() else {
+            continue;
+        };
+        let centre = Pos2::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        if node.role() == egui::accesskit::Role::TextInput {
+            text_input = Some(centre);
+        }
+        if let Some(label) = node.label() {
+            labels.push((label.to_owned(), centre));
+        }
+    }
     let mut pending: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
     let mut painted_labels = Vec::new();
     while let Some(shape) = pending.pop() {
@@ -316,6 +325,7 @@ pub(super) fn frame_with(
         actions,
         labels,
         painted_labels,
+        text_input,
     }
 }
 
