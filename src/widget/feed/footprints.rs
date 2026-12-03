@@ -496,20 +496,13 @@ impl FeedLink {
         let tick = self.footprint.as_ref().unwrap().live.tick_size();
         let mut raw = Footprint::new(self.clock.clone(), tick, 1)?;
         raw.set_budget(FOOTPRINT_BARS, FOOTPRINT_ROWS);
-        let mut trades: Vec<_> = self
+        let trades = self
             .trades
             .iter()
             .filter(|t| start <= t.ts && t.ts < end)
             .collect();
-        trades.sort_by_key(|t| t.ts);
-        for trade in trades {
-            if self.footprint_unpriced.is_empty()
-                || !self
-                    .footprint_unpriced
-                    .contains(&self.clock.instant_open(trade.ts))
-            {
-                raw.push(trade)?;
-            }
+        for trade in self.priced_trades_in_time_order(trades) {
+            raw.push(trade)?;
         }
         for &open in self.footprint_unpriced.range(from..before) {
             raw.discard_unpriced_bar(open);

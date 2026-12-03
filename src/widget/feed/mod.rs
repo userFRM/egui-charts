@@ -421,19 +421,11 @@ impl FeedLink {
                 end = start;
             }
         } else if !trade_based || lost.is_none() || self.trades.live().next().is_none() {
-            // A stream can stamp its first trades before held ones: take them in time order.
-            let mut ordered: Vec<_> = held()
+            let trades = held()
                 .filter(|trade| before.is_none_or(|time| trade.ts < time))
                 .collect();
-            ordered.sort_by_key(|trade| trade.ts);
-            for trade in ordered {
-                if self.footprint_unpriced.is_empty()
-                    || !self
-                        .footprint_unpriced
-                        .contains(&self.clock.instant_open(trade.ts))
-                {
-                    let _ = flow.push(trade);
-                }
+            for trade in self.priced_trades_in_time_order(trades) {
+                let _ = flow.push(trade);
             }
         }
         if let Some(lost) = lost {
@@ -488,6 +480,20 @@ impl FeedLink {
             }
         }
         Some(flow)
+    }
+
+    fn priced_trades_in_time_order<'a>(
+        &'a self,
+        mut trades: Vec<&'a Tick>,
+    ) -> impl Iterator<Item = &'a Tick> {
+        // A live print can precede held ones; keep feed order for equal timestamps.
+        trades.sort_by_key(|trade| trade.ts);
+        trades.into_iter().filter(|trade| {
+            self.footprint_unpriced.is_empty()
+                || !self
+                    .footprint_unpriced
+                    .contains(&self.clock.instant_open(trade.ts))
+        })
     }
 
     /// The oldest held trade, where the footprint starts, while executions before it may
