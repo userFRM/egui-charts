@@ -2937,7 +2937,7 @@ mod tests {
                 Box::new(
                     CustomIndicator::new("All Chart Patterns", |_| Vec::new())
                         .with_line_count(3)
-                        .with_inputs(schema.clone())
+                        .with_inputs(schema.clone(), |_, _, _, _| Vec::new())
                         .unwrap(),
                 )
             });
