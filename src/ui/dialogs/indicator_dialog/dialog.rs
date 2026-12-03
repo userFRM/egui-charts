@@ -437,6 +437,23 @@ impl IndicatorDialog {
         &self.factory
     }
 
+    /// Registers a user-owned study, including the constructor needed to reopen a saved layout.
+    /// It appears under My scripts. A constructor already registered under `name` is replaced.
+    pub fn register_personal_study<F>(&mut self, name: &str, constructor: F)
+    where
+        F: Fn() -> Box<dyn Indicator> + Send + Sync + 'static,
+    {
+        if self
+            .factory
+            .register_in(IndicatorFactory::PERSONAL, name, constructor)
+            && let Some(info) = IndicatorInfo::from_registered(&self.factory, name)
+        {
+            self.indicators.retain(|existing| existing.id != name);
+            self.indicators.push(info);
+            self.indicators.sort_by_key(|info| info.name.to_lowercase());
+        }
+    }
+
     /// Set a custom dialog configuration; its `TRANSPARENT` colours follow the theme
     pub fn with_config(mut self, config: IndicatorDialogConfig) -> Self {
         self.config = config;
