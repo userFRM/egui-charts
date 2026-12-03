@@ -94,6 +94,14 @@ impl Terminal {
         state
             .symbol_search
             .set_search_service(self.services.symbol_search.clone());
+        if let Some(service) = &self.services.symbol_search {
+            let mut search = SymbolSearchDialog::new();
+            search.set_search_service(Some(service.clone()));
+            // The toolbar search owns the saved recents.
+            state
+                .indicator_settings
+                .set_symbol_search(Some(search), Vec::new());
+        }
         if let Some(storage) = &self.services.storage {
             state.settings_dialog.templates.set_storage(storage.clone());
             state.symbol_search.set_storage(storage.clone());
@@ -662,6 +670,87 @@ mod tests {
     use egui_charts::studies::{InputValue, SMA};
     use egui_charts::ui::dialogs::SeriesContextMenuAction;
     use egui_charts::widget::settings::{BackgroundType, PrecisionMode, WatermarkMode};
+
+    #[test]
+    fn study_symbol_search_applies_only_to_the_study() {
+        use egui_charts::model::{Instrument, Timeframe};
+
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol("AAPL")
+            .with_symbol_search(Arc::new(vec![
+                Instrument::new("EURUSD").with_description("Euro"),
+                Instrument::new("BTCUSD").with_description("Bitcoin"),
+            ]));
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let id = terminal.chart_mut().add_indicator(Box::new(SMA::new(2)));
+        terminal
+            .chart_mut()
+            .indicator_mut(id)
+            .unwrap()
+            .set_input(
+                "calculation_timeframe",
+                InputValue::Timeframe(Some(Timeframe::Week1)),
+            )
+            .unwrap();
+        terminal.open_study_settings(id);
+
+        let symbol = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("Chart symbol"))
+            .expect("study settings show a symbol picker");
+        click(&mut terminal, SIZE, symbol);
+        for _ in 0..3 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        frame(&mut terminal, SIZE, vec![Event::Text("EUR".into())]);
+        let euro = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("EURUSD"))
+            .expect("the host symbol service supplies a matching result");
+        click(&mut terminal, SIZE, euro);
+        assert_eq!(terminal.chart().study_data_requests()[0].symbol, "AAPL");
+
+        let apply = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Apply"))
+            .expect("study settings offer Apply");
+        click(&mut terminal, SIZE, apply);
+        assert_eq!(terminal.chart().symbol(), "AAPL");
+        let requests = terminal.chart().study_data_requests();
+        assert_eq!(requests.len(), 1, "only the study requests a new symbol");
+        assert_eq!(requests[0].symbol, "EURUSD");
+        assert_eq!(requests[0].timeframe, Some(Timeframe::Week1));
+        assert!(terminal.chart_mut().undo());
+        assert_eq!(terminal.chart().study_data_requests()[0].symbol, "AAPL");
+
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenSymbolSearch));
+        for _ in 0..3 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        frame(&mut terminal, SIZE, vec![Event::Text("BTC".into())]);
+        let bitcoin = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("BTCUSD"))
+            .expect("the toolbar still searches through the host's symbol service");
+        click(&mut terminal, SIZE, bitcoin);
+        assert_eq!(terminal.chart().symbol(), "BTCUSD");
+    }
+
+    #[test]
+    fn study_symbol_remains_editable_without_a_search_service() {
+        let mut terminal = terminal();
+        let id = terminal.chart_mut().add_indicator(Box::new(SMA::new(2)));
+        terminal.open_study_settings(id);
+        let input = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_input)
+            .expect("study settings show a typed symbol input without host search");
+        click(&mut terminal, SIZE, input);
+        frame(&mut terminal, SIZE, vec![Event::Text("EURUSD".into())]);
+        let apply = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Apply"))
+            .expect("study settings offer Apply");
+        click(&mut terminal, SIZE, apply);
+        assert_eq!(terminal.chart().symbol(), "AAPL");
+        assert_eq!(terminal.chart().study_data_requests()[0].symbol, "EURUSD");
+    }
 
     fn apply_editor_script(terminal: &mut Terminal, title: &str, source: &str) {
         terminal.open_study_script();
