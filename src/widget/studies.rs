@@ -92,7 +92,8 @@ impl Chart {
         Ok(self.add_indicator(indicator))
     }
 
-    /// Replaces an editable study's calculation while keeping its id, pane and price scale.
+    /// Replaces an editable study's calculation while keeping its id, pane, price scale and
+    /// visibility settings.
     /// The replacement must not read another study's output, and must provide the plots
     /// other studies read from `id`. Refusal leaves the chart unchanged. Within a
     /// [`user_action`](Self::user_action), undo and redo restore the two calculations.
@@ -125,16 +126,24 @@ impl Chart {
         }) {
             return Err("The replacement removes a plot another study reads.".to_owned());
         }
-        let (overlay, scale, visible) = (
-            previous.is_overlay(),
-            previous.scale(),
-            previous.is_visible(),
-        );
+        let (overlay, scale) = (previous.is_overlay(), previous.scale());
+        let previous = previous.snapshot_settings();
+        let visible = previous.global_visibility();
         let mut indicator = self.configure_indicator(indicator);
         if (indicator.is_overlay() != overlay && !indicator.set_overlay(overlay))
             || (indicator.scale() != scale && !indicator.set_scale(scale))
         {
             return Err("The replacement cannot use the study's pane and scale.".to_owned());
+        }
+        let mut settings = indicator.settings();
+        if settings.hidden_intervals != previous.settings.hidden_intervals
+            || settings.timeframe_visibility != previous.settings.timeframe_visibility
+        {
+            settings.hidden_intervals = previous.settings.hidden_intervals;
+            settings.timeframe_visibility = previous.settings.timeframe_visibility;
+            indicator
+                .apply_settings(&[], settings)
+                .map_err(|error| error.to_string())?;
         }
         indicator.set_visible(visible);
         self.record_study(id);
