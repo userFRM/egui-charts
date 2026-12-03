@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `Chart::next_separate_series_scale` returns the first labelled price scale available for a new series, accounting for scales reserved by the primary axis, existing series and shared studies. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
+
 - Brokers can report a holding with `Position::without_average_price`. Its quantity remains visible, its average stays blank in Positions and CSV, and its chart entry line appears when the broker supplies the price. ([#4614](https://github.com/userFRM/egui-charts/issues/4614))
 
 - Brokers can use `Execution::with_id` to correct a retained fill without adding a second row to account history or its CSV export. Correcting the execution time does not skip unloaded history. Zero quantity cannot bust a fill. Fills without IDs still append and keep their last-price behavior on timestamp ties. Within a history page, tied fills keep broker order even when only some have IDs. ([#4575](https://github.com/userFRM/egui-charts/issues/4575))
@@ -27,6 +29,8 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking:** Migrate matches from `NotificationsAction::OpenStory(id)` to `NotificationsAction::OpenStory { id, time }`. Resolve the story by its stable ID and publication time.
 
 ### Fixed
+
+- Adding a comparison on a new price scale keeps it separate from the primary axis when a study still uses that axis after the main series is removed. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
 
 - Time and sales now distinguishes an empty tape from trades hidden by the size filter. Removing the filter shows the retained trades. ([#4658](https://github.com/userFRM/egui-charts/issues/4658))
 
