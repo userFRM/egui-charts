@@ -13415,7 +13415,7 @@ mod tests {
         app.live.set_paused(true);
         settle(&mut app, &ctx);
         *app.chart = Chart::new(BarData::new());
-        let mut bars: Vec<_> = (0..14)
+        let mut bars: Vec<_> = (0..29)
             .map(|i| {
                 let close = 100.0 + f64::from(i % 2);
                 let open = if i == 0 {
@@ -13434,7 +13434,7 @@ mod tests {
             })
             .collect();
         bars.push(Bar::new(
-            start + chrono::TimeDelta::minutes(14),
+            start + chrono::TimeDelta::minutes(29),
             100.0,
             102.0,
             98.0,
@@ -13495,10 +13495,10 @@ mod tests {
         let tinted: Vec<_> = (0..bars.len())
             .filter_map(|i| study.values().value(1, i).map(|value| (i, value)))
             .collect();
-        assert_eq!(tinted, [(14, 100.0625)]);
+        assert_eq!(tinted, [(29, 100.0625)]);
 
         let map = app.chart.get_chart_mapping();
-        let x = map.idx_to_x(14);
+        let x = map.idx_to_x(29);
         let color = egui::Color32::from_rgba_unmultiplied(120, 123, 134, 26);
         let backgrounds: Vec<_> = shapes
             .iter()
