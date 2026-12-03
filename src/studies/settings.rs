@@ -1564,7 +1564,18 @@ impl Indicator for ConfiguredStudy {
                     reason: "cannot be another study's output while the study runs on another symbol or interval".into(),
                 });
             }
-            self.source = Some(source);
+            // A declared price input must also reach updates that supply requested histories.
+            self.source =
+                if matches!(source, super::StudySource::Price(_))
+                    && self.study.inputs().iter().any(|input| {
+                        input.id == id && matches!(input.kind, super::InputKind::Source)
+                    })
+                {
+                    self.study.set_input(id, InputValue::Source(source))?;
+                    None
+                } else {
+                    Some(source)
+                };
             self.aligned = None;
             self.kept = None;
             self.study.calculate(&[]);
@@ -1675,8 +1686,10 @@ impl Indicator for ConfiguredStudy {
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[super::StudyData<'_>]) {
         self.kept = None;
         if self.calculation_symbol.is_empty() && self.calculation_timeframe.is_none() {
-            if self.study.data_requests().is_empty() {
-                self.update(data, from);
+            if self.study.data_requests().is_empty()
+                || matches!(self.source(), Some(super::StudySource::Study { .. }))
+            {
+                self.update_price(data, from);
             } else {
                 let chart = super::StudyChart {
                     clock: self.clock.clone(),

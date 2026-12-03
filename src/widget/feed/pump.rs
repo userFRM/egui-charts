@@ -48,8 +48,7 @@ impl Chart {
             .set_instrument_ticks(instrument);
         // Footprint chart types and drawings that read executions read trades on every interval;
         // time-based drawings read them on every chart type.
-        let chart_executions = self.chart_type == ChartType::VolumeFootprint
-            || (self.chart_type == ChartType::SessionVolumeProfile && cfg!(feature = "studies"));
+        let chart_executions = self.chart_reads_executions();
         let profile_drawings = self.feed_link.is_some() && self.profile_drawings(chart_executions);
         let executions = chart_executions || profile_drawings;
         // Replay keeps the bars after its cutoff aside; paged trades are matched to all of them.
@@ -91,15 +90,19 @@ impl Chart {
             self.feed_link.as_ref().map(|link| Arc::clone(&link.feed)),
         );
         let clock = self.bar_clock();
-        let Some(mut link) = self.feed_link.take() else {
+        let Some(link) = self.feed_link.as_mut() else {
             return;
         };
         if link.clock != clock {
             link.reload_pending = true;
         }
-        if link.reload_pending || link.resumed {
+        let link = if link.reload_pending || link.resumed {
+            let mut link = self.feed_link.take().unwrap();
             self.reload(&mut link, clock);
-        }
+            self.feed_link.insert(link)
+        } else {
+            link
+        };
         // The chart's own viewport, also after it moved to another: off the UI thread
         // `request_repaint` wakes the root one.
         if lock(&link.wake).replace(ctx.viewport_id()).is_none() {
@@ -157,7 +160,8 @@ impl Chart {
             }
         }
         let now = ctx.input(|input| input.time);
-        self.scroll_footprints(&mut link);
+        self.scroll_footprints();
+        let mut link = self.feed_link.take().unwrap();
         let drained = link.inbox.drain();
         // Answers apply before updates: a page drained with a seek joins the trades it discards.
         let reset = drained
@@ -1144,7 +1148,10 @@ impl Chart {
         {
             return true;
         }
-        let mut wants_prepared = self.chart_type == ChartType::VolumeFootprint;
+        // A session profile without a valid instrument grid cannot request prepared history.
+        let mut wants_prepared = self.chart_requests_footprints()
+            && (self.chart_type == ChartType::VolumeFootprint
+                || link.footprint_tick_size().is_some());
         for (input, _) in &link.study_inputs {
             if input.is_footprint() {
                 wants_prepared = true;

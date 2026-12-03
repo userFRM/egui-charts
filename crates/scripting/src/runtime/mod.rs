@@ -20,13 +20,14 @@ use bindings::Instance;
 use chrono::{DateTime, Utc};
 use data::{History, Patch};
 use drawings::Drawn;
+use egui_charts::data::OrderFlowInput;
 use egui_charts::model::{Bar, BarClock, Instrument, TimeScaleEvent, Timeframe};
 use egui_charts::studies::{Indicator, InputValue, StudyDataRequest};
 use kernels::Kernel;
 use limits::{Clock, Limits, Stop};
 use orders::{Decision, OrderCall, Readings};
 use profile::{Lines, Profile};
-use program::{ScriptSpec, Span};
+use program::{Prototype, ScriptSpec, Span};
 use series::{Columns, Feed, Field};
 use state::Snapshot;
 use std::cell::{Cell, RefCell};
@@ -121,6 +122,8 @@ pub(crate) struct Run {
     occurrences: HashMap<Span, u32>,
     /// The studies called so far, whose lines are in the columns. One reads only those before it.
     instances: Vec<Instance>,
+    /// Each call site's prototype with independent execution inputs, kept across recomputations.
+    templates: Vec<Option<Prototype>>,
     /// The chart's context, which the studies called see.
     chart: Arc<ChartContext>,
     /// The histories the studies called request, as the latest request supplied them.
@@ -729,6 +732,8 @@ pub(crate) struct Outcome {
     /// The histories the studies of the run request, in the order they were first called, each
     /// once, with the oldest time any of them reads of it; empty after a stop.
     pub requests: Vec<(StudyDataRequest, Option<DateTime<Utc>>)>,
+    /// Execution inputs of the studies called, which the chart fills; empty after a stop.
+    pub flows: Vec<OrderFlowInput>,
 }
 
 /// A run in progress.
@@ -785,6 +790,7 @@ impl<P: Program> RunState<P> {
             raised: None,
             drawn_bytes: Vec::new(),
             kept: Vec::new(),
+            templates: vec![None; spec.studies.len()],
             spec,
             bar: 0,
             sites: HashMap::new(),
@@ -1083,6 +1089,7 @@ impl<P: Program> RunState<P> {
                 profile: None,
                 orders: Vec::new(),
                 requests: Vec::new(),
+                flows: Vec::new(),
             });
         }
         if flight.next < len {
@@ -1108,6 +1115,7 @@ impl<P: Program> RunState<P> {
             profile: self.run.profile.as_ref().map(Lines::profile),
             orders,
             requests: self.run.requests(),
+            flows: self.run.flows(),
         })
     }
 
@@ -1136,6 +1144,7 @@ pub(crate) fn lost() -> Outcome {
         profile: None,
         orders: Vec::new(),
         requests: Vec::new(),
+        flows: Vec::new(),
     }
 }
 
@@ -1154,6 +1163,7 @@ impl Run {
             sites: HashMap::new(),
             occurrences: HashMap::new(),
             instances: Vec::new(),
+            templates: Vec::new(),
             chart: Arc::default(),
             native: Vec::new(),
             clock: Clock::start(Limits::default()),

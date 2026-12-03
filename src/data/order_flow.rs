@@ -815,7 +815,6 @@ impl OrderFlowInput {
         self.state().restart_revision()
     }
 
-    #[cfg(feature = "widget")]
     pub(crate) fn revision(&self) -> u64 {
         self.state().revision
     }

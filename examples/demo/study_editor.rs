@@ -1012,6 +1012,231 @@ mod tests {
         assert_eq!(restored_study(&restored), [saved_version]);
         // A layout saved before those edits opens too.
         assert!(restored.restore_layout("Before the edits".into(), layout, Ok(Vec::new())));
+
+        // A template saved on 9e84e7444 keeps the Offset of a script that discovers histories.
+        let (source, saved) = (
+            r#"plot("Delta", study("Volume Delta"));"#,
+            r#"{"name":"Older delta","inputs":[["plot_offset",{"Integer":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        );
+        let mut factory = IndicatorFactory::new();
+        let script =
+            egui_charts_scripting::Script::compile("Older delta", source, &factory).unwrap();
+        factory.register("Older delta", move || Box::new(script.study()));
+        let older: egui_charts::studies::StudyTemplate = serde_json::from_str(saved).unwrap();
+        let restored = older.create_with(&factory).unwrap();
+        assert_eq!(restored.plot_offset(0), 3);
+        let roundtrip = egui_charts::studies::StudyTemplate::from_study(restored.as_ref());
+        assert_eq!(roundtrip.inputs, older.inputs);
+        assert_eq!(roundtrip.settings, older.settings);
+        assert_eq!(
+            (roundtrip.visible, roundtrip.scale),
+            (older.visible, older.scale)
+        );
+
+        // Older scripts retain a study-output Source even when a disabled call needs candles.
+        let saved = r#"{"name":"Linked delta","inputs":[["source",{"Source":{"Study":{"id":0,"plot":0}}}],["delta",{"Toggle":false}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
+        for called in ["Volume Delta", "Cumulative Volume Delta", "Up/Down Volume"] {
+            use egui_charts::studies::{StudySource, StudyTemplate, StudyTemplateSet};
+
+            let mut factory = IndicatorFactory::new();
+            let source = format!(
+                "input source = source(\"Source\", close); input delta = bool(\"Delta\", false); \
+                 plot(\"x\", if delta {{ source + study({called:?}) }} else {{ source }});"
+            );
+            let script =
+                egui_charts_scripting::Script::compile("Linked delta", &source, &factory).unwrap();
+            factory.register("Linked delta", move || Box::new(script.study()));
+            let older: StudyTemplate = serde_json::from_str(saved).unwrap();
+            let mut set = StudyTemplateSet::default();
+            set.studies = vec![
+                StudyTemplate::from_study(&egui_charts::studies::SMA::new(2)),
+                older.clone(),
+            ];
+            *app.chart =
+                egui_charts::Chart::new(BarData::from_bars(minute_bars([100.0, 103.0, 101.0])));
+            let ids = app
+                .chart
+                .apply_study_template_set_with(&set, &factory)
+                .unwrap();
+            let link = StudySource::Study {
+                id: ids[0].0,
+                plot: 0,
+            };
+            let linked = || {
+                let (_, study) = app
+                    .chart
+                    .indicators()
+                    .find(|(id, _)| *id == ids[1])
+                    .unwrap();
+                assert_eq!(study.source(), Some(link), "{called}");
+                let restored = StudyTemplate::from_study(study);
+                for (id, value) in &older.inputs {
+                    let expected = if id == "source" {
+                        InputValue::Source(link)
+                    } else {
+                        value.clone()
+                    };
+                    assert_eq!(
+                        restored.inputs.iter().find(|(key, _)| key == id),
+                        Some(&(id.clone(), expected)),
+                        "{called}: {id}"
+                    );
+                }
+                assert_eq!(restored.settings, older.settings);
+                assert_eq!(restored.visible, older.visible);
+                assert_eq!(restored.scale, older.scale);
+            };
+            linked();
+            calculated(&mut app, &ctx);
+            let expected = vec![None, Some(101.5), Some(102.0)];
+            assert_eq!(values(&app.chart, ids[0]), expected);
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            app.chart
+                .indicator_mut(ids[1])
+                .unwrap()
+                .set_input("delta", InputValue::Toggle(true))
+                .unwrap();
+            calculated(&mut app, &ctx);
+            let (_, study) = app
+                .chart
+                .indicators()
+                .find(|(id, _)| *id == ids[1])
+                .unwrap();
+            assert!(!study.data_requests().is_empty(), "{called}");
+            assert_eq!(study.source(), Some(link), "{called}");
+            assert!(
+                matches!(study.calculation(), Some(Calculation::Stopped(message))
+                    if message.contains("Source") && message.contains("histories")),
+                "{called}: {:?}",
+                study.calculation()
+            );
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            let active = app.chart.study_template_set();
+            assert_eq!(
+                active.studies[1]
+                    .inputs
+                    .iter()
+                    .find(|(id, _)| id == "source"),
+                older.inputs.iter().find(|(id, _)| id == "source")
+            );
+            app.chart
+                .indicator_mut(ids[1])
+                .unwrap()
+                .set_input("delta", InputValue::Toggle(false))
+                .unwrap();
+            calculated(&mut app, &ctx);
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            let (_, study) = app
+                .chart
+                .indicators()
+                .find(|(id, _)| *id == ids[1])
+                .unwrap();
+            assert_eq!(study.source(), Some(link));
+            assert!(study.data_requests().is_empty());
+            assert!(matches!(study.calculation(), Some(Calculation::Done(_))));
+
+            // A saved price Source reaches the calculation before and after history discovery.
+            use egui_charts::model::{BarClock, PriceSource, Timeframe};
+            use egui_charts::studies::{Indicator, StudyData};
+            let mut priced = older.clone();
+            let open = StudySource::Price(PriceSource::Open);
+            priced
+                .inputs
+                .iter_mut()
+                .find(|(id, _)| id == "source")
+                .unwrap()
+                .1 = InputValue::Source(open);
+            let mut study = priced.create_with(&factory).unwrap();
+            study.set_timeframe(Timeframe::Hour1);
+            study.set_bar_clock(&BarClock::new(Timeframe::Hour1));
+            let mut bar = Bar::from_value(chrono::DateTime::UNIX_EPOCH, 10.0);
+            bar.high = 20.0;
+            bar.close = 20.0;
+            bar.volume = 5.0;
+            let bars = [bar];
+            let mut candle = bars[0].clone();
+            candle.high = 11.0;
+            candle.close = 11.0;
+            let candles = [candle];
+            let calculate = |study: &mut dyn Indicator, histories: &[StudyData<'_>]| {
+                let until = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    study.update_data(&bars, 0, histories);
+                    match study.calculation() {
+                        Some(Calculation::Running(_)) => {
+                            assert!(std::time::Instant::now() < until, "{called}: timed out");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Some(Calculation::Done(_)) => break,
+                        other => panic!("{called}: {other:?}"),
+                    }
+                }
+                assert_eq!(study.source(), Some(open));
+            };
+            calculate(study.as_mut(), &[]);
+            assert_eq!(study.values().value(0, 0), Some(10.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(true)).unwrap();
+            calculate(study.as_mut(), &[]);
+            let requests = study.data_requests();
+            assert_eq!(requests.len(), 1, "{called}");
+            assert_eq!(requests[0].timeframe, Some(Timeframe::Min1));
+            let history = StudyData {
+                request: requests[0].clone(),
+                bars: &candles,
+                clock: BarClock::new(Timeframe::Min1),
+                instrument: None,
+                timeframe: Timeframe::Min1,
+                chart: None,
+            };
+            calculate(study.as_mut(), std::slice::from_ref(&history));
+            assert_eq!(study.values().value(0, 0), Some(15.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(false)).unwrap();
+            calculate(study.as_mut(), std::slice::from_ref(&history));
+            assert_eq!(study.values().value(0, 0), Some(10.0), "{called}");
+            let restored = StudyTemplate::from_study(study.as_ref());
+            assert_eq!(restored.inputs.len(), priced.inputs.len());
+            for input in &priced.inputs {
+                assert_eq!(
+                    restored.inputs.iter().find(|(id, _)| id == &input.0),
+                    Some(input),
+                    "{called}: {}",
+                    input.0
+                );
+            }
+            assert_eq!(restored.settings, priced.settings);
+
+            // Supplying candles cannot silently replace an incompatible study-output Source.
+            study.set_input("source", InputValue::Source(link)).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                study.update_source(&bars, 0, &[30.0]);
+                match study.calculation() {
+                    Some(Calculation::Running(_)) => {
+                        assert!(std::time::Instant::now() < until, "{called}: timed out");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Some(Calculation::Done(_)) => break,
+                    other => panic!("{called}: {other:?}"),
+                }
+            }
+            assert_eq!(study.values().value(0, 0), Some(30.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(true)).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                study.update_data(&bars, 0, std::slice::from_ref(&history));
+                if !matches!(study.calculation(), Some(Calculation::Running(_))) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "{called}: timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                matches!(study.calculation(), Some(Calculation::Stopped(message))
+                if message.contains("Source") && message.contains("histories"))
+            );
+            assert_eq!(study.source(), Some(link));
+            assert_eq!(study.values().value(0, 0), Some(30.0), "{called}");
+        }
     }
 
     #[test]
@@ -1485,6 +1710,8 @@ mod tests {
 
     #[test]
     fn editor_runs_study_calls_histories_and_the_profiler_on_the_active_chart() {
+        use egui_charts::model::Timeframe;
+
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
         // The chart's feed serves the daily history the script reads.
@@ -1512,6 +1739,27 @@ mod tests {
         calculated(&mut app, &ctx);
         let native = values(&app.chart, performance);
         assert_eq!(values(&app.chart, study_id(&app.chart, "Week")), native);
+        assert!(native.last().copied().flatten().is_some(), "{native:?}");
+
+        // Lower-interval candles reach a study applied through the editor on its feed-backed chart.
+        let delta = "plot(\"Delta\", study(\"Volume Delta\", lower_interval = \"1min\"));";
+        app.sample_study.editor.open_document("Delta", delta);
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let mut delta = IndicatorFactory::new().create("Volume Delta").unwrap();
+        delta
+            .set_input(
+                "lower_interval",
+                InputValue::Timeframe(Some(Timeframe::Min1)),
+            )
+            .unwrap();
+        let delta = app.chart.add_indicator(delta);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let native = values(&app.chart, delta);
+        assert_eq!(values(&app.chart, study_id(&app.chart, "Delta")), native);
         assert!(native.last().copied().flatten().is_some(), "{native:?}");
 
         // A study call gives the values of the built-in study on the chart's bars.

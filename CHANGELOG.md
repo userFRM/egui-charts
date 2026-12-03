@@ -30,6 +30,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
+
+- Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))
+
 - Adding a comparison on a new price scale keeps it separate from the primary axis when a study still uses that axis after the main series is removed. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
 
 - Time and sales now distinguishes an empty tape from trades hidden by the size filter. Removing the filter shows the retained trades. ([#4658](https://github.com/userFRM/egui-charts/issues/4658))
