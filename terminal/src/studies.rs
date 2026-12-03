@@ -647,9 +647,9 @@ impl Terminal {
             state.zone_entry = None;
         }
         let dialog = state.indicator_settings.rect();
-        if let Some((entry, dialog)) = state.zone_entry.as_mut().zip(dialog) {
+        let placement = dialog.and_then(|dialog| zone_entry_placement(ctx.content_rect(), dialog));
+        if let Some((entry, (pos, pivot, layout))) = state.zone_entry.as_mut().zip(placement) {
             let mut typed = false;
-            let (pos, pivot) = zone_entry_placement(ctx.content_rect(), dialog);
             egui::Window::new("Session time zone offset")
                 .id(egui::Id::unique("session_zone_offset"))
                 .title_bar(false)
@@ -659,12 +659,11 @@ impl Terminal {
                 .pivot(pivot)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(l10n::text(ctx, "Time zone offset"));
+                    let mut show_field = |ui: &mut egui::Ui, width: f32| {
                         let field = ui.add(
                             egui::TextEdit::singleline(&mut entry.text)
                                 .hint_text(l10n::text(ctx, "GMT-5, GMT+0630 or UTC+11"))
-                                .desired_width(180.0),
+                                .desired_width(width),
                         );
                         field.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -674,7 +673,25 @@ impl Terminal {
                             )
                         });
                         typed = field.changed();
-                    });
+                    };
+                    match layout {
+                        ZoneEntryLayout::Wide => {
+                            ui.horizontal(|ui| {
+                                ui.label(l10n::text(ctx, "Time zone offset"));
+                                show_field(ui, 180.0);
+                            });
+                        }
+                        ZoneEntryLayout::Compact(width) => {
+                            ui.set_max_width(width - ZONE_ENTRY_FRAME);
+                            ui.label(l10n::text(ctx, "Time zone offset"));
+                            show_field(ui, width - ZONE_ENTRY_FRAME);
+                        }
+                        // No room for the label: the field keeps its accessible name.
+                        ZoneEntryLayout::Tight(width) => {
+                            ui.set_max_width(width - ZONE_ENTRY_FRAME);
+                            show_field(ui, width - ZONE_ENTRY_FRAME);
+                        }
+                    }
                 });
             // Text that is not an offset leaves the last valid zone on offer.
             if let Some(zone) = typed
@@ -736,27 +753,64 @@ impl Terminal {
 /// Room the offset entry needs, with the gap that keeps it off the dialog.
 const ZONE_ENTRY_SIZE: egui::Vec2 = egui::vec2(340.0, 48.0);
 const ZONE_ENTRY_GAP: f32 = 8.0;
+/// Window frame and field margins around the entry's text, measured in the headless test.
+const ZONE_ENTRY_FRAME: f32 = 26.0;
+/// Narrowest side column that still holds the label above the field, and the field alone.
+const ZONE_ENTRY_COMPACT_MIN: f32 = 150.0;
+const ZONE_ENTRY_TIGHT_MIN: f32 = 80.0;
+
+/// How the offset entry lays out. `Compact` and `Tight` carry the window width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZoneEntryLayout {
+    /// Label and field in one row.
+    Wide,
+    /// Label above the field, for a side column.
+    Compact(f32),
+    /// The field alone, for a narrow side column.
+    Tight(f32),
+}
 
 /// Where the offset entry sits so it never covers the settings dialog: above it, clear of the
-/// zone lists that open below their rows, else below it, else beside it on the roomier side.
-/// The modal moves the dialog to fit the window, so this follows the dialog as shown.
-fn zone_entry_placement(screen: egui::Rect, dialog: egui::Rect) -> (egui::Pos2, egui::Align2) {
+/// zone lists that open below their rows, else below it, else in the roomier side column that
+/// fits it, in a narrower layout when the column is tight. `None` when nothing outside the
+/// dialog fits: the entry is then not shown, and the zone list still offers its choices. The
+/// modal moves the dialog to fit the window, so this follows the dialog as shown.
+fn zone_entry_placement(
+    screen: egui::Rect,
+    dialog: egui::Rect,
+) -> Option<(egui::Pos2, egui::Align2, ZoneEntryLayout)> {
     let need = ZONE_ENTRY_SIZE.y + ZONE_ENTRY_GAP;
-    if dialog.top() - screen.top() >= need {
+    if dialog.top() - screen.top() >= need && screen.width() >= ZONE_ENTRY_SIZE.x {
         let at = egui::pos2(dialog.center().x, dialog.top() - ZONE_ENTRY_GAP);
-        return (at, egui::Align2::CENTER_BOTTOM);
+        return Some((at, egui::Align2::CENTER_BOTTOM, ZoneEntryLayout::Wide));
     }
-    if screen.bottom() - dialog.bottom() >= need {
+    if screen.bottom() - dialog.bottom() >= need && screen.width() >= ZONE_ENTRY_SIZE.x {
         let at = egui::pos2(dialog.center().x, dialog.bottom() + ZONE_ENTRY_GAP);
-        return (at, egui::Align2::CENTER_TOP);
+        return Some((at, egui::Align2::CENTER_TOP, ZoneEntryLayout::Wide));
     }
-    if dialog.left() - screen.left() >= screen.right() - dialog.right() {
+    let left = dialog.left() - screen.left() - ZONE_ENTRY_GAP;
+    let right = screen.right() - dialog.right() - ZONE_ENTRY_GAP;
+    let (room, side_left) = if left >= right {
+        (left, true)
+    } else {
+        (right, false)
+    };
+    let layout = if room >= ZONE_ENTRY_SIZE.x {
+        ZoneEntryLayout::Wide
+    } else if room >= ZONE_ENTRY_COMPACT_MIN {
+        ZoneEntryLayout::Compact(room.min(ZONE_ENTRY_SIZE.x))
+    } else if room >= ZONE_ENTRY_TIGHT_MIN {
+        ZoneEntryLayout::Tight(room)
+    } else {
+        return None;
+    };
+    Some(if side_left {
         let at = egui::pos2(dialog.left() - ZONE_ENTRY_GAP, dialog.top());
-        (at, egui::Align2::RIGHT_TOP)
+        (at, egui::Align2::RIGHT_TOP, layout)
     } else {
         let at = egui::pos2(dialog.right() + ZONE_ENTRY_GAP, dialog.top());
-        (at, egui::Align2::LEFT_TOP)
-    }
+        (at, egui::Align2::LEFT_TOP, layout)
+    })
 }
 
 #[cfg(test)]
@@ -904,7 +958,14 @@ mod tests {
     fn session_zone_entry_stays_off_the_settings_dialog_in_short_windows() {
         use egui_charts::studies::TradingSessions;
 
-        for size in [SIZE, egui::vec2(1440.0, 600.0)] {
+        for (size, offered) in [
+            (SIZE, true),
+            (egui::vec2(1440.0, 600.0), true),
+            (egui::vec2(1000.0, 600.0), true),
+            (egui::vec2(800.0, 600.0), true),
+            // No column beside the dialog holds even the bare field.
+            (egui::vec2(700.0, 600.0), false),
+        ] {
             let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
             for _ in 0..4 {
                 frame(&mut terminal, size, vec![]);
@@ -922,23 +983,25 @@ mod tests {
                 .indicator_settings
                 .rect()
                 .expect("the settings dialog is open");
-            let entry = terminal
-                .ctx
-                .as_ref()
-                .and_then(|ctx| {
-                    ctx.memory(|memory| memory.area_rect(egui::Id::unique("session_zone_offset")))
-                })
-                .expect("session settings offer an offset entry");
-            assert!(
-                !entry.intersects(dialog),
-                "{size:?}: entry {entry:?} covers dialog {dialog:?}"
-            );
+            let entry = terminal.ctx.as_ref().and_then(|ctx| {
+                ctx.memory(|memory| memory.area_rect(egui::Id::unique("session_zone_offset")))
+            });
+            assert_eq!(entry.is_some(), offered, "{size:?}: entry {entry:?}");
+            if let Some(entry) = entry {
+                assert!(
+                    !entry.intersects(dialog),
+                    "{size:?}: entry {entry:?} covers dialog {dialog:?}"
+                );
+            }
 
             // The tabs take clicks: Style replaces the Inputs tab's zone choices.
             let shown = frame(&mut terminal, size, vec![]);
             assert!(shown.painted_text_at("First session time zone").is_some());
             let style = shown.text_at("Style").expect("the dialog lists its tabs");
-            assert!(!entry.contains(style), "{size:?}: entry covers the tabs");
+            assert!(
+                !entry.is_some_and(|entry| entry.contains(style)),
+                "{size:?}: entry covers the tabs"
+            );
             click(&mut terminal, size, style);
             let shown = frame(&mut terminal, size, vec![]);
             assert!(
