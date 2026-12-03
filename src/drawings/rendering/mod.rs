@@ -26,6 +26,7 @@ pub(crate) mod utils {
 }
 
 pub(crate) use gann::ratio_label as gann_ratio_label;
+pub(crate) use media::UnpaintedPicture;
 pub(crate) use outline::Outline;
 pub(crate) use trading::anchored_vwap_through;
 pub use traits::DrawingRenderer;

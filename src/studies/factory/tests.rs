@@ -341,6 +341,17 @@ fn catalogue_studies_are_distinct_except_shared_formulas() {
                 )
                 .unwrap();
         }
+        // Continuation formations on five bars a side find nothing in these swings; the original
+        // rules on three bars a side, which earlier saves keep, do.
+        if name == "Continuation Chart Patterns" {
+            for (id, value) in [
+                ("original_calculation", InputValue::Toggle(true)),
+                ("strength", InputValue::Length(3)),
+                ("max_length", InputValue::Length(120)),
+            ] {
+                study.set_input(id, value).unwrap();
+            }
+        }
         study.calculate(&bars);
         // Studies that draw only shapes differ by their zones, projections, table or profile, and
         // studies of constant columns by their colours.
@@ -435,6 +446,10 @@ fn catalogue_studies_open_with_their_usual_lengths() {
         ("Ziv Ghost Pivots", "show_day", Toggle(true)),
         ("Ziv Ghost Pivots", "show_week", Toggle(true)),
         ("Ziv Ghost Pivots", "show_month", Toggle(true)),
+        ("Pivot Points Standard", "show_prices", Toggle(true)),
+        ("Pivot Points Standard", "daily_bars", Toggle(true)),
+        ("Projected Pivot Points", "show_prices", Toggle(true)),
+        ("Projected Pivot Points", "daily_bars", Toggle(true)),
     ];
     let factory = IndicatorFactory::new();
     for (name, id, value) in rows {
@@ -644,6 +659,41 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
                 (Length(1), true),
                 (Length(2000), true),
                 (Length(2001), false),
+            ],
+        ),
+        ("DMI", "adx_smoothing", "ADX Smoothing", vec![]),
+        ("DMI", "period", "DI Length", vec![]),
+        (
+            "SMI",
+            "period",
+            "%K Length",
+            vec![
+                (Length(0), false),
+                (Length(1), true),
+                (Length(15000), true),
+                (Length(15001), false),
+            ],
+        ),
+        (
+            "SMI",
+            "smoothing",
+            "%D Length",
+            vec![
+                (Length(0), false),
+                (Length(1), true),
+                (Length(4999), true),
+                (Length(5000), false),
+            ],
+        ),
+        (
+            "SMI",
+            "signal_period",
+            "EMA Length",
+            vec![
+                (Length(0), false),
+                (Length(1), true),
+                (Length(4999), true),
+                (Length(5000), false),
             ],
         ),
         (

@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Brokers can report a holding with `Position::without_average_price`. Its quantity remains visible, its average stays blank in Positions and CSV, and its chart entry line appears when the broker supplies the price. ([#4614](https://github.com/userFRM/egui-charts/issues/4614))
+
+- Brokers can use `Execution::with_id` to correct a retained fill without adding a second row to account history or its CSV export. Correcting the execution time does not skip unloaded history. Zero quantity cannot bust a fill. Fills without IDs still append and keep their last-price behavior on timestamp ties. Within a history page, tied fills keep broker order even when only some have IDs. ([#4575](https://github.com/userFRM/egui-charts/issues/4575))
+
 - Brokers can set `Capabilities::read_only` to keep a connected account's orders, positions and history visible without allowing order actions. Accounts that do not opt in can still cancel working orders even if they accept no new orders. ([#4553](https://github.com/userFRM/egui-charts/issues/4553))
 
 - `Reply::view_id` and `Sink::view_id` return an opaque `ViewId` for one chart feed attachment, so a feed serving two charts of the same symbol and interval can tie a history reply to its live sink. The id changes with `Chart::set_feed` and is not shared across attachments, but it survives a symbol or interval change: providers still match the request's symbol and interval. ([#4291](https://github.com/userFRM/egui-charts/issues/4291))
@@ -24,11 +28,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
+
+- Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))
+
+- Time and sales now distinguishes an empty tape from trades hidden by the size filter. Removing the filter shows the retained trades. ([#4658](https://github.com/userFRM/egui-charts/issues/4658))
+
 - Opening a News or Highlights notification shows the original publication and keeps it open across feed refreshes. ([#4387](https://github.com/userFRM/egui-charts/issues/4387))
 
 - Trade Rate no longer reports a partial time candle's retained executions as its total. Its rolling rates use their own windows' coverage. ([#4202](https://github.com/userFRM/egui-charts/issues/4202))
 
 - An empty Watchlist keeps its hint above symbol details when the window shrinks. Scroll the list if the hint does not fit. ([#4161](https://github.com/userFRM/egui-charts/issues/4161))
+
+- Saving an indicator template in the terminal can keep the active chart's symbol and interval when selected. ([#4639](https://github.com/userFRM/egui-charts/issues/4639))
 
 ## [0.3.0-alpha.1] - 2026-11-24
 

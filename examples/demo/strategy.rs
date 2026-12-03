@@ -4,7 +4,7 @@ use super::{Bar, DemoApp, DemoSymbol, SeriesId, Timeframe, panel_frame};
 use egui_charts::model::{BarClock, OrderSide, StrategyExit, StrategyReport, StrategyTrade};
 use egui_charts::services::{Events, SignalEvent, Signals};
 use egui_charts::ui::strategy_report::{
-    StrategyHistoryRequest, StrategyReportAction, StrategyTesterAction,
+    BarDetail, StrategyHistoryRequest, StrategyReportAction, StrategyTesterAction,
 };
 use std::sync::Arc;
 
@@ -137,10 +137,7 @@ impl DemoApp {
                 "Synthetic history is still loading. Retry when chart loading finishes.".into(),
             );
         }
-        let history = |timeframe: Timeframe, label: &str, completed: bool| {
-            if timeframe.is_trade_based() {
-                return Err("Synthetic backtest history requires a time interval.".to_owned());
-            }
+        let available = |timeframe: Timeframe, completed: bool| {
             let clock = self.strategy_clock(timeframe);
             let mut bars =
                 self.live
@@ -148,6 +145,14 @@ impl DemoApp {
             if completed {
                 bars.retain(|bar| bar.time < clock.bar_open(self.live.now()));
             }
+            bars
+        };
+        let history = |timeframe: Timeframe, label: &str, completed: bool| {
+            if timeframe.is_trade_based() {
+                return Err("Synthetic backtest history requires a time interval.".to_owned());
+            }
+            let clock = self.strategy_clock(timeframe);
+            let bars = available(timeframe, completed);
             let first = bars.first().ok_or_else(|| {
                 format!("{label} history has no completed {timeframe} bars in this session.")
             })?;
@@ -171,7 +176,12 @@ impl DemoApp {
                 if timeframe.duration_ms() > 0
                     && timeframe.duration_ms() < request.timeframe.duration_ms() =>
             {
-                let lower = history(timeframe, "Finer fill", true)?;
+                // High bar detail runs chart bars the finer history does not reach on their own.
+                let lower = if request.bar_detail == BarDetail::High {
+                    available(timeframe, true)
+                } else {
+                    history(timeframe, "Finer fill", true)?
+                };
                 if egui_charts::data::resample(
                     &lower,
                     self.strategy_clock(timeframe),
@@ -202,7 +212,7 @@ impl DemoApp {
         if self.synthetic_only("Strategy tester") {
             return;
         }
-        self.stop_live_strategy();
+        self.stop_forward_test();
         self.follow_instrument_tick();
         let bars = self.chart.bars(SeriesId::MAIN);
         // The newest bar can still change. Bound this synchronous demonstration to 121 opens.
@@ -265,8 +275,7 @@ impl DemoApp {
         self.strategy_report
             .set_bar_clock(self.strategy_clock(self.state.timeframe));
         let chart_type = self.chart.chart_type();
-        if self.live_strategy.is_none() && self.strategy_report.settings().chart_type != chart_type
-        {
+        if !self.forward_testing() && self.strategy_report.settings().chart_type != chart_type {
             let mut settings = self.strategy_report.settings().clone();
             settings.chart_type = chart_type;
             settings.recalculate_on_history &= !chart_type.transforms_data();
@@ -284,15 +293,15 @@ impl DemoApp {
                 ui.take_available_space();
                 ui.horizontal_wrapped(|ui| {
                     clear = ui.button("Clear report").clicked();
-                    if self.live_strategy.is_some() {
+                    if self.forward_testing() {
                         if ui.button("Stop forward test").clicked() {
-                            self.stop_live_strategy();
+                            self.stop_forward_test();
                         }
                     } else if ui.button("Forward test").clicked() {
                         self.start_live_strategy();
                     }
                 });
-                if self.live_strategy.is_some() {
+                if self.forward_testing() {
                     return vec![StrategyTesterAction::Report(
                         self.strategy_report.show_report(ui),
                     )];
@@ -306,8 +315,7 @@ impl DemoApp {
                 )
             })
             .inner;
-        if self.live_strategy.is_none() && self.strategy_report.settings().chart_type != chart_type
-        {
+        if !self.forward_testing() && self.strategy_report.settings().chart_type != chart_type {
             let kind = self.strategy_report.settings().chart_type;
             self.state.chart_type = kind;
             self.top_toolbar.chart_type_selector.current = kind;
@@ -315,7 +323,7 @@ impl DemoApp {
             self.size_range_interval();
         }
         if clear {
-            self.stop_live_strategy();
+            self.stop_forward_test();
             self.strategy_open = false;
             self.strategy_report.set_report(None, &[]);
             self.strategy_trade = None;
@@ -631,7 +639,6 @@ mod tests {
         assert_eq!(app.strategy_report.report().unwrap().equity.len(), 50);
         assert_eq!(app.strategy_report.selected_trade(), Some(0));
         assert_eq!(app.strategy_trade, Some(0));
-        let report = app.strategy_report.report().unwrap().clone();
         // The finer sample is the same minute source aggregated into decision-hour OHLCV.
         let mut actions = Vec::new();
         let output = ctx.run_ui(RawInput::default(), |ui| {
@@ -681,6 +688,11 @@ mod tests {
                 .unwrap_err()
                 .contains("Finer fill history")
         );
+        // High bar detail takes the finer history there is.
+        request.bar_detail = BarDetail::High;
+        let (_, lower, _) = app.strategy_history(&request).unwrap();
+        assert!(lower.first().is_some_and(|bar| bar.time > request.start));
+        request.bar_detail = BarDetail::Default;
         request.lower_timeframe = None;
         request.calculation_timeframe = Some(Timeframe::Hour4);
         let (.., calculation) = app.strategy_history(&request).unwrap();
@@ -694,6 +706,49 @@ mod tests {
         let (.., calculation) = app.strategy_history(&request).unwrap();
         let containing = app.strategy_clock(Timeframe::Hour4).bar_open(request.start);
         assert!(calculation.iter().any(|bar| bar.time == containing));
+        // A High run on the hourly chart fills on the demo's 10-minute bars. Its report then
+        // turns stale: following the bar appended above needs finer history the feed lacks.
+        // High is picked in the Backtest settings form, scrolled until Bar detail shows.
+        click(&mut app, "Backtest settings");
+        let shown = (0..60).any(|_| {
+            let output = frame(&mut app, vec![]);
+            let shown = output.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Bar detail" && shape.clip_rect.contains_rect(text.visual_bounding_rect())));
+            output.drop_without_applying_deltas();
+            if !shown {
+                let wheel = Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -60.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                };
+                let inside = Event::PointerMoved(egui::pos2(300.0, 820.0));
+                frame(&mut app, vec![inside, wheel]).drop_without_applying_deltas();
+                for _ in 0..8 {
+                    frame(&mut app, vec![]).drop_without_applying_deltas();
+                }
+            }
+            shown
+        });
+        assert!(shown, "Bar detail is out of view");
+        click(&mut app, "Default");
+        for _ in 0..3 {
+            frame(&mut app, vec![]).drop_without_applying_deltas();
+        }
+        click(&mut app, "High");
+        assert_eq!(app.strategy_report.bar_detail(), BarDetail::High);
+        click(&mut app, "Run");
+        for _ in 0..100 {
+            frame(&mut app, vec![]).drop_without_applying_deltas();
+        }
+        let report = app.strategy_report.report().unwrap().clone();
+        let finer = report
+            .properties
+            .iter()
+            .find(|(name, _)| name == "Lower-interval bars")
+            .map(|(_, count)| count.parse::<usize>().unwrap());
+        assert!(finer.is_some_and(|count| count > 0), "{finer:?}");
+        app.strategy_report.set_bar_detail(BarDetail::Default);
         settings.start_time = Some("1990-01-01T00:00:00Z".parse().unwrap());
         app.strategy_report.set_settings(settings).unwrap();
         click(&mut app, "Run");
@@ -1182,7 +1237,7 @@ mod tests {
                 let forward = text_at(&output, "Forward test");
                 output.drop_without_applying_deltas();
                 click(&mut app, forward);
-                assert!(app.live_strategy.is_some());
+                assert_eq!(app.live_strategies.len(), 1);
                 for _ in 0..3 {
                     frame(&mut app, vec![]).drop_without_applying_deltas();
                 }
@@ -1198,7 +1253,7 @@ mod tests {
                 let stop = text_at(&output, "Stop forward test");
                 output.drop_without_applying_deltas();
                 click(&mut app, stop);
-                assert!(app.live_strategy.is_none());
+                assert!(app.live_strategies.is_empty());
                 let output = frame(&mut app, vec![]);
                 text_at(&output, "Strategy tester");
                 output.drop_without_applying_deltas();

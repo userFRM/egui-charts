@@ -9,15 +9,25 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 impl Chart {
     /// Sizes the first prepared footprint page from the visible bars plus up to one viewport
-    /// of prefetch, widened for footprint studies and profile anchors. By default it uses the
-    /// initial candle count. Set before showing the chart; it survives feed replacement and
-    /// does not cancel outstanding pages, shorten candle history or change trade demand.
+    /// of prefetch, widened for visible profile sessions, footprint studies and profile anchors.
+    /// By default it uses the initial candle count. Set before showing the chart; it survives
+    /// feed replacement and does not cancel outstanding pages, shorten candle history or change trade demand.
     pub fn set_footprint_history_by_view(&mut self, enabled: bool) {
         self.footprint_history_by_view = enabled;
     }
 
     fn footprint_by_view(&self) -> bool {
         self.footprint_history_by_view && self.replay.is_none() && self.market_replay.is_none()
+    }
+
+    pub(super) fn chart_reads_executions(&self) -> bool {
+        self.chart_type == ChartType::VolumeFootprint
+            || (cfg!(feature = "studies") && self.chart_type == ChartType::SessionVolumeProfile)
+    }
+
+    pub(super) fn chart_requests_footprints(&self) -> bool {
+        self.chart_reads_executions()
+            && (self.replay.is_none() || self.chart_type == ChartType::VolumeFootprint)
     }
 
     pub(in crate::widget) fn can_scroll_prepared_footprints(&self) -> bool {
@@ -39,7 +49,22 @@ impl Chart {
     fn footprint_demand(&self, studies: bool) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         let shown = self.state.shown();
         let (first, end) = self.state.visible_range();
-        let viewport = self.chart_type == ChartType::VolumeFootprint || studies;
+        #[cfg(feature = "studies")]
+        let (first, end) = if self.chart_type == ChartType::SessionVolumeProfile
+            && self.replay.is_none()
+            && let Some(sessions) = self.execution_profile_ranges(first..end)
+            && let Some(start) = sessions.ranges().first()
+            && let Some(until) = sessions.ranges().iter().map(|r| r.end).max()
+        {
+            // The profile sums whole sessions touching the view, including offscreen bars.
+            (
+                first.min(shown.partition_point(|bar| bar.time < start.start)),
+                end.max(shown.partition_point(|bar| bar.time < until)),
+            )
+        } else {
+            (first, end)
+        };
+        let viewport = self.chart_requests_footprints() || studies;
         let mut from = shown.get(first).filter(|_| viewport).map(|bar| bar.time);
         let mut through = end
             .checked_sub(1)
@@ -110,7 +135,10 @@ impl Chart {
             .min(limit)
     }
 
-    pub(in crate::widget) fn scroll_footprints(&mut self, link: &mut FeedLink) {
+    pub(in crate::widget) fn scroll_footprints(&mut self) {
+        let Some(link) = self.feed_link.as_ref() else {
+            return;
+        };
         let studies = link
             .study_inputs
             .iter()
@@ -121,7 +149,7 @@ impl Chart {
             .and_then(|flow| flow.live.prepared_before());
         // A profile can keep reading the prepared rows after switching back to candles.
         // Don't start a new prepared page for an otherwise raw-only drawing.
-        let reader = self.chart_type == ChartType::VolumeFootprint
+        let reader = self.chart_requests_footprints()
             || studies
             || (self.footprint_by_view() && cutoff.is_some());
         if !reader
@@ -139,12 +167,7 @@ impl Chart {
         {
             return;
         }
-        let Some(tick_size) = link
-            .instrument
-            .as_ref()
-            .and_then(|i| i.tick_size)
-            .filter(|tick| tick.is_finite() && *tick > 0.0)
-        else {
+        let Some(tick_size) = link.footprint_tick_size() else {
             return;
         };
         let (before, since) = if let Some(cutoff) = cutoff {
@@ -195,6 +218,7 @@ impl Chart {
             adjusted: link.adjusted,
             conversion: self.conversion.clone(),
         };
+        let link = self.feed_link.as_mut().unwrap();
         let reply = link.reply(Request::Footprints(request.clone()));
         link.feed.footprints(request, reply);
     }
@@ -353,6 +377,13 @@ impl Chart {
 }
 
 impl FeedLink {
+    pub(super) fn footprint_tick_size(&self) -> Option<f64> {
+        self.instrument
+            .as_ref()?
+            .tick_size
+            .filter(|tick| tick.is_finite() && *tick > 0.0)
+    }
+
     /// Skip only context-local unavailable intervals, without walking retained bars.
     fn footprint_gap(
         &self,

@@ -9,7 +9,7 @@ use crate::studies::IndicatorValues;
 use egui::Color32;
 
 // All existing Indicator implementations (including borrowed and unsized ones) receive
-// this private supertrait. Only chart-owned 'static instances are inspected. Erasing the
+// this private supertrait. Only owned 'static instances are inspected. Erasing the
 // *conversion function*, rather than coercing an arbitrary ?Sized self into dyn Any, keeps
 // that blanket implementation unconstrained. No study can override its concrete identity.
 pub(crate) trait ConcreteStudy {
@@ -17,7 +17,7 @@ pub(crate) trait ConcreteStudy {
     fn concrete_study(&self, cast: &dyn std::any::Any) -> Option<&dyn std::any::Any>
     where
         Self: 'static;
-    #[cfg(feature = "widget")]
+    #[cfg(any(feature = "widget", feature = "studies"))]
     fn concrete_study_mut(&mut self, cast: &dyn std::any::Any) -> Option<&mut dyn std::any::Any>
     where
         Self: 'static;
@@ -32,7 +32,7 @@ impl<T: ?Sized> ConcreteStudy for T {
         cast.downcast_ref::<fn(&T) -> &dyn std::any::Any>()
             .map(|cast| cast(self))
     }
-    #[cfg(feature = "widget")]
+    #[cfg(any(feature = "widget", feature = "studies"))]
     fn concrete_study_mut(&mut self, cast: &dyn std::any::Any) -> Option<&mut dyn std::any::Any>
     where
         Self: 'static,
@@ -221,6 +221,17 @@ pub trait Indicator: Send + ConcreteStudy {
         &[]
     }
 
+    /// Optional caption inside a projected band. The painter omits it when the visible
+    /// band cannot fit the text. Keep captions from the last calculation.
+    fn projection_text(&self, _projection: &super::StudyProjection) -> Option<&str> {
+        None
+    }
+
+    /// Close the left edge of projected bands. False preserves the open-left outline.
+    fn projections_closed(&self) -> bool {
+        false
+    }
+
     /// A labelled table of the latest study statistics, drawn independently of the plots.
     fn table(&self) -> Option<&super::StudyTable> {
         None
@@ -341,6 +352,14 @@ pub trait Indicator: Send + ConcreteStudy {
         (0..self.line_count()).collect()
     }
 
+    /// The output lines the Style tab lists, in the order it lists them: all of them in plot
+    /// order by default. Like [`legend_lines`](Self::legend_lines) it changes only the order
+    /// shown; saved styles, alerts and studies on this one keep addressing outputs by position.
+    /// A line missing here is listed after the others, in plot order.
+    fn style_lines(&self) -> Vec<usize> {
+        (0..self.line_count()).collect()
+    }
+
     /// Whether plot `line` shows its last value in a tag on the price scale while the chart
     /// shows study values. By default every plot of a study with up to four plots does and no
     /// plot of a study with more, whose values stay in the legend, so that the tags leave the
@@ -406,6 +425,19 @@ pub trait Indicator: Send + ConcreteStudy {
         0
     }
 
+    /// Source bar supplying a displayed value and its per-bar style. The default applies
+    /// [`plot_offset`](Self::plot_offset). Override with [`plot_display_bar`](Self::plot_display_bar)
+    /// when the displacement varies, such as a pivot confirmed across missing bars.
+    fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
+    }
+
+    /// Displayed bar for a source output, or `None` when it falls before the history or has no
+    /// displayed counterpart. The default applies [`plot_offset`](Self::plot_offset).
+    fn plot_display_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        bar.checked_add_signed(self.plot_offset(line))
+    }
+
     /// Whether everything drawn under the current inputs is plots, their shapes, bands and
     /// fills, all of which an offset moves bar for bar. A study without a
     /// [`source`](Self::source) offers Offset while this holds. Return true only when it reads
@@ -416,15 +448,16 @@ pub trait Indicator: Send + ConcreteStudy {
     }
 
     /// Whether everything the study draws can follow a calculation on another symbol or interval:
-    /// plots, bands, fills, markers, zones, candles and profiles, which a chart places on its
-    /// own bars that share their time. Return false for a study that can draw drawings,
-    /// [`labels`](Self::labels), [`projections`](Self::projections) or
-    /// [`price_segments`](Self::price_segments) under any of its inputs, or whose output the
-    /// chart draws from its own bars or symbol, such as a [`tpo`](Self::tpo) profile. Such a
-    /// study offers no Symbol, Interval or Wait for interval close input, and restoring it drops
-    /// saved values of them. The answer must not depend on the inputs, so that saved inputs
-    /// restore in any order. True by default; while a study that returns true runs on other
-    /// bars, its drawings, labels, projections and price segments are not drawn.
+    /// plots, bands, fills, markers, zones, candles, profiles and drawings anchored on bars, which
+    /// a chart places on its own bars that share their time. Return false for a study that can
+    /// draw [`labels`](Self::labels), [`projections`](Self::projections),
+    /// [`price_segments`](Self::price_segments) or drawings anchored between or past its bars
+    /// under any of its inputs, or whose output the chart draws from its own bars or symbol, such
+    /// as a [`tpo`](Self::tpo) profile. Such a study offers no Symbol, Interval or Wait for
+    /// interval close input, and restoring it drops saved values of them. The answer must not
+    /// depend on the inputs, so that saved inputs restore in any order. True by default; while a
+    /// study that returns true runs on other bars, its labels, projections and price segments are
+    /// not drawn, nor is a drawing while one of its anchors has no bar on the chart.
     fn draws_on_other_bars(&self) -> bool {
         true
     }
@@ -497,15 +530,15 @@ pub trait Indicator: Send + ConcreteStudy {
 
     /// Value at a displayed bar, accounting for the plot's displacement.
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
-        let source = bar.checked_add_signed(self.plot_offset(line).checked_neg()?)?;
-        self.values().value(line, source)
+        self.values().value(line, self.plot_source_bar(line, bar)?)
     }
 
     /// Names of the declared alert conditions, in the order
     /// [`alert_condition`](Self::alert_condition) numbers them, such as `"Trend change"`.
     /// The alert dialog lists them after the outputs as `"{study}: {condition}"`, translating
     /// the condition when shown. Keep indices stable across settings changes and releases.
-    /// None by default.
+    /// A condition's default message comes from
+    /// [`alert_condition_message`](Self::alert_condition_message). None by default.
     ///
     /// A host study can declare a condition and construct an alert on it:
     ///
@@ -552,6 +585,26 @@ pub trait Indicator: Send + ConcreteStudy {
     /// Returns `None` for an unknown condition, a missing bar or an undefined condition,
     /// including warm-up. An alert counts `None` as not holding.
     fn alert_condition(&self, _condition: usize, _bar: usize) -> Option<bool> {
+        None
+    }
+
+    /// The message condition `condition` carries at source bar `bar`, which the study wrote when
+    /// it calculated that bar, such as a text naming the values that made the condition hold. An
+    /// alert that `services::AlertEvaluator` evaluates on the condition delivers it in place of an
+    /// empty alert message, and its `{{alert_message}}` placeholder reads it. `None` for an unknown
+    /// condition or bar and where the condition carries none, the default. Like
+    /// [`alert_condition`](Self::alert_condition), it ignores plot displacement.
+    fn alert_message(&self, _condition: usize, _bar: usize) -> Option<&str> {
+        None
+    }
+
+    /// The message an alert on declared condition `condition` starts with, such as
+    /// `"{{ticker}} turned up at {{close}}"`. The alert dialog and the Quick alert form fill it in
+    /// as the alert's message when the condition is chosen, and its placeholders are filled in
+    /// when the alert fires, as [`Alert::expand_message`](crate::model::Alert::expand_message)
+    /// describes. It is shown as written, not translated. `None` for a condition without one and
+    /// for an unknown condition. None by default.
+    fn alert_condition_message(&self, _condition: usize) -> Option<String> {
         None
     }
 
@@ -699,6 +752,23 @@ pub trait Indicator: Send + ConcreteStudy {
     ) -> Option<chrono::DateTime<chrono::Utc>> {
         let _ = request;
         None
+    }
+
+    /// Whether no history older than the bars supplied remains: of the chart's own bars when
+    /// `request` is `None`, otherwise of that one of [`data_requests`](Indicator::data_requests),
+    /// as declared. The chart and alerts call this before calculating, with the end their
+    /// connected feed reports; a history the host supplies counts as possibly longer. A host that
+    /// calls [`update_data`](Indicator::update_data) itself calls this for the histories it knows
+    /// to be whole. Until called, every history counts as possibly longer. Returns `true` if the
+    /// caller must recalculate from bar 0. Studies that read nothing from a history's oldest bar
+    /// keep the default.
+    fn set_history_complete(
+        &mut self,
+        request: Option<&super::StudyDataRequest>,
+        complete: bool,
+    ) -> bool {
+        let _ = (request, complete);
+        false
     }
 
     /// Update with requested histories. Studies using only chart bars keep the default.
@@ -942,7 +1012,9 @@ pub trait Indicator: Send + ConcreteStudy {
 
     /// Candle bodies and wicks, rendered in place of line plots when nonempty.
     /// Each candle takes its plot's colour, or [`candle_color`](Self::candle_color) when
-    /// that returns one. Source ranges and OHLCV remain available to hosts for per-bar readouts.
+    /// that returns one, for its outline and wick. [`candle_box`](Self::candle_box) can replace
+    /// the body and wick with a box, and [`candle_fill_variant`](Self::candle_fill_variant) can
+    /// colour its inside separately. Source ranges and OHLCV remain available for readouts.
     fn candles(&self) -> &[super::StudyCandle] {
         &[]
     }
@@ -953,6 +1025,22 @@ pub trait Indicator: Send + ConcreteStudy {
     fn candle_color(&self, index: usize) -> Option<Color32> {
         let candle = self.candles().get(index)?;
         self.plot_color(candle.plot, candle.bars.start)
+    }
+
+    /// Prices spanned by the box of the candle at `index` in [`candles`](Self::candles), higher
+    /// first. A box replaces its open-close body and high-low wick, and the price scale fits it.
+    /// `None`, the default, retains the body and wick.
+    fn candle_box(&self, index: usize) -> Option<[f64; 2]> {
+        let _ = index;
+        None
+    }
+
+    /// The [`plot_variants`](Self::plot_variants) state of `plot` used to fill its candle bodies
+    /// or boxes. The candle colour draws their outline and wick. `None`, the default, tints the
+    /// inside with the candle colour at 30% opacity. Solid candles ignore this state.
+    fn candle_fill_variant(&self, plot: usize) -> Option<usize> {
+        let _ = plot;
+        None
     }
 
     /// Whether each of [`candles`](Self::candles) is painted as a block filled in its plot
@@ -994,6 +1082,19 @@ pub trait Indicator: Send + ConcreteStudy {
     fn drawing_plot(&self, index: usize) -> Option<usize> {
         let _ = index;
         None
+    }
+
+    /// Whether drawing geometry replaces rendering, hit testing and selection handles of output
+    /// `line`. Values still supply readouts, scale tags and alerts. Return true even without
+    /// current geometry when historical values should stay undrawn. While a study that replaces
+    /// a line and requests no histories runs on another symbol or interval, it is calculated
+    /// through the last bar whose values the chart reads, so that its drawings end there too.
+    /// False by default; the plot-0 replacement of `drawings_use_plot_style` applies
+    /// independently.
+    #[cfg(feature = "drawings")]
+    fn drawing_replaces_plot(&self, line: usize) -> bool {
+        let _ = line;
+        false
     }
 
     /// Market Profile settings of a study whose session profiles the chart builds with
@@ -1046,12 +1147,20 @@ pub trait Indicator: Send + ConcreteStudy {
     }
 
     /// Straight lines on the main price chart, in the main series' price scale, also when the
-    /// study has its own pane. Each uses the colour, width and pattern of its
-    /// [`plot`](super::StudySegment::plot) while that output is visible. Empty by default. Keep
-    /// lines from the last calculation: they are drawn every frame. A study calculated on
-    /// another interval or symbol draws none, as its bars and prices are not the chart's.
+    /// study has its own pane, unless [`segments_on_price`](Self::segments_on_price) is off. Each
+    /// uses the colour, width and pattern of its [`plot`](super::StudySegment::plot) while that
+    /// output is visible. Empty by default. Keep lines from the last calculation: they are drawn
+    /// every frame. A study calculated on another interval or symbol draws none, as its bars and
+    /// prices are not the chart's.
     fn price_segments(&self) -> &[super::StudySegment] {
         &[]
+    }
+
+    /// Draw [`price_segments`](Self::price_segments) on the main price chart, wherever the study
+    /// is. Off, they are part of its plots: drawn in the study's pane, in its value scale and
+    /// place in the visual order, and selected like them. On by default.
+    fn segments_on_price(&self) -> bool {
+        true
     }
 
     /// The decimal places the study's presentation settings set for the prices in
@@ -1223,9 +1332,9 @@ pub trait Indicator: Send + ConcreteStudy {
     }
 }
 
-#[cfg(feature = "widget")]
+#[cfg(any(feature = "widget", feature = "studies"))]
 impl dyn Indicator {
-    #[cfg(feature = "studies")]
+    #[cfg(all(feature = "widget", feature = "studies"))]
     pub(crate) fn concrete<T: 'static>(&self) -> Option<&T> {
         let cast: fn(&T) -> &dyn std::any::Any = |value| value;
         ConcreteStudy::concrete_study(self, &cast)?.downcast_ref()

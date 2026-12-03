@@ -1049,3 +1049,48 @@ fn user_names_show_as_saved_under_a_translator() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Both template name fields are named by their translated label, pass the default
+/// accessibility check and save the name typed into them.
+#[test]
+fn template_name_fields_are_found_by_their_label_and_save_the_typed_name() {
+    use super::dialogs::templates::TemplateDialog;
+    use super::drawing_toolbar::{DrawingToolbarAction, utilities::TemplatesButton};
+    fn type_and_save<S>(harness: &mut Harness<'_, S>, field: &str) {
+        harness
+            .get_by_role_and_label(Role::TextInput, field)
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::TextInput, field)
+            .type_text("Swing");
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::Button, "T:Save")
+            .click();
+        harness.run();
+    }
+
+    let mut dialog = TemplateDialog::new(crate::services::StoreKind::StudyTemplates);
+    dialog.open(7);
+    let mut harness = translated(dialog, |ui, dialog| {
+        dialog.show(ui.ctx(), "Study templates");
+    });
+    type_and_save(&mut harness, "T:Template name");
+    assert_eq!(harness.state().templates.entries().get("Swing"), Some(&7));
+
+    let sidebar = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(48.0, 200.0));
+    let mut harness = translated(
+        (String::new(), None::<DrawingToolbarAction>),
+        move |ui, (name, saved)| {
+            if let Some(action) = TemplatesButton::show_name_dialog(ui, sidebar, name) {
+                *saved = Some(action);
+            }
+        },
+    );
+    type_and_save(&mut harness, "T:Template name:");
+    assert!(matches!(
+        &harness.state().1,
+        Some(DrawingToolbarAction::SaveTemplate { name }) if name == "Swing"
+    ));
+}

@@ -4,7 +4,7 @@
 
 use super::DemoApp;
 use egui_charts::services::StoreKind;
-use egui_charts::strategies::StrategyFactory;
+use egui_charts::strategies::{Strategy, StrategyFactory};
 use egui_charts::studies::{
     Calculation, ConfiguredStudy, CustomIndicator, Indicator, IndicatorFactory, IndicatorValue,
     InputKind, InputValue, StudyInput,
@@ -14,14 +14,14 @@ use egui_charts::ui::study_editor::{
     Completion, Diagnostic, Severity, StudyEditor, StudyEditorAction,
 };
 use egui_charts::widget::SeriesId;
-use egui_charts_scripting::{Profile, Reference, Script, TokenClass};
+use egui_charts_scripting::{Profile, Reference, Script, TokenClass, line_range};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 /// The native sample study, still registered so that charts saved with it open.
 const TITLE: &str = "Sample close difference";
-const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"message\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
+const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
     pub open: bool,
@@ -125,6 +125,26 @@ impl SampleStudyEditor {
             factory.register(title, move || Box::new(script.strategy()));
         }
         factory
+    }
+
+    /// The saved text of the strategy script `title`, which a live run keeps so that later edits
+    /// leave it as it started. `None` for anything else, built-in strategies included.
+    pub(super) fn strategy_source(&self, title: &str) -> Option<String> {
+        self.scripts
+            .get(title)
+            .filter(|script| script.places_orders())?;
+        let document = self.store.entries().get(title)?;
+        Some(document.source.clone())
+    }
+
+    /// `source` compiled as the strategy script `title`, as start-up compiles saved scripts.
+    pub(super) fn compile_strategy(title: &str, source: &str) -> Result<Box<dyn Strategy>, String> {
+        let script = Script::compile(title, source, &IndicatorFactory::new())
+            .map_err(|error| error.to_string())?;
+        if !script.places_orders() {
+            return Err("its script no longer places orders".into());
+        }
+        Ok(Box::new(script.strategy()))
     }
 
     /// What the editor's text is, read again only when it changed.
@@ -551,14 +571,16 @@ impl DemoApp {
             && let Some(profile) = script.profile()
             && editor.noted.as_ref() != Some(&profile)
         {
+            let source = editor.editor.text();
             let lines = profile.lines().iter();
             let notes = lines
-                .map(|&(line, calls, time)| {
+                .filter_map(|&(line, calls, time)| {
+                    let start = line_range(source, line)?.start;
                     let ms = time.as_secs_f64() * 1e3;
-                    (line, format!("{calls} calls, {ms:.1} ms"))
+                    Some((start, format!("{calls} calls, {ms:.1} ms")))
                 })
                 .collect();
-            editor.editor.set_line_notes(notes);
+            editor.editor.set_source_notes(notes);
             editor.noted = Some(profile);
         }
     }
@@ -689,6 +711,34 @@ mod tests {
                 },
             ],
         );
+    }
+
+    /// Clicks the control named `label` through AccessKit, as assistive technology does, which
+    /// reaches a list entry scrolled out of view too.
+    fn activate(app: &mut DemoApp, ctx: &egui::Context, label: &str) {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        ctx.enable_accesskit();
+        let output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let update = output.platform_output.accesskit_update.as_ref();
+        let nodes = update.expect("an AccessKit update").nodes.clone();
+        output.drop_without_applying_deltas();
+        let (target_node, _) = *super::super::tests::control(&nodes, label);
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: None,
+        };
+        render(app, ctx, vec![Event::AccessKitActionRequest(request)]);
     }
 
     fn edit(app: &mut DemoApp, ctx: &egui::Context, old: &str, new: &str) {
@@ -962,16 +1012,247 @@ mod tests {
         assert_eq!(restored_study(&restored), [saved_version]);
         // A layout saved before those edits opens too.
         assert!(restored.restore_layout("Before the edits".into(), layout, Ok(Vec::new())));
+
+        // A template saved on 9e84e7444 keeps the Offset of a script that discovers histories.
+        let (source, saved) = (
+            r#"plot("Delta", study("Volume Delta"));"#,
+            r#"{"name":"Older delta","inputs":[["plot_offset",{"Integer":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        );
+        let mut factory = IndicatorFactory::new();
+        let script =
+            egui_charts_scripting::Script::compile("Older delta", source, &factory).unwrap();
+        factory.register("Older delta", move || Box::new(script.study()));
+        let older: egui_charts::studies::StudyTemplate = serde_json::from_str(saved).unwrap();
+        let restored = older.create_with(&factory).unwrap();
+        assert_eq!(restored.plot_offset(0), 3);
+        let roundtrip = egui_charts::studies::StudyTemplate::from_study(restored.as_ref());
+        assert_eq!(roundtrip.inputs, older.inputs);
+        assert_eq!(roundtrip.settings, older.settings);
+        assert_eq!(
+            (roundtrip.visible, roundtrip.scale),
+            (older.visible, older.scale)
+        );
+
+        // Older scripts retain a study-output Source even when a disabled call needs candles.
+        let saved = r#"{"name":"Linked delta","inputs":[["source",{"Source":{"Study":{"id":0,"plot":0}}}],["delta",{"Toggle":false}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
+        for called in ["Volume Delta", "Cumulative Volume Delta", "Up/Down Volume"] {
+            use egui_charts::studies::{StudySource, StudyTemplate, StudyTemplateSet};
+
+            let mut factory = IndicatorFactory::new();
+            let source = format!(
+                "input source = source(\"Source\", close); input delta = bool(\"Delta\", false); \
+                 plot(\"x\", if delta {{ source + study({called:?}) }} else {{ source }});"
+            );
+            let script =
+                egui_charts_scripting::Script::compile("Linked delta", &source, &factory).unwrap();
+            factory.register("Linked delta", move || Box::new(script.study()));
+            let older: StudyTemplate = serde_json::from_str(saved).unwrap();
+            let mut set = StudyTemplateSet::default();
+            set.studies = vec![
+                StudyTemplate::from_study(&egui_charts::studies::SMA::new(2)),
+                older.clone(),
+            ];
+            *app.chart =
+                egui_charts::Chart::new(BarData::from_bars(minute_bars([100.0, 103.0, 101.0])));
+            let ids = app
+                .chart
+                .apply_study_template_set_with(&set, &factory)
+                .unwrap();
+            let link = StudySource::Study {
+                id: ids[0].0,
+                plot: 0,
+            };
+            let linked = || {
+                let (_, study) = app
+                    .chart
+                    .indicators()
+                    .find(|(id, _)| *id == ids[1])
+                    .unwrap();
+                assert_eq!(study.source(), Some(link), "{called}");
+                let restored = StudyTemplate::from_study(study);
+                for (id, value) in &older.inputs {
+                    let expected = if id == "source" {
+                        InputValue::Source(link)
+                    } else {
+                        value.clone()
+                    };
+                    assert_eq!(
+                        restored.inputs.iter().find(|(key, _)| key == id),
+                        Some(&(id.clone(), expected)),
+                        "{called}: {id}"
+                    );
+                }
+                assert_eq!(restored.settings, older.settings);
+                assert_eq!(restored.visible, older.visible);
+                assert_eq!(restored.scale, older.scale);
+            };
+            linked();
+            calculated(&mut app, &ctx);
+            let expected = vec![None, Some(101.5), Some(102.0)];
+            assert_eq!(values(&app.chart, ids[0]), expected);
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            app.chart
+                .indicator_mut(ids[1])
+                .unwrap()
+                .set_input("delta", InputValue::Toggle(true))
+                .unwrap();
+            calculated(&mut app, &ctx);
+            let (_, study) = app
+                .chart
+                .indicators()
+                .find(|(id, _)| *id == ids[1])
+                .unwrap();
+            assert!(!study.data_requests().is_empty(), "{called}");
+            assert_eq!(study.source(), Some(link), "{called}");
+            assert!(
+                matches!(study.calculation(), Some(Calculation::Stopped(message))
+                    if message.contains("Source") && message.contains("histories")),
+                "{called}: {:?}",
+                study.calculation()
+            );
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            let active = app.chart.study_template_set();
+            assert_eq!(
+                active.studies[1]
+                    .inputs
+                    .iter()
+                    .find(|(id, _)| id == "source"),
+                older.inputs.iter().find(|(id, _)| id == "source")
+            );
+            app.chart
+                .indicator_mut(ids[1])
+                .unwrap()
+                .set_input("delta", InputValue::Toggle(false))
+                .unwrap();
+            calculated(&mut app, &ctx);
+            assert_eq!(values(&app.chart, ids[1]), expected, "{called}");
+            let (_, study) = app
+                .chart
+                .indicators()
+                .find(|(id, _)| *id == ids[1])
+                .unwrap();
+            assert_eq!(study.source(), Some(link));
+            assert!(study.data_requests().is_empty());
+            assert!(matches!(study.calculation(), Some(Calculation::Done(_))));
+
+            // A saved price Source reaches the calculation before and after history discovery.
+            use egui_charts::model::{BarClock, PriceSource, Timeframe};
+            use egui_charts::studies::{Indicator, StudyData};
+            let mut priced = older.clone();
+            let open = StudySource::Price(PriceSource::Open);
+            priced
+                .inputs
+                .iter_mut()
+                .find(|(id, _)| id == "source")
+                .unwrap()
+                .1 = InputValue::Source(open);
+            let mut study = priced.create_with(&factory).unwrap();
+            study.set_timeframe(Timeframe::Hour1);
+            study.set_bar_clock(&BarClock::new(Timeframe::Hour1));
+            let mut bar = Bar::from_value(chrono::DateTime::UNIX_EPOCH, 10.0);
+            bar.high = 20.0;
+            bar.close = 20.0;
+            bar.volume = 5.0;
+            let bars = [bar];
+            let mut candle = bars[0].clone();
+            candle.high = 11.0;
+            candle.close = 11.0;
+            let candles = [candle];
+            let calculate = |study: &mut dyn Indicator, histories: &[StudyData<'_>]| {
+                let until = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    study.update_data(&bars, 0, histories);
+                    match study.calculation() {
+                        Some(Calculation::Running(_)) => {
+                            assert!(std::time::Instant::now() < until, "{called}: timed out");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Some(Calculation::Done(_)) => break,
+                        other => panic!("{called}: {other:?}"),
+                    }
+                }
+                assert_eq!(study.source(), Some(open));
+            };
+            calculate(study.as_mut(), &[]);
+            assert_eq!(study.values().value(0, 0), Some(10.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(true)).unwrap();
+            calculate(study.as_mut(), &[]);
+            let requests = study.data_requests();
+            assert_eq!(requests.len(), 1, "{called}");
+            assert_eq!(requests[0].timeframe, Some(Timeframe::Min1));
+            let history = StudyData {
+                request: requests[0].clone(),
+                bars: &candles,
+                clock: BarClock::new(Timeframe::Min1),
+                instrument: None,
+                timeframe: Timeframe::Min1,
+                chart: None,
+            };
+            calculate(study.as_mut(), std::slice::from_ref(&history));
+            assert_eq!(study.values().value(0, 0), Some(15.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(false)).unwrap();
+            calculate(study.as_mut(), std::slice::from_ref(&history));
+            assert_eq!(study.values().value(0, 0), Some(10.0), "{called}");
+            let restored = StudyTemplate::from_study(study.as_ref());
+            assert_eq!(restored.inputs.len(), priced.inputs.len());
+            for input in &priced.inputs {
+                assert_eq!(
+                    restored.inputs.iter().find(|(id, _)| id == &input.0),
+                    Some(input),
+                    "{called}: {}",
+                    input.0
+                );
+            }
+            assert_eq!(restored.settings, priced.settings);
+
+            // Supplying candles cannot silently replace an incompatible study-output Source.
+            study.set_input("source", InputValue::Source(link)).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                study.update_source(&bars, 0, &[30.0]);
+                match study.calculation() {
+                    Some(Calculation::Running(_)) => {
+                        assert!(std::time::Instant::now() < until, "{called}: timed out");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Some(Calculation::Done(_)) => break,
+                    other => panic!("{called}: {other:?}"),
+                }
+            }
+            assert_eq!(study.values().value(0, 0), Some(30.0), "{called}");
+            study.set_input("delta", InputValue::Toggle(true)).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                study.update_data(&bars, 0, std::slice::from_ref(&history));
+                if !matches!(study.calculation(), Some(Calculation::Running(_))) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "{called}: timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                matches!(study.calculation(), Some(Calculation::Stopped(message))
+                if message.contains("Source") && message.contains("histories"))
+            );
+            assert_eq!(study.source(), Some(link));
+            assert_eq!(study.values().value(0, 0), Some(30.0), "{called}");
+        }
     }
 
     #[test]
     fn editor_backtests_strategy_scripts_in_the_strategy_tester() {
+        use egui_charts::model::{AlertCondition, StrategyEvents, Timeframe};
+
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
+        app.switch_timeframe(Timeframe::Min1);
+        app.chart.set_feed_paused(true);
         // The tester runs on the first five bars; the last is still forming.
-        let bars = minute_bars([100.0, 101.0, 103.0, 102.0, 101.0, 101.0]);
-        *app.chart = egui_charts::Chart::new(BarData::from_bars(bars));
-        let momentum = "if close > close[1] && position() == 0.0 {\n    entry(\"Long\", \"long\", #{ qty: equity() / 1000.0 });\n} else if close < close[1] && position() > 0.0 {\n    exit_order(\"Close\");\n}";
+        let bars = minute_bars([
+            100.0, 101.0, 103.0, 102.0, 101.0, 101.0, 102.0, 104.0, 105.0,
+        ]);
+        app.chart.set_data(SeriesId::MAIN, bars[..6].to_vec());
+        let momentum = "if close > close[1] && position() == 0.0 {\n    entry(\"Long\", \"long\", #{ qty: equity() / 1000.0 });\n} else if close < close[1] && position() > 0.0 {\n    exit_order(\"Close\");\n}\nalert(\"Momentum paused\", close == close[1]);";
         app.sample_study
             .editor
             .open_document("Momentum script", momentum);
@@ -985,13 +1266,13 @@ mod tests {
         assert!(shown(&mut app, &|text| text == "Strategy tester"));
         assert!(!app.indicator_dialog.factory().has("Momentum script"));
 
-        let run = |app: &mut DemoApp| {
-            click(app, &ctx, "Run");
+        let run = |app: &mut DemoApp, ctx: &egui::Context| {
+            click(app, ctx, "Run");
             for _ in 0..1_000 {
                 if !app.strategy_report.is_stale() {
                     return;
                 }
-                render(app, &ctx, Vec::new());
+                render(app, ctx, Vec::new());
             }
             panic!("the backtest did not finish");
         };
@@ -1000,7 +1281,7 @@ mod tests {
         let mut settings = app.strategy_report.settings().clone();
         settings.initial_capital = 10_000.0;
         app.strategy_report.set_settings(settings).unwrap();
-        run(&mut app);
+        run(&mut app, &ctx);
         let report = app.strategy_report.report().expect("a report");
         let [trade] = report.trades.as_slice() else {
             panic!("{:?}", report.trades);
@@ -1011,11 +1292,80 @@ mod tests {
             (103.0, 10.0, Some((101.0, -20.0)))
         );
 
+        click(&mut app, &ctx, "Add alert");
+        assert!(app.alert_dialog.is_open);
+        let id = app
+            .live_strategies
+            .first()
+            .expect("a live script run")
+            .id
+            .clone();
+        click(&mut app, &ctx, "Save alert");
+        assert!(!app.alert_dialog.is_open);
+        let saved = app.alert_host.engine().alerts();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].condition, AlertCondition::StrategyFills(id));
+        assert_eq!(saved[0].strategy_events, StrategyEvents::FillsAndAlerts);
+        app.alerts.poll(&ctx, &mut app.toasts);
+        assert!(app.alerts.log().is_empty(), "priming does not notify");
+
+        // Closing the flat sixth bar raises the script's condition without an order or fill.
+        app.chart.set_data(SeriesId::MAIN, bars[..7].to_vec());
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        let triggers = app.alerts.log();
+        assert_eq!(triggers.len(), 1, "a script alert notifies without a fill");
+        let trigger = &triggers[0];
+        assert_eq!(Some(&trigger.id), saved[0].id.as_ref());
+        assert_eq!(trigger.message, "Momentum paused");
+        assert_eq!((trigger.time, trigger.price), (bars[5].time, Some(101.0)));
+        assert_eq!(
+            app.live_strategies
+                .first()
+                .unwrap()
+                .run
+                .report()
+                .unwrap()
+                .trades
+                .len(),
+            1
+        );
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        assert_eq!(
+            app.alerts.log().len(),
+            1,
+            "an unchanged update never repeats the alert"
+        );
+
+        // The next rise buys again: fill delivery remains beside the script's alert calls.
+        app.chart.set_data(SeriesId::MAIN, bars.clone());
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        let triggers = app.alerts.log();
+        assert_eq!(triggers.len(), 2);
+        let fill = &triggers[1];
+        assert_eq!(Some(&fill.id), saved[0].id.as_ref());
+        assert_eq!((fill.time, fill.price), (bars[7].time, Some(104.0)));
+        assert!(fill.message.starts_with("Buy 9.98 at "), "{}", fill.message);
+        let report = app.live_strategies[0].run.report().unwrap();
+        assert_eq!(report.trades.len(), 2);
+        let trade = &report.trades[1];
+        assert_eq!((trade.entry_price, trade.quantity), (104.0, 9.98));
+        app.update_live_strategy();
+        app.alerts.poll(&ctx, &mut app.toasts);
+        assert_eq!(
+            app.alerts.log().len(),
+            2,
+            "an unchanged update never repeats a fill"
+        );
+        app.stop_live_strategy();
+
         // A runtime error withholds the report and is shown at its line and bar.
         let broken = momentum.replace("\"long\", #{ qty: equity() / 1000.0 }", "\"up\"");
         edit(&mut app, &ctx, momentum, &broken);
         click(&mut app, &ctx, "Apply");
-        run(&mut app);
+        run(&mut app, &ctx);
         assert!(shown(&mut app, &|text| text.starts_with("line 2, column")
             && text.ends_with(", on bar 1")));
         assert!(app.strategy_report.report().unwrap().trades.is_empty());
@@ -1042,13 +1392,118 @@ mod tests {
             restored.strategy_report.select_strategy("Momentum script"),
             Ok(())
         );
+
+        // Save keeps accepted edits while replacing the declarations and numeric ranges.
+        for theme in [super::super::Theme::light(), super::super::Theme::dark()] {
+            let ctx = egui::Context::default();
+            let mut app = editor_app(&ctx);
+            app.theme = theme.clone();
+            egui_charts::theme::apply_to_egui(&ctx, &theme);
+            *app.chart = egui_charts::Chart::new(BarData::from_bars(minute_bars([
+                100.0, 101.0, 103.0, 102.0, 101.0, 104.0, 105.0, 106.0, 107.0, 108.0, 109.0,
+            ])));
+            let original = "input length = length(\"Length\", 3, 1, 10);\nif close > close[length] { entry(\"Long\", \"long\"); }";
+            let revised = "input length = length(\"Window\", 7, 1, 100);\ninput stop = float(\"Stop\", 2.0, 0.0, 100.0);\nif close > close[length] { entry(\"Long\", \"long\", #{ qty: stop }); }";
+            app.sample_study.editor.open_document("Schema", original);
+            click(&mut app, &ctx, "Apply");
+            assert_eq!(app.strategy_report.strategy(), "Schema");
+            click(&mut app, &ctx, "Inputs");
+            edit(&mut app, &ctx, "3", "5");
+            click(&mut app, &ctx, "Optimisation");
+            click(&mut app, &ctx, "Length");
+            // The lower 3 is To, leaving From as the only 3 for the next edit.
+            edit(&mut app, &ctx, "3", "8");
+            edit(&mut app, &ctx, "3", "2");
+            edit(&mut app, &ctx, "1", "2");
+            click(&mut app, &ctx, "Backtest settings");
+            click(&mut app, &ctx, "Inputs");
+            edit(&mut app, &ctx, original, revised);
+            click(&mut app, &ctx, "Save");
+            assert_eq!(app.sample_study.message, "Saved locally: Schema");
+            assert_eq!(app.strategy_report.strategy(), "Schema");
+            let shown = |app: &mut DemoApp, wanted: &str| {
+                render(app, &ctx, Vec::new())
+                    .iter()
+                    .any(|(text, _)| text == wanted)
+            };
+            // Check before editing again: set_input would refresh the schema itself.
+            for text in ["Window", "Stop", "5", "2.0"] {
+                assert!(shown(&mut app, text), "missing saved input: {text}");
+            }
+            edit(&mut app, &ctx, "2.0", "3.5");
+            click(&mut app, &ctx, "Optimisation");
+            for text in ["Window", "Stop", "From", "To", "Step", "8", "4 trials"] {
+                assert!(shown(&mut app, text), "missing saved range: {text}");
+            }
+            let enabled_ranges = |app: &mut DemoApp| {
+                render(app, &ctx, Vec::new())
+                    .iter()
+                    .filter(|(text, _)| text == "From")
+                    .count()
+            };
+            assert_eq!(enabled_ranges(&mut app), 1);
+            // Show Stop's new disabled range on its own, at its default with a unit step.
+            click(&mut app, &ctx, "Stop");
+            click(&mut app, &ctx, "Window");
+            assert_eq!(enabled_ranges(&mut app), 1);
+            for text in ["2.0", "1.0", "1 trials"] {
+                assert!(shown(&mut app, text), "missing new range: {text}");
+            }
+            click(&mut app, &ctx, "Backtest settings");
+            click(&mut app, &ctx, "Inputs");
+            assert!(shown(&mut app, "3.5"));
+            run(&mut app, &ctx);
+            let report = app
+                .strategy_report
+                .report()
+                .expect("run with edited inputs");
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Window".into(), "5".into()))
+            );
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Stop".into(), "3.5".into()))
+            );
+            // Window 5 first enters after bar 5, at bar 6's open, using the edited Stop as qty.
+            assert_eq!(report.trades.len(), 1);
+            assert_eq!(
+                (report.trades[0].entry_price, report.trades[0].quantity),
+                (105.0, 3.5)
+            );
+            click(&mut app, &ctx, "Inputs");
+            click(&mut app, &ctx, "Reset inputs");
+            for text in ["7", "2.0"] {
+                assert!(shown(&mut app, text), "missing reset default: {text}");
+            }
+            run(&mut app, &ctx);
+            let report = app.strategy_report.report().expect("run with reset inputs");
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Window".into(), "7".into()))
+            );
+            assert!(
+                report
+                    .properties
+                    .contains(&("Input: Stop".into(), "2".into()))
+            );
+            assert_eq!(report.trades.len(), 1);
+            assert_eq!(
+                (report.trades[0].entry_price, report.trades[0].quantity),
+                (107.0, 2.0)
+            );
+        }
     }
 
-    /// An applied script's alert call is a condition of its study: Add alert offers it, the
-    /// alert fires on it, and it is still there after a restart.
+    /// Add alert and Quick alert offer the declared and raised conditions, deliver default and
+    /// per-bar messages, and restore each saved alert and its study after a restart, as well as a
+    /// script saved before `raise_alert` that declares its condition's name.
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
-        use egui_charts::model::{AlertCondition, AlertSource};
+        use egui_charts::model::{AlertCondition, AlertFrequency, AlertSource};
         let ctx = egui::Context::default();
         // A fixed time keeps the generated feed the same on every run.
         let mut app = DemoApp::new_at(
@@ -1062,70 +1517,201 @@ mod tests {
         app.execute_search_command(&ctx, "sample-study");
         app.sample_study.editor.open_document(
             "Positive close",
-            "alert(\"Close above zero\", close > 0.0);\nplot(\"Close\", close);",
+            "alert(\"Close above zero\", close > 0.0, \"{{ticker}} closed above zero\");\n\
+             if close > 0.0 { raise_alert(\"Close \" + close); }\n\
+             plot(\"Close\", close);",
         );
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
+        // A script saved before `raise_alert` may name its condition as `raise_alert` does now.
+        app.sample_study.store.poll(&ctx);
+        app.sample_study
+            .store
+            .save(
+                "Older close",
+                super::ScriptDocument {
+                    source:
+                        "alert(\"Any raise_alert call\", close > 0.0);\nplot(\"Close\", close);"
+                            .to_owned(),
+                },
+            )
+            .unwrap();
+        app.sample_study.store.poll(&ctx);
 
-        app.open_alert(None);
-        let (source, _) = (app.alert_dialog.sources.iter())
-            .find(|(_, name)| name.to_string() == "Positive close: Close above zero")
+        let inputs = app.chart.alert_inputs();
+        // "Study condition" chooses the first declared condition by default.
+        let conditions: Vec<_> = (inputs.sources.iter())
+            .filter(|(source, _)| matches!(source, AlertSource::StudyCondition { .. }))
             .cloned()
-            .expect("the dialog offers the script's condition");
+            .collect();
+        let [(source, name), (raised, raised_name)] = conditions.as_slice() else {
+            panic!("{conditions:?}");
+        };
         assert!(matches!(
             source,
             AlertSource::StudyCondition { condition: 0, .. }
         ));
-        app.alert_dialog.alert.source = source.clone();
-        app.alert_dialog.alert.condition = AlertCondition::Holds;
-        let created = app.alert_host.engine().alerts().len();
-        // The modal places its controls from its second frame on.
-        render(&mut app, &ctx, Vec::new());
-        click(&mut app, &ctx, "Save alert");
-        let alerts = app.alert_host.engine().alerts();
-        assert_eq!(alerts.len(), created + 1);
-        let alert = alerts.last().unwrap().clone();
-        assert_eq!(alert.source, source);
-
-        // Every close of the generated feed is above zero, so the alert fires once.
-        let fired = app.alerts.log().len();
-        for _ in 0..1_000 {
-            super::super::tests::finish_feed(&app.alert_live);
-            app.poll_alerts(&ctx);
-            if app.alerts.log().len() > fired {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for _ in 0..4 {
-            super::super::tests::finish_feed(&app.alert_live);
-            app.poll_alerts(&ctx);
-        }
-        assert_eq!(app.alerts.log().len(), fired + 1);
+        assert_eq!(name.to_string(), "Positive close: Close above zero");
+        assert_eq!(name.default_message(), Some("{{ticker}} closed above zero"));
+        assert!(matches!(
+            raised,
+            AlertSource::StudyCondition { condition: 1, .. }
+        ));
         assert_eq!(
-            Some(&app.alerts.log().back().unwrap().id),
-            alert.id.as_ref()
+            raised_name.to_string(),
+            "Positive close: Any raise_alert call"
         );
+        assert_eq!(raised_name.default_message(), None);
+        let study = inputs
+            .studies
+            .iter()
+            .find(|study| study.name == "Positive close")
+            .expect("the applied script's study");
+        assert!(
+            matches!(source, AlertSource::StudyCondition { id, .. } if *id == study.id.to_string())
+        );
+        // Quick alert goes first so opening the dialog cannot supply its sources or inputs.
+        app.sample_study.open = false;
+        for (number, quick) in [(0, true), (0, false), (1, false)] {
+            let (source, name) = &conditions[number];
+            let source = source.clone();
+            let message = name.default_message().unwrap_or_default();
+            let created = app.alert_host.engine().alerts().len();
+            let fired = app.alerts.log().len();
+            if quick {
+                activate(&mut app, &ctx, "Alerts");
+                assert!(app.open_panel == Some(super::super::SidePanel::Alerts));
+                activate(&mut app, &ctx, "Quick alert");
+                activate(&mut app, &ctx, "Condition");
+                activate(&mut app, &ctx, "Study condition");
+                activate(&mut app, &ctx, "Create alert");
+            } else {
+                app.open_alert(None);
+                assert_eq!(app.alert_dialog.sources, inputs.sources);
+                // The modal places its controls from its second frame on.
+                render(&mut app, &ctx, Vec::new());
+                activate(&mut app, &ctx, "Condition");
+                activate(&mut app, &ctx, "Study condition");
+                if number == 1 {
+                    activate(&mut app, &ctx, "Source");
+                    activate(&mut app, &ctx, "Positive close: Any raise_alert call");
+                }
+                let chosen = &app.alert_dialog.alert;
+                assert_eq!(chosen.source, source);
+                assert_eq!(chosen.condition, AlertCondition::Holds);
+                assert_eq!(chosen.message, message);
+                activate(&mut app, &ctx, "Frequency");
+                activate(&mut app, &ctx, "Once per bar close");
+                click(&mut app, &ctx, "Save alert");
+            }
+            let alerts = app.alert_host.engine().alerts();
+            assert_eq!(alerts.len(), created + 1);
+            let alert = alerts.last().unwrap().clone();
+            assert_eq!(alert.source, source);
+            assert_eq!(alert.condition, AlertCondition::Holds);
+            assert_eq!(alert.message, message);
+            assert_eq!(
+                alert.frequency,
+                if quick {
+                    AlertFrequency::Once
+                } else {
+                    AlertFrequency::OncePerBarClose
+                }
+            );
+            let captured = alert.inputs.as_ref().expect("captured creation inputs");
+            assert_eq!(captured.studies, inputs.studies);
+            assert_eq!(captured.sources, inputs.sources);
+            assert_eq!(
+                captured
+                    .sources
+                    .iter()
+                    .find(|(saved, _)| *saved == source)
+                    .unwrap()
+                    .1
+                    .default_message(),
+                name.default_message()
+            );
 
-        // The restarted application keeps the alert and the study its condition belongs to.
-        let answered = super::super::owndata::store::Saved {
-            asked: true,
-            ..Default::default()
-        };
-        answered.save(&app.storage);
-        let mut saved = Memory::default();
-        app.save(&mut saved);
-        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        cc.storage = Some(&saved);
-        let restored = DemoApp::new(&cc);
-        let restored_alerts = restored.alert_host.engine().alerts();
-        let kept = restored_alerts.iter().find(|kept| kept.id == alert.id);
-        assert_eq!(kept.map(|kept| &kept.source), Some(&source));
-        assert!(restored.indicator_dialog.factory().has("Positive close"));
+            // Every close of the generated feed is above zero, so each alert fires once.
+            for _ in 0..1_000 {
+                super::super::tests::finish_feed(&app.alert_live);
+                app.poll_alerts(&ctx);
+                if app.alerts.log().len() > fired {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..4 {
+                super::super::tests::finish_feed(&app.alert_live);
+                app.poll_alerts(&ctx);
+            }
+            assert_eq!(app.alerts.log().len(), fired + 1);
+            let delivered = app.alerts.log().back().unwrap();
+            assert_eq!(Some(&delivered.id), alert.id.as_ref());
+            if number == 0 {
+                assert_eq!(delivered.message, "SAMPLE closed above zero");
+            } else {
+                let close = delivered
+                    .message
+                    .strip_prefix("Close ")
+                    .and_then(|close| close.parse::<f64>().ok());
+                assert!(
+                    close.is_some_and(|close| close > 0.0),
+                    "{}",
+                    delivered.message
+                );
+                assert_eq!(close, delivered.price);
+            }
+            if !quick {
+                let bars = app.alert_live.snapshot(
+                    alert.timeframe.unwrap(),
+                    app.chart.bar_clock().clone(),
+                    app.chart.extended_hours(),
+                );
+                assert_eq!(delivered.price, Some(bars[bars.len() - 2].close));
+            }
+
+            // The restarted application keeps the alert and the study its condition belongs to.
+            let answered = super::super::owndata::store::Saved {
+                asked: true,
+                ..Default::default()
+            };
+            answered.save(&app.storage);
+            let mut saved = Memory::default();
+            app.save(&mut saved);
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&saved);
+            let mut restored = DemoApp::new(&cc);
+            let restored_alerts = restored.alert_host.engine().alerts();
+            let kept = restored_alerts
+                .iter()
+                .find(|kept| kept.id == alert.id)
+                .unwrap();
+            assert_eq!(kept.source, source);
+            assert_eq!(kept.frequency, alert.frequency);
+            assert_eq!(kept.message, alert.message);
+            assert_eq!(kept.inputs, alert.inputs);
+            assert!(restored.indicator_dialog.factory().has("Positive close"));
+            if number == 1 {
+                let older = restored.indicator_dialog.factory().create("Older close");
+                restored.chart.add_indicator(older.unwrap());
+                calculated(&mut restored, &ctx);
+                let id = study_id(&restored.chart, "Older close");
+                let (_, older) = (restored.chart.indicators())
+                    .find(|(candidate, _)| *candidate == id)
+                    .unwrap();
+                assert_eq!(older.alert_conditions(), ["Any raise_alert call"]);
+                let last = restored.chart.bars(SeriesId::MAIN).len() - 1;
+                assert_eq!(older.alert_condition(0, last), Some(true));
+            }
+            app.open_panel = None;
+        }
     }
 
     #[test]
     fn editor_runs_study_calls_histories_and_the_profiler_on_the_active_chart() {
+        use egui_charts::model::Timeframe;
+
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
         // The chart's feed serves the daily history the script reads.
@@ -1141,6 +1727,40 @@ mod tests {
             .flatten();
         let closes: Vec<_> = (app.market_history().iter()).map(|bar| bar.close).collect();
         assert!(last.is_some_and(|last| closes.contains(&last)), "{last:?}");
+
+        // A called study requests its histories from the chart, so it equals the chart's own.
+        let week = "plot(\"1W\", study(\"Performance\", output = \"1W\"));";
+        app.sample_study.editor.open_document("Week", week);
+        click(&mut app, &ctx, "Apply");
+        let performance = IndicatorFactory::new().create("Performance").unwrap();
+        let performance = app.chart.add_indicator(performance);
+        calculated(&mut app, &ctx);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let native = values(&app.chart, performance);
+        assert_eq!(values(&app.chart, study_id(&app.chart, "Week")), native);
+        assert!(native.last().copied().flatten().is_some(), "{native:?}");
+
+        // Lower-interval candles reach a study applied through the editor on its feed-backed chart.
+        let delta = "plot(\"Delta\", study(\"Volume Delta\", lower_interval = \"1min\"));";
+        app.sample_study.editor.open_document("Delta", delta);
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let mut delta = IndicatorFactory::new().create("Volume Delta").unwrap();
+        delta
+            .set_input(
+                "lower_interval",
+                InputValue::Timeframe(Some(Timeframe::Min1)),
+            )
+            .unwrap();
+        let delta = app.chart.add_indicator(delta);
+        super::super::tests::settle(&mut app, &ctx);
+        calculated(&mut app, &ctx);
+        let native = values(&app.chart, delta);
+        assert_eq!(values(&app.chart, study_id(&app.chart, "Delta")), native);
+        assert!(native.last().copied().flatten().is_some(), "{native:?}");
 
         // A study call gives the values of the built-in study on the chart's bars.
         let bars = minute_bars((0..40).map(|i| 100.0 + (i % 7) as f64 - (i % 3) as f64));
@@ -1158,15 +1778,111 @@ mod tests {
 
         // Profiled, each line shows the calls and time of its runtime operations.
         click(&mut app, &ctx, "Profile lines");
-        let average = "let a = sma(close, 5);\nplot(\"x\", a);";
-        app.sample_study.editor.open_document("Profiled", average);
-        click(&mut app, &ctx, "Apply");
-        calculated(&mut app, &ctx);
-        let notes = render(&mut app, &ctx, Vec::new())
-            .into_iter()
-            .filter(|(text, _)| text.starts_with("40 calls, "))
-            .count();
-        assert_eq!(notes, 2);
+        let editor_ctx = egui::Context::default();
+        let boundary = "let a = sma(close, 5); // ccccccccccccc\rplot(\"x\", a);";
+        let line_feed_wrapped = format!(
+            "let a = sma(close, 5); // {}\nplot(\"x\", a);",
+            "c ".repeat(50)
+        );
+        let wrapped = format!(
+            "let a = sma(close, 5); // {}\rplot(\"x\", a);",
+            "c".repeat(400)
+        );
+        let mut failures = Vec::new();
+        for (case, average) in [
+            "let a = sma(close, 5);\nplot(\"x\", a);",
+            line_feed_wrapped.as_str(),
+            "input n = length(\"N\", 1, 1, 9 // c\r);\nlet a = sma(close, 5);\nplot(\"x\", a);",
+            "let a = sma(close, 5); // c\rplot(\"x\", a);",
+            boundary,
+            wrapped.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = format!("Profiled {case}");
+            app.sample_study.editor.open_document(&title, average);
+            click(&mut app, &ctx, "Apply");
+            calculated(&mut app, &ctx);
+            assert_eq!(app.sample_study.applied.as_ref().unwrap().name(), title);
+            let mut output = editor_ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.sample_study.editor.show(ui);
+                },
+            );
+            output.textures_delta.clear();
+            let shapes: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text, shape.clip_rect)),
+                    _ => None,
+                })
+                .collect();
+            let notes: Vec<_> = shapes
+                .iter()
+                .filter(|(text, _)| text.galley.text().starts_with("40 calls, "))
+                .collect();
+            assert_eq!(notes.len(), 2, "{average:?}");
+            let (source, _) = shapes
+                .iter()
+                .find(|(text, _)| text.galley.text() == average)
+                .expect("the profiled source is drawn");
+            if average == wrapped {
+                assert!(source.galley.rows.len() > 1);
+            }
+            if average == boundary {
+                assert!(
+                    source
+                        .galley
+                        .rows
+                        .iter()
+                        .any(|row| row.text().starts_with("plot("))
+                );
+            }
+            for ((note, clip), call) in notes.iter().zip(["let a = sma", "plot"]) {
+                let byte = average.find(call).unwrap();
+                let character = average[..byte].chars().count();
+                let mut start = 0;
+                let row = source
+                    .galley
+                    .rows
+                    .iter()
+                    .find(|row| {
+                        let contains = (start..start + row.glyphs.len()).contains(&character);
+                        start += row.glyphs.len() + usize::from(row.ends_with_newline);
+                        contains
+                    })
+                    .expect("the statement's first glyph is on a displayed row")
+                    .rect()
+                    .translate(source.pos.to_vec2());
+                if !row.y_range().contains(note.pos.y) {
+                    failures.push(format!(
+                        "wrong row for {call}: {average:?}, row {row:?}, note {:?}",
+                        note.pos
+                    ));
+                }
+                assert!(note.pos.x > row.right(), "{call}: {average:?}");
+                let rect = egui::Rect::from_min_size(note.pos, note.galley.size());
+                if !clip.contains_rect(rect) {
+                    failures.push(format!(
+                        "clipped note for {call}: {average:?}, note {rect:?}, clip {clip:?}"
+                    ));
+                }
+            }
+            if notes[0].0.pos.y == notes[1].0.pos.y {
+                assert!(notes[0].0.pos.x + notes[0].0.galley.size().x < notes[1].0.pos.x);
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -1305,6 +2021,61 @@ if bar_index == 6 {
     }
 
     #[test]
+    fn reference_completion_inserts_names() {
+        for theme in [
+            egui_charts::theme::Theme::dark(),
+            egui_charts::theme::Theme::light(),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = editor_app(&ctx);
+            app.theme = theme;
+            app.chart.set_theme(&ctx, &app.theme);
+            // Keep the initial document's click point inside the editor's viewport.
+            app.sample_study
+                .editor
+                .open_document("Completion", LOOKBACK);
+            render(&mut app, &ctx, Vec::new());
+            for (prefix, label, detail, completed) in [
+                ("le", "let", "let: Declare a local variable.", "let"),
+                (
+                    "let zz_local = close; plot(\"x\", zz_lo",
+                    "zz_local",
+                    "let zz_local: Local variable declared before the cursor.",
+                    "let zz_local = close; plot(\"x\", zz_local",
+                ),
+                (
+                    "plot(\"x\", close, co",
+                    "color",
+                    "color = COLOR:",
+                    "plot(\"x\", close, color",
+                ),
+            ] {
+                let old = app.sample_study.editor.text().to_owned();
+                edit(&mut app, &ctx, &old, prefix);
+                assert_eq!(app.sample_study.editor.text(), prefix);
+                let drawn = render(&mut app, &ctx, Vec::new());
+                assert!(drawn.iter().any(|(text, _)| text == label), "{prefix}");
+                assert!(
+                    drawn.iter().any(|(text, _)| text.starts_with(detail)),
+                    "{prefix}: {drawn:?}"
+                );
+                render(
+                    &mut app,
+                    &ctx,
+                    vec![Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+                assert_eq!(app.sample_study.editor.text(), completed);
+            }
+        }
+    }
+
+    #[test]
     fn editor_completes_at_the_caret_and_keeps_the_study_on_errors() {
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
@@ -1413,5 +2184,65 @@ if bar_index == 6 {
                 .map(|section| section.format.color)
         };
         assert_ne!(colour_at("input fast"), colour_at("fast ="));
+    }
+
+    /// A strategy script's live run resumes after a restart with the text it started with, not
+    /// with an edit saved since.
+    #[test]
+    fn editor_strategy_runs_resume_with_the_script_they_started_with() {
+        let ctx = egui::Context::default();
+        let at = "2026-10-27T19:29:50Z".parse().unwrap();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            at,
+            true,
+        );
+        app.execute_search_command(&ctx, "sample-study");
+        for _ in 0..4 {
+            super::super::tests::finish_feed(&app.live);
+            render(&mut app, &ctx, Vec::new());
+        }
+        assert!(!app.chart.bars(SeriesId::MAIN).is_empty());
+        let script = "if close > close[1] && position() == 0.0 {\n    entry(\"Long\", \"long\", #{ qty: 1.0 });\n} else if close < close[1] && position() > 0.0 {\n    exit_order(\"Close\");\n}";
+        app.sample_study.editor.open_document("Qty script", script);
+        click(&mut app, &ctx, "Apply");
+        click(&mut app, &ctx, "Add alert");
+        // The modal places its controls from its second frame on.
+        render(&mut app, &ctx, Vec::new());
+        click(&mut app, &ctx, "Save alert");
+        let edited = script.replace("qty: 1.0", "qty: 2.0");
+        edit(&mut app, &ctx, script, &edited);
+        click(&mut app, &ctx, "Apply");
+        assert_eq!(app.sample_study.strategy_source("Qty script"), Some(edited));
+
+        let mut saved = Memory::default();
+        app.save(&mut saved);
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.storage = Some(&saved);
+        let mut restored = DemoApp::new_at(&cc, at, true);
+        for _ in 0..10_000 {
+            if (restored.live_strategies.iter()).all(|live| live.run.report().is_some()) {
+                break;
+            }
+            restored.advance_live_strategy_source(restored.live.now());
+            restored.update_live_strategy();
+        }
+        let [live] = restored.live_strategies.as_slice() else {
+            panic!("{} runs resumed", restored.live_strategies.len());
+        };
+        let report = live
+            .run
+            .report()
+            .expect("the run computes its history again");
+        assert!(!report.trades.is_empty(), "the history fills orders");
+        assert!(
+            report.trades.iter().all(|trade| trade.quantity == 1.0),
+            "{:?}",
+            report
+                .trades
+                .iter()
+                .map(|trade| trade.quantity)
+                .collect::<Vec<_>>()
+        );
     }
 }

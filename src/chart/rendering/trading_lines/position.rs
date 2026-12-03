@@ -22,7 +22,7 @@ pub(super) fn show_position(
     ui: &mut Ui,
     mapping: &ChartMapping,
     options: &TradingLineOptions<'_>,
-    position: &Position,
+    (position, entry): (&Position, f64),
     held: (bool, bool),
     coverage: Option<(f64, f64)>,
     drawn: &mut Drawn,
@@ -47,7 +47,6 @@ pub(super) fn show_position(
     let writable = options.writable();
     let close = writable && look.and_then(|look| look.close).unwrap_or(options.close);
     let size = position.quantity.abs();
-    let entry = position.average_price;
     let y = mapping.price_to_y(entry);
     if !y.is_finite() || !mapping.is_y_visible(y) {
         return None;
@@ -75,7 +74,7 @@ pub(super) fn show_position(
             unit,
             gain * size * options.point_value,
             gain,
-            entry,
+            Some(entry),
             direction(side),
             options,
         )
@@ -108,9 +107,15 @@ pub(super) fn show_position(
             })?;
         let (text, value) = match (unit, position.unrealized_pnl) {
             // The broker's own figure, when it reports one.
-            (PnlUnit::Money, Some(pnl)) => {
-                pnl_text(ui.ctx(), unit, pnl, gain, entry, direction(side), options)
-            }
+            (PnlUnit::Money, Some(pnl)) => pnl_text(
+                ui.ctx(),
+                unit,
+                pnl,
+                gain,
+                Some(entry),
+                direction(side),
+                options,
+            ),
             _ => result(unit, gain),
         };
         let text_color = if value > 0.0 {

@@ -2,7 +2,7 @@
 //! their bars each bar of the chart reads.
 
 use super::program::{ScriptSpec, TextRef};
-use egui_charts::model::{Bar, BarClock, Timeframe};
+use egui_charts::model::{Bar, BarClock, Instrument, Timeframe};
 use egui_charts::studies::{InputValue, StudyChart, StudyData, StudyDataRequest, StudyInput};
 
 /// A history as the chart supplied it.
@@ -13,6 +13,8 @@ pub(crate) struct History {
     pub timeframe: Timeframe,
     /// The chart bars it is read on.
     pub chart: Option<StudyChart>,
+    /// The instrument of its symbol, which only the studies a script calls read.
+    pub instrument: Option<Instrument>,
 }
 
 impl History {
@@ -27,6 +29,18 @@ impl History {
             bars: &self.bars,
             clock: self.clock.clone(),
             instrument: None,
+            timeframe: self.timeframe,
+            chart: self.chart.clone(),
+        }
+    }
+
+    /// The history as the study that requested it under `request` reads it.
+    pub fn data_for(&self, request: &StudyDataRequest) -> StudyData<'_> {
+        StudyData {
+            request: request.clone(),
+            bars: &self.bars,
+            clock: self.clock.clone(),
+            instrument: self.instrument.as_ref(),
             timeframe: self.timeframe,
             chart: self.chart.clone(),
         }

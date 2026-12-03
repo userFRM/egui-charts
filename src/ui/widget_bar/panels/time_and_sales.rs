@@ -52,7 +52,7 @@ impl TradeSizeFilter {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct TimeAndSalesConfig {
-    /// Decimals of prices, as `Instrument::price_decimals`. `None` chooses them from each price.
+    /// Minimum price decimals. A fill can add decimals up to eight; `None` uses the price's magnitude.
     pub price_decimals: Option<u8>,
     /// Decimals of sizes, as `Instrument::volume_decimals`.
     pub size_decimals: Option<u8>,
@@ -326,6 +326,11 @@ impl TimeAndSalesPanel {
             Stroke::new(1.0, theme.ui.border),
         );
 
+        if self.trades.is_empty() {
+            EmptyState::new("No trades yet").fill_height().show(ui);
+            return;
+        }
+
         let mut listed: Vec<TapeRow> = Vec::new();
         for (index, trade) in self.trades.iter().enumerate() {
             if self.combine_fills
@@ -349,7 +354,9 @@ impl TimeAndSalesPanel {
         listed.retain(|row| smallest.is_none_or(|min| row.size >= min));
         listed.reverse();
         if listed.is_empty() {
-            EmptyState::new("No trades yet").fill_height().show(ui);
+            EmptyState::new("No trades match the size filter")
+                .fill_height()
+                .show(ui);
             return;
         }
         egui::ScrollArea::vertical()
@@ -509,6 +516,39 @@ mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
 
     #[test]
+    fn size_filter_distinguishes_hidden_trades_from_an_empty_tape() {
+        let mut panel = TimeAndSalesPanel::new(TimeAndSalesConfig {
+            price_decimals: Some(2),
+            ..Default::default()
+        });
+        panel.filters.push(TradeSizeFilter::new(10.0));
+        let mut h = Harness::builder()
+            .with_size(vec2(300.0, 400.0))
+            .with_context_setup(crate::icons::install_loader)
+            .build_ui_state(|ui, panel: &mut TimeAndSalesPanel| panel.show(ui), panel);
+        h.run();
+        h.get_by_label("No trades yet");
+
+        for (price, size) in [(101.25, 4.0), (102.75, 6.0)] {
+            h.state_mut()
+                .push(Tick::new(chrono::DateTime::UNIX_EPOCH, price, size, None));
+        }
+        h.run();
+        h.get_by_label("No trades match the size filter");
+        assert!(h.query_by_label("No trades yet").is_none());
+        assert!(h.query_by_label("101.25").is_none());
+
+        h.get_by_label("Remove filter").click();
+        h.run();
+        h.get_by_label("101.25");
+        h.get_by_label("102.75");
+        assert!(
+            h.query_by_label("No trades match the size filter")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn push_reports_the_largest_matching_sound_filter_and_drops_invalid_trades() {
         let mut panel = TimeAndSalesPanel {
             filters: vec![
@@ -666,7 +706,7 @@ mod tests {
                 });
                 let mut trade = Tick::new(
                     "2024-03-15T23:59:59.123456789Z".parse().unwrap(),
-                    6100.25,
+                    6100.125,
                     20.0,
                     Some(OrderSide::Buy),
                 );
@@ -678,12 +718,12 @@ mod tests {
                     .with_context_setup(crate::icons::install_loader)
                     .build_ui_state(|ui, panel: &mut TimeAndSalesPanel| panel.show(ui), panel);
                 h.run();
-                h.hover_at(h.get_by_label("6100.25").rect().center());
+                h.hover_at(h.get_by_label("6100.125").rect().center());
                 h.run_steps(90);
                 h.get_by_label(local);
                 if id.is_some() {
                     h.get_by_label("Order 7: 20 in 1 fills");
-                    h.get_by_label("Order 9: 20 at 6100.25");
+                    h.get_by_label("Order 9: 20 at 6100.125");
                 } else {
                     assert!(h.query_by_label("20 in 1 fills").is_none());
                 }

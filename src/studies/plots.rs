@@ -130,6 +130,10 @@ pub enum LabelPlacement {
     Above,
     /// Centred below the point.
     Below,
+    /// Left of the point, ending just before it, centred on its price.
+    Left,
+    /// Right of the point, starting just after it, centred on its price.
+    Right,
 }
 
 /// Text beside a study value, stored once per label instead of per bar.
@@ -150,7 +154,9 @@ pub struct StudyLabel {
     pub plot: usize,
 }
 
-/// A straight line between two points on the main price chart, stored once instead of per bar.
+/// A straight line between two points, stored once instead of per bar: on the main price chart, or
+/// among the plots of a study that turns
+/// [`Indicator::segments_on_price`](crate::studies::Indicator::segments_on_price) off.
 ///
 /// Exhaustive, so that a custom study can build it in
 /// [`Indicator::price_segments`](crate::studies::Indicator::price_segments).
@@ -171,11 +177,11 @@ pub struct StudyLabel {
 pub struct StudySegment {
     /// Source bar of the first point.
     pub start_bar: usize,
-    /// Price of the first point, in the main series' price scale.
+    /// Price of the first point, in the price scale the line is drawn in.
     pub start_price: f64,
     /// Source bar of the second point.
     pub end_bar: usize,
-    /// Price of the second point, in the main series' price scale.
+    /// Price of the second point, in the price scale the line is drawn in.
     pub end_price: f64,
     /// Output whose colour, stroke width, pattern and visibility apply to the line.
     pub plot: usize,
@@ -197,6 +203,9 @@ pub(crate) fn drawing_style(
     plot.map(|plot| study.plot_style(plot))
 }
 
+/// Anchor and level prices of drawings reaching the visible `bars`, for all study scales: anchors
+/// where the drawing's anchors and its own extensions reach, Fibonacci levels where their lines
+/// and bands are drawn (see `Drawing::fib_level_x_range`).
 #[cfg(feature = "drawings")]
 pub(crate) fn drawing_prices(
     study: &dyn super::Indicator,
@@ -213,14 +222,13 @@ pub(crate) fn drawing_prices(
             {
                 return None;
             }
-            let levels = drawing.fib_levels();
-            let extent = if levels.is_some() {
-                &drawing.chart_points[..2]
-            } else {
-                &drawing.chart_points
+            let reaches = |extent: &[crate::drawings::ChartPoint], left: bool, right: bool| {
+                let first = extent.iter().map(|p| p.bar_idx).reduce(f32::min);
+                let last = extent.iter().map(|p| p.bar_idx).reduce(f32::max);
+                first.zip(last).is_some_and(|(first, last)| {
+                    (left || first < bars.end as f32) && (right || last >= bars.start as f32)
+                })
             };
-            let first = extent.iter().map(|p| p.bar_idx).reduce(f32::min)?;
-            let last = extent.iter().map(|p| p.bar_idx).reduce(f32::max)?;
             let (mut extend_left, mut extend_right) = (drawing.extend_left, drawing.extend_right);
             if drawing.extends_past_anchors()
                 && let [a, b, ..] = drawing.chart_points.as_slice()
@@ -232,22 +240,33 @@ pub(crate) fn drawing_prices(
                     (extend_left, extend_right) = (false, false);
                 }
             }
-            let left = extend_left
-                || levels
-                    .as_ref()
-                    .is_some_and(|(c, _)| c.extend_left || c.show_background);
-            let right = extend_right
-                || drawing.tool_type == crate::drawings::DrawingToolType::Pitchfork
-                || levels
-                    .as_ref()
-                    .is_some_and(|(c, _)| c.extend_right || c.show_background);
-            if (!left && first >= bars.end as f32) || (!right && last < bars.start as f32) {
+            let anchors = reaches(
+                &drawing.chart_points,
+                extend_left,
+                extend_right
+                    || matches!(
+                        drawing.tool_type,
+                        crate::drawings::DrawingToolType::Pitchfork
+                            | crate::drawings::DrawingToolType::SchiffPitchfork
+                            | crate::drawings::DrawingToolType::ModifiedSchiffPitchfork
+                            | crate::drawings::DrawingToolType::InsidePitchfork
+                    ),
+            );
+            let levels = drawing.fib_levels().filter(|(config, _)| {
+                reaches(
+                    drawing.fib_level_anchors(&drawing.chart_points),
+                    config.extend_left,
+                    config.extend_right,
+                )
+            });
+            if !anchors && levels.is_none() {
                 return None;
             }
             Some(
                 drawing
                     .chart_points
                     .iter()
+                    .filter(move |_| anchors)
                     .map(|p| p.price)
                     .chain(levels.into_iter().flat_map(|(_, prices)| prices)),
             )

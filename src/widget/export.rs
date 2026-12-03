@@ -1,10 +1,13 @@
 //! Chart data export and renderer-independent image frames.
 
 use super::Chart;
+#[cfg(feature = "drawings")]
+use crate::drawings::rendering::UnpaintedPicture;
 use crate::localization as l10n;
 use crate::scales::StudyFormat;
 use crate::theme::ThemeExt;
 use chrono::{DateTime, Utc};
+use egui::load::BytesLoader;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -297,6 +300,30 @@ fn add_host_textures(
     Ok(())
 }
 
+/// The bytes the host registered on its context. An address without any is left to the loaders
+/// tried next, so bytes registered on the image's own context, as icons are, load too.
+struct HostBytes(Arc<egui::load::DefaultBytesLoader>);
+
+impl BytesLoader for HostBytes {
+    fn id(&self) -> &str {
+        egui::generate_loader_id!(HostBytes)
+    }
+
+    fn load(&self, ctx: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
+        let bytes = self.0.load(ctx, uri);
+        bytes.map_err(|_| egui::load::LoadError::NotSupported)
+    }
+
+    // The bytes are the host's to forget.
+    fn forget(&self, _uri: &str) {}
+
+    fn forget_all(&self) {}
+
+    fn byte_size(&self) -> usize {
+        0
+    }
+}
+
 /// Decimals that write each finite price of `prices` as the number it holds, ignoring binary
 /// noise past 15 significant digits: at least two and at most twelve.
 fn held_decimals(prices: impl IntoIterator<Item = f64>) -> usize {
@@ -325,7 +352,8 @@ pub enum ExportError {
     /// The egui context has not run its first frame, so it has no fonts to lay the chart out.
     NoFrame,
     /// The frame holds content the format cannot take over unchanged, such as a host paint
-    /// callback or a texture the host binds itself; the text names it.
+    /// callback, a texture the host binds itself or a picture that did not load; the text names
+    /// it.
     Unsupported(String),
     /// The PNG encoder failed; the text is its message.
     Encode(String),
@@ -809,7 +837,7 @@ impl Chart {
     /// # Errors
     /// Returns [`ExportError::InvalidSize`] for dimensions outside the limits,
     /// [`ExportError::NoFrame`] before the first frame, or [`ExportError::Unsupported`]
-    /// for invalid host textures.
+    /// for invalid host textures or a picture of a drawing that does not load.
     pub fn export_image(
         &self,
         ctx: &egui::Context,
@@ -824,8 +852,10 @@ impl Chart {
     /// inside the image, the toolbars, panels and trading overlays around the chart, and shows the
     /// chart it is given, a frozen copy of this one, with [`Chart::show`] or
     /// [`Chart::show_footprint`]. It runs once for each of several layout passes, on a context
-    /// of its own with no pointer, so its widgets show as at rest. The title and timestamp, if
-    /// requested, sit above it.
+    /// of its own with no pointer, so its widgets show as at rest. Pictures, such as those of
+    /// image drawings, load through the byte and image loaders installed on `ctx`; a drawing's
+    /// picture that fails to load or is still loading fails the export, naming its address. The
+    /// title and timestamp, if requested, sit above it.
     ///
     /// ```no_run
     /// # fn capture(chart: &egui_charts::Chart, ctx: &egui::Context) -> Result<(), egui_charts::widget::ExportError> {
@@ -899,6 +929,18 @@ impl Chart {
         image_ctx.set_global_style(ctx.global_style());
         crate::theme::apply_to_egui(&image_ctx, &theme);
         image_ctx.set_fonts(ctx.fonts(|fonts| fonts.definitions().clone()));
+        // Pictures load through the host's byte and image loaders. Texture loaders stay the
+        // context's own: the host's would hand out textures of the host's renderer.
+        let loaders = ctx.loaders();
+        image_ctx.add_bytes_loader(Arc::new(HostBytes(Arc::clone(&loaders.include))));
+        for loader in loaders.bytes.lock().iter() {
+            if loader.id() != loaders.include.id() {
+                image_ctx.add_bytes_loader(Arc::clone(loader));
+            }
+        }
+        for loader in loaders.image.lock().iter() {
+            image_ctx.add_image_loader(Arc::clone(loader));
+        }
         let timestamp = options
             .include_timestamp
             .then(|| self.header_time(Utc::now()));
@@ -908,6 +950,8 @@ impl Chart {
                 egui::Pos2::ZERO,
                 egui::vec2(size[0] as f32, size[1] as f32),
             )),
+            // Pictures may be as large as the host's renderer takes them.
+            max_texture_side: Some(ctx.input(|input| input.max_texture_side)),
             ..Default::default()
         };
         // Text is laid out and its glyphs rasterized at the density, as on a screen with it.
@@ -925,6 +969,11 @@ impl Chart {
                     ..input.clone()
                 },
                 |ui| {
+                    // egui may run a pass twice; only the last run's shapes are kept.
+                    #[cfg(feature = "drawings")]
+                    ui.data_mut(|data| {
+                        data.insert_temp(egui::Id::NULL, UnpaintedPicture::default())
+                    });
                     if !options.transparent_background {
                         ui.painter()
                             .rect_filled(ui.max_rect(), 0.0, chart.config.background_color);
@@ -946,6 +995,19 @@ impl Chart {
             textures_delta.append(output.textures_delta);
             shapes = output.shapes;
         }
+        // A loader repaints the context that asked for a picture first. Where that was this one,
+        // the screen may be waiting for the picture too. The observer sees each such request, a
+        // repaint callback only the first.
+        let repaint = ctx.clone();
+        let viewport = ctx.viewport_id();
+        image_ctx.set_repaint_observer(move |_| repaint.request_repaint_of(viewport));
+        #[cfg(feature = "drawings")]
+        if let Some(UnpaintedPicture(Some(error))) =
+            image_ctx.data(|data| data.get_temp(egui::Id::NULL))
+        {
+            textures_delta.clear();
+            return Err(ExportError::Unsupported(error));
+        }
         if let Err(error) = add_host_textures(&mut textures_delta, options) {
             textures_delta.clear();
             return Err(ExportError::Unsupported(error));
@@ -956,8 +1018,8 @@ impl Chart {
     /// Renders the image of [`Self::export_image`] on the CPU and encodes it as PNG, so the host
     /// needs no renderer or GPU readback. Fails with the reason for content it cannot draw, host
     /// paint callbacks and images of textures the host binds itself, such as a legend badge from a
-    /// user texture, unless [`ImageExportOptions::textures`] holds their pixels, instead of
-    /// leaving it out.
+    /// user texture, unless [`ImageExportOptions::textures`] holds their pixels, and pictures of
+    /// drawings that do not load, instead of leaving it out.
     ///
     /// # Errors
     /// Returns the errors of [`Self::export_image`], [`ExportError::Unsupported`] for content
@@ -1217,7 +1279,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "csv")]
     use crate::model::Instrument;
-    #[cfg(any(feature = "csv", feature = "drawings"))]
+    #[cfg(any(feature = "csv", feature = "drawings", feature = "studies"))]
     use crate::model::{Bar, BarData, Timeframe};
     #[cfg(any(feature = "csv", feature = "drawings"))]
     use crate::studies::CustomIndicator;
@@ -2533,10 +2595,28 @@ mod tests {
                     egui::Color32::from_rgba_premultiplied(128, 64, 32, 128),
                 );
             }
+            // A rounded image, as instrument logos are. egui limits a radius to half the shorter side.
+            ui.painter().add(
+                egui::epaint::RectShape::filled(
+                    egui::Rect::from_min_size(egui::pos2(256.0, 8.0), egui::vec2(36.0, 18.0)),
+                    12.0,
+                    egui::Color32::WHITE,
+                )
+                .with_texture(
+                    high_id,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                ),
+            );
             chart.show(ui);
         };
         let svg = chart.export_layout_svg(&ctx, &supplied, layout).unwrap();
         assert!(svg.contains("LAYOUT TOOLBAR") && svg.contains("WATERMARK"));
+        let (clips, _) = svg
+            .split_once(r#""><rect x="256" y="8" width="36" height="18" rx="9"/></clipPath>"#)
+            .expect("the rounded image's clip");
+        let (_, clip) = clips.rsplit_once(r#"<clipPath id=""#).unwrap();
+        let clipped = format!(r##"<g clip-path="url(#{clip})"><svg x="256" y="8" width="36""##);
+        assert!(svg.contains(&clipped), "{clipped}");
         // egui's clockwise -90 degrees is SVG's clockwise rotate(-90), about the text's position.
         let (_, group) = svg.split_once(r#"<g transform="rotate("#).unwrap();
         let (rotation, group) = group.split_once(r#")">"#).unwrap();
@@ -2956,6 +3036,172 @@ mod tests {
             chart.export_svg(&ctx, &options).unwrap()
         };
         assert_eq!(svg(PixelDensity::Two), svg(PixelDensity::One));
+    }
+
+    /// A picture the host's loaders serve is in the image at its drawing's place, as on the
+    /// screen, and a picture that does not load fails the export naming it.
+    #[test]
+    #[cfg(all(feature = "png-export", feature = "drawings"))]
+    fn images_show_pictures_from_the_host_loaders() {
+        use crate::widget::test_frames::{chart, frame};
+        use egui::load::{BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Reads a picture of a single colour from its three bytes. The late one is pending the
+        /// first two times it is asked for. A loader repaints the context that asked for a
+        /// pending picture first, so that one is kept.
+        #[derive(Default)]
+        struct Pictures {
+            late: AtomicUsize,
+            asked: Mutex<Option<egui::Context>>,
+        }
+        impl ImageLoader for Pictures {
+            fn id(&self) -> &str {
+                "pictures"
+            }
+            fn load(&self, ctx: &egui::Context, uri: &str, _: egui::SizeHint) -> ImageLoadResult {
+                let pending = match uri.strip_prefix("bytes://test/") {
+                    None => return Err(LoadError::NotSupported),
+                    Some("late") => self.late.fetch_add(1, Ordering::Relaxed) < 2,
+                    Some(name) => name == "pending",
+                };
+                if pending {
+                    let mut asked = self.asked.lock().unwrap();
+                    asked.get_or_insert_with(|| ctx.clone());
+                    return Ok(ImagePoll::Pending { size: None });
+                }
+                match ctx.try_load_bytes(uri)? {
+                    BytesPoll::Ready { bytes, .. } => match *bytes {
+                        [r, g, b] => Ok(ImagePoll::Ready {
+                            image: Arc::new(egui::ColorImage::filled(
+                                [2560, 1280],
+                                egui::Color32::from_rgb(r, g, b),
+                            )),
+                        }),
+                        _ => Err(LoadError::Loading("corrupt data".into())),
+                    },
+                    BytesPoll::Pending { size } => Ok(ImagePoll::Pending { size }),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let loader = Arc::new(Pictures::default());
+        ctx.add_image_loader(loader.clone());
+        ctx.include_bytes("bytes://test/picture", &[201u8, 17, 233]);
+        ctx.include_bytes("bytes://test/late", &[201u8, 17, 233]);
+        ctx.include_bytes("bytes://test/broken", b"corrupt");
+        // A renderer that takes the picture: contexts assume 2048 pixels a side until told.
+        ctx.run_ui(
+            egui::RawInput {
+                max_texture_side: Some(4096),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .drop_without_applying_deltas();
+        let mut chart = chart(&[100.0], &[110.0]);
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        let size = egui::vec2(160.0, 80.0);
+        let id = chart.paste_image("bytes://test/picture", size).unwrap();
+        frame(&ctx, &mut chart, 0.1, vec![]);
+        let drawn = chart.drawings().drawings.iter().find(|d| d.id == id);
+        let on_screen = drawn.unwrap().image_frame().unwrap();
+        let options = ImageExportOptions {
+            size: [800, 600],
+            include_title: false,
+            include_timestamp: false,
+            ..Default::default()
+        };
+        let png = chart.export_png(&ctx, &options).unwrap();
+        let mut reader = png::Decoder::new(png.as_slice()).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut pixels).unwrap();
+        let pixels = pixels.as_chunks::<4>().0.iter().enumerate();
+        let covered: Vec<_> = pixels
+            .filter(|(_, pixel)| **pixel == [201, 17, 233, 255])
+            .map(|(at, _)| egui::pos2((at % 800) as f32 + 0.5, (at / 800) as f32 + 0.5))
+            .collect();
+        // 160 by 80 points at one pixel per point, less a row and a column of pixels whose
+        // centres lie on an edge.
+        assert!(
+            (159 * 79..=160 * 80).contains(&covered.len()),
+            "{} pixels",
+            covered.len()
+        );
+        let covered = egui::Rect::from_points(&covered).expand(0.5);
+        assert!(
+            (covered.min - on_screen.min).abs().max_elem() <= 1.0
+                && (covered.max - on_screen.max).abs().max_elem() <= 1.0,
+            "{covered:?} in the image, {on_screen:?} on the screen"
+        );
+        // The number of pictures an image holds.
+        let pictures = |image: Result<ChartImage, ExportError>| {
+            image.map(|mut image| {
+                let textures = image.textures_delta.set.values().flatten();
+                let count = textures
+                    .filter(|delta| delta.image.size() == [2560, 1280])
+                    .count();
+                image.textures_delta.clear();
+                count
+            })
+        };
+        assert_eq!(pictures(chart.export_image(&ctx, &options)), Ok(1));
+        // The layout adds one of its own, whose bytes the host's context has never seen.
+        let image = chart.export_layout_image(&ctx, &options, |ui, chart| {
+            chart.show(ui);
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            egui::Image::from_bytes("bytes://test/layout", &[17u8, 233, 201]).paint_at(ui, rect);
+        });
+        assert_eq!(pictures(image), Ok(2));
+        let pane = chart.get_rendered_price_rect();
+        let map = chart.series_price_map(SeriesId::MAIN).unwrap();
+        let [(time, _)] = chart.drawing_points(id).unwrap()[..] else {
+            panic!("an image drawing has one anchor")
+        };
+        let (inside, below) = (pane.center().y, pane.bottom() + 20.0);
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&woken);
+        ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.viewport_id));
+        for (uri, y, expected) in [
+            (
+                "bytes://test/broken",
+                inside,
+                Err("The picture at bytes://test/broken could not be loaded: corrupt data"),
+            ),
+            (
+                "bytes://test/pending",
+                inside,
+                Err("The picture at bytes://test/pending is still loading"),
+            ),
+            // Loads before the last pass, whose shapes the image keeps.
+            ("bytes://test/late", inside, Ok(1)),
+            // The image shows none of this one.
+            ("bytes://test/broken", below, Ok(0)),
+        ] {
+            chart.set_drawing_image(id, uri, size).unwrap();
+            chart
+                .set_drawing_points(id, &[(time, map.y_to_price(y))])
+                .unwrap();
+            assert_eq!(
+                pictures(chart.export_image(&ctx, &options)),
+                expected.map_err(|error| ExportError::Unsupported(error.into())),
+                "{uri} at {y}"
+            );
+        }
+        // The images left the screen alone. Each time a picture that one of them asked for first
+        // has loaded, the screen repaints too, as it may be waiting for that picture.
+        assert!(woken.lock().unwrap().is_empty());
+        let asked = loader.asked.lock().unwrap().take().unwrap();
+        asked.request_repaint();
+        asked.request_repaint();
+        assert_eq!(*woken.lock().unwrap(), [egui::ViewportId::ROOT; 2]);
     }
 
     /// An export uses the same scales as the widget, so a main series that reserves 60 and 70

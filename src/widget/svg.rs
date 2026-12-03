@@ -230,10 +230,29 @@ impl Svg {
                     return Err("Rotated rectangles cannot be written as SVG".into());
                 }
                 if let Some(brush) = &r.brush {
-                    if !r.stroke.is_empty() || r.corner_radius != egui::CornerRadius::ZERO {
-                        return Err("Outlined or rounded images cannot be written as SVG".into());
+                    let radius = r.corner_radius;
+                    if !r.stroke.is_empty() || !radius.is_same() {
+                        return Err(
+                            "Outlined or unevenly rounded images cannot be written as SVG".into(),
+                        );
                     }
-                    return self.image(brush.fill_texture_id, r.rect, brush.uv, r.fill);
+                    if radius == egui::CornerRadius::ZERO {
+                        return self.image(brush.fill_texture_id, r.rect, brush.uv, r.fill);
+                    }
+                    let id = self.id();
+                    let _ = write!(
+                        self.defs,
+                        r#"<clipPath id="c{id}"><rect x="{}" y="{}" width="{}" height="{}" rx="{}"/></clipPath>"#,
+                        r.rect.min.x,
+                        r.rect.min.y,
+                        r.rect.width(),
+                        r.rect.height(),
+                        f32::from(radius.nw).min(r.rect.size().min_elem() / 2.0)
+                    );
+                    let _ = write!(self.body, r#"<g clip-path="url(#c{id})">"#);
+                    self.image(brush.fill_texture_id, r.rect, brush.uv, r.fill)?;
+                    self.body.push_str("</g>");
+                    return Ok(());
                 }
                 let half = r.stroke.width / 2.0;
                 let rect = match r.stroke_kind {

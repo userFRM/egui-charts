@@ -732,17 +732,32 @@ impl Chart {
         id
     }
 
-    /// Adds a comparison line on the main series' scale and switches that scale to percent.
-    /// Each series uses its own first visible close as zero; scrolling recomputes references.
+    /// Adds a comparison line in the main series' pane, on the main series' scale, and switches
+    /// that scale to percent. Each series uses its own first visible close as zero; scrolling
+    /// recomputes references. Without a main series, it is placed as
+    /// [`add_series`](Self::add_series) places a series.
     pub fn add_comparison(&mut self, name: impl Into<String>, color: Color32) -> SeriesId {
         self.state.price_scale_mut().options_mut().mode = PriceScaleMode::Percentage;
         self.state.price_scale_mut().reset();
-        self.add_series(SeriesOptions {
+        #[cfg(feature = "drawings")]
+        let stack = self.pane_stack(SeriesId(self.next_series));
+        let id = self.add_series_keeping_layers(SeriesOptions {
             name: name.into(),
             color,
             scale: self.main_series_scale,
             ..Default::default()
-        })
+        });
+        // A series is added to the original price pane, which the main series may have left.
+        if let Some(pane) = self.series_pane(SeriesId::MAIN)
+            && self.series_pane(id) != Some(pane)
+        {
+            self.move_series_keeping_layers(id, pane);
+        }
+        #[cfg(feature = "drawings")]
+        if let Some(stack) = stack {
+            self.keep_stack(stack);
+        }
+        id
     }
 
     /// Added bar series and their display settings, in draw order.

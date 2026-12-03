@@ -1106,7 +1106,10 @@ fn held_values_follow_press_release_and_switch() {
                     assert!(labels.contains(&"Vol"));
                     #[cfg(feature = "studies")]
                     {
-                        assert!(labels.contains(&"SMA"), "other study values remain visible");
+                        assert!(
+                            labels.contains(&"SMA: SMA(3)"),
+                            "other study values remain visible"
+                        );
                         assert!(
                             chart
                                 .study_values_at(50)
@@ -1126,6 +1129,61 @@ fn held_values_follow_press_release_and_switch() {
                     assert!(painted.iter().any(|shape| matches!(shape, Shape::Text(text)
                         if text.galley.text() == "110.00" && text.galley.job.sections[0].format.color == egui::Color32::BLUE)));
                 }
+            }
+        }
+    }
+}
+
+/// The floating and the tracking readout, hovered or held, list study rows only while their
+/// Studies switch is on, and keep their other fields while it is off.
+#[cfg(feature = "studies")]
+#[test]
+fn readout_study_rows_follow_the_studies_switch() {
+    use crate::config::TooltipMode;
+    for mode in [TooltipMode::Floating, TooltipMode::Tracking] {
+        for held in [false, true] {
+            let ctx = egui::Context::default();
+            let mut chart = chart(&[100.0], &[110.0, 120.0]);
+            chart.add_indicator(Box::new(crate::studies::SMA::new(3)));
+            let mut options = chart.chart_options().clone();
+            options.tooltip.mode = mode;
+            options.tooltip.on_long_press = held;
+            chart.set_chart_options(options);
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let map = chart.get_chart_mapping();
+            let pos = Pos2::new(map.idx_to_x(50), map.rect.center().y);
+            for (step, studies) in [true, false, true].into_iter().enumerate() {
+                let mut options = chart.chart_options().clone();
+                options.tooltip.show_indicators = studies;
+                chart.set_chart_options(options);
+                let mut events = vec![Event::PointerMoved(pos)];
+                if held {
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    });
+                }
+                let texts: Vec<_> = shapes(&ctx, &mut chart, (step + 1) as f64 * 0.1, events)
+                    .into_iter()
+                    .filter_map(|shape| match shape {
+                        Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                let case = format!("{mode:?}, held {held}, step {step}: {texts:?}");
+                assert_eq!(
+                    texts.iter().any(|text| text.contains("SMA: SMA(3)")),
+                    studies,
+                    "{case}"
+                );
+                assert!(
+                    texts
+                        .iter()
+                        .any(|text| text == "Open" || text.contains("O: ")),
+                    "{case}"
+                );
             }
         }
     }

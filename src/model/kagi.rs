@@ -123,7 +123,8 @@ impl KagiConfig {
 
 /// Transform bars into Kagi lines
 ///
-/// Returns no lines when the reversal amount is not a positive finite number.
+/// Returns no lines when the reversal amount is not a positive finite number. Whitespace bars
+/// are skipped, as the chart skips them.
 ///
 /// # Safety Limits
 /// - At most the newest 10,000 lines
@@ -142,7 +143,7 @@ pub fn to_kagi_lines(bars: &[Bar], config: &KagiConfig) -> Vec<KagiLine> {
     }
 
     let mut builder = KagiBuilder::new(reversal, config.source);
-    for bar in bars {
+    for bar in bars.iter().filter(|bar| !bar.is_whitespace()) {
         builder.push(bar);
     }
     builder.elements()

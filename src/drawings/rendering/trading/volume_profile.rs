@@ -8,6 +8,7 @@ use crate::drawings::domain::Drawing;
 use crate::drawings::domain::DrawingToolType;
 use crate::drawings::domain::{VwapBandLine, VwapBandMode, VwapConfig, VwapPlotType};
 use crate::drawings::rendering::{ChartView, MAX_CACHED_SPANS, bars_between};
+use crate::model::math::WeightedPrices;
 use crate::model::{Bar, LineStyle, PriceSource, ProfileResolution, Timeframe};
 use crate::painting::span_cache::{SpanCache, SpanFingerprint};
 use crate::painting::volume_profile::ProfileStyle;
@@ -486,9 +487,10 @@ impl Drawing {
             .instrument
             .and_then(|instrument| instrument.tick_size)
             .filter(|tick| config.row_size().is_none() && tick.is_finite() && *tick > 0.0);
-        if let (Some(flow), Some(start), Some(end)) = (view.executions, bars.first(), bars.last()) {
+        if let (Some(flow), Some(start), Some(end)) = (view.executions, bars.first(), bars.last())
+            && flow.span_is_complete(start.time, end.time)
+        {
             let executed = flow.profile(start.time, end.time);
-            let complete = flow.span_is_complete(start.time, end.time);
             let levels = executed.levels.keys();
             let config = match (tick, levels.clone().next(), levels.clone().next_back()) {
                 (Some(_), Some(&low), Some(&high)) => {
@@ -501,7 +503,7 @@ impl Drawing {
                 &config,
                 flow.price_step(),
                 flow.tick_size(),
-                complete,
+                true,
             ) {
                 return Rc::new(Some(profile));
             }
@@ -579,13 +581,10 @@ impl Drawing {
     }
 }
 
-/// Running sums of volume, source price times volume, and squared source
-/// price times volume.
+/// Running volume-weighted source prices.
 #[derive(Clone, Copy, Default)]
 struct VwapSums {
-    volume: f64,
-    price_volume: f64,
-    square_volume: f64,
+    prices: WeightedPrices,
 }
 
 impl VwapSums {
@@ -595,9 +594,7 @@ impl VwapSums {
         if !price.is_finite() || !bar.volume.is_finite() {
             return false;
         }
-        self.volume += bar.volume;
-        self.price_volume += price * bar.volume;
-        self.square_volume += price * price * bar.volume;
+        self.prices.add(price, bar.volume);
         true
     }
 
@@ -605,10 +602,7 @@ impl VwapSums {
     fn add_executions(&mut self, rows: FootprintBarView<'_>, step: f64, tick_size: f64) {
         let offset = (step - tick_size) / 2.0;
         for (&level, row) in rows.levels.iter() {
-            let (price, volume) = (level as f64 * step + offset, row.volume());
-            self.volume += volume;
-            self.price_volume += price * volume;
-            self.square_volume += price * price * volume;
+            self.prices.add(level as f64 * step + offset, row.volume());
         }
     }
 
@@ -631,13 +625,10 @@ impl VwapSums {
 
     /// VWAP and the unit of its bands in `mode`; `None` until volume trades.
     fn value(&self, mode: VwapBandMode) -> Option<(f64, f64)> {
-        (self.volume > 0.0).then(|| {
-            let vwap = self.price_volume / self.volume;
-            let variance = self.square_volume / self.volume - vwap * vwap;
-            match mode {
-                VwapBandMode::Deviation => (vwap, variance.max(0.0).sqrt()),
-                VwapBandMode::Percentage => (vwap, vwap.abs() / 100.0),
-            }
+        let vwap = self.prices.mean()?;
+        Some(match mode {
+            VwapBandMode::Deviation => (vwap, self.prices.deviation()?),
+            VwapBandMode::Percentage => (vwap, vwap.abs() / 100.0),
         })
     }
 }
@@ -1582,9 +1573,8 @@ mod tests {
         for (got, (vwap, sigma)) in got.into_iter().zip(want) {
             let (got_vwap, got_sigma) = got.unwrap();
             assert_close(got_vwap, vwap);
-            // One-pass variance cancels to about 1e-14, so its root is near 1e-7.
             assert!(
-                (got_sigma - sigma).abs() < 1e-6,
+                (got_sigma - sigma).abs() < 1e-12,
                 "sigma {got_sigma}, want {sigma}"
             );
         }
@@ -2673,7 +2663,8 @@ mod tests {
 
     /// A selection over held executions shows their exact profile, as the public footprint
     /// aggregation gives it: totals, aggressor sides, POC and value area. Moving an anchor
-    /// changes the selected span, and without executions the bar estimate is labelled as such.
+    /// changes the selected span, and a span whose executions are not all held, or a view without
+    /// any, shows the bar estimate.
     #[test]
     fn volume_profile_selects_executions_by_anchor() {
         use crate::data::{Footprint, ProfileSource};
@@ -2718,14 +2709,14 @@ mod tests {
             ];
         };
 
-        select(&mut drawing, 0.0, 2.0);
+        select(&mut drawing, 1.0, 2.0);
         let profile = drawing
             .volume_profile_of(&view(Some((&flow).into())))
             .unwrap();
-        let exact = flow.profile(bars[0].time, bars[2].time);
+        let exact = flow.profile(bars[1].time, bars[2].time);
         assert_eq!(
             profile.source(),
-            ProfileSource::Executions { complete: false }
+            ProfileSource::Executions { complete: true }
         );
         assert_eq!((profile.low(), profile.high()), (10.5, 12.5));
         assert_eq!(profile.volume(), [4.0, 11.0]);
@@ -2753,35 +2744,82 @@ mod tests {
             let profile = drawing.volume_profile_of(&view(executions)).unwrap();
             assert_eq!(profile.source(), ProfileSource::Estimated);
         }
-        // Executions held from the span's first bar are complete.
+        // Once the store drops the sell of 4, bar 1 is cut: the span falls back to the bar
+        // estimate of both bars, 200 and 150.
         select(&mut drawing, 1.0, 2.0);
-        let profile = drawing
-            .volume_profile_of(&view(Some((&flow).into())))
-            .unwrap();
-        assert_eq!(
-            profile.source(),
-            ProfileSource::Executions { complete: true }
-        );
-        // Once the store drops the sell of 4, bar 1 is cut: the same span counts bar 2 alone
-        // and is partial.
         let mut cut = flow.clone();
         cut.drop_through(trades[0].ts, &trades[1..]);
         let profile = drawing
             .volume_profile_of(&view(Some((&cut).into())))
             .unwrap();
-        assert_eq!(
-            profile.source(),
-            ProfileSource::Executions { complete: false }
-        );
-        assert_eq!(profile.volume(), [3.0]);
+        assert_eq!(profile.source(), ProfileSource::Estimated);
+        assert_close(profile.volume().iter().sum(), 350.0);
         let mut gap = flow.clone();
         gap.add_missing(bars[2].time, bars[3].time);
-        for (first, last, complete) in [(0.0, 1.0, false), (1.0, 1.0, true), (1.0, 2.0, false)] {
+        for (first, last, source, total) in [
+            (0.0, 1.0, ProfileSource::Estimated, 300.0),
+            (1.0, 1.0, ProfileSource::Executions { complete: true }, 12.0),
+            (1.0, 2.0, ProfileSource::Estimated, 350.0),
+        ] {
             select(&mut drawing, first, last);
             let profile = drawing
                 .volume_profile_of(&view(Some((&gap).into())))
                 .unwrap();
-            assert_eq!(profile.source(), ProfileSource::Executions { complete });
+            assert_eq!(profile.source(), source, "bars {first} to {last}");
+            assert_close(profile.volume().iter().sum(), total);
+        }
+    }
+
+    /// A span whose executions are held for only some of its bars keeps every bar's volume:
+    /// both profile drawings fall back to the bar estimate, while a span inside the held
+    /// executions still reads them.
+    #[test]
+    fn profile_drawings_keep_bar_volume_beside_partial_executions() {
+        use crate::data::{Footprint, ProfileSource};
+        use crate::drawings::ChartPoint;
+        use crate::model::{BarClock, OrderSide, Tick, Timeframe};
+        let start = |seconds| DateTime::from_timestamp(seconds, 0).unwrap();
+        let bars = [
+            Bar::new(start(0), 10.0, 11.0, 10.0, 11.0, 1.0),
+            Bar::new(start(60), 11.0, 12.0, 11.0, 12.0, 1.0),
+        ];
+        let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
+        flow.push(&Tick::new(bars[1].time, 12.0, 1.0, Some(OrderSide::Buy)))
+            .unwrap();
+        let view = ChartView {
+            price_formatter: None,
+            thousands_sep: None,
+            time_formatter: None,
+            bar_seconds: 0,
+            instrument: None,
+            bars: &bars,
+            revision: 0,
+            bar_to_x: &|x| x,
+            bar_spacing: 1.0,
+            price_to_y: &|price| price as f32,
+            y_to_price: &f64::from,
+            time_axis: true,
+            executions: Some((&flow).into()),
+            timeframe: None,
+            finer: &[],
+        };
+        let executed = ProfileSource::Executions { complete: true };
+        let fixed = DrawingToolType::FixedRangeVolumeProfile;
+        let anchored = DrawingToolType::AnchoredVolumeProfile;
+        for (tool, anchors, source, total) in [
+            (fixed, [0.0, 1.0].as_slice(), ProfileSource::Estimated, 2.0),
+            (anchored, [0.0].as_slice(), ProfileSource::Estimated, 2.0),
+            (fixed, [1.0, 1.0].as_slice(), executed, 1.0),
+            (anchored, [1.0].as_slice(), executed, 1.0),
+        ] {
+            let mut drawing = Drawing::new(1, tool);
+            drawing.chart_points = anchors
+                .iter()
+                .map(|&bar| ChartPoint::new(bar, 11.0))
+                .collect();
+            let profile = drawing.volume_profile_of(&view).unwrap();
+            assert_eq!(profile.source(), source, "{tool:?} at {anchors:?}");
+            assert_close(profile.volume().iter().sum(), total);
         }
     }
 

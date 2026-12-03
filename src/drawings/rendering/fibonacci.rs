@@ -986,15 +986,23 @@ fn level_span_in_pane(range: Rangef, pane: Rect) -> bool {
 }
 
 impl Drawing {
+    /// The anchors a Fibonacci retracement's or extension's level lines and bands span: the
+    /// second and third of an extension with three, else the first two. Painting, hit testing
+    /// and study price scales use the same rule.
+    pub(crate) fn fib_level_anchors<'a, T>(&self, anchors: &'a [T]) -> &'a [T] {
+        if self.tool_type == Tool::FibonacciExtension && anchors.len() >= 3 {
+            &anchors[1..3]
+        } else {
+            &anchors[..anchors.len().min(2)]
+        }
+    }
+
     /// The x extent of a Fibonacci retracement's or extension's level lines:
     /// between the anchors (the second and third of an extension), or on to the
     /// edge of `chart_rect` on each side the config extends.
     pub(crate) fn fib_level_x_range(&self, config: &FibonacciConfig, chart_rect: Rect) -> Rangef {
-        let (a, b) = if self.tool_type == Tool::FibonacciExtension && self.points.len() >= 3 {
-            (self.points[1].x, self.points[2].x)
-        } else {
-            (self.points[0].x, self.points[1].x)
-        };
+        let anchors = self.fib_level_anchors(&self.points);
+        let (a, b) = (anchors[0].x, anchors[1].x);
         Rangef::new(
             if config.extend_left {
                 chart_rect.min.x

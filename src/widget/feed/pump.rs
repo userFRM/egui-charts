@@ -2,8 +2,8 @@
 //! feed for, how the answers are applied and how failed requests are retried.
 
 use super::{
-    FeedLink, InitialTrades, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN, TRADE_CAPACITY,
-    lock, resolve, retry_delay,
+    FeedLink, InitialTrades, LatestPage, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN,
+    TRADE_CAPACITY, lock, resolve, retry_delay,
 };
 use crate::data::inbox::Answer;
 use crate::data::merge::{Origin, same_values};
@@ -48,8 +48,7 @@ impl Chart {
             .set_instrument_ticks(instrument);
         // Footprint chart types and drawings that read executions read trades on every interval;
         // time-based drawings read them on every chart type.
-        let chart_executions = self.chart_type == ChartType::VolumeFootprint
-            || (self.chart_type == ChartType::SessionVolumeProfile && cfg!(feature = "studies"));
+        let chart_executions = self.chart_reads_executions();
         let profile_drawings = self.feed_link.is_some() && self.profile_drawings(chart_executions);
         let executions = chart_executions || profile_drawings;
         // Replay keeps the bars after its cutoff aside; paged trades are matched to all of them.
@@ -91,15 +90,19 @@ impl Chart {
             self.feed_link.as_ref().map(|link| Arc::clone(&link.feed)),
         );
         let clock = self.bar_clock();
-        let Some(mut link) = self.feed_link.take() else {
+        let Some(link) = self.feed_link.as_mut() else {
             return;
         };
         if link.clock != clock {
             link.reload_pending = true;
         }
-        if link.reload_pending || link.resumed {
+        let link = if link.reload_pending || link.resumed {
+            let mut link = self.feed_link.take().unwrap();
             self.reload(&mut link, clock);
-        }
+            self.feed_link.insert(link)
+        } else {
+            link
+        };
         // The chart's own viewport, also after it moved to another: off the UI thread
         // `request_repaint` wakes the root one.
         if lock(&link.wake).replace(ctx.viewport_id()).is_none() {
@@ -157,7 +160,8 @@ impl Chart {
             }
         }
         let now = ctx.input(|input| input.time);
-        self.scroll_footprints(&mut link);
+        self.scroll_footprints();
+        let mut link = self.feed_link.take().unwrap();
         let drained = link.inbox.drain();
         // Answers apply before updates: a page drained with a seek joins the trades it discards.
         let reset = drained
@@ -172,7 +176,8 @@ impl Chart {
                 .retain(|(_, request, _)| !matches!(request, Request::Footprints(_)));
         }
         let mut paged_rates = false;
-        for (key, answer) in drained.answers {
+        let mut answers = std::collections::VecDeque::from(drained.answers);
+        while let Some((key, answer)) = answers.pop_front() {
             let Some(at) = link
                 .pending
                 .iter()
@@ -181,6 +186,7 @@ impl Chart {
                 continue;
             };
             let (_, request, failures) = link.pending.swap_remove(at);
+            let resolved = matches!(request, Request::Resolve);
             match request.clone() {
                 Request::Capabilities => match result::<FeedCapabilities>(answer) {
                     Ok(capabilities) => link.capabilities = Some(capabilities),
@@ -193,12 +199,19 @@ impl Chart {
                 Request::Resolve => match result::<Instrument>(answer) {
                     Ok(instrument) => self.subscribe(&mut link, instrument),
                     Err(error) => {
-                        // History asked in the meantime is in the choice's currency or unit,
-                        // which the failed instrument cannot label.
-                        if self.conversion.is_some() && !error.is_recoverable() {
+                        let final_failure = !error.is_recoverable();
+                        // Converted history needs the instrument's labels: show none without it.
+                        if self.conversion.is_some() && final_failure {
                             self.rule_out(&mut link);
                         }
+                        // Without an instrument nothing rules the interval out.
+                        let unknown = final_failure
+                            && self.conversion.is_none()
+                            && link.latest_page == LatestPage::Waiting;
                         self.request_failed(&mut link, request, failures, error, now);
+                        if unknown {
+                            self.request_latest(&mut link);
+                        }
                     }
                 },
                 Request::History {
@@ -267,6 +280,11 @@ impl Chart {
                         link.trades_complete = true;
                     }
                 },
+            }
+            // A feed that answers at once has already answered the history the resolve asked
+            // for: it applies in this frame, as it did when history was asked before resolve.
+            if resolved {
+                answers.extend(link.inbox.take_answers());
             }
         }
         if paged_rates && !reset {
@@ -623,8 +641,14 @@ impl Chart {
         if link.initial_trades == InitialTrades::Requested {
             link.initial_trades = InitialTrades::Waiting;
         }
+        let timeframe = self.timeframe.unwrap_or_default();
         // A changed symbol or conversion drops the instrument of the earlier request: this one
         // describes the chart's symbol, whatever its own `symbol` holds.
+        link.latest_page = match &link.instrument {
+            None => LatestPage::Waiting,
+            Some(known) if supports(known, timeframe) => LatestPage::Requested,
+            Some(_) => LatestPage::RuledOut,
+        };
         self.legend_instrument = link.instrument.take();
         self.state.price_scale_mut().set_instrument_precision(None);
         self.state.price_scale_mut().set_instrument_ticks(None);
@@ -667,7 +691,6 @@ impl Chart {
         link.trades.from_start &= retain_trades;
         self.set_quote(None);
         link.paging_stopped = false;
-        let timeframe = self.timeframe.unwrap_or_default();
         link.clock = clock;
         link.rebuild_bubbles(&[]);
         if resume {
@@ -692,10 +715,11 @@ impl Chart {
         }
         let reply = link.reply(Request::Resolve);
         resolve(&*link.feed, &self.symbol, self.conversion.as_deref(), reply);
-        if supports(self.legend_instrument.as_ref(), timeframe) {
-            self.request_latest(link);
-        } else {
-            self.rule_out(link);
+        match link.latest_page {
+            // The answer may rule the interval out: its history waits for it.
+            LatestPage::Waiting => self.feed.loading_history = true,
+            LatestPage::Requested => self.request_latest(link),
+            LatestPage::RuledOut => self.rule_out(link),
         }
     }
 
@@ -722,7 +746,7 @@ impl Chart {
     }
 
     /// Shows no bars for an interval the instrument rules out, and drops any history requested
-    /// for it before the instrument was known.
+    /// for it under the previous answer.
     fn rule_out(&mut self, link: &mut FeedLink) {
         let history = |request: &Request| matches!(request, Request::History { .. });
         link.pending.retain(|(_, request, _)| !history(request));
@@ -733,8 +757,9 @@ impl Chart {
         self.feed.last_error = Some(FeedError::NotSupported);
     }
 
-    /// Subscribes to live updates once the symbol resolved, and starts eager trade history.
-    /// An interval the instrument rules out gets neither.
+    /// Subscribes to live updates once the symbol resolved, asks for the latest page unless
+    /// `reload` already did, and starts eager trade history. An interval the instrument rules out
+    /// gets none of them.
     fn subscribe(&mut self, link: &mut FeedLink, instrument: Instrument) {
         self.state
             .price_scale_mut()
@@ -743,7 +768,7 @@ impl Chart {
             .price_scale_mut()
             .set_instrument_ticks(Some(&instrument));
         let timeframe = self.timeframe.unwrap_or_default();
-        let withheld = !supports(self.legend_instrument.as_ref(), timeframe);
+        let allowed = supports(&instrument, timeframe);
         link.instrument = Some(instrument);
         self.readout_revision = crate::model::next_revision();
         if link.footprint.as_ref().is_some_and(|flow| {
@@ -758,12 +783,11 @@ impl Chart {
             link.footprint_unavailable.clear();
         }
         link.rebuild_bubbles(&self.state.data().bars);
-        if !supports(link.instrument.as_ref(), timeframe) {
+        if !allowed {
             self.rule_out(link);
             return;
         }
-        // The previous answer for the symbol ruled the interval out; this one allows it.
-        if withheld {
+        if link.latest_page != LatestPage::Requested {
             self.request_latest(link);
         }
         let tick_size = link.instrument.as_ref().and_then(|i| i.tick_size);
@@ -1124,7 +1148,10 @@ impl Chart {
         {
             return true;
         }
-        let mut wants_prepared = self.chart_type == ChartType::VolumeFootprint;
+        // A session profile without a valid instrument grid cannot request prepared history.
+        let mut wants_prepared = self.chart_requests_footprints()
+            && (self.chart_type == ChartType::VolumeFootprint
+                || link.footprint_tick_size().is_some());
         for (input, _) in &link.study_inputs {
             if input.is_footprint() {
                 wants_prepared = true;
@@ -1335,10 +1362,11 @@ pub(super) fn non_progressing(
     })
 }
 
-/// Whether `instrument` allows asking for bars of `timeframe`. An unknown instrument allows any.
-fn supports(instrument: Option<&Instrument>, timeframe: Timeframe) -> bool {
+/// Whether `instrument` allows asking for bars of `timeframe`.
+fn supports(instrument: &Instrument, timeframe: Timeframe) -> bool {
     instrument
-        .and_then(|instrument| instrument.supported_timeframes.as_ref())
+        .supported_timeframes
+        .as_ref()
         .is_none_or(|supported| supported.contains(&timeframe))
 }
 

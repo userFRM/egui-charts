@@ -6,17 +6,18 @@ use crate::rhai::engine::{self, Group, HELPERS};
 use crate::rhai::syntax::{self, Collector, DECLARATIONS, KINDS, NA, PRICES, Token};
 use crate::runtime::bindings;
 use crate::runtime::series::SeriesRef;
+use crate::tokens::KEYWORDS;
 use ::rhai::Engine;
 use egui_charts::studies::{
     Indicator, IndicatorFactory, InputKind, InputValue, StudyInput, StudySource,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
-/// Every name a script can use, for documentation and completion: the declarations, the input
-/// kinds, the series and the helpers of this crate, and the studies a script can call of the
-/// registry it was built from, each with its inputs and outputs as a call writes them.
+/// Declarations, input kinds, series, crate helpers, language keywords and callable registry
+/// studies, with their options, inputs and outputs. Rhai standard functions are not yet listed.
+/// [`Self::complete`] also offers the names declared before the cursor in a document.
 #[derive(Clone, Debug)]
 pub struct Reference {
     entries: Vec<ReferenceEntry>,
@@ -26,20 +27,20 @@ pub struct Reference {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ReferenceEntry {
-    /// The name: a keyword, an input kind, a series or helper name, a registry name, an input's
-    /// id or an output's title.
+    /// The name: a keyword, input kind, series, helper, local binding, registry name, input id,
+    /// output title or declaration option.
     pub name: String,
     /// What the name is.
     pub kind: EntryKind,
-    /// The heading it is listed under: a helper's group such as "Streaming", a study's category
-    /// such as "Momentum"; empty otherwise.
+    /// Its heading: a helper group, study category, "Language" for keywords, "Local" for
+    /// document names or the call name for declaration options; empty otherwise.
     pub group: String,
     /// How a script writes it, such as `sma(x, n)`, `study("RSI")`, `period = 14` or
     /// `output = "RSI"`.
     pub signature: String,
     /// What it is or gives.
     pub summary: String,
-    /// For a study, its inputs and then its outputs; empty otherwise.
+    /// For a study, its inputs and then its outputs; for a declaration, its named options.
     pub items: Vec<ReferenceEntry>,
 }
 
@@ -51,7 +52,7 @@ pub enum EntryKind {
     Declaration,
     /// A kind of `input`, such as `length`.
     InputKind,
-    /// A price series such as `close`, or `time` and `bar_index`.
+    /// A price series such as `close`, `time`, `bar_index` or a declared series.
     Series,
     /// A helper such as `sma`, or the missing value `na`.
     Helper,
@@ -61,6 +62,20 @@ pub enum EntryKind {
     Input,
     /// An output of a study, read with `output = TITLE`.
     Output,
+    /// A language keyword, such as `let`, `if` or `fn`.
+    Keyword,
+    /// A name introduced by an `input` declaration before the cursor.
+    LocalInput,
+    /// A persistent name introduced by a `state` declaration before the cursor.
+    State,
+    /// A history name introduced by a `bars` declaration before the cursor.
+    History,
+    /// A local variable, constant or function parameter before the cursor.
+    Variable,
+    /// A named function declared before the cursor.
+    Function,
+    /// A named option of a declaration call, such as `color` in `plot`.
+    Argument,
 }
 
 impl EntryKind {
@@ -74,6 +89,13 @@ impl EntryKind {
             Self::Study => "study",
             Self::Input => "input",
             Self::Output => "output",
+            Self::Keyword => "keyword",
+            Self::LocalInput => "local_input",
+            Self::State => "state",
+            Self::History => "history",
+            Self::Variable => "variable",
+            Self::Function => "function",
+            Self::Argument => "argument",
         }
     }
 }
@@ -107,7 +129,27 @@ impl Reference {
             .map(|declaration| {
                 let summary = (declaration.summary)();
                 let kind = EntryKind::Declaration;
-                ReferenceEntry::new(declaration.name, kind, "", declaration.signature, summary)
+                let mut entry =
+                    ReferenceEntry::new(declaration.name, kind, "", declaration.signature, summary);
+                if matches!(declaration.name, "plot" | "fill" | "display") {
+                    let (_, arguments) = declaration.signature.split_once('(').unwrap();
+                    entry.items = arguments
+                        .trim_end_matches(')')
+                        .split(',')
+                        .filter_map(|argument| {
+                            let signature = argument.trim();
+                            let (name, _) = signature.split_once(" = ")?;
+                            Some(ReferenceEntry::new(
+                                name,
+                                EntryKind::Argument,
+                                declaration.name,
+                                signature,
+                                format!("Named option of {}. {}", declaration.name, entry.summary),
+                            ))
+                        })
+                        .collect();
+                }
+                entry
             })
             .collect();
         entries.extend(KINDS.iter().map(|(name, _, signature, summary)| {
@@ -134,6 +176,9 @@ impl Reference {
                 helper.summary,
             )
         }));
+        entries.extend(KEYWORDS.iter().map(|(name, summary)| {
+            ReferenceEntry::new(name, EntryKind::Keyword, "Language", *name, *summary)
+        }));
         // The parser of a script's first pass, which decides the ids a call writes bare.
         let mut parser = engine::engine();
         syntax::register(&mut parser, &Arc::new(Mutex::new(Collector::new(None))));
@@ -147,8 +192,8 @@ impl Reference {
         Self { entries }
     }
 
-    /// The entries: declarations, input kinds, series and helpers in the order the reference
-    /// lists them, then the studies by name.
+    /// The entries: declarations, input kinds, series, helpers and keywords in document order,
+    /// then the studies by name. Document-local completion names are not stored here.
     pub fn entries(&self) -> &[ReferenceEntry] {
         &self.entries
     }
@@ -174,6 +219,7 @@ impl Reference {
                     EntryKind::Declaration => "Declarations",
                     EntryKind::InputKind => "Input kinds",
                     EntryKind::Series => "Series",
+                    EntryKind::Keyword => "Keywords",
                     _ => "Helpers",
                 };
                 blocks.push(format!("## {title}"));
@@ -182,15 +228,28 @@ impl Reference {
             if !chunk[0].group.is_empty() {
                 blocks.push(format!("### {}", prose(&chunk[0].group)));
             }
-            blocks.push(list(chunk));
+            if kind == EntryKind::Declaration {
+                let mut declarations = Vec::new();
+                for entry in chunk {
+                    let mut item = list(std::slice::from_ref(entry));
+                    if !entry.items.is_empty() {
+                        item.push_str("\n  ");
+                        item.push_str(&list(&entry.items).replace('\n', "\n  "));
+                    }
+                    declarations.push(item);
+                }
+                blocks.push(declarations.join("\n"));
+            } else {
+                blocks.push(list(chunk));
+            }
         }
         blocks.push("## Studies".to_owned());
         blocks.push(if studies.is_empty() {
             "The registry has no study a script can call.".to_owned()
         } else {
             "Studies a script can never call are left out: those that calculate on their own or \
-             have no line, and those that need histories or order flow a script cannot supply \
-             whatever inputs a call gives."
+             have no line, and those that need order flow a script cannot supply whatever inputs \
+             a call gives."
                 .to_owned()
         });
         for study in studies {
@@ -226,53 +285,84 @@ impl Reference {
         json
     }
 
-    /// The entries that complete the word before byte `cursor` of `text`: names of this crate,
-    /// the input kinds after `input NAME =`, registry names inside the string of `study("`, and
-    /// inside a `study` call the ids of its inputs and, after `output = "`, the titles of its
-    /// outputs. Empty in comments, in other strings and where no word ends at the cursor.
+    /// Complete the word before byte `cursor`, clamped to a character boundary of `text`.
+    /// Offers preceding declarations and keywords, input kinds after `input NAME =`, study
+    /// names and inputs/outputs in their call, and unused plot/fill/display option names.
+    /// Locals follow block and function scopes and precede static names, once per spelling.
+    /// Empty in comments, ordinary strings, after a member dot or without a terminal word.
     pub fn complete(&self, text: &str, cursor: usize) -> Vec<ReferenceEntry> {
         let mut end = cursor.min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         let prefix = &text[..end];
-        let tokens: Vec<_> = syntax::tokens(prefix)
-            .into_iter()
-            .map(|(token, _)| token)
-            .collect();
-        let Some((&last, before)) = tokens.split_last() else {
+        let pieces = syntax::pieces(prefix);
+        let Some((Some(last), _, range)) = pieces.last() else {
             return Vec::new();
         };
-        let start = |piece: &str| piece.as_ptr() as usize - prefix.as_ptr() as usize;
+        if range.end != end {
+            return Vec::new();
+        }
+        let tokens: Vec<_> = pieces.iter().filter_map(|(token, ..)| *token).collect();
+        let before = &tokens[..tokens.len() - 1];
         let back = |n: usize| before.len().checked_sub(n).map(|at| before[at]);
-        let call = self.open_call(before);
-        let named = |kinds: &[EntryKind], typed: &str| -> Vec<&ReferenceEntry> {
-            let entries = self.entries.iter();
-            let found = entries.filter(|entry| kinds.contains(&entry.kind));
-            found
-                .filter(|entry| entry.name.starts_with(typed))
+        let call = open_call(before);
+        let study = call
+            .as_ref()
+            .filter(|call| call.name == "study")
+            .and_then(|call| {
+                let Token::Text(name) = *tokens.get(call.open + 1)? else {
+                    return None;
+                };
+                self.entries
+                    .iter()
+                    .find(|entry| entry.kind == EntryKind::Study && entry.name == name)
+            });
+        let named = |kinds: &[EntryKind], typed: &str| -> Vec<ReferenceEntry> {
+            self.entries
+                .iter()
+                .filter(|entry| kinds.contains(&entry.kind) && entry.name.starts_with(typed))
+                .cloned()
                 .collect()
         };
-        let item = |kind: EntryKind, typed: &str| -> Vec<&ReferenceEntry> {
-            let items = call.into_iter().flat_map(|study| &study.items);
-            let found = items.filter(|item| item.kind == kind);
-            found.filter(|item| item.name.starts_with(typed)).collect()
+        let items = |entry: Option<&ReferenceEntry>, kind, typed: &str| -> Vec<ReferenceEntry> {
+            entry
+                .into_iter()
+                .flat_map(|entry| &entry.items)
+                .filter(|item| item.kind == kind && item.name.starts_with(typed))
+                .cloned()
+                .collect()
         };
-        let found = match last {
-            Token::Word(typed)
-                if start(typed) + typed.len() == end
-                    && !typed.starts_with(|c: char| c.is_ascii_digit()) =>
-            {
+        let mut found = match *last {
+            Token::Word(typed) if !typed.starts_with(|c: char| c.is_ascii_digit()) => {
                 // A range `a..b` ends in a `.` too.
                 let method =
                     back(1) == Some(Token::Symbol('.')) && back(2) != Some(Token::Symbol('.'));
-                let kind = (back(3), back(2), back(1));
                 if method {
-                    Vec::new()
-                } else if call.is_some() && back(1) == Some(Token::Symbol(',')) {
-                    item(EntryKind::Input, typed)
-                } else if matches!(
-                    kind,
+                    return Vec::new();
+                }
+                if let Some(call) = &call
+                    && call.start == before.len()
+                {
+                    if call.name == "study" && call.argument > 0 && study.is_some() {
+                        return items(study, EntryKind::Input, typed);
+                    }
+                    let positional = match call.name {
+                        "plot" | "fill" => 2,
+                        "display" => 0,
+                        _ => usize::MAX,
+                    };
+                    if call.argument >= positional {
+                        let declaration = self.entries.iter().find(|entry| {
+                            entry.kind == EntryKind::Declaration && entry.name == call.name
+                        });
+                        let mut options = items(declaration, EntryKind::Argument, typed);
+                        options.retain(|item| !call.assigned.contains(item.name.as_str()));
+                        return options;
+                    }
+                }
+                if matches!(
+                    (back(3), back(2), back(1)),
                     (
                         Some(Token::Word("input")),
                         Some(Token::Word(_)),
@@ -281,61 +371,277 @@ impl Reference {
                 ) {
                     named(&[EntryKind::InputKind], typed)
                 } else {
-                    let kinds = [EntryKind::Declaration, EntryKind::Series, EntryKind::Helper];
-                    named(&kinds, typed)
+                    let mut locals = local_entries(before);
+                    locals.retain(|entry| entry.name.starts_with(typed));
+                    locals.sort_by(|a, b| a.name.cmp(&b.name));
+                    locals.extend(named(
+                        &[
+                            EntryKind::Declaration,
+                            EntryKind::Series,
+                            EntryKind::Helper,
+                            EntryKind::Keyword,
+                        ],
+                        typed,
+                    ));
+                    locals
                 }
             }
             Token::Text(typed)
-                if start(typed) + typed.len() == end && prefix[..start(typed)].ends_with('"') =>
+                if prefix[range.start..].starts_with('"')
+                    && typed.as_ptr() as usize - prefix.as_ptr() as usize + typed.len() == end =>
             {
-                if (back(2), back(1)) == (Some(Token::Word("study")), Some(Token::Symbol('('))) {
+                if call.as_ref().is_some_and(|call| {
+                    call.name == "study" && call.argument == 0 && call.start == before.len()
+                }) {
                     named(&[EntryKind::Study], typed)
                 } else if (back(2), back(1))
                     == (Some(Token::Word("output")), Some(Token::Symbol('=')))
                 {
-                    item(EntryKind::Output, typed)
-                } else if back(1) == Some(Token::Symbol(',')) {
-                    item(EntryKind::Input, typed)
+                    items(study, EntryKind::Output, typed)
+                } else if call
+                    .as_ref()
+                    .is_some_and(|call| call.argument > 0 && call.start == before.len())
+                {
+                    items(study, EntryKind::Input, typed)
                 } else {
                     Vec::new()
                 }
             }
             _ => Vec::new(),
         };
-        // The forms of one helper, such as `nz(x)` and `nz(x, y)`, complete one name.
         let mut seen = HashSet::new();
+        found.retain(|entry| seen.insert(entry.name.clone()));
         found
-            .into_iter()
-            .filter(|entry| seen.insert(&entry.name))
-            .cloned()
-            .collect()
     }
+}
 
-    /// The study of the innermost call open at the end of `tokens`: the first `(` back from the
-    /// end that no `)` closes, when it opens `study("NAME", ...` with more after the name.
-    fn open_call(&self, tokens: &[Token]) -> Option<&ReferenceEntry> {
-        let mut depth = 0;
-        for at in (0..tokens.len()).rev() {
-            match tokens[at] {
-                Token::Symbol(')') => depth += 1,
-                Token::Symbol('(') if depth > 0 => depth -= 1,
-                Token::Symbol('(') => {
-                    let Some(&Token::Text(name)) = tokens.get(at + 1) else {
-                        return None;
-                    };
-                    let called = at > 0 && tokens[at - 1] == Token::Word("study");
-                    let study = |entry: &&ReferenceEntry| {
-                        entry.kind == EntryKind::Study && entry.name == name
-                    };
-                    return (called && at + 2 < tokens.len())
-                        .then(|| self.entries.iter().find(study))
-                        .flatten();
+/// The innermost open delimiter is a barrier even when it has no known callee.
+struct Call<'a> {
+    open: usize,
+    name: &'a str,
+    argument: usize,
+    start: usize,
+    assigned: HashSet<&'a str>,
+}
+
+fn open_call<'a>(tokens: &[Token<'a>]) -> Option<Call<'a>> {
+    let mut stack: Vec<(char, Call<'a>)> = Vec::new();
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Symbol(symbol @ ('(' | '[' | '{')) => {
+                let name = match (*symbol, at.checked_sub(1).and_then(|at| tokens.get(at))) {
+                    ('(', Some(Token::Word(name)))
+                        if at < 2 || tokens[at - 2] != Token::Symbol('.') =>
+                    {
+                        *name
+                    }
+                    _ => "",
+                };
+                stack.push((
+                    *symbol,
+                    Call {
+                        open: at,
+                        name,
+                        argument: 0,
+                        start: at + 1,
+                        assigned: HashSet::new(),
+                    },
+                ));
+            }
+            Token::Symbol(')' | ']' | '}') => {
+                let expected = match token {
+                    Token::Symbol(')') => '(',
+                    Token::Symbol(']') => '[',
+                    _ => '{',
+                };
+                if stack.pop().is_none_or(|(symbol, _)| symbol != expected) {
+                    return None;
                 }
-                _ => {}
+            }
+            Token::Symbol(',') => {
+                if let Some(('(', call)) = stack.last_mut() {
+                    call.argument += 1;
+                    call.start = at + 1;
+                }
+            }
+            Token::Symbol('=') => {
+                if let Some(('(', call)) = stack.last_mut()
+                    && let [Token::Word(name) | Token::Text(name)] = &tokens[call.start..at]
+                {
+                    call.assigned.insert(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    stack
+        .pop()
+        .and_then(|(symbol, call)| (symbol == '(').then_some(call))
+}
+
+/// Preceding bindings, with ordinary blocks and isolated function bodies, without compiling text.
+fn local_entries(tokens: &[Token<'_>]) -> Vec<ReferenceEntry> {
+    #[derive(Default)]
+    struct Scope<'a> {
+        symbol: char,
+        function: bool,
+        locals: HashMap<&'a str, (usize, ReferenceEntry)>,
+        pending: Vec<(&'a str, usize, ReferenceEntry)>,
+    }
+    let mut scopes = vec![Scope::default()];
+    let mut custom = HashMap::new();
+    let mut functions = HashMap::new();
+    let mut parameters = None;
+    let mut at = 0;
+    let identifier = |name: &str| {
+        name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && !KEYWORDS.iter().any(|(keyword, _)| *keyword == name)
+    };
+    while at < tokens.len() {
+        let token = tokens[at];
+        let params = parameters.take();
+        match token {
+            Token::Word("fn") => {
+                if let [Token::Word(name), Token::Symbol('('), ..] = &tokens[at + 1..]
+                    && identifier(name)
+                {
+                    let mut end = at + 3;
+                    let mut params = Vec::new();
+                    while let Some(Token::Word(param)) = tokens.get(end) {
+                        if !identifier(param) {
+                            break;
+                        }
+                        params.push(*param);
+                        end += 1;
+                        if tokens.get(end) != Some(&Token::Symbol(',')) {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    if tokens.get(end) == Some(&Token::Symbol(')')) {
+                        functions.insert(
+                            *name,
+                            (
+                                at,
+                                ReferenceEntry::new(
+                                    name,
+                                    EntryKind::Function,
+                                    "Local",
+                                    format!("fn {name}({})", params.join(", ")),
+                                    "Named function declared before the cursor.",
+                                ),
+                            ),
+                        );
+                        parameters = Some(params);
+                        at = end + 1;
+                        continue;
+                    }
+                }
+            }
+            Token::Word(keyword @ ("input" | "state" | "series" | "bars" | "let" | "const"))
+                if at == 0 || tokens[at - 1] != Token::Symbol('.') =>
+            {
+                if let [Token::Word(name), Token::Symbol('='), ..] = &tokens[at + 1..]
+                    && identifier(name)
+                {
+                    let (kind, summary) = match keyword {
+                        "input" => (EntryKind::LocalInput, "Input declared before the cursor."),
+                        "state" => (
+                            EntryKind::State,
+                            "Persistent state declared before the cursor.",
+                        ),
+                        "series" => (EntryKind::Series, "Series declared before the cursor."),
+                        "bars" => (EntryKind::History, "History declared before the cursor."),
+                        "let" => (
+                            EntryKind::Variable,
+                            "Local variable declared before the cursor.",
+                        ),
+                        _ => (EntryKind::Variable, "Constant declared before the cursor."),
+                    };
+                    let entry = ReferenceEntry::new(
+                        name,
+                        kind,
+                        "Local",
+                        format!("{keyword} {name}"),
+                        summary,
+                    );
+                    let scope = scopes.last_mut().unwrap();
+                    if kind == EntryKind::Variable {
+                        scope.pending.push((name, at, entry));
+                    } else {
+                        custom.insert(*name, (at, entry.clone()));
+                        scope.locals.insert(name, (at, entry));
+                    }
+                    at += 3;
+                    continue;
+                }
+            }
+            Token::Symbol(symbol @ ('(' | '[' | '{')) => {
+                let mut scope = Scope {
+                    symbol,
+                    function: symbol == '{' && params.is_some(),
+                    ..Default::default()
+                };
+                if scope.function {
+                    for name in params.unwrap() {
+                        let entry = ReferenceEntry::new(
+                            name,
+                            EntryKind::Variable,
+                            "Local",
+                            name,
+                            "Parameter of the current function.",
+                        );
+                        scope.locals.insert(name, (at, entry));
+                    }
+                }
+                scopes.push(scope);
+            }
+            Token::Symbol(';') => {
+                let scope = scopes.last_mut().unwrap();
+                for (name, at, entry) in scope.pending.drain(..) {
+                    scope.locals.insert(name, (at, entry));
+                }
+            }
+            Token::Symbol(')' | ']' | '}') => {
+                let expected = match token {
+                    Token::Symbol(')') => '(',
+                    Token::Symbol(']') => '[',
+                    _ => '{',
+                };
+                if scopes.len() > 1 && scopes.last().unwrap().symbol == expected {
+                    scopes.pop();
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    let function = scopes.iter().rposition(|scope| scope.function);
+    let mut visible = functions;
+    if function.is_none() {
+        for (name, (at, entry)) in custom {
+            if visible
+                .get(name)
+                .is_none_or(|(previous, _)| *previous <= at)
+            {
+                visible.insert(name, (at, entry));
             }
         }
-        None
     }
+    for scope in &mut scopes[function.unwrap_or(0)..] {
+        for (name, (at, entry)) in scope.locals.drain() {
+            if function.is_some() && entry.kind != EntryKind::Variable {
+                continue;
+            }
+            if visible
+                .get(name)
+                .is_none_or(|(previous, _)| *previous <= at)
+            {
+                visible.insert(name, (at, entry));
+            }
+        }
+    }
+    visible.into_values().map(|(_, entry)| entry).collect()
 }
 
 /// The entry of study `name` of `factory` as a call resolves it, with the ids `parser` takes as
@@ -462,7 +768,7 @@ fn written(kind: &InputKind, value: &InputValue) -> Option<String> {
         (InputKind::Choice(labels), InputValue::Choice(at)) => format!("{:?}", labels.get(*at)?),
         (InputKind::Text, InputValue::Text(text))
         | (InputKind::Symbol, InputValue::Symbol(text)) => format!("{text:?}"),
-        (InputKind::Timeframe, InputValue::Timeframe(interval)) => {
+        (InputKind::Timeframe | InputKind::AutoTimeframe(_), InputValue::Timeframe(interval)) => {
             format!(
                 "{:?}",
                 interval.map_or_else(String::new, |interval| interval.to_string())

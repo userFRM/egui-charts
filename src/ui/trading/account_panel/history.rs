@@ -17,7 +17,7 @@ const HISTORY_PAGE: u32 = 100;
 /// stream started.
 #[derive(Debug, Default)]
 pub(super) enum Paging {
-    /// No page asked for yet: the first request ends just after the oldest entry listed.
+    /// No page asked for yet: the first request overlaps the start of the stream.
     #[default]
     Idle,
     /// The request under this key waits for its answer.
@@ -133,11 +133,11 @@ impl AccountPanel {
         }
     }
 
-    /// The time of the oldest entry listed of `kind`; for orders and closed positions, the close.
+    /// The boundary for the first page. A corrected execution time is not new stream coverage.
     fn oldest(&self, kind: HistoryKind) -> Option<DateTime<Utc>> {
         match kind {
             HistoryKind::Orders => self.history.first().and_then(|order| order.closed),
-            HistoryKind::Executions => self.fills.executions.first().map(|fill| fill.time),
+            HistoryKind::Executions => self.fills.stream_start,
             HistoryKind::ClosedPositions => self.closed.first().map(|closed| closed.closed),
             HistoryKind::Balance => self.balance.first().map(|change| change.time),
             HistoryKind::Journal => self.journal.first().map(|entry| entry.time),
@@ -179,20 +179,23 @@ impl AccountPanel {
                 self.history = older;
             }
             HistoryKind::Executions => {
-                let page = events
-                    .into_iter()
-                    .filter_map(|event| match event {
-                        AccountEvent::Execution(fill) => Some(fill),
-                        _ => None,
-                    })
-                    .collect();
+                let page = events.into_iter().filter_map(|event| match event {
+                    AccountEvent::Execution(fill) => Some(fill),
+                    _ => None,
+                });
                 let fills = &mut self.fills;
-                let room = HISTORY_LIMIT.saturating_sub(fills.executions.len());
-                let mut older = unlisted(page, &fills.executions[fills.paged..], room);
-                for fill in &older {
+                let mut older = unlisted(page, &fills.executions, fills.paged, |fill| {
+                    fill.id.as_deref()
+                });
+                // Pages are oldest first. The last row for each symbol sets its page price;
+                // an ID only affects how that price ties with one we already held.
+                let mut priced = HashSet::new();
+                for fill in older.iter().rev() {
                     *fills.filled.entry(fill.order.clone()).or_default() += fill.quantity;
-                    if let Some(symbol) = fills.symbol(fill).map(str::to_owned) {
-                        fills.remember(&symbol, fill);
+                    if let Some(symbol) = super::fill_symbol(&fills.orders, fill)
+                        && priced.insert(symbol)
+                    {
+                        super::remember(&mut fills.latest, symbol, fill, fill.id.is_none());
                     }
                 }
                 fills.paged += older.len();
@@ -200,43 +203,31 @@ impl AccountPanel {
                 fills.executions = older;
             }
             HistoryKind::ClosedPositions => {
-                let page = events
-                    .into_iter()
-                    .filter_map(|event| match event {
-                        AccountEvent::ClosedPosition(closed) => Some(closed),
-                        _ => None,
-                    })
-                    .collect();
-                let room = HISTORY_LIMIT.saturating_sub(self.closed.len());
-                let mut older = unlisted(page, &self.closed[self.closed_paged..], room);
+                let page = events.into_iter().filter_map(|event| match event {
+                    AccountEvent::ClosedPosition(closed) => Some(closed),
+                    _ => None,
+                });
+                let mut older = unlisted(page, &self.closed, self.closed_paged, |_| None);
                 self.closed_paged += older.len();
                 older.append(&mut self.closed);
                 self.closed = older;
             }
             HistoryKind::Balance => {
-                let page = events
-                    .into_iter()
-                    .filter_map(|event| match event {
-                        AccountEvent::Balance(change) => Some(change),
-                        _ => None,
-                    })
-                    .collect();
-                let room = HISTORY_LIMIT.saturating_sub(self.balance.len());
-                let mut older = unlisted(page, &self.balance[self.balance_paged..], room);
+                let page = events.into_iter().filter_map(|event| match event {
+                    AccountEvent::Balance(change) => Some(change),
+                    _ => None,
+                });
+                let mut older = unlisted(page, &self.balance, self.balance_paged, |_| None);
                 self.balance_paged += older.len();
                 older.append(&mut self.balance);
                 self.balance = older;
             }
             HistoryKind::Journal => {
-                let page = events
-                    .into_iter()
-                    .filter_map(|event| match event {
-                        AccountEvent::Journal(entry) => Some(entry),
-                        _ => None,
-                    })
-                    .collect();
-                let room = HISTORY_LIMIT.saturating_sub(self.journal.len());
-                let mut older = unlisted(page, &self.journal[self.journal_paged..], room);
+                let page = events.into_iter().filter_map(|event| match event {
+                    AccountEvent::Journal(entry) => Some(entry),
+                    _ => None,
+                });
+                let mut older = unlisted(page, &self.journal, self.journal_paged, |_| None);
                 self.journal_paged += older.len();
                 older.append(&mut self.journal);
                 self.journal = older;
@@ -245,21 +236,38 @@ impl AccountPanel {
     }
 }
 
-/// The entries of `page`, oldest first, that repeat none of `live`, the entries the stream
-/// listed: each entry of `live` stands for one entry of the page, so that two equal fills of a
-/// page against one listed keep one. At most `room`, the newest, so that none is missing between
-/// them and `live`.
-fn unlisted<T: PartialEq>(page: Vec<T>, live: &[T], room: usize) -> Vec<T> {
-    let mut matched = vec![false; live.len()];
+/// Keep the newest page entries that fit. An id already retained (or seen later in this page)
+/// wins over the older page copy. Without an id, each equal live entry covers one page entry.
+fn unlisted<T: PartialEq>(
+    page: impl DoubleEndedIterator<Item = T>,
+    listed: &[T],
+    paged: usize,
+    id: impl Fn(&T) -> Option<&str>,
+) -> Vec<T> {
+    let room = HISTORY_LIMIT.saturating_sub(listed.len());
+    let live = &listed[paged..];
+    let mut matched = Vec::new();
     let mut older = Vec::new();
-    for entry in page.into_iter().rev() {
+    for entry in page.rev() {
         if older.len() == room {
             break;
         }
-        match (0..live.len()).find(|&at| !matched[at] && live[at] == entry) {
-            Some(at) => matched[at] = true,
-            None => older.push(entry),
+        if let Some(key) = id(&entry) {
+            if listed
+                .iter()
+                .chain(&older)
+                .any(|held| id(held) == Some(key))
+            {
+                continue;
+            }
+        } else {
+            matched.resize(live.len(), false);
+            if let Some(at) = (0..live.len()).find(|&at| !matched[at] && live[at] == entry) {
+                matched[at] = true;
+                continue;
+            }
         }
+        older.push(entry);
     }
     older.reverse();
     older
@@ -362,6 +370,107 @@ mod tests {
                 chart.get_chart_mapping().price_to_y(90.0) + 4.0
             )]
         );
+    }
+
+    #[test]
+    fn older_pages_cannot_restore_a_corrected_execution_in_either_arrival_order() {
+        let kind = HistoryKind::Executions;
+        let order = OrderId::new("7");
+        let fill = |id, price, qty| {
+            let mut fill =
+                Execution::new(order.clone(), at(0), OrderSide::Buy, price, qty).with_id(id);
+            fill.symbol = Some("SYM".into());
+            fill
+        };
+        let original = fill("a", 41.0, 3.0);
+        let corrected = fill("a", 41.25, 1.0);
+        let partial = fill("b", 41.0, 3.0);
+        for page_first in [false, true] {
+            let mut panel = AccountPanel::default();
+            let live = AccountEvent::Execution(corrected.clone());
+            if !page_first {
+                panel.record(&live);
+            }
+            // The page repeats a previously reported id, but the other partial really is distinct.
+            let page = [&partial, &original, &original].map(|f| AccountEvent::Execution(f.clone()));
+            panel.ask(kind, 1).unwrap();
+            panel.page(kind, page.to_vec(), Some("older".into()));
+            panel.record(&live);
+            // An overlapping older page can repeat both a live and a page-only fill.
+            panel.ask(kind, 2).unwrap();
+            panel.page(kind, Vec::from(page), None);
+            assert_eq!(panel.fills.executions, [partial.clone(), corrected.clone()]);
+            assert_eq!(panel.fills.filled_quantity(&order), 4.0);
+            assert_eq!(panel.fills.price("SYM"), Some(41.25));
+        }
+    }
+
+    #[test]
+    fn anonymous_page_fills_keep_the_last_reported_price_at_a_tied_time() {
+        let mut panel = AccountPanel::default();
+        let fill = |price| {
+            let mut fill = Execution::new(OrderId::new("order"), at(0), OrderSide::Buy, price, 1.0);
+            fill.symbol = Some("SYM".into());
+            AccountEvent::Execution(fill)
+        };
+        panel.record(&fill(45.0));
+        let kind = HistoryKind::Executions;
+        panel.ask(kind, 1).unwrap();
+        panel.page(kind, vec![fill(42.0), fill(41.0)], None);
+        assert_eq!(panel.fills.price("SYM"), Some(41.0));
+        assert_eq!(panel.fills.filled_quantity(&OrderId::new("order")), 3.0);
+    }
+
+    #[test]
+    fn mixed_page_fills_keep_broker_order_on_a_price_tie() {
+        let order = OrderId::new("order");
+        let fill = |price| {
+            let mut fill = Execution::new(order.clone(), at(0), OrderSide::Buy, price, 1.0);
+            fill.symbol = Some("SYM".into());
+            fill
+        };
+        for (identified_last, before, after) in [(true, 42.0, 43.0), (false, 41.0, 41.0)] {
+            let mut panel = AccountPanel::default();
+            let mut page = vec![
+                AccountEvent::Execution(fill(41.0)),
+                AccountEvent::Execution(fill(42.0).with_id("b")),
+            ];
+            if !identified_last {
+                page.reverse();
+            }
+            let kind = HistoryKind::Executions;
+            panel.ask(kind, 1).unwrap();
+            panel.page(kind, page, None);
+            assert_eq!(panel.fills.price("SYM"), Some(before));
+
+            panel.record(&AccountEvent::Execution(fill(43.0).with_id("b")));
+            assert_eq!(panel.fills.price("SYM"), Some(after));
+            assert_eq!(panel.fills.filled_quantity(&order), 2.0);
+        }
+    }
+
+    #[test]
+    fn moving_a_fill_before_the_stream_start_does_not_skip_unloaded_history() {
+        let mut panel = AccountPanel::default();
+        let order = OrderId::new("order");
+        let fill = |id, seconds| {
+            Execution::new(order.clone(), at(seconds), OrderSide::Buy, 41.0, 1.0).with_id(id)
+        };
+        for report in [fill("a", 20), fill("b", 30), fill("a", 0)] {
+            panel.record(&AccountEvent::Execution(report));
+        }
+        let kind = HistoryKind::Executions;
+        let request = panel.ask(kind, 1).unwrap();
+        let missing = fill("c", 10);
+        let page = [fill("a", 0), missing.clone(), fill("b", 30)]
+            .into_iter()
+            .filter(|fill| request.to.is_none_or(|end| fill.time < end))
+            .map(AccountEvent::Execution)
+            .collect();
+        panel.page(kind, page, None);
+        assert_eq!(request.to, Some(at(21)));
+        assert!(panel.fills.executions.contains(&missing));
+        assert_eq!(panel.fills.filled_quantity(&order), 3.0);
     }
 
     /// Orders are matched by id and other entries one to one by value, so each entry is listed

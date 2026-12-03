@@ -546,7 +546,7 @@ pub struct HotlistEntry {
     pub last: f64,
     /// The change since the previous close in percent, such as `2.5` for 2.5 %.
     pub change_percent: f64,
-    /// Decimals of the price, or a default from its magnitude when `None`.
+    /// Minimum decimals for the last price. It can add decimals up to eight; `None` uses its magnitude.
     pub price_decimals: Option<u8>,
     /// The figure the list ranks by, as its column heading and its value, both formatted by the
     /// host, such as `("Volume", "12.4M")` or `("Gap", "+3.1%")`. The panel shows it as a column

@@ -41,7 +41,7 @@ pub(super) struct Swings {
     /// Number of usable bars so far, the position of the next one.
     pub position: usize,
     /// Number of bars passed to [`Swings::skip`].
-    skipped: usize,
+    pub skipped: usize,
     /// The latest swings, oldest first.
     pub pivots: VecDeque<Swing>,
     /// The extremes [`Swings::push_move`] measures moves back from.

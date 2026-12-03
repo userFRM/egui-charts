@@ -26,6 +26,7 @@ fn load(feed: &Script, chart: &mut Chart, frames: &mut Frames, price: f64) {
     frames.run(chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(chart);
     let history = bars(5)
         .into_iter()
         .map(|bar| Bar::new(bar.time, price, price, price, price, 1.0))
@@ -94,6 +95,13 @@ fn set_feed_isolates_adapters_and_rejects_old_handshake_replies() {
     load(&backend, &mut sibling, &mut frames, 40.0);
     let sibling_sink = backend.sink();
     frames.run(&mut chart);
+    backend.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
+    backend.page().send(page(bars(5), true));
+    frames.run(&mut chart);
+    // A reload of the known instrument asks for its page before resolve answers again.
+    chart.reload_feed();
+    frames.run(&mut chart);
     let old_resolve = backend.resolve();
     let old_page = backend.page();
     chart.user_action(|chart| chart.config_mut().show_grid = false);
@@ -122,6 +130,7 @@ fn set_feed_isolates_adapters_and_rejects_old_handshake_replies() {
     final_feed
         .resolve()
         .send(Ok(Instrument::new("A").with_tick_size(0.5)));
+    frames.run(&mut chart);
     final_feed.page().send(page(
         vec![Bar::new(bars(1)[0].time, 7.0, 7.0, 7.0, 7.0, 1.0)],
         true,
@@ -339,6 +348,16 @@ fn set_feed_resets_immediately_and_preserves_options_while_paused_or_inactive() 
         if !inactive {
             chart.set_feed_paused(false);
             frames.run(&mut chart);
+            next.resolve()
+                .send(Err(FeedError::SymbolNotFound("A".into())));
+            frames.run(&mut chart);
+            assert!(chart.bars(SeriesId::MAIN).is_empty());
+            assert!(chart.instrument().is_none());
+            // Converted history waits for an instrument that labels it.
+            chart.reload_feed();
+            frames.run(&mut chart);
+            next.resolve().send(Ok(Instrument::new("A")));
+            frames.run(&mut chart);
             let requests: Vec<_> = next
                 .calls()
                 .into_iter()
@@ -352,12 +371,6 @@ fn set_feed_resets_immediately_and_preserves_options_while_paused_or_inactive() 
             assert_eq!(request.count, 37);
             assert!(request.extended_hours && request.adjusted);
             assert_eq!(request.conversion.as_deref(), Some("USD"));
-            next.resolve()
-                .send(Err(FeedError::SymbolNotFound("A".into())));
-            next.page().send(page(Vec::new(), true));
-            frames.run(&mut chart);
-            assert!(chart.bars(SeriesId::MAIN).is_empty());
-            assert!(chart.instrument().is_none());
         }
     }
     let feed = Arc::new(Script::default());
@@ -386,6 +399,7 @@ fn set_feed_clears_price_based_elements_before_a_paused_frame() {
         frames.run(&mut chart);
         old.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         old.page().send(page(bars(50), true));
         for _ in 0..3 {
             frames.run(&mut chart);
