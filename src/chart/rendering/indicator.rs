@@ -2892,8 +2892,10 @@ mod tests {
                 plot.color = color;
             }
             settings.plots[2].width = 2.0;
-            // Without the path through the anchors, only the boundaries are drawn and measured.
-            settings.plots[3].visible = false;
+            // Exercise the boundary independently of its target and price line.
+            for style in &mut settings.plots[3..] {
+                style.visible = false;
+            }
             study.apply_settings(&[], settings.clone()).unwrap();
             study.calculate(&bars);
             let paint = |study: &dyn Indicator| {
