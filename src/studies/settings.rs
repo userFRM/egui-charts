@@ -2646,6 +2646,25 @@ impl Indicator for ConfiguredStudy {
             })
             .collect()
     }
+    fn profile_level_labels(
+        &self,
+        visible: std::ops::Range<usize>,
+    ) -> Vec<(crate::data::ProfileLevel, String)> {
+        if self.kept.is_some() {
+            return Vec::new();
+        }
+        if self.aligned.is_none() {
+            return self.study.profile_level_labels(visible);
+        }
+        self.study
+            .profile_level_labels(source_bars(&self.spans, &visible))
+            .into_iter()
+            .filter_map(|(mut level, caption)| {
+                level.bars = chart_bars(&self.spans, &level.bars)?;
+                Some((level, caption))
+            })
+            .collect()
+    }
     fn zones(&self) -> &[super::StudyZone] {
         if self.aligned.is_some() {
             &self.aligned_zones

@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Session volume profile studies can carry the previous session's value-area boundaries and point of control across the following session, extend untested points of control until their first traded price contact, and show level captions. All three options start disabled, preserving existing saved studies and extension settings.
+
+- Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
+
 - When the host provides a symbol search service, the terminal’s study settings use it to pick a Symbol input. Other terminal hosts can still enter a symbol directly. ([#4619](https://github.com/userFRM/egui-charts/issues/4619))
 
 - The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. Applying an edit keeps the study in its pane and restores its earlier calculation on Undo. With host storage, applied scripts reopen with saved layouts. Hosts can replace a study's calculation with `Chart::try_replace_indicator`, register personal studies with `IndicatorDialog::register_personal_study`, or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))

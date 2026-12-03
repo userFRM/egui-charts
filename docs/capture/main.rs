@@ -74,6 +74,8 @@ enum Step {
     Ticket,
     Dom,
     Heatmap,
+    Flow,
+    PositionTools,
 }
 
 struct Scene {
@@ -85,6 +87,28 @@ struct Scene {
 
 fn study<T: Indicator + Default + 'static>() -> Box<dyn Indicator> {
     Box::new(T::default())
+}
+
+fn session_levels() -> Box<dyn Indicator> {
+    let mut profile = studies::VolProfileSession::default();
+    for id in [
+        "previous_levels",
+        "untested_poc",
+        "level_labels",
+        "show_vah",
+        "show_val",
+    ] {
+        profile
+            .set_input(id, studies::InputValue::Toggle(true))
+            .unwrap();
+    }
+    let mut profile = studies::ConfiguredStudy::new(Box::new(profile));
+    let mut settings = profile.settings();
+    for plot in &mut settings.plots {
+        plot.visible = true;
+    }
+    profile.apply_settings(&[], settings).unwrap();
+    Box::new(profile)
 }
 
 /// Logical window size of every capture.
@@ -187,6 +211,46 @@ fn scenes() -> Vec<Scene> {
             ],
         ),
         scene(
+            "flow-bars",
+            vec![
+                ClearStudies,
+                ChartType(ModelChartType::Bars),
+                Flow,
+                Visible(24),
+            ],
+        ),
+        scene(
+            "flow-line",
+            vec![
+                ClearStudies,
+                ChartType(ModelChartType::Line),
+                Flow,
+                Visible(24),
+            ],
+        ),
+        scene(
+            "flow-dense",
+            vec![
+                ClearStudies,
+                ChartType(ModelChartType::Bars),
+                Flow,
+                Visible(2000),
+            ],
+        ),
+        scene(
+            "flow-sessions",
+            vec![
+                ClearStudies,
+                Interval(Timeframe::Min30),
+                Study(session_levels),
+                Visible(120),
+            ],
+        ),
+        scene(
+            "flow-positions",
+            vec![ClearStudies, PositionTools, Visible(80)],
+        ),
+        scene(
             "profile",
             vec![
                 ClearStudies,
@@ -248,7 +312,13 @@ fn apply(app: &mut DemoApp, ctx: &Context, step: &Step) {
         Step::Visible(count) => app.chart.set_visible_bars(*count),
         Step::Indicators => app.handle_top_toolbar(ctx, TopToolbarAction::OpenIndicators),
         Step::Paper => app.connect_paper(),
-        Step::Position | Step::Limit | Step::Ticket | Step::Dom | Step::Heatmap => {}
+        Step::Position
+        | Step::Limit
+        | Step::Ticket
+        | Step::Dom
+        | Step::Heatmap
+        | Step::Flow
+        | Step::PositionTools => {}
     }
 }
 
@@ -412,6 +482,87 @@ fn prepare(
                 h.get_by_label("DOM").click();
                 h.get_by_label("Orders 3").click();
             }
+            Step::Flow => {
+                let mut delta = studies::OrderFlowStudy::execution_delta(false);
+                delta
+                    .set_input("representation", studies::InputValue::Choice(1))
+                    .unwrap();
+                delta.set_colors(vec![
+                    egui::Color32::GRAY,
+                    egui::Color32::from_rgba_unmultiplied(38, 166, 154, 190),
+                    egui::Color32::from_rgba_unmultiplied(145, 85, 210, 190),
+                ]);
+                let mut delta = studies::ConfiguredStudy::new(Box::new(delta));
+                let mut settings = delta.settings();
+                settings.plots[0].plot_type = studies::PlotType::Columns;
+                delta.apply_settings(&[], settings).unwrap();
+                let mut params = h.state().chart.chart_type_params().clone();
+                params.bar_volume_labels = true;
+                params.bar_delta_labels = true;
+                params.footprint_colors[0] =
+                    Some(egui::Color32::from_rgba_unmultiplied(38, 166, 154, 210));
+                params.footprint_colors[1] =
+                    Some(egui::Color32::from_rgba_unmultiplied(145, 85, 210, 210));
+                h.state_mut().chart.set_chart_type_params(params);
+                h.state_mut().chart.add_indicator(Box::new(delta));
+                h.state_mut().chart.config_mut().show_volume = false;
+                h.state_mut().chart.set_volume_bubbles(Some(
+                    egui_charts::chart::overlays::VolumeBubblesConfig {
+                        min_size_filter: Some(if scene.name == "flow-dense" {
+                            0.0
+                        } else {
+                            120.0
+                        }),
+                        ..Default::default()
+                    },
+                ));
+                let start: chrono::DateTime<chrono::Utc> = "2026-10-27T19:29:50Z".parse().unwrap();
+                for minute in 1..=25 {
+                    h.state_mut()
+                        .advance_sample_to(start + chrono::Duration::minutes(minute));
+                    h.run_steps(2);
+                }
+            }
+            Step::PositionTools => {
+                use egui_charts::drawings::{ChartPoint, Drawing};
+                let bars = h.state().chart.bars(SeriesId::MAIN);
+                let n = bars.len();
+                let price = bars[n - 40].close;
+                let current = bars[n - 1].close;
+                for (id, tool, first, side) in [
+                    (1, DrawingToolType::LongPos, n - 65, 1.0),
+                    (2, DrawingToolType::ShortPos, n - 1, -1.0),
+                ] {
+                    let price = if id == 2 { current + 0.5 } else { price };
+                    let mut d = Drawing::new(id, tool);
+                    d.chart_points = vec![
+                        ChartPoint::new(first as f32, price),
+                        ChartPoint::new(
+                            if id == 2 {
+                                (n + 12) as f32
+                            } else {
+                                (first + 25) as f32
+                            },
+                            price + side * 2.0,
+                        ),
+                        ChartPoint::new(
+                            if id == 2 {
+                                (n + 12) as f32
+                            } else {
+                                (first + 25) as f32
+                            },
+                            price - side * 1.0,
+                        ),
+                    ];
+                    d.completed = true;
+                    d.position_readout.persistent = true;
+                    h.state_mut().chart.drawings_mut().add_drawing(d).unwrap();
+                }
+                h.state_mut()
+                    .advance_sample_to("2026-10-27T19:29:55Z".parse().unwrap());
+                h.run_steps(2);
+                h.state_mut().chart.scroll_to_position(16.0, false);
+            }
             Step::Heatmap => {
                 h.state_mut().chart.set_liquidity_heatmap(true);
                 let start: chrono::DateTime<chrono::Utc> = "2026-10-27T19:29:50Z".parse().unwrap();
@@ -555,6 +706,17 @@ fn save_frame(
 fn shoot(scene: &Scene, light: bool, scale: f32, out: &Path) {
     let mut h = prepare(scene, light, scale, false);
     let theme = if light { "light" } else { "dark" };
+    if scene.name.starts_with("flow-") {
+        let started = std::time::Instant::now();
+        h.run_steps(30);
+        eprintln!(
+            "{} {theme}: {} bars, {} retained executions, {:.2} ms per UI frame (30 frames)",
+            scene.name,
+            h.state().chart.bars(SeriesId::MAIN).len(),
+            h.state().chart.trades(SeriesId::MAIN).count(),
+            started.elapsed().as_secs_f64() * 1000.0 / 30.0
+        );
+    }
     let path = out.join(format!("{}-{theme}.png", scene.name));
     save_frame(&mut h, &path, CompressionType::Best, FilterType::Adaptive);
     let bytes = std::fs::metadata(&path).unwrap().len();

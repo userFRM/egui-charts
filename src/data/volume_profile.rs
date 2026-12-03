@@ -67,15 +67,16 @@ pub struct StudyProfile {
     pub volume_decimals: Option<u8>,
 }
 
-/// A level of a finished study profile carried right past the profile's bars: from the bar
-/// after its last to the first later bar that trades in the level's row, or on the line for the
-/// value area high, or to the last bar. Prices fall in rows as the profile binned its volume.
+/// A level of a finished study profile carried past its bars. Session studies can keep the
+/// previous profile's levels across the following session or extend an untested POC until
+/// a traded price range reaches its line. Legacy extensions end at the first later bar that
+/// trades in the profile row (or on the line for the value area high).
 /// Exhaustive, so that a custom study can build it in `studies::Indicator::profile_levels`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileLevel {
-    /// Chart bars the line spans. It starts at the left edge of the first, which follows the
-    /// profile, and ends at the centre of the last: the bar that trades in the level's row, or
-    /// on the line for the value area high, or the last bar when none has.
+    /// Chart bars the line spans, from the left edge of the first to the centre of the last.
+    /// The last may be the end of the following session, the first contact bar, or the latest
+    /// bar while the level remains untested.
     pub bars: Range<usize>,
     /// Price of the line: the middle of the point of control row, or the top or bottom edge of
     /// the value area.
