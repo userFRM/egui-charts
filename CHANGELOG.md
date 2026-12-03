@@ -30,6 +30,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Session volume profile studies keep their original bar anchors and full histogram width when partly outside the viewport. Profile row separators use one physical pixel at any display density. New session profiles select value-area rows individually and stop before another row would exceed the configured volume target.
+
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
 
 - Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))
@@ -43,6 +45,10 @@ All notable changes to this project are documented in this file. The format is b
 - An empty Watchlist keeps its hint above symbol details when the window shrinks. Scroll the list if the hint does not fit. ([#4161](https://github.com/userFRM/egui-charts/issues/4161))
 
 - Saving an indicator template in the terminal can keep the active chart's symbol and interval when selected. ([#4639](https://github.com/userFRM/egui-charts/issues/4639))
+
+### Migration
+
+- Saved `VolProfileSession` and `VolProfileSessionHd` studies retain their earlier paired-row value-area calculation through the study template upgrade. Newly added studies use adjacent rows, resolving ties by distance from the point of control and then upward. Re-add a study to adopt the new calculation.
 
 ## [0.3.0-alpha.1] - 2026-11-24
 

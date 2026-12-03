@@ -1499,6 +1499,15 @@ impl StudyTemplate {
                 | "Vol Profile Auto Anchored"
         ) && declares("show_rows")
         {
+            if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
+                && declares("legacy_value_area")
+                && !has("legacy_value_area")
+            {
+                template
+                    .inputs
+                    .push(("legacy_value_area".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
             if declares("advertised_source") && !has("advertised_source") {
                 template
                     .inputs
@@ -4143,6 +4152,7 @@ mod tests {
             ("custom_sessions", InputValue::Choice(0)),
             ("session_overlap", InputValue::Choice(0)),
             ("clip_hours", InputValue::Toggle(false)),
+            ("legacy_value_area", InputValue::Toggle(true)),
         ] {
             assert_eq!(
                 restored
