@@ -3,9 +3,11 @@
 use super::core::Direction;
 use super::layout::Region;
 use super::{Action, Terminal};
+use egui_charts::localization as l10n;
+use egui_charts::model::TimezoneId;
 use egui_charts::scales::{DefaultPriceFormatter, PriceFormatter, instrument_price_precision};
 use egui_charts::services::{ConflictChoice, StoreKind, UserSettings};
-use egui_charts::studies::{Indicator, IndicatorFactory, StudySource};
+use egui_charts::studies::{Indicator, IndicatorFactory, InputKind, StudySource};
 use egui_charts::ui::Control;
 use egui_charts::ui::context_menu::{ChartContextAction, ContextMenuAction};
 use egui_charts::ui::dialogs::templates::TemplateStore;
@@ -42,6 +44,15 @@ pub(super) struct State {
     scripts: ScriptCatalog,
     /// The symbol last entered in the recent symbols of the search.
     recorded: Option<String>,
+    /// The zone offset entry beside the open study's zone choices.
+    zone_entry: Option<ZoneEntry>,
+}
+
+/// The offset a user types beside session zone choices.
+struct ZoneEntry {
+    text: String,
+    /// The zone of the last valid text, which stays on offer while the text is invalid.
+    typed: Option<TimezoneId>,
 }
 
 /// Script documents use the same `source` field as the demo's `StoreKind::Scripts` catalog.
@@ -524,12 +535,27 @@ impl Terminal {
     fn open_study_settings(&mut self, id: SeriesId) {
         if id == SeriesId::MAIN {
             self.open_chart_settings();
-        } else if !self
+        } else if self
             .studies
             .indicator_settings
             .open_for_chart(&self.charts[self.active], id)
-            && self.chart().series().any(|(series, _)| series == id)
         {
+            let zoned = self.chart().indicators().any(|(study, indicator)| {
+                study == id
+                    && indicator
+                        .inputs()
+                        .iter()
+                        .any(|input| matches!(input.kind, InputKind::TimeZone { .. }))
+            });
+            // Offsets typed for another study leave its list; a zone a study holds keeps a row.
+            self.studies
+                .indicator_settings
+                .set_time_zones(egui_charts::ui::timeframe_toolbar::default_time_zones());
+            self.studies.zone_entry = zoned.then(|| ZoneEntry {
+                text: String::new(),
+                typed: None,
+            });
+        } else if self.chart().series().any(|(series, _)| series == id) {
             self.emit(Action::TopToolbar(TopToolbarAction::OpenCompare));
         }
     }
@@ -617,6 +643,51 @@ impl Terminal {
             action => emitted.push(Action::Indicators(action)),
         }
         let edit = state.indicator_settings.show(ctx, theme);
+        if !state.indicator_settings.is_open() {
+            state.zone_entry = None;
+        }
+        if let Some(entry) = &mut state.zone_entry {
+            let mut typed = false;
+            egui::Window::new("Session time zone offset")
+                .id(egui::Id::unique("session_zone_offset"))
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Tooltip)
+                // Above the settings dialog, clear of the zone lists that open below their rows.
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 76.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(l10n::text(ctx, "Time zone offset"));
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut entry.text)
+                                .hint_text(l10n::text(ctx, "GMT-5, GMT+0630 or UTC+11"))
+                                .desired_width(180.0),
+                        );
+                        field.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::TextInput,
+                                true,
+                                "Session time zone offset",
+                            )
+                        });
+                        typed = field.changed();
+                    });
+                });
+            // Text that is not an offset leaves the last valid zone on offer.
+            if let Some(zone) = typed
+                .then(|| TimezoneId::named(entry.text.trim()))
+                .flatten()
+                && entry.typed.as_ref() != Some(&zone)
+            {
+                // The typed zone leads the list, ahead of the default zones.
+                let defaults = egui_charts::ui::timeframe_toolbar::default_time_zones();
+                let mut zones = vec![zone.clone()];
+                zones.extend(defaults.into_iter().filter(|listed| *listed != zone));
+                state.indicator_settings.set_time_zones(zones);
+                entry.typed = Some(zone);
+            }
+        }
         match state.settings_dialog.show(ctx, theme) {
             SettingsAction::None => {}
             action => emitted.push(Action::Settings(action)),
@@ -732,6 +803,73 @@ mod tests {
             .expect("the toolbar still searches through the host's symbol service");
         click(&mut terminal, SIZE, bitcoin);
         assert_eq!(terminal.chart().symbol(), "BTCUSD");
+    }
+
+    #[test]
+    fn session_zone_takes_a_typed_gmt_offset_and_keeps_it_through_save_and_restore() {
+        use egui_charts::studies::TradingSessions;
+
+        let mut terminal = terminal();
+        let id = terminal
+            .chart_mut()
+            .add_indicator(Box::new(TradingSessions::new()));
+        terminal.open_study_settings(id);
+
+        let entry = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Session time zone offset"))
+            .expect("session settings offer an offset entry beside the zone choices");
+        click(&mut terminal, SIZE, entry);
+        // Typed a character at a time, so GMT+06 offers +06:00 until GMT+0630 replaces it.
+        for typed in "GMT+0630".chars() {
+            frame(&mut terminal, SIZE, vec![Event::Text(typed.into())]);
+        }
+        // Text that is not an offset leaves the last valid zone on offer.
+        frame(&mut terminal, SIZE, vec![Event::Text("x".into())]);
+        // The zone list sits in the row of its label, in the column of the session times.
+        let shown = frame(&mut terminal, SIZE, vec![]);
+        let row = shown
+            .painted_text_at("First session time zone")
+            .expect("session settings choose the first session's zone");
+        let column = shown.text_at("First session start hours").unwrap();
+        click(&mut terminal, SIZE, Pos2::new(column.x, row.y));
+        let zone = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("+06:30"))
+            .expect("the typed offset is offered as +06:30");
+        assert!(
+            frame(&mut terminal, SIZE, vec![])
+                .text_at("+06:00")
+                .is_none()
+        );
+        click(&mut terminal, SIZE, zone);
+        let apply = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Apply"))
+            .expect("study settings offer Apply");
+        click(&mut terminal, SIZE, apply);
+
+        let zone = |terminal: &Terminal| {
+            terminal
+                .chart()
+                .indicators()
+                .find(|(_, study)| study.name() == "Trading Sessions")
+                .and_then(|(_, study)| {
+                    study
+                        .inputs()
+                        .into_iter()
+                        .find(|input| input.id == "zone [0]")
+                })
+                .map(|input| input.value)
+        };
+        let expected = Some(InputValue::TimeZone("+06:30".to_owned()));
+        assert_eq!(zone(&terminal), expected);
+
+        let factory = terminal.studies.indicators.factory();
+        let snapshot = terminal.chart().snapshot_with(factory).unwrap();
+        let mut restored = self::terminal();
+        restored
+            .chart_mut()
+            .restore_with(&snapshot, factory)
+            .unwrap();
+        assert_eq!(zone(&restored), expected);
     }
 
     #[test]
