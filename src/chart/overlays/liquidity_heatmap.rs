@@ -71,6 +71,14 @@ pub struct LiquidityHeatmapConfig {
     /// exceed, the same for every column. Non-positive or non-finite sizes also use that shared
     /// cut-off. The cutoff does not shift the logarithmic curve.
     pub full_intensity_size: Option<f64>,
+    /// Opt-in size-duration intensity. Hides rows at or below the column's mean resting size,
+    /// then multiplies `min(size / full_intensity_size, 1)` by
+    /// `min(mean_observed_age_seconds / seconds, 1)`, from transparent blue through amber to hot
+    /// red. For example, 21_600 requires six hours to reach full age weight. A fresh size outlier
+    /// cannot bypass that age requirement. Missing age data stays transparent. Uses retained age
+    /// moments, independent of scrolling and zoom. `None` keeps the logarithmic size scale.
+    /// Non-positive or non-finite durations also use the size scale.
+    pub persistence_seconds: Option<f64>,
 }
 
 impl Default for LiquidityHeatmapConfig {
@@ -79,6 +87,7 @@ impl Default for LiquidityHeatmapConfig {
             brightness: 1.0,
             lower_cutoff: 0.0,
             full_intensity_size: None,
+            persistence_seconds: None,
         }
     }
 }
@@ -98,6 +107,9 @@ impl LiquidityHeatmapConfig {
             },
             full_intensity_size: self
                 .full_intensity_size
+                .filter(|s| s.is_finite() && *s > 0.0),
+            persistence_seconds: self
+                .persistence_seconds
                 .filter(|s| s.is_finite() && *s > 0.0),
         }
     }
@@ -123,6 +135,8 @@ pub struct LiquidityHeatmap {
     /// The colour behind the cells, which the colour scale contrasts with, or `None`, the default,
     /// for the plot background of the painter's active theme.
     pub background: Option<Color32>,
+    /// Transient open interval from the feed, kept separate from archived cadence columns.
+    pub(crate) preview: Option<Arc<DepthColumn>>,
     drawn_config: Option<LiquidityHeatmapConfig>,
     /// The upper cut-off the held texels were drawn with.
     drawn_cutoff: Option<f64>,
@@ -189,6 +203,7 @@ impl LiquidityHeatmap {
             *self = Self {
                 config: self.config,
                 background: self.background,
+                preview: self.preview.clone(),
                 drawn_config: Some(config),
                 size,
                 drawn_background: Some(background),
@@ -196,7 +211,9 @@ impl LiquidityHeatmap {
                 ..Self::default()
             };
         }
-        let keys: BTreeSet<_> = history.columns().map(|c| (c.time, c.span)).collect();
+        let preview = self.preview.clone();
+        let sources = || history.shared().chain(preview.iter());
+        let keys: BTreeSet<_> = sources().map(|c| (c.time, c.span)).collect();
         let mut gone = Vec::new();
         self.columns.retain(|key, column| {
             let keep = keys.contains(key);
@@ -214,7 +231,7 @@ impl LiquidityHeatmap {
         for source in gone {
             self.count_rows(&source, false);
         }
-        for source in history.shared() {
+        for source in sources() {
             if !is_held(&self.columns, source) {
                 changed = true;
                 let replaced = self
@@ -239,9 +256,14 @@ impl LiquidityHeatmap {
             self.drawn_cutoff = cutoff;
         }
         let max = self.drawn_cutoff.unwrap_or(0.0);
-        let scale = scale_stops(background);
+        let persistent = config.persistence_seconds.is_some();
+        let scale = if persistent {
+            persistence_stops(background)
+        } else {
+            scale_stops(background)
+        };
         let mut used: BTreeSet<_> = self.columns.values().map(|c| c.slot).collect();
-        for source in history.shared() {
+        for source in sources() {
             let key = (source.time, source.span);
             if !redraw && is_held(&self.columns, source) {
                 continue;
@@ -256,16 +278,34 @@ impl LiquidityHeatmap {
             );
             used.insert(slot);
             let mut pixels: BTreeMap<i64, Vec<Color32>> = BTreeMap::new();
-            for (row, (total, largest)) in rows(source) {
+            let cells = rows(source);
+            let mean = if persistent && !cells.is_empty() {
+                // A running mean preserves equal fractional sizes and avoids sum overflow.
+                cells
+                    .values()
+                    .filter(|(size, _, _)| *size > 0.0)
+                    .enumerate()
+                    .fold(0.0, |mean, (i, (size, _, _))| {
+                        mean + (size - mean) / (i + 1) as f64
+                    })
+            } else {
+                0.0
+            };
+            for (row, (total, largest, moment)) in cells {
                 let tile = row.div_euclid(size as i64);
                 let pixels = pixels
                     .entry(tile)
                     .or_insert_with(|| vec![Color32::TRANSPARENT; size]);
-                if total <= config.lower_cutoff {
+                if total <= config.lower_cutoff.max(mean) {
                     continue;
                 }
                 let intensity = if max > 0.0 {
-                    (total.ln_1p() / max.ln_1p()).min(1.0) as f32
+                    config.persistence_seconds.map_or_else(
+                        || (total.ln_1p() / max.ln_1p()).min(1.0) as f32,
+                        |seconds| {
+                            ((total / max).min(1.0) * (moment / total / seconds).min(1.0)) as f32
+                        },
+                    )
                 } else {
                     0.0
                 };
@@ -273,7 +313,7 @@ impl LiquidityHeatmap {
                 // A row without a known order is never marked, whatever the tiers.
                 let tier = view
                     .tiers
-                    .filter(|_| largest > 0.0)
+                    .filter(|_| !persistent && largest > 0.0)
                     .and_then(|tiers| tiers.tier(largest));
                 let cell = tier.map_or(shaded, |tier| shaded.blend(view.tier_color(tier, &theme)));
                 pixels[row.rem_euclid(size as i64) as usize] =
@@ -413,7 +453,7 @@ impl LiquidityHeatmap {
 
     /// Adds the rows of a column to the held sizes or removes them. Rows without size do not count.
     fn count_rows(&mut self, source: &DepthColumn, add: bool) {
-        for (total, _) in rows(source).into_values() {
+        for (total, _, _) in rows(source).into_values() {
             if !(total.is_finite() && total > 0.0) {
                 continue;
             }
@@ -446,19 +486,51 @@ impl LiquidityHeatmap {
 }
 
 /// The total size and the largest known order of each row of a column, 0 when none is known.
-fn rows(source: &DepthColumn) -> BTreeMap<i64, (f64, f64)> {
-    let mut rows: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
-    for (levels, largest) in [
-        (&source.bids, &source.largest_bid_orders),
-        (&source.asks, &source.largest_ask_orders),
+fn rows(source: &DepthColumn) -> BTreeMap<i64, (f64, f64, f64)> {
+    let mut rows: BTreeMap<i64, (f64, f64, f64)> = BTreeMap::new();
+    for (levels, largest, ages) in [
+        (
+            &source.bids,
+            &source.largest_bid_orders,
+            &source.bid_size_seconds,
+        ),
+        (
+            &source.asks,
+            &source.largest_ask_orders,
+            &source.ask_size_seconds,
+        ),
     ] {
         for (at, &(row, volume)) in levels.iter().enumerate() {
             let cell = rows.entry(row).or_default();
-            cell.0 += volume;
+            cell.0 = (cell.0 + volume).min(f64::MAX);
             cell.1 = cell.1.max(largest.get(at).copied().unwrap_or(0.0));
+            cell.2 = (cell.2 + ages.get(at).copied().unwrap_or(0.0)).min(f64::MAX);
         }
     }
     rows
+}
+
+/// Size-duration colours retain a cold background and reserve warm colours for aged liquidity.
+fn persistence_stops(background: Color32) -> &'static [(f32, Color32)] {
+    const DARK: [(f32, Color32); 4] = [
+        (0.2, Color32::from_rgb(18, 61, 100)),
+        (0.5, Color32::from_rgb(50, 150, 180)),
+        (0.75, Color32::from_rgb(245, 185, 45)),
+        (1.0, Color32::from_rgb(240, 65, 30)),
+    ];
+    const LIGHT: [(f32, Color32); 4] = [
+        (0.2, Color32::from_rgb(195, 222, 238)),
+        (0.5, Color32::from_rgb(70, 145, 180)),
+        (0.75, Color32::from_rgb(185, 115, 15)),
+        (1.0, Color32::from_rgb(185, 35, 20)),
+    ];
+    if crate::theme::contrast(Color32::WHITE, background)
+        >= crate::theme::contrast(Color32::BLACK, background)
+    {
+        &DARK
+    } else {
+        &LIGHT
+    }
 }
 
 /// The stops of the colour scale that fits `background`, without those on the near side of it, so
@@ -578,6 +650,119 @@ mod tests {
     }
 
     #[test]
+    fn persistence_hides_average_and_unmeasured_rows() {
+        let ctx = egui::Context::default();
+        let mut history = DepthHistory::new(Default::default()).unwrap();
+        history.push(DepthColumn {
+            time: "2026-01-05T10:00:00Z".parse().unwrap(),
+            span: TimeDelta::seconds(1),
+            bids: vec![(100, 5.0)],
+            asks: vec![(101, 15.0)],
+            ..Default::default()
+        });
+        let mut heatmap = LiquidityHeatmap {
+            config: serde_json::from_str(r#"{"persistence_seconds":3600}"#).unwrap(),
+            ..Default::default()
+        };
+        let (uploads, _) = draw(&ctx, &mut heatmap, &history, 1.0, &OrderBookView::default());
+        let egui::ImageData::Color(pixels) = &uploads[0].image;
+        assert_eq!(
+            [pixels.pixels[100], pixels.pixels[101]],
+            [Color32::TRANSPARENT; 2]
+        );
+    }
+
+    #[test]
+    fn duration_intensity_uses_retained_moments_in_both_themes_and_does_not_reupload_on_zoom() {
+        let ctx = egui::Context::default();
+        let mut history = DepthHistory::new(Default::default()).unwrap();
+        history.push(DepthColumn {
+            time: "2026-01-05T10:00:00Z".parse().unwrap(),
+            span: TimeDelta::seconds(1),
+            bids: vec![(100, 5.0), (99, 10.0), (98, 0.0)],
+            asks: vec![(101, 15.0)],
+            bid_size_seconds: vec![500_000.0, 500_000.0, 500_000.0],
+            ask_size_seconds: vec![54_000.0],
+            ..Default::default()
+        });
+        for (theme, hot) in [
+            (Theme::dark(), Color32::from_rgb(240, 65, 30)),
+            (Theme::light(), Color32::from_rgb(185, 35, 20)),
+        ] {
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let mut heatmap = LiquidityHeatmap {
+                config: LiquidityHeatmapConfig {
+                    persistence_seconds: Some(3600.0),
+                    full_intensity_size: Some(15.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let (uploads, _) = draw(&ctx, &mut heatmap, &history, 1.0, &OrderBookView::default());
+            let egui::ImageData::Color(pixels) = &uploads[0].image;
+            assert_eq!(
+                pixels.pixels[98..102],
+                [
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    hot
+                ]
+            );
+            let (uploads, _) = draw_on(
+                &ctx,
+                &mut heatmap,
+                &history,
+                1.0,
+                &OrderBookView::default(),
+                &mapping_on(crate::scales::PriceScaleMode::Normal, 80.0, 130.0),
+            );
+            assert_eq!(uploads.len(), 0);
+            // A 100x size outlier aged one minute stays cold; an old small level stays small.
+            for (size, moment, alpha) in [(1500.0, 90_000.0, 21), (2.0, 72_000.0, 170)] {
+                let mut extreme = DepthHistory::new(Default::default()).unwrap();
+                extreme.push(DepthColumn {
+                    time: "2026-01-05T10:00:00Z".parse().unwrap(),
+                    span: TimeDelta::seconds(1),
+                    bids: vec![(100, 1.0)],
+                    asks: vec![(101, size)],
+                    bid_size_seconds: vec![0.0],
+                    ask_size_seconds: vec![moment],
+                    ..Default::default()
+                });
+                let (uploads, _) =
+                    draw(&ctx, &mut heatmap, &extreme, 1.0, &OrderBookView::default());
+                let egui::ImageData::Color(pixels) = &uploads[0].image;
+                assert_eq!(pixels.pixels[101].a(), alpha);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_fractional_liquidity_stays_below_the_duration_cutoff() {
+        let ctx = egui::Context::default();
+        let mut history = DepthHistory::new(Default::default()).unwrap();
+        history.push(DepthColumn {
+            time: "2026-01-05T10:00:00Z".parse().unwrap(),
+            span: TimeDelta::seconds(1),
+            bids: (50..150).rev().map(|row| (row, 0.1)).collect(),
+            bid_size_seconds: vec![36_000.0; 100],
+            ..Default::default()
+        });
+        let mut heatmap = LiquidityHeatmap {
+            config: LiquidityHeatmapConfig {
+                persistence_seconds: Some(3600.0),
+                full_intensity_size: Some(0.1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (uploads, _) = draw(&ctx, &mut heatmap, &history, 1.0, &OrderBookView::default());
+        let egui::ImageData::Color(pixels) = &uploads[0].image;
+        assert_eq!(pixels.pixels[50..150], [Color32::TRANSPARENT; 100]);
+    }
+
+    #[test]
     fn history_and_appearance_upload_only_changed_texels() {
         let ctx = egui::Context::default();
         let mut history = DepthHistory::new(Default::default()).unwrap();
@@ -599,6 +784,7 @@ mod tests {
             brightness: f32::NAN,
             lower_cutoff: f64::INFINITY,
             full_intensity_size: Some(f64::NAN),
+            ..defaults
         };
         let half = |c: Color32| c.gamma_multiply(0.5);
         let clear = Color32::TRANSPARENT;
@@ -1061,6 +1247,7 @@ mod tests {
             asks: vec![(199, 30.0)],
             largest_bid_orders,
             largest_ask_orders,
+            ..Default::default()
         };
         // The first column knows its orders and the second is aggregate depth.
         history.push(column(0, vec![50.0, 5.0], vec![30.0]));

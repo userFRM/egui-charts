@@ -145,6 +145,8 @@ pub(crate) struct Updates {
     /// Columns sampled for the depth history, oldest first, as many as its newest resolution
     /// holds: the oldest make room for new ones.
     pub(crate) depth_columns: VecDeque<DepthColumn>,
+    /// Latest open interval, or an explicit clear on a cadence boundary or book loss.
+    pub(crate) depth_preview: Option<Option<DepthColumn>>,
     /// A seek rebuilds every resolution before the next drain, instead of dropping old columns.
     pub(crate) replay_depth: Option<DepthHistory>,
     /// Latest top-of-book quote pushed in this frame.
@@ -181,6 +183,7 @@ impl Updates {
             orders: None,
             orders_changed: false,
             depth_columns: VecDeque::new(),
+            depth_preview: None,
             replay_depth: None,
             quote: None,
             time: None,
@@ -233,6 +236,7 @@ impl Inbox {
             live.sampler = config.map(Sampler::new);
             live.rebuild_clean = false;
             live.updates.depth_columns.clear();
+            live.updates.depth_preview = Some(None);
             live.updates.replay_depth = None;
             state.changed();
         }

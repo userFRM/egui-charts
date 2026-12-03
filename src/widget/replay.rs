@@ -1745,6 +1745,7 @@ mod tests {
             brightness: 0.5,
             lower_cutoff: 2.0,
             full_intensity_size: Some(10.0),
+            ..Default::default()
         };
         chart.set_liquidity_heatmap_config(heatmap_config);
         chart.set_liquidity_heatmap(true);

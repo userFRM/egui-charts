@@ -124,11 +124,15 @@ impl Live {
             (book.bids.len() + book.asks.len()) * size_of::<OrderBookLevel>()
         });
         let columns = (updates.depth_columns.iter())
+            .chain(updates.depth_preview.iter().flatten())
             .chain(updates.replay_depth.iter().flat_map(DepthHistory::columns))
             .map(|column| {
                 size_of::<DepthColumn>()
                     + (column.bids.len() + column.asks.len()) * size_of::<(i64, f64)>()
-                    + (column.largest_bid_orders.len() + column.largest_ask_orders.len())
+                    + (column.largest_bid_orders.len()
+                        + column.largest_ask_orders.len()
+                        + column.bid_size_seconds.len()
+                        + column.ask_size_seconds.len())
                         * size_of::<f64>()
             });
         [
@@ -138,6 +142,7 @@ impl Live {
             updates.repeats.len() * size_of::<u64>(),
             self.taken.order.len() * 2 * size_of::<u64>(),
             self.book.clone_bytes(),
+            self.sampler.as_ref().map_or(0, super::Sampler::clone_bytes),
             queues
                 .into_iter()
                 .flatten()

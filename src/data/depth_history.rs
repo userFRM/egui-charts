@@ -5,7 +5,7 @@
 use super::FeedError;
 use super::depth::Book;
 use chrono::{DateTime, TimeDelta, Utc};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 /// Resolutions a history keeps: the newest columns, then columns merged from two of them, from
@@ -14,9 +14,9 @@ const TIERS: usize = 8;
 
 /// How a [`DepthHistory`] samples the order book.
 ///
-/// A column holds at most `rows` rows per side of 16 bytes each, 24 when it samples individual
-/// orders, and the history at most `columns * 8` columns: about 16 MB with the defaults, or
-/// 24 MB sampling individual orders (see [`max_memory`](Self::max_memory)), which span at least
+/// A column holds at most `rows` rows per side of 24 bytes each, 32 when it samples individual
+/// orders, and the history at most `columns * 8` columns: about 24 MB with the defaults, or
+/// 32 MB sampling individual orders (see [`max_memory`](Self::max_memory)), which span at least
 /// 42 hours (see [`span`](Self::span)).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -110,7 +110,7 @@ impl DepthHistoryConfig {
     }
 
     /// Estimated maximum heap bytes for full tiers and `rows` rows per side, including largest
-    /// orders when [`orders`](Self::orders) is set. Excludes allocator overhead; about 16 MB by
+    /// orders when [`orders`](Self::orders) is set. Excludes allocator overhead; about 24 MB by
     /// default. Saturates at [`usize::MAX`] for large configurations.
     pub fn max_memory(&self) -> usize {
         let largest = if self.orders.is_some() {
@@ -120,7 +120,7 @@ impl DepthHistoryConfig {
         };
         let rows = self
             .rows
-            .saturating_mul(size_of::<(i64, f64)>() + largest)
+            .saturating_mul(size_of::<(i64, f64)>() + size_of::<f64>() + largest)
             .saturating_mul(2);
         // The column, its shared counts and the pointer a tier holds.
         let column =
@@ -174,6 +174,15 @@ pub struct DepthColumn {
     /// The largest accepted order in each row of [`asks`](Self::asks), as in
     /// [`largest_bid_orders`](Self::largest_bid_orders).
     pub largest_ask_orders: Vec<f64>,
+    /// Sum of resting size times its observed age in seconds, one per bid row. Empty when the
+    /// source did not record ages. New size starts at zero; reductions keep the surviving size's
+    /// average age. Aggregate depth cannot identify which individual orders survived. A snapshot
+    /// starts observation at zero unless an order-level source supplies placement times, and a
+    /// sequence gap resets observation. Compaction averages these moments
+    /// over time, like resting size, so changing the view never restarts observation.
+    pub bid_size_seconds: Vec<f64>,
+    /// Ask-row size times observed age, as in [`bid_size_seconds`](Self::bid_size_seconds).
+    pub ask_size_seconds: Vec<f64>,
 }
 
 /// Columns of the order book of one chart, oldest first. Turn it on with
@@ -264,13 +273,15 @@ impl DepthHistory {
     /// and do not count.
     pub fn merge_page(&mut self, mut page: Vec<DepthColumn>) -> Result<usize, FeedError> {
         let cadence = self.config.cadence;
-        let valid_side = |side: &[(i64, f64)], largest: &[f64], bid: bool| {
+        let valid_side = |side: &[(i64, f64)], largest: &[f64], ages: &[f64], bid: bool| {
             side.len() <= self.config.rows
                 && (largest.is_empty() || largest.len() == side.len())
+                && (ages.is_empty() || ages.len() == side.len())
                 && side
                     .iter()
                     .map(|(_, size)| size)
                     .chain(largest)
+                    .chain(ages)
                     .all(|size| size.is_finite() && *size >= 0.0)
                 && side.windows(2).all(|w| {
                     if bid {
@@ -288,8 +299,8 @@ impl DepthHistory {
                     .zip(cadence.num_nanoseconds())
                     .is_none_or(|(span, cadence)| span % cadence != 0)
                 || c.time.checked_add_signed(c.span).is_none()
-                || !valid_side(&c.bids, &c.largest_bid_orders, true)
-                || !valid_side(&c.asks, &c.largest_ask_orders, false)
+                || !valid_side(&c.bids, &c.largest_bid_orders, &c.bid_size_seconds, true)
+                || !valid_side(&c.asks, &c.largest_ask_orders, &c.ask_size_seconds, false)
         }) {
             return Err(FeedError::InvalidData(
                 "invalid historical depth columns".into(),
@@ -496,17 +507,44 @@ impl DepthHistory {
     }
 }
 
+#[derive(Clone)]
+struct ObservedOrder {
+    side: usize,
+    row: i64,
+    size: f64,
+    moment: f64,
+    at: DateTime<Utc>,
+}
+
 /// Samples a book into columns on the grid of a [`DepthHistoryConfig`].
 #[derive(Clone)]
 pub(crate) struct Sampler {
     pub(crate) config: DepthHistoryConfig,
     /// Start of the period of the last update, whose sample is not taken yet.
     open: Option<DateTime<Utc>>,
+    observed: Option<DateTime<Utc>>,
+    /// Current row size and size-weighted age at `observed`, bounded by the sampled rows.
+    resting: [BTreeMap<i64, (f64, f64)>; 2],
+    orders: BTreeMap<u64, ObservedOrder>,
 }
 
 impl Sampler {
     pub(crate) fn new(config: DepthHistoryConfig) -> Self {
-        Self { config, open: None }
+        Self {
+            config,
+            open: None,
+            observed: None,
+            resting: Default::default(),
+            orders: BTreeMap::new(),
+        }
+    }
+
+    /// Conservative payload estimate for replay checkpoints, including tree node overhead.
+    pub(crate) fn clone_bytes(&self) -> usize {
+        self.resting
+            .iter()
+            .map(|side| side.len().saturating_mul(64))
+            .fold(self.orders.len().saturating_mul(128), usize::saturating_add)
     }
 
     /// Whether an update stamped `ts` opens a period after the open one, so that `sample` reads
@@ -521,6 +559,9 @@ impl Sampler {
     /// the next sample.
     pub(crate) fn lose(&mut self) {
         self.open = None;
+        self.observed = None;
+        self.resting = Default::default();
+        self.orders.clear();
     }
 
     /// Called before `book` applies an update stamped `ts`. When the update opens a later period,
@@ -541,19 +582,158 @@ impl Sampler {
         if period <= open {
             return None;
         }
+        self.column(open, period - open, period, book, largest)
+    }
+
+    /// Observes the validated book after each update, without walking any history. A size
+    /// increase adds fresh volume; a decrease removes a proportional share of the age moment.
+    pub(crate) fn observe(&mut self, ts: DateTime<Utc>, book: &Book) {
+        // Sequence order owns the book; a late exchange timestamp cannot rewind its age clock.
+        let ts = ts.max(self.observed.unwrap_or(ts));
+        let Some(sides) = book.rows(self.config.ticks_per_row, self.config.rows, |a, b| {
+            (a + b).min(f64::MAX)
+        }) else {
+            self.lose();
+            return;
+        };
+        let elapsed = self
+            .observed
+            .map_or(0.0, |last| (ts - last).as_seconds_f64());
+        for (held, rows) in self.resting.iter_mut().zip(sides) {
+            let mut next = BTreeMap::new();
+            for (row, size) in rows {
+                let moment = held.get(&row).map_or(0.0, |&(old_size, old_moment)| {
+                    let aged = (old_moment + old_size * elapsed).min(f64::MAX);
+                    if size < old_size {
+                        aged * (size / old_size)
+                    } else {
+                        aged
+                    }
+                });
+                next.insert(row, (size, moment));
+            }
+            *held = next;
+        }
+        self.observed = Some(ts);
+    }
+
+    /// Track the surviving orders separately: cancelling an old order does not age a young one.
+    /// Placement times seed snapshots; fresh size and price-row changes start at zero.
+    pub(crate) fn observe_orders(
+        &mut self,
+        ts: DateTime<Utc>,
+        tick: Option<f64>,
+        queue: &crate::data::OrderQueue,
+    ) {
+        let Some(observed) = self.observed else {
+            return;
+        };
+        let ts = ts.max(observed);
+        let Some(tick) = tick.filter(|tick| tick.is_finite() && *tick > 0.0) else {
+            return;
+        };
+        let Some(filter) = &self.config.orders else {
+            return;
+        };
+        let mut previous = std::mem::take(&mut self.orders);
+        let mut moments = [BTreeMap::<i64, f64>::new(), BTreeMap::new()];
+        for order in queue.orders().filter(|order| filter.accepts(order, ts)) {
+            let side = usize::from(order.side == crate::model::OrderSide::Sell);
+            let row = ((order.price / tick).round() as i64)
+                .div_euclid(i64::from(self.config.ticks_per_row));
+            if !self.resting[side].contains_key(&row) {
+                continue;
+            }
+            let moment = match previous.remove(&order.id) {
+                Some(old) if (old.side, old.row) == (side, row) => {
+                    let aged = (old.moment + old.size * (ts - old.at).as_seconds_f64().max(0.0))
+                        .min(f64::MAX);
+                    if order.size < old.size {
+                        aged * (order.size / old.size)
+                    } else {
+                        aged
+                    }
+                }
+                Some(_) => 0.0,
+                None => order.placed.map_or(0.0, |placed| {
+                    (order.size * (ts - placed).as_seconds_f64().max(0.0)).min(f64::MAX)
+                }),
+            };
+            let sum = moments[side].entry(row).or_default();
+            *sum = (*sum + moment).min(f64::MAX);
+            self.orders.insert(
+                order.id,
+                ObservedOrder {
+                    side,
+                    row,
+                    size: order.size,
+                    moment,
+                    at: ts,
+                },
+            );
+        }
+        for (held, moments) in self.resting.iter_mut().zip(moments) {
+            for (row, value) in held {
+                value.1 = moments.get(row).copied().unwrap_or(0.0);
+            }
+        }
+    }
+
+    /// The open cadence interval, replaced by the next update and never put in archived tiers.
+    pub(crate) fn preview(
+        &self,
+        ts: DateTime<Utc>,
+        book: &Book,
+        largest: Option<&Book>,
+    ) -> Option<DepthColumn> {
+        let open = self.open?;
+        let ts = ts.max(self.observed.unwrap_or(ts));
+        if start(ts, self.config.cadence)? != open {
+            return None;
+        }
+        self.column(open, self.config.cadence, ts, book, largest)
+    }
+
+    fn column(
+        &self,
+        time: DateTime<Utc>,
+        span: TimeDelta,
+        at: DateTime<Utc>,
+        book: &Book,
+        largest: Option<&Book>,
+    ) -> Option<DepthColumn> {
         let (ticks, rows) = (self.config.ticks_per_row, self.config.rows);
         let [bids, asks] = book.rows(ticks, rows, |a, b| (a + b).min(f64::MAX))?;
         let [largest_bid_orders, largest_ask_orders]: [Vec<f64>; 2] = largest
             .and_then(|book| book.rows(ticks, rows, f64::max))
             .map(|sides| sides.map(|side| side.into_iter().map(|(_, size)| size).collect()))
             .unwrap_or_default();
+        let elapsed = self
+            .observed
+            .map_or(0.0, |last| (at - last).as_seconds_f64().max(0.0));
+        let moments = |side: usize, rows: &[(i64, f64)]| {
+            if self.observed.is_none() {
+                return Vec::new();
+            }
+            rows.iter()
+                .map(|(row, _)| {
+                    self.resting[side].get(row).map_or(0.0, |&(size, moment)| {
+                        (moment + size * elapsed).min(f64::MAX)
+                    })
+                })
+                .collect()
+        };
+        let bid_size_seconds = moments(0, &bids);
+        let ask_size_seconds = moments(1, &asks);
         Some(DepthColumn {
-            time: open,
-            span: period - open,
+            time,
+            span,
             bids,
             asks,
             largest_bid_orders,
             largest_ask_orders,
+            bid_size_seconds,
+            ask_size_seconds,
         })
     }
 }
@@ -611,6 +791,38 @@ fn merge(older: &DepthColumn, newer: &DepthColumn, rows: usize) -> DepthColumn {
         rows,
         |row| row,
     );
+    let moments = |rows: &[(i64, f64)],
+                   old: &[(i64, f64)],
+                   new: &[(i64, f64)],
+                   old_age: &[f64],
+                   new_age: &[f64]| {
+        if (!old.is_empty() && old_age.is_empty()) || (!new.is_empty() && new_age.is_empty()) {
+            return Vec::new();
+        }
+        let mut values = BTreeMap::<i64, f64>::new();
+        for (levels, ages, weight) in [(old, old_age, a), (new, new_age, b)] {
+            for ((row, _), age) in levels.iter().zip(ages) {
+                *values.entry(*row).or_default() += age * weight;
+            }
+        }
+        rows.iter()
+            .map(|(row, _)| values.get(row).copied().unwrap_or(0.0))
+            .collect()
+    };
+    let bid_size_seconds = moments(
+        &bids,
+        &older.bids,
+        &newer.bids,
+        &older.bid_size_seconds,
+        &newer.bid_size_seconds,
+    );
+    let ask_size_seconds = moments(
+        &asks,
+        &older.asks,
+        &newer.asks,
+        &older.ask_size_seconds,
+        &newer.ask_size_seconds,
+    );
     DepthColumn {
         time: older.time,
         span,
@@ -618,6 +830,8 @@ fn merge(older: &DepthColumn, newer: &DepthColumn, rows: usize) -> DepthColumn {
         asks,
         largest_bid_orders,
         largest_ask_orders,
+        bid_size_seconds,
+        ask_size_seconds,
     }
 }
 
@@ -735,14 +949,14 @@ mod tests {
             default
         );
         for (orders, rows) in [
-            (None, 15_360_000),
-            (Some(crate::data::OrderFilter::default()), 23_040_000),
+            (None, 23_040_000),
+            (Some(crate::data::OrderFilter::default()), 30_720_000),
         ] {
             let config = DepthHistoryConfig {
                 orders,
                 ..default.clone()
             };
-            assert!((rows..rows + 4_800 * 200).contains(&config.max_memory()));
+            assert!((rows..rows + 4_800 * 256).contains(&config.max_memory()));
         }
         let huge = DepthHistoryConfig {
             cadence: TimeDelta::MAX,
@@ -808,6 +1022,20 @@ mod tests {
                 ..Default::default()
             }
         );
+
+        let aged_older = DepthColumn {
+            bid_size_seconds: vec![40.0, 20.0],
+            ask_size_seconds: vec![60.0],
+            ..older.clone()
+        };
+        let aged_newer = DepthColumn {
+            bid_size_seconds: vec![160.0, 120.0],
+            ask_size_seconds: vec![40.0, 80.0],
+            ..newer.clone()
+        };
+        let aged = merge(&aged_older, &aged_newer, 2);
+        assert_eq!(aged.bid_size_seconds, [10.0, 120.0]);
+        assert_eq!(aged.ask_size_seconds, [45.0, 60.0]);
 
         // The largest order of a merged row is the larger of the two, 0 for a row of a column that
         // knows no order, and none when neither column knows any (above).
@@ -888,12 +1116,21 @@ mod tests {
             };
             assert!(history.merge_page(vec![edge]).is_err());
             // A side's largest orders are one per row, finite and not negative.
-            for largest in [vec![1.0, 1.0], vec![f64::NAN], vec![-1.0]] {
-                let invalid = DepthColumn {
-                    largest_bid_orders: largest,
-                    ..column(1, 1, 1.0)
-                };
-                assert!(history.merge_page(vec![invalid]).is_err());
+            for invalid_values in [
+                vec![1.0, 1.0],
+                vec![f64::NAN],
+                vec![-1.0],
+                vec![f64::INFINITY],
+            ] {
+                for field in 0..3 {
+                    let mut invalid = column(1, 1, 1.0);
+                    match field {
+                        0 => invalid.largest_bid_orders = invalid_values.clone(),
+                        1 => invalid.bid_size_seconds = invalid_values.clone(),
+                        _ => invalid.ask_size_seconds = invalid_values.clone(),
+                    }
+                    assert!(history.merge_page(vec![invalid]).is_err());
+                }
             }
             assert_eq!(history.columns().cloned().collect::<Vec<_>>(), before);
         }

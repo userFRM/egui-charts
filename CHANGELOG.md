@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Liquidity heatmaps can use `persistence_seconds` to hide rows at or below their column's mean size and shade larger rows by retained size and observed age. Open heatmap intervals refresh on every depth update. Historical depth pages can supply `DepthColumn::bid_size_seconds` and `ask_size_seconds`; missing ages stay transparent in this mode.
+- `VolumeBubblesConfig::outlined()` offers flat translucent discs with side-coloured outlines and volume labels. `BubbleGrouping::Burst` retains one volume-weighted bubble per same-side burst as trades arrive. Existing bubble and heatmap defaults remain unchanged.
+
 - When the host provides a symbol search service, the terminal’s study settings use it to pick a Symbol input. Other terminal hosts can still enter a symbol directly. ([#4619](https://github.com/userFRM/egui-charts/issues/4619))
 
 - The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. Applying an edit keeps the study in its pane and restores its earlier calculation on Undo. With host storage, applied scripts reopen with saved layouts. Hosts can replace a study's calculation with `Chart::try_replace_indicator`, register personal studies with `IndicatorDialog::register_personal_study`, or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))
@@ -24,6 +27,10 @@ All notable changes to this project are documented in this file. The format is b
 
 - Chart data tables can have independent window IDs and display a fixed symbol without intercepting typed input. ([#4156](https://github.com/userFRM/egui-charts/issues/4156))
 
+### Migration
+
+- Full `VolumeBubblesConfig` struct literals need `border_by_side` and `label_min_diameter`, or `..Default::default()`. Serialized settings missing those fields retain the earlier appearance. No overlay defaults or study-template inputs changed. Live depth history retains an additional eight bytes per sampled row for age, including in size-only mode.
+
 ### Changed
 
 - With viewport-sized footprint history enabled, panning into missing rows starts the same bounded request on the pan frame instead of waiting for the next feed pump. ([#4238](https://github.com/userFRM/egui-charts/issues/4238))
@@ -31,6 +38,8 @@ All notable changes to this project are documented in this file. The format is b
 - **Breaking:** Migrate matches from `NotificationsAction::OpenStory(id)` to `NotificationsAction::OpenStory { id, time }`. Resolve the story by its stable ID and publication time.
 
 ### Fixed
+
+- Volume bubbles with an explicit minimum size no longer let offscreen trades compress the size scale when zooming or panning.
 
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
 

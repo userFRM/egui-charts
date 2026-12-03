@@ -99,6 +99,7 @@ pub(crate) struct FeedLink {
     order_queue: Option<crate::data::OrderQueue>,
     /// The order book over time, when the host turned it on.
     pub(super) depth_history: Option<DepthHistory>,
+    depth_preview: Option<Arc<crate::data::DepthColumn>>,
     /// The chart's retention, also applied when a history starts later.
     pub(super) depth_retention: Option<chrono::TimeDelta>,
     depth_complete: bool,
@@ -268,6 +269,7 @@ impl FeedLink {
             order_book: self.order_book.clone(),
             order_queue: self.order_queue.clone(),
             depth_history: self.depth_history.clone(),
+            depth_preview: self.depth_preview.clone(),
             depth_retention: self.depth_retention,
             depth_complete: self.depth_complete,
             footprints_complete: true,
@@ -667,6 +669,7 @@ impl Chart {
             order_book: None,
             order_queue: None,
             depth_history: None,
+            depth_preview: None,
             depth_retention: None,
             depth_complete: false,
             footprints_complete: false,
@@ -1229,6 +1232,7 @@ impl Chart {
                 link.inbox.sample_depth(id, config);
             }
             link.depth_history = history;
+            link.depth_preview = None;
             link.depth_complete = false;
             link.depth_cursor = None;
             link.pending
@@ -1271,6 +1275,7 @@ impl Chart {
             return;
         };
         history.clear();
+        link.depth_preview = None;
         link.heatmap = link.heatmap.take().map(|_| Default::default());
         link.depth_complete = false;
         link.depth_cursor = None;
@@ -1343,6 +1348,7 @@ impl Chart {
         let mut unavailable = Vec::new();
         if let (Some(heatmap), Some(history)) = (&link.heatmap, &link.depth_history) {
             let mut heatmap = heatmap.borrow_mut();
+            heatmap.preview = link.depth_preview.clone();
             heatmap.config = link.heatmap_config;
             heatmap.background = Some(self.config.background_color);
             heatmap.render(

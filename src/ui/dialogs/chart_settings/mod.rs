@@ -2844,9 +2844,9 @@ mod tests {
         harness.run();
         // An unchanged choice keeps the host's 1,000 columns, rather than restoring 600.
         harness.get_by_label(if usize::BITS == 64 {
-            "Up to 26.8 MB"
+            "Up to 40.0 MB"
         } else {
-            "Up to 26.3 MB"
+            "Up to 39.3 MB"
         });
         harness
             .get_by_role_and_label(Role::ComboBox, "History retention")
@@ -2854,7 +2854,7 @@ mod tests {
         harness.run();
         harness.get_by_label("1 hour").click();
         harness.run();
-        harness.get_by_label("Up to 0.4 MB");
+        harness.get_by_label("Up to 0.6 MB");
         harness
             .get_by_role_and_label(Role::Button, "Release memory")
             .click();

@@ -31,6 +31,71 @@ impl SettingsDialog {
                 theme.ui.text,
             );
             ui.add_enabled_ui(self.settings.order_flow.show_heatmap, |ui| {
+                self.draw_setting_row_with_controls(ui, "Intensity", theme, |ui, dialog| {
+                    let duration = &mut dialog.settings.order_flow.heatmap.persistence_seconds;
+                    let selected = if duration.is_some() {
+                        "Size and age"
+                    } else {
+                        "Resting size"
+                    };
+                    styled_dropdown(
+                        ui,
+                        "heatmap_intensity",
+                        180.0,
+                        theme.ui.text,
+                        selected,
+                        |ui| {
+                            if ui
+                                .selectable_label(
+                                    duration.is_none(),
+                                    l10n::text(ui.ctx(), "Resting size"),
+                                )
+                                .clicked()
+                            {
+                                *duration = None;
+                            }
+                            if ui
+                                .selectable_label(
+                                    duration.is_some(),
+                                    l10n::text(ui.ctx(), "Size and age"),
+                                )
+                                .clicked()
+                            {
+                                duration.get_or_insert(21_600.0);
+                            }
+                        },
+                    );
+                });
+                if self
+                    .settings
+                    .order_flow
+                    .heatmap
+                    .persistence_seconds
+                    .is_some()
+                {
+                    self.draw_setting_row_with_controls(
+                        ui,
+                        "Age weight (hours)",
+                        theme,
+                        |ui, dialog| {
+                            if let Some(seconds) =
+                                &mut dialog.settings.order_flow.heatmap.persistence_seconds
+                            {
+                                let mut hours = *seconds / 3600.0;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut hours)
+                                            .speed(0.1)
+                                            .range(0.01..=8760.0),
+                                    )
+                                    .changed()
+                                {
+                                    *seconds = hours * 3600.0;
+                                }
+                            }
+                        },
+                    );
+                }
                 self.draw_setting_row_with_controls(ui, "Brightness", theme, |ui, dialog| {
                     ui.add(
                         egui::DragValue::new(&mut dialog.settings.order_flow.heatmap.brightness)
@@ -175,6 +240,50 @@ impl SettingsDialog {
                 theme.ui.text,
             );
             ui.add_enabled_ui(self.settings.order_flow.show_volume_bubbles, |ui| {
+                if ui.button(l10n::text(ui.ctx(), "Outlined bursts")).clicked() {
+                    let filter = self.settings.order_flow.volume_bubbles.min_size_filter;
+                    self.settings.order_flow.volume_bubbles =
+                        crate::chart::overlays::VolumeBubblesConfig::outlined();
+                    self.settings.order_flow.volume_bubbles.min_size_filter = filter;
+                }
+                styled_checkbox(
+                    ui,
+                    &mut self.settings.order_flow.volume_bubbles.shaded,
+                    "Sphere shading",
+                    theme.ui.text,
+                );
+                styled_checkbox(
+                    ui,
+                    &mut self.settings.order_flow.volume_bubbles.show_border,
+                    "Outlines",
+                    theme.ui.text,
+                );
+                styled_checkbox(
+                    ui,
+                    &mut self.settings.order_flow.volume_bubbles.border_by_side,
+                    "Side-coloured outlines",
+                    theme.ui.text,
+                );
+                self.draw_setting_row_with_controls(ui, "Volume labels", theme, |ui, dialog| {
+                    let minimum = &mut dialog.settings.order_flow.volume_bubbles.label_min_diameter;
+                    let mut enabled = minimum.is_some();
+                    if checkbox(
+                        ui,
+                        &mut enabled,
+                        RichText::new(l10n::text(ui.ctx(), "Show")).color(theme.ui.text),
+                    )
+                    .changed()
+                    {
+                        *minimum = enabled.then_some(24.0);
+                    }
+                    if let Some(minimum) = minimum {
+                        ui.add(
+                            egui::DragValue::new(minimum)
+                                .range(12.0..=200.0)
+                                .suffix(" pt"),
+                        );
+                    }
+                });
                 self.draw_setting_row_with_controls(ui, "Colour mode", theme, |ui, dialog| {
                     let mode = &mut dialog.settings.order_flow.volume_bubbles.color_by;
                     let choices = [
@@ -201,6 +310,7 @@ impl SettingsDialog {
                         BubbleGrouping::PriceStep(_) => 3,
                         BubbleGrouping::Executions(_) => 4,
                         BubbleGrouping::AggressiveOrder => 5,
+                        BubbleGrouping::Burst(_) => 6,
                     };
                     let choices = [
                         (BubbleGrouping::Automatic, "Automatic"),
@@ -212,6 +322,7 @@ impl SettingsDialog {
                         (BubbleGrouping::PriceStep(1.0), "Price step"),
                         (BubbleGrouping::Executions(10), "Executions"),
                         (BubbleGrouping::AggressiveOrder, "Aggressive order"),
+                        (BubbleGrouping::Burst(TimeDelta::milliseconds(150)), "Burst"),
                     ];
                     styled_dropdown(
                         ui,
@@ -233,7 +344,7 @@ impl SettingsDialog {
                     );
                 });
                 match self.settings.order_flow.volume_bubbles.grouping {
-                    BubbleGrouping::TimeWindow(_) => {
+                    BubbleGrouping::TimeWindow(_) | BubbleGrouping::Burst(_) => {
                         self.draw_setting_row_with_controls(
                             ui,
                             "Window (ms)",
@@ -241,7 +352,9 @@ impl SettingsDialog {
                             |ui, dialog| {
                                 let grouping =
                                     &mut dialog.settings.order_flow.volume_bubbles.grouping;
-                                if let BubbleGrouping::TimeWindow(window) = grouping {
+                                if let BubbleGrouping::TimeWindow(window)
+                                | BubbleGrouping::Burst(window) = grouping
+                                {
                                     let mut millis = window.num_milliseconds();
                                     if ui
                                         .add(
@@ -314,18 +427,25 @@ impl SettingsDialog {
                 });
                 self.draw_setting_row_with_controls(ui, "Minimum size", theme, |ui, dialog| {
                     let filter = &mut dialog.settings.order_flow.volume_bubbles.min_size_filter;
-                    let mut size = filter.unwrap_or(0.0);
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut size)
+                    let mut automatic = filter.is_none();
+                    if checkbox(
+                        ui,
+                        &mut automatic,
+                        RichText::new(l10n::text(ui.ctx(), "Automatic minimum"))
+                            .color(theme.ui.text),
+                    )
+                    .changed()
+                    {
+                        *filter = if automatic { None } else { Some(0.0) };
+                    }
+                    if let Some(size) = filter {
+                        ui.add(
+                            egui::DragValue::new(size)
                                 .speed(0.1)
                                 .custom_formatter(|value, _| value.to_string())
                                 .clamp_existing_to_range(false)
                                 .range(0.0..=f64::MAX),
-                        )
-                        .changed()
-                    {
-                        *filter = (size > 0.0).then_some(size);
+                        );
                     }
                 });
             });

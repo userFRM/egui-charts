@@ -332,6 +332,7 @@ impl Chart {
                 }
                 link.order_book = None;
                 link.order_queue = None;
+                link.depth_preview = None;
                 link.depth_history.iter_mut().for_each(DepthHistory::clear);
                 link.rebuild_bubbles(&[]);
             }
@@ -488,6 +489,9 @@ impl Chart {
                     .depth_columns
                     .into_iter()
                     .for_each(|c| history.push(c));
+            }
+            if let Some(preview) = updates.depth_preview {
+                link.depth_preview = preview.map(Arc::new);
             }
             resnapshot |= updates.resnapshot;
         }
@@ -674,6 +678,7 @@ impl Chart {
         link.pushed_from = None;
         link.order_book = None;
         link.order_queue = None;
+        link.depth_preview = None;
         if !resume {
             link.depth_history.iter_mut().for_each(DepthHistory::clear);
         }

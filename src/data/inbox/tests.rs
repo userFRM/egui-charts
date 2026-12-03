@@ -811,6 +811,12 @@ fn depth_columns_sample_the_book_at_the_end_of_each_period() {
         span: TimeDelta::seconds(span),
         bids: bids.to_vec(),
         asks: asks.to_vec(),
+        bid_size_seconds: if second == 0 {
+            vec![6.0, 12.0]
+        } else {
+            vec![12.0, 16.0]
+        },
+        ask_size_seconds: if second == 0 { vec![9.0] } else { vec![] },
         ..Default::default()
     };
     assert_eq!(
@@ -827,6 +833,118 @@ fn depth_columns_sample_the_book_at_the_end_of_each_period() {
         updates.depth_columns.is_empty(),
         "new settings discard pending old rows"
     );
+}
+
+/// Size-duration accounting runs on depth updates within one cadence, including size being
+/// removed and re-added, rather than inferring persistence from the completed columns.
+#[test]
+fn depth_updates_keep_age_moments_and_refresh_the_open_interval() {
+    let inbox = Arc::new(Inbox::default());
+    let sink = inbox.subscribe("A".into(), Timeframe::Min1.into(), 10, Some(1.0));
+    inbox.sample_depth(sink.id, Some(DepthHistoryConfig::default()));
+    let time = at(0, 0);
+    sink.set_server_time(time);
+    let book = |millis, size| OrderBook {
+        ts: time + TimeDelta::milliseconds(millis),
+        symbol: "A".into(),
+        bids: vec![OrderBookLevel {
+            price: 100.0,
+            size,
+            order_cnt: None,
+        }],
+        asks: vec![],
+    };
+    sink.push_depth_snapshot(1, book(0, 10.0));
+    sink.push_depth_delta(2, &book(200, 20.0));
+    sink.push_depth_delta(3, &book(400, 5.0));
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    assert!(updates.depth_columns.is_empty());
+    let preview = updates.depth_preview.unwrap().unwrap();
+    assert_eq!(preview.bids, [(100, 5.0)]);
+    assert_eq!(preview.bid_size_seconds, [1.5]);
+    sink.push_depth_delta(4, &book(600, 0.0));
+    sink.push_depth_delta(5, &book(800, 10.0));
+    // The next sequence can carry an older exchange timestamp: the added size is fresh now.
+    sink.push_depth_delta(6, &book(700, 20.0));
+    sink.advance_time(time + TimeDelta::seconds(1));
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    assert_eq!(updates.depth_columns[0].bid_size_seconds, [4.0]);
+    assert_eq!(updates.depth_preview, Some(None));
+    sink.push_depth_delta(8, &book(1200, 10.0));
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    assert_eq!(updates.depth_preview, Some(None));
+    sink.push_depth_snapshot(8, book(2000, 10.0));
+    sink.advance_time(time + TimeDelta::seconds(3));
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    assert_eq!(updates.depth_columns[0].bid_size_seconds, [10.0]);
+}
+
+#[test]
+fn order_depth_uses_the_surviving_orders_placement_times() {
+    let inbox = Arc::new(Inbox::default());
+    let sink = inbox.subscribe("A".into(), Timeframe::Min1.into(), 10, Some(1.0));
+    let config = DepthHistoryConfig {
+        orders: Some(crate::data::OrderFilter::default()),
+        ..Default::default()
+    };
+    inbox.sample_depth(sink.id, Some(config));
+    let time = at(0, 0);
+    sink.set_server_time(time);
+    sink.push_order_snapshot(
+        1,
+        time,
+        vec![
+            RestingOrder::new(1, crate::model::OrderSide::Buy, 100.0, 10.0)
+                .with_placed(time - TimeDelta::hours(1)),
+            RestingOrder::new(2, crate::model::OrderSide::Buy, 100.0, 10.0).with_placed(time),
+        ],
+    );
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    assert_eq!(
+        updates.depth_preview.unwrap().unwrap().bid_size_seconds,
+        [36_000.0]
+    );
+    sink.push_order_event(
+        2,
+        time + TimeDelta::milliseconds(200),
+        OrderEvent::Cancel { id: 1 },
+    );
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    let preview = updates.depth_preview.unwrap().unwrap();
+    assert_eq!(preview.bids, [(100, 10.0)]);
+    assert_eq!(preview.bid_size_seconds, [2.0]);
+    sink.push_order_event(
+        3,
+        time + TimeDelta::milliseconds(400),
+        OrderEvent::Modify {
+            id: 2,
+            price: None,
+            size: Some(20.0),
+            keep_priority: true,
+        },
+    );
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    assert_eq!(
+        updates.depth_preview.unwrap().unwrap().bid_size_seconds,
+        [4.0]
+    );
+    sink.push_order_event(
+        4,
+        time + TimeDelta::milliseconds(600),
+        OrderEvent::Modify {
+            id: 2,
+            price: Some(101.0),
+            size: None,
+            keep_priority: false,
+        },
+    );
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    let moved = updates.depth_preview.unwrap().unwrap();
+    assert_eq!(moved.bids, [(101, 20.0)]);
+    assert_eq!(moved.bid_size_seconds, [0.0]);
+    sink.advance_time(time + TimeDelta::seconds(1));
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    assert_eq!(updates.depth_columns[0].bid_size_seconds, [8.0]);
 }
 
 /// A short retention saves tier memory without shrinking the queue of an undrawn chart.
@@ -948,12 +1066,60 @@ fn depth_columns_leave_a_gap_while_the_book_waits_for_a_snapshot() {
             asks: vec![(101, 7.0)],
             largest_bid_orders: if largest { vec![bid] } else { vec![] },
             largest_ask_orders: if largest { vec![7.0] } else { vec![] },
+            bid_size_seconds: vec![if second == 0 {
+                2.5
+            } else if second == 3 {
+                3.6
+            } else {
+                9.6
+            }],
+            ask_size_seconds: vec![if second == 0 {
+                3.5
+            } else if second == 3 {
+                4.2
+            } else {
+                11.2
+            }],
         };
-        assert_eq!(
-            Vec::from(updates.depth_columns),
-            [column(0, 5.0), column(3, 6.0), column(4, 6.0)],
-            "{name}"
-        );
+        assert_eq!(updates.depth_columns.len(), 3, "{name}");
+        for (actual, expected) in
+            updates
+                .depth_columns
+                .iter()
+                .zip([column(0, 5.0), column(3, 6.0), column(4, 6.0)])
+        {
+            assert_eq!(
+                (
+                    actual.time,
+                    actual.span,
+                    &actual.bids,
+                    &actual.asks,
+                    &actual.largest_bid_orders,
+                    &actual.largest_ask_orders
+                ),
+                (
+                    expected.time,
+                    expected.span,
+                    &expected.bids,
+                    &expected.asks,
+                    &expected.largest_bid_orders,
+                    &expected.largest_ask_orders
+                ),
+                "{name}"
+            );
+            for (actual, expected) in [
+                (&actual.bid_size_seconds, &expected.bid_size_seconds),
+                (&actual.ask_size_seconds, &expected.ask_size_seconds),
+            ] {
+                assert_eq!(actual.len(), expected.len());
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() < 1e-12,
+                        "{name}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1000,6 +1166,8 @@ fn order_columns_record_the_largest_accepted_order_of_each_row() {
         asks: vec![(199, 30.0)],
         largest_bid_orders,
         largest_ask_orders,
+        bid_size_seconds: vec![bid],
+        ask_size_seconds: vec![30.0],
     };
     // Accepted: 50 + 5 * 10 + 15 = 115, the largest 50; aggregate depth also counts the 60.
     assert_eq!(

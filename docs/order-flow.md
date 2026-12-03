@@ -618,3 +618,43 @@ remain available to subscriptions, subject to the shared 5,000-signal retention 
 
 [`SignalShape::PriceZone`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/enum.SignalShape.html#variant.PriceZone) draws a side-coloured line at an exact price, with finite prices and
 ordered times checked by the chart. A zone with coincident endpoints stays visible and hoverable.
+
+
+### Duration-weighted liquidity and outlined executions
+
+`LiquidityHeatmapConfig::persistence_seconds = Some(21_600.0)` selects a six-hour size-duration
+scale. A row at or below its column's mean resting size is transparent. Larger rows use their
+retained size divided by full-intensity size, multiplied by average observed age divided by
+the selected duration. Each factor is capped at one: fresh outliers stay cold, and small old
+levels do not saturate just because they are old.
+Use `full_intensity_size` for a fixed scale; otherwise the existing held-history percentile
+sets it. Pan and zoom only change placement, not the recorded age or cutoff population.
+
+Observation begins when the depth source becomes available and resets on a sequence gap.
+Order-level sources track each surviving order separately and can seed a snapshot from supplied
+placement times. Added size and a move to another sampled price row start at age zero.
+Otherwise new size has age zero. A reduction keeps the remaining size's average age, since aggregate
+updates cannot identify which orders survived. Rows outside the configured sampling depth
+are not observed. Compaction averages size-duration moments over time. A historical depth
+provider can supply the two size-seconds vectors in `DepthColumn`; without them, duration
+mode shows no inferred age. The sampler processes the current bounded book and order state per update,
+never the historical columns. Its additional moment costs eight bytes per sampled row.
+
+`VolumeBubblesConfig::outlined()` selects translucent teal buys and purple sells, area sizing,
+side-coloured outlines, labels on discs at least 24 points across and 150 ms burst grouping.
+A burst ends on an aggressor-side change or a longer pause and sits at its last execution's
+time and volume-weighted price. New trades update the newest group; rare out-of-order
+corrections rebuild the bounded groups. Scrolling and changing bar intervals keep the groups.
+
+The existing minimum-size filter applies to combined burst volume. Without an explicit
+filter, the large-trade rule draws at most twenty bursts. Scaling remains relative to the
+visible groups, with the existing minimum diameter and optional outlier clamp. Zooming can
+therefore change absolute diameters, while area ratios above the minimum remain proportional
+to volume up to the clamp. Labels use the chart theme's text colour, disappear when they do
+not fit, and share a screen grid that prevents collisions. The renderer retains a single
+circle mesh and avoids a separate circle shape for every execution.
+
+The Order flow settings tab exposes duration weighting, burst grouping, outlined style,
+shading, outlines and labels. All are options. Settings saved without the new fields keep
+the earlier logarithmic heatmap and unlabelled sphere appearance; study templates need no
+input migration.

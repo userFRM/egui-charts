@@ -1091,9 +1091,15 @@ mod tests {
                 flow.heatmap.brightness = 0.5;
                 flow.heatmap.lower_cutoff = 2.0;
                 flow.heatmap.full_intensity_size = Some(20.0);
+                flow.heatmap.persistence_seconds = Some(21_600.0);
+                flow.volume_bubbles.border_by_side = true;
+                flow.volume_bubbles.label_min_diameter = Some(28.0);
                 flow.volume_bubbles.color_by = BubbleColor::Split;
-                flow.volume_bubbles.grouping =
-                    BubbleGrouping::TimeWindow(chrono::TimeDelta::milliseconds(250));
+                flow.volume_bubbles.grouping = if flags & 1 == 0 {
+                    BubbleGrouping::TimeWindow(chrono::TimeDelta::milliseconds(250))
+                } else {
+                    BubbleGrouping::Burst(chrono::TimeDelta::milliseconds(150))
+                };
                 flow.volume_bubbles.scaling_mode = BubbleScalingMode::SquareRoot;
                 flow.volume_bubbles.min_size_filter = Some(3.0);
                 flow.volume_bubbles.clamp_std_devs = clamp_std_devs;
@@ -1141,6 +1147,16 @@ mod tests {
                     .as_object_mut()
                     .unwrap()
                     .remove("shaded");
+                unshaded["settings"]["order_flow"]["heatmap"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("persistence_seconds");
+                for field in ["border_by_side", "label_min_diameter"] {
+                    unshaded["settings"]["order_flow"]["volume_bubbles"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field);
+                }
                 chart
                     .restore(&serde_json::from_value(unshaded).unwrap())
                     .unwrap();
@@ -1156,6 +1172,10 @@ mod tests {
                         .heatmap_retention,
                     None
                 );
+                let old = ChartSettingsState::from_chart(&chart).order_flow;
+                assert_eq!(old.heatmap.persistence_seconds, None);
+                assert!(!old.volume_bubbles.border_by_side);
+                assert_eq!(old.volume_bubbles.label_min_diameter, None);
                 let mut legacy = json;
                 legacy["settings"]
                     .as_object_mut()

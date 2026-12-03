@@ -11,7 +11,7 @@ use crate::tokens::DESIGN_TOKENS;
 use chrono::{DateTime, TimeDelta, Utc};
 use egui::{Color32, Mesh, Painter, Pos2, Shape, Vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// The most bubbles the default large-trade rule draws in a view, so a dense view stays sparse.
@@ -50,7 +50,8 @@ pub struct VolumeBubblesConfig {
     pub border_color: Color32,
     /// Bubbles with less volume are neither drawn nor scaled over. Without one,
     /// [`Ungrouped`](BubbleGrouping::Ungrouped) and
-    /// [`AggressiveOrder`](BubbleGrouping::AggressiveOrder) draw at most the 20 largest visible
+    /// [`AggressiveOrder`](BubbleGrouping::AggressiveOrder) and [`Burst`](BubbleGrouping::Burst)
+    /// draw at most the 20 largest visible
     /// trades of at least the mean plus two standard deviations of the visible trades' sizes,
     /// the latest of those tied at the 20th size first, and the other groupings draw every
     /// bubble. `Some(0.0)` draws every trade. A trade is visible when it is centred inside the
@@ -61,6 +62,12 @@ pub struct VolumeBubblesConfig {
     /// Shades each bubble as a sphere lit from the top left; `false` draws flat discs. Defaults to
     /// `true`.
     pub shaded: bool,
+    /// Use each disc's colour for its outline, at opacity at least 224. Requires `show_border`.
+    /// `false` keeps the fixed `border_color` used by older settings.
+    pub border_by_side: bool,
+    /// Label bubbles of at least this diameter in points with their volume. Labels that cannot
+    /// fit inside the disc or would overlap another label are omitted. `None` keeps labels off.
+    pub label_min_diameter: Option<f32>,
 }
 
 // JSON writes infinity as null; retain the supported unclamped setting when loading it.
@@ -85,6 +92,27 @@ impl Default for VolumeBubblesConfig {
             min_size_filter: None,
             grouping: BubbleGrouping::Ungrouped,
             shaded: true,
+            border_by_side: false,
+            label_min_diameter: None,
+        }
+    }
+}
+
+impl VolumeBubblesConfig {
+    /// A sparse, flat style for a heatmap or price line, with translucent teal buys and purple
+    /// sells, stronger side-coloured outlines, volume labels on large discs and 150 ms bursts.
+    /// Existing defaults and serialized settings keep their original appearance.
+    pub fn outlined() -> Self {
+        Self {
+            opacity: 96,
+            buy_color: Color32::from_rgb(0, 155, 140),
+            sell_color: Color32::from_rgb(175, 65, 200),
+            show_border: true,
+            border_by_side: true,
+            shaded: false,
+            label_min_diameter: Some(24.0),
+            grouping: BubbleGrouping::Burst(TimeDelta::milliseconds(150)),
+            ..Self::default()
         }
     }
 }
@@ -124,6 +152,12 @@ pub enum BubbleGrouping {
     /// [`min_size_filter`](VolumeBubblesConfig::min_size_filter) applies to the combined size,
     /// and without one the orders are ranked as [`Ungrouped`](Self::Ungrouped) ranks executions.
     AggressiveOrder,
+    /// Consecutive executions of the same aggressor side separated by at most this duration.
+    /// The bubble grows at its last execution's time and its volume-weighted price. A pause or
+    /// side change opens a new burst. Groups are retained as trades arrive and do not change
+    /// with the bar interval, scrolling or zoom. Sub-millisecond gaps count as one millisecond.
+    /// Without a fixed minimum, bursts are ranked as [`Ungrouped`](Self::Ungrouped) ranks trades.
+    Burst(TimeDelta),
 }
 
 /// How to scale bubble sizes
@@ -275,6 +309,7 @@ pub(crate) struct VolumeBubbles {
     /// The held trades by time, for the groupings that keep them: those of the chart's bounded
     /// trade store, which says when one is evicted.
     trades: VecDeque<Tick>,
+    bursts: VecDeque<Bubble>,
     /// Trades evicted from the front of `trades`, so groups of executions keep their edges as
     /// the oldest trades go.
     evicted: usize,
@@ -297,7 +332,9 @@ impl VolumeBubbles {
         }
         .filter(|step| step.is_finite() && *step > 0.0);
         let window = match config.grouping {
-            BubbleGrouping::TimeWindow(window) => window.num_milliseconds().max(1),
+            BubbleGrouping::TimeWindow(window) | BubbleGrouping::Burst(window) => {
+                window.num_milliseconds().max(1)
+            }
             _ => 1,
         };
         let group = match config.grouping {
@@ -313,6 +350,7 @@ impl VolumeBubbles {
             group,
             bubbles: BTreeMap::new(),
             trades: VecDeque::new(),
+            bursts: VecDeque::new(),
             evicted: 0,
             mesh: Mutex::default(),
         };
@@ -329,6 +367,7 @@ impl VolumeBubbles {
             BubbleGrouping::Ungrouped
                 | BubbleGrouping::Executions(_)
                 | BubbleGrouping::AggressiveOrder
+                | BubbleGrouping::Burst(_)
         ) {
             self.fold_trade(trade, added);
             return;
@@ -379,7 +418,15 @@ impl VolumeBubbles {
     fn fold_trade(&mut self, trade: &Tick, added: bool) {
         if added {
             let at = self.trades.partition_point(|held| held.ts <= trade.ts);
+            let append = at == self.trades.len();
             self.trades.insert(at, trade.clone());
+            if matches!(self.config.grouping, BubbleGrouping::Burst(_)) {
+                if append {
+                    self.append_burst(trade);
+                } else {
+                    self.rebuild_bursts();
+                }
+            }
             return;
         }
         let first = self.trades.partition_point(|held| held.ts < trade.ts);
@@ -387,6 +434,44 @@ impl VolumeBubbles {
         if let Some(at) = (first..end).find(|&at| self.trades[at] == *trade) {
             self.trades.remove(at);
             self.evicted += usize::from(at == 0);
+            if matches!(self.config.grouping, BubbleGrouping::Burst(_)) {
+                if at == 0 {
+                    let count = self.bursts.front().map_or(0, |b| b.trades);
+                    if count <= 1 {
+                        self.bursts.pop_front();
+                    } else {
+                        self.bursts[0] = Bubble::of_group(self.trades.iter().take(count - 1));
+                    }
+                } else {
+                    self.rebuild_bursts();
+                }
+            }
+        }
+    }
+
+    fn append_burst(&mut self, trade: &Tick) {
+        if let Some(last) = self.bursts.back_mut() {
+            let side = if last.buys > 0 {
+                Some(OrderSide::Buy)
+            } else if last.sells > 0 {
+                Some(OrderSide::Sell)
+            } else {
+                None
+            };
+            if trade.side == side && trade.ts - last.at <= TimeDelta::milliseconds(self.window) {
+                last.add_execution(trade);
+                return;
+            }
+        }
+        self.bursts.push_back(Bubble::of(trade));
+    }
+
+    fn rebuild_bursts(&mut self) {
+        self.bursts.clear();
+        // Corrections can arrive out of order. Ordinary appends touch only the newest group.
+        for at in 0..self.trades.len() {
+            let trade = self.trades[at].clone();
+            self.append_burst(&trade);
         }
     }
 
@@ -402,6 +487,16 @@ impl VolumeBubbles {
         let last = last.max(first);
         let mut shown = Vec::new();
         match self.config.grouping {
+            BubbleGrouping::Burst(_) => {
+                let from = self.bursts.partition_point(|b| b.at < first);
+                shown.extend(
+                    self.bursts
+                        .iter()
+                        .skip(from)
+                        .take_while(|b| b.at <= last)
+                        .cloned(),
+                );
+            }
             BubbleGrouping::Ungrouped => {
                 let from = self.trades.partition_point(|t| t.ts < first);
                 shown.extend(
@@ -560,13 +655,13 @@ impl VolumeBubbles {
         let ranked = self.config.min_size_filter.is_none()
             && matches!(
                 self.config.grouping,
-                BubbleGrouping::Ungrouped | BubbleGrouping::AggressiveOrder
+                BubbleGrouping::Ungrouped
+                    | BubbleGrouping::AggressiveOrder
+                    | BubbleGrouping::Burst(_)
             );
-        if ranked {
-            // Larger trades the plot cannot show must not raise the threshold or take the places.
-            let plot = painter.clip_rect();
-            shown.retain(|(x, y, _)| plot.contains(Pos2::new(*x, *y)));
-        }
+        // Invisible trades must not set either the size scale or the automatic threshold.
+        let plot = painter.clip_rect();
+        shown.retain(|(x, y, _)| plot.contains(Pos2::new(*x, *y)));
         let min_size = match self.config.min_size_filter {
             Some(size) => size,
             None if ranked => std_devs_above_mean(shown.iter().map(|(_, _, b)| b.volume), 2.0),
@@ -616,9 +711,16 @@ impl VolumeBubbles {
         let mut mesh = Arc::try_unwrap(std::mem::take(&mut *last)).unwrap_or_default();
         mesh.clear();
         for (x, y, bubble) in &shown {
+            let (outlines, _) =
+                self.discs_with_opacity(bubble, max_delta, self.config.opacity.max(224));
             let center = Pos2::new(*x, *y);
             let (discs, n) = self.discs(bubble, max_delta);
-            for &(volume, color) in &discs[..n] {
+            for (index, &(volume, color)) in discs[..n].iter().enumerate() {
+                let border = if self.config.show_border && self.config.border_by_side {
+                    Some(outlines[index].1)
+                } else {
+                    border
+                };
                 let radius = scale.diameter(volume) / 2.0;
                 add_disc(
                     &mut mesh,
@@ -633,13 +735,58 @@ impl VolumeBubbles {
         }
         *last = Arc::new(mesh);
         painter.add(Shape::Mesh(Arc::clone(&last)));
+        drop(last);
+        if let Some(minimum) = self
+            .config
+            .label_min_diameter
+            .filter(|d| d.is_finite() && *d > 0.0)
+        {
+            use crate::theme::ThemeExt;
+            let color = painter.ctx().active_theme().ui.text;
+            let mut occupied = HashSet::new();
+            for (x, y, bubble) in &shown {
+                let (discs, _) = self.discs(bubble, max_delta);
+                let diameter = scale.diameter(discs[0].0);
+                let center = Pos2::new(*x, *y);
+                if diameter < minimum || !painter.clip_rect().contains(center) {
+                    continue;
+                }
+                let text = crate::scales::StudyFormat::Volume.format(bubble.volume, None);
+                let galley = painter.layout_no_wrap(text, egui::FontId::proportional(10.0), color);
+                if galley.size().length() > diameter - 4.0 {
+                    continue;
+                }
+                let rect = egui::Rect::from_center_size(center, galley.size()).expand(2.0);
+                let cells: Vec<_> = ((rect.left() / 32.0).floor() as i32
+                    ..=(rect.right() / 32.0).floor() as i32)
+                    .flat_map(|x| {
+                        ((rect.top() / 16.0).floor() as i32..=(rect.bottom() / 16.0).floor() as i32)
+                            .map(move |y| (x, y))
+                    })
+                    .collect();
+                if cells.iter().any(|cell| occupied.contains(cell)) {
+                    continue;
+                }
+                occupied.extend(cells);
+                painter.galley(center - galley.size() * 0.5, galley, color);
+            }
+        }
     }
 
     /// The circles of a bubble, the largest first, as the volume that sizes each and its colour,
     /// and how many of the two there are.
     fn discs(&self, bubble: &Bubble, max_delta: f64) -> ([(f64, Color32); 2], usize) {
+        self.discs_with_opacity(bubble, max_delta, self.config.opacity)
+    }
+
+    fn discs_with_opacity(
+        &self,
+        bubble: &Bubble,
+        max_delta: f64,
+        opacity: u8,
+    ) -> ([(f64, Color32); 2], usize) {
         let config = &self.config;
-        let mut discs = [(bubble.volume, self.color(bubble, max_delta)); 2];
+        let mut discs = [(bubble.volume, self.color(bubble, max_delta, opacity)); 2];
         if config.color_by != BubbleColor::Split || bubble.buy + bubble.sell <= 0.0 {
             return (discs, 1);
         }
@@ -651,18 +798,17 @@ impl VolumeBubbles {
         let mut n = 0;
         for (volume, trades, color) in sides {
             if trades > 0 {
-                discs[n] = (volume, with_opacity(color, config.opacity));
+                discs[n] = (volume, with_opacity(color, opacity));
                 n += 1;
             }
         }
         (discs, n)
     }
 
-    fn color(&self, bubble: &Bubble, max_delta: f64) -> Color32 {
+    fn color(&self, bubble: &Bubble, max_delta: f64, mut opacity: u8) -> Color32 {
         let config = &self.config;
         let sided = bubble.buy + bubble.sell;
         let delta = bubble.buy - bubble.sell;
-        let mut opacity = config.opacity;
         let base = match config.color_by {
             BubbleColor::Volume => config.neutral_color,
             BubbleColor::DeltaPercent if bubble.volume > 0.0 => {
@@ -1305,6 +1451,172 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bursts_grow_live_without_changing_with_the_visible_range() {
+        let config: VolumeBubblesConfig =
+            serde_json::from_str(r#"{"grouping":{"Burst":[0,150000000]}}"#).unwrap();
+        let at = trade(0, 100.0, 0.0, None).ts;
+        let tick =
+            |ms, price, size, side| Tick::new(at + TimeDelta::milliseconds(ms), price, size, side);
+        let ticks = [
+            tick(0, 100.0, 10.0, Some(OrderSide::Buy)),
+            tick(100, 102.0, 30.0, Some(OrderSide::Buy)),
+            tick(150, 101.0, 5.0, Some(OrderSide::Sell)),
+            tick(400, 103.0, 20.0, Some(OrderSide::Buy)),
+        ];
+        let mut bubbles = VolumeBubbles::new(config, BarClock::new(Timeframe::Min1), Some(1.0), []);
+        for tick in &ticks {
+            bubbles.fold(tick, true);
+        }
+        let values = |first| {
+            bubbles
+                .between(first, at + TimeDelta::seconds(1))
+                .map(|b| {
+                    (
+                        b.at.signed_duration_since(at).num_milliseconds(),
+                        b.price,
+                        b.volume,
+                        b.buy,
+                        b.sell,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(at),
+            [
+                (100, 101.5, 40.0, 40.0, 0.0),
+                (150, 101.0, 5.0, 0.0, 5.0),
+                (400, 103.0, 20.0, 20.0, 0.0)
+            ]
+        );
+        assert_eq!(
+            values(at + TimeDelta::milliseconds(50))[0],
+            (100, 101.5, 40.0, 40.0, 0.0)
+        );
+        bubbles.fold(&ticks[0], false);
+        let first = bubbles
+            .between(at, at + TimeDelta::seconds(1))
+            .next()
+            .unwrap();
+        assert_eq!((first.price, first.volume), (102.0, 30.0));
+        let late = tick(450, 104.0, 20.0, Some(OrderSide::Buy));
+        bubbles.fold(&late, true);
+        let last = bubbles
+            .between(at, at + TimeDelta::seconds(1))
+            .last()
+            .unwrap();
+        assert_eq!((last.price, last.volume), (103.5, 40.0));
+    }
+
+    #[test]
+    fn thousands_of_bursts_share_one_circle_mesh() {
+        let start = trade(0, 100.0, 0.0, None).ts;
+        let mut bubbles = VolumeBubbles::new(
+            VolumeBubblesConfig {
+                min_size_filter: Some(0.0),
+                label_min_diameter: None,
+                ..VolumeBubblesConfig::outlined()
+            },
+            BarClock::new(Timeframe::Min1),
+            Some(1.0),
+            [],
+        );
+        let begin = std::time::Instant::now();
+        for i in 0..5000 {
+            bubbles.fold(
+                &Tick::new(
+                    start + TimeDelta::milliseconds(i * 2),
+                    100.0,
+                    1.0,
+                    Some(if i % 2 == 0 {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    }),
+                ),
+                true,
+            );
+        }
+        let folded = begin.elapsed();
+        assert_eq!(
+            bubbles
+                .between(start, start + TimeDelta::minutes(1))
+                .count(),
+            5000
+        );
+        let bars = [Bar::new(start, 100.0, 101.0, 99.0, 100.0, 5000.0)];
+        let ctx = egui::Context::default();
+        let render = std::time::Instant::now();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            bubbles.render(ui.painter(), &bars, 1000.0, |_| 500.0, |_| 100.0);
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, Shape::Mesh(_)))
+                .count(),
+            1
+        );
+        eprintln!(
+            "5000 burst appends: {folded:?}; one mesh frame: {:?}",
+            render.elapsed()
+        );
+    }
+
+    #[test]
+    fn side_outlines_keep_the_aggressor_colour_at_stronger_opacity() {
+        let config: VolumeBubblesConfig = serde_json::from_str(
+            r#"{"min_size_filter":0,"shaded":false,"show_border":true,"border_by_side":true}"#,
+        )
+        .unwrap();
+        assert_draws(
+            "side outline",
+            config.clone(),
+            60.0,
+            &[trade(30, 100.0, 400.0, Some(OrderSide::Buy))],
+            vec![(
+                100.0,
+                100.0,
+                config.max_diameter,
+                with_opacity(config.buy_color, 128),
+                Some(with_opacity(config.buy_color, 224)),
+            )],
+        );
+    }
+
+    #[test]
+    fn large_bubbles_label_their_volume() {
+        let config: VolumeBubblesConfig =
+            serde_json::from_str(r#"{"min_size_filter":0,"shaded":false,"label_min_diameter":24}"#)
+                .unwrap();
+        let ticks = [trade(30, 100.0, 400.0, Some(OrderSide::Buy))];
+        let bars = [Bar::new(
+            trade(0, 0.0, 0.0, None).ts,
+            100.0,
+            101.0,
+            99.0,
+            100.0,
+            400.0,
+        )];
+        let bubbles = VolumeBubbles::new(config, BarClock::new(Timeframe::Min1), Some(1.0), &ticks);
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            bubbles.render(ui.painter(), &bars, 60.0, |_| 100.0, |_| 100.0);
+        });
+        output.textures_delta.clear();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["400"]);
+    }
+
     /// Guards the default look: only trades of at least the mean plus two standard deviations of
     /// the visible sizes draw, at half opacity without a border, the diameter proportional to the
     /// square root of the size counted from zero and held at the minimum, an absolute size
@@ -1438,7 +1750,19 @@ mod tests {
             let mut tape = Vec::from_iter((0..300).map(|second| trade(second, 90.0, 1.0, buy)));
             tape.extend((0..25).map(|second| trade(second, large_price, 50.0, buy)));
             tape.extend((100..105).map(|second| trade(second, 100.0, 40.0, buy)));
-            assert_draws_in(plot, name, config.clone(), 80.0, &tape, expected.clone());
+            for min_size_filter in [None, Some(39.0)] {
+                assert_draws_in(
+                    plot,
+                    name,
+                    VolumeBubblesConfig {
+                        min_size_filter,
+                        ..config.clone()
+                    },
+                    80.0,
+                    &tape,
+                    expected.clone(),
+                );
+            }
         }
     }
 

@@ -247,6 +247,7 @@ fn set_feed_resets_immediately_and_preserves_options_while_paused_or_inactive() 
             brightness: 0.5,
             lower_cutoff: 10.0,
             full_intensity_size: Some(999.0),
+            ..Default::default()
         };
         chart.set_liquidity_heatmap_config(heatmap);
         let book_view = crate::chart::overlays::OrderBookView {

@@ -6884,6 +6884,7 @@ fn heatmap_appearance_survives_visibility_and_frozen_images() {
         brightness: 0.5,
         lower_cutoff: 10.0,
         full_intensity_size: Some(999.0),
+        ..Default::default()
     };
     chart.set_liquidity_heatmap_config(config);
     chart.set_liquidity_heatmap(true);
@@ -6934,6 +6935,80 @@ fn heatmap_appearance_survives_visibility_and_frozen_images() {
             } else {
                 vec![[128, 0]]
             }
+        );
+    }
+}
+
+/// The open strip follows depth changes before its cadence closes; archives keep only completed
+/// intervals. No host heartbeat or next trade is needed to see the new size.
+#[test]
+fn heatmap_refreshes_each_depth_event_before_the_cadence_closes() {
+    let feed = Arc::new(Script::default());
+    let mut chart = fed(&feed, Some("A"));
+    chart.set_liquidity_heatmap(true);
+    chart.set_liquidity_heatmap_config(crate::chart::overlays::LiquidityHeatmapConfig {
+        full_intensity_size: Some(9.0),
+        ..Default::default()
+    });
+    let mut frames = Frames::new();
+    frames.run(&mut chart);
+    feed.resolve()
+        .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
+    feed.page().send(page(bars(1), true));
+    frames.run(&mut chart);
+    let sink = feed.sink();
+    let time = bars(1)[0].time;
+    sink.set_server_time(time);
+    let level = |price, size| crate::model::OrderBookLevel {
+        price,
+        size,
+        order_cnt: None,
+    };
+    sink.push_depth_snapshot(
+        1,
+        crate::model::OrderBook {
+            ts: time,
+            symbol: "A".into(),
+            bids: vec![level(99.0, 9.0)],
+            asks: vec![],
+        },
+    );
+    for (sequence, expected) in [(1, [255, 0]), (2, [0, 255])] {
+        if sequence == 2 {
+            sink.push_depth_delta(
+                2,
+                &crate::model::OrderBook {
+                    ts: time + TimeDelta::milliseconds(200),
+                    symbol: "A".into(),
+                    bids: vec![level(99.0, 0.0), level(100.0, 9.0)],
+                    asks: vec![],
+                },
+            );
+        }
+        let mut output = frames.ctx.run_ui(Default::default(), |ui| {
+            chart.show(ui);
+        });
+        let pixels: Vec<_> = output
+            .textures_delta
+            .set
+            .values()
+            .flatten()
+            .filter(|delta| delta.pos.is_some() && delta.image.size() == [1, 256])
+            .map(|delta| {
+                let egui::ImageData::Color(image) = &delta.image;
+                [image.pixels[99].a(), image.pixels[100].a()]
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert_eq!(pixels, [expected]);
+        assert_eq!(
+            chart
+                .depth_history(SeriesId::MAIN)
+                .unwrap()
+                .columns()
+                .count(),
+            0
         );
     }
 }

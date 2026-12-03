@@ -1081,6 +1081,7 @@ impl Live {
             _ => (&self.book, None),
         };
         if let Some(column) = sampler.sample(ts, book, largest) {
+            self.updates.depth_preview = Some(None);
             if let Some(history) = &mut self.updates.replay_depth {
                 history.push(column);
                 return true;
@@ -1129,6 +1130,37 @@ impl Live {
         if (Utc::now().checked_add_signed(self.offset + TimeDelta::minutes(1)))
             .is_some_and(|limit| ts <= limit)
         {
+            if let Some(sampler) = &mut self.sampler {
+                let selected = sampler.config.orders.as_ref().and_then(|filter| {
+                    let queue = self.orders.as_ref()?;
+                    let snapshot = queue.filtered(&self.symbol, filter).ok()?;
+                    let mut summed = Book::new(self.tick_size);
+                    let mut largest = Book::new(self.tick_size);
+                    summed.snapshot(0, snapshot).ok()?;
+                    largest.snapshot(0, queue.largest_levels(filter)).ok()?;
+                    Some((summed, largest))
+                });
+                let source = if lost {
+                    None
+                } else if sampler.config.orders.is_some() {
+                    selected
+                        .as_ref()
+                        .map(|(book, largest)| (book, Some(largest)))
+                } else {
+                    Some((&self.book, None))
+                };
+                let preview = if let Some((book, largest)) = source {
+                    sampler.observe(ts, book);
+                    if let Some(queue) = &self.orders {
+                        sampler.observe_orders(ts, self.tick_size, queue);
+                    }
+                    sampler.preview(ts, book, largest)
+                } else {
+                    sampler.lose();
+                    None
+                };
+                self.updates.depth_preview = Some(preview);
+            }
             for input in &self.study_inputs {
                 match input.order_filter() {
                     None => {

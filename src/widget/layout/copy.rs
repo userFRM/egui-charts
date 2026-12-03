@@ -1908,6 +1908,7 @@ mod tests {
             brightness: 0.5,
             lower_cutoff: 50.0,
             full_intensity_size: Some(1000.0),
+            ..Default::default()
         });
         // A bubble level of 1 in ES prices; BTCUSD groups its own trades by 0.5.
         a.set_volume_bubbles(Some(VolumeBubblesConfig {
