@@ -744,8 +744,16 @@ fn derived_caption(study: &dyn Indicator) -> String {
     };
     let source = study.source();
     let inputs = study.inputs();
+    #[cfg(feature = "studies")]
+    let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs);
+    #[cfg(not(feature = "studies"))]
+    let pattern_filters = false;
     let mut caption: Vec<_> = inputs
         .iter()
+        // Drawing filters leave the calculation and its saved caption unchanged.
+        .filter(|input| {
+            !pattern_filters || !matches!(input.id.as_str(), "pattern_filter" | "price_targets")
+        })
         // List sizes, painted widths and minutes after midnight mean nothing alone; the study's
         // source goes below.
         .filter(|input| {

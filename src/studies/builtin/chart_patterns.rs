@@ -2629,6 +2629,7 @@ mod tests {
         ];
         for (label, kind, bars, status, confirmed, target, resolved) in cases {
             let mut study = ChartPatterns::only(kind);
+            study.set_input("strength", InputValue::Length(3)).unwrap();
             let formations = found(&mut study, &bars);
             assert_eq!(formations.len(), 1, "{label}");
             let found_at = match kind {
@@ -2699,6 +2700,7 @@ mod tests {
             (&reached, 0, 2, [2, 0, 0, 1, 4, 0]),
         ] {
             let mut study = ChartPatterns::only(FormationKind::BullFlag);
+            study.set_input("strength", InputValue::Length(3)).unwrap();
             study
                 .set_input("pattern_filter", InputValue::Choice(patterns))
                 .unwrap();
@@ -2717,6 +2719,7 @@ mod tests {
             (&reached, 34, palette::UP, "Reached"),
         ] {
             let mut study = ChartPatterns::only(FormationKind::BullFlag);
+            study.set_input("strength", InputValue::Length(3)).unwrap();
             study.calculate(bars);
             let first_leg = study
                 .drawings()

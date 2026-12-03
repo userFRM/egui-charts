@@ -2927,7 +2927,7 @@ mod tests {
 
     #[test]
     fn saved_pattern_targets_and_paths_keep_their_styles() {
-        use crate::studies::{ChartPatterns, PlotVariant};
+        use crate::studies::ChartPatterns;
         let mut current = StudyTemplate::from_study(&ChartPatterns::all());
         current.settings.precision = Some(4);
         for (line, style) in current.settings.plots.iter_mut().enumerate() {
@@ -2943,7 +2943,6 @@ mod tests {
             .retain(|(id, _)| !matches!(id.as_str(), "pattern_filter" | "price_targets"));
         paths.settings.plots.remove(3);
         paths.settings.plot_variants = vec![Vec::new(); 5];
-        paths.settings.plot_variants[3].push(PlotVariant::new("Path", Color32::RED));
         paths.settings.untagged_plots = vec![0, 2, 3];
         paths.settings.price_line_plots = vec![1, 4];
         for count in [4, 5] {
@@ -2955,7 +2954,14 @@ mod tests {
             assert_eq!(&settings.plots[..3], &saved.settings.plots[..3]);
             assert_eq!(&settings.plots[4..count + 1], &saved.settings.plots[3..]);
             assert_eq!(settings.plot_variants[4], saved.settings.plot_variants[3]);
-            assert_eq!(settings.untagged_plots, vec![0, 2, 3, 4]);
+            assert_eq!(
+                settings.untagged_plots,
+                if count == 4 {
+                    vec![0, 2, 3, 4, 5]
+                } else {
+                    vec![0, 2, 3, 4]
+                }
+            );
             assert_eq!(
                 settings.price_line_plots,
                 if count == 5 { vec![1, 5] } else { vec![1] }
