@@ -31,7 +31,8 @@ impl Chart {
     /// They are drawn as dotted lines from the close on their publication date, in the colours of
     /// [`ChartConfig::price_target_positive_color`](crate::config::ChartConfig::price_target_positive_color)
     /// and [`price_target_negative_color`](crate::config::ChartConfig::price_target_negative_color).
-    /// Their shared publication-close marker shows the analyst count and dates on hover.
+    /// A forecast waits until a bar with a value on or after its publication date in UTC is shown.
+    /// Its origin is a blue circle whose hover details include the analyst count and dates.
     ///
     /// With the `studies` feature, the targets are the Analyst price forecast study's, which the
     /// study catalogue offers: showing them adds that study unless the chart holds one, and
@@ -166,6 +167,10 @@ impl Chart {
             return None;
         }
         let last = crate::model::last_with_value(self.state.shown())?;
+        // Wait for a valued bar on or after the publication date.
+        if last.time.date_naive() < targets.published {
+            return None;
+        }
         let horizon = targets.horizon.and_hms_opt(0, 0, 0)?.and_utc();
         let range = self.visible_time_range()?;
         (horizon > last.time && range.to >= last.time && range.from <= horizon).then_some(targets)
@@ -518,7 +523,7 @@ impl Chart {
             ));
         }
         if projection_drawn && coords.rect.contains(origin) {
-            painter.circle_filled(origin, 3.0, theme.ui.text_secondary);
+            painter.circle_filled(origin, 3.0, Color32::from_rgb(41, 98, 255));
             ui.interact(
                 egui::Rect::from_center_size(origin, Vec2::splat(12.0)).intersect(coords.rect),
                 ui.scope_id().with("price_target_origin"),
@@ -814,6 +819,10 @@ mod tests {
                 Color32::from_rgba_premultiplied(48, 11, 14, 51),
             ),
             (
+                Theme::light().with_accent(Color32::from_rgb(255, 120, 0)),
+                Color32::from_rgba_premultiplied(48, 11, 14, 51),
+            ),
+            (
                 Theme::high_contrast(),
                 Color32::from_rgba_premultiplied(51, 19, 19, 51),
             ),
@@ -831,7 +840,7 @@ mod tests {
                 let at = origin(&chart);
                 assert_eq!(
                     markers(&shapes, at),
-                    [theme.ui.text_secondary],
+                    [Color32::from_rgb(41, 98, 255)],
                     "one publication marker"
                 );
                 for text in [
@@ -877,7 +886,7 @@ mod tests {
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.2, vec![egui::Event::PointerGone]);
         assert_eq!(
             markers(&shapes, origin(&chart)),
-            [Theme::high_contrast().ui.text_secondary],
+            [Color32::from_rgb(41, 98, 255)],
             "offscreen horizon"
         );
         chart.set_visible_logical_range(crate::model::LogicalRange::new(90.0, horizon + 200.0));
@@ -998,7 +1007,10 @@ mod tests {
                     horizon + 200.0,
                 ));
                 let shapes = test_frames::shapes(&ctx, &mut chart, time + 0.1, vec![]);
-                assert_eq!(markers(&shapes, origin(&chart)), [theme.ui.text_secondary]);
+                assert_eq!(
+                    markers(&shapes, origin(&chart)),
+                    [Color32::from_rgb(41, 98, 255)]
+                );
                 assert_eq!(label(&shapes, "High 150"), color);
                 assert_eq!(fills(&shapes, chart.index_to_x(79.0).unwrap())[0], fill);
             }
@@ -1038,7 +1050,7 @@ mod tests {
         let shapes = test_frames::shapes(&ctx, &mut chart, 1.0, vec![]);
         assert_eq!(
             markers(&shapes, origin(&chart)),
-            [Theme::high_contrast().ui.text_secondary]
+            [Color32::from_rgb(41, 98, 255)]
         );
         for name in ["High 130", "Average 130", "Low 130"] {
             assert_eq!(
@@ -1277,6 +1289,195 @@ mod tests {
                 expected,
                 "{date:?}, whitespace {whitespace:?}"
             );
+        }
+    }
+
+    /// Off-session answers wait for valued shown data, without changing their publication base.
+    #[test]
+    fn off_session_targets_wait_for_a_valued_bar_without_changing_the_base() {
+        use crate::model::{Bar, LogicalRange, Timeframe};
+        use crate::theme::Theme;
+        use chrono::{NaiveDate, TimeZone, Utc};
+
+        let at = |day| Utc.with_ymd_and_hms(2024, 2, day, 0, 0, 0).unwrap();
+        let published = NaiveDate::from_ymd_opt(2024, 2, 4).unwrap();
+        let horizon = NaiveDate::from_ymd_opt(2024, 3, 4).unwrap();
+        let answer = PriceTargets::new(120.0, 110.0, 80.0, 12, published, horizon);
+        let friday = Bar::new(at(2), 125.0, 130.0, 125.0, 130.0, 1.0);
+        let monday = Bar::new(at(5), 100.0, 100.0, 100.0, 100.0, 1.0);
+        let ctx = egui::Context::default();
+        let feed = Arc::new(Feed::default());
+        let mut chart = crate::widget::ChartBuilder::new()
+            .with_feed(feed.clone())
+            .with_symbol("A")
+            .build();
+        let theme = Theme::light();
+        chart.set_theme(&ctx, &theme);
+        chart.set_timeframe(Timeframe::Day1);
+        chart.set_feed_paused(true);
+        chart.set_price_targets_visible(true);
+        chart.pump_targets(&ctx);
+        feed.0
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+            .send(Ok(answer.clone()));
+
+        let mut time = 0.0;
+        let mut check = |chart: &mut Chart, case, visible, accepted: &PriceTargets| {
+            time += 0.01;
+            test_frames::frame(&ctx, chart, time, vec![]);
+            if let Some(index) =
+                chart.time_to_index(horizon.and_hms_opt(0, 0, 0).unwrap().and_utc())
+            {
+                chart.set_visible_logical_range(LogicalRange::new(-1.0, index as f32 + 10.0));
+            }
+            time += 0.01;
+            let shapes = test_frames::shapes(&ctx, chart, time, vec![]);
+            assert_eq!(
+                chart.price_targets(),
+                Some(accepted),
+                "{case}: accepted answer"
+            );
+            assert!(feed.0.lock().unwrap().is_empty(), "{case}: no new request");
+            assert!(
+                !shapes
+                    .iter()
+                    .any(|shape| matches!(shape, egui::Shape::Text(text)
+                if text.galley.text() == "No analyst price targets for this symbol")),
+                "{case}: covered symbol"
+            );
+            let labels = shapes.iter().filter(|shape| matches!(shape, egui::Shape::Text(text)
+                if ["High ", "Average ", "Low "].iter().any(|prefix| text.galley.text().starts_with(prefix)))).count();
+            let expected = if visible {
+                (3, vec![120.0, 110.0, 80.0])
+            } else {
+                (0, vec![])
+            };
+            assert_eq!(
+                (labels, chart.target_prices()),
+                expected,
+                "{case}: drawing and fitting"
+            );
+            shapes
+        };
+        for (case, bars) in [
+            ("empty", vec![]),
+            (
+                "whitespace only",
+                vec![Bar::whitespace(at(4)), Bar::whitespace(at(5))],
+            ),
+            ("Friday only", vec![friday.clone()]),
+            (
+                "Sunday whitespace",
+                vec![friday.clone(), Bar::whitespace(at(4))],
+            ),
+            (
+                "Monday whitespace",
+                vec![friday.clone(), Bar::whitespace(at(5))],
+            ),
+        ] {
+            chart.set_data(SeriesId::MAIN, bars);
+            check(&mut chart, case, false, &answer);
+        }
+        chart.update(SeriesId::MAIN, monday.clone());
+        let shapes = check(&mut chart, "Monday replaces whitespace", true, &answer);
+        let mapping = chart.get_chart_mapping();
+        let origin = Pos2::new(mapping.idx_to_x(0), mapping.price.price_to_y(130.0));
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|shape| matches!(shape, egui::Shape::Circle(circle)
+            if circle.radius == 3.0 && circle.center.distance(origin) < 0.5))
+                .count(),
+            1
+        );
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(
+                    |shape| matches!(shape, egui::Shape::LineSegment { points, stroke }
+            if stroke.width == 1.5 && points[0].distance(origin) < 0.5)
+                )
+                .count(),
+            3
+        );
+        // Percentages use Monday's 100; all three levels remain below Friday's base of 130.
+        for label in [
+            "High 120.00 (+20.00%)",
+            "Average 110.00 (+10.00%)",
+            "Low 80.00 (-20.00%)",
+        ] {
+            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                if text.galley.text() == label && text.galley.job.sections[0].format.color == theme.chart.candle_down)), "{label}");
+        }
+        for (case, bar) in [
+            ("history starts after publication", monday.clone()),
+            (
+                "Sunday session",
+                Bar::new(at(4), 100.0, 100.0, 100.0, 100.0, 1.0),
+            ),
+        ] {
+            chart.set_data(SeriesId::MAIN, vec![bar]);
+            let shapes = check(&mut chart, case, true, &answer);
+            let mapping = chart.get_chart_mapping();
+            let origin = Pos2::new(mapping.idx_to_x(0), mapping.price.price_to_y(100.0));
+            assert_eq!(
+                shapes
+                    .iter()
+                    .filter(|shape| matches!(shape, egui::Shape::Circle(circle)
+                if circle.radius == 3.0 && circle.center.distance(origin) < 0.5))
+                    .count(),
+                1,
+                "{case}"
+            );
+            for (prefix, color) in [
+                ("High ", theme.chart.candle_up),
+                ("Average ", theme.chart.candle_up),
+                ("Low ", theme.chart.candle_down),
+            ] {
+                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                    if text.galley.text().starts_with(prefix) && text.galley.job.sections[0].format.color == color)), "{case}: {prefix}");
+            }
+        }
+
+        chart.set_data(SeriesId::MAIN, vec![friday.clone()]);
+        let same_date = PriceTargets::new(120.0, 110.0, 80.0, 12, at(2).date_naive(), horizon);
+        chart.reload_price_targets();
+        chart.pump_targets(&ctx);
+        feed.0
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+            .send(Ok(same_date.clone()));
+        check(
+            &mut chart,
+            "publication on latest bar's date",
+            true,
+            &same_date,
+        );
+        chart.reload_price_targets();
+        chart.pump_targets(&ctx);
+        feed.0
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+            .send(Ok(answer.clone()));
+        chart.set_data(SeriesId::MAIN, vec![friday.clone(), monday]);
+        for (case, cutoff, visible) in [
+            ("Monday bar incomplete", Some(at(5)), false),
+            ("Monday bar completed", Some(at(6)), true),
+            ("rewind with Monday retained", Some(at(5)), false),
+            ("exit replay", None, true),
+        ] {
+            chart.set_replay_time(cutoff);
+            check(&mut chart, case, visible, &answer);
         }
     }
 
