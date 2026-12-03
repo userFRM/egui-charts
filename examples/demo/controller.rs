@@ -13431,7 +13431,7 @@ mod tests {
         app.live.set_paused(true);
         settle(&mut app, &ctx);
         *app.chart = Chart::new(BarData::new());
-        let mut bars: Vec<_> = (0..14)
+        let mut bars: Vec<_> = (0..29)
             .map(|i| {
                 let close = 100.0 + f64::from(i % 2);
                 let open = if i == 0 {
@@ -13450,7 +13450,7 @@ mod tests {
             })
             .collect();
         bars.push(Bar::new(
-            start + chrono::TimeDelta::minutes(14),
+            start + chrono::TimeDelta::minutes(29),
             100.0,
             102.0,
             98.0,
@@ -13511,10 +13511,10 @@ mod tests {
         let tinted: Vec<_> = (0..bars.len())
             .filter_map(|i| study.values().value(1, i).map(|value| (i, value)))
             .collect();
-        assert_eq!(tinted, [(14, 100.0625)]);
+        assert_eq!(tinted, [(29, 100.0625)]);
 
         let map = app.chart.get_chart_mapping();
-        let x = map.idx_to_x(14);
+        let x = map.idx_to_x(29);
         let color = egui::Color32::from_rgba_unmultiplied(120, 123, 134, 26);
         let backgrounds: Vec<_> = shapes
             .iter()
@@ -19571,8 +19571,22 @@ mod tests {
     /// Selecting seconds must rebuild the same executions, including the current partial minute.
     #[test]
     fn interval_switch_rebuilds_the_same_executions() {
+        check_interval_switch("2026-12-03T15:31:02Z", false);
+    }
+
+    #[test]
+    fn interval_switch_rebuilds_the_same_executions_at_empty_boundary() {
+        check_interval_switch("2026-12-03T15:30:00Z", true);
+    }
+
+    fn check_interval_switch(now: &str, empty_boundary_bar: bool) {
+        let now = now.parse().unwrap();
         let ctx = egui::Context::default();
-        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            now,
+            true,
+        );
         settle(&mut app, &ctx);
         let frame = |app: &mut DemoApp| {
             finish_feed(&app.live);
@@ -19673,16 +19687,30 @@ mod tests {
         }
         let clock = egui_charts::model::BarClock::new(timeframe)
             .with_timezone(egui_charts::config::TimezoneMode::nyse().to_tz().unwrap());
+        let bars = app.chart.bars(SeriesId::MAIN);
         assert!(
-            app.chart.bars(SeriesId::MAIN).len() >= 210,
+            bars.len() >= 210,
             "coarse intervals need older bar history beyond the trade buffer"
         );
         let last_trade = app.chart.trades(SeriesId::MAIN).last().unwrap().ts;
+        // The current candle may be empty while the newest execution belongs to an older bar.
+        let trade_bar = bars.iter().rfind(|bar| bar.time <= last_trade).unwrap();
         assert_eq!(
-            app.chart.bars(SeriesId::MAIN).last().unwrap().time,
+            trade_bar.time,
             clock.bar_open(last_trade),
-            "feed must use the selected local calendar"
+            "bar holding the newest trade must use the selected local calendar"
         );
+        assert_eq!(app.live.now(), now, "the feed clock must stay frozen");
+        let last_bar = bars.last().unwrap();
+        assert_eq!(last_bar.time, clock.bar_open(now));
+        assert_eq!(
+            last_bar.time > last_trade,
+            empty_boundary_bar,
+            "fixture must cover an empty boundary bar and a bar with executions"
+        );
+        if empty_boundary_bar {
+            assert_eq!(last_bar.volume, 0.0);
+        }
     }
 
     /// After a choice in the time axis menu, the clock shows the time and the zone of the time
