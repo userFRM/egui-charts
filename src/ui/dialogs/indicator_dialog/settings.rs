@@ -4269,7 +4269,7 @@ mod tests {
                 3,
                 &[],
             ),
-            // Nine plot colours and six bar colours.
+            // Nine plot colours, six bar colours and the figure colour.
             (
                 Box::new(profile),
                 None,
@@ -4286,7 +4286,7 @@ mod tests {
                 ],
                 7,
                 7,
-                15,
+                16,
                 &["Call wall", "Put wall"],
             ),
             // Developing, Target and Price line only style drawings.
