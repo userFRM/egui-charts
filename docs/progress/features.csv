@@ -936,6 +936,7 @@ Terminal,Toolbars and panels,Notifications / toasts,incomplete,host,terminal/src
 Terminal,Toolbars and panels,Object tree panel,incomplete,host,terminal/src/drawings.rs,3743
 Terminal,Toolbars and panels,Quick search / command palette,incomplete,host,terminal/src/commands.rs,3938
 Terminal,Toolbars and panels,Selected drawing toolbar,incomplete,host,terminal/src/drawings.rs,3479
+Terminal,Toolbars and panels,Study script editor,incomplete,host,terminal/src/commands.rs;terminal/src/studies.rs;terminal/src/layouts.rs,4671
 Terminal,Toolbars and panels,Time and sales panel,incomplete,host,terminal/src/panels.rs,1755
 Terminal,Toolbars and panels,Zoom in / zoom out buttons in the drawing toolbar,incomplete,host,terminal/src/drawings.rs,3889
 Terminal,Trading panel,Account manager,incomplete,host,terminal/src/trading.rs,3890
