@@ -1466,7 +1466,7 @@ mod tests {
                     );
                     frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
                     let painted = shapes(&ctx, &mut chart, 0.2, vec![Event::PointerGone]);
-                    let count = painted.iter().filter(|shape| matches!(shape, Shape::Text(text) if text.galley.text() == abbr && text.override_text_color == Some(Color32::WHITE))).count();
+                    let count = painted.iter().filter(|shape| matches!(shape, Shape::Text(text) if text.galley.text() == abbr && text.galley.job.sections.iter().all(|section| section.format.color == Color32::WHITE))).count();
                     assert_eq!(
                         count, expected,
                         "{label}: inverted={inverted}, limited={limited}, end={end}"
