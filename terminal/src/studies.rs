@@ -3,9 +3,11 @@
 use super::core::Direction;
 use super::layout::Region;
 use super::{Action, Terminal};
+use egui_charts::localization as l10n;
+use egui_charts::model::TimezoneId;
 use egui_charts::scales::{DefaultPriceFormatter, PriceFormatter, instrument_price_precision};
 use egui_charts::services::{ConflictChoice, StoreKind, UserSettings};
-use egui_charts::studies::{Indicator, IndicatorFactory, StudySource};
+use egui_charts::studies::{Indicator, IndicatorFactory, InputKind, StudySource};
 use egui_charts::ui::Control;
 use egui_charts::ui::context_menu::{ChartContextAction, ContextMenuAction};
 use egui_charts::ui::dialogs::templates::TemplateStore;
@@ -14,6 +16,7 @@ use egui_charts::ui::dialogs::{
 };
 use egui_charts::ui::drawing_toolbar::DrawingToolbarAction;
 use egui_charts::ui::study_editor::{Diagnostic, Severity, StudyEditor, StudyEditorAction};
+use egui_charts::ui::timeframe_toolbar::default_time_zones;
 use egui_charts::ui::top_toolbar::components::indicator_dialog::{
     IndicatorDialog, IndicatorDialogAction, IndicatorPreferences, IndicatorSettingsDialog,
     StudyEdit,
@@ -31,6 +34,7 @@ use std::collections::HashSet;
 pub(super) struct State {
     pub(super) indicators: IndicatorDialog,
     indicator_settings: IndicatorSettingsDialog,
+    zone_entry: ZoneEntry,
     settings_dialog: SettingsDialog,
     /// The chart settings as last applied. The groups that apply a part of them to their own
     /// components (alerts, trading display, bottom bar) read it.
@@ -42,6 +46,37 @@ pub(super) struct State {
     scripts: ScriptCatalog,
     /// The symbol last entered in the recent symbols of the search.
     recorded: Option<String>,
+}
+
+/// The offset entry beside the time zone choices of a study's settings.
+#[derive(Default)]
+struct ZoneEntry {
+    /// The open study, when it has a time zone input to offer the entered zones to.
+    study: Option<SeriesId>,
+    text: String,
+    /// The zones entered so far, offered before the default list. An entry that does not parse
+    /// leaves them as they were.
+    entered: Vec<TimezoneId>,
+    invalid: bool,
+}
+
+impl ZoneEntry {
+    /// Offers the zone `text` names, a fixed offset such as `GMT+0630` or `UTC-3`, to the
+    /// settings dialog. Returns the zones to list when the zone is new.
+    fn add(&mut self) -> Option<Vec<TimezoneId>> {
+        let Some(zone) = TimezoneId::named(self.text.trim()) else {
+            self.invalid = true;
+            return None;
+        };
+        self.invalid = false;
+        self.text.clear();
+        let defaults = default_time_zones();
+        if defaults.contains(&zone) || self.entered.contains(&zone) {
+            return None;
+        }
+        self.entered.push(zone);
+        Some(self.entered.iter().cloned().chain(defaults).collect())
+    }
 }
 
 /// Script documents use the same `source` field as the demo's `StoreKind::Scripts` catalog.
@@ -532,6 +567,62 @@ impl Terminal {
         {
             self.emit(Action::TopToolbar(TopToolbarAction::OpenCompare));
         }
+        let zoned = self.studies.indicator_settings.is_open()
+            && self.chart().indicators().any(|(study, indicator)| {
+                study == id
+                    && indicator
+                        .inputs()
+                        .iter()
+                        .any(|input| matches!(input.kind, InputKind::TimeZone { .. }))
+            });
+        let entry = &mut self.studies.zone_entry;
+        entry.study = zoned.then_some(id);
+        entry.text.clear();
+        entry.invalid = false;
+    }
+
+    /// Shows the entry for a signed GMT or UTC offset above the study settings. The zone it
+    /// names joins the zone choices of the dialog, and the dialog applies the one picked.
+    fn show_zone_entry(&mut self, ctx: &egui::Context) {
+        let state = &mut self.studies;
+        if !state.indicator_settings.is_open() {
+            state.zone_entry.study = None;
+        }
+        if state.zone_entry.study.is_none() {
+            return;
+        }
+        let entry = &mut state.zone_entry;
+        let mut add = false;
+        egui::Window::new(l10n::text(ctx, "Time zone offset"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -8.0])
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let name = l10n::text(ui.ctx(), "Session time zone offset");
+                    ui.label(name.as_str());
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut entry.text)
+                            .hint_text("GMT+0530, UTC-3")
+                            .desired_width(120.0),
+                    );
+                    ui.ctx()
+                        .accesskit_node_builder(field.id, |node| node.set_label(name.as_str()));
+                    add = ui.button(l10n::text(ui.ctx(), "Add")).clicked()
+                        || (field.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                });
+                if entry.invalid {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        l10n::text(ui.ctx(), "Not a signed GMT or UTC offset."),
+                    );
+                }
+            });
+        if add && let Some(zones) = entry.add() {
+            state.indicator_settings.set_time_zones(zones);
+        }
     }
 
     /// Applies the display settings to the chart as one undoable step. Settings the chart
@@ -599,6 +690,7 @@ impl Terminal {
     }
 
     fn show_study_dialogs(&mut self, ctx: &egui::Context) {
+        self.show_zone_entry(ctx);
         let theme = &self.theme;
         let chart = &self.charts[self.active];
         let state = &mut self.studies;
@@ -1726,6 +1818,106 @@ mod tests {
         assert_eq!(
             terminal.chart().indicator_inputs(restored_custom_id),
             Some("Interval 60 Ticks")
+        );
+    }
+
+    /// Typing a signed offset beside the session zones offers it to the settings dialog, which
+    /// applies the pick; an entry that is no offset leaves the zones as they were.
+    #[test]
+    fn session_settings_accept_a_signed_gmt_offset() {
+        use egui_charts::studies::TradingSessions;
+
+        let mut terminal = terminal();
+        let id = terminal
+            .chart_mut()
+            .add_indicator(Box::new(TradingSessions::new()));
+        terminal.open_study_settings(id);
+        assert!(terminal.studies.zone_entry.study.is_some());
+        frame(&mut terminal, SIZE, vec![]);
+        let shown = frame(&mut terminal, SIZE, vec![]);
+        assert!(shown.painted_text_at("Session time zone offset").is_some());
+        let entry = shown
+            .text_at("Session time zone offset")
+            .expect("the settings offer an offset entry");
+        let enter = |terminal: &mut Terminal, text: &str| {
+            let at = frame(terminal, SIZE, vec![])
+                .text_at("Session time zone offset")
+                .unwrap_or(entry);
+            click(terminal, SIZE, at);
+            // Replaces what an earlier entry left in the field.
+            frame(
+                terminal,
+                SIZE,
+                vec![test_support::key(egui::Key::A, egui::Modifiers::COMMAND)],
+            );
+            frame(terminal, SIZE, vec![Event::Text(text.to_owned())]);
+            frame(
+                terminal,
+                SIZE,
+                vec![test_support::key(egui::Key::Enter, egui::Modifiers::NONE)],
+            )
+        };
+
+        enter(&mut terminal, "GMT+25");
+        assert!(terminal.studies.zone_entry.entered.is_empty());
+        assert!(terminal.studies.zone_entry.invalid);
+        let shown = frame(&mut terminal, SIZE, vec![]);
+        assert!(
+            shown
+                .painted_text_at("Not a signed GMT or UTC offset.")
+                .is_some()
+        );
+
+        enter(&mut terminal, "GMT+0630");
+        let entered = &terminal.studies.zone_entry.entered;
+        assert_eq!(entered.len(), 1, "{:?}", terminal.studies.zone_entry.text);
+        assert_eq!(entered[0].name(), "+06:30");
+        enter(&mut terminal, "GMT+ZZ");
+        assert_eq!(terminal.studies.zone_entry.entered.len(), 1);
+
+        let shown = frame(&mut terminal, SIZE, vec![]);
+        let at = shown.painted_text_at("Asia/Tokyo").unwrap();
+        click(&mut terminal, SIZE, at);
+        let at = frame(&mut terminal, SIZE, vec![])
+            .painted_text_at("+06:30")
+            .expect("the offset is a zone choice");
+        click(&mut terminal, SIZE, at);
+        let at = frame(&mut terminal, SIZE, vec![]).text_at("Apply").unwrap();
+        click(&mut terminal, SIZE, at);
+        frame(&mut terminal, SIZE, vec![]);
+
+        let zone = |terminal: &Terminal| {
+            terminal
+                .chart()
+                .indicators()
+                .find(|(study, _)| *study == id)
+                .and_then(|(_, study)| {
+                    study
+                        .inputs()
+                        .into_iter()
+                        .find(|input| input.id == "zone [0]")
+                        .map(|input| input.value)
+                })
+        };
+        assert_eq!(zone(&terminal), Some(InputValue::TimeZone("+06:30".into())));
+
+        let factory = IndicatorFactory::new();
+        let saved = terminal.chart().snapshot_with(&factory).unwrap();
+        let mut restored = self::terminal();
+        restored.chart_mut().restore_with(&saved, &factory).unwrap();
+        let (restored_id, _) = restored
+            .chart()
+            .indicators()
+            .find(|(_, study)| study.name() == "Trading Sessions")
+            .unwrap();
+        let restored_zone = restored
+            .chart()
+            .indicators()
+            .find(|(study, _)| *study == restored_id)
+            .and_then(|(_, study)| study.inputs().into_iter().find(|i| i.id == "zone [0]"));
+        assert_eq!(
+            restored_zone.map(|input| input.value),
+            Some(InputValue::TimeZone("+06:30".into()))
         );
     }
 }
