@@ -114,8 +114,11 @@ at `before`: its first bar starts the answered span, or an empty page uses
 Earlier unanswered history remains requestable; `count` still limits the number of bars.
 Use [`FootprintPage::unavailable(from, before)`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/data/struct.FootprintPage.html#method.unavailable)
 when the recording cannot supply that span. This is not empty history or a transport error.
-The chart skips automatic retries of that span until refresh/reconnect and continues loading
-other required history. `is_available()` is true only for complete/confirmed-empty replies.
+The chart skips automatic prepared-page retries of that span until refresh/reconnect and
+continues loading other required history. Volume Footprint and Session Volume Profile request
+trades on demand when prepared rows are unavailable. Complete trade bars can fill the gap;
+bars already covered by prepared history are not counted twice. `is_available()` is true
+only for complete/confirmed-empty replies.
 
 The chart requests missing spans needed by its viewport or footprint studies, including
 internal gaps. Internal fills use clock-aligned boundaries and leave the initial exclusive

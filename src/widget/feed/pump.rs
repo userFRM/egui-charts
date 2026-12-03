@@ -1119,6 +1119,12 @@ impl Chart {
                 input.refresh_footprint_coverage(&link.trades, None, None);
             }
         }
+        if !reset
+            && rejected == 0
+            && let Err(error) = self.fill_unavailable_footprints(link)
+        {
+            self.feed.last_error = Some(error);
+        }
         link.trade_cursor = continuation;
         link.trades_complete |=
             // The latest page can repeat a retained tape without reaching its oldest execution.
@@ -1163,11 +1169,12 @@ impl Chart {
             }
         }
         (executions || wants_prepared)
-            && (!wants_prepared || link.footprints_stopped || link.footprints_complete)
-            && link
-                .footprint
-                .as_ref()
-                .is_none_or(|flow| flow.live.prepared_before().is_none())
+            && (!link.footprint_unavailable.is_empty()
+                || ((!wants_prepared || link.footprints_stopped || link.footprints_complete)
+                    && link
+                        .footprint
+                        .as_ref()
+                        .is_none_or(|flow| flow.live.prepared_before().is_none())))
     }
 
     /// Asks for trades older than the oldest held once the view reaches it, for the order flow

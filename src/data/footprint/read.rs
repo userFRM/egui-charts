@@ -712,6 +712,43 @@ impl FootprintState {
         (from < end).then_some((from, end))
     }
 
+    /// Move the newest run of whole raw bars in a refused window. Never bridge an unknown slot.
+    #[cfg(feature = "widget")]
+    pub(crate) fn take_complete_span(
+        raw: &mut Footprint,
+        mut from: DateTime<Utc>,
+        mut before: DateTime<Utc>,
+    ) -> Option<(std::ops::Range<DateTime<Utc>>, Self)> {
+        if let Some(cut) = raw.incomplete_through.filter(|cut| *cut >= from) {
+            from = raw.clock.next_open(cut)?;
+        }
+        for &(first, last) in raw.missing_bars.iter().rev() {
+            if last < from {
+                break;
+            }
+            if first < before {
+                if last < before
+                    && let Some(next) = raw.clock.next_open(last)
+                    && next < before
+                {
+                    from = from.max(next);
+                    break;
+                }
+                before = first;
+            }
+        }
+        if from >= before {
+            return None;
+        }
+        let mut page = Footprint::new(raw.clock.clone(), raw.tick_size, raw.ticks_per_row).ok()?;
+        for (time, bar) in raw.bars.extract_if(from..before, |_, _| true) {
+            raw.rows -= bar.levels.len();
+            page.rows += bar.levels.len();
+            page.bars.insert(time, bar);
+        }
+        Some((from..before, Self::new(page)))
+    }
+
     /// Insert an aligned, validated page without replacing held rows or their shared owners.
     /// Coverage is recorded separately, including for answers containing no bars.
     #[cfg(feature = "widget")]

@@ -1,8 +1,12 @@
 //! Prepared pages use the normal request lifecycle and retain their rows outside the tape.
 
 use super::pump::non_progressing;
-use super::{FeedLink, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN};
-use crate::data::{FeedError, FootprintPage, FootprintRequest, FootprintState, StudyDataRequest};
+use super::{
+    FOOTPRINT_BARS, FOOTPRINT_ROWS, FeedLink, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN,
+};
+use crate::data::{
+    FeedError, Footprint, FootprintPage, FootprintRequest, FootprintState, StudyDataRequest,
+};
 use crate::model::ChartType;
 use crate::widget::Chart;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -170,6 +174,8 @@ impl Chart {
         let Some(tick_size) = link.footprint_tick_size() else {
             return;
         };
+        // An unavailable first answer gives paging a cursor, not a prepared/live join.
+        let cutoff = cutoff.or_else(|| link.footprint_unavailable.last().map(|&(_, end)| end));
         let (before, since) = if let Some(cutoff) = cutoff {
             let Some((from, through)) = self.footprint_demand(studies) else {
                 return;
@@ -328,6 +334,10 @@ impl Chart {
                 "internal footprint fills must be aligned and precede the live boundary",
             ));
         }
+        if !supplied && prepared.is_none() {
+            link.suppress_footprint_span(from, before);
+            return Ok(());
+        }
         let retain = link
             .footprint
             .as_ref()
@@ -357,6 +367,22 @@ impl Chart {
         if !supplied && from < end {
             link.suppress_footprint_span(from, end);
         }
+        self.publish_footprint_span(link, from, before, supplied)?;
+        if !supplied {
+            self.fill_unavailable_footprints(link)?;
+        }
+        link.footprints_complete |=
+            page.end_of_history || (available && empty && continuation.is_none());
+        Ok(())
+    }
+
+    fn publish_footprint_span(
+        &self,
+        link: &FeedLink,
+        from: DateTime<Utc>,
+        before: DateTime<Utc>,
+        supplied: bool,
+    ) -> Result<(), FeedError> {
         let held = link.footprint.as_ref().unwrap();
         for (input, _) in &link.study_inputs {
             if input.is_footprint() {
@@ -370,8 +396,44 @@ impl Chart {
                 )?;
             }
         }
-        link.footprints_complete |=
-            page.end_of_history || (available && empty && continuation.is_none());
+        Ok(())
+    }
+
+    pub(super) fn fill_unavailable_footprints(&self, link: &mut FeedLink) -> Result<(), FeedError> {
+        if link.footprint_unavailable.is_empty() || link.trades.len() == 0 {
+            return Ok(());
+        }
+        let Some(cutoff) = link
+            .footprint
+            .as_ref()
+            .and_then(|f| f.live.prepared_before())
+        else {
+            return Ok(());
+        };
+        let boundary = link.clock.instant_open(cutoff);
+        for i in 0..link.footprint_unavailable.len() {
+            let (start, end) = link.footprint_unavailable[i];
+            let mut end = end.min(boundary);
+            while let Some((from, before)) =
+                link.footprint.as_ref().unwrap().history_gap(start, end)
+            {
+                end = from;
+                if from >= before {
+                    break;
+                }
+                let mut raw = link.trades_in_footprint_gap(from, before)?;
+                let mut until = before;
+                while let Some((span, page)) =
+                    FootprintState::take_complete_span(&mut raw, from, until)
+                {
+                    until = span.start;
+                    let held = link.footprint.as_mut().unwrap();
+                    held.insert_prepared(page, span.start, span.end)?;
+                    held.record_prepared_span(span.start, span.end, true);
+                    self.publish_footprint_span(link, span.start, span.end, true)?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -384,17 +446,67 @@ impl FeedLink {
             .filter(|tick| tick.is_finite() && *tick > 0.0)
     }
 
+    /// Aggregate only the refused window, in exchange order, under the usual raw-row budget.
+    fn trades_in_footprint_gap(
+        &self,
+        from: DateTime<Utc>,
+        before: DateTime<Utc>,
+    ) -> Result<Footprint, FeedError> {
+        let start = self.clock.bar_start(from);
+        let end = self.clock.bar_start(before);
+        let tick = self.footprint.as_ref().unwrap().live.tick_size();
+        let mut raw = Footprint::new(self.clock.clone(), tick, 1)?;
+        raw.set_budget(FOOTPRINT_BARS, FOOTPRINT_ROWS);
+        let mut trades: Vec<_> = self
+            .trades
+            .iter()
+            .filter(|t| start <= t.ts && t.ts < end)
+            .collect();
+        trades.sort_by_key(|t| t.ts);
+        for trade in trades {
+            raw.push(trade)?;
+        }
+        if let Some(cut) = self
+            .trades
+            .lost_until()
+            .or_else(|| self.unconfirmed_start())
+        {
+            raw.received_from(cut);
+        }
+        raw.refresh_trade_coverage(
+            start,
+            &self.trades,
+            Some(start),
+            self.trades.retained_until(),
+        );
+        if let (Some(first), Some(last)) = (
+            self.trades.first_retained_until(),
+            self.trades.retained_until(),
+        ) {
+            raw.add_missing(first, last);
+        }
+        Ok(raw)
+    }
+
     /// Skip only context-local unavailable intervals, without walking retained bars.
     fn footprint_gap(
         &self,
         from: DateTime<Utc>,
         mut before: DateTime<Utc>,
     ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        let flow = self.footprint.as_ref()?;
+        let flow = self
+            .footprint
+            .as_ref()
+            .filter(|flow| flow.live.prepared_before().is_some());
         while from < before {
-            let (start, end) = flow.history_gap(from, before)?;
+            let (start, end) = match flow {
+                Some(flow) => flow.history_gap(from, before)?,
+                None => (from, before),
+            };
             if self.footprints_complete
-                && flow.view().covered_from().is_some_and(|held| end <= held)
+                && flow
+                    .and_then(|flow| flow.view().covered_from())
+                    .is_some_and(|held| end <= held)
             {
                 return None;
             }

@@ -711,7 +711,17 @@ impl Footprint {
         lost_from: Option<DateTime<Utc>>,
         retained: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
-        let before = self.prepared_before()?;
+        self.refresh_trade_coverage(self.prepared_before()?, trades, lost_from, retained)
+    }
+
+    #[cfg(feature = "widget")]
+    pub(crate) fn refresh_trade_coverage(
+        &mut self,
+        before: DateTime<Utc>,
+        trades: &super::trades::Trades,
+        lost_from: Option<DateTime<Utc>>,
+        retained: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
         let after = |at: DateTime<Utc>| {
             at.checked_add_signed(chrono::TimeDelta::nanoseconds(1))
                 .unwrap_or(DateTime::<Utc>::MAX_UTC)

@@ -31,6 +31,171 @@ fn deliver(feed: &Script, chart: &mut Chart, frames: &mut Frames, page: Footprin
     frames.run(chart);
 }
 
+fn five_bar_tape() -> Vec<Tick> {
+    [3.0, 5.0, 7.0, 11.0, 13.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, lots)| {
+            Tick::new(
+                at(i as i64),
+                100.0,
+                lots,
+                Some(crate::model::OrderSide::Buy),
+            )
+        })
+        .collect()
+}
+
+fn assert_five_bar_profile(chart: &mut Chart, frames: &mut Frames) {
+    frames.run(chart);
+    let view = prepared_view(chart);
+    let rows: Vec<_> = view
+        .complete_bars(at(0)..at(5))
+        .map(|b| (b.time, b.levels.get(&100).unwrap().ask))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (at(0), 3.0),
+            (at(1), 5.0),
+            (at(2), 7.0),
+            (at(3), 11.0),
+            (at(4), 13.0)
+        ]
+    );
+    assert_eq!(view.profile(at(0), at(4)).levels[&100].ask, 39.0);
+    assert!(view.span_is_complete(at(0), at(4)));
+    #[cfg(feature = "studies")]
+    if chart.chart_type == ChartType::SessionVolumeProfile {
+        chart.set_trade_profile_settings(crate::model::TradeProfileSettings {
+            rows: crate::model::ProfileRows::Feed,
+            values: true,
+            ..Default::default()
+        });
+        chart.apply_synced_time_scale(80.0, 1.0);
+        let painted = shapes(&frames.ctx, chart, frames.time + 1.0 / 60.0, vec![]);
+        let values: Vec<_> = painted
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text().contains(" × ") => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, ["0 × 39"]);
+    }
+}
+
+#[test]
+fn unavailable_first_span_requests_trades_on_demand() {
+    for kind in [
+        ChartType::VolumeFootprint,
+        #[cfg(feature = "studies")]
+        ChartType::SessionVolumeProfile,
+    ] {
+        for (from, before) in [(0, at(5)), (2, at(4) + TimeDelta::seconds(30))] {
+            let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, true);
+            assert!(feed.trades.lock().unwrap().is_empty());
+            deliver(
+                &feed,
+                &mut chart,
+                &mut frames,
+                FootprintPage::unavailable(at(from), before),
+            );
+            assert_eq!(feed.trades.lock().unwrap().len(), 1);
+            let tape = five_bar_tape();
+            if from == 2 {
+                deliver(
+                    &feed,
+                    &mut chart,
+                    &mut frames,
+                    prepared_page(&tape[..2], at(2), true),
+                );
+            }
+            assert!(feed.footprints.lock().unwrap().is_empty());
+            feed.trades
+                .lock()
+                .unwrap()
+                .remove(0)
+                .send(Ok(TradePage::new(tape, true)));
+            assert_five_bar_profile(&mut chart, &mut frames);
+        }
+    }
+}
+
+#[test]
+fn unavailable_older_span_counts_complete_trades_once() {
+    for kind in [
+        ChartType::VolumeFootprint,
+        #[cfg(feature = "studies")]
+        ChartType::SessionVolumeProfile,
+    ] {
+        for raw_first in [true, false] {
+            let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, !raw_first);
+            let tape = five_bar_tape();
+            if raw_first {
+                feed.trades
+                    .lock()
+                    .unwrap()
+                    .remove(0)
+                    .send(Ok(TradePage::new(tape.clone(), true)));
+                frames.run(&mut chart);
+            }
+            deliver(
+                &feed,
+                &mut chart,
+                &mut frames,
+                prepared_page(&tape[2..], at(5), false),
+            );
+            #[cfg(feature = "studies")]
+            let input = {
+                chart.add_indicator(
+                    crate::studies::IndicatorFactory::new()
+                        .create("Vol Profile FR")
+                        .unwrap(),
+                );
+                frames.run(&mut chart);
+                missing_history_input(&chart)
+            };
+            deliver(
+                &feed,
+                &mut chart,
+                &mut frames,
+                FootprintPage::unavailable(at(0), at(2)),
+            );
+            if !raw_first {
+                assert_eq!(prepared_view(&chart).profile(at(0), at(4)).ask, 31.0);
+                feed.trades
+                    .lock()
+                    .unwrap()
+                    .remove(0)
+                    .send(Ok(TradePage::new(tape, false)));
+                frames.run(&mut chart);
+                assert_eq!(
+                    prepared_view(&chart).profile(at(0), at(4)).ask,
+                    36.0,
+                    "the oldest raw bar is still unproven"
+                );
+                feed.trades
+                    .lock()
+                    .unwrap()
+                    .remove(0)
+                    .send(Ok(TradePage::new(vec![], true)));
+                frames.run(&mut chart);
+            }
+            assert_five_bar_profile(&mut chart, &mut frames);
+            #[cfg(feature = "studies")]
+            assert_eq!(
+                input
+                    .footprint_snapshot(at(0))
+                    .bars(..)
+                    .map(|b| b.ask)
+                    .sum::<f64>(),
+                39.0
+            );
+        }
+    }
+}
+
 #[test]
 fn explicit_partial_slots_preserve_rows_but_exclude_only_marked_executions() {
     for shared in [false, true] {
