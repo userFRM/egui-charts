@@ -369,6 +369,39 @@ impl Terminal {
         })
     }
 
+    fn replace_applied_study(&mut self, title: &str, script: &Script) -> Result<(), String> {
+        let chart = self.chart();
+        let previous: Vec<_> = chart
+            .indicators()
+            .filter(|(_, study)| study.registered_name() == title)
+            .map(|(id, _)| id)
+            .collect();
+        if previous.is_empty() {
+            return self.try_add_study(Box::new(script.study()));
+        }
+
+        // A script made with its default inputs does not read another chart study.
+        // Check room for its replacement before touching the current chart.
+        let kept = chart.indicators().count() - previous.len();
+        if chart.study_limit().is_some_and(|limit| kept >= limit) {
+            return Err("Study limit reached".to_owned());
+        }
+        if previous
+            .iter()
+            .any(|&id| !chart.indicator_user_edit_enabled(id))
+        {
+            return Err(format!("The study {title} is read-only."));
+        }
+        self.user_action(|terminal| {
+            let chart = terminal.chart_mut();
+            for id in previous {
+                chart.remove_series(id);
+            }
+            chart.add_indicator(Box::new(script.study()));
+        });
+        Ok(())
+    }
+
     pub(super) fn open_study_script(&mut self) {
         self.retry_script_catalog();
         self.studies.script_open = true;
@@ -435,27 +468,40 @@ impl Terminal {
         }
         let title = script.name().to_owned();
         let scripts = &self.studies.scripts;
+        let saved_source = scripts
+            .store
+            .entries()
+            .get(&title)
+            .and_then(|document| document.get("source"))
+            .and_then(Value::as_str);
+        if let Some(saved_source) = saved_source {
+            if Script::compile(&title, saved_source, &IndicatorFactory::new())
+                .is_ok_and(|saved| saved.places_orders())
+            {
+                return Err(format!(
+                    "{title} is saved as a strategy. Apply this study under another title."
+                ));
+            }
+        } else if self.studies.indicators.factory().has(&title) {
+            return Err(format!(
+                "A study is already registered as {title}. Choose another title."
+            ));
+        }
         let retry = scripts.unsaved.contains(&title)
-            && scripts
-                .store
-                .entries()
-                .get(&title)
-                .and_then(|document| document.get("source"))
-                .and_then(Value::as_str)
-                == Some(&source)
+            && saved_source == Some(&source)
             && self
                 .chart()
                 .indicators()
                 .any(|(_, study)| study.registered_name() == title);
         if !retry {
-            self.try_add_study(Box::new(script.study()))?;
+            self.replace_applied_study(&title, &script)?;
         }
         let state = &mut self.studies;
+        state
+            .scripts
+            .store
+            .save(&title, json!({ "source": source }))?;
         if has_storage {
-            state
-                .scripts
-                .store
-                .save(&title, json!({ "source": source }))?;
             state.scripts.unsaved.insert(title.clone());
             state.scripts.writing = Some(title.clone());
         }
@@ -633,6 +679,88 @@ mod tests {
     use egui_charts::studies::{InputValue, SMA};
     use egui_charts::ui::dialogs::SeriesContextMenuAction;
     use egui_charts::widget::settings::{BackgroundType, PrecisionMode, WatermarkMode};
+
+    fn apply_editor_script(terminal: &mut Terminal, title: &str, source: &str) {
+        terminal.open_study_script();
+        terminal
+            .studies
+            .script_editor
+            .as_mut()
+            .unwrap()
+            .open_document(title, source);
+        let apply = (0..6)
+            .find_map(|_| frame(terminal, SIZE, vec![]).painted_text_at("Apply"))
+            .expect("the editor offers Apply");
+        click(terminal, SIZE, apply);
+    }
+
+    #[test]
+    fn script_editor_replaces_the_same_title_as_one_undoable_edit() {
+        let title = "Session average";
+        let mut terminal = terminal();
+        let current = |terminal: &Terminal| {
+            terminal
+                .chart()
+                .indicators()
+                .filter(|(_, study)| study.registered_name() == title)
+                .map(|(id, study)| (id, study.line_names()[0].clone()))
+                .collect::<Vec<_>>()
+        };
+
+        apply_editor_script(&mut terminal, title, "plot(\"Original\", 7.0);");
+        let original = current(&terminal);
+        assert_eq!(original.len(), 1);
+        apply_editor_script(&mut terminal, title, "plot(\"Edited\", 11.0);");
+        let edited = current(&terminal);
+        assert_eq!(edited.len(), 1);
+        assert_eq!(edited[0].1, "Edited");
+        assert!(terminal.chart_mut().undo());
+        assert_eq!(current(&terminal), original);
+        assert!(terminal.chart_mut().redo());
+        assert_eq!(current(&terminal), edited);
+
+        let count = terminal.chart().indicators().count();
+        terminal.chart_mut().set_study_limit(Some(count));
+        apply_editor_script(&mut terminal, title, "plot(\"At limit\", 15.0);");
+        let at_limit = current(&terminal);
+        assert_eq!(at_limit.len(), 1);
+        assert_eq!(at_limit[0].1, "At limit");
+        terminal.chart_mut().set_study_limit(Some(count - 1));
+        apply_editor_script(&mut terminal, title, "plot(\"Refused\", 17.0);");
+        assert_eq!(current(&terminal), at_limit);
+        assert!(terminal.chart_mut().undo());
+        assert_eq!(current(&terminal), edited);
+    }
+
+    #[test]
+    fn script_editor_refuses_a_saved_strategy_title() {
+        let title = "Stored strategy";
+        let source = "if close > close[1] { entry(\"Long\", \"long\"); }";
+        assert!(
+            Script::compile(title, source, &IndicatorFactory::new())
+                .unwrap()
+                .places_orders()
+        );
+        let storage = Arc::new(MemoryStorage::default());
+        let mut catalog = TemplateStore::new(StoreKind::Scripts);
+        let ctx = egui::Context::default();
+        catalog.set_storage(storage.clone());
+        catalog.poll(&ctx);
+        catalog.save(title, json!({ "source": source })).unwrap();
+        catalog.poll(&ctx);
+        let original = storage.get(StoreKind::Scripts, title).unwrap();
+
+        let mut terminal = Terminal::new(Arc::new(TestFeed)).with_storage(storage.clone());
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let before = terminal.chart().indicators().count();
+        apply_editor_script(&mut terminal, title, "plot(\"Not a strategy\", 3.0);");
+        assert_eq!(terminal.chart().indicators().count(), before);
+        assert!(terminal.flush_storage());
+        assert_eq!(storage.get(StoreKind::Scripts, title).unwrap(), original);
+        assert!(!terminal.studies.indicators.factory().has(title));
+    }
 
     #[test]
     fn applied_scripts_reopen_with_terminal_layouts() {
