@@ -186,7 +186,7 @@ impl FeedLink {
         if let Some(flow) = self
             .footprint
             .as_mut()
-            .filter(|flow| flow.live.prepared_before().is_some())
+            .filter(|flow| flow.live.replay_before().is_some() && flow.live.clock() == &self.clock)
         {
             flow.live.rebuild_prepared(&self.trades);
         } else if self.footprint.is_some() {

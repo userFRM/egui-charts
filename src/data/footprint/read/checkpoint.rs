@@ -189,6 +189,7 @@ impl PackedFootprintState {
                 placement: Default::default(),
                 covered_from: self.covered_from,
                 prepared: None,
+                frozen_before: None,
                 revision: next_revision(),
             },
             pages: Vec::new(),

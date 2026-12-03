@@ -174,6 +174,14 @@ bars or the chart bars instead, so it keeps the volume of every bar. Hosts const
 from an owned footprint pass `executions: Some((&footprint).into())`. Replay and independent
 trade-driven studies still require individual executions.
 
+Completed time-based footprint bars retain their known executions independently of the raw
+tape, under the chart's existing 5,000-bar and 50,000-row budget. Tape eviction freezes the
+completed prefix; history overlap replays only executions after that boundary. Session totals
+do not fall when tape rows expire. Missing coverage stays missing, and loss inside the current
+bar still marks that bar incomplete. Explicit reload, feed replacement and replay reset discard
+the prefix so corrected history can replace it. Study inputs retain their existing aggregate
+budgets. These data changes add no saved setting or template upgrade.
+
 ## Liquidity
 
 Call [`Chart::set_liquidity_heatmap(true)`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.set_liquidity_heatmap) on a chart with a feed and an instrument tick size.

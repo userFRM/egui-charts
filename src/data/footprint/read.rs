@@ -62,6 +62,65 @@ impl PreparedPage {
     }
 }
 
+/// Merge disjoint owners in time order even when a prepared page arrives after raw retention.
+struct MergeBars<'a, A, B> {
+    a: A,
+    b: B,
+    front: [Option<FootprintBarView<'a>>; 2],
+    back: [Option<FootprintBarView<'a>>; 2],
+}
+fn merge_bars<'a, A, B>(a: A, b: B) -> MergeBars<'a, A, B> {
+    MergeBars {
+        a,
+        b,
+        front: [None; 2],
+        back: [None; 2],
+    }
+}
+impl<'a, A, B> Iterator for MergeBars<'a, A, B>
+where
+    A: DoubleEndedIterator<Item = FootprintBarView<'a>>,
+    B: DoubleEndedIterator<Item = FootprintBarView<'a>>,
+{
+    type Item = FootprintBarView<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.front[0] = self.front[0]
+            .or_else(|| self.a.next())
+            .or_else(|| self.back[0].take());
+        self.front[1] = self.front[1]
+            .or_else(|| self.b.next())
+            .or_else(|| self.back[1].take());
+        let side = match self.front {
+            [Some(a), Some(b)] => usize::from(a.time > b.time),
+            [Some(_), None] => 0,
+            [None, Some(_)] => 1,
+            _ => return None,
+        };
+        self.front[side].take()
+    }
+}
+impl<'a, A, B> DoubleEndedIterator for MergeBars<'a, A, B>
+where
+    A: DoubleEndedIterator<Item = FootprintBarView<'a>>,
+    B: DoubleEndedIterator<Item = FootprintBarView<'a>>,
+{
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.back[0] = self.back[0]
+            .or_else(|| self.a.next_back())
+            .or_else(|| self.front[0].take());
+        self.back[1] = self.back[1]
+            .or_else(|| self.b.next_back())
+            .or_else(|| self.front[1].take());
+        let side = match self.back {
+            [Some(a), Some(b)] => usize::from(a.time < b.time),
+            [Some(_), None] => 0,
+            [None, Some(_)] => 1,
+            _ => return None,
+        };
+        self.back[side].take()
+    }
+}
+
 /// Borrowed executions across owned bars and immutable prepared history, without copying rows.
 /// Construct from an owned [`Footprint`] with `(&footprint).into()`. Chart drawing callbacks
 /// receive the same view over their feed's shared history. Available with `widget` or `studies`.
@@ -106,8 +165,10 @@ impl<'a> FootprintView<'a> {
         self.pages
             .first()
             .map(|page| page.first)
-            .or_else(|| self.closed.first().map(|bar| bar.time))
-            .or_else(|| self.flow.bars.first_key_value().map(|(time, _)| *time))
+            .into_iter()
+            .chain(self.closed.first().map(|bar| bar.time))
+            .chain(self.flow.bars.first_key_value().map(|(time, _)| *time))
+            .min()
     }
     pub(crate) fn covered_from(self) -> Option<DateTime<Utc>> {
         self.flow.covered_from.or_else(|| self.first_time())
@@ -163,18 +224,18 @@ impl<'a> FootprintView<'a> {
             Bound::Included(time) => bar.time <= time,
             Bound::Excluded(time) => bar.time < time,
         });
-        shared
-            .chain(
+        merge_bars(
+            shared,
+            merge_bars(
                 self.closed[first.min(last)..last]
                     .iter()
                     .map(|bar| bar.as_ref().into()),
-            )
-            .chain(
                 self.flow
                     .bars
                     .range((start, end))
                     .map(|(_, bar)| bar.into()),
-            )
+            ),
+        )
     }
     /// Match aligned opens directly; use the clock for other timestamps and seek across gaps.
     #[cfg(feature = "widget")]
@@ -327,18 +388,18 @@ impl FootprintState {
 
     #[cfg(feature = "widget")]
     fn share_owned_before(&mut self, open: DateTime<Utc>) {
-        if self
+        let from = self
             .live
-            .bars
-            .first_key_value()
-            .is_none_or(|(at, _)| *at >= open)
-        {
+            .frozen_before
+            .map_or(DateTime::<Utc>::MIN_UTC, |before| {
+                self.live.clock.instant_open(before)
+            });
+        if from >= open || self.live.bars.range(from..open).next().is_none() {
             return;
         }
         let tail = self.live.bars.split_off(&open);
-        let bars: Vec<_> = std::mem::replace(&mut self.live.bars, tail)
-            .into_values()
-            .collect();
+        let bars: Vec<_> = self.live.bars.split_off(&from).into_values().collect();
+        self.live.bars.extend(tail);
         self.live.rows -= bars.iter().map(|bar| bar.levels.len()).sum::<usize>();
         let owner = PreparedPage {
             first: bars[0].time,
@@ -371,30 +432,83 @@ impl FootprintState {
         self.pages = pages;
     }
 
-    /// Share admitted history and its boundary seed, without copying the live suffix.
+    /// Share the frozen prefix and prepared owners, without replaying their raw executions.
     #[cfg(feature = "widget")]
     pub(crate) fn prepared_snapshot(&self) -> Option<Self> {
-        self.live.prepared_before()?;
-        let live = Footprint {
-            clock: self.live.clock.clone(),
-            bars: Default::default(),
-            trade_bars: Default::default(),
-            trade_starts: Default::default(),
-            pending: Default::default(),
-            rows: 0,
-            missing: self.live.missing.clone(),
-            partial_slots: self.live.partial_slots.clone(),
-            missing_bars: self.live.missing_bars.clone(),
-            placement: Default::default(),
-            prepared: self.live.prepared.clone(),
-            ..self.live
+        let before = self.live.replay_before()?;
+        let open = self.live.clock.instant_open(before);
+        let mut copy = self.snapshot(DateTime::<Utc>::MIN_UTC, Some(open));
+        copy.live.prepared = self.live.prepared.clone();
+        Some(copy)
+    }
+
+    /// Keep certified raw bars outside a newly admitted prepared page. Their executions no
+    /// longer exist in the tape, so the page must not trigger a replay of that prefix.
+    #[cfg(feature = "widget")]
+    pub(crate) fn retain_frozen(&mut self, previous: &Self) {
+        let Some(before) = previous.live.frozen_before else {
+            return;
         };
-        Some(Self {
-            live,
-            pages: self.pages.clone(),
-            closed: Vec::new(),
-            closed_rows: 0,
-        })
+        let open = previous.live.clock.instant_open(before);
+        // Shared prepared owners keep their allocation; only retained raw rows move here.
+        let cutoff = self.live.prepared_before().unwrap_or(before);
+        let retained: Vec<_> = previous
+            .view()
+            .complete_bars(..open)
+            .filter(|bar| {
+                self.view().bar_at(bar.time).is_none()
+                    || self
+                        .live
+                        .clock
+                        .next_open(bar.time)
+                        .is_some_and(|next| self.live.clock.bar_start(next) > cutoff)
+            })
+            .map(FootprintBar::copy_from)
+            .collect();
+        for bar in retained {
+            let start = self.live.clock.bar_start(bar.time);
+            let end = self
+                .live
+                .clock
+                .next_open(bar.time)
+                .map_or(before, |next| self.live.clock.bar_start(next));
+            self.live.cover_missing(start, end);
+            self.live.rows += bar.levels.len();
+            if let Some(old) = self.live.bars.insert(bar.time, bar) {
+                self.live.rows -= old.levels.len();
+            }
+        }
+        for bar in previous
+            .view()
+            .bars(..open)
+            .filter(|bar| !previous.view().complete_at(bar.time))
+        {
+            if self.view().bar_at(bar.time).is_none() {
+                let end = self
+                    .live
+                    .clock
+                    .next_open(bar.time)
+                    .map_or(before, |next| self.live.clock.bar_start(next));
+                self.live
+                    .add_missing(self.live.clock.bar_start(bar.time), end);
+            }
+        }
+        self.live.max_bars = previous.live.max_bars;
+        self.live.max_rows = previous.live.max_rows;
+        self.live.frozen_before = Some(before);
+        self.live.covered_from = self
+            .live
+            .covered_from
+            .into_iter()
+            .chain(previous.view().covered_from())
+            .min();
+    }
+
+    #[cfg(feature = "widget")]
+    pub(crate) fn freeze_completed(&mut self, through: DateTime<Utc>, bars: usize, rows: usize) {
+        self.share_prepared();
+        self.live.freeze_completed(through);
+        self.live.set_budget(bars, rows);
     }
 
     /// Move finished source bars without copying price rows; only the newest can change.
@@ -430,13 +544,14 @@ impl FootprintState {
             self.closed_rows -= bar.levels.len();
             self.live.trade_starts.remove(&bar.time);
             #[cfg(feature = "widget")]
-            if let Some(before) = self.live.prepared_before() {
+            if self.live.prepared_before().is_some() {
                 // The executions of the next bar can start before its open.
                 let end = (self.live.clock.next_open(bar.time))
                     .map_or(DateTime::<Utc>::MAX_UTC, |next| {
                         self.live.clock.bar_start(next)
                     });
-                self.live.add_missing(before, end);
+                self.live
+                    .add_missing(self.live.clock.bar_start(bar.time), end);
             } else {
                 self.live.incomplete_through = self.live.incomplete_through.max(Some(bar.time));
             }

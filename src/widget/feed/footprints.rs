@@ -331,7 +331,7 @@ impl Chart {
         let retain = link
             .footprint
             .as_ref()
-            .is_some_and(|flow| flow.owned().is_none())
+            .is_some_and(|flow| flow.owned().is_none() || flow.live.replay_before().is_some())
             || link
                 .study_inputs
                 .iter()
@@ -349,6 +349,9 @@ impl Chart {
         } else {
             incoming.prepare_history(before, &link.trades, link.trades.from_start);
             incoming.record_prepared_span(from, before, supplied);
+            if let Some(previous) = &link.footprint {
+                incoming.retain_frozen(previous);
+            }
             incoming.live.rebuild_prepared(&link.trades);
             link.footprint = Some(incoming);
         }

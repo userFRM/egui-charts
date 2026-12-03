@@ -32,6 +32,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Completed time-based footprint aggregates and session totals survive raw tape eviction within their own bar and row budgets. History overlaps replay only the mutable suffix; incomplete coverage stays marked, and reload and replay reset replace the retained prefix.
+
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
 
 - Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))

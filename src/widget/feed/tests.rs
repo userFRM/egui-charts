@@ -2214,6 +2214,7 @@ fn prepared_rows_survive_eviction_and_a_late_trade_page_without_cloning() {
             .collect::<Vec<_>>(),
         vec![
             start,
+            start + TimeDelta::minutes(3),
             start + TimeDelta::minutes(4),
             start + TimeDelta::minutes(5)
         ]
@@ -3219,13 +3220,9 @@ fn prepared_history_is_independent_of_raw_row_bar_and_tape_budgets() {
         .footprint
         .as_ref()
         .unwrap()
-        .owned()
-        .unwrap();
-    assert_eq!(
-        flow.bars().first_key_value().map(|(time, _)| *time),
-        Some(start)
-    );
-    assert_eq!(flow.bars().len(), count + 2);
+        .view();
+    assert_eq!(flow.bars(..).next().map(|bar| bar.time), Some(start));
+    assert_eq!(flow.bars(..).count(), count + 3);
     assert_eq!(flow.bar_at(start).unwrap().levels.len(), FOOTPRINT_ROWS + 1);
     assert_eq!(chart.trades(SeriesId::MAIN).count(), 2);
 }
@@ -6396,10 +6393,114 @@ fn interval_changes_before_the_trade_page_prove_no_bar_across_their_time() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// Evicted trades leave the footprint: its bars equal those summed from the held trades, delta
-/// extrema included, and the bar the eviction cut is not offered as complete.
+/// Completed aggregates outlive the raw tape and overlap is replayed only once.
+#[cfg(feature = "studies")]
 #[test]
-fn footprint_follows_trade_eviction() {
+fn completed_footprints_survive_raw_eviction_and_history_overlap() {
+    use crate::model::OrderSide::{Buy, Sell};
+    for cutoff in [30, 120] {
+        let feed = Arc::new(Script::default());
+        let mut chart = fed(&feed, Some("A"));
+        chart.set_chart_type(ChartType::VolumeFootprint);
+        chart.add_indicator(
+            crate::studies::IndicatorFactory::new()
+                .create("Vol Profile FR")
+                .unwrap(),
+        );
+        let mut frames = Frames::new();
+        frames.run(&mut chart);
+        feed.resolve()
+            .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
+        feed.page().send(page(bars(2), true));
+        frames.run(&mut chart);
+        chart.feed_link.as_mut().unwrap().trades = Trades::new(2);
+        let start = bars(1)[0].time;
+        let fill = |second, size, side, id| {
+            Tick::new(start + TimeDelta::seconds(second), 613.0, size, Some(side)).with_id(id)
+        };
+        let seed = vec![fill(1, 317116.0, Sell, 1), fill(2, 414298.0, Buy, 2)];
+        feed.trades
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(TradePage::new(seed.clone(), true)));
+        frames.time += 1.0;
+        for _ in 0..3 {
+            frames.run(&mut chart);
+        }
+        let additions = vec![fill(61, 18978.0, Sell, 3), fill(62, 23052.0, Buy, 4)];
+        for trade in &additions {
+            feed.sink().push_tick(trade.clone());
+        }
+        frames.run(&mut chart);
+        let check = |chart: &Chart| {
+            let flow = chart
+                .feed_link
+                .as_ref()
+                .unwrap()
+                .footprint
+                .as_ref()
+                .unwrap()
+                .view();
+            let row = flow.profile(start, start + TimeDelta::minutes(1));
+            assert_eq!(
+                (row.levels[&613].bid, row.levels[&613].ask),
+                (336094.0, 437350.0)
+            );
+            let readers: Vec<_> = chart
+                .indicators()
+                .filter(|(_, study)| !study.order_flow_inputs().is_empty())
+                .collect();
+            assert!(!readers.is_empty());
+            for (_, study) in readers {
+                let snapshot = study.order_flow_inputs()[0].footprint_snapshot(start);
+                let rows: Vec<_> = snapshot.bars(..).collect();
+                assert_eq!(rows.iter().map(|bar| bar.bid).sum::<f64>(), 336094.0);
+                assert_eq!(rows.iter().map(|bar| bar.ask).sum::<f64>(), 437350.0);
+            }
+        };
+        check(&chart);
+        // A history overlap cannot reconstruct the frozen prefix from the shortened tape.
+        let request = TradeRequest::new("A", 10);
+        chart
+            .feed_link
+            .as_mut()
+            .unwrap()
+            .reply(Request::Trades(request))
+            .send(Ok(TradePage::new(
+                seed.iter().chain(&additions).cloned().collect(),
+                true,
+            )));
+        frames.run(&mut chart);
+        check(&chart);
+        chart.add_indicator(
+            crate::studies::IndicatorFactory::new()
+                .create("Vol Profile FR")
+                .unwrap(),
+        );
+        frames.time += 1.0;
+        for _ in 0..3 {
+            frames.run(&mut chart);
+        }
+        check(&chart);
+        // A prepared page can overlap the frozen bar or start after it. Both own each fill once.
+        let mut link = chart.feed_link.take().unwrap();
+        let request = FootprintRequest::new("A", Timeframe::Min1, 10, 1.0);
+        let prepared = if cutoff == 30 { &seed } else { &additions };
+        chart.apply_footprints(
+            &mut link,
+            &request,
+            prepared_page(prepared, start + TimeDelta::seconds(cutoff), true),
+        );
+        chart.feed_link = Some(link);
+        check(&chart);
+    }
+}
+
+/// Retaining completed rows does not certify the stream's initially incomplete minute.
+#[test]
+fn footprint_retention_keeps_initial_coverage_marker() {
     use crate::model::OrderSide::{Buy, Sell};
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
@@ -6422,10 +6523,6 @@ fn footprint_follows_trade_eviction() {
         }
         frames.run(&mut chart);
     }
-    let mut summed = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
-    chart
-        .trades(SeriesId::MAIN)
-        .for_each(|t| _ = summed.push(t));
     let flow = chart
         .feed_link
         .as_ref()
@@ -6435,7 +6532,8 @@ fn footprint_follows_trade_eviction() {
         .unwrap()
         .owned()
         .unwrap();
-    assert_eq!(flow.bars(), summed.bars());
+    let first = flow.bar_at(start).unwrap();
+    assert_eq!((first.bid, first.ask), (20000.0, 40000.0));
     assert_eq!(flow.complete_from(), Some(start + TimeDelta::minutes(1)));
 }
 
