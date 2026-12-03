@@ -1312,6 +1312,10 @@ mod tests {
                     .filter(|&bar| study.values().value(0, bar).is_some())
                     .collect::<Vec<_>>()
             };
+            let anchors: Vec<_> = completions[10..]
+                .iter()
+                .map(|&bar| study.values().value(0, bar).unwrap())
+                .collect();
             for limited in [true, false] {
                 study
                     .set_input("recent_labels", InputValue::Toggle(limited))
@@ -1328,6 +1332,13 @@ mod tests {
                     completions[if limited { 10 } else { 0 }..],
                     "{label}: restored"
                 );
+                for (&bar, &anchor) in completions[10..].iter().zip(&anchors) {
+                    assert_eq!(
+                        restored.values().value(0, bar),
+                        Some(anchor),
+                        "{label}: retained anchor {bar}"
+                    );
+                }
             }
             study
                 .set_input("recent_labels", InputValue::Toggle(true))
@@ -1835,8 +1846,12 @@ mod tests {
             for following in 0..formation.len() {
                 if following > 0 {
                     let len = data.len();
-                    let close = data.last().unwrap().close;
-                    data.push(Bar::new(Utc::now(), close, close, close, close, 1.));
+                    if first == 60 {
+                        data.push(separator());
+                    } else {
+                        let close = data.last().unwrap().close;
+                        data.push(Bar::new(Utc::now(), close, close, close, close, 1.));
+                    }
                     study.update(&data, len);
                 }
                 assert_eq!(
