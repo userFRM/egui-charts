@@ -95,14 +95,16 @@
 //! carry only that pattern's abbreviation and hover text. Keep only the 50 latest labels,
 //! on for new single studies, hides older marks, text and hover targets across the whole history,
 //! while their detections, alerts and Background remain. Older saves keep all their labels.
-//! A neutral pattern keeps its own line even when a bearish pattern completes on the same bar. A pattern whose rule
+//! A neutral pattern keeps its own line even when a bearish pattern completes on the same bar.
+//! A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
 //! offers Body average: From the first candle (the default) or From the first 14 candles.
 //! Studies saved before the choice retain the 14-candle seed. Single-study marks, labels and
 //! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
 //! candles give ATR(30). Wait for ATR(30) before labelling, on for new single studies, keeps
 //! earlier detections unlabelled without delaying detection, alerts or Background. Turning it
-//! off, as older saves do, labels from the first candle, at its edge before ATR is ready. The Style tab's label offset
+//! off, as older saves do, labels from the first candle, at its edge before ATR is ready.
+//! The Style tab's label offset
 //! switch keeps the edge position when off, as studies saved before the choice do.
 //! A pattern of two or more candles also offers Consecutive candles only, on by default:
 //! when on, a formation must lie on consecutive source bars, so a bar without finite open,
@@ -1488,6 +1490,8 @@ mod tests {
         let black = (100.5, 100.75, 99.75, 100.0);
         #[rustfmt::skip]
         let early: &[(&str, &[Ohlc])] = &[
+            ("Evening Star - Bearish", &[(99.,100.25,98.75,100.), (100.,104.25,99.75,104.), (105.,106.,104.5,105.5), (104.5,104.75,101.,101.5)]),
+            ("Falling Three Methods - Bearish", &[(99.,100.25,98.75,100.), (104.,104.5,99.5,100.), (101.,101.75,100.75,101.5), (101.,101.75,100.75,101.5), (101.,101.75,100.75,101.5), (101.5,101.75,98.5,99.)]),
             ("Hammer - Bullish", &[(100.,102.,100.,102.), (100.,100.5,98.,100.5)]),
             ("Hanging Man - Bearish", &[(100.,102.,100.,102.), (100.,100.5,98.,100.5)]),
             ("Inverted Hammer - Bullish", &[(100.,102.,100.,102.), (100.,102.5,100.,100.5)]),
@@ -1772,6 +1776,8 @@ mod tests {
     fn single_pattern_backgrounds_follow_the_bars_after_a_formation() {
         use crate::studies::{IndicatorFactory, StudyTemplate};
         let names = [
+            "Evening Star - Bearish",
+            "Falling Three Methods - Bearish",
             "Falling Window - Bearish",
             "Harami - Bearish",
             "Harami - Bullish",
@@ -1808,7 +1814,15 @@ mod tests {
         for name in names {
             let row = CASES.iter().find(|r| r.0 == name).unwrap();
             let formation = row.3;
-            let mut data = walk((0..40).map(|i| 100. + f64::from(i % 2)));
+            let first = if matches!(
+                name,
+                "Evening Star - Bearish" | "Falling Three Methods - Bearish"
+            ) {
+                60
+            } else {
+                40
+            };
+            let mut data = walk((0..first).map(|i| 100. + (i % 2) as f64));
             data.extend(
                 formation
                     .iter()
@@ -1827,7 +1841,7 @@ mod tests {
                 }
                 assert_eq!(
                     tinted(study.as_ref(), &data),
-                    (40..=40 + following).collect::<Vec<_>>(),
+                    (first..=first + following).collect::<Vec<_>>(),
                     "{name}: {following}"
                 );
                 assert_eq!(study.alert_condition(0, completion.len() - 1), Some(true));
@@ -1847,7 +1861,7 @@ mod tests {
             study.calculate(&completion);
             assert_eq!(
                 tinted(study.as_ref(), &completion),
-                (40..completion.len()).collect::<Vec<_>>(),
+                (first..completion.len()).collect::<Vec<_>>(),
                 "{name}: immediate"
             );
             if name == "Falling Window - Bearish" {
@@ -1868,6 +1882,8 @@ mod tests {
                 assert_eq!(study.alert_condition(0, 42), Some(true));
             }
             if [
+                "Evening Star - Bearish",
+                "Falling Three Methods - Bearish",
                 "Falling Window - Bearish",
                 "Morning Star - Bullish",
                 "Rising Three Methods - Bullish",
@@ -1881,7 +1897,7 @@ mod tests {
                 study.update(&completion, completion.len());
                 assert_eq!(
                     tinted(study.as_ref(), &completion),
-                    [40],
+                    [first],
                     "{name}: truncation"
                 );
                 let mut corrected = completion.clone();
@@ -2106,7 +2122,8 @@ mod tests {
 
     /// With Consecutive candles only on, a bar without finite prices inside a formation prevents
     /// its mark, label, alert and Background, while adjacent candles still form it; off, as for
-    /// saves made before the choice, the bar is skipped. New studies require consecutive candles. Each row holds over a
+    /// saves made before the choice, the bar is skipped. New studies require consecutive candles.
+    /// Each row holds over a
     /// full calculation, an appended bar, live and historical corrections, a saved template and a
     /// chart.
     #[test]
@@ -2361,7 +2378,7 @@ mod tests {
         }
     }
 
-    /// A pattern study starts on SMA50, offers no pattern type or toggles, and restores a
+    /// A pattern study starts on SMA50, offers no pattern type or per-pattern toggles, and restores a
     /// changed rule. Older combined studies keep their trend, side and individual toggles. Kicking -
     /// Bearish and Marubozu White - Bullish saved with the trend rule and three lines restore
     /// without the rule, with their side's colour, and mark the same bar. Dark Cloud Cover -
