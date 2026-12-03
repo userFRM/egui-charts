@@ -381,6 +381,16 @@ impl IndicatorSettingsDialog {
         self.edit.as_ref().and(self.rect)
     }
 
+    /// Whether a picker opened from the dialog, such as the symbol search, is showing above it.
+    /// A host window beside the dialog must stay out of its way.
+    pub fn nested_dialog_open(&self) -> bool {
+        self.edit.is_some()
+            && self
+                .symbol_search
+                .as_ref()
+                .is_some_and(|search| search.is_open())
+    }
+
     /// Whether an edit is open.
     pub fn is_open(&self) -> bool {
         self.edit.is_some()

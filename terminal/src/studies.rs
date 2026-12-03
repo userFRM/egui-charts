@@ -646,7 +646,11 @@ impl Terminal {
         if !state.indicator_settings.is_open() {
             state.zone_entry = None;
         }
-        let dialog = state.indicator_settings.rect();
+        // A nested picker is drawn above the settings dialog and larger than it.
+        let dialog = state
+            .indicator_settings
+            .rect()
+            .filter(|_| !state.indicator_settings.nested_dialog_open());
         let placement = dialog.and_then(|dialog| zone_entry_placement(ctx.content_rect(), dialog));
         if let Some((entry, (pos, pivot, layout))) = state.zone_entry.as_mut().zip(placement) {
             let mut typed = false;
@@ -952,6 +956,86 @@ mod tests {
             .restore_with(&snapshot, factory)
             .unwrap();
         assert_eq!(zone(&restored), expected);
+    }
+
+    #[test]
+    fn session_zone_entry_leaves_the_symbol_picker_alone() {
+        use egui_charts::model::Instrument;
+        use egui_charts::studies::VolumeWeightedAvgPrice;
+
+        let size = egui::vec2(1440.0, 800.0);
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol("AAPL")
+            .with_symbol_search(Arc::new(vec![
+                Instrument::new("EURUSD").with_description("Euro"),
+                Instrument::new("BTCUSD").with_description("Bitcoin"),
+            ]));
+        for _ in 0..4 {
+            frame(&mut terminal, size, vec![]);
+        }
+        let id = terminal
+            .chart_mut()
+            .add_indicator(Box::new(VolumeWeightedAvgPrice::new()));
+        terminal.open_study_settings(id);
+        // Memory keeps the rect of a window no longer shown, so ask whether it was shown.
+        let entry_area = |terminal: &Terminal| {
+            let id = egui::Id::unique("session_zone_offset");
+            let layer = egui::LayerId::new(egui::Order::Tooltip, id);
+            terminal.ctx.as_ref().and_then(|ctx| {
+                ctx.memory(|memory| {
+                    memory
+                        .areas()
+                        .is_visible(&layer)
+                        .then(|| memory.area_rect(id))
+                        .flatten()
+                })
+            })
+        };
+        let symbol = (0..6)
+            .find_map(|_| frame(&mut terminal, size, vec![]).painted_text_at("Chart symbol"))
+            .expect("study settings show a symbol picker");
+        assert!(
+            entry_area(&terminal).is_some(),
+            "the entry shows beside the settings"
+        );
+
+        click(&mut terminal, size, symbol);
+        for _ in 0..4 {
+            frame(&mut terminal, size, vec![]);
+        }
+        assert!(terminal.studies.indicator_settings.nested_dialog_open());
+        assert!(
+            entry_area(&terminal).is_none(),
+            "the entry stays out of the open symbol picker"
+        );
+        // The search input takes a click at its centre, then the typing.
+        let ctx = terminal.ctx.clone().unwrap();
+        let input = egui::Id::unique("symbol_search_input");
+        let search = ctx
+            .read_response(input)
+            .expect("the symbol picker shows its search input")
+            .rect
+            .center();
+        ctx.memory_mut(|memory| memory.surrender_focus(input));
+        click(&mut terminal, size, search);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(input)),
+            "the search input takes the click"
+        );
+        frame(&mut terminal, size, vec![Event::Text("EUR".into())]);
+        let euro = (0..6)
+            .find_map(|_| frame(&mut terminal, size, vec![]).painted_text_at("EURUSD"))
+            .expect("the symbol picker lists a match");
+        assert!(entry_area(&terminal).is_none());
+        click(&mut terminal, size, euro);
+        for _ in 0..6 {
+            frame(&mut terminal, size, vec![]);
+        }
+        assert!(!terminal.studies.indicator_settings.nested_dialog_open());
+        assert!(
+            entry_area(&terminal).is_some(),
+            "the entry returns once the picker closes"
+        );
     }
 
     #[test]
