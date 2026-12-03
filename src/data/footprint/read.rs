@@ -290,6 +290,21 @@ impl<'a> FootprintView<'a> {
     }
 }
 
+#[cfg(feature = "widget")]
+impl Footprint {
+    pub(crate) fn discard_unpriced_bar(&mut self, open: DateTime<Utc>) {
+        if let Some(bar) = self.bars.remove(&open) {
+            self.rows -= bar.levels.len();
+            self.revision = super::next_revision();
+        }
+        let end = self
+            .clock
+            .next_open(open)
+            .map_or(DateTime::<Utc>::MAX_UTC, |next| self.clock.bar_start(next));
+        self.add_missing(self.clock.bar_start(open), end);
+    }
+}
+
 /// Shared history stays outside the mutable footprint and its public tree accessor.
 #[derive(Clone, Debug)]
 pub(crate) struct FootprintState {
@@ -395,6 +410,30 @@ impl FootprintState {
             closed: Vec::new(),
             closed_rows: 0,
         })
+    }
+
+    /// Only the raw suffix can hold rounded rows; prepared gaps are checked before admission.
+    #[cfg(feature = "widget")]
+    pub(crate) fn discard_unpriced(
+        &mut self,
+        slots: &std::collections::BTreeSet<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let from = self.live.prepared_before().map_or(Bound::Unbounded, |cut| {
+            Bound::Included(self.live.clock.instant_open(cut))
+        });
+        let mut first = None;
+        for &open in slots.range((from, Bound::Unbounded)) {
+            let revision = self.live.revision;
+            if let Ok(i) = self.closed.binary_search_by_key(&open, |bar| bar.time) {
+                self.closed_rows -= self.closed.remove(i).levels.len();
+                self.live.revision = super::next_revision();
+            }
+            self.live.discard_unpriced_bar(open);
+            if self.live.revision != revision {
+                first.get_or_insert(open);
+            }
+        }
+        first
     }
 
     /// Move finished source bars without copying price rows; only the newest can change.

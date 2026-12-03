@@ -197,6 +197,165 @@ fn unavailable_older_span_counts_complete_trades_once() {
 }
 
 #[test]
+fn off_grid_trade_in_unavailable_first_page_leaves_whole_minute_unpriced() {
+    check_off_grid_refusal(false);
+}
+
+#[test]
+fn off_grid_trade_in_unavailable_gap_preserves_prepared_neighbors() {
+    check_off_grid_refusal(true);
+}
+
+fn check_off_grid_refusal(internal_gap: bool) {
+    use crate::model::OrderSide::{Buy, Sell};
+
+    let tape = [
+        (0, 5, 99.75, 7.0, Sell),
+        (1, 4, 100.75, 3.0, Buy),
+        (1, 5, 100.125, 37.0, Sell),
+        (2, 5, 100.50, 11.0, Buy),
+    ]
+    .map(|(m, s, price, size, side)| {
+        Tick::new(at(m) + TimeDelta::seconds(s), price, size, Some(side))
+    });
+    let candles = [
+        Bar::new(at(0), 99.75, 99.75, 99.75, 99.75, 7.0),
+        Bar::new(at(1), 100.75, 100.75, 100.125, 100.125, 40.0),
+        Bar::new(at(2), 100.50, 100.50, 100.50, 100.50, 11.0),
+    ];
+    let prepared = |trade: &Tick, before, end| {
+        let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 0.25, 1).unwrap();
+        flow.push(trade).unwrap();
+        FootprintPage::new(flow.bars().values().cloned().collect(), before, end)
+    };
+    for kind in [
+        ChartType::VolumeFootprint,
+        #[cfg(feature = "studies")]
+        ChartType::SessionVolumeProfile,
+    ] {
+        for raw_first in [false, true] {
+            let feed = Arc::new(Script::default());
+            feed.prepared_footprints.store(true, Ordering::Relaxed);
+            let mut chart = fed(&feed, Some("A"));
+            chart.set_trade_history_on_demand(!raw_first);
+            chart.set_chart_type(kind);
+            #[cfg(feature = "studies")]
+            if kind == ChartType::VolumeFootprint {
+                chart.add_indicator(
+                    crate::studies::IndicatorFactory::new()
+                        .create("Vol Profile FR")
+                        .unwrap(),
+                );
+            }
+            let mut frames = Frames::new();
+            frames.run(&mut chart);
+            feed.resolve()
+                .send(Ok(Instrument::new("A").with_tick_size(0.25)));
+            frames.run(&mut chart);
+            feed.page().send(page(candles.to_vec(), true));
+            frames.run(&mut chart);
+            frames.run(&mut chart);
+            let send_tape = || {
+                feed.trades
+                    .lock()
+                    .unwrap()
+                    .remove(0)
+                    .send(Ok(TradePage::new(tape.to_vec(), true)));
+            };
+            if raw_first {
+                send_tape();
+                frames.run(&mut chart);
+            }
+            let refused = if internal_gap {
+                deliver(
+                    &feed,
+                    &mut chart,
+                    &mut frames,
+                    prepared(&tape[3], at(3), false),
+                );
+                at(1)..at(2)
+            } else {
+                at(0)..at(3)
+            };
+            deliver(
+                &feed,
+                &mut chart,
+                &mut frames,
+                FootprintPage::unavailable(refused.start, refused.end),
+            );
+            if internal_gap {
+                deliver(
+                    &feed,
+                    &mut chart,
+                    &mut frames,
+                    prepared(&tape[0], at(1), true),
+                );
+            }
+            if !raw_first {
+                let view = prepared_view(&chart);
+                assert!(view.bar_at(at(1)).is_none_or(|b| b.levels.is_empty()));
+                assert!(!view.span_is_complete(at(0), at(2)));
+                assert_eq!(
+                    view.profile(at(0), at(2)).volume(),
+                    if internal_gap { 18.0 } else { 0.0 }
+                );
+                send_tape();
+                frames.run(&mut chart);
+            }
+            assert!(chart.trades(SeriesId::MAIN).eq(tape.iter()));
+            assert_eq!(chart.bars(SeriesId::MAIN), candles);
+            let view = prepared_view(&chart);
+            assert!(
+                view.bar_at(at(1)).is_none_or(|b| b.levels.is_empty()),
+                "neither the on-grid buy nor the off-grid sell can supply a row"
+            );
+            assert!(!view.span_is_complete(at(1), at(1)));
+            assert!(!view.span_is_complete(at(0), at(2)));
+            for (minute, level, bid, ask) in [(0, 399, 7.0, 0.0), (2, 402, 0.0, 11.0)] {
+                let bar = view.complete_bar_at(at(minute)).unwrap();
+                assert_eq!(bar.levels.len(), 1);
+                let row = bar.levels.get(&level).unwrap();
+                assert_eq!((row.bid, row.ask, row.trades()), (bid, ask, 1));
+            }
+            assert_eq!(view.profile(at(0), at(2)).volume(), 18.0);
+            #[cfg(feature = "studies")]
+            if kind == ChartType::VolumeFootprint {
+                let read = missing_history_input(&chart).footprint_snapshot(at(0));
+                assert!(!read.span_is_complete(at(0), at(2)));
+                assert_eq!(
+                    read.bars(..)
+                        .map(|b| (b.time, b.volume()))
+                        .collect::<Vec<_>>(),
+                    [(at(0), 7.0), (at(2), 11.0)]
+                );
+            } else {
+                chart.set_trade_profile_settings(crate::model::TradeProfileSettings {
+                    rows: crate::model::ProfileRows::Feed,
+                    values: true,
+                    ..Default::default()
+                });
+                chart.apply_synced_time_scale(80.0, 1.0);
+                let painted = shapes(&frames.ctx, &mut chart, frames.time + 1.0 / 60.0, vec![]);
+                let mut values: Vec<_> = painted
+                    .iter()
+                    .filter_map(|s| match s {
+                        egui::Shape::Text(t) if t.galley.text().contains(" × ") => {
+                            Some(t.galley.text())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                values.sort_unstable();
+                assert_eq!(values, ["0 × 11", "7 × 0"]);
+                assert!(painted.iter().any(|s| matches!(
+                    s, egui::Shape::Text(t) if t.galley.text() == "Partial executions"
+                )));
+            }
+        }
+    }
+}
+
+#[test]
 fn explicit_partial_slots_preserve_rows_but_exclude_only_marked_executions() {
     for shared in [false, true] {
         for slots in [&[1][..], &[0, 2][..]] {

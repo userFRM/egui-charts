@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
+#[cfg(feature = "widget")]
+mod grid;
 mod read;
 pub(crate) use read::FootprintState;
 #[cfg(any(feature = "widget", feature = "studies"))]

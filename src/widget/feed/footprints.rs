@@ -336,6 +336,7 @@ impl Chart {
         }
         if !supplied && prepared.is_none() {
             link.suppress_footprint_span(from, before);
+            link.discard_unpriced_footprints();
             return Ok(());
         }
         let retain = link
@@ -368,6 +369,7 @@ impl Chart {
             link.suppress_footprint_span(from, end);
         }
         self.publish_footprint_span(link, from, before, supplied)?;
+        link.discard_unpriced_footprints();
         if !supplied {
             self.fill_unavailable_footprints(link)?;
         }
@@ -439,6 +441,43 @@ impl Chart {
 }
 
 impl FeedLink {
+    /// Record the whole refused bar, not just the unplaceable trade: a partial price ladder
+    /// would still certify the wrong distribution. Other consumers keep the original tape.
+    pub(super) fn note_unpriced_trade(
+        slots: &mut std::collections::BTreeSet<DateTime<Utc>>,
+        refused: &[(DateTime<Utc>, DateTime<Utc>)],
+        clock: &crate::model::BarClock,
+        tick_size: Option<f64>,
+        trade: &crate::model::Tick,
+    ) -> bool {
+        if refused.is_empty() {
+            return false;
+        }
+        let open = clock.instant_open(trade.ts);
+        if slots.contains(&open) {
+            return true;
+        }
+        let i = refused.partition_point(|&(_, end)| end <= open);
+        refused.get(i).is_some_and(|&(start, _)| start <= open)
+            && tick_size.is_some_and(|tick| !Footprint::price_on_tick(tick, trade.price))
+            && slots.insert(open)
+    }
+
+    pub(super) fn discard_unpriced_footprints(&mut self) {
+        if self.footprint_unpriced.is_empty() {
+            return;
+        }
+        if let Some(flow) = &mut self.footprint {
+            flow.discard_unpriced(&self.footprint_unpriced);
+        }
+        for (input, _) in &self.study_inputs {
+            if input.is_footprint() {
+                input.discard_unpriced_footprints(&self.footprint_unpriced);
+            }
+        }
+        self.replay_footprint = None;
+    }
+
     pub(super) fn footprint_tick_size(&self) -> Option<f64> {
         self.instrument
             .as_ref()?
@@ -464,7 +503,16 @@ impl FeedLink {
             .collect();
         trades.sort_by_key(|t| t.ts);
         for trade in trades {
-            raw.push(trade)?;
+            if self.footprint_unpriced.is_empty()
+                || !self
+                    .footprint_unpriced
+                    .contains(&self.clock.instant_open(trade.ts))
+            {
+                raw.push(trade)?;
+            }
+        }
+        for &open in self.footprint_unpriced.range(from..before) {
+            raw.discard_unpriced_bar(open);
         }
         if let Some(cut) = self
             .trades
@@ -525,6 +573,16 @@ impl FeedLink {
     }
 
     fn suppress_footprint_span(&mut self, mut from: DateTime<Utc>, mut before: DateTime<Utc>) {
+        let tick = self.footprint_tick_size();
+        for trade in self.trades.iter() {
+            Self::note_unpriced_trade(
+                &mut self.footprint_unpriced,
+                &[(from, before)],
+                &self.clock,
+                tick,
+                trade,
+            );
+        }
         let first = self
             .footprint_unavailable
             .partition_point(|(_, end)| *end < from);

@@ -107,6 +107,8 @@ pub(crate) struct FeedLink {
     footprints_stopped: bool,
     /// Unavailable spans suppressed only for the current feed context.
     footprint_unavailable: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+    /// Refused time bars containing a trade that cannot be assigned its exact price row.
+    footprint_unpriced: BTreeSet<chrono::DateTime<chrono::Utc>>,
     /// Where older history continues after an empty page, by source: bars, trades, depth. The
     /// bar cursor keeps the oldest bar held when the feed named it and lapses once that bar goes.
     bar_cursor: Option<(
@@ -225,6 +227,9 @@ impl FeedLink {
         }
         input.set_tick_size(self.instrument.as_ref().and_then(|i| i.tick_size));
         input.replace_trades(&self.clock, &self.trades, history, self.footprint.as_ref());
+        if !self.footprint_unpriced.is_empty() && input.is_footprint() {
+            input.discard_unpriced_footprints(&self.footprint_unpriced);
+        }
         self.rebuild_paged_trade_rate(input, history);
         if let Some(now) = self.time {
             input.advance_time(&self.clock, now);
@@ -273,6 +278,7 @@ impl FeedLink {
             footprints_complete: true,
             footprints_stopped: true,
             footprint_unavailable: Vec::new(),
+            footprint_unpriced: self.footprint_unpriced.clone(),
             bar_cursor: None,
             trade_cursor: None,
             initial_trades: InitialTrades::Waiting,
@@ -421,7 +427,13 @@ impl FeedLink {
                 .collect();
             ordered.sort_by_key(|trade| trade.ts);
             for trade in ordered {
-                let _ = flow.push(trade);
+                if self.footprint_unpriced.is_empty()
+                    || !self
+                        .footprint_unpriced
+                        .contains(&self.clock.instant_open(trade.ts))
+                {
+                    let _ = flow.push(trade);
+                }
             }
         }
         if let Some(lost) = lost {
@@ -468,6 +480,11 @@ impl FeedLink {
             input.copy_footprint(&mut flow, u64::MAX);
             if let Some(lost) = self.trades.lost_until() {
                 flow.drop_through(lost, trades());
+            }
+        }
+        for &open in &self.footprint_unpriced {
+            if before.is_none_or(|cut| self.clock.bar_start(open) < cut) {
+                flow.discard_unpriced_bar(open);
             }
         }
         Some(flow)
@@ -672,6 +689,7 @@ impl Chart {
             footprints_complete: false,
             footprints_stopped: false,
             footprint_unavailable: Vec::new(),
+            footprint_unpriced: BTreeSet::new(),
             bar_cursor: None,
             trade_cursor: None,
             initial_trades: InitialTrades::Waiting,

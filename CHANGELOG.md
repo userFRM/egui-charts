@@ -32,7 +32,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
 
-- Volume Footprint and Session Volume Profile request trades when prepared rows are unavailable and keep complete trade volume outside prepared coverage without counting overlap twice. ([#4674](https://github.com/userFRM/egui-charts/issues/4674))
+- Volume Footprint and Session Volume Profile request trades when prepared rows are unavailable. Complete on-grid bars fill the gap without double-counting prepared volume; a bar containing an off-grid trade stays unpriced. ([#4674](https://github.com/userFRM/egui-charts/issues/4674))
 
 - Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))
 

@@ -116,8 +116,10 @@ Use [`FootprintPage::unavailable(from, before)`](https://userfrm.github.io/egui-
 when the recording cannot supply that span. This is not empty history or a transport error.
 The chart skips automatic prepared-page retries of that span until refresh/reconnect and
 continues loading other required history. Volume Footprint and Session Volume Profile request
-trades on demand when prepared rows are unavailable. Complete trade bars can fill the gap;
-bars already covered by prepared history are not counted twice. `is_available()` is true
+trades on demand when prepared rows are unavailable. A complete trade bar can fill the gap
+only if every price is on the instrument's tick grid. One off-grid trade leaves that whole
+bar unpriced and the profile partial; the original trades and candles are unchanged.
+Bars already covered by prepared history are not counted twice. `is_available()` is true
 only for complete/confirmed-empty replies.
 
 The chart requests missing spans needed by its viewport or footprint studies, including
