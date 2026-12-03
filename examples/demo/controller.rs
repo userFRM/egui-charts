@@ -7854,6 +7854,10 @@ mod tests {
             ("Bull Bear Power", Change::Zero),
             ("SMI", Change::Precision),
             (
+                "GK Vol",
+                Change::Inputs(&[("Market closed fraction", "closed_fraction", 0.25)]),
+            ),
+            (
                 "Trend Strength Index",
                 Change::Inputs(&[("Length", "period", 7.0)]),
             ),
@@ -7874,6 +7878,14 @@ mod tests {
                     "2026-11-03T15:00:00Z".parse().unwrap(),
                     true,
                 );
+                if *name == "GK Vol" {
+                    app.theme = if size.x > 600.0 {
+                        Theme::dark()
+                    } else {
+                        Theme::light()
+                    };
+                    app.chart.set_theme(&ctx, &app.theme);
+                }
                 app.chart.set_feed_paused(true);
                 settle(&mut app, &ctx);
                 let id = app
@@ -8001,7 +8013,7 @@ mod tests {
                     .as_ref()
                     .expect("a formatted demo reading");
                 assert_eq!(
-                    text.rsplit_once('.').unwrap().1.len(),
+                    text.trim_end_matches('%').rsplit_once('.').unwrap().1.len(),
                     precision,
                     "{name}: {text}"
                 );
