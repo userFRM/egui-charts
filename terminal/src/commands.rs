@@ -52,6 +52,7 @@ fn quick_search_commands(factory: &IndicatorFactory) -> Vec<Command> {
     let mut commands: Vec<_> = [
         ("symbols", "Symbol search", "Actions"),
         ("indicators", "Indicators", "Actions"),
+        ("script-editor", "Script editor", "Studies"),
         ("settings", "Chart settings", "Settings"),
         ("export", "Export chart", "Actions"),
         ("reset", "Reset chart view", "Actions"),
@@ -389,6 +390,10 @@ impl Terminal {
         let action = match id {
             "symbols" => Action::TopToolbar(TopToolbarAction::OpenSymbolSearch),
             "indicators" => Action::TopToolbar(TopToolbarAction::OpenIndicators),
+            "script-editor" => {
+                self.open_study_script();
+                return;
+            }
             "settings" => Action::TopToolbar(TopToolbarAction::OpenSettings),
             "replay" => Action::TopToolbar(TopToolbarAction::ToggleReplay),
             "help" => Action::WidgetBar(WidgetBarAction::Clicked(RightBarIcon::Help)),
