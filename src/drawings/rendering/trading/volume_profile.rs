@@ -9,7 +9,7 @@ use crate::drawings::domain::DrawingToolType;
 use crate::drawings::domain::{VwapBandLine, VwapBandMode, VwapConfig, VwapPlotType};
 use crate::drawings::rendering::{ChartView, MAX_CACHED_SPANS, bars_between};
 use crate::model::math::WeightedPrices;
-use crate::model::{Bar, LineStyle, PriceSource, ProfileResolution, Timeframe};
+use crate::model::{Bar, BarClock, LineStyle, PriceSource, ProfileResolution, Timeframe};
 use crate::painting::span_cache::{SpanCache, SpanFingerprint};
 use crate::painting::volume_profile::ProfileStyle;
 use chrono::{DateTime, Utc};
@@ -323,13 +323,14 @@ impl Drawing {
         &self,
         bars: &[Bar],
         timeframe: Timeframe,
+        clock: &BarClock,
         resolutions: &[ProfileResolution],
     ) -> Option<(StudyDataRequest, DateTime<Utc>)> {
         if !self.reads_profile() {
             return None;
         }
         let (_, span) = self.profile_span(bars)?;
-        let interval = finer_interval(span, timeframe, resolutions)?;
+        let interval = finer_interval(span, timeframe, clock, resolutions)?;
         Some((
             StudyDataRequest {
                 symbol: String::new(),
@@ -964,21 +965,17 @@ fn span_profile(
     })
 }
 
-/// Close of a bar of `timeframe`, saturating at the end of the calendar.
-fn close(open: DateTime<Utc>, timeframe: Timeframe) -> DateTime<Utc> {
-    open.checked_add_signed(timeframe.duration())
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
-}
-
 /// Suggested interval for a span from its first open through its last close, by length and dates.
 fn finer_interval(
     span: &[Bar],
     timeframe: Timeframe,
+    clock: &BarClock,
     resolutions: &[ProfileResolution],
 ) -> Option<Timeframe> {
     let (first, last) = (span.first()?, span.last()?);
-    let end = close(last.time, timeframe);
-    ProfileResolution::suggested(resolutions, timeframe, end - first.time, (first.time, end))
+    let start = clock.profile_bar_bounds(timeframe, first.time).start;
+    let end = clock.profile_bar_bounds(timeframe, last.time).end;
+    ProfileResolution::suggested(resolutions, timeframe, end - start, (start, end))
 }
 
 /// A finer history, the index of its first bar opening in a span, the bars opening in the span,
@@ -989,21 +986,28 @@ type FinerInputs<'a> = (&'a [Bar], usize, &'a [Bar], DateTime<Utc>);
 /// first bar opening in the span, the bars opening in the span, and the span's end: the next chart
 /// bar's open or the last bar's close. `None` without finer bars inside the span.
 fn finer_inputs<'a>(view: &ChartView<'a>, first: usize, bars: &[Bar]) -> Option<FinerInputs<'a>> {
-    if view.finer.is_empty() {
-        return None;
-    }
+    let history = view.finer.first()?;
     let timeframe = view.timeframe?;
-    let interval = finer_interval(bars, timeframe, &view.instrument?.profile_resolutions)?;
+    let clock = history
+        .chart
+        .as_ref()
+        .map_or(&history.clock, |chart| &chart.clock);
+    let interval = finer_interval(
+        bars,
+        timeframe,
+        clock,
+        &view.instrument?.profile_resolutions,
+    )?;
     let finer = view
         .finer
         .iter()
         .find(|data| data.timeframe == interval)?
         .bars;
     let (start, last) = (bars.first()?.time, bars.last()?.time);
-    let end = view
-        .bars
-        .get(first + bars.len())
-        .map_or_else(|| close(last, timeframe), |next| next.time);
+    let end = view.bars.get(first + bars.len()).map_or_else(
+        || clock.profile_bar_bounds(timeframe, last).end,
+        |next| next.time,
+    );
     let at = finer.partition_point(|bar| bar.time < start);
     let inside = &finer[at..at + finer[at..].partition_point(|bar| bar.time < end)];
     if inside.is_empty() {
@@ -2406,6 +2410,7 @@ mod tests {
                 .profile_history(
                     &bars,
                     Timeframe::Min1,
+                    &BarClock::new(Timeframe::Min1),
                     &[ProfileResolution::new(Timeframe::Sec1, None)],
                 )
                 .expect("finer history");
@@ -3623,6 +3628,65 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[cfg(feature = "timezones")]
+    #[test]
+    fn monthly_drawing_reads_finer_bars_to_the_local_close() {
+        use crate::data::{StudyChart, StudyData};
+        use crate::drawings::ChartPoint;
+        use crate::model::Instrument;
+
+        let bar = |time: &str, volume| {
+            Bar::new(time.parse().unwrap(), 100.0, 100.0, 100.0, 100.0, volume)
+        };
+        let monthly = [bar("2024-10-01T00:00:00Z", 100.0)];
+        let finer = [
+            bar("2024-10-31T12:59:00Z", 7.0),
+            bar("2024-10-31T13:00:00Z", 41.0),
+        ];
+        let instrument = Instrument::new("A").with_profile_resolutions([ProfileResolution::new(
+            Timeframe::Min1,
+            None,
+        )
+        .with_history(None, Some(finer[1].time))]);
+        let history = [StudyData {
+            request: StudyDataRequest {
+                symbol: "A".into(),
+                timeframe: Some(Timeframe::Min1),
+                metric: None,
+            },
+            bars: &finer,
+            clock: BarClock::new(Timeframe::Min1),
+            instrument: None,
+            timeframe: Timeframe::Min1,
+            chart: Some(StudyChart {
+                clock: BarClock::new(Timeframe::Month1)
+                    .with_timezone("Australia/Sydney".parse().unwrap()),
+                wait_for_close: true,
+            }),
+        }];
+        let view = ChartView {
+            instrument: Some(&instrument),
+            price_formatter: None,
+            thousands_sep: None,
+            time_formatter: None,
+            bar_seconds: 0,
+            bars: &monthly,
+            revision: 0,
+            bar_to_x: &|x| x,
+            bar_spacing: 1.0,
+            price_to_y: &|price| price as f32,
+            y_to_price: &f64::from,
+            time_axis: true,
+            executions: None,
+            timeframe: Some(Timeframe::Month1),
+            finer: &history,
+        };
+        let mut drawing = Drawing::new(1, DrawingToolType::AnchoredVolumeProfile);
+        drawing.chart_points = vec![ChartPoint::new(0.0, 100.0)];
+        let profile = drawing.volume_profile_of(&view).unwrap();
+        assert_eq!(profile.volume().iter().sum::<f64>(), 7.0);
     }
 
     /// A profile estimated from one chart bar counts its volume as up only when the bar closes

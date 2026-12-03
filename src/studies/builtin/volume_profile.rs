@@ -1029,7 +1029,7 @@ impl ProfileStudy {
         }
         let end = range.end.min(self.data.len());
         let first = self.data.get(range.start).filter(|_| range.start < end)?;
-        let dates = (first.time, self.close(self.data[end - 1].time));
+        let dates = (self.open(first.time), self.close(self.data[end - 1].time));
         ProfileResolution::suggested(&self.resolutions, self.interval, span?, dates)
     }
 
@@ -1087,7 +1087,7 @@ impl ProfileStudy {
         let span = |range: &Range<usize>| {
             let end = range.end.min(self.data.len());
             let first = self.data.get(range.start).filter(|_| range.start < end)?;
-            Some(self.close(self.data[end - 1].time) - first.time)
+            Some(self.close(self.data[end - 1].time) - self.open(first.time))
         };
         if self.kind == Kind::Visible {
             span(&self.view)
@@ -1096,10 +1096,14 @@ impl ProfileStudy {
         }
     }
 
-    /// The close of the chart bar that opens at `open`, saturating past the calendar's end.
-    fn close(&self, open: DateTime<Utc>) -> DateTime<Utc> {
-        open.checked_add_signed(self.interval.duration())
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+    /// The chart bar's opening instant, which can precede its trading-date stamp.
+    fn open(&self, stamp: DateTime<Utc>) -> DateTime<Utc> {
+        self.clock.profile_bar_bounds(self.interval, stamp).start
+    }
+
+    /// The close of the chart bar at `stamp`, saturating past the calendar's end.
+    fn close(&self, stamp: DateTime<Utc>) -> DateTime<Utc> {
+        self.clock.profile_bar_bounds(self.interval, stamp).end
     }
 
     fn data_requests(&self) -> Vec<StudyDataRequest> {
