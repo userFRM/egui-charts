@@ -76,6 +76,10 @@ impl Terminal {
             self.layouts.seen_active = self.active;
             self.layout_stop_replay();
         }
+        // A saved layout can refer to a personal study whose source is still loading.
+        if !self.script_catalog_loaded() {
+            return;
+        }
         let previous = self.top_toolbar.layout_menu.curr_layout.clone();
         if let Some((name, layout)) = self.top_toolbar.layout_menu.poll(ctx) {
             self.restore_layout(name, layout);
@@ -196,6 +200,7 @@ impl Terminal {
                 Err(error) => self.toasts.error(error),
             },
             LayoutAction::Open(name) => {
+                self.retry_script_catalog();
                 match self.layouts.tabs.iter().position(|tab| tab.name == name) {
                     Some(index) if index != self.layouts.tab => self.select_layout(index),
                     // The current layout opens again as it was saved.
@@ -538,9 +543,21 @@ impl Terminal {
         };
         let charts = self.charts[..count]
             .iter()
-            .map(|chart| chart.snapshot_with(self.studies.indicators.factory()))
-            .collect::<Result<_, _>>()
-            .map_err(|error| format!("Could not save the layout: {error}"))?;
+            .map(|chart| {
+                if let Some((_, study)) = chart
+                    .indicators()
+                    .find(|(_, study)| self.is_script_unsaved(study.registered_name()))
+                {
+                    return Err(format!(
+                        "The script {} has not been saved yet. Wait for storage or apply it again before saving the layout.",
+                        study.name()
+                    ));
+                }
+                chart
+                    .snapshot_with(self.studies.indicators.factory())
+                    .map_err(|error| format!("Could not save the layout: {error}"))
+            })
+            .collect::<Result<_, _>>()?;
         let sizing = self
             .layout
             .saved_sizes()
