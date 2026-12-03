@@ -10930,7 +10930,11 @@ fn volume_profile_studies_read_the_chart_executions() {
         crate::model::TimezoneId::fixed_offset(3600).unwrap(),
     );
     let factory = crate::studies::IndicatorFactory::new();
-    let id = chart.add_indicator(factory.create("Vol Profile FR").unwrap());
+    let ids = [
+        chart.add_indicator(factory.create("Vol Profile FR").unwrap()),
+        chart.add_indicator(factory.create("Vol Profile FR").unwrap()),
+    ];
+    let id = ids[0];
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve()
@@ -10966,9 +10970,57 @@ fn volume_profile_studies_read_the_chart_executions() {
     assert_eq!(profile.up(), [2.0, 0.0, 0.0]);
     assert_eq!(profile.down(), [0.0, 1.0, 0.0]);
 
-    let mut frozen = chart.export_snapshot(&frames.ctx, &Default::default());
-    sink.push_tick(Tick::new(at(81), 100.5, 11.0, None));
-    frames.run(&mut chart);
+    // Consecutive frames, including while supplemental finer history remains pending.
+    #[rustfmt::skip]
+    let fills = [
+        (10, 5.0, Some(Buy), [2.0, 1.0, 8.0], [2.0, 0.0, 5.0], [0.0, 1.0, 0.0]),
+        (20, 7.0, Some(Sell), [2.0, 1.0, 15.0], [2.0, 0.0, 5.0], [0.0, 1.0, 7.0]),
+        (30, 11.0, None, [2.0, 1.0, 26.0], [2.0, 0.0, 5.0], [0.0, 1.0, 7.0]),
+        (1000, 11.0, None, [2.0, 1.0, 37.0], [2.0, 0.0, 5.0], [0.0, 1.0, 7.0]),
+        (1010, 3.0, Some(Buy), [2.0, 1.0, 40.0], [2.0, 0.0, 8.0], [0.0, 1.0, 7.0]),
+        (1020, 5.0, Some(Sell), [2.0, 1.0, 45.0], [2.0, 0.0, 8.0], [0.0, 1.0, 12.0]),
+    ];
+    let mut frozen = None;
+    for (millis, size, side, volumes, buys, sells) in fills {
+        if millis == 1010 {
+            for id in ids {
+                chart
+                    .indicator_mut(id)
+                    .unwrap()
+                    .set_input(
+                        "source_interval",
+                        crate::studies::InputValue::Timeframe(Some(Timeframe::Sec30)),
+                    )
+                    .unwrap();
+            }
+            frames.time += 1.0;
+            frames.run(&mut chart);
+        }
+        sink.push_tick(Tick::new(
+            at(80) + TimeDelta::milliseconds(millis),
+            100.5,
+            size,
+            side,
+        ));
+        frames.run(&mut chart);
+        for id in ids {
+            let (_, study) = chart.indicators().find(|(seen, _)| *seen == id).unwrap();
+            if millis >= 1010 {
+                assert!(
+                    !study.data_requests().is_empty(),
+                    "finer history is pending"
+                );
+            }
+            let profiles = study.volume_profiles(0..2);
+            assert_eq!(profiles[0].profile.volume(), volumes, "{millis} ms, {id:?}");
+            assert_eq!(profiles[0].profile.up(), buys, "{millis} ms, {id:?}");
+            assert_eq!(profiles[0].profile.down(), sells, "{millis} ms, {id:?}");
+        }
+        if millis == 30 {
+            frozen = Some(chart.export_snapshot(&frames.ctx, &Default::default()));
+        }
+    }
+    let mut frozen = frozen.unwrap();
     let (_, live_study) = chart.indicators().find(|(seen, _)| *seen == id).unwrap();
     assert_eq!(
         live_study.order_flow_inputs()[0]
@@ -10977,12 +11029,12 @@ fn volume_profile_studies_read_the_chart_executions() {
             .values()
             .map(|bar| bar.volume())
             .sum::<f64>(),
-        17.0
+        48.0
     );
     let (_, study) = frozen.indicators().find(|(seen, _)| *seen == id).unwrap();
     assert_eq!(
         study.volume_profiles(0..2)[0].profile.volume(),
-        [2.0, 1.0, 3.0],
+        [2.0, 1.0, 26.0],
         "a deferred export query must not see later live executions"
     );
     feed.calls();
