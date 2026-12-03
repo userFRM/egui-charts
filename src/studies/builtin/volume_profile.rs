@@ -1009,19 +1009,22 @@ impl ProfileStudy {
     /// Whether the instrument's suggestions choose the interval of each profile by its dates.
     /// Otherwise every profile reads the same interval.
     fn by_date(&self) -> bool {
-        self.source.is_none()
-            && self.feed_source
+        self.uses_resolution_hints()
             && self
                 .resolutions
                 .iter()
                 .any(|hint| hint.since.is_some() || hint.before.is_some())
     }
 
+    fn uses_resolution_hints(&self) -> bool {
+        self.source.is_none() && self.feed_source && !self.resolutions.is_empty()
+    }
+
     /// The interval the profile of chart bars `range` reads: an explicit interval shorter than
     /// the chart's, or the shortest suggested interval that serves `span`, the study's profile
     /// length, and holds the profile's dates while the source follows the chart.
     fn finer_of(&self, span: Option<TimeDelta>, range: &Range<usize>) -> Option<Timeframe> {
-        if self.source.is_some() || !self.feed_source || self.resolutions.is_empty() {
+        if !self.uses_resolution_hints() {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
@@ -1060,7 +1063,7 @@ impl ProfileStudy {
                 .filter(|timeframe| self.shorter(*timeframe))
                 .collect();
         }
-        if self.source.is_some() || !self.feed_source || self.resolutions.is_empty() {
+        if !self.uses_resolution_hints() {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
@@ -1082,8 +1085,11 @@ impl ProfileStudy {
     }
 
     /// Profile length from first open to last close: visible bars for a visible profile,
-    /// the longest range otherwise.
+    /// the longest range otherwise. Only feed resolution hints use this span.
     fn span(&self) -> Option<TimeDelta> {
+        if !self.uses_resolution_hints() {
+            return None;
+        }
         let span = |range: &Range<usize>| {
             let end = range.end.min(self.data.len());
             let first = self.data.get(range.start).filter(|_| range.start < end)?;
@@ -1515,12 +1521,17 @@ impl ProfileStudy {
                     );
                 }
                 let config = self.range_config(state.span, base, false);
-                let end = self
-                    .data
-                    .get(i + 1)
-                    .map_or_else(|| self.close(self.data[i].time), |bar| bar.time);
-                let inside = &fine[fine.partition_point(|bar| bar.time < self.data[i].time)
-                    ..fine.partition_point(|bar| bar.time < end)];
+                let inside = if finer {
+                    let start = self.data[i].time;
+                    let end = self
+                        .data
+                        .get(i + 1)
+                        .map_or_else(|| self.close(start), |bar| bar.time);
+                    &fine[fine.partition_point(|bar| bar.time < start)
+                        ..fine.partition_point(|bar| bar.time < end)]
+                } else {
+                    &[]
+                };
                 let added = if inside.is_empty() {
                     &self.data[i..=i]
                 } else {
