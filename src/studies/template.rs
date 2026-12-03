@@ -1720,6 +1720,13 @@ impl StudyTemplate {
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
             changed = true;
         }
+        // Older period lists skipped units without a count.
+        if study == "Performance" && declares("bare_periods") && !has("bare_periods") {
+            template
+                .inputs
+                .push(("bare_periods".to_owned(), InputValue::Toggle(false)));
+            changed = true;
+        }
         // A pane stored before the study had this input holds it whichever columns it draws.
         if study == "Technical Ratings"
             && !has("original_columns")

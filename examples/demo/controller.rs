@@ -7616,7 +7616,7 @@ mod tests {
                                 &mut app,
                                 "Timeframe list",
                                 Action::SetValue,
-                                Some(ActionData::Value("YTD".into())),
+                                Some(ActionData::Value("D,W,M,Y,YTD".into())),
                             );
                         }
                         "Higher Interval Candles" => {
@@ -7759,10 +7759,27 @@ mod tests {
                         }
                         "Performance" => {
                             let table = app.chart.indicator_mut(id).unwrap().table().unwrap();
-                            assert_eq!(table.rows[0][1], StudyCell::Percent(Some(10.0)));
+                            assert_eq!(table.columns, ["", "1D", "1W", "1M", "1Y", "YTD"]);
+                            assert_eq!(
+                                table.rows[0][1..],
+                                [
+                                    StudyCell::Percent(Some(10.0)),
+                                    StudyCell::Percent(Some(10.0)),
+                                    StudyCell::Percent(Some(10.0)),
+                                    StudyCell::Text("No data".into()),
+                                    StudyCell::Percent(Some(10.0)),
+                                ]
+                            );
                             assert_eq!(
                                 table.cell_tooltips[0],
-                                ["Demo performance symbol", "01 Jan 2025"]
+                                [
+                                    "Demo performance symbol",
+                                    "01 Jan 2025",
+                                    "01 Jan 2025",
+                                    "01 Jan 2025",
+                                    "",
+                                    "01 Jan 2025"
+                                ]
                             );
                             let (_, texts) = frame(&mut app, vec![egui::Event::PointerGone]);
                             assert!(texts.iter().any(|(text, _)| text == "10.00%"));
@@ -7778,7 +7795,6 @@ mod tests {
                                 let (_, texts) = frame(&mut app, vec![egui::Event::PointerGone]);
                                 let rect = texts
                                     .iter()
-                                    .rev()
                                     .find(|(text, _)| text == needle)
                                     .unwrap_or_else(|| panic!("painted {needle}: {texts:?}"))
                                     .1;
