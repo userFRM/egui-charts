@@ -865,6 +865,11 @@ impl StudySettingsSnapshot {
         }
     }
 
+    #[cfg(feature = "widget")]
+    pub(crate) fn global_visibility(&self) -> bool {
+        self.visible
+    }
+
     pub(super) fn restore(
         &self,
         study: &mut (impl Indicator + ?Sized),
