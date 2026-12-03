@@ -719,6 +719,10 @@ mod tests {
                 (explicit.clone(), 0.25, 3, 365.0),
             ] {
                 let mut restored = saved.create_with(&factory).unwrap();
+                // Older saves omit metadata whose effective defaults restoration materializes.
+                let mut expected_settings = saved.settings.clone();
+                expected_settings.user_edit_enabled = Some(true);
+                expected_settings.plot_variants = vec![Vec::new()];
                 for (id, value) in [
                     ("period", InputValue::Length(period)),
                     ("trading_days", InputValue::Number(days)),
@@ -730,7 +734,7 @@ mod tests {
                         assert_eq!(input.default, InputValue::Number(0.0));
                     }
                 }
-                assert_eq!(restored.settings(), saved.settings);
+                assert_eq!(restored.settings(), expected_settings);
                 assert!(!restored.user_visible());
                 restored.calculate(&fixture());
                 if period == 10 {
@@ -767,7 +771,7 @@ mod tests {
                 let mut recreated = roundtrip.create_with(&factory).unwrap();
                 recreated.calculate(&fixture());
                 assert_eq!(bits(recreated.as_ref()), bits(restored.as_ref()));
-                assert_eq!(recreated.settings(), saved.settings);
+                assert_eq!(recreated.settings(), expected_settings);
                 assert!(!recreated.user_visible());
                 assert_eq!(
                     recreated
