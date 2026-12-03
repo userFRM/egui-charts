@@ -2926,6 +2926,38 @@ mod tests {
     }
 
     #[test]
+    fn host_pattern_choice_schemas_keep_their_defaults_and_styles() {
+        use crate::studies::{ChartPatterns, CustomIndicator, InputKind};
+        for id in ["pattern_filter", "price_targets"] {
+            let mut schema = ChartPatterns::all().inputs();
+            schema.iter_mut().find(|input| input.id == id).unwrap().kind =
+                InputKind::Choice(vec!["All".into(), "None".into()]);
+            let mut factory = IndicatorFactory::new();
+            factory.register("All Chart Patterns", move || {
+                Box::new(
+                    CustomIndicator::new("All Chart Patterns", |_| Vec::new())
+                        .with_line_count(3)
+                        .with_inputs(schema.clone()),
+                )
+            });
+            let original = factory.create("All Chart Patterns").unwrap();
+            let mut saved = StudyTemplate::from_study(original.as_ref());
+            saved.inputs.retain(|(input, _)| input != id);
+            let restored = saved.create_with(&factory).unwrap();
+            assert_eq!(restored.settings(), saved.settings);
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == id)
+                    .unwrap()
+                    .value,
+                InputValue::Choice(0)
+            );
+        }
+    }
+
+    #[test]
     fn saved_pattern_targets_and_paths_keep_their_styles() {
         use crate::studies::ChartPatterns;
         let mut current = StudyTemplate::from_study(&ChartPatterns::all());

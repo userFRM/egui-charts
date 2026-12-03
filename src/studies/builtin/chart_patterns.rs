@@ -1520,7 +1520,7 @@ impl ChartPatterns {
         self
     }
 
-    /// Whether `inputs` hold every input, by id and label, of a study of one scope: a host's
+    /// Whether `inputs` hold every input, by id, label and choices, of a study of one scope: a host's
     /// own study sharing some of their ids is not one.
     pub(crate) fn declared_by(inputs: &[StudyInput]) -> bool {
         let mut scopes = [
@@ -1535,9 +1535,16 @@ impl ChartPatterns {
             .any(|input| input.id == "original_calculation")
             && scopes.any(|scope| {
                 Self::scoped(scope).inputs().iter().all(|declared| {
-                    inputs
-                        .iter()
-                        .any(|input| (&input.id, &input.label) == (&declared.id, &declared.label))
+                    inputs.iter().any(|input| {
+                        (&input.id, &input.label) == (&declared.id, &declared.label)
+                            && match (&input.kind, &declared.kind) {
+                                (InputKind::Choice(actual), InputKind::Choice(expected)) => {
+                                    actual == expected
+                                }
+                                (_, InputKind::Choice(_)) => false,
+                                _ => true,
+                            }
+                    })
                 })
             })
     }
