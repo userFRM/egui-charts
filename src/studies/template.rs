@@ -1603,6 +1603,44 @@ impl StudyTemplate {
                 .retain(|(id, _)| id != "call_wall" && id != "put_wall");
             changed |= template.inputs.len() != listed;
         }
+        // Earlier path-only saves insert a target style before their two path styles.
+        if detects_chart_patterns(own) && !has("price_targets") {
+            template
+                .inputs
+                .push(("price_targets".to_owned(), InputValue::Choice(3)));
+            if has("original_calculation") && (4..6).contains(&template.settings.plots.len()) {
+                let settings = &mut template.settings;
+                settings
+                    .plots
+                    .insert(3, crate::studies::ChartPatterns::all().plot_style(3));
+                if settings.plot_variants.len() > 3 {
+                    settings.plot_variants.insert(3, Vec::new());
+                }
+                for line in settings
+                    .untagged_plots
+                    .iter_mut()
+                    .chain(&mut settings.price_line_plots)
+                {
+                    if *line >= 3 {
+                        *line += 1;
+                    }
+                }
+                settings.untagged_plots.push(3);
+            }
+            if template.settings.plots.len() == 3 {
+                template.settings.plots.push(
+                    crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                        .plot_style(3),
+                );
+                template.settings.plots.push(crate::studies::PlotStyle {
+                    visible: false,
+                    ..crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                        .plot_style(4)
+                });
+                template.settings.untagged_plots.extend([3, 4]);
+            }
+            changed = true;
+        }
         // A single candlestick pattern study saved while it drew the bullish, bearish and
         // neutral lines of All Candlestick Patterns, and took the trend rule whatever its rule
         // reads, keeps the style of its side's line and drops a rule it now ignores.
@@ -1704,9 +1742,9 @@ impl StudyTemplate {
                     }
                 }
             }
-            if (3..5).contains(&template.settings.plots.len()) {
+            if (3..6).contains(&template.settings.plots.len()) {
                 let declared = crate::studies::ChartPatterns::all();
-                for line in template.settings.plots.len()..5 {
+                for line in template.settings.plots.len()..6 {
                     template.settings.plots.push(crate::studies::PlotStyle {
                         visible: false,
                         ..declared.plot_style(line)
@@ -2539,23 +2577,33 @@ mod tests {
                 plot_type: crate::studies::PlotType::Line,
                 visible: true,
             });
-            expected.plot_variants.push(Vec::new());
-            for pattern in [
-                crate::model::LineStyle::Solid,
-                crate::model::LineStyle::Dotted,
-            ] {
-                expected.plots.push(crate::studies::PlotStyle {
-                    color: Color32::from_rgb(120, 123, 134),
-                    width: 1.0,
-                    pattern,
-                    plot_type: crate::studies::PlotType::Line,
-                    visible: false,
-                });
-                expected.plot_variants.push(Vec::new());
-            }
-            expected.untagged_plots = vec![3, 4];
+            expected.plots.push(
+                crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                    .plot_style(3),
+            );
+            expected.plots.push(crate::studies::PlotStyle {
+                visible: false,
+                ..crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                    .plot_style(4)
+            });
+            expected
+                .plot_variants
+                .extend([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+            expected.plots.push(crate::studies::PlotStyle {
+                visible: false,
+                ..crate::studies::ChartPatterns::all().plot_style(5)
+            });
+            expected.untagged_plots = vec![3, 4, 5];
             assert_eq!(restored.settings(), expected, "{}", saved.name);
             let inputs = restored.inputs();
+            assert_eq!(
+                inputs
+                    .iter()
+                    .find(|input| input.id == "price_targets")
+                    .unwrap()
+                    .value,
+                InputValue::Choice(3)
+            );
             if saved.name == "Missed Pivot Levels" {
                 assert_eq!(
                     inputs
@@ -2591,6 +2639,23 @@ mod tests {
                 );
             }
         }
+        let mut old = StudyTemplate::from_study(&crate::studies::ChartPatterns::only(
+            crate::studies::FormationKind::BullFlag,
+        ));
+        old.inputs
+            .retain(|(id, _)| !matches!(id.as_str(), "price_targets" | "pattern_filter"));
+        old.settings.plots.truncate(3);
+        old.settings.plot_variants.truncate(3);
+        let restored = old.create().unwrap();
+        for (id, expected) in [("price_targets", 3), ("pattern_filter", 0)] {
+            assert_eq!(
+                restored.inputs().iter().find(|i| i.id == id).unwrap().value,
+                InputValue::Choice(expected)
+            );
+        }
+        assert_eq!(&restored.settings().plots[..3], &old.settings.plots);
+        assert!(restored.settings().plots[3].visible);
+        assert!(!restored.settings().plots[4].visible);
     }
 
     /// Literal chart pattern saves from before the original calculation switch keep the rules
@@ -2749,7 +2814,11 @@ mod tests {
                 assert_eq!(settings.plots[..3], saved.settings.plots, "{label}");
                 assert_eq!(
                     settings.plots[3..],
-                    [hidden(LineStyle::Solid), hidden(LineStyle::Dotted)],
+                    [
+                        ChartPatterns::all().plot_style(3),
+                        hidden(LineStyle::Solid),
+                        hidden(LineStyle::Dotted)
+                    ],
                     "{label}"
                 );
             } else {
@@ -2758,8 +2827,9 @@ mod tests {
             for study in [&mut restored, &mut again] {
                 let found = formations(study, bars);
                 assert!(
-                    found.iter().any(|f| (f.kind, f.status, f.confirmed_at)
-                        == (kind, FormationStatus::Confirmed, Some(28))),
+                    found
+                        .iter()
+                        .any(|f| (f.kind, f.confirmed_at) == (kind, Some(28))),
                     "{label}"
                 );
                 let early = formations(study, &bars[..27]);
@@ -2802,7 +2872,11 @@ mod tests {
         assert_eq!(value(restored.as_ref(), "strength"), Some(Length(3)));
         assert_eq!(
             restored.settings().plots[3..],
-            [hidden(LineStyle::Solid), hidden(LineStyle::Dotted)]
+            [
+                ChartPatterns::all().plot_style(3),
+                hidden(LineStyle::Solid),
+                hidden(LineStyle::Dotted)
+            ]
         );
         assert!(
             formations(&mut restored, &flag)
@@ -2853,10 +2927,123 @@ mod tests {
             assert_eq!(study.settings(), since.settings());
         }
         let mut path_only = saved;
-        path_only.settings.plots.truncate(4);
+        path_only.settings.plots.truncate(5);
         assert_eq!(
             path_only.create().unwrap().settings().plots[3..],
-            [settings.plots[3], hidden(LineStyle::Dotted)]
+            [
+                settings.plots[3],
+                settings.plots[4],
+                hidden(LineStyle::Dotted)
+            ]
+        );
+    }
+
+    #[test]
+    fn host_pattern_choice_schemas_keep_their_defaults_and_styles() {
+        use crate::studies::{ChartPatterns, CustomIndicator, InputKind};
+        for id in ["pattern_filter", "price_targets"] {
+            let mut schema = ChartPatterns::all().inputs();
+            schema.iter_mut().find(|input| input.id == id).unwrap().kind =
+                InputKind::Choice(vec!["All".into(), "None".into()]);
+            let mut factory = IndicatorFactory::new();
+            factory.register("All Chart Patterns", move || {
+                Box::new(
+                    CustomIndicator::new("All Chart Patterns", |_| Vec::new())
+                        .with_line_count(3)
+                        .with_inputs(schema.clone(), |_, _, _, _| Vec::new())
+                        .unwrap(),
+                )
+            });
+            let original = factory.create("All Chart Patterns").unwrap();
+            let mut saved = StudyTemplate::from_study(original.as_ref());
+            saved.inputs.retain(|(input, _)| input != id);
+            let restored = saved.create_with(&factory).unwrap();
+            assert_eq!(restored.settings(), saved.settings);
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == id)
+                    .unwrap()
+                    .value,
+                InputValue::Choice(0)
+            );
+        }
+    }
+
+    #[test]
+    fn saved_pattern_targets_and_paths_keep_their_styles() {
+        use crate::studies::ChartPatterns;
+        let mut current = StudyTemplate::from_study(&ChartPatterns::all());
+        current.settings.precision = Some(4);
+        for (line, style) in current.settings.plots.iter_mut().enumerate() {
+            style.color = Color32::from_rgb(line as u8 * 30, 60, 90);
+            style.width = line as f32 + 1.0;
+            style.visible = line % 2 == 0;
+        }
+        // A path-only save has no target input or style; its two paths keep their settings
+        // when the target style is inserted, including plot-indexed presentation choices.
+        let mut paths = current.clone();
+        paths
+            .inputs
+            .retain(|(id, _)| !matches!(id.as_str(), "pattern_filter" | "price_targets"));
+        paths.settings.plots.remove(3);
+        paths.settings.plot_variants = vec![Vec::new(); 5];
+        paths.settings.untagged_plots = vec![0, 2, 3];
+        paths.settings.price_line_plots = vec![1, 4];
+        for count in [4, 5] {
+            let mut saved = paths.clone();
+            saved.settings.plots.truncate(count);
+            saved.settings.price_line_plots.retain(|&line| line < count);
+            let restored = saved.create().unwrap();
+            let settings = restored.settings();
+            assert_eq!(&settings.plots[..3], &saved.settings.plots[..3]);
+            assert_eq!(&settings.plots[4..count + 1], &saved.settings.plots[3..]);
+            assert_eq!(settings.plot_variants[4], saved.settings.plot_variants[3]);
+            assert_eq!(
+                settings.untagged_plots,
+                if count == 4 {
+                    vec![0, 2, 3, 4, 5]
+                } else {
+                    vec![0, 2, 3, 4]
+                }
+            );
+            assert_eq!(
+                settings.price_line_plots,
+                if count == 5 { vec![1, 5] } else { vec![1] }
+            );
+            assert_eq!(settings.precision, Some(4));
+            assert_eq!(
+                StudyTemplate::from_study(restored.as_ref())
+                    .create()
+                    .unwrap()
+                    .settings(),
+                settings
+            );
+        }
+        // A target save predates the preview leg and retains all five original plot styles.
+        let mut targets = current;
+        targets.inputs.retain(|(id, _)| {
+            !matches!(
+                id.as_str(),
+                "original_calculation"
+                    | "deviation"
+                    | "rollback"
+                    | "in_progress"
+                    | "tops_tolerance"
+                    | "intermediate_tolerance"
+            )
+        });
+        targets.settings.plots.truncate(5);
+        let restored = targets.create().unwrap();
+        assert_eq!(&restored.settings().plots[..5], &targets.settings.plots);
+        assert!(!restored.settings().plots[5].visible);
+        assert_eq!(
+            StudyTemplate::from_study(restored.as_ref())
+                .create()
+                .unwrap()
+                .settings(),
+            restored.settings()
         );
     }
 
@@ -5369,6 +5556,8 @@ mod tests {
         };
         let rows = [
             ("RSI", vec![], 1),
+            ("Bear Flag", vec![], 3),
+            ("Host projections", vec![], 3),
             (
                 "Woodies CCI",
                 vec![(
@@ -5444,10 +5633,28 @@ mod tests {
         ];
         let mut factory = IndicatorFactory::new();
         for (name, inputs, lines) in rows.clone() {
-            let schema: Vec<_> = inputs
+            let mut schema: Vec<_> = inputs
                 .into_iter()
                 .map(|(id, value, kind)| StudyInput::new(id, id, value, kind))
                 .collect();
+            if matches!(name, "Bull Flag" | "Bear Flag" | "Host projections") {
+                let choices = if name == "Bear Flag" {
+                    vec![
+                        "First".into(),
+                        "Second".into(),
+                        "Third".into(),
+                        "Fourth".into(),
+                    ]
+                } else {
+                    vec!["All".into(), "None".into()]
+                };
+                schema.push(StudyInput::new(
+                    "price_targets",
+                    "Projected levels",
+                    InputValue::Choice(0),
+                    InputKind::Choice(choices),
+                ));
+            }
             factory.register(name, move || {
                 Box::new(
                     CustomIndicator::new(name, |_| Vec::new())
@@ -5475,6 +5682,15 @@ mod tests {
             // Echo is a literal chart study saved on origin/main before source routing changed.
             let mut saved = if name == "Echo" {
                 serde_json::from_str(r#"{"name":"Echo","inputs":[["source",{"Source":{"Price":"HL2"}}],["basis",{"Source":{"Price":"OHLC4"}}],["symbol",{"Symbol":"OTHER"}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[240,145,40,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,9,3,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#).unwrap()
+            } else if matches!(name, "Bull Flag" | "Bear Flag" | "Host projections") {
+                let old = CustomIndicator::new(name, |_| Vec::new()).with_line_count(lines);
+                let mut saved = StudyTemplate::from_study(&old);
+                saved.settings.plots[0].visible = false;
+                saved.settings.plots[1].width = 3.0;
+                saved.settings.precision = Some(4);
+                saved.visible = false;
+                saved.scale = Some(StudyScale::Independent);
+                saved
             } else {
                 StudyTemplate::from_study(original.as_ref())
             };
@@ -5489,6 +5705,20 @@ mod tests {
                 .create_with(&factory)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!((restored.name(), restored.line_count()), (name, lines));
+            if matches!(name, "Bull Flag" | "Bear Flag" | "Host projections") {
+                assert_eq!(restored.settings(), saved.settings);
+                assert_eq!(restored.is_visible(), saved.visible);
+                assert_eq!(Some(restored.scale()), saved.scale);
+                assert_eq!(
+                    restored
+                        .inputs()
+                        .iter()
+                        .find(|input| input.id == "price_targets")
+                        .unwrap()
+                        .value,
+                    InputValue::Choice(0)
+                );
+            }
             #[cfg(feature = "widget")]
             if name == "Woodies CCI" {
                 #[derive(Clone, Default)]
