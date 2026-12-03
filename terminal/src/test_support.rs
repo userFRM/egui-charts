@@ -8,6 +8,7 @@ use egui_charts::model::{Bar, Instrument, Session, SessionWindow, TimezoneId};
 use egui_charts::services::{Revision, SaveOutcome, Storage, StoreKind, Versioned};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A window size in which every top toolbar control fits.
 pub(super) const SIZE: Vec2 = Vec2::new(1440.0, 900.0);
@@ -102,6 +103,7 @@ pub(super) struct MemoryStorage {
     documents: Mutex<HashMap<(StoreKind, String), Versioned>>,
     /// The writes made while held, applied and answered by [`MemoryStorage::release`].
     held: Mutex<Option<Vec<HeldWrite>>>,
+    reject_scripts_list: AtomicBool,
 }
 
 /// The arguments of a `save_versioned` call that [`MemoryStorage`] holds.
@@ -114,6 +116,10 @@ type HeldWrite = (
 );
 
 impl MemoryStorage {
+    pub(super) fn fail_next_script_list(&self) {
+        self.reject_scripts_list.store(true, Ordering::Relaxed);
+    }
+
     /// The document `name` of `kind`.
     pub(super) fn get(&self, kind: StoreKind, name: &str) -> Option<String> {
         let documents = self.documents.lock().unwrap();
@@ -136,6 +142,16 @@ impl MemoryStorage {
         }
     }
 
+    /// Fails the pending writes, simulating a host that cannot persist them.
+    pub(super) fn reject_held(&self) {
+        let held = self.held.lock().unwrap().take().unwrap_or_default();
+        for (_, _, _, _, reply) in held {
+            reply.send(Err(egui_charts::data::FeedError::Network(
+                "Write refused".into(),
+            )));
+        }
+    }
+
     /// Stores `document` as `name` of `kind` at the next revision, and returns that revision.
     fn put(&self, kind: StoreKind, name: &str, document: String) -> Revision {
         let mut documents = self.documents.lock().unwrap();
@@ -151,6 +167,11 @@ impl MemoryStorage {
 
 impl Storage for MemoryStorage {
     fn list(&self, kind: StoreKind, reply: Reply<Vec<String>>) {
+        if kind == StoreKind::Scripts && self.reject_scripts_list.swap(false, Ordering::Relaxed) {
+            return reply.send(Err(egui_charts::data::FeedError::Network(
+                "Scripts temporarily unavailable".into(),
+            )));
+        }
         let names = self
             .documents
             .lock()
@@ -215,6 +236,7 @@ pub(super) struct Frame {
     /// What [`Terminal::show`] returned.
     pub(super) actions: Vec<Action>,
     labels: Vec<(String, Pos2)>,
+    painted_labels: Vec<(String, Pos2)>,
     pub(super) text_input: Option<Pos2>,
 }
 
@@ -222,6 +244,13 @@ impl Frame {
     /// The centre of the first control or text labelled `label`.
     pub(super) fn text_at(&self, label: &str) -> Option<Pos2> {
         self.labels
+            .iter()
+            .find_map(|(text, pos)| (text == label).then_some(*pos))
+    }
+
+    /// The centre of text the frame painted, even when a window is not yet accessible.
+    pub(super) fn painted_text_at(&self, label: &str) -> Option<Pos2> {
+        self.painted_labels
             .iter()
             .find_map(|(text, pos)| (text == label).then_some(*pos))
     }
@@ -279,10 +308,23 @@ pub(super) fn frame_with(
             labels.push((label.to_owned(), centre));
         }
     }
+    let mut pending: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
+    let mut painted_labels = Vec::new();
+    while let Some(shape) = pending.pop() {
+        match shape {
+            egui::Shape::Vec(shapes) => pending.extend(shapes),
+            egui::Shape::Text(text) => painted_labels.push((
+                text.galley.text().to_owned(),
+                text.pos + text.galley.size() / 2.0,
+            )),
+            _ => {}
+        }
+    }
     output.drop_without_applying_deltas();
     Frame {
         actions,
         labels,
+        painted_labels,
         text_input,
     }
 }
