@@ -303,6 +303,7 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
     let (levels, fill_between_levels, level_fill_color) = declared_levels(study);
     StudySettings {
         show_legend_values: true,
+        show_legend_inputs: true,
         user_edit_enabled: Some(study.user_edit_enabled()),
         help_url: study.help_url().map(str::to_owned),
         plots: (0..study.line_count())
@@ -316,6 +317,7 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         level_fill_color,
         mfi_auto_range: false,
         tsi_unit_range: false,
+        seasonality_month_boxes: false,
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -507,6 +509,60 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
         }));
 }
 
+/// Fits `settings` to the plots and bands of `study` after its inputs changed them from `lines`
+/// plots named `names` and `bands` bands. Styles and tags of the plots before keep their place,
+/// and plots the inputs add start with the study's own style and tag. Plots that keep their
+/// names at the end, behind plots the inputs add or remove, keep theirs under those names.
+/// Settings without one style per plot before are left as they are. Bands the inputs remove
+/// take their styles with them. A study left with none keeps them, since it may declare its
+/// bands only once it has data and inputs can recalculate it without bars.
+fn fit_to_inputs(
+    settings: &mut StudySettings,
+    study: &dyn Indicator,
+    lines: usize,
+    names: &[String],
+    bands: usize,
+) {
+    if settings.plots.len() == lines && study.line_count() != lines {
+        let defaults = study.settings();
+        let (old, new) = (lines, defaults.plots.len());
+        let after = study.line_names();
+        let moved = if (names.len(), after.len()) == (old, new) {
+            let same = |(a, b): &(&String, &String)| a == b;
+            let head = names.iter().zip(&after).take_while(same).count();
+            let (before, after) = (names[head..].iter().rev(), after[head..].iter().rev());
+            before.zip(after).take_while(same).count()
+        } else {
+            0
+        };
+        // The plot before the edit that plot `line` continues.
+        let was = |line: usize| {
+            if line + moved >= new {
+                Some(old - (new - line))
+            } else {
+                (line + moved < old).then_some(line)
+            }
+        };
+        let flagged = |flags: &[usize], declared: &[usize]| -> Vec<usize> {
+            (0..new)
+                .filter(|&line| match was(line) {
+                    Some(from) => flags.contains(&from),
+                    None => declared.contains(&line),
+                })
+                .collect()
+        };
+        settings.untagged_plots = flagged(&settings.untagged_plots, &defaults.untagged_plots);
+        settings.price_line_plots = flagged(&settings.price_line_plots, &[]);
+        settings.plots = (0..new)
+            .map(|line| was(line).map_or(defaults.plots[line], |from| settings.plots[from]))
+            .collect();
+    }
+    let declared = study.fills().len();
+    if declared > 0 && declared < bands {
+        settings.fills.truncate(declared);
+    }
+}
+
 /// Guides as [`StudyPane::levels`](super::StudyPane::levels) declares them.
 type Guides = Vec<(f64, Color32, &'static str)>;
 
@@ -602,6 +658,11 @@ pub struct StudySettings {
     /// Show values in the status line when the chart enables study values. Defaults to true.
     #[serde(default = "enabled_by_default")]
     pub show_legend_values: bool,
+    /// Show inputs after the name in the status line and the pane legend when the chart enables
+    /// study inputs (`ChartConfig::show_indicator_inputs`). Hiding them keeps the caption the
+    /// chart derives or the host sets. Defaults to true, also for settings saved without it.
+    #[serde(default = "enabled_by_default")]
+    pub show_legend_inputs: bool,
     /// Allow user edits through settings, legend and context controls. Host APIs remain writable.
     /// `None` keeps the permission declared by the study.
     /// Read the effective permission through [`Indicator::user_edit_enabled`].
@@ -655,6 +716,9 @@ pub struct StudySettings {
     /// both stay hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) tsi_unit_range: bool,
+    /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) seasonality_month_boxes: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -691,10 +755,11 @@ pub struct StudySettings {
 
 impl Default for StudySettings {
     /// No plot styles, the chart's default precision and no hidden intervals, with the status
-    /// line values and the pane tint shown, as older saved settings restore them.
+    /// line values and inputs and the pane tint shown, as older saved settings restore them.
     fn default() -> Self {
         Self {
             show_legend_values: true,
+            show_legend_inputs: true,
             user_edit_enabled: None,
             help_url: None,
             plots: Vec::new(),
@@ -706,6 +771,7 @@ impl Default for StudySettings {
             level_fill_color: Color32::TRANSPARENT,
             mfi_auto_range: false,
             tsi_unit_range: false,
+            seasonality_month_boxes: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -719,6 +785,18 @@ impl Default for StudySettings {
 
 fn enabled_by_default() -> bool {
     true
+}
+
+/// Whether the legends follow the name of `study` with its inputs, as its
+/// [`StudySettings::show_legend_inputs`] chooses. A chart's study is read without copying its
+/// settings.
+#[cfg(feature = "widget")]
+pub(crate) fn shows_legend_inputs(study: &(dyn Indicator + 'static)) -> bool {
+    #[cfg(feature = "studies")]
+    if let Some(configured) = study.concrete::<ConfiguredStudy>() {
+        return configured.settings.show_legend_inputs;
+    }
+    study.settings().show_legend_inputs
 }
 
 /// An owned settings and input snapshot without calculated study data.
@@ -824,11 +902,18 @@ impl StudySettingsSnapshot {
 /// A study with editable presentation, used automatically by the chart.
 /// Hosts composing their own chart can wrap built-in or custom studies the same way.
 ///
+/// An input that changes the number of plots, through [`set_input`](Indicator::set_input) or
+/// [`apply_settings`](Indicator::apply_settings), keeps the styles of the plots that remain, and
+/// added plots start with the study's own style. `apply_settings` sets an input the study
+/// refuses as unknown again after the others, which can add it.
+///
 /// Calculated on another interval or symbol, a study's volume profiles, zones and candles span
 /// the chart bars that share time with their bars. Each candle keeps the colour of its first
-/// source bar. Its markers sit on the last such chart bar once the values on the chart reach
-/// their bar, and its labels, price segments, drawings and projections are hidden. Its visible
-/// range is the range of its own bars that share time with the chart bars in view.
+/// source bar. Its markers and the anchors of its drawings sit on the last such chart bar once
+/// the values on the chart reach their bar. A drawing with an anchor between bars, on a bar no
+/// chart bar shares time with or not reached yet is hidden, as are the study's labels, price
+/// segments and projections. Its visible range is the range of its own bars that share time with
+/// the chart bars in view.
 pub struct ConfiguredStudy {
     study: Box<dyn Indicator>,
     /// The stable factory key, independent of the wrapped study's display name.
@@ -864,6 +949,10 @@ pub struct ConfiguredStudy {
     aligned_candles: Vec<super::StudyCandle>,
     /// The original candle for each mapped candle, retaining its first source bar.
     aligned_candle_sources: Vec<usize>,
+    /// Every drawing of the study in its order, which `drawing_plot` counts in, hidden where an
+    /// anchor has no chart bar.
+    #[cfg(feature = "drawings")]
+    aligned_drawings: Vec<crate::drawings::Drawing>,
     /// The values kept on the bars that remain after the chart evicted the oldest bars, until
     /// the study is calculated again.
     kept: Option<Kept>,
@@ -968,6 +1057,8 @@ impl ConfiguredStudy {
             aligned_zones: self.aligned_zones.clone(),
             aligned_candles: self.aligned_candles.clone(),
             aligned_candle_sources: self.aligned_candle_sources.clone(),
+            #[cfg(feature = "drawings")]
+            aligned_drawings: self.aligned_drawings.clone(),
             kept: self.kept.clone(),
             input_defaults: self.input_defaults.clone(),
             newest_closed: self.newest_closed,
@@ -1043,6 +1134,8 @@ impl ConfiguredStudy {
             aligned_zones: Vec::new(),
             aligned_candles: Vec::new(),
             aligned_candle_sources: Vec::new(),
+            #[cfg(feature = "drawings")]
+            aligned_drawings: Vec::new(),
             kept: None,
             input_defaults: Vec::new(),
             newest_closed: false,
@@ -1219,6 +1312,17 @@ pub(crate) const CHART_INPUT_IDS: [&str; 4] = [
     "wait_for_close",
 ];
 
+/// Restore only the built-in mode, including explicitly nested presentation wrappers.
+#[cfg(feature = "studies")]
+fn restore_seasonality_boxes(study: &mut (dyn Indicator + 'static), enabled: bool) {
+    if let Some(study) = study.concrete_mut::<super::Seasonality>() {
+        study.set_month_boxes(enabled);
+    } else if let Some(study) = study.concrete_mut::<ConfiguredStudy>() {
+        study.settings.seasonality_month_boxes = enabled;
+        restore_seasonality_boxes(study.study.as_mut(), enabled);
+    }
+}
+
 impl Indicator for ConfiguredStudy {
     fn projections(&self) -> &[super::StudyProjection] {
         // Fractional and future source anchors have no chart position in the span map.
@@ -1227,6 +1331,18 @@ impl Indicator for ConfiguredStudy {
         } else {
             self.study.projections()
         }
+    }
+
+    fn projection_text(&self, projection: &super::StudyProjection) -> Option<&str> {
+        if self.aligned.is_some() {
+            None
+        } else {
+            self.study.projection_text(projection)
+        }
+    }
+
+    fn projections_closed(&self) -> bool {
+        self.study.projections_closed()
     }
 
     fn table(&self) -> Option<&super::StudyTable> {
@@ -1448,7 +1564,18 @@ impl Indicator for ConfiguredStudy {
                     reason: "cannot be another study's output while the study runs on another symbol or interval".into(),
                 });
             }
-            self.source = Some(source);
+            // A declared price input must also reach updates that supply requested histories.
+            self.source =
+                if matches!(source, super::StudySource::Price(_))
+                    && self.study.inputs().iter().any(|input| {
+                        input.id == id && matches!(input.kind, super::InputKind::Source)
+                    })
+                {
+                    self.study.set_input(id, InputValue::Source(source))?;
+                    None
+                } else {
+                    Some(source)
+                };
             self.aligned = None;
             self.kept = None;
             self.study.calculate(&[]);
@@ -1466,9 +1593,31 @@ impl Indicator for ConfiguredStudy {
                 }
             }
             let format = self.study.value_format();
+            let (lines, names, bands) = (
+                self.study.line_count(),
+                self.study.line_names(),
+                self.study.fills().len(),
+            );
             self.study.set_input(id, value)?;
             if self.study.value_format() != format {
                 self.formatter = None;
+            }
+            // As `apply_settings` does, plots the input adds or removes take their styles along.
+            let plots = self.study.line_count();
+            if plots != lines {
+                fit_to_inputs(
+                    &mut self.settings,
+                    self.study.as_ref(),
+                    lines,
+                    &names,
+                    bands,
+                );
+                for (line, plot) in self.settings.plots.iter().enumerate().take(plots) {
+                    if plot.color != self.study.plot_style(line).color {
+                        self.study.set_color(line, plot.color);
+                    }
+                }
+                match_declared_styles(self.study.as_ref(), &mut self.settings);
             }
             self.aligned = None;
             self.kept = None;
@@ -1510,11 +1659,37 @@ impl Indicator for ConfiguredStudy {
             .find(|(_, made)| made == request)
             .and_then(|(own, _)| self.study.data_start(&own))
     }
+    fn set_history_complete(
+        &mut self,
+        request: Option<&super::StudyDataRequest>,
+        complete: bool,
+    ) -> bool {
+        if self.calculation_symbol.is_empty() && self.calculation_timeframe.is_none() {
+            return self.study.set_history_complete(request, complete);
+        }
+        // On another symbol or interval the chart's own bars are not read: the calculation bars
+        // are the study's own, and each other history keeps its original request.
+        let Some(request) = request else {
+            return false;
+        };
+        let mut changed = false;
+        if *request == self.calculation_request() {
+            changed |= self.study.set_history_complete(None, complete);
+        }
+        for (own, made) in self.requests_on_other_bars() {
+            if made == *request {
+                changed |= self.study.set_history_complete(Some(&own), complete);
+            }
+        }
+        changed
+    }
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[super::StudyData<'_>]) {
         self.kept = None;
         if self.calculation_symbol.is_empty() && self.calculation_timeframe.is_none() {
-            if self.study.data_requests().is_empty() {
-                self.update(data, from);
+            if self.study.data_requests().is_empty()
+                || matches!(self.source(), Some(super::StudySource::Study { .. }))
+            {
+                self.update_price(data, from);
             } else {
                 let chart = super::StudyChart {
                     clock: self.clock.clone(),
@@ -1537,6 +1712,8 @@ impl Indicator for ConfiguredStudy {
             self.aligned_zones.clear();
             self.aligned_candles.clear();
             self.aligned_candle_sources.clear();
+            #[cfg(feature = "drawings")]
+            self.aligned_drawings.clear();
             return;
         };
         self.instrument_precision = source
@@ -1558,9 +1735,44 @@ impl Indicator for ConfiguredStudy {
             self.study
                 .set_visible_range(source_bars(&self.spans, visible));
         }
+        let longer = (self.clock.timeframe())
+            .is_some_and(|chart| source.timeframe.duration_ms() > chart.duration_ms());
+        // A replay leaves out the longer bar its cursor is inside; the chart bars it holds read
+        // the bars closed before it, as they did live, and are no gap.
+        let forming = (self.replay_forming)
+            .filter(|_| longer)
+            .map(|time| source.clock.bar_open(time));
+        self.aligned_bars.clear();
+        for (at, bar) in data.iter().enumerate() {
+            let held = source.bar_on(&self.clock, bar.time).is_some()
+                || forming.is_some_and(|open| source.slot_on(&self.clock, bar.time) == open);
+            let output = held
+                .then(|| {
+                    source.closed_on(
+                        &self.clock,
+                        self.wait_for_close,
+                        bar.time,
+                        at + 1 == data.len() && !self.newest_closed,
+                    )
+                })
+                .flatten();
+            self.aligned_bars.push(output);
+        }
+        let shown = self.aligned_bars.iter().flatten().max().copied();
         let read = self.requests_on_other_bars();
         if read.is_empty() {
-            self.update_price(source.bars, 0);
+            let bars = source.bars;
+            // Drawings in place of values end with the values the chart reads. Through the bars
+            // after them, a line to the newest bar would stay hidden while that bar forms.
+            #[cfg(feature = "drawings")]
+            let bars = if (0..self.study.line_count())
+                .any(|line| self.study.drawing_replaces_plot(line))
+            {
+                &bars[..shown.map_or(0, |bar| bar + 1)]
+            } else {
+                bars
+            };
+            self.update_price(bars, 0);
         } else if read.iter().all(|(own, made)| own == made) {
             let sources: Vec<_> = sources
                 .iter()
@@ -1586,28 +1798,7 @@ impl Indicator for ConfiguredStudy {
             self.study.update_data(source.bars, 0, &histories);
         }
         let mut aligned = IndicatorValues::new();
-        self.aligned_bars.clear();
-        let longer = (self.clock.timeframe())
-            .is_some_and(|chart| source.timeframe.duration_ms() > chart.duration_ms());
-        // A replay leaves out the longer bar its cursor is inside; the chart bars it holds read
-        // the bars closed before it, as they did live, and are no gap.
-        let forming = (self.replay_forming)
-            .filter(|_| longer)
-            .map(|time| source.clock.bar_open(time));
-        for (at, bar) in data.iter().enumerate() {
-            let held = source.bar_on(&self.clock, bar.time).is_some()
-                || forming.is_some_and(|open| source.slot_on(&self.clock, bar.time) == open);
-            let output = held
-                .then(|| {
-                    source.closed_on(
-                        &self.clock,
-                        self.wait_for_close,
-                        bar.time,
-                        at + 1 == data.len() && !self.newest_closed,
-                    )
-                })
-                .flatten();
-            self.aligned_bars.push(output);
+        for output in &self.aligned_bars {
             let values: Vec<_> = (0..self.study.line_count())
                 .map(|line| {
                     output
@@ -1618,21 +1809,37 @@ impl Indicator for ConfiguredStudy {
             aligned.push(super::IndicatorValue::Multiple(values));
         }
         self.aligned = Some(aligned);
-        // A marker appears once the values on the chart reach its bar (Wait for interval close).
-        let shown = self.aligned_bars.iter().flatten().max().copied();
+        // A marker or an anchor appears once the values on the chart reach its bar (Wait for
+        // interval close).
+        let chart_bar = |bar: usize| {
+            let bars = chart_bars(&self.spans, &(bar..bar.saturating_add(1)))?;
+            (shown >= Some(bar)).then_some(bars.end - 1)
+        };
         self.aligned_markers = self
             .study
             .markers()
             .iter()
-            .filter(|marker| shown >= Some(marker.bar))
             .filter_map(|marker| {
-                let bars = chart_bars(&self.spans, &(marker.bar..marker.bar.saturating_add(1)))?;
                 Some(super::IndicatorMarker {
-                    bar: bars.end - 1,
+                    bar: chart_bar(marker.bar)?,
                     ..*marker
                 })
             })
             .collect();
+        #[cfg(feature = "drawings")]
+        {
+            self.aligned_drawings = self.study.drawings().to_vec();
+            for drawing in &mut self.aligned_drawings {
+                for point in &mut drawing.chart_points {
+                    // An anchor between bars has no chart position in the span map.
+                    let bar = point.bar_idx as usize;
+                    match chart_bar(bar).filter(|_| bar as f32 == point.bar_idx) {
+                        Some(at) => point.bar_idx = at as f32,
+                        None => drawing.visible = false,
+                    }
+                }
+            }
+        }
         self.aligned_zones = self
             .study
             .zones()
@@ -1771,9 +1978,8 @@ impl Indicator for ConfiguredStudy {
     }
     #[cfg(feature = "drawings")]
     fn drawings(&self) -> &[crate::drawings::Drawing] {
-        // Source bars of a study on another interval or symbol are not chart bars.
         if self.aligned.is_some() {
-            &[]
+            &self.aligned_drawings
         } else {
             self.study.drawings()
         }
@@ -1785,6 +1991,10 @@ impl Indicator for ConfiguredStudy {
     #[cfg(feature = "drawings")]
     fn drawing_plot(&self, index: usize) -> Option<usize> {
         self.study.drawing_plot(index)
+    }
+    #[cfg(feature = "drawings")]
+    fn drawing_replaces_plot(&self, line: usize) -> bool {
+        self.study.drawing_replaces_plot(line)
     }
     fn candles(&self) -> &[super::StudyCandle] {
         if self.aligned.is_some() {
@@ -1805,6 +2015,16 @@ impl Indicator for ConfiguredStudy {
             .and_then(|variant| self.settings.plot_variants.get(candle.plot)?.get(variant))
             .map(|variant| variant.color)
             .or_else(|| self.study.candle_color(index))
+    }
+    fn candle_box(&self, index: usize) -> Option<[f64; 2]> {
+        if self.aligned.is_none() {
+            return self.study.candle_box(index);
+        }
+        self.study
+            .candle_box(*self.aligned_candle_sources.get(index)?)
+    }
+    fn candle_fill_variant(&self, plot: usize) -> Option<usize> {
+        self.study.candle_fill_variant(plot)
     }
     fn solid_candles(&self) -> bool {
         self.study.solid_candles()
@@ -1907,6 +2127,28 @@ impl Indicator for ConfiguredStudy {
             .plot_offset(line)
             .saturating_add(self.offset as isize)
     }
+    fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if self.aligned.is_some() {
+            bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
+        } else {
+            let bar = bar
+                .checked_add_signed((self.offset as isize).checked_neg()?)?
+                .checked_add(self.shift())?;
+            self.study
+                .plot_source_bar(line, bar)?
+                .checked_sub(self.shift())
+        }
+    }
+    fn plot_display_bar(&self, line: usize, bar: usize) -> Option<usize> {
+        if self.aligned.is_some() {
+            bar.checked_add_signed(self.plot_offset(line))
+        } else {
+            self.study
+                .plot_display_bar(line, bar.checked_add(self.shift())?)?
+                .checked_sub(self.shift())?
+                .checked_add_signed(self.offset as isize)
+        }
+    }
     fn draws_only_plots(&self) -> bool {
         self.study.draws_only_plots()
     }
@@ -1921,13 +2163,18 @@ impl Indicator for ConfiguredStudy {
         self.study.alert_condition(condition, self.inner_bar(bar)?)
     }
 
+    fn alert_message(&self, condition: usize, bar: usize) -> Option<&str> {
+        self.study.alert_message(condition, self.inner_bar(bar)?)
+    }
+
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        self.study.alert_condition_message(condition)
+    }
+
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
         let kept = self.kept.as_ref().map(|kept| &kept.values);
         if let Some(values) = kept.or(self.aligned.as_ref()) {
-            values.value(
-                line,
-                bar.checked_add_signed(self.plot_offset(line).checked_neg()?)?,
-            )
+            values.value(line, self.plot_source_bar(line, bar)?)
         } else {
             self.study.plot_value(
                 line,
@@ -2045,6 +2292,11 @@ impl Indicator for ConfiguredStudy {
             }
             Ok(())
         })?;
+        #[cfg(feature = "studies")]
+        restore_seasonality_boxes(
+            self.study.as_mut(),
+            snapshot.settings.seasonality_month_boxes,
+        );
         self.study.set_colors(snapshot.colors.clone());
         self.study.set_visible(snapshot.visible);
         self.study.set_label_precision(snapshot.settings.precision);
@@ -2143,46 +2395,32 @@ impl Indicator for ConfiguredStudy {
                 _ => 2,
             });
         }
-        for (id, value) in inputs {
-            edited.set_input(id, value.clone())?;
-        }
-        // Styles and tags of the plots before the inputs changed their number keep their place,
-        // and plots they add start with the study's own style and tag. Plots that keep their
-        // names at the end, behind plots the inputs add or remove, keep theirs under those names.
-        if settings.plots.len() == self.line_count() && edited.line_count() != self.line_count() {
-            let defaults = edited.study.settings();
-            let (old, new) = (settings.plots.len(), defaults.plots.len());
-            let (before, after) = (self.line_names(), edited.line_names());
-            let moved = if (before.len(), after.len()) == (old, new) {
-                let same = |(a, b): &(&String, &String)| a == b;
-                let head = before.iter().zip(&after).take_while(same).count();
-                let (before, after) = (before[head..].iter().rev(), after[head..].iter().rev());
-                before.zip(after).take_while(same).count()
-            } else {
-                0
-            };
-            // The plot of the study before the edit that plot `line` continues.
-            let was = |line: usize| {
-                if line + moved >= new {
-                    Some(old - (new - line))
-                } else {
-                    (line + moved < old).then_some(line)
+        // An input can list inputs that come before it, such as slots before their count.
+        while !inputs.is_empty() {
+            let tried = inputs.len();
+            let mut unknown = None;
+            let mut refused = Vec::new();
+            for input in inputs {
+                match edited.set_input(&input.0, input.1.clone()) {
+                    Err(error @ super::StudyError::UnknownInput(_)) => {
+                        unknown.get_or_insert(error);
+                        refused.push(input);
+                    }
+                    result => result?,
                 }
-            };
-            let flagged = |flags: &[usize], declared: &[usize]| -> Vec<usize> {
-                (0..new)
-                    .filter(|&line| match was(line) {
-                        Some(from) => flags.contains(&from),
-                        None => declared.contains(&line),
-                    })
-                    .collect()
-            };
-            settings.untagged_plots = flagged(&settings.untagged_plots, &defaults.untagged_plots);
-            settings.price_line_plots = flagged(&settings.price_line_plots, &[]);
-            settings.plots = (0..new)
-                .map(|line| was(line).map_or(defaults.plots[line], |from| settings.plots[from]))
-                .collect();
+            }
+            if refused.len() == tried {
+                return Err(unknown.expect("a refused input failed to apply"));
+            }
+            inputs = refused;
         }
+        fit_to_inputs(
+            &mut settings,
+            edited.study.as_ref(),
+            self.line_count(),
+            &self.line_names(),
+            self.study.fills().len(),
+        );
         if settings.plots.len() != edited.line_count() {
             return Err(super::StudyError::PlotCount {
                 expected: edited.line_count(),
@@ -2205,13 +2443,8 @@ impl Indicator for ConfiguredStudy {
                 edited.study.set_color(line, plot.color);
             }
         }
-        // Bands these inputs remove take their styles with them. A study left with none keeps
-        // them, since it may declare its bands only once it has data and these inputs can
-        // recalculate it without bars.
-        let bands = edited.study.fills().len();
-        if bands > 0 && bands < self.study.fills().len() {
-            settings.fills.truncate(bands);
-        }
+        #[cfg(feature = "studies")]
+        restore_seasonality_boxes(edited.study.as_mut(), settings.seasonality_month_boxes);
         // A band saved before its style alone decided whether it is drawn was not drawn while
         // a boundary plot was hidden, so it keeps that look with its own switch off.
         let declared = edited.study.fills();
@@ -2292,6 +2525,9 @@ impl Indicator for ConfiguredStudy {
     }
     fn legend_lines(&self) -> Vec<usize> {
         self.study.legend_lines()
+    }
+    fn style_lines(&self) -> Vec<usize> {
+        self.study.style_lines()
     }
     fn legend_visible(&self, line: usize) -> bool {
         // The style tab shows or hides a readout that the chart never draws.
@@ -2440,6 +2676,9 @@ impl Indicator for ConfiguredStudy {
         } else {
             self.study.price_segments()
         }
+    }
+    fn segments_on_price(&self) -> bool {
+        self.study.segments_on_price()
     }
     fn set_label_precision(&mut self, precision: Option<usize>) {
         self.study.set_label_precision(precision);
@@ -2740,6 +2979,61 @@ mod tests {
                 "added on {added_on:?}, dialog {dialog}"
             );
         }
+    }
+
+    /// On another symbol the study is told the end of its calculation bars as that of its own
+    /// bars, and nothing of the chart's, which it does not read.
+    #[test]
+    fn configured_study_passes_history_ends_to_the_bars_it_reads() {
+        use crate::model::BarClock;
+        use chrono::TimeZone;
+        // From 1 March 2025: 80 on the first day, 100 after and 120 on 30 March.
+        let bars: Vec<_> = (1..=30)
+            .map(|day| {
+                let close = match day {
+                    1 => 80.0,
+                    30 => 120.0,
+                    _ => 100.0,
+                };
+                let time = chrono::Utc.with_ymd_and_hms(2025, 3, day, 0, 0, 0).unwrap();
+                Bar::new(time, close, close, close, close, 1.0)
+            })
+            .collect();
+        let mut inner = performance_alone();
+        inner
+            .set_input("periods", InputValue::Text("12M".into()))
+            .unwrap();
+        let mut study = ConfiguredStudy::new(Box::new(inner));
+        study.set_timeframe(Timeframe::Day1);
+        study
+            .set_input("calculation_symbol", InputValue::Symbol("NEW".into()))
+            .unwrap();
+        let calculation = study.data_requests().remove(0);
+        let year = |study: &mut ConfiguredStudy| {
+            let source = super::super::StudyData {
+                request: calculation.clone(),
+                bars: &bars,
+                clock: BarClock::new(Timeframe::Day1),
+                instrument: None,
+                timeframe: Timeframe::Day1,
+                chart: None,
+            };
+            study.update_data(&bars, 0, &[source]);
+            let table = study.table().unwrap();
+            (table.rows[0][1].clone(), table.cell_tooltips[0][1].clone())
+        };
+        let missing = super::super::StudyCell::Text("No data".into());
+        assert_eq!(year(&mut study), (missing, String::new()));
+        assert!(!study.set_history_complete(None, true));
+        assert!(study.set_history_complete(Some(&calculation), true));
+        // From the first close: 100 * (120 - 80) / 80 = 50.
+        assert_eq!(
+            year(&mut study),
+            (
+                super::super::StudyCell::Percent(Some(50.0)),
+                "01 Mar 2025".to_owned()
+            )
+        );
     }
 
     /// A study on a daily chart keeps the Interval it accepted once it has run on those bars,
@@ -3864,9 +4158,10 @@ mod tests {
         }
     }
 
-    /// Volume profiles, zones, candles and markers calculated on a finer or a coarser interval
-    /// lie on the chart bars that share time with their bars, a marker once the values on the chart
-    /// reach its bar. Projections are hidden, and no marks remain when the history is missing.
+    /// Volume profiles, zones, candles, markers and drawings calculated on a finer or a coarser
+    /// interval lie on the chart bars that share time with their bars, a marker and a drawing once
+    /// the values on the chart reach them. Projections and drawings anchored between bars are
+    /// hidden, and no marks remain when the history is missing.
     #[test]
     fn profiles_zones_and_markers_of_another_interval_lie_on_their_chart_bars() {
         use super::super::{
@@ -3881,6 +4176,8 @@ mod tests {
             zones: Vec<StudyZone>,
             candles: Vec<StudyCandle>,
             projections: Vec<StudyProjection>,
+            #[cfg(feature = "drawings")]
+            drawings: Vec<crate::drawings::Drawing>,
             variants: bool,
         }
         impl Indicator for Marks {
@@ -3921,6 +4218,20 @@ mod tests {
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                #[cfg(feature = "drawings")]
+                {
+                    use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
+                    // To the last bar, to the bar before it and from between two bars.
+                    let last = last as f32;
+                    self.drawings = [[1.0, last], [1.0, last - 1.0], [0.5, 1.0]]
+                        .map(|anchors| {
+                            let mut line = Drawing::new(0, DrawingToolType::TrendLine);
+                            line.chart_points =
+                                anchors.map(|bar| ChartPoint::new(bar, 100.0)).to_vec();
+                            line
+                        })
+                        .to_vec();
+                }
             }
             fn values(&self) -> &IndicatorValues {
                 &self.values
@@ -3957,6 +4268,10 @@ mod tests {
             fn projections(&self) -> &[StudyProjection] {
                 &self.projections
             }
+            #[cfg(feature = "drawings")]
+            fn drawings(&self) -> &[crate::drawings::Drawing] {
+                &self.drawings
+            }
             fn clone_box(&self) -> Box<dyn Indicator> {
                 Box::new(self.clone())
             }
@@ -3983,7 +4298,18 @@ mod tests {
                 })
                 .collect()
         };
-        for (name, [chart, other], sessions, (view, visible), markers, zones, levels, candles) in [
+        // The chart bars each line joins; `None` while it is hidden.
+        type Lines = [Option<[f32; 2]>; 3];
+        for (
+            name,
+            [chart, other],
+            sessions,
+            (view, visible),
+            (markers, lines),
+            zones,
+            levels,
+            candles,
+        ) in [
             (
                 "finer",
                 [(4, Timeframe::Min5), (20, Timeframe::Min1)],
@@ -3992,7 +4318,10 @@ mod tests {
                     (2..4, 110.0, 120.0, vec![10.0]),
                 ],
                 (1..3, (1..3, 105.0, 115.0, vec![10.0])),
-                vec![0, 3],
+                (
+                    vec![0, 3],
+                    [Some([0.0, 3.0]), Some([0.0, 3.0]), None] as Lines,
+                ),
                 0..4,
                 (2..4, 105.0),
                 (0..20).map(|i| i / 5..i / 5 + 1).collect::<Vec<_>>(),
@@ -4005,7 +4334,7 @@ mod tests {
                     (10..20, 102.0, 104.0, vec![2.0]),
                 ],
                 (3..12, (0..15, 100.0, 103.0, vec![3.0])),
-                vec![9],
+                (vec![9], [None, Some([9.0, 14.0]), None]),
                 5..20,
                 (10..20, 101.0),
                 (0..4).map(|i| 5 * i..5 * i + 5).collect(),
@@ -4055,6 +4384,22 @@ mod tests {
                 .map(|marker| marker.bar)
                 .collect();
             assert_eq!(marked, markers, "{name}");
+            #[cfg(feature = "drawings")]
+            {
+                let drawn: Vec<_> = studies[2]
+                    .drawings()
+                    .iter()
+                    .map(|line| {
+                        let [a, b] = line.chart_points[..] else {
+                            panic!("{name}: two anchors");
+                        };
+                        line.visible.then_some([a.bar_idx, b.bar_idx])
+                    })
+                    .collect();
+                assert_eq!(drawn, lines, "{name}");
+            }
+            #[cfg(not(feature = "drawings"))]
+            let _ = lines;
             let zone = StudyZone {
                 bars: zones,
                 top: 101.0,
@@ -4158,6 +4503,8 @@ mod tests {
                         && study.candles().is_empty(),
                     "{name}"
                 );
+                #[cfg(feature = "drawings")]
+                assert!(study.drawings().is_empty(), "{name}");
             }
         }
     }
@@ -4203,24 +4550,31 @@ mod tests {
             .collect::<Vec<_>>();
         let higher = vec![(0..2, 8), (2..6, 12), (6..10, 16)];
         let higher_bollinger = higher.iter().flat_map(|c| [c.clone(), c.clone()]).collect();
-        for (inner, interval, history, expected) in [
+        let mut range_candles = HigherIntervalCandles::new(Timeframe::Hour4);
+        range_candles
+            .set_input("calculation", InputValue::Choice(0))
+            .unwrap();
+        for (inner, interval, history, expected, boxes) in [
             (
                 Box::new(BollingerBars::new()) as Box<dyn Indicator>,
                 None,
                 &hourly[..20],
                 bollinger,
+                vec![],
             ),
             (
-                Box::new(HigherIntervalCandles::new(Timeframe::Hour4)),
+                Box::new(range_candles),
                 None,
                 &hourly[..20],
                 higher,
+                vec![[101.0, 99.0], [102.0, 99.0], [106.0, 101.0]],
             ),
             (
                 Box::new(BollingerBars::new()),
                 Some(Timeframe::Hour4),
                 &four_hourly[..],
                 higher_bollinger,
+                vec![],
             ),
         ] {
             let mut study = ConfiguredStudy::new(inner);
@@ -4265,8 +4619,24 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
+            let check_boxes = |study: &ConfiguredStudy| {
+                let expected: Vec<_> = if boxes.is_empty() {
+                    vec![None; study.candles().len()]
+                } else {
+                    boxes.iter().copied().map(Some).collect()
+                };
+                assert_eq!(
+                    (0..study.candles().len())
+                        .map(|i| study.candle_box(i))
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{name} boxes"
+                );
+            };
             assert_eq!(candles(&study), expected, "{name}");
+            check_boxes(&study);
             assert_eq!(candles(&study.clone()), expected, "{name} clone");
+            check_boxes(&study.clone());
 
             study.update_data(chart, 0, &[]);
             assert!(study.candles().is_empty(), "{name}");
@@ -4284,6 +4654,7 @@ mod tests {
             assert!(study.candles().is_empty(), "{name} empty history");
             study.update_data(chart, 0, &[source]);
             assert_eq!(candles(&study), expected, "{name} restored history");
+            check_boxes(&study);
 
             study.set_input(id, cleared).unwrap();
             study.update_data(history, 0, &[]);
@@ -5130,7 +5501,7 @@ mod tests {
                 vec![
                     (61.8, gray, "Upper Band", dashed),
                     (38.2, gray, "Lower Band", dashed),
-                    (50.0, faint, "Middle Band", solid),
+                    (50.0, faint, "Middle Band", dashed),
                 ],
                 true,
                 Some([0, 1]),
@@ -5309,6 +5680,8 @@ mod tests {
         }
         // Literal baseline saves keep their styles, with newly declared guides and fills hidden.
         for text in [
+            // Saved on origin/main b6346e7a9 with a solid middle and an offset outside the new bound.
+            r#"{"name":"CHOP","inputs":[["period",{"Length":14}],["offset",{"Integer":-600}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChoppinessIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[60,62,67,128],"pattern":"Solid","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[3,15,25,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
             // Saved on origin/main 50da7fab2 before the two column studies had a zero guide.
             r#"{"name":"BBTrend","inputs":[["short_length",{"Length":20}],["long_length",{"Length":50}],["multiplier",{"Number":2.0}],["source",{"Source":{"Price":"Close"}}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.BBTrend.html","plots":[{"color":[6,115,97,191],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,7,6,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Easing above zero","color":[4,77,65,128],"width":1.0},{"name":"Falling below zero","color":[181,40,52,191],"width":1.0},{"name":"Easing below zero","color":[121,27,35,128],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
             r#"{"name":"Bull Bear Power","inputs":[["period",{"Length":13}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.BullBearPower.html","plots":[{"color":[8,153,129,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[1,10,8,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Below zero","color":[242,54,69,255],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,

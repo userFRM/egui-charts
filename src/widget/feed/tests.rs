@@ -320,6 +320,8 @@ fn empty_bar_windows_continue_at_the_named_boundary() {
         let mut chart = fed(&feed, Some("A"));
         let mut frames = Frames::new();
         frames.run(&mut chart);
+        feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
         feed.page().send(page(all[1900..].to_vec(), false));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -357,8 +359,9 @@ fn older_trades_follow_the_view_without_repeating_a_cursor() {
     chart.set_volume_bubbles(Some(VolumeBubblesConfig::default()));
     let mut frames = Frames::new();
     frames.run(&mut chart);
-    feed.page().send(page(all.clone(), false));
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
+    feed.page().send(page(all.clone(), false));
     frames.run(&mut chart);
     let asked = |feed: &Script| {
         feed.calls()
@@ -424,8 +427,9 @@ fn a_trade_store_filled_live_asks_for_no_older_trades() {
     chart.set_volume_bubbles(Some(VolumeBubblesConfig::default()));
     let mut frames = Frames::new();
     frames.run(&mut chart);
-    feed.page().send(page(all, false));
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
+    feed.page().send(page(all, false));
     frames.run(&mut chart);
     chart.feed_link.as_mut().unwrap().trades = Trades::new(2);
     feed.calls();
@@ -470,24 +474,34 @@ fn conversion_reloads_and_ignores_replies_to_the_previous_choice() {
     let mut chart = fed(&feed, Some("A"));
     let mut frames = Frames::new();
     frames.run(&mut chart);
+    feed.resolve()
+        .send(Ok(Instrument::new("A").with_currency("USD")));
+    frames.run(&mut chart);
+    feed.page().send(page(bars(5), true));
+    frames.run(&mut chart);
+    // A reload of the known instrument asks for its page before resolve answers again.
+    chart.reload_feed();
+    frames.run(&mut chart);
     let (stale, stale_resolve) = (feed.page(), feed.resolve());
     feed.calls();
     chart.set_conversion(Some("EUR".into()));
     frames.run(&mut chart);
-    let calls = feed.calls();
-    assert_eq!(calls[0], Call::Resolve("A in EUR".into()));
-    let Call::History(request) = &calls[1] else {
-        panic!("{calls:?}");
-    };
-    assert_eq!(request.conversion.as_deref(), Some("EUR"));
+    assert_eq!(feed.calls(), [Call::Resolve("A in EUR".into())]);
 
     stale.send(page(bars(5), false));
     stale_resolve.send(Ok(Instrument::new("A").with_currency("USD")));
     frames.run(&mut chart);
     assert!(chart.bars(SeriesId::MAIN).is_empty(), "previous choice");
     assert_eq!(chart.instrument(), None, "previous choice");
+    assert!(feed.calls().is_empty(), "previous choice");
     feed.resolve()
         .send(Ok(Instrument::new("A").with_currency("EUR")));
+    frames.run(&mut chart);
+    let mut calls = feed.calls();
+    let Some(Call::History(request)) = calls.first() else {
+        panic!("{calls:?}");
+    };
+    assert_eq!(request.conversion.as_deref(), Some("EUR"));
     feed.page().send(page(bars(3), false));
     frames.run(&mut chart);
     assert_eq!(chart.bars(SeriesId::MAIN).len(), 3);
@@ -495,7 +509,7 @@ fn conversion_reloads_and_ignores_replies_to_the_previous_choice() {
         chart.instrument().and_then(|i| i.currency.as_deref()),
         Some("EUR")
     );
-    let calls = feed.calls();
+    calls.extend(feed.calls());
     let Some(Call::Trades(trades)) = calls.iter().find(|c| matches!(c, Call::Trades(_))) else {
         panic!("{calls:?}");
     };
@@ -509,6 +523,8 @@ fn interval_change_with_an_added_series_paints_while_history_loads() {
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     let mut frames = Frames::new();
+    frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
     frames.run(&mut chart);
     feed.page().send(page(bars(1000), true));
     let added = chart.add_series(crate::widget::SeriesOptions::default());
@@ -704,6 +720,7 @@ fn instrument_price_fraction_labels_the_scale_and_legend() {
     let mut frames = Frames::new();
     frames.run(&mut from_feed);
     feed.resolve().send(Ok(instrument.clone()));
+    frames.run(&mut from_feed);
     feed.page().send(page(bars.clone(), true));
     frames.run(&mut from_feed);
     frames.run(&mut from_feed);
@@ -830,19 +847,23 @@ fn fed(feed: &Arc<Script>, symbol: Option<&str>) -> Chart {
 }
 
 fn prepared_chart() -> (Arc<Script>, Chart, Frames) {
-    prepared_chart_with_trade_policy(false)
+    prepared_chart_with_trade_policy(ChartType::VolumeFootprint, false)
 }
 
-fn prepared_chart_with_trade_policy(on_demand: bool) -> (Arc<Script>, Chart, Frames) {
+fn prepared_chart_with_trade_policy(
+    kind: ChartType,
+    on_demand: bool,
+) -> (Arc<Script>, Chart, Frames) {
     let feed = Arc::new(Script::default());
     feed.prepared_footprints.store(true, Ordering::Relaxed);
     let mut chart = fed(&feed, Some("A"));
     chart.set_trade_history_on_demand(on_demand);
-    chart.set_chart_type(ChartType::VolumeFootprint);
+    chart.set_chart_type(kind);
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(5), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
@@ -878,10 +899,99 @@ fn prepared_view(chart: &Chart) -> FootprintView<'_> {
         .view()
 }
 
+/// Both ways into the standalone chart show the same bid × ask totals at each price.
+/// An incomplete last execution bar excludes its sells but not either earlier buy.
+#[cfg(feature = "studies")]
+#[test]
+fn session_volume_profile_paints_prepared_rows_directly_and_after_footprint() {
+    use crate::model::ChartType::{SessionVolumeProfile, VolumeFootprint};
+    use crate::model::OrderSide::{Buy, Sell};
+    use crate::model::{ProfileRows, TradeProfileSettings};
+
+    let start = bars(1)[0].time;
+    let at = |minute| start + TimeDelta::minutes(minute);
+    let tape = [
+        Tick::new(at(0), 100.0, 23.0, Some(Buy)),
+        Tick::new(at(1), 103.0, 5.0, Some(Buy)),
+        Tick::new(at(2), 100.0, 7.0, Some(Sell)),
+        Tick::new(at(2) + TimeDelta::seconds(1), 103.0, 11.0, Some(Sell)),
+    ];
+    let full = || prepared_page(&tape, at(5), true);
+    let partial = || FootprintPage::partial(full().bars, at(5), true, vec![at(2)]);
+    let buys = [(100, "0 × 23"), (103, "0 × 5")];
+    let totals = [(100, "7 × 23"), (103, "11 × 5")];
+    for (initial, answer, expected) in [
+        (SessionVolumeProfile, Ok(full()), totals),
+        (VolumeFootprint, Ok(full()), totals),
+        (SessionVolumeProfile, Ok(partial()), buys),
+        (VolumeFootprint, Ok(partial()), buys),
+        (SessionVolumeProfile, Err(FeedError::NotSupported), totals),
+    ] {
+        let fallback = answer.is_err();
+        let partial = answer.as_ref().is_ok_and(|p| p.partial_slots().is_some());
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(initial, true);
+        feed.footprints
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("prepared history requested")
+            .send(answer);
+        frames.run(&mut chart);
+        if fallback {
+            feed.trades
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("trade fallback requested")
+                .send(Ok(TradePage::new(tape.to_vec(), true)));
+        }
+        chart.set_chart_type(SessionVolumeProfile);
+        chart.set_trade_profile_settings(TradeProfileSettings {
+            rows: ProfileRows::Feed,
+            values: true,
+            ..Default::default()
+        });
+        chart.apply_synced_time_scale(80.0, 1.0);
+        frames.run(&mut chart);
+        let painted = shapes(&frames.ctx, &mut chart, frames.time + 1.0 / 60.0, vec![]);
+        let map = chart.get_chart_mapping();
+        let mut rows: Vec<_> = painted
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(" × ") => {
+                    let center = t.pos.y + t.galley.size().y * 0.5;
+                    Some((map.y_to_price(center).round() as i64, t.galley.text()))
+                }
+                _ => None,
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows, expected,
+            "{initial:?}, fallback={fallback}, partial={partial}"
+        );
+        if partial {
+            assert!(painted.iter().any(|shape| matches!(shape,
+                egui::Shape::Text(t) if t.galley.text() == "Partial executions")));
+        } else if !fallback {
+            assert!(feed.trades.lock().unwrap().is_empty(), "{initial:?}");
+        }
+    }
+}
+
+#[cfg(not(feature = "studies"))]
+#[test]
+fn session_volume_profile_without_studies_does_not_request_executions() {
+    let (feed, _, _) = prepared_chart_with_trade_policy(ChartType::SessionVolumeProfile, true);
+    assert!(feed.footprints.lock().unwrap().is_empty());
+    assert!(feed.trades.lock().unwrap().is_empty());
+}
+
 #[cfg(feature = "studies")]
 #[test]
 fn prepared_rows_wait_for_real_executions_to_fill_trade_rate() {
-    let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(true);
+    let (feed, mut chart, mut frames) =
+        prepared_chart_with_trade_policy(ChartType::VolumeFootprint, true);
     let start = bars(1)[0].time;
     let tape = vec![
         Tick::new(start + TimeDelta::seconds(2), 100.0, 3.0, None),
@@ -1290,6 +1400,7 @@ fn resume_missing_history(feed: &Script, chart: &mut Chart, frames: &mut Frames)
     frames.run(chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(chart);
     feed.page().send(page(bars(5), true));
     frames.run(chart);
     frames.run(chart);
@@ -1367,6 +1478,7 @@ fn unavailable_prepared_history_skips_only_its_span_and_resume_retries_it() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(5), true));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -1457,6 +1569,7 @@ fn a_pending_bar_overflow_reloads_the_history() {
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.page().send(page(bars(3), true));
     frames.run(&mut chart);
     let old = feed.sink();
@@ -1483,6 +1596,7 @@ fn a_pending_bar_overflow_reloads_the_history() {
     assert_eq!(state.rejected_bars, 0);
     assert!(state.loading_history);
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.page().send(page(bars(3), true));
     frames.run(&mut chart);
     assert_eq!(chart.bars(SeriesId::MAIN), bars(3));
@@ -2312,6 +2426,7 @@ fn prepared_page_cut_in_the_evening_session_may_hold_only_the_next_date() {
     // The session the feed reports dates the bars, so the chart loads again once it resolves.
     for _ in 0..2 {
         feed.resolve().send(Ok(futures.clone()));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -2520,6 +2635,7 @@ fn prepared_join_uses_the_stream_start_after_a_context_change() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(24), true));
         frames.run(&mut chart);
         feed.sink().push_tick(tick(21, 11.0));
@@ -2978,6 +3094,7 @@ fn prepared_resume_retains_known_rows_before_the_new_subscription_gap() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(Ok(HistoryPage::new(
             bars((seconds.last().unwrap() / 60 + 1) as usize),
             true,
@@ -3052,6 +3169,7 @@ fn prepared_history_is_independent_of_raw_row_bar_and_tape_budgets() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     let mut source = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
     for price in 0..=FOOTPRINT_ROWS {
         source
@@ -3298,6 +3416,7 @@ fn bars_across_resumes_and_interval_changes_complete_with_every_execution() {
                         frames.run(&mut chart);
                         feed.resolve()
                             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+                        frames.run(&mut chart);
                         feed.page().send(page(bars(40), true));
                     }
                     Bar(second, without, with) => {
@@ -3342,6 +3461,8 @@ fn symbol_changes_reset_manual_price_scaling() {
             let mut frames = Frames::new();
             frames.run(&mut chart);
             if with_feed {
+                feed.resolve().send(Ok(Instrument::new("A")));
+                frames.run(&mut chart);
                 feed.page().send(page(bars(6), true));
             } else {
                 assert_eq!(chart.state.price_scale().bar_ratio_locked(), locked);
@@ -3356,6 +3477,7 @@ fn symbol_changes_reset_manual_price_scaling() {
             if with_feed {
                 chart.reload_feed();
                 frames.run(&mut chart);
+                feed.resolve().send(Ok(Instrument::new("A")));
                 feed.page().send(page(bars(6), true));
             } else {
                 chart.set_data(SeriesId::MAIN, bars(6));
@@ -3371,6 +3493,8 @@ fn symbol_changes_reset_manual_price_scaling() {
                 .map(|bar| Bar::new(bar.time, 1000.0, 1050.0, 1000.0, 1050.0, 1.0))
                 .collect();
             if with_feed {
+                feed.resolve().send(Ok(Instrument::new("B")));
+                frames.run(&mut chart);
                 feed.page().send(page(next, true));
             } else {
                 chart.set_data(SeriesId::MAIN, next);
@@ -3401,21 +3525,36 @@ fn undone_symbol_navigation_reloads_the_symbol_and_ignores_stale_replies() {
     let mut chart = fed(&feed, Some("A"));
     let mut frames = Frames::new();
     frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.page().send(page(bars(6), true));
     frames.run(&mut chart);
     chart.user_action(|chart| chart.set_symbol("B"));
     frames.run(&mut chart);
-    let stale = feed.page();
+    let stale = feed.resolve();
     feed.calls();
     assert!(chart.undo());
     frames.run(&mut chart);
-    assert!(feed.calls().contains(&history("A", Timeframe::Min1, None)));
-    stale.send(page(bars(3), true));
+    assert!(feed.calls().contains(&Call::Resolve("A".into())));
+    stale.send(Ok(Instrument::new("B")));
+    feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
+    let calls = feed.calls();
+    assert!(
+        calls.contains(&history("A", Timeframe::Min1, None)),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.contains(&history("B", Timeframe::Min1, None)),
+        "{calls:?}"
+    );
     feed.page().send(page(bars(6), true));
     frames.run(&mut chart);
     assert_eq!(chart.symbol(), "A");
     assert_eq!(chart.bars(SeriesId::MAIN), bars(6));
     assert!(chart.redo());
+    frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("B")));
     frames.run(&mut chart);
     assert!(feed.calls().contains(&history("B", Timeframe::Min1, None)));
 }
@@ -3445,6 +3584,7 @@ fn bar_limits_bound_feed_history_and_ticks() {
         chart.drain_events().for_each(drop);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(5), end));
         frames.run(&mut chart);
         if limit_after_load {
@@ -3537,6 +3677,7 @@ fn a_full_bar_limit_evicts_in_chunks_and_keeps_paging_paused() {
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.page().send(page(bars(16), false));
     chart.add_indicator(Box::new(crate::studies::SMA::new(2)));
     chart.add_indicator(Box::new(crate::studies::EMA::new(2)));
@@ -3610,6 +3751,7 @@ fn an_eviction_drops_the_scroll_back_page_in_flight_and_its_continuation() {
         let mut frames = Frames::new();
         frames.run(&mut chart);
         feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
         feed.page().send(page(all[loaded].to_vec(), false));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -3644,6 +3786,7 @@ fn an_eviction_drops_the_scroll_back_page_in_flight_and_its_continuation() {
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.page().send(page(all[200..].to_vec(), false));
     frames.run(&mut chart);
     chart.set_start_idx(0);
@@ -3702,6 +3845,7 @@ fn footprint_trade_intervals_follow_pages_streams_and_interval_changes() {
                 continue;
             }
             let feed = Arc::new(Script::default());
+            feed.prepared_footprints.store(true, Ordering::Relaxed);
             let canonical = interval == "2t" && chart_type == ChartType::VolumeFootprint;
             let instrument =
                 || Instrument::new(if canonical { "EX:A" } else { "A" }).with_tick_size(1.0);
@@ -3713,6 +3857,7 @@ fn footprint_trade_intervals_follow_pages_streams_and_interval_changes() {
             let mut frames = Frames::new();
             frames.run(&mut chart);
             feed.resolve().send(Ok(instrument()));
+            frames.run(&mut chart);
             let start = bars(1)[0].time;
             let history: Vec<_> = fills
                 .iter()
@@ -3898,6 +4043,10 @@ fn footprint_trade_intervals_follow_pages_streams_and_interval_changes() {
                     "a different hours choice reloads its executions"
                 );
             }
+            assert!(
+                feed.footprints.lock().unwrap().is_empty(),
+                "{chart_type:?} {interval}"
+            );
         }
     }
 }
@@ -4030,6 +4179,7 @@ fn paged_trade_bar_cells_match_the_history_bar_they_draw_on() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         let mut history = Some(feed.page());
         if history_first && let Some(reply) = history.take() {
             reply.send(page(candles.clone(), true));
@@ -4105,6 +4255,7 @@ fn restored_order_flow_studies_count_executions_traded_while_they_were_removed()
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         let start = bars(1)[0].time;
@@ -4173,6 +4324,7 @@ fn paged_trades_without_history_leave_their_first_bar_incomplete() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(Vec::new(), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
@@ -4212,6 +4364,7 @@ fn footprint_turned_on_later_counts_the_stream_at_the_first_instant() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(Vec::new(), true));
     frames.run(&mut chart);
     let start = bars(1)[0].time;
@@ -4289,6 +4442,7 @@ fn footprint_turned_on_later_leaves_out_a_paged_execution_the_sink_dropped() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         let late = fill(500, price, Sell);
@@ -4434,6 +4588,7 @@ fn footprint_after_store_loss_does_not_fill_the_first_bar_from_the_page() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         chart.feed_link.as_mut().unwrap().trades = Trades::new(capacity);
@@ -4530,6 +4685,7 @@ fn history_page_after_a_store_loss_keeps_the_matched_cells() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(candles.clone(), false));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -4953,6 +5109,7 @@ fn restored_order_flow_study_keeps_the_chart_bars() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         if paged == 0 {
@@ -5064,6 +5221,7 @@ fn replay_after_a_trade_page_repeats_a_live_execution_stops_at_the_cutoff() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         let page = TradePage::new(tape[..paged].to_vec(), false);
@@ -5144,6 +5302,7 @@ fn replay_with_or_without_a_trade_store_loss_stops_at_the_cutoff() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         chart.feed_link.as_mut().unwrap().trades = Trades::new(capacity);
@@ -5245,6 +5404,7 @@ fn replay_footprint_bars_open_at_chart_bars() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(Vec::new(), true));
         frames.run(&mut chart);
         // History answers are applied before the executions drained in the same frame.
@@ -5345,6 +5505,7 @@ fn paged_cells(
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     if let Stream::Bars {
         pushed,
         first: true,
@@ -6247,6 +6408,7 @@ fn footprint_follows_trade_eviction() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(5), false));
     frames.run(&mut chart);
     let start = bars(5)[4].time;
@@ -6332,6 +6494,7 @@ fn oldest_held_trade_leaves_its_bar_incomplete_until_history_starts() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(5), false));
         frames.run(&mut chart);
         for (step, expected) in steps {
@@ -6364,6 +6527,7 @@ fn footprint_draws_candles_from_the_first_execution_at_the_minimum_spacing() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(1), false));
     frames.run(&mut chart);
     let start = bars(1)[0].time;
@@ -6405,6 +6569,7 @@ fn switching_from_candles_to_range_requests_deferred_executions() {
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     let mut history = bars(1);
     let start = history[0].time;
     (history[0].high, history[0].low) = (104.0, 96.0);
@@ -6461,6 +6626,7 @@ fn range_bars_are_built_from_the_held_trades() {
         let mut frames = Frames::new();
         frames.run(&mut chart);
         feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
         let mut history = bars(1);
         (history[0].high, history[0].low) = (104.0, 96.0);
         feed.page().send(page(history, true));
@@ -6513,6 +6679,7 @@ fn range_bars_keep_the_approximated_history_before_the_first_trade() {
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     // Flat minute bars at 100 to 105: range bars closing at 101 to 105, then one at 105 in
     // progress.
     feed.page().send(page(bars(6), true));
@@ -6573,6 +6740,7 @@ fn replay_reset_removes_future_data_from_the_chart() {
     let mut instrument = Instrument::new("A");
     instrument.tick_size = Some(0.25);
     feed.resolve().send(Ok(instrument));
+    frames.run(&mut chart);
     feed.page().send(page(bars(10), true));
     frames.run(&mut chart);
     let sink = feed.sink();
@@ -6665,6 +6833,7 @@ fn executions_link_existing_tape_fills_without_counting_twice() {
         let mut frames = Frames::new();
         frames.run(&mut chart);
         feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
         feed.page().send(page(vec![], true));
         frames.run(&mut chart);
         let sink = feed.sink();
@@ -6779,6 +6948,7 @@ fn clearing_depth_history_frees_textures_and_refills() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(1), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
@@ -6868,6 +7038,7 @@ fn clearing_depth_history_discards_old_pages_and_retries() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(0.25)));
+        frames.run(&mut chart);
         let bars = bars(1000);
         feed.page().send(page(bars.clone(), true));
         frames.run(&mut chart);
@@ -6992,6 +7163,7 @@ fn heatmap_order_filters_without_their_order_data_say_so() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(0.25)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(1), true));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -7036,6 +7208,7 @@ fn depth_paging_ends_independently_and_drops_old_settings_replies() {
     let mut instrument = Instrument::new("A");
     instrument.tick_size = Some(0.25);
     feed.resolve().send(Ok(instrument));
+    frames.run(&mut chart);
     feed.page().send(page(bars(10), true));
     frames.run(&mut chart);
     let old = feed.depth.lock().unwrap().remove(0);
@@ -7122,6 +7295,7 @@ fn depth_pages_follow_visible_time_and_stop_without_older_columns() {
         let mut instrument = Instrument::new("A");
         instrument.tick_size = Some(0.25);
         feed.resolve().send(Ok(instrument));
+        frames.run(&mut chart);
         let bars = bars(1000);
         feed.page().send(page(bars.clone(), true));
         frames.run(&mut chart);
@@ -7207,16 +7381,20 @@ fn trading_hours_reload_history_paging_and_subscription_together() {
         choose(&mut chart);
         assert_eq!((chart.extended_hours(), chart.overnight_hours()), hours);
         frames.run(&mut chart);
-        let calls = feed.calls();
+        let mut calls = feed.calls();
         if let Some(previous) = previous {
             assert!(calls.contains(&Call::Unsubscribe(previous)));
+        } else {
+            assert_eq!(calls, [Call::Resolve("A".into())], "a first load waits");
         }
-        assert!(calls.iter().any(|call| matches!(call, Call::History(request) if request.before.is_none() && (request.extended_hours, request.overnight_hours) == hours)));
-        feed.page().send(page(bars(1000), false));
         feed.resolve().send(Ok(Instrument::new("A")));
         frames.run(&mut chart);
+        calls.extend(feed.calls());
+        assert!(calls.iter().any(|call| matches!(call, Call::History(request) if request.before.is_none() && (request.extended_hours, request.overnight_hours) == hours)));
+        feed.page().send(page(bars(1000), false));
+        frames.run(&mut chart);
         let id = feed.sink().id;
-        let mut calls = feed.calls();
+        calls.extend(feed.calls());
         assert!(calls.contains(&Call::Subscribe(id, "A".into(), Timeframe::Min1, hours)));
         choose(&mut chart);
         frames.run(&mut chart);
@@ -7284,37 +7462,90 @@ fn trading_hours_reload_history_paging_and_subscription_together() {
     }
 }
 
-/// A daily-only instrument: the minute page asked for before it was known is dropped, no
-/// intraday history is asked for once it is known, and an answer allowing the interval again
-/// asks for it.
+/// A symbol asks for nothing but its instrument until resolve answers, then asks for history and
+/// live updates only in an interval the answer allows. A failed resolve loads history without a
+/// subscription. Metadata the host supplies meanwhile changes none of this.
 #[test]
 fn intervals_the_instrument_rules_out_are_not_requested() {
-    let feed = Arc::new(Script::default());
-    let mut chart = fed(&feed, Some("A"));
-    let mut frames = Frames::new();
-    let daily = || {
+    fn daily() -> Instrument {
         Instrument::new("A").with_supported_timeframes([
             Timeframe::Day1,
             Timeframe::Week1,
             Timeframe::Month1,
         ])
-    };
+    }
+    type Answer = fn() -> Result<Instrument, FeedError>;
     let ruled_out = |chart: &Chart| {
         let state = chart.feed_state(SeriesId::MAIN).unwrap();
         chart.bars(SeriesId::MAIN).is_empty()
             && !state.loading_history
             && state.last_error == Some(FeedError::NotSupported)
     };
+    let rows: [(&str, Answer, bool); 5] = [
+        ("daily only", || Ok(daily()), false),
+        (
+            "empty list",
+            || Ok(Instrument::new("A").with_supported_timeframes([])),
+            false,
+        ),
+        ("unrestricted", || Ok(Instrument::new("A")), true),
+        (
+            "lists Min1",
+            || Ok(Instrument::new("A").with_supported_timeframes([Timeframe::Min1])),
+            true,
+        ),
+        (
+            "not found",
+            || Err(FeedError::SymbolNotFound("A".into())),
+            true,
+        ),
+    ];
+    for (name, answer, loads) in rows {
+        let feed = Arc::new(Script::default());
+        let mut chart = fed(&feed, Some("A"));
+        let mut frames = Frames::new();
+        frames.run(&mut chart);
+        assert_eq!(
+            feed.calls(),
+            [Call::Resolve("A".into())],
+            "{name}: nothing before the answer"
+        );
+        assert!(
+            chart.feed_state(SeriesId::MAIN).unwrap().loading_history,
+            "{name}"
+        );
+        feed.resolve().send(answer());
+        frames.run(&mut chart);
+        let calls = feed.calls();
+        match answer() {
+            _ if !loads => {
+                assert!(calls.is_empty(), "{name}: {calls:?}");
+                assert!(ruled_out(&chart), "{name}");
+            }
+            Ok(_) => {
+                assert_eq!(calls[0], history("A", Timeframe::Min1, None), "{name}");
+                assert!(matches!(calls[1], Call::Subscribe(..)), "{name}: {calls:?}");
+            }
+            Err(error) => {
+                assert_eq!(
+                    calls,
+                    [history("A", Timeframe::Min1, None)],
+                    "{name}: no subscription"
+                );
+                let state = chart.feed_state(SeriesId::MAIN).unwrap();
+                assert_eq!(state.last_error, Some(error), "{name}");
+            }
+        }
+    }
+
+    // Interval and symbol changes wait for the answer too; an explicit reload asks again.
+    let feed = Arc::new(Script::default());
+    let mut chart = fed(&feed, Some("A"));
+    let mut frames = Frames::new();
     frames.run(&mut chart);
-    assert!(feed.calls().contains(&history("A", Timeframe::Min1, None)));
     feed.resolve().send(Ok(daily()));
-    feed.page().send(page(bars(10), false));
     frames.run(&mut chart);
-    assert!(ruled_out(&chart));
-    assert!(
-        feed.calls().is_empty(),
-        "no subscription for a ruled-out interval"
-    );
+    feed.calls();
 
     chart.set_timeframe(Timeframe::Min5);
     frames.run(&mut chart);
@@ -7332,6 +7563,87 @@ fn intervals_the_instrument_rules_out_are_not_requested() {
     let calls = feed.calls();
     assert_eq!(calls[0], history("A", Timeframe::Min5, None));
     assert!(matches!(calls[1], Call::Subscribe(..)), "{calls:?}");
+
+    chart.set_symbol("B");
+    frames.run(&mut chart);
+    let calls = feed.calls();
+    assert!(
+        matches!(calls.as_slice(), [Call::Unsubscribe(_), Call::Resolve(b)] if b == "B"),
+        "{calls:?}"
+    );
+    feed.resolve().send(Ok(Instrument::new("B")));
+    frames.run(&mut chart);
+    let calls = feed.calls();
+    assert_eq!(calls[0], history("B", Timeframe::Min5, None));
+    assert!(matches!(calls[1], Call::Subscribe(..)), "{calls:?}");
+
+    // What a load asks for follows the previous answer and this one, not the metadata the host
+    // supplies while this one is outstanding, and it asks for the latest page at most once.
+    let allows = || Instrument::new("A");
+    let fails = || Err(FeedError::SymbolNotFound("A".into()));
+    for (name, previous, supplied, answer, pages) in [
+        ("first load", None, Some(allows()), Ok(allows()), 1),
+        ("first load fails", None, Some(allows()), fails(), 1),
+        ("allowed, cleared", Some(allows()), None, Ok(allows()), 1),
+        ("allowed, cleared, fails", Some(allows()), None, fails(), 1),
+        (
+            "allowed, host rules out",
+            Some(allows()),
+            Some(daily()),
+            Ok(allows()),
+            1,
+        ),
+        (
+            "ruled out, host allows",
+            Some(daily()),
+            Some(allows()),
+            Ok(allows()),
+            1,
+        ),
+        ("ruled out, cleared, fails", Some(daily()), None, fails(), 0),
+    ] {
+        let feed = Arc::new(Script::default());
+        let answer_pages = || {
+            for reply in std::mem::take(&mut *feed.pages.lock().unwrap()) {
+                reply.send(page(bars(10), true));
+            }
+        };
+        let mut chart = fed(&feed, Some("A"));
+        let mut frames = Frames::new();
+        frames.run(&mut chart);
+        if let Some(previous) = previous {
+            feed.resolve().send(Ok(previous));
+            frames.run(&mut chart);
+            answer_pages();
+            frames.run(&mut chart);
+            chart.reload_feed();
+            feed.calls();
+            frames.run(&mut chart);
+        }
+        chart.set_instrument(supplied);
+        feed.resolve().send(answer.clone());
+        frames.run(&mut chart);
+        let mut calls = feed.calls();
+        calls.retain(|call| matches!(call, Call::History(_) | Call::Subscribe(..)));
+        let asked = calls
+            .iter()
+            .take_while(|call| matches!(call, Call::History(_)));
+        assert_eq!(asked.count(), pages, "{name}: {calls:?}");
+        // Live updates follow the page, and a failed resolve has none.
+        assert_eq!(
+            calls.len() - pages,
+            usize::from(answer.is_ok()),
+            "{name}: {calls:?}"
+        );
+        answer_pages();
+        frames.run(&mut chart);
+        let state = chart.feed_state(SeriesId::MAIN).unwrap();
+        assert!(!state.loading_history, "{name}");
+        assert_eq!(chart.bars(SeriesId::MAIN).is_empty(), pages == 0, "{name}");
+        if let Err(error) = answer {
+            assert_eq!(state.last_error, Some(error), "{name}");
+        }
+    }
 }
 
 /// Resolving an exchange zone must realign history, live aggregation and the countdown
@@ -7349,9 +7661,10 @@ fn calendar_reload_uses_the_resolved_exchange_zone() {
     let expected =
         BarClock::new(Timeframe::Hour4).with_timezone("America/New_York".parse().unwrap());
     frames.run(&mut chart);
-    feed.page().send(page(Vec::new(), true));
     feed.resolve()
         .send(Ok(Instrument::new("A").with_time_zone(zone.clone())));
+    frames.run(&mut chart);
+    feed.page().send(page(Vec::new(), true));
     frames.run(&mut chart);
     frames.run(&mut chart);
     assert_eq!(chart.bar_clock(), expected);
@@ -7360,9 +7673,10 @@ fn calendar_reload_uses_the_resolved_exchange_zone() {
             .iter()
             .any(|call| matches!(call, Call::History(request) if request.clock == expected))
     );
-    feed.page().send(page(Vec::new(), true));
     feed.resolve()
         .send(Ok(Instrument::new("A").with_time_zone(zone)));
+    frames.run(&mut chart);
+    feed.page().send(page(Vec::new(), true));
     frames.run(&mut chart);
     let sink = feed.sink();
     let time = "2024-03-10T07:30:00Z".parse().unwrap();
@@ -7516,6 +7830,8 @@ fn scroll_to_time_shows_the_nearest_bar_and_loads_older_history() {
         // Navigation requested even before the first page remains pending.
         chart.scroll_to_time(target);
         frames.run(&mut chart);
+        feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
         feed.calls();
         feed.page().send(page(all[2000..].to_vec(), false));
         frames.run(&mut chart);
@@ -7600,6 +7916,8 @@ fn scroll_to_time_shows_the_nearest_bar_and_loads_older_history() {
         let mut chart = fed(&feed, Some("A"));
         let mut frames = Frames::new();
         frames.run(&mut chart);
+        feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
         feed.page().send(page(all[2000..].to_vec(), false));
         frames.run(&mut chart);
         chart.scroll_to_time(all[300].time);
@@ -7671,6 +7989,8 @@ fn interval_change_keeps_the_left_edge_when_chosen() {
     let mut frames = Frames::new();
     chart.set_timeframe(Timeframe::Min1);
     keep(&mut chart);
+    frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
     frames.run(&mut chart);
     feed.page().send(page(all.clone(), false));
     frames.run(&mut chart);
@@ -7825,6 +8145,8 @@ fn go_to_local_time_centres_the_first_bar_at_or_after_the_local_time() {
         NaiveTime::from_hms_opt(10, 0, 0),
     );
     frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.calls();
     feed.page().send(page(all[2000..].to_vec(), false));
     frames.run(&mut chart);
@@ -7870,8 +8192,9 @@ fn transient_requests_back_off_and_keep_the_failed_page_boundary() {
         let mut chart = fed(&feed, Some("A"));
         let mut frames = Frames::new();
         frames.run(&mut chart);
-        feed.page().send(page(bars(1000), false));
         feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
+        feed.page().send(page(bars(1000), false));
         frames.run(&mut chart);
         chart.set_start_idx(0);
         frames.run(&mut chart);
@@ -7905,7 +8228,8 @@ fn transient_requests_back_off_and_keep_the_failed_page_boundary() {
         frames.run(&mut chart);
         assert!(chart.feed_state(SeriesId::MAIN).unwrap().history_complete);
     }
-    // A failed resolve retries independently and a changed key cancels its deadline.
+    // A failed resolve retries independently, asks for no history meanwhile, and a changed key
+    // cancels its deadline.
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     let mut frames = Frames::new();
@@ -7913,7 +8237,6 @@ fn transient_requests_back_off_and_keep_the_failed_page_boundary() {
     feed.calls();
     feed.resolve()
         .send(Err(FeedError::Network("offline".into())));
-    feed.page().send(page(bars(10), true));
     frames.run(&mut chart);
     frames.time += 1.0;
     frames.run(&mut chart);
@@ -7931,6 +8254,8 @@ fn transient_requests_back_off_and_keep_the_failed_page_boundary() {
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     let mut frames = Frames::new();
+    frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
     frames.run(&mut chart);
     feed.calls();
     feed.page().send(Err(FeedError::RateLimited {
@@ -7953,14 +8278,28 @@ fn feed_lifecycle() {
     let main = SeriesId::MAIN;
     let mut frames = Frames::new();
 
-    // a. `build` calls nothing; the first frames ask once for the instrument and a page.
+    // a. `build` calls nothing; the first frames ask once for the instrument, and once it
+    // answers for a page, the subscription and trades.
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     assert_eq!(feed.calls(), [], "a: build");
     frames.run(&mut chart);
     frames.run(&mut chart);
+    assert_eq!(feed.calls(), [Call::Resolve("A".into())], "a");
+    let instrument = Instrument::new("A").with_tick_size(0.5);
+    feed.resolve().send(Ok(instrument.clone()));
+    frames.run(&mut chart);
+    let id = feed.sink().id;
     let first_page = history("A", Timeframe::Min1, None);
-    assert_eq!(feed.calls(), [Call::Resolve("A".into()), first_page], "a");
+    let trades = Call::Trades(TradeRequest {
+        symbol: "A".into(),
+        before: None,
+        since: None,
+        count: TRADE_CAPACITY,
+        conversion: None,
+    });
+    let subscribe = Call::Subscribe(id, "A".into(), Timeframe::Min1, (false, false));
+    assert_eq!(feed.calls(), [first_page, subscribe, trades], "a");
 
     assert!(
         !chart
@@ -7984,22 +8323,9 @@ fn feed_lifecycle() {
     );
     assert!(!chart.feed_state(main).unwrap().loading_history, "b");
 
-    // c. The instrument subscribes and asks for trades once; a burst from another thread
-    // wakes the root viewport once and reaches the forming bar; a lost book asks for one
-    // snapshot.
-    let instrument = Instrument::new("A").with_tick_size(0.5);
-    feed.resolve().send(Ok(instrument.clone()));
-    frames.run(&mut chart);
-    let id = feed.sink().id;
-    let trades = Call::Trades(TradeRequest {
-        symbol: "A".into(),
-        before: None,
-        since: None,
-        count: TRADE_CAPACITY,
-        conversion: None,
-    });
-    let subscribe = Call::Subscribe(id, "A".into(), Timeframe::Min1, (false, false));
-    assert_eq!(feed.calls(), [subscribe, trades], "c");
+    // c. The instrument is kept; a burst from another thread wakes the root viewport once and
+    // reaches the forming bar; a lost book asks for one snapshot.
+    assert!(feed.calls().is_empty(), "c");
     assert_eq!(chart.instrument(), Some(&instrument), "c");
     feed.sink().symbols_changed();
     feed.sink().symbols_changed();
@@ -8174,6 +8500,7 @@ fn feed_lifecycle() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(5), true));
         for _ in 0..3 {
             frames.run(&mut chart);
@@ -8211,6 +8538,8 @@ fn feed_lifecycle() {
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     let held = bars(1000)[500..].to_vec();
     feed.page().send(page(held.clone(), false));
     frames.run(&mut chart);
@@ -8247,18 +8576,23 @@ fn feed_lifecycle() {
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.page().send(page(bars(1000), true));
     frames.run(&mut chart);
+    feed.calls();
     chart.set_start_idx(0);
     for _ in 0..5 {
         frames.run(&mut chart);
     }
-    assert_eq!(feed.calls().len(), 2, "d: end of history");
+    assert_eq!(feed.calls(), [], "d: end of history");
 
     // e. A permanently failed page stops scroll-back, also through a setter called every frame with the
     // value it has; a live error does not.
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
+    frames.run(&mut chart);
+    feed.resolve().send(Ok(Instrument::new("A")));
     frames.run(&mut chart);
     feed.page().send(page(bars(1000), false));
     frames.run(&mut chart);
@@ -8282,6 +8616,7 @@ fn feed_lifecycle() {
     let mut chart = fed(&feed, Some("A"));
     frames.run(&mut chart);
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
     feed.page().send(page(bars(1000), false));
     frames.run(&mut chart);
     feed.sink().report_error(FeedError::Network("reset".into()));
@@ -8325,11 +8660,7 @@ fn feed_lifecycle() {
     chart.set_timeframe(Timeframe::Hour1);
     assert_eq!(feed.calls(), [], "f: no call from a setter");
     frames.run(&mut chart);
-    let load = [
-        Call::Unsubscribe(old_sink.id),
-        Call::Resolve("B".into()),
-        history("B", Timeframe::Hour1, None),
-    ];
+    let load = [Call::Unsubscribe(old_sink.id), Call::Resolve("B".into())];
     assert_eq!(feed.calls(), load, "f");
     assert!(!old_sink.is_active(), "f: old sink");
     chart.drain_events().for_each(drop);
@@ -8413,6 +8744,8 @@ fn feed_lifecycle() {
             ..Default::default()
         });
         frames.run(&mut chart);
+        feed.resolve().send(Ok(Instrument::new("A")));
+        frames.run(&mut chart);
         feed.page().send(page(bars(1000), false));
         frames.run(&mut chart);
         feed.calls();
@@ -8427,8 +8760,9 @@ fn feed_lifecycle() {
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     frames.run(&mut chart);
-    feed.page().send(page(bars(1000), true));
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
+    feed.page().send(page(bars(1000), true));
     frames.run(&mut chart);
     let id = feed.sink().id;
     feed.calls();
@@ -8452,8 +8786,9 @@ fn redo_during_the_undo_reload_keeps_the_time_axis() {
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
     frames.run(&mut chart);
-    feed.page().send(page(bars(1000), false));
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
+    feed.page().send(page(bars(1000), false));
     frames.run(&mut chart);
     let other = chart.add_series(crate::widget::SeriesOptions::default());
     chart.set_data(other, bars(1000));
@@ -8504,10 +8839,11 @@ fn stream_studies_keep_every_quote_and_book_loss_between_frames() {
     let distance_id = chart.add_indicator(distance);
     let mut frames = Frames::new();
     frames.run(&mut chart);
-    feed.page().send(page(bars(3), true));
     let mut instrument = Instrument::new("A");
     instrument.tick_size = Some(1.0);
     feed.resolve().send(Ok(instrument));
+    frames.run(&mut chart);
+    feed.page().send(page(bars(3), true));
     frames.run(&mut chart);
     chart.feed_link.as_mut().unwrap().trades = Trades::new(3);
     let sink = feed.sink();
@@ -8774,8 +9110,9 @@ fn order_flow_studies_update_incrementally_between_input_drops() {
     let buy = |bar: &Bar| Tick::new(bar.time, bar.close, 1.0, Some(OrderSide::Buy));
     let mut frames = Frames::new();
     frames.run(&mut chart);
-    feed.page().send(page(all[..11_000].to_vec(), true));
     feed.resolve().send(Ok(Instrument::new("A")));
+    frames.run(&mut chart);
+    feed.page().send(page(all[..11_000].to_vec(), true));
     frames.run(&mut chart);
     let trades = TradePage::new(all[..11_000].iter().map(buy).collect(), true);
     feed.trades.lock().unwrap().remove(0).send(Ok(trades));
@@ -8846,6 +9183,7 @@ fn order_flow_studies_stop_at_the_replay_cutoff() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(2), true));
         frames.run(&mut chart);
         chart.feed_link.as_mut().unwrap().trades = Trades::new(capacity);
@@ -8967,6 +9305,7 @@ fn host_studies_read_footprints_and_books_as_of_the_replay_cutoff() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(0.25)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(3), true));
     frames.run(&mut chart);
     let sink = feed.sink();
@@ -9050,7 +9389,8 @@ fn host_studies_read_footprints_and_books_as_of_the_replay_cutoff() {
     assert_eq!(lines(&chart), live, "after replay");
 }
 
-/// A drawing's actual frame view reads shared prepared rows and keeps incomplete joins marked.
+/// A drawing's actual frame view reads shared prepared rows and falls back to the chart bars over
+/// an incomplete join.
 #[cfg(feature = "drawings")]
 #[test]
 fn profile_drawings_read_shared_prepared_rows() {
@@ -9145,40 +9485,43 @@ fn profile_drawings_read_shared_prepared_rows() {
             drawing.custom_tool = Some("capture".into());
             drawing.chart_points = vec![ChartPoint::new(0.0, 100.0), ChartPoint::new(1.0, 100.0)];
             chart.drawings_mut().drawings.push(drawing);
+            // The chart bars are flat at 100 to 104 with volume 1 each, which a span of several
+            // counts as up volume.
+            let executed = ProfileSource::Executions { complete: true };
+            let estimated = vec![1.0, 1.0, 1.0, 1.0];
             for kind in [ChartType::VolumeFootprint, ChartType::Candles] {
                 chart.set_chart_type(kind);
                 chart.drawings_mut().drawings[0].tool_type =
                     DrawingToolType::FixedRangeVolumeProfile;
-                for (first, last, complete, volume, up, down) in [
+                for (first, last, source, volume, up, down) in [
                     (
                         0.0,
                         1.0,
-                        true,
+                        executed,
                         vec![2.0, 3.0],
                         vec![2.0, 0.0],
                         vec![0.0, 3.0],
                     ),
-                    (
-                        0.0,
-                        3.0,
-                        !gap,
-                        if gap {
-                            vec![2.0, 3.0, 0.0, 7.0]
-                        } else {
-                            vec![2.0, 3.0, 12.0]
-                        },
-                        if gap {
-                            vec![2.0, 0.0, 0.0, 7.0]
-                        } else {
-                            vec![2.0, 0.0, 7.0]
-                        },
-                        if gap {
-                            vec![0.0, 3.0, 0.0, 0.0]
-                        } else {
-                            vec![0.0, 3.0, 0.0]
-                        },
-                    ),
-                    (1.0, 1.0, true, vec![3.0], vec![0.0], vec![3.0]),
+                    if gap {
+                        (
+                            0.0,
+                            3.0,
+                            ProfileSource::Estimated,
+                            estimated.clone(),
+                            estimated.clone(),
+                            vec![0.0; 4],
+                        )
+                    } else {
+                        (
+                            0.0,
+                            3.0,
+                            executed,
+                            vec![2.0, 3.0, 12.0],
+                            vec![2.0, 0.0, 7.0],
+                            vec![0.0, 3.0, 0.0],
+                        )
+                    },
+                    (1.0, 1.0, executed, vec![3.0], vec![0.0], vec![3.0]),
                 ] {
                     chart.drawings_mut().drawings[0].chart_points =
                         vec![ChartPoint::new(first, 100.0), ChartPoint::new(last, 100.0)];
@@ -9191,7 +9534,7 @@ fn profile_drawings_read_shared_prepared_rows() {
                         .expect("drawing callback ran");
                     assert_eq!(
                         got.source(),
-                        ProfileSource::Executions { complete },
+                        source,
                         "shared={shared} gap={gap} {kind:?} {first}..={last}"
                     );
                     assert_eq!(got.volume(), volume);
@@ -9203,34 +9546,29 @@ fn profile_drawings_read_shared_prepared_rows() {
                 drawing.chart_points = vec![ChartPoint::new(1.0, 100.0)];
                 frames.run(&mut chart);
                 let got = captured.lock().unwrap().take().unwrap();
-                assert_eq!(got.source(), ProfileSource::Executions { complete: !gap });
-                assert_eq!(
-                    got.volume(),
-                    if gap {
-                        vec![3.0, 0.0, 7.0]
-                    } else {
-                        vec![3.0, 12.0]
-                    }
-                );
+                if gap {
+                    assert_eq!(got.source(), ProfileSource::Estimated);
+                    assert_eq!(got.volume(), estimated);
+                } else {
+                    assert_eq!(got.source(), executed);
+                    assert_eq!(got.volume(), [3.0, 12.0]);
+                }
             }
             let mut frozen = chart.export_snapshot(&frames.ctx, &Default::default());
             feed.sink()
                 .push_tick(Tick::new(at(241), 102.0, 8.0, None).with_id(2));
             frames.run(&mut chart);
             let live = captured.lock().unwrap().take().unwrap();
+            // With the gap: bars 1 to 3 and the live bar 4, 1 + 1 + 1 + 9.
             assert_eq!(
                 live.volume().iter().sum::<f64>(),
-                if gap { 18.0 } else { 23.0 }
+                if gap { 12.0 } else { 23.0 }
             );
             frames.run(&mut frozen);
             let saved = captured.lock().unwrap().take().unwrap();
             assert_eq!(
                 saved.volume(),
-                if gap {
-                    vec![3.0, 0.0, 7.0]
-                } else {
-                    vec![3.0, 12.0]
-                }
+                if gap { estimated } else { vec![3.0, 12.0] }
             );
         }
     }
@@ -9246,6 +9584,7 @@ fn traded_minute_bars() -> (Arc<Script>, Chart, Frames, DateTime<Utc>) {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(5), false));
     frames.run(&mut chart);
     // Bar 4 (00:04) trades 100 (4 sold) and 101 (6 bought); bar 5 (00:05) trades 101 (3 bought).
@@ -10095,6 +10434,7 @@ fn replay_exit_restores_prepared_history_to_a_study_added_while_paused() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(5), true));
         frames.run(&mut chart);
         frames.run(&mut chart);
@@ -10420,6 +10760,7 @@ fn prepared_history_reaches_profile_studies_without_copying_rows() {
                 frames.run(&mut chart);
                 feed.resolve()
                     .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+                frames.run(&mut chart);
                 feed.page().send(page(bars(5), true));
                 frames.run(&mut chart);
                 frames.run(&mut chart);
@@ -10594,6 +10935,7 @@ fn volume_profile_studies_read_the_chart_executions() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(0.25)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(2), true));
     frames.run(&mut chart);
     let start = bars(1)[0].time;
@@ -10699,6 +11041,7 @@ fn replay_exit_keeps_live_bars_and_depth() {
         frames.run(&mut chart);
         feed.resolve()
             .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
         feed.page().send(page(bars(10), true));
         for _ in 0..3 {
             frames.run(&mut chart);
@@ -10774,6 +11117,7 @@ fn resuming_keeps_the_bars_the_stream_built_before_the_pause() {
     frames.run(&mut chart);
     feed.resolve()
         .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
     feed.page().send(page(bars(5), true));
     for _ in 0..3 {
         frames.run(&mut chart);

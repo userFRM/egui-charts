@@ -13,7 +13,7 @@
 //! # Calculation
 //! VWAP = Sum(Typical Price * Volume) / Sum(Volume) since the start of the period
 //! Typical Price = (High + Low + Close) / 3
-//! Band = VWAP +/- k * sigma, where sigma^2 = Sum(Volume * Typical Price^2) / Sum(Volume) - VWAP^2
+//! Band = VWAP +/- k * sigma, where sigma^2 = Sum(Volume * (Typical Price - VWAP)^2) / Sum(Volume)
 //!
 //! # Example
 //! ```
@@ -36,6 +36,7 @@
 //! ```
 
 use super::clamp_param;
+use crate::model::math::WeightedPrices;
 use crate::model::{Bar, EventKind, Session, SessionWindow, TimeScaleEvent, Timeframe, TimezoneId};
 use crate::studies::palette;
 use crate::studies::stepper::Stepper;
@@ -212,9 +213,7 @@ pub struct VolumeWeightedAvgPrice {
 struct State {
     period: Option<(i32, u32)>,
     events: usize,
-    volume: f64,
-    tp_volume: f64,
-    tp2_volume: f64,
+    prices: WeightedPrices,
 }
 
 impl VolumeWeightedAvgPrice {
@@ -479,6 +478,8 @@ impl Indicator for VolumeWeightedAvgPrice {
                     next += 1;
                     next as f64
                 });
+                // Removed bands take their colours along, so added ones start with their own.
+                self.colors.truncate(self.line_count());
                 self.fit_colors();
             }
             ("event_time_zone", InputValue::TimeZone(name)) => {
@@ -589,23 +590,15 @@ impl Indicator for VolumeWeightedAvgPrice {
                 if current != state.period || events != state.events {
                     state.events = events;
                     state.period = current;
-                    (state.volume, state.tp_volume, state.tp2_volume) = (0.0, 0.0, 0.0);
+                    state.prices = WeightedPrices::default();
                 }
 
-                let tp = bar.typical_price();
-                state.volume += bar.volume;
-                state.tp_volume += tp * bar.volume;
-                state.tp2_volume += tp * tp * bar.volume;
-
+                state.prices.add(bar.typical_price(), bar.volume);
                 // No volume has traded in the period yet, so it has no average.
-                if state.volume == 0.0 {
+                let (Some(vwap), Some(sigma)) = (state.prices.mean(), state.prices.deviation())
+                else {
                     return IndicatorValue::None;
-                }
-                let vwap = state.tp_volume / state.volume;
-                // Clamped: cancellation can leave a tiny negative variance.
-                let sigma = (state.tp2_volume / state.volume - vwap * vwap)
-                    .max(0.0)
-                    .sqrt();
+                };
                 let band_unit = if self.percentage_bands {
                     vwap.abs() / 100.0
                 } else {
@@ -741,7 +734,7 @@ impl Indicator for VolumeWeightedAvgPrice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studies::InputValue;
+    use crate::studies::{AutoAnchor, InputValue, VwapAutoAnchored};
     use chrono::{NaiveDateTime, NaiveTime, TimeZone, Weekday};
 
     struct Case {
@@ -1006,6 +999,28 @@ mod tests {
                     &[103.0, 103.0, 103.0, 103.0, 103.0],
                 ],
             },
+            Case {
+                // Typical prices 6000 and 6000.0001 at equal volume: the VWAP is 6000.00005 and
+                // the deviation 0.00005, far below the price.
+                name: "bands of a spread far below the price",
+                zone: None,
+                window: None,
+                anchor: VwapAnchor::Session,
+                bands: &[1.0, 2.0, 3.0],
+                bars: &[
+                    ("2026-03-02 10:00", [6000.0, 6000.0, 6000.0, 1000.0]),
+                    (
+                        "2026-03-02 10:01",
+                        [6000.0001, 6000.0001, 6000.0001, 1000.0],
+                    ),
+                ],
+                want: &[
+                    &[6000.0; 7],
+                    &[
+                        6000.00005, 6000.0001, 6000.0, 6000.00015, 5999.99995, 6000.0002, 5999.9999,
+                    ],
+                ],
+            },
         ];
 
         let weekdays = [
@@ -1084,6 +1099,54 @@ mod tests {
                         .all(|(g, w)| (g - w).abs() <= 1e-12 * w.abs());
                 if !close {
                     failures.push(format!("{} bar {i}: got {got:?}, want {want:?}", case.name));
+                }
+            }
+        }
+        // For two prices, sigma = |p2 - p1| * sqrt(v1 * v2) / (v1 + v2), even when
+        // the second volume is large enough to round the displayed VWAP onto its price.
+        let bars: Vec<_> = [(6000.0, 1000.0), (6000.0001, 1_000_000_000_000.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(minute, (price, volume))| {
+                let time = Utc
+                    .with_ymd_and_hms(2026, 3, 2, 10, minute as u32, 0)
+                    .unwrap();
+                Bar::new(time, price, price, price, price, volume)
+            })
+            .collect();
+        let sigma = (6000.0001_f64 - 6000.0) * (1000.0_f64 * 1e12).sqrt() / (1000.0 + 1e12);
+        let studies: [Box<dyn Indicator>; 2] = [
+            Box::new(VolumeWeightedAvgPrice::new().with_std_dev_bands([1.0, 2.0, 3.0])),
+            Box::new(VwapAutoAnchored::new().with_anchor(AutoAnchor::Session)),
+        ];
+        for mut study in studies {
+            study.set_timeframe(Timeframe::Min1);
+            for mode in ["full", "append", "replace"] {
+                match mode {
+                    "full" => study.calculate(&bars),
+                    "append" => {
+                        study.calculate(&bars[..1]);
+                        study.update(&bars, 1);
+                    }
+                    _ => {
+                        let mut previous = bars.clone();
+                        previous[1].volume = 1000.0;
+                        study.calculate(&previous);
+                        study.update(&bars, 1);
+                    }
+                }
+                let center = study.values().value(0, 1).unwrap();
+                for (pair, k) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+                    for line in [1 + 2 * pair, 2 + 2 * pair] {
+                        let width = (study.values().value(line, 1).unwrap() - center).abs();
+                        if !width.is_finite() || (width - k * sigma).abs() >= 1e-10 {
+                            failures.push(format!(
+                                "{} {mode}, line {line}: width {width}, want {}",
+                                study.name(),
+                                k * sigma
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1441,6 +1504,55 @@ mod tests {
             .map(|i| i.value)
             .collect();
         assert_eq!(bands, [0.5, 2.5, 3.0].map(InputValue::Number));
+    }
+
+    /// A band count set through the study's input keeps one style per line, as one applied with
+    /// the settings does: a colour set on an added band is the one drawn, and fewer bands keep
+    /// the styles of the lines that remain.
+    #[test]
+    fn band_count_input_keeps_one_style_per_line() {
+        use crate::studies::{ConfiguredStudy, InputValue::Length};
+        let olive = Color32::from_rgb(128, 128, 0);
+        let upper = Color32::from_rgb(1, 2, 3);
+        let mut study = ConfiguredStudy::new(Box::new(VolumeWeightedAvgPrice::default()));
+        let mut settings = study.settings();
+        settings.plots[0].width = 3.0;
+        settings.plots[1].color = upper;
+        settings.fills[0].visible = false;
+        study.apply_settings(&[], settings).unwrap();
+
+        study.set_input("band_count", Length(3)).unwrap();
+        let settings = study.settings();
+        let colours: Vec<_> = settings.plots.iter().map(|plot| plot.color).collect();
+        assert_eq!(
+            colours,
+            [
+                palette::BLUE,
+                upper,
+                palette::GREEN,
+                olive,
+                olive,
+                palette::TEAL,
+                palette::TEAL
+            ]
+        );
+        assert_eq!(settings.plots[0].width, 3.0);
+        assert_eq!(settings.untagged_plots, [3, 4, 5, 6]);
+        assert_eq!(settings.fills.len(), 3);
+        assert!(!settings.fills[0].visible);
+        study.set_color(6, Color32::MAGENTA);
+        // The colour the renderer draws the line in.
+        assert_eq!(study.plot_style(6).color, Color32::MAGENTA);
+        assert_eq!(study.plot_style(5).color, palette::TEAL);
+
+        study.set_input("band_count", Length(1)).unwrap();
+        let settings = study.settings();
+        let colours: Vec<_> = settings.plots.iter().map(|plot| plot.color).collect();
+        assert_eq!(colours, [palette::BLUE, upper, palette::GREEN]);
+        assert_eq!(settings.plots[0].width, 3.0);
+        assert!(settings.untagged_plots.is_empty());
+        assert_eq!(settings.fills.len(), 1);
+        assert!(!settings.fills[0].visible);
     }
 
     /// A study from the factory, as the indicators dialog adds it, has one band of multiplier 1,

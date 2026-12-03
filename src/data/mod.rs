@@ -186,7 +186,10 @@ pub trait Datafeed: MaybeSend + 'static {
     /// The answer's [`symbol`](Instrument::symbol) may differ from `symbol`, such as `X:ABC` for
     /// `ABC`: a chart keeps the answer as the instrument of `symbol` and goes on asking for it.
     /// Fill [`Instrument::profile_resolutions`] to suggest the bars volume profile studies and
-    /// drawings read.
+    /// drawings read. A chart that loads a symbol asks for its history and live updates only after
+    /// this answers; a reload of the same symbol asks for history under the previous answer. After
+    /// a first answer that is an error and not [recoverable](FeedError::is_recoverable) it asks for
+    /// history as for an instrument that allows every interval, unless the prices are converted.
     fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
         reply.send(Ok(Instrument::new(symbol)));
     }
@@ -1304,7 +1307,8 @@ pub struct FeedState {
     pub status: Option<FeedStatus>,
     /// Catalog-change notifications received for this subscription, for host search refreshes.
     pub symbol_catalog_revision: u64,
-    /// Whether a historical page is currently being requested.
+    /// Whether a historical page is being requested, including while the chart waits for the
+    /// symbol to resolve before asking for one.
     pub loading_history: bool,
     /// Whether the feed has reported that no older history remains.
     pub history_complete: bool,

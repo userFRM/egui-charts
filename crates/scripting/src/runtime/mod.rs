@@ -17,16 +17,18 @@ pub(crate) mod worker;
 
 use crate::ScriptError;
 use bindings::Instance;
-use data::Patch;
+use chrono::{DateTime, Utc};
+use data::{History, Patch};
 use drawings::Drawn;
-use egui_charts::model::Bar;
-use egui_charts::studies::InputValue;
+use egui_charts::data::OrderFlowInput;
+use egui_charts::model::{Bar, BarClock, Instrument, TimeScaleEvent, Timeframe};
+use egui_charts::studies::{Indicator, InputValue, StudyDataRequest};
 use kernels::Kernel;
 use limits::{Clock, Limits, Stop};
 use orders::{Decision, OrderCall, Readings};
 use profile::{Lines, Profile};
-use program::{ScriptSpec, Span};
-use series::Columns;
+use program::{Prototype, ScriptSpec, Span};
+use series::{Columns, Feed, Field};
 use state::Snapshot;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -66,6 +68,12 @@ pub(crate) struct CallSite {
     pub length: i64,
     /// The last bar the site was fed.
     pub last: usize,
+    /// The bars the call runs over.
+    pub feed: Feed,
+    /// For a call over another history: the bars of it fed to the kernel so far, and the kernel's
+    /// output on the last of them.
+    pub fed: usize,
+    pub value: f64,
 }
 
 /// The last count on this bar of the values in a scope, the top level's or a function call's. A
@@ -100,8 +108,11 @@ pub(crate) struct Run {
     pub row: Vec<f64>,
     /// The drawings of the bar being calculated, in call order.
     pub drawn: Vec<Drawn>,
-    /// The bytes of the drawings made up to and including each bar calculated, the bar being
-    /// calculated last.
+    /// The message `raise_alert` built on the bar being calculated, its calls' texts on lines of
+    /// their own.
+    pub raised: Option<String>,
+    /// The bytes of the drawings and alert messages made up to and including each bar calculated,
+    /// the bar being calculated last.
     drawn_bytes: Vec<usize>,
     /// The bytes each value kept between bars holds after the last bar, with where it is
     /// declared; the front end sets them after each bar, and a restored snapshot sets those of
@@ -111,6 +122,12 @@ pub(crate) struct Run {
     occurrences: HashMap<Span, u32>,
     /// The studies called so far, whose lines are in the columns. One reads only those before it.
     instances: Vec<Instance>,
+    /// Each call site's prototype with independent execution inputs, kept across recomputations.
+    templates: Vec<Option<Prototype>>,
+    /// The chart's context, which the studies called see.
+    chart: Arc<ChartContext>,
+    /// The histories the studies called request, as the latest request supplied them.
+    native: Vec<Native>,
     pub clock: Clock,
     /// The operations run so far; while the run is installed, its thread holds the count
     /// ([`operation`]).
@@ -358,12 +375,12 @@ impl Run {
     }
 
     /// Prepare bar `bar`: no plot values yet, no helper reached, no order placed, a missing value
-    /// in every declared series, the bar it reads of every other history and the bar's clock not
-    /// started.
+    /// in every declared series and the bar's clock not started.
     fn start_bar(&mut self, bar: usize) {
         self.bar = bar;
         self.row.fill(f64::NAN);
         self.drawn.clear();
+        self.raised = None;
         let made = self.drawn_bytes.last().copied().unwrap_or(0);
         self.drawn_bytes.push(made);
         if let Some(decision) = &mut self.decision {
@@ -381,14 +398,6 @@ impl Run {
         for column in &mut self.columns.declared {
             column.push(f64::NAN);
         }
-        let time = self.columns.bars[bar].time;
-        let last = bar + 1 == self.columns.bars.len();
-        for (history, aligned) in self.columns.histories.iter().zip(&mut self.columns.aligned) {
-            let at = history
-                .as_ref()
-                .and_then(|history| history.data().closed_at(time, last));
-            aligned.push(at.unwrap_or(usize::MAX));
-        }
     }
 
     /// Keep `drawn`, made by the bar being calculated, and whether the study then holds more than
@@ -404,9 +413,37 @@ impl Run {
         self.stop.is_some()
     }
 
-    /// Drop the drawings of the bar being calculated, which failed.
+    /// Raise the script's raised alert condition on the bar being calculated with `message`, after
+    /// the messages of the bar's earlier calls on a line of their own, and whether the study then
+    /// holds more than the memory limit, which stops the run. Only for a script that raises
+    /// ([`ScriptSpec::raises`]), whose last alert column is the raised one.
+    pub fn raise(&mut self, message: &str) -> bool {
+        let column = self.spec.plots.len() + self.spec.alerts.len() - 1;
+        self.row[column] = 1.0;
+        let bytes = match &mut self.raised {
+            Some(raised) => {
+                raised.push('\n');
+                raised.push_str(message);
+                message.len() + 1
+            }
+            None => {
+                self.raised = Some(message.to_owned());
+                std::mem::size_of::<(usize, String)>() + message.len()
+            }
+        };
+        if let Some(made) = self.drawn_bytes.last_mut() {
+            *made += bytes;
+        }
+        if self.stop.is_none() && self.bytes() > self.clock.limits.memory {
+            self.halt(Stop::Memory);
+        }
+        self.stop.is_some()
+    }
+
+    /// Drop the drawings and alert message of the bar being calculated, which failed.
     fn forget_drawn(&mut self) {
         self.drawn.clear();
+        self.raised = None;
         let before = self
             .bar
             .checked_sub(1)
@@ -423,9 +460,10 @@ impl Run {
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
     }
 
-    /// Feed streaming helper `name` at call site `site` with `x` (and `b` for the crossings)
-    /// on this bar, feeding missing values for the bars it was not reached on. A new site
-    /// counts against the memory limit.
+    /// Feed streaming helper `name` at call site `site`, which runs over the bars of `feed`, on
+    /// this bar: over the chart's bars `x` (and `b` for the crossings), feeding missing values for
+    /// the bars it was not reached on, and over the bars of another history the fields of each of
+    /// them up to the one this bar reads. A new site counts against the memory limit.
     pub fn step(
         &mut self,
         site: Site,
@@ -433,6 +471,7 @@ impl Run {
         length: i64,
         x: f64,
         b: f64,
+        feed: Feed,
     ) -> Result<f64, String> {
         if length < 0 {
             return Err(format!("{name} length {length} is negative"));
@@ -446,6 +485,9 @@ impl Run {
                     kernel,
                     length,
                     last: bar,
+                    feed,
+                    fed: 0,
+                    value: f64::NAN,
                 })
             }
         };
@@ -455,11 +497,23 @@ impl Run {
                 entry.length
             ));
         }
-        for _ in entry.last + 1..bar {
-            entry.kernel.step(f64::NAN, f64::NAN);
+        if entry.feed != feed {
+            let earlier = entry.feed;
+            return Err(switched(&self.spec, name, earlier, feed));
         }
-        entry.last = bar;
-        let value = entry.kernel.step(x, b);
+        let value = match feed {
+            Feed::Chart => {
+                for _ in entry.last + 1..bar {
+                    entry.kernel.step(f64::NAN, f64::NAN);
+                }
+                entry.last = bar;
+                entry.kernel.step(x, b)
+            }
+            Feed::History { at, x, b } => {
+                entry.last = bar;
+                self.feed_history(site, at, x, b)?
+            }
+        };
         if self.sites.len() > self.sites_counted {
             self.sites_counted = self.sites.len();
             if self.bytes() > self.clock.limits.memory {
@@ -468,6 +522,67 @@ impl Run {
             }
         }
         Ok(value)
+    }
+
+    /// Feed the helper at `site`, which runs over the bars of history `at`, the fields `x` and
+    /// `b` of each bar of it up to the one this bar reads, with a time check between every
+    /// [`BARS_PER_CHECK`](limits::BARS_PER_CHECK) of them, and return its output on that bar:
+    /// missing where this bar reads none.
+    fn feed_history(
+        &mut self,
+        site: Site,
+        at: usize,
+        x: Field,
+        b: Option<Field>,
+    ) -> Result<f64, String> {
+        let aligned = self.columns.aligned.get(at);
+        let to = aligned.and_then(|aligned| aligned.get(self.bar)).copied();
+        let to = to.unwrap_or(usize::MAX);
+        loop {
+            let bars = self.columns.history_bars(at);
+            let Some(entry) = self.sites.get_mut(&site) else {
+                return Ok(f64::NAN);
+            };
+            // Bars in time order never read a bar before those already fed.
+            if to >= bars.len() || to + 1 < entry.fed {
+                return Ok(f64::NAN);
+            }
+            let end = (to + 1).min(entry.fed + limits::BARS_PER_CHECK);
+            for bar in &bars[entry.fed..end] {
+                let b = b.map_or(f64::NAN, |b| b.of(bar));
+                entry.value = entry.kernel.step(x.of(bar), b);
+            }
+            entry.fed = end;
+            if end > to {
+                return Ok(entry.value);
+            }
+            if self.check_time() {
+                return Err(String::new());
+            }
+        }
+    }
+}
+
+/// What refuses helper `name` at a call that runs over the bars of `feed` on this bar and over
+/// those of `earlier` on an earlier bar.
+fn switched(spec: &ScriptSpec, name: &str, earlier: Feed, feed: Feed) -> String {
+    let history = |at: usize| &spec.histories[at].name;
+    let bars = |feed: Feed| match feed {
+        Feed::Chart => "the chart's bars".to_owned(),
+        Feed::History { at, .. } => format!("the bars of {}", history(at)),
+    };
+    match (earlier, feed) {
+        (Feed::History { at, .. }, Feed::History { at: now, .. }) if at == now => format!(
+            "{name} reads other fields of {} on this bar than on an earlier bar; a call reads \
+             the same fields on every bar",
+            history(at)
+        ),
+        _ => format!(
+            "{name} reads {} on this bar and {} on an earlier bar; a call reads the same bars \
+             on every bar",
+            bars(feed),
+            bars(earlier)
+        ),
     }
 }
 
@@ -524,6 +639,51 @@ impl Drop for Installed<'_> {
     }
 }
 
+/// What the chart tells the studies a script calls about its bars, as it tells its own studies.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ChartContext {
+    pub timeframe: Option<Timeframe>,
+    pub instrument: Option<Instrument>,
+    pub symbol: String,
+    pub events: Vec<TimeScaleEvent>,
+    pub clock: Option<BarClock>,
+}
+
+impl ChartContext {
+    /// Give `study` this context in the order the chart gives its own studies theirs.
+    pub fn apply(&self, study: &mut dyn Indicator) {
+        if let Some(timeframe) = self.timeframe {
+            study.set_timeframe(timeframe);
+        }
+        study.set_instrument(self.instrument.as_ref());
+        study.set_chart_symbol(&self.symbol);
+        study.set_time_scale_events(&self.events);
+        if let Some(clock) = &self.clock {
+            study.set_bar_clock(clock);
+        }
+    }
+}
+
+/// A history a called study requested, as the latest request supplied it, and how often it
+/// changed, so that each study knows whether to read it again from its first bar.
+#[derive(Debug)]
+pub(crate) struct Native {
+    pub request: StudyDataRequest,
+    pub history: Option<History>,
+    pub revision: u64,
+}
+
+impl Native {
+    /// The bytes its bars hold.
+    fn bytes(&self) -> usize {
+        let bars = self
+            .history
+            .as_ref()
+            .map_or(0, |history| history.bars.len());
+        bars * std::mem::size_of::<Bar>()
+    }
+}
+
 /// The bars of a run request, from the first bar that changed since the previous request.
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
@@ -539,6 +699,11 @@ pub(crate) struct Request {
     pub profile: bool,
     /// The readings of a strategy decision, `None` for a study.
     pub decision: Option<Readings>,
+    /// The chart's context, which the studies the script calls see.
+    pub chart: Arc<ChartContext>,
+    /// Every history the studies called in the latest run requested, in that order, each with
+    /// its change since the previous request, `None` for an unchanged one.
+    pub native: Vec<(StudyDataRequest, Option<Patch>)>,
 }
 
 /// The end of a run.
@@ -551,6 +716,8 @@ pub(crate) struct Outcome {
     pub rows: Vec<f64>,
     /// The drawings of the bars from `start`, with the bar that made each.
     pub drawn: Vec<(usize, Drawn)>,
+    /// The alert messages of the bars from `start`, with the bar that raised each, in bar order.
+    pub raised: Vec<(usize, String)>,
     /// The bars the rows cover, from `start`.
     pub bars: usize,
     /// How long the run took, or the limit that stopped it, whose rows are empty.
@@ -562,6 +729,11 @@ pub(crate) struct Outcome {
     /// The order calls of the last bar, in call order, when it ran without an error; empty for a
     /// study and after a stop.
     pub orders: Vec<OrderCall>,
+    /// The histories the studies of the run request, in the order they were first called, each
+    /// once, with the oldest time any of them reads of it; empty after a stop.
+    pub requests: Vec<(StudyDataRequest, Option<DateTime<Utc>>)>,
+    /// Execution inputs of the studies called, which the chart fills; empty after a stop.
+    pub flows: Vec<OrderFlowInput>,
 }
 
 /// A run in progress.
@@ -573,6 +745,7 @@ struct Flight {
     next: usize,
     rows: Vec<f64>,
     drawn: Vec<(usize, Drawn)>,
+    raised: Vec<(usize, String)>,
     error: Option<ScriptError>,
     /// The time spent running it, summed over its slices.
     took: Duration,
@@ -609,17 +782,22 @@ impl<P: Program> RunState<P> {
                 declared: vec![Vec::new(); spec.series.len()],
                 histories: vec![None; spec.histories.len()],
                 aligned: vec![Vec::new(); spec.histories.len()],
+                changed: vec![usize::MAX; spec.histories.len()],
                 ..Columns::default()
             },
             row: vec![f64::NAN; spec.width()],
             drawn: Vec::new(),
+            raised: None,
             drawn_bytes: Vec::new(),
             kept: Vec::new(),
+            templates: vec![None; spec.studies.len()],
             spec,
             bar: 0,
             sites: HashMap::new(),
             occurrences: HashMap::new(),
             instances: Vec::new(),
+            chart: Arc::default(),
+            native: Vec::new(),
             clock: Clock::start(limits),
             operations: 0,
             due: false,
@@ -667,6 +845,8 @@ impl<P: Program> RunState<P> {
             reset,
             profile,
             decision,
+            chart,
+            native,
         } = request;
         self.run.profile = profile.then(Lines::new);
         self.run.decision = decision.map(|readings| Decision {
@@ -683,11 +863,37 @@ impl<P: Program> RunState<P> {
             column.extend(suffix);
             column
         });
-        for (patch, history) in histories.into_iter().zip(&mut columns.histories) {
+        columns.changed.fill(usize::MAX);
+        let supplied = columns.histories.iter_mut().zip(&mut columns.changed);
+        for (patch, (history, changed)) in histories.into_iter().zip(supplied) {
             if let Some(patch) = patch {
+                *changed = patch.from;
                 patch.apply(history);
             }
         }
+        let slots = &mut self.run.native;
+        slots.retain(|slot| native.iter().any(|(request, _)| *request == slot.request));
+        for (request, patch) in native {
+            let at = match slots.iter().position(|slot| slot.request == request) {
+                Some(at) => at,
+                None => {
+                    slots.push(Native {
+                        request,
+                        history: None,
+                        revision: 0,
+                    });
+                    slots.len() - 1
+                }
+            };
+            if let Some(patch) = patch {
+                patch.apply(&mut slots[at].history);
+                slots[at].revision += 1;
+            }
+        }
+        // The studies called were made on bars of the context before, so a new one makes them
+        // again; a script that calls none reads no context.
+        let chart_changed = *chart != *self.run.chart && !self.run.spec.studies.is_empty();
+        self.run.chart = chart;
         let len = columns.bars.len();
         // The bars from `from` are decided with this decision's readings, the earlier ones with
         // those they were last decided with, also when they run again.
@@ -695,14 +901,21 @@ impl<P: Program> RunState<P> {
             self.run.decided.truncate(from);
             self.run.decided.resize(len, readings);
         }
-        // A bar reads the other histories differently while it is the last, so another number of
-        // bars changes the one that was or becomes the last.
-        let from = if columns.histories.is_empty() || len == self.done {
-            from
-        } else {
-            from.min(self.done.min(len).saturating_sub(1))
-        };
-        let start = if reset || fed_changed || inputs != self.inputs || from + 1 < self.done {
+        // A bar reads the other histories, its own or those of the studies it calls, differently
+        // while it is the last, so another number of bars changes the one that was or becomes the
+        // last.
+        let from =
+            if (columns.histories.is_empty() && self.run.native.is_empty()) || len == self.done {
+                from
+            } else {
+                from.min(self.done.min(len).saturating_sub(1))
+            };
+        let start = if reset
+            || fed_changed
+            || chart_changed
+            || inputs != self.inputs
+            || from + 1 < self.done
+        {
             0
         } else if from + 1 == self.done {
             match self.snapshot.take() {
@@ -731,6 +944,7 @@ impl<P: Program> RunState<P> {
             next: start,
             rows: Vec::new(),
             drawn: Vec::new(),
+            raised: Vec::new(),
             error: None,
             took: Duration::ZERO,
         });
@@ -751,6 +965,7 @@ impl<P: Program> RunState<P> {
             self.failed = None;
         }
         run.columns.truncate(start, run.instances.len());
+        run.columns.align();
         run.drawn_bytes.truncate(start);
         run.sites_counted = run.sites.len();
     }
@@ -837,6 +1052,9 @@ impl<P: Program> RunState<P> {
                             flight
                                 .drawn
                                 .extend(run.drawn.drain(..).map(|drawn| (i, drawn)));
+                            flight
+                                .raised
+                                .extend(run.raised.take().map(|text| (i, text)));
                         });
                     }
                     Err(error) => {
@@ -864,11 +1082,14 @@ impl<P: Program> RunState<P> {
                 start: flight.start,
                 rows: Vec::new(),
                 drawn: Vec::new(),
+                raised: Vec::new(),
                 bars: 0,
                 result: Err(ScriptError::at(self.run.clock.message(limit), span, bar)),
                 error: None,
                 profile: None,
                 orders: Vec::new(),
+                requests: Vec::new(),
+                flows: Vec::new(),
             });
         }
         if flight.next < len {
@@ -887,11 +1108,14 @@ impl<P: Program> RunState<P> {
             start: flight.start,
             rows: flight.rows,
             drawn: flight.drawn,
+            raised: flight.raised,
             bars: len - flight.start,
             result: Ok(flight.took),
             error: flight.error,
             profile: self.run.profile.as_ref().map(Lines::profile),
             orders,
+            requests: self.run.requests(),
+            flows: self.run.flows(),
         })
     }
 
@@ -909,6 +1133,7 @@ pub(crate) fn lost() -> Outcome {
         start: 0,
         rows: Vec::new(),
         drawn: Vec::new(),
+        raised: Vec::new(),
         bars: 0,
         result: Err(ScriptError::at(
             "the calculation ended unexpectedly".to_owned(),
@@ -918,6 +1143,8 @@ pub(crate) fn lost() -> Outcome {
         error: None,
         profile: None,
         orders: Vec::new(),
+        requests: Vec::new(),
+        flows: Vec::new(),
     }
 }
 
@@ -930,11 +1157,15 @@ impl Run {
             bar: 0,
             row: Vec::new(),
             drawn: Vec::new(),
+            raised: None,
             drawn_bytes: Vec::new(),
             kept: Vec::new(),
             sites: HashMap::new(),
             occurrences: HashMap::new(),
             instances: Vec::new(),
+            templates: Vec::new(),
+            chart: Arc::default(),
+            native: Vec::new(),
             clock: Clock::start(Limits::default()),
             operations: 0,
             due: false,
@@ -954,10 +1185,10 @@ impl Run {
     }
 
     /// The bytes the study holds once every bar of the run is calculated: the bars, the fed
-    /// column, the declared series, the plot, alert condition and colour columns, the drawings,
-    /// the studies called, the other histories with the bars read of them, the helpers and the
-    /// values kept between bars, the last two again for the snapshot's copy, and the readings
-    /// each bar of a strategy was decided with.
+    /// column, the declared series, the plot, alert condition and colour columns, the drawings and
+    /// alert messages, the studies called and the histories they request, the other histories with
+    /// the bars read of them, the helpers and the values kept between bars, the last two again for
+    /// the snapshot's copy, and the readings each bar of a strategy was decided with.
     fn bytes(&self) -> usize {
         self.holding(self.kept.iter().map(|(bytes, _)| bytes).sum())
     }
@@ -971,14 +1202,20 @@ impl Run {
         let helpers: usize = self
             .sites
             .values()
-            .map(|site| std::mem::size_of::<CallSite>() + site.kernel.bytes(len))
+            .map(|site| std::mem::size_of::<CallSite>() + site.kernel.bytes(self.fed_bars(site)))
             .sum();
-        let studies: usize = self.instances.iter().map(|study| study.bytes(len)).sum();
+        let studies: usize = self
+            .instances
+            .iter()
+            .map(|study| study.bytes(len, &self.columns))
+            .sum();
+        let native: usize = self.native.iter().map(Native::bytes).sum();
         let histories: usize = self.history_bytes().sum();
         let kept: usize = self.kept.iter().map(|(bytes, _)| bytes).sum();
         len * (std::mem::size_of::<Bar>() + columns * 8)
             + self.drawings()
             + studies
+            + native
             + histories
             + 2 * helpers
             + kept
@@ -986,7 +1223,16 @@ impl Run {
             + self.decided.len() * std::mem::size_of::<Readings>()
     }
 
-    /// The bytes of the drawings made so far.
+    /// The bars the helper at `site` may hold one input of: the run's, or those of the history it
+    /// runs over.
+    fn fed_bars(&self, site: &CallSite) -> usize {
+        match site.feed {
+            Feed::Chart => self.columns.bars.len(),
+            Feed::History { at, .. } => self.columns.history_bars(at).len(),
+        }
+    }
+
+    /// The bytes of the drawings and alert messages made so far.
     fn drawings(&self) -> usize {
         self.drawn_bytes.last().copied().unwrap_or(0)
     }
@@ -1001,19 +1247,21 @@ impl Run {
     }
 
     /// Where the declaration or call site holding the most memory is, the first of equals, or
-    /// `running`, where the bar was when the count of its running values or a drawing stopped
-    /// it, if those held more.
+    /// `running`, where the bar was when the count of its running values, a drawing or an alert
+    /// message stopped it, if those held more.
     fn largest(&self, running: Span) -> Span {
         let len = self.columns.bars.len();
         let series = self.series_spans.first().map(|span| (len * 8, *span));
         let helpers = self
             .sites
             .iter()
-            .map(|((span, _), site)| (site.kernel.bytes(len), *span));
+            .map(|((span, _), site)| (site.kernel.bytes(self.fed_bars(site)), *span));
         let studies = self
             .instances
             .iter()
-            .map(|study| (study.bytes(len), study.span));
+            .map(|study| (study.bytes(len, &self.columns), study.span));
+        let native = (self.native.iter())
+            .filter_map(|slot| Some((slot.bytes(), self.requester(&slot.request)?)));
         let histories = self.history_bytes().zip(self.history_spans.iter().copied());
         let values = (self.running > 0).then_some((self.running, running));
         let drawings = (self.drawings() > 0).then_some((self.drawings(), running));
@@ -1021,6 +1269,7 @@ impl Run {
             .into_iter()
             .chain(helpers)
             .chain(studies)
+            .chain(native)
             .chain(histories)
             .chain(self.kept.iter().copied())
             .chain(values)

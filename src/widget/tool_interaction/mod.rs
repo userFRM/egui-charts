@@ -1165,9 +1165,10 @@ mod tests {
 
     /// Closing uses placed anchors, Escape keeps paths with at least two, a double click
     /// finishes without reporting itself to the host while a later one does, and two clicks
-    /// place curves with editable controls between their endpoints.
+    /// place curves with editable controls between their endpoints. Enter with Keep drawing on
+    /// finishes without anchoring the next drawing at the pointer.
     #[test]
-    fn multi_point_shapes_close_finish_on_escape_and_curves_take_two_clicks() {
+    fn multi_point_shapes_close_finish_on_escape_or_enter_and_curves_take_two_clicks() {
         use crate::widget::{Chart, ChartEvent, PointerTarget};
         use DrawingToolType::{Curve, DoubleCurve, Path, Polyline};
         #[derive(PartialEq)]
@@ -1175,6 +1176,7 @@ mod tests {
             Click,
             Escape,
             DoubleClick,
+            Enter,
         }
         let a = (30, 16.0);
         let b = (50, 14.0);
@@ -1211,6 +1213,8 @@ mod tests {
                 End::DoubleClick,
                 Some((3, true, 40.0)),
             ),
+            (Path, vec![a, b, c], End::Enter, Some((3, false, 40.0))),
+            (Polyline, vec![a, b, c], End::Enter, Some((3, false, 40.0))),
             (Curve, vec![a, b], End::Click, Some((3, false, 50.0))),
             (DoubleCurve, vec![a, b], End::Click, Some((4, false, 50.0))),
         ] {
@@ -1218,6 +1222,7 @@ mod tests {
             let mut chart = chart(&[10.0], &[20.0]);
             frame(&ctx, &mut chart, 0.0, vec![]);
             chart.drawings_mut().set_active_tool(Some(tool));
+            chart.drawings_mut().stay_in_drawing_mode = end == End::Enter;
             let map = chart.get_chart_mapping();
             let button = |pos, pressed| Event::PointerButton {
                 pos,
@@ -1255,6 +1260,27 @@ mod tests {
                     }],
                 );
             }
+            let enter = |chart: &mut Chart, time| {
+                let key = Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(&ctx, chart, time, vec![key]);
+            };
+            if end == End::Enter {
+                // Keep drawing is on and the pointer rests where no anchor was placed (#4594).
+                frame(
+                    &ctx,
+                    &mut chart,
+                    6.0,
+                    vec![Event::PointerMoved(at((65, 13.0)))],
+                );
+                enter(&mut chart, 6.1);
+                assert_eq!(chart.drawings().active_tool, Some(tool), "{tool:?}");
+            }
             assert!(chart.drawings().curr_drawing.is_none(), "{tool:?}");
             assert_eq!(
                 doubles(&mut chart),
@@ -1277,6 +1303,14 @@ mod tests {
                     .set_drawing_points(id, &chart.drawing_points(id).unwrap())
                     .is_ok()
             );
+            if end == End::Enter {
+                let pos = at((75, 13.0));
+                frame(&ctx, &mut chart, 8.0, vec![Event::PointerMoved(pos)]);
+                frame(&ctx, &mut chart, 8.1, vec![button(pos, true)]);
+                frame(&ctx, &mut chart, 8.2, vec![button(pos, false)]);
+                enter(&mut chart, 8.3);
+                assert_eq!(chart.drawings().drawings.len(), 1, "{tool:?}: one click");
+            }
             if end == End::DoubleClick {
                 let mid = at(a).lerp(at(b), 0.5);
                 for (i, pressed) in [true, false, true, false].into_iter().enumerate() {
@@ -1289,6 +1323,80 @@ mod tests {
                     "{tool:?}"
                 );
             }
+        }
+    }
+
+    /// A key that a chart shortcut took anchors no drawing at the pointer and keeps live edge
+    /// tracking, also when a held key repeats within the pass and when the host dispatches the
+    /// shortcuts or adds the press itself before it shows the chart. A key that no shortcut takes
+    /// is a click.
+    #[test]
+    fn keys_taken_by_shortcuts_do_not_click_the_chart() {
+        enum Host {
+            Shows,
+            DispatchesFirst,
+            AddsPresses,
+        }
+        use Host::{AddsPresses, DispatchesFirst, Shows};
+        let (plain, alt) = (Modifiers::NONE, Modifiers::ALT);
+        for (name, key, modifiers, presses, host, taken) in [
+            ("Enter", Key::Enter, plain, 1, Shows, true),
+            ("Space", Key::Space, plain, 1, Shows, true),
+            ("held Space", Key::Space, plain, 2, Shows, true),
+            ("held Alt+Enter", Key::Enter, alt, 2, Shows, true),
+            ("dispatched", Key::Space, plain, 2, DispatchesFirst, true),
+            ("added", Key::Space, plain, 1, AddsPresses, true),
+            ("unbound", Key::Space, plain, 1, Shows, false),
+        ] {
+            let ctx = Context::default();
+            let mut chart = chart(&[10.0], &[20.0]);
+            if !taken {
+                let bindings = &mut chart.shortcuts_mut().bindings;
+                bindings.retain(|(shortcut, _)| shortcut.logical_key != key);
+            }
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let map = chart.get_chart_mapping();
+            let pos = egui::pos2(map.idx_to_x(50), map.price_to_y(14.0));
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: plain,
+            };
+            // The click gives the chart the keyboard focus, and the pointer stays on the plot.
+            frame(&ctx, &mut chart, 1.0, vec![Event::PointerMoved(pos)]);
+            frame(&ctx, &mut chart, 1.1, vec![button(true)]);
+            frame(&ctx, &mut chart, 1.2, vec![button(false)]);
+            chart
+                .drawings_mut()
+                .set_active_tool(Some(DrawingToolType::TrendLine));
+            chart.enable_tracking_mode();
+            let press = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let (events, added) = match host {
+                AddsPresses => (vec![], vec![press; presses]),
+                _ => (vec![press; presses], vec![]),
+            };
+            let input = egui::RawInput {
+                time: Some(2.0),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.input_mut(|input| input.events.extend(added.clone()));
+                if matches!(host, DispatchesFirst) {
+                    chart.dispatch_shortcuts(ui.ctx());
+                }
+                egui::CentralPanel::default().show(ui, |ui| chart.show(ui));
+            })
+            .drop_without_applying_deltas();
+            assert_eq!(chart.drawings().curr_drawing.is_none(), taken, "{name}");
+            assert_eq!(chart.is_tracking_mode_active(), taken, "{name}");
         }
     }
 

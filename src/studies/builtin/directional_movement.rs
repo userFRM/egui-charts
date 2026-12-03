@@ -11,7 +11,9 @@ use egui::Color32;
 ///
 /// The `period` and `adx_smoothing` inputs are independent; setting either leaves the other.
 /// A template saved before the smoothing had an input of its own restores it equal to `period`.
-/// Values read to four decimals.
+/// Its inputs list the ADX smoothing before the DI length, and its legend and Style tab list the
+/// ADX before +DI and -DI. The outputs stay +DI, -DI and ADX in that order, by which saved
+/// styles, alerts and studies on the DMI address them. Values read to four decimals.
 #[derive(Clone, Debug)]
 pub struct DirectionalMovement {
     /// Period of the directional indicators (typically 14)
@@ -67,8 +69,8 @@ impl Default for DirectionalMovement {
 
 impl Indicator for DirectionalMovement {
     crate::studies::inputs::study_inputs!(self;
-        period: length("DI period", 1, usize::MAX),
-        adx_smoothing: length("ADX smoothing period", 1, usize::MAX)
+        adx_smoothing: length("ADX Smoothing", 1, usize::MAX),
+        period: length("DI Length", 1, usize::MAX)
     ; {});
 
     fn name(&self) -> &str {
@@ -154,5 +156,31 @@ impl Indicator for DirectionalMovement {
                 format!("ADX({},{})", self.period, self.adx_smoothing)
             },
         ]
+    }
+
+    fn legend_lines(&self) -> Vec<usize> {
+        vec![2, 0, 1]
+    }
+
+    fn style_lines(&self) -> Vec<usize> {
+        vec![2, 0, 1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ADX smoothing is listed before the DI length and the ADX before +DI and -DI, while
+    /// the outputs keep the positions that saved styles and studies on the DMI address.
+    #[test]
+    fn adx_leads_the_inputs_and_legend_without_moving_the_outputs() {
+        use crate::studies::ConfiguredStudy;
+        let study = ConfiguredStudy::new(Box::new(DirectionalMovement::new(10).with_smoothing(20)));
+        let ids: Vec<_> = study.inputs().into_iter().map(|input| input.id).collect();
+        // The chart's own inputs follow the study's.
+        assert_eq!(ids[..2], ["adx_smoothing", "period"]);
+        assert_eq!(study.line_names(), ["+DI(10)", "-DI(10)", "ADX(10,20)"]);
+        assert_eq!(study.legend_lines(), [2, 0, 1]);
     }
 }

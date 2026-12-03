@@ -169,7 +169,8 @@ store API. Fixed range and anchored volume profile drawings also read these shar
 and group them into their rows as the volume profile studies below group executions.
 An anchored VWAP drawing set to use executions reads the same rows: each bar held in full
 adds every row at its price, and other bars add their volume at the drawing's source price.
-A selected span across missing history stays labelled partial. Hosts constructing a `ChartView`
+A selected span that starts before the held executions or crosses missing history reads the finer
+bars or the chart bars instead, so it keeps the volume of every bar. Hosts constructing a `ChartView`
 from an owned footprint pass `executions: Some((&footprint).into())`. Replay and independent
 trade-driven studies still require individual executions.
 

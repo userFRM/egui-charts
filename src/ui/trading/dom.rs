@@ -1480,30 +1480,32 @@ impl Ladder {
         // The position and its profit or loss.
         ui.columns(2, |halves| {
             let (text_color, label) = match position {
-                Some(position) => (
-                    side_color(
-                        &theme,
-                        if position.quantity > 0.0 {
-                            OrderSide::Buy
-                        } else {
-                            OrderSide::Sell
-                        },
-                    ),
-                    format!(
-                        "{} @ {}",
-                        numbers.quantity(position.quantity, quantity_decimals),
-                        numbers.price(position.average_price)
-                    ),
-                ),
+                Some(position) => {
+                    let mut label = numbers.quantity(position.quantity, quantity_decimals);
+                    if let Some(entry) = position.known_average_price() {
+                        label.push_str(" @ ");
+                        label.push_str(&numbers.price(entry));
+                    }
+                    let side = if position.quantity > 0.0 {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    };
+                    (side_color(&theme, side), label)
+                }
                 None => (theme.ui.text_muted, "Flat".to_owned()),
             };
             boxed(&mut halves[0], &label, text_color);
             // Match the position line, including a money figure reported by the broker.
             let (pnl, value) = match position {
-                Some(position) => {
+                Some(position)
+                    if !position.average_price_unknown || position.unrealized_pnl.is_some() =>
+                {
+                    let entry = position.known_average_price();
                     let per_point = position.quantity.abs() * market.rules.point_value;
                     let gain = last_price
-                        .map(|last| (last - position.average_price) * position.quantity.signum())
+                        .zip(entry)
+                        .map(|(last, entry)| (last - entry) * position.quantity.signum())
                         .or_else(|| position.unrealized_pnl.map(|pnl| pnl / per_point))
                         .unwrap_or_default();
                     let money = match (market.pnl_unit, position.unrealized_pnl) {
@@ -1517,12 +1519,12 @@ impl Ladder {
                         market.pnl_unit,
                         money,
                         gain,
-                        position.average_price,
+                        entry,
                         position.quantity.signum(),
                         &options,
                     )
                 }
-                None => (String::new(), 0.0),
+                _ => (String::new(), 0.0),
             };
             let color = match value {
                 pnl if pnl > 0.0 => theme.ui.success,
@@ -3728,16 +3730,39 @@ mod tests {
                 "line {quantity} @ {average} {unit:?}: {line:?}"
             );
             let ctx = egui::Context::default();
-            let ladder = labels(ctx.run_ui(input(), |ui| {
-                Ladder {
-                    centre: Some((average / 0.25).round() as i64),
-                    ..Default::default()
-                }
-                .draw(ui, "ES", &market, Some((&mut 1.0, &mut TimeInForce::Day)));
-            }));
+            let draw_ladder = |market: &Market<'_>| {
+                labels(ctx.run_ui(input(), |ui| {
+                    Ladder {
+                        centre: Some((average / 0.25).round() as i64),
+                        ..Default::default()
+                    }
+                    .draw(
+                        ui,
+                        "ES",
+                        market,
+                        Some((&mut 1.0, &mut TimeInForce::Day)),
+                    );
+                }))
+            };
+            let ladder = draw_ladder(&market);
             assert!(
                 ladder.iter().any(|text| text == expected),
                 "ladder {quantity} @ {average} {unit:?}: {ladder:?}"
+            );
+            let mut unpriced = Position::without_average_price("ES", quantity);
+            unpriced.unrealized_pnl = broker_pnl;
+            let ladder = draw_ladder(&Market {
+                positions: std::slice::from_ref(&unpriced),
+                ..market
+            });
+            assert!(ladder.contains(&quantity.to_string()));
+            assert!(!ladder.iter().any(|s| s.contains(" @ ") || s == "Flat"));
+            let pnl = ladder
+                .iter()
+                .find(|s| s.ends_with(" USD") || s.ends_with(" ticks") || s.ends_with('%'));
+            assert_eq!(
+                pnl.map(String::as_str),
+                (unit == PnlUnit::Money && broker_pnl.is_some()).then_some(expected)
             );
         }
     }

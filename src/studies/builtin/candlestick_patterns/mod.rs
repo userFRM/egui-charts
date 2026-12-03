@@ -7,8 +7,10 @@
 //!
 //! Each bar has a body from `min(open, close)` to `max(open, close)`, an upper shadow
 //! `high - max(open, close)`, a lower shadow `min(open, close) - low` and a range
-//! `high - low`. The body average is the EMA of the body over 14 bars, seeded with their
-//! SMA. A body is long above the average and small below it. A bar is white when its close
+//! `high - low`. The body average is the EMA of the body over 14 bars. Single studies start it
+//! at the first candle's body; Body average can instead seed it with the first 14 bodies'
+//! mean, which All Candlestick Patterns uses. A body is long above the average and small
+//! below it. A bar is white when its close
 //! is above its open and black when below. A doji body is at most 5% of a nonzero range;
 //! a doji has a doji body and shadows within twice each other's length. A shadow is
 //! present when it exceeds 5% of the body. Prices are equal when they differ by at most
@@ -85,11 +87,23 @@
 //! Each pattern also has its own study, registered under its label, such as "Doji" or
 //! "Engulfing - Bearish". It draws two lines: its marks, named and styled as its side's line
 //! above, and Background, which tints every candle of each pattern it finds in the side colour
-//! at 90% transparency. A live bar that stops completing a pattern removes its tint. The marks
+//! at 90% transparency. In an N-candle formation, a candle's tint waits for N-1 later source
+//! bars. Consecutive candles reveal from the first at completion, then one more per following
+//! bar. Unusable bars stay outside detection and tinting. Tint candles as later bars arrive,
+//! on by default, can instead tint the whole span immediately, as older saves do. A live bar that stops
+//! completing a pattern removes its tint. The marks
 //! carry only that pattern's abbreviation and hover text. A neutral pattern keeps
 //! its own line even when a bearish pattern completes on the same bar. A pattern whose rule
-//! reads the trend offers the trend rule as its only input, SMA50 by default; the twelve
-//! without a trend condition, such as Doji or Kicking, offer none.
+//! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
+//! offers Body average: From the first candle (the default) or From the first 14 candles.
+//! Studies saved before the choice retain the 14-candle seed. Single-study marks, labels and
+//! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
+//! candles give ATR(30), and at the candle edge before then. The Style tab's label offset
+//! switch keeps the edge position when off, as studies saved before the choice do.
+//! A pattern of two or more candles also offers Consecutive candles only, off by default:
+//! when on, a formation must lie on consecutive source bars, so a bar without finite open,
+//! high, low and close inside it prevents the mark, label, alert and Background; when off,
+//! such a bar is skipped as in every other study.
 //!
 //! Each single study declares "New pattern detected" as an alert condition. The combined study
 //! declares one per pattern in the toggle order; disabled patterns and excluded sides read false.
@@ -198,6 +212,24 @@ const ON_BY_DEFAULT: [&str; 7] = [
 
 /// The line of a single pattern study that tints the pattern's candles.
 const BACKGROUND: usize = 1;
+/// ATR period and multiple used to place single-pattern marks.
+const MARK_ATR: usize = 30;
+const MARK_OFFSET: f64 = 0.6;
+
+/// Patterns whose rules do not read the body average.
+const AVERAGE_FREE: [&str; 11] = [
+    "Doji",
+    "Dragonfly Doji - Bullish",
+    "Falling Window - Bearish",
+    "Gravestone Doji - Bearish",
+    "Long Lower Shadow - Bullish",
+    "Long Upper Shadow - Bearish",
+    "Rising Window - Bullish",
+    "Spinning Top Black",
+    "Spinning Top White",
+    "Tri-Star - Bearish",
+    "Tri-Star - Bullish",
+];
 
 /// Whether a source bar supplies a candle to the pattern rules.
 fn usable(bar: &Bar) -> bool {
@@ -211,10 +243,14 @@ fn usable(bar: &Bar) -> bool {
 ///
 /// The factory also lists each pattern under its label, such as "Engulfing - Bearish". That
 /// study marks only its pattern, tints its candles, and offers the trend rule, SMA50 by
-/// default, only when the pattern's rule reads the trend.
+/// default, only when the pattern's rule reads the trend. A study of two or more candles can
+/// also require them on consecutive source bars, off by default.
 #[derive(Clone, Debug)]
 pub struct CandlestickPatterns {
     trend: PatternTrend,
+    /// For a single study of two or more candles, whether its formation must lie on consecutive
+    /// source bars, so that a bar without finite prices inside it prevents the pattern.
+    consecutive: bool,
     pattern_type: PatternType,
     /// A single study's toggle index, or `None` for the combined study.
     only: Option<usize>,
@@ -225,6 +261,12 @@ pub struct CandlestickPatterns {
     spans: Vec<Option<usize>>,
     /// A single study's Background colour.
     background: Color32,
+    /// Start the single study's body average at its first usable candle.
+    first_body: bool,
+    /// Place single-pattern marks beyond the completing candle using ATR(30).
+    atr_marks: bool,
+    /// Reveal later formation candles as following source bars arrive.
+    trailing_tint: bool,
     values: IndicatorValues,
     stepper: Stepper<State>,
     colors: [Color32; 3],
@@ -240,23 +282,37 @@ struct State {
     closes: std::collections::VecDeque<f64>,
     bodies: std::collections::VecDeque<f64>,
     average: Option<f64>,
+    ranges: usize,
+    range_sum: f64,
+    atr: Option<f64>,
     candles: std::collections::VecDeque<Candle>,
 }
 
 impl CandlestickPatterns {
+    /// Saved input id of a single study's body-average seed.
+    pub(crate) const BODY_AVERAGE_ID: &str = "body_average";
+    /// Saved input id of the single study's volatility-based label position.
+    pub(crate) const LABEL_OFFSET_ID: &str = "label_offset";
+    /// Saved input id of the single study's Background reveal timing.
+    pub(crate) const BACKGROUND_REVEAL_ID: &str = "background_reveal";
+
     /// Detect every pattern with the given trend rule.
     pub fn new(trend: PatternTrend) -> Self {
         Self {
             trend,
+            consecutive: false,
             pattern_type: PatternType::Both,
             only: None,
             patterns: [true; PATTERNS.len()],
             found: Vec::new(),
             spans: Vec::new(),
             background: Color32::TRANSPARENT,
+            first_body: false,
+            atr_marks: false,
+            trailing_tint: false,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
-            colors: [palette::BLUE, palette::RED, palette::GRAY],
+            colors: [palette::LIGHT_BLUE, palette::RED, palette::GRAY],
             visible: true,
         }
     }
@@ -268,9 +324,12 @@ impl CandlestickPatterns {
     /// under its label with the default trend rule.
     pub(crate) fn only(index: usize) -> Self {
         let label = PATTERNS[index].label;
-        let color = [palette::BLUE, palette::RED, palette::GRAY][PATTERNS[index].side.line()];
+        let color = [palette::LIGHT_BLUE, palette::RED, palette::GRAY][PATTERNS[index].side.line()];
         Self {
             only: Some(index),
+            first_body: true,
+            atr_marks: true,
+            trailing_tint: true,
             background: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
             ..Self::new(PatternTrend::Sma50).with_patterns(|pattern| pattern == label)
         }
@@ -384,8 +443,54 @@ impl Indicator for CandlestickPatterns {
             .then(|| self.trend_input())
             .into_iter()
             .collect();
-        // The single study always marks its pattern, whatever its side.
-        if self.only.is_none() {
+        if let Some(k) = self.only {
+            if !AVERAGE_FREE.contains(&PATTERNS[k].label) {
+                inputs.push(
+                    StudyInput::new(
+                        Self::BODY_AVERAGE_ID,
+                        "Body average",
+                        InputValue::Choice(usize::from(!self.first_body)),
+                        InputKind::Choice(vec![
+                            "From the first candle".into(),
+                            "From the first 14 candles".into(),
+                        ]),
+                    )
+                    .with_default(InputValue::Choice(0)),
+                );
+            }
+            inputs.push(
+                StudyInput::new(
+                    Self::LABEL_OFFSET_ID,
+                    "Labels 0.6 ATR(30) beyond the candle",
+                    InputValue::Toggle(self.atr_marks),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(true))
+                .in_style_tab(),
+            );
+            if PATTERNS[k].bars > 1 {
+                inputs.push(
+                    StudyInput::new(
+                        "consecutive_candles",
+                        "Consecutive candles only",
+                        InputValue::Toggle(self.consecutive),
+                        InputKind::Toggle,
+                    )
+                    .with_default(InputValue::Toggle(false)),
+                );
+                inputs.push(
+                    StudyInput::new(
+                        Self::BACKGROUND_REVEAL_ID,
+                        "Tint candles as later bars arrive",
+                        InputValue::Toggle(self.trailing_tint),
+                        InputKind::Toggle,
+                    )
+                    .with_default(InputValue::Toggle(true))
+                    .in_style_tab(),
+                );
+            }
+        } else {
+            // The single study always marks its pattern, whatever its side.
             inputs.push(
                 input_spec!(
                     "pattern_type",
@@ -431,6 +536,10 @@ impl Indicator for CandlestickPatterns {
         match (id, value) {
             ("trend", InputValue::Choice(k)) => self.trend = TRENDS[k],
             ("pattern_type", InputValue::Choice(k)) => self.pattern_type = TYPES[k],
+            (Self::BODY_AVERAGE_ID, InputValue::Choice(k)) => self.first_body = k == 0,
+            (Self::LABEL_OFFSET_ID, InputValue::Toggle(on)) => self.atr_marks = on,
+            (Self::BACKGROUND_REVEAL_ID, InputValue::Toggle(on)) => self.trailing_tint = on,
+            ("consecutive_candles", InputValue::Toggle(on)) => self.consecutive = on,
             (_, InputValue::Toggle(on)) => {
                 let k = id
                     .strip_prefix("patterns [")
@@ -547,6 +656,23 @@ impl Indicator for CandlestickPatterns {
                     return IndicatorValue::None;
                 }
                 state.closes.push_back(bar.close);
+                let previous_close = state.closes.len().checked_sub(2).map(|i| state.closes[i]);
+                let range = bar.high - bar.low;
+                let true_range = previous_close.map_or(range, |close| {
+                    range
+                        .max((bar.high - close).abs())
+                        .max((bar.low - close).abs())
+                });
+                state.atr = match state.atr {
+                    Some(atr) => {
+                        Some(true_range / MARK_ATR as f64 + (1.0 - 1.0 / MARK_ATR as f64) * atr)
+                    }
+                    None => {
+                        state.ranges += 1;
+                        state.range_sum += true_range;
+                        (state.ranges == MARK_ATR).then(|| state.range_sum / MARK_ATR as f64)
+                    }
+                };
                 if state.closes.len() > 200 {
                     state.closes.pop_front();
                 }
@@ -581,22 +707,37 @@ impl Indicator for CandlestickPatterns {
                 if state.bodies.len() > BODY_AVERAGE {
                     state.bodies.pop_front();
                 }
-                let average = match state.average {
-                    Some(previous) => {
-                        previous + (2.0 / (BODY_AVERAGE + 1) as f64) * (body - previous)
-                    }
-                    None if state.bodies.len() == BODY_AVERAGE => {
-                        if state.bodies.iter().all(|v| v.is_finite()) {
-                            state.bodies.iter().sum::<f64>() / BODY_AVERAGE as f64
-                        } else {
-                            f64::NAN
+                let average = if self.first_body {
+                    let next = match state.average {
+                        Some(previous) => {
+                            previous + (2.0 / (BODY_AVERAGE + 1) as f64) * (body - previous)
                         }
+                        None => body,
+                    };
+                    // Finite OHLC can still overflow when the body is subtracted.
+                    if next.is_finite() {
+                        state.average = Some(next);
                     }
-                    None => f64::NAN,
+                    state.average.unwrap_or(f64::NAN)
+                } else {
+                    let average = match state.average {
+                        Some(previous) => {
+                            previous + (2.0 / (BODY_AVERAGE + 1) as f64) * (body - previous)
+                        }
+                        None if state.bodies.len() == BODY_AVERAGE => {
+                            if state.bodies.iter().all(|v| v.is_finite()) {
+                                state.bodies.iter().sum::<f64>() / BODY_AVERAGE as f64
+                            } else {
+                                f64::NAN
+                            }
+                        }
+                        None => f64::NAN,
+                    };
+                    if state.bodies.len() == BODY_AVERAGE {
+                        state.average = Some(average);
+                    }
+                    average
                 };
-                if state.bodies.len() == BODY_AVERAGE {
-                    state.average = Some(average);
-                }
                 state.sources.push_back(at);
                 state.candles.push_back(Candle {
                     open: bar.open,
@@ -618,6 +759,10 @@ impl Indicator for CandlestickPatterns {
                     if self.patterns[bit]
                         && self.pattern_type.marks(pattern.side)
                         && candles.len() >= pattern.bars
+                        // A formation over a skipped source bar is not consecutive.
+                        && (!self.consecutive
+                            || state.sources[state.sources.len() - pattern.bars] + pattern.bars - 1
+                                == at)
                         && (pattern.found)(&candles[candles.len() - pattern.bars..])
                     {
                         bits |= 1 << bit;
@@ -636,11 +781,29 @@ impl Indicator for CandlestickPatterns {
                         .any(|(bit, pattern)| bits >> bit & 1 == 1 && pattern.side == side)
                 };
                 let (bull, bear, neutral) = (found(Bullish), found(Bearish), found(Neutral));
+                let offset = state
+                    .atr
+                    .filter(|_| self.atr_marks)
+                    .map(|atr| MARK_OFFSET * atr);
+                let beyond = |edge: f64, sign: f64| {
+                    offset
+                        .map(|o| edge + sign * o)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(edge)
+                };
                 let marks = [
-                    if bull { bar.low } else { f64::NAN },
-                    if bear { bar.high } else { f64::NAN },
+                    if bull {
+                        beyond(bar.low, -1.0)
+                    } else {
+                        f64::NAN
+                    },
+                    if bear {
+                        beyond(bar.high, 1.0)
+                    } else {
+                        f64::NAN
+                    },
                     if neutral && !bull && !bear {
-                        bar.low
+                        beyond(bar.low, -1.0)
                     } else {
                         f64::NAN
                     },
@@ -651,21 +814,28 @@ impl Indicator for CandlestickPatterns {
                     None => IndicatorValue::Multiple(marks.to_vec()),
                 }
             });
-        if self.only.is_some() {
-            // Bars tinted by a pattern found from `start` on, before or after this run.
+        if let Some(k) = self.only {
+            let reveal = if self.trailing_tint {
+                PATTERNS[k].bars - 1
+            } else {
+                0
+            };
+            // Bars a later bar can reveal, and bars tinted by a pattern found from `start` on.
             let from = self.spans[start..]
                 .iter()
                 .flatten()
                 .copied()
                 .chain(dropped)
                 .min()
-                .map_or(start, |first| first.min(start));
+                .map_or(start, |first| first.min(start))
+                .min(start.saturating_sub(reveal));
             for bar in from..start {
                 self.values.set_value(BACKGROUND, bar, f64::NAN);
             }
+            let shown = data.len().saturating_sub(reveal);
             for end in from..self.spans.len() {
                 if let Some(first) = self.spans[end] {
-                    for bar in (first..=end).filter(|&bar| usable(&data[bar])) {
+                    for bar in (first..=end).filter(|&bar| bar < shown && usable(&data[bar])) {
                         self.values.set_value(BACKGROUND, bar, data[bar].close);
                     }
                 }
@@ -831,136 +1001,547 @@ mod tests {
         study.plot_text(line, data.len() - 1)
     }
 
+    #[rustfmt::skip]
+    const CASES: [Case; 44] = [
+        ("Abandoned Baby - Bearish", 1, "AB",
+            &[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)],
+            &[&[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.5, 100.0, 100.5)],
+              &[(102.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)]]),
+        ("Abandoned Baby - Bullish", 0, "AB",
+            &[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)],
+            &[&[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.0, 102.0)],
+              &[(100.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)]]),
+        ("Dark Cloud Cover - Bearish", 1, "DCC",
+            &[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.0, 101.25)],
+            &[&[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.5, 101.75)]]),
+        ("Doji", 2, "D", &[(100.0, 102.0, 98.0, 100.0625)], &[&[(100.0, 102.0, 98.0, 100.5)]]),
+        ("Doji Star - Bearish", 1, "DS",
+            &[(100.0, 103.25, 99.75, 103.0), (103.5, 104.5, 102.5, 103.5625)],
+            &[&[(100.0, 103.25, 99.75, 103.0), (102.75, 103.75, 101.75, 102.8125)]]),
+        ("Doji Star - Bullish", 0, "DS",
+            &[(103.0, 103.25, 99.75, 100.0), (99.5, 100.5, 98.5, 99.4375)],
+            &[&[(103.0, 103.25, 99.75, 100.0), (100.25, 101.25, 99.25, 100.1875)]]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 99.75)],
+            &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.5, 98.75, 100.25)],
+              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (98.75, 99.75, 98.5, 99.75)],
+              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.75, 100.0, 99.5, 99.875)],
+              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 99.0, 99.5)],
+              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 99.0, 100.0)]]),
+        ("Dragonfly Doji - Bullish", 0, "DD",
+            &[(100.0, 100.0625, 96.0, 100.0625)], &[&[(100.0, 100.5, 96.0, 100.0625)]]),
+        ("Engulfing - Bearish", 1, "BE",
+            &[(100.5, 101.25, 100.25, 101.0), (101.25, 101.5, 99.75, 100.0)],
+            &[&[(100.5, 101.25, 100.25, 101.0), (100.75, 101.0, 99.25, 99.5)]]),
+        ("Engulfing - Bullish", 0, "BE",
+            &[(101.0, 101.25, 100.25, 100.5), (100.25, 101.75, 100.0, 101.5)],
+            &[&[(101.0, 101.25, 100.25, 100.5), (100.75, 102.0, 100.5, 102.0)]]),
+        ("Evening Doji Star - Bearish", 1, "EDS",
+            &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.0625), (104.5, 104.75, 101.0, 101.5)],
+            &[&[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.5), (104.5, 104.75, 101.0, 101.5)]]),
+        ("Evening Star - Bearish", 1, "ES",
+            &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.5), (104.5, 104.75, 101.0, 101.5)],
+            &[&[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.5), (104.5, 104.75, 102.0, 102.25)]]),
+        ("Falling Three Methods - Bearish", 1, "FTM",
+            &[(104.0, 104.5, 99.5, 100.0), (101.0, 101.75, 100.75, 101.5), (101.0, 101.75, 100.75, 101.5),
+              (101.0, 101.75, 100.75, 101.5), (101.5, 101.75, 98.5, 99.0)],
+            &[&[(104.0, 104.5, 99.5, 100.0), (101.0, 101.75, 100.75, 101.5), (101.0, 101.75, 100.75, 101.5),
+              (101.0, 101.75, 100.75, 101.5), (101.5, 101.75, 100.0, 100.25)]]),
+        ("Falling Window - Bearish", 1, "FW",
+            &[(101.0, 101.5, 99.5, 100.0), (99.0, 99.25, 98.0, 98.5)],
+            &[&[(101.0, 101.5, 99.5, 100.0), (99.0, 99.5, 98.0, 98.5)]]),
+        ("Gravestone Doji - Bearish", 1, "GD",
+            &[(100.0, 104.0, 100.0, 100.0625)], &[&[(100.0, 104.0, 99.5, 100.0625)]]),
+        ("Hammer - Bullish", 0, "H", &[(100.0, 100.5, 98.0, 100.5)], &[&[(100.0, 100.75, 98.0, 100.5)]]),
+        ("Hanging Man - Bearish", 1, "HM", &[(100.0, 100.5, 98.0, 100.5)], &[&[(100.0, 100.75, 98.0, 100.5)]]),
+        ("Harami - Bearish", 1, "BH",
+            &[(100.0, 104.5, 99.5, 104.0), (102.5, 103.0, 101.5, 102.0)],
+            &[&[(100.0, 104.5, 99.5, 104.0), (102.5, 104.25, 101.5, 102.0)]]),
+        ("Harami - Bullish", 0, "BH",
+            &[(104.0, 104.5, 99.5, 100.0), (101.5, 103.0, 101.0, 102.0)],
+            &[&[(104.0, 104.5, 99.5, 100.0), (101.5, 103.0, 99.75, 102.0)]]),
+        ("Harami Cross - Bearish", 1, "HC",
+            &[(100.0, 104.5, 99.5, 104.0), (102.0, 103.0, 101.0, 102.0625)],
+            &[&[(100.0, 104.5, 99.5, 104.0), (102.0, 103.0, 101.0, 102.25)]]),
+        ("Harami Cross - Bullish", 0, "HC",
+            &[(104.0, 104.5, 99.5, 100.0), (102.0, 103.0, 101.0, 102.0625)],
+            &[&[(104.0, 104.5, 99.5, 100.0), (102.0, 103.0, 101.0, 102.25)]]),
+        ("Inverted Hammer - Bullish", 0, "IH", &[(100.0, 102.5, 100.0, 100.5)], &[&[(100.0, 102.5, 99.75, 100.5)]]),
+        ("Kicking - Bearish", 1, "K",
+            &[(105.0, 107.0, 105.0, 107.0), (104.0, 104.0, 102.0, 102.0)],
+            &[&[(105.0, 107.0, 105.0, 107.0), (105.0, 105.0, 103.0, 103.0)]]),
+        ("Kicking - Bullish", 0, "K",
+            &[(104.0, 104.0, 102.0, 102.0), (105.0, 107.0, 105.0, 107.0)],
+            &[&[(104.0, 104.0, 102.0, 102.0), (104.0, 106.0, 104.0, 106.0)]]),
+        ("Long Lower Shadow - Bullish", 0, "LLS", &[(100.0, 100.5, 96.0, 100.25)], &[&[(100.0, 101.0, 97.0, 100.25)]]),
+        ("Long Upper Shadow - Bearish", 1, "LUS", &[(100.0, 104.0, 99.5, 99.75)], &[&[(100.0, 103.0, 99.0, 99.75)]]),
+        ("Marubozu Black - Bearish", 1, "MB", &[(102.0, 102.0, 100.0, 100.0)], &[&[(102.0, 102.0, 99.75, 100.0)]]),
+        ("Marubozu White - Bullish", 0, "MW", &[(100.0, 102.0, 100.0, 102.0)], &[&[(100.0, 102.25, 100.0, 102.0)]]),
+        ("Morning Doji Star - Bullish", 0, "MDS",
+            &[(104.0, 104.25, 99.75, 100.0), (98.5, 99.5, 98.0, 98.5625), (99.5, 103.0, 99.25, 102.5)],
+            &[&[(104.0, 104.25, 99.75, 100.0), (99.0, 99.5, 98.0, 98.5), (99.5, 103.0, 99.25, 102.5)]]),
+        ("Morning Star - Bullish", 0, "MS",
+            &[(104.0, 104.25, 99.75, 100.0), (99.0, 99.5, 98.0, 98.5), (99.5, 103.0, 99.25, 102.5)],
+            &[&[(104.0, 104.25, 99.75, 100.0), (99.0, 99.5, 98.0, 98.5), (99.5, 102.0, 99.25, 101.75)]]),
+        ("On Neck - Bearish", 1, "ON",
+            &[(104.0, 104.5, 99.75, 100.0), (99.0, 100.0, 98.75, 99.75)],
+            &[&[(104.0, 104.5, 99.75, 100.0), (99.0, 100.5, 98.75, 100.25)]]),
+        ("Piercing - Bullish", 0, "P",
+            &[(103.0, 103.5, 99.5, 100.0), (99.0, 102.0, 98.5, 101.75)],
+            &[&[(103.0, 103.5, 99.5, 100.0), (99.0, 102.0, 98.5, 101.25)]]),
+        ("Rising Three Methods - Bullish", 0, "RTM",
+            &[(100.0, 104.5, 99.5, 104.0), (103.0, 103.25, 102.25, 102.5), (103.0, 103.25, 102.25, 102.5),
+              (103.0, 103.25, 102.25, 102.5), (102.5, 105.25, 102.25, 105.0)],
+            &[&[(100.0, 104.5, 99.5, 104.0), (103.0, 103.25, 102.25, 102.5), (103.0, 103.25, 102.25, 102.5),
+              (103.0, 103.25, 102.25, 102.5), (102.5, 104.0, 102.25, 103.75)]]),
+        ("Rising Window - Bullish", 0, "RW",
+            &[(100.0, 101.5, 99.5, 101.0), (102.0, 103.0, 101.75, 102.5)],
+            &[&[(100.0, 101.5, 99.5, 101.0), (102.0, 103.0, 101.5, 102.5)]]),
+        ("Shooting Star - Bearish", 1, "SS", &[(100.0, 102.5, 100.0, 100.5)], &[&[(100.0, 102.5, 99.75, 100.5)]]),
+        ("Spinning Top Black", 2, "STB", &[(100.5, 102.0, 98.0, 100.0)], &[&[(100.5, 101.75, 98.0, 100.0)]]),
+        ("Spinning Top White", 2, "STW", &[(100.0, 102.0, 98.0, 100.5)], &[&[(100.0, 101.75, 98.0, 100.5)]]),
+        ("Three Black Crows - Bearish", 1, "3BC",
+            &[(104.0, 104.5, 102.0, 102.0), (103.0, 103.5, 101.0, 101.0), (102.0, 102.5, 100.0, 100.0)],
+            &[&[(104.0, 104.5, 102.0, 102.0), (103.0, 103.5, 101.0, 101.0), (102.0, 102.5, 99.5, 100.0)]]),
+        ("Three White Soldiers - Bullish", 0, "3WS",
+            &[(100.0, 102.0, 99.5, 102.0), (101.0, 103.0, 100.5, 103.0), (102.0, 104.0, 101.5, 104.0)],
+            &[&[(100.0, 102.0, 99.5, 102.0), (101.0, 103.0, 100.5, 103.0), (102.0, 104.5, 101.5, 104.0)]]),
+        ("Tri-Star - Bearish", 1, "3S",
+            &[(100.0, 101.0, 99.0, 100.0), (102.0, 103.0, 101.0, 102.0), (100.0, 101.0, 99.0, 100.0)],
+            &[&[(100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0)]]),
+        ("Tri-Star - Bullish", 0, "3S",
+            &[(100.0, 101.0, 99.0, 100.0), (98.0, 99.0, 97.0, 98.0), (100.0, 101.0, 99.0, 100.0)],
+            &[&[(100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0)]]),
+        ("Tweezer Bottom - Bullish", 0, "TB",
+            &[(103.0, 103.25, 99.5, 100.0), (100.0, 101.5, 99.5, 101.0)],
+            &[&[(103.0, 103.25, 99.5, 100.0), (100.0, 101.5, 99.25, 101.0)]]),
+        ("Tweezer Top - Bearish", 1, "TT",
+            &[(100.0, 103.5, 99.75, 103.0), (103.0, 103.5, 101.5, 102.0)],
+            &[&[(100.0, 103.5, 99.75, 103.0), (103.0, 103.75, 101.5, 102.0)]]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 104.0, 104.25)],
+            &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 103.5, 103.75)],
+              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)],
+              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (105.5, 105.75, 104.0, 104.25)],
+              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5)],
+              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 104.0)]]),
+    ];
+
+    /// Uneven opening bodies distinguish a first-body EMA from a 14-body mean seed.
+    #[test]
+    fn single_pattern_body_averages_start_at_the_first_candle() {
+        use crate::studies::IndicatorFactory;
+        let white = (100.0, 100.75, 99.75, 100.5);
+        let black = (100.5, 100.75, 99.75, 100.0);
+        #[rustfmt::skip]
+        let early: &[(&str, &[Ohlc])] = &[
+            ("Hammer - Bullish", &[(100.,102.,100.,102.), (100.,100.5,98.,100.5)]),
+            ("Hanging Man - Bearish", &[(100.,102.,100.,102.), (100.,100.5,98.,100.5)]),
+            ("Inverted Hammer - Bullish", &[(100.,102.,100.,102.), (100.,102.5,100.,100.5)]),
+            ("Harami - Bearish", &[white, (100.,104.5,99.5,104.), (102.5,103.,101.5,102.)]),
+            ("Harami - Bullish", &[black, (104.,104.5,99.5,100.), (101.5,103.,101.,102.)]),
+            ("Harami Cross - Bearish", &[white, (100.,104.5,99.5,104.), (102.,103.,101.,102.0625)]),
+            ("Harami Cross - Bullish", &[black, (104.,104.5,99.5,100.), (102.,103.,101.,102.0625)]),
+            ("Kicking - Bearish", &[(99.,100.25,98.75,100.), (105.,108.,105.,108.), (104.,104.,101.,101.)]),
+            ("Abandoned Baby - Bearish", &[white, (100.,103.,99.5,102.5), (104.,105.,103.5,104.0625), (103.,103.25,100.,100.5)]),
+            ("Abandoned Baby - Bullish", &[black, (102.5,103.,99.5,100.), (98.5,99.,97.5,98.5625), (99.5,102.5,99.25,102.)]),
+        ];
+        #[rustfmt::skip]
+        let later: &[(&str, &[Ohlc])] = &[
+            ("Marubozu White - Bullish", &[(100.,101.1,100.,101.1)]),
+            ("Marubozu Black - Bearish", &[(101.1,101.1,100.,100.)]),
+            ("Kicking - Bullish", &[(102.1,102.1,101.,101.), (103.,104.1,103.,104.1)]),
+            ("Morning Star - Bullish", &[(102.1,102.2,100.9,101.), (100.5,100.6,100.2,100.4), (100.6,101.7,100.55,101.65)]),
+            ("Morning Doji Star - Bullish", &[(102.1,102.2,100.9,101.), (100.4,100.6,100.2,100.41), (100.6,101.7,100.55,101.65)]),
+            ("On Neck - Bearish", &[(102.1,102.2,100.9,101.), (100.5,100.95,100.4,100.9)]),
+            ("Piercing - Bullish", &[(102.1,102.2,100.9,101.), (100.8,101.9,100.7,101.8)]),
+            ("Rising Three Methods - Bullish", &[(100.,101.2,99.9,101.1), (101.,101.05,100.6,100.7), (101.,101.05,100.6,100.7), (101.,101.05,100.6,100.7), (100.7,101.9,100.65,101.85)]),
+        ];
+        let factory = IndicatorFactory::new();
+        for (rows, expected) in [(early, true), (later, false)] {
+            for &(name, formation) in rows {
+                let mut tuples = if expected {
+                    Vec::new()
+                } else {
+                    let mut history = vec![(90., 100.25, 89.75, 100.)];
+                    history.extend(std::iter::repeat_n((100., 101.25, 99.75, 101.), 29));
+                    history
+                };
+                tuples.extend_from_slice(formation);
+                let data: Vec<_> = tuples
+                    .iter()
+                    .map(|&(o, h, l, c)| Bar::new(Utc::now(), o, h, l, c, 1.))
+                    .collect();
+                for mean_seed in [false, true] {
+                    let mut study = factory.create(name).unwrap();
+                    if study.inputs().iter().any(|i| i.id == "trend") {
+                        study.set_input("trend", InputValue::Choice(2)).unwrap();
+                    }
+                    if mean_seed {
+                        study
+                            .set_input("body_average", InputValue::Choice(1))
+                            .unwrap();
+                    }
+                    study.calculate(&data);
+                    let marked: Vec<_> = (0..data.len())
+                        .filter(|&i| study.alert_condition(0, i) == Some(true))
+                        .collect();
+                    let hit = expected != mean_seed;
+                    assert_eq!(
+                        marked,
+                        if hit { vec![data.len() - 1] } else { vec![] },
+                        "{name}, mean_seed={mean_seed}"
+                    );
+                    for i in 0..data.len() {
+                        assert_eq!(
+                            study.values().value(0, i).is_some(),
+                            marked.contains(&i),
+                            "{name}"
+                        );
+                        assert_eq!(
+                            study.plot_text(0, i).is_some(),
+                            marked.contains(&i),
+                            "{name}"
+                        );
+                    }
+                    if hit {
+                        let pattern = PATTERNS.iter().find(|p| p.label == name).unwrap();
+                        assert_eq!(
+                            study.plot_text(0, data.len() - 1).as_deref(),
+                            Some(pattern.abbr)
+                        );
+                        assert!(
+                            study.values().value(1, data.len() - pattern.bars).is_some(),
+                            "{name}"
+                        );
+                    } else {
+                        assert!(
+                            (0..data.len()).all(|i| study.values().value(1, i).is_none()),
+                            "{name}"
+                        );
+                    }
+                }
+                if name.starts_with("Abandoned Baby") {
+                    for trend in [0, 1] {
+                        let mut study = factory.create(name).unwrap();
+                        study.set_input("trend", InputValue::Choice(trend)).unwrap();
+                        study.calculate(&data);
+                        assert!(
+                            (0..data.len()).all(|i| study.alert_condition(0, i) == Some(false)),
+                            "{name}: SMA readiness"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Price anchors include the current true range, seeded from 30 usable candles.
+    #[test]
+    fn single_pattern_marks_sit_beyond_the_candle_by_atr() {
+        use crate::studies::IndicatorFactory;
+        let factory = IndicatorFactory::new();
+        #[rustfmt::skip]
+        let anchors = [
+            ("Doji", 97.05),
+            ("Falling Window - Bearish",100.16966666666667),
+            ("Gravestone Doji - Bearish",104.95),
+            ("Hammer - Bullish",97.07),
+            ("Hanging Man - Bearish",101.43),
+            ("Harami - Bearish",103.98766666666667),
+            ("Harami - Bullish",100.00233333333333),
+            ("Harami Cross - Bearish",103.99766666666666),
+            ("Harami Cross - Bullish",100.00233333333333),
+            ("Inverted Hammer - Bullish",99.08),
+            ("Kicking - Bearish",105.057),
+            ("Kicking - Bullish",104.001),
+            ("Long Lower Shadow - Bullish",95.03),
+            ("Long Upper Shadow - Bearish",104.96),
+            ("Marubozu Black - Bearish",102.91),
+            ("Marubozu White - Bullish",99.09),
+            ("Morning Doji Star - Bullish",98.22551666666666),
+            ("Morning Star - Bullish",98.22426666666667),
+            ("On Neck - Bearish",100.95783333333333),
+            ("Piercing - Bullish",97.51166666666667),
+            ("Rising Three Methods - Bullish",101.27337158024691),
+            ("Abandoned Baby - Bearish",104.25796111111111),
+            ("Abandoned Baby - Bullish",98.244_538_888_888_9),
+        ];
+        for (name, anchor) in anchors {
+            let formation = CASES.iter().find(|r| r.0 == name).unwrap().3;
+            let mut data = walk((0..40).map(|i| 100. + f64::from(i % 2)));
+            data.extend(
+                formation
+                    .iter()
+                    .map(|&(o, h, l, c)| Bar::new(Utc::now(), o, h, l, c, 1.)),
+            );
+            let mut study = factory.create(name).unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            study.calculate(&data);
+            let actual = study.values().value(0, data.len() - 1).unwrap();
+            assert!(
+                (actual - anchor).abs() < 1e-9,
+                "{name}: {actual} != {anchor}"
+            );
+            #[cfg(feature = "widget")]
+            if name.starts_with("Abandoned Baby") {
+                use crate::chart::indicators::hit_test_indicator;
+                use crate::chart::rendering::{
+                    ChartMapping, IndicatorRenderer, PlotLayer, RenderContext,
+                };
+                use crate::scales::{PriceMap, PriceRange, PriceTransform};
+                use egui::{Context, Pos2, RawInput, Rect, Shape};
+                let last = data.len() - 1;
+                let bullish = name.ends_with("Bullish");
+                let (edge, other) = if bullish {
+                    (data[last].low, data[last].high)
+                } else {
+                    (data[last].high, data[last].low)
+                };
+                for inverted in [false, true] {
+                    for (low, high) in [(90., 110.), (95., 105.)] {
+                        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400., 300.));
+                        let price = PriceMap::new(
+                            PriceTransform::default(),
+                            PriceRange::new(low, high),
+                            0.,
+                            300.,
+                            inverted,
+                        );
+                        let coords = ChartMapping::new(rect, 15., 20, 46, 0., price);
+                        let output = Context::default().run_ui(RawInput::default(), |ui| {
+                            IndicatorRenderer::render_study(
+                                &RenderContext::new(ui.painter(), rect),
+                                study.as_ref(),
+                                &data,
+                                0,
+                                &price,
+                                &coords,
+                            );
+                        });
+                        let triangle = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                Shape::Path(path)
+                                    if path.points.len() == 3
+                                        && path.fill == study.plot_style(0).color =>
+                                {
+                                    Some(&path.points)
+                                }
+                                _ => None,
+                            })
+                            .expect("pattern triangle");
+                        let direction = (price.price_to_y(edge) - price.price_to_y(other)).signum();
+                        let distance = |y| (y - price.price_to_y(anchor)) * direction;
+                        let near = triangle
+                            .iter()
+                            .map(|p| distance(p.y))
+                            .min_by(f32::total_cmp)
+                            .unwrap();
+                        assert!(
+                            (near - 2.).abs() < 0.01,
+                            "{name} inverted={inverted}: tip {near}"
+                        );
+                        let centre = Pos2::new(
+                            triangle.iter().map(|p| p.x).sum::<f32>() / 3.,
+                            triangle.iter().map(|p| p.y).sum::<f32>() / 3.,
+                        );
+                        assert!((centre.x - coords.idx_to_x(last)).abs() < 0.01);
+                        let hit = hit_test_indicator(
+                            centre,
+                            study.as_ref(),
+                            7,
+                            20..data.len(),
+                            &coords,
+                            |p| price.price_to_y(p),
+                            PlotLayer::Foreground,
+                        )
+                        .unwrap();
+                        assert_eq!((hit.indicator_idx, hit.bar_idx), (7, last));
+                        let text = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                Shape::Text(text) if text.galley.text() == "AB" => Some(text),
+                                _ => None,
+                            })
+                            .expect("pattern label");
+                        let far = triangle
+                            .iter()
+                            .map(|p| distance(p.y))
+                            .max_by(f32::total_cmp)
+                            .unwrap();
+                        let near_text =
+                            distance(text.pos.y).min(distance(text.pos.y + text.galley.size().y));
+                        assert!(
+                            near_text > far,
+                            "{name} inverted={inverted}: label past triangle"
+                        );
+                        output.drop_without_applying_deltas();
+                    }
+                }
+            }
+        }
+        for (bars, whitespace, offset, expected) in [
+            (40, false, true, 97.07),
+            (40, true, true, 97.07),
+            (14, false, true, 98.),
+            (40, false, false, 98.),
+        ] {
+            let mut data = walk((0..bars).map(|i| 100. + f64::from(i % 2)));
+            if whitespace {
+                data.insert(20, Bar::whitespace(Utc::now()));
+            }
+            data.push(Bar::new(Utc::now(), 100., 100.5, 98., 100.5, 1.));
+            let mut study = factory.create("Hammer - Bullish").unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            study
+                .set_input("label_offset", InputValue::Toggle(offset))
+                .unwrap();
+            study.calculate(&data);
+            assert!((study.values().value(0, data.len() - 1).unwrap() - expected).abs() < 1e-9);
+        }
+    }
+
+    /// Completing a formation reveals its first column; following bars reveal its rest.
+    #[test]
+    fn single_pattern_backgrounds_follow_the_bars_after_a_formation() {
+        use crate::studies::{IndicatorFactory, StudyTemplate};
+        let names = [
+            "Falling Window - Bearish",
+            "Harami - Bearish",
+            "Harami - Bullish",
+            "Harami Cross - Bearish",
+            "Harami Cross - Bullish",
+            "Kicking - Bearish",
+            "Kicking - Bullish",
+            "Morning Star - Bullish",
+            "Morning Doji Star - Bullish",
+            "Abandoned Baby - Bearish",
+            "Abandoned Baby - Bullish",
+            "On Neck - Bearish",
+            "Piercing - Bullish",
+            "Rising Three Methods - Bullish",
+        ];
+        let factory = IndicatorFactory::new();
+        let tinted = |study: &dyn Indicator, data: &[Bar]| {
+            (0..data.len())
+                .filter(|&i| study.values().value(1, i).is_some())
+                .collect::<Vec<_>>()
+        };
+        let same = |a: &dyn Indicator, b: &dyn Indicator, data: &[Bar]| {
+            for line in 0..2 {
+                for bar in 0..data.len() {
+                    assert_eq!(
+                        a.values().value(line, bar).map(f64::to_bits),
+                        b.values().value(line, bar).map(f64::to_bits),
+                        "{} line {line} bar {bar}",
+                        a.name()
+                    );
+                }
+            }
+        };
+        for name in names {
+            let row = CASES.iter().find(|r| r.0 == name).unwrap();
+            let formation = row.3;
+            let mut data = walk((0..40).map(|i| 100. + f64::from(i % 2)));
+            data.extend(
+                formation
+                    .iter()
+                    .map(|&(o, h, l, c)| Bar::new(Utc::now(), o, h, l, c, 1.)),
+            );
+            let completion = data.clone();
+            let mut study = factory.create(name).unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            study.calculate(&data);
+            for following in 0..formation.len() {
+                if following > 0 {
+                    let len = data.len();
+                    let close = data.last().unwrap().close;
+                    data.push(Bar::new(Utc::now(), close, close, close, close, 1.));
+                    study.update(&data, len);
+                }
+                assert_eq!(
+                    tinted(study.as_ref(), &data),
+                    (40..=40 + following).collect::<Vec<_>>(),
+                    "{name}: {following}"
+                );
+                assert_eq!(study.alert_condition(0, completion.len() - 1), Some(true));
+                let mut fresh = factory.create(name).unwrap();
+                fresh.set_input("trend", InputValue::Choice(2)).unwrap();
+                fresh.calculate(&data);
+                same(study.as_ref(), fresh.as_ref(), &data);
+                if following == 1 {
+                    let mut restored = StudyTemplate::from_study(study.as_ref()).create().unwrap();
+                    restored.calculate(&data);
+                    same(study.as_ref(), restored.as_ref(), &data);
+                }
+            }
+            study
+                .set_input("background_reveal", InputValue::Toggle(false))
+                .unwrap();
+            study.calculate(&completion);
+            assert_eq!(
+                tinted(study.as_ref(), &completion),
+                (40..completion.len()).collect::<Vec<_>>(),
+                "{name}: immediate"
+            );
+            if name == "Falling Window - Bearish" {
+                let mut gapped = completion.clone();
+                gapped.insert(41, Bar::whitespace(Utc::now()));
+                study
+                    .set_input("background_reveal", InputValue::Toggle(true))
+                    .unwrap();
+                study.calculate(&gapped);
+                assert_eq!(tinted(study.as_ref(), &gapped), [40]);
+                let len = gapped.len();
+                gapped.push(Bar::whitespace(Utc::now()));
+                study.update(&gapped, len);
+                assert_eq!(tinted(study.as_ref(), &gapped), [40, 42]);
+                assert_eq!(study.alert_condition(0, 42), Some(true));
+            }
+            if [
+                "Falling Window - Bearish",
+                "Morning Star - Bullish",
+                "Rising Three Methods - Bullish",
+            ]
+            .contains(&name)
+            {
+                study
+                    .set_input("background_reveal", InputValue::Toggle(true))
+                    .unwrap();
+                study.calculate(&data);
+                study.update(&completion, completion.len());
+                assert_eq!(
+                    tinted(study.as_ref(), &completion),
+                    [40],
+                    "{name}: truncation"
+                );
+                let mut corrected = completion.clone();
+                let last = corrected.len() - 1;
+                let (o, h, l, c) = row.4[0][formation.len() - 1];
+                corrected[last] = Bar::new(Utc::now(), o, h, l, c, 1.);
+                study.update(&corrected, last);
+                assert!(
+                    tinted(study.as_ref(), &corrected).is_empty(),
+                    "{name}: live withdrawal"
+                );
+                data[10].close += 0.25;
+                study.update(&data, 10);
+                let mut fresh = factory.create(name).unwrap();
+                fresh.set_input("trend", InputValue::Choice(2)).unwrap();
+                fresh.calculate(&data);
+                same(study.as_ref(), fresh.as_ref(), &data);
+            }
+        }
+    }
+
     /// Each pattern's own study, after bars of body 1 that set the body average and without
     /// a trend filter, marks its abbreviation on its own line and rejects each near miss.
     #[test]
     fn patterns_match_their_definitions() {
         let flat = walk((0..14).map(|i| 100.0 + f64::from(i % 2)));
-        #[rustfmt::skip]
-        let cases: [Case; 44] = [
-            ("Abandoned Baby - Bearish", 1, "AB",
-                &[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)],
-                &[&[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.5, 100.0, 100.5)],
-                  &[(102.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)]]),
-            ("Abandoned Baby - Bullish", 0, "AB",
-                &[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)],
-                &[&[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.0, 102.0)],
-                  &[(100.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)]]),
-            ("Dark Cloud Cover - Bearish", 1, "DCC",
-                &[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.0, 101.25)],
-                &[&[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.5, 101.75)]]),
-            ("Doji", 2, "D", &[(100.0, 102.0, 98.0, 100.0625)], &[&[(100.0, 102.0, 98.0, 100.5)]]),
-            ("Doji Star - Bearish", 1, "DS",
-                &[(100.0, 103.25, 99.75, 103.0), (103.5, 104.5, 102.5, 103.5625)],
-                &[&[(100.0, 103.25, 99.75, 103.0), (102.75, 103.75, 101.75, 102.8125)]]),
-            ("Doji Star - Bullish", 0, "DS",
-                &[(103.0, 103.25, 99.75, 100.0), (99.5, 100.5, 98.5, 99.4375)],
-                &[&[(103.0, 103.25, 99.75, 100.0), (100.25, 101.25, 99.25, 100.1875)]]),
-            ("Downside Tasuki Gap - Bearish", 1, "DTG",
-                &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 99.75)],
-                &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.5, 98.75, 100.25)],
-                  &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (98.75, 99.75, 98.5, 99.75)],
-                  &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.75, 100.0, 99.5, 99.875)],
-                  &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 99.0, 99.5)],
-                  &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 99.0, 100.0)]]),
-            ("Dragonfly Doji - Bullish", 0, "DD",
-                &[(100.0, 100.0625, 96.0, 100.0625)], &[&[(100.0, 100.5, 96.0, 100.0625)]]),
-            ("Engulfing - Bearish", 1, "BE",
-                &[(100.5, 101.25, 100.25, 101.0), (101.25, 101.5, 99.75, 100.0)],
-                &[&[(100.5, 101.25, 100.25, 101.0), (100.75, 101.0, 99.25, 99.5)]]),
-            ("Engulfing - Bullish", 0, "BE",
-                &[(101.0, 101.25, 100.25, 100.5), (100.25, 101.75, 100.0, 101.5)],
-                &[&[(101.0, 101.25, 100.25, 100.5), (100.75, 102.0, 100.5, 102.0)]]),
-            ("Evening Doji Star - Bearish", 1, "EDS",
-                &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.0625), (104.5, 104.75, 101.0, 101.5)],
-                &[&[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.5), (104.5, 104.75, 101.0, 101.5)]]),
-            ("Evening Star - Bearish", 1, "ES",
-                &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.5), (104.5, 104.75, 101.0, 101.5)],
-                &[&[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.5), (104.5, 104.75, 102.0, 102.25)]]),
-            ("Falling Three Methods - Bearish", 1, "FTM",
-                &[(104.0, 104.5, 99.5, 100.0), (101.0, 101.75, 100.75, 101.5), (101.0, 101.75, 100.75, 101.5),
-                  (101.0, 101.75, 100.75, 101.5), (101.5, 101.75, 98.5, 99.0)],
-                &[&[(104.0, 104.5, 99.5, 100.0), (101.0, 101.75, 100.75, 101.5), (101.0, 101.75, 100.75, 101.5),
-                  (101.0, 101.75, 100.75, 101.5), (101.5, 101.75, 100.0, 100.25)]]),
-            ("Falling Window - Bearish", 1, "FW",
-                &[(101.0, 101.5, 99.5, 100.0), (99.0, 99.25, 98.0, 98.5)],
-                &[&[(101.0, 101.5, 99.5, 100.0), (99.0, 99.5, 98.0, 98.5)]]),
-            ("Gravestone Doji - Bearish", 1, "GD",
-                &[(100.0, 104.0, 100.0, 100.0625)], &[&[(100.0, 104.0, 99.5, 100.0625)]]),
-            ("Hammer - Bullish", 0, "H", &[(100.0, 100.5, 98.0, 100.5)], &[&[(100.0, 100.75, 98.0, 100.5)]]),
-            ("Hanging Man - Bearish", 1, "HM", &[(100.0, 100.5, 98.0, 100.5)], &[&[(100.0, 100.75, 98.0, 100.5)]]),
-            ("Harami - Bearish", 1, "BH",
-                &[(100.0, 104.5, 99.5, 104.0), (102.5, 103.0, 101.5, 102.0)],
-                &[&[(100.0, 104.5, 99.5, 104.0), (102.5, 104.25, 101.5, 102.0)]]),
-            ("Harami - Bullish", 0, "BH",
-                &[(104.0, 104.5, 99.5, 100.0), (101.5, 103.0, 101.0, 102.0)],
-                &[&[(104.0, 104.5, 99.5, 100.0), (101.5, 103.0, 99.75, 102.0)]]),
-            ("Harami Cross - Bearish", 1, "HC",
-                &[(100.0, 104.5, 99.5, 104.0), (102.0, 103.0, 101.0, 102.0625)],
-                &[&[(100.0, 104.5, 99.5, 104.0), (102.0, 103.0, 101.0, 102.25)]]),
-            ("Harami Cross - Bullish", 0, "HC",
-                &[(104.0, 104.5, 99.5, 100.0), (102.0, 103.0, 101.0, 102.0625)],
-                &[&[(104.0, 104.5, 99.5, 100.0), (102.0, 103.0, 101.0, 102.25)]]),
-            ("Inverted Hammer - Bullish", 0, "IH", &[(100.0, 102.5, 100.0, 100.5)], &[&[(100.0, 102.5, 99.75, 100.5)]]),
-            ("Kicking - Bearish", 1, "K",
-                &[(105.0, 107.0, 105.0, 107.0), (104.0, 104.0, 102.0, 102.0)],
-                &[&[(105.0, 107.0, 105.0, 107.0), (105.0, 105.0, 103.0, 103.0)]]),
-            ("Kicking - Bullish", 0, "K",
-                &[(104.0, 104.0, 102.0, 102.0), (105.0, 107.0, 105.0, 107.0)],
-                &[&[(104.0, 104.0, 102.0, 102.0), (104.0, 106.0, 104.0, 106.0)]]),
-            ("Long Lower Shadow - Bullish", 0, "LLS", &[(100.0, 100.5, 96.0, 100.25)], &[&[(100.0, 101.0, 97.0, 100.25)]]),
-            ("Long Upper Shadow - Bearish", 1, "LUS", &[(100.0, 104.0, 99.5, 99.75)], &[&[(100.0, 103.0, 99.0, 99.75)]]),
-            ("Marubozu Black - Bearish", 1, "MB", &[(102.0, 102.0, 100.0, 100.0)], &[&[(102.0, 102.0, 99.75, 100.0)]]),
-            ("Marubozu White - Bullish", 0, "MW", &[(100.0, 102.0, 100.0, 102.0)], &[&[(100.0, 102.25, 100.0, 102.0)]]),
-            ("Morning Doji Star - Bullish", 0, "MDS",
-                &[(104.0, 104.25, 99.75, 100.0), (98.5, 99.5, 98.0, 98.5625), (99.5, 103.0, 99.25, 102.5)],
-                &[&[(104.0, 104.25, 99.75, 100.0), (99.0, 99.5, 98.0, 98.5), (99.5, 103.0, 99.25, 102.5)]]),
-            ("Morning Star - Bullish", 0, "MS",
-                &[(104.0, 104.25, 99.75, 100.0), (99.0, 99.5, 98.0, 98.5), (99.5, 103.0, 99.25, 102.5)],
-                &[&[(104.0, 104.25, 99.75, 100.0), (99.0, 99.5, 98.0, 98.5), (99.5, 102.0, 99.25, 101.75)]]),
-            ("On Neck - Bearish", 1, "ON",
-                &[(104.0, 104.5, 99.75, 100.0), (99.0, 100.0, 98.75, 99.75)],
-                &[&[(104.0, 104.5, 99.75, 100.0), (99.0, 100.5, 98.75, 100.25)]]),
-            ("Piercing - Bullish", 0, "P",
-                &[(103.0, 103.5, 99.5, 100.0), (99.0, 102.0, 98.5, 101.75)],
-                &[&[(103.0, 103.5, 99.5, 100.0), (99.0, 102.0, 98.5, 101.25)]]),
-            ("Rising Three Methods - Bullish", 0, "RTM",
-                &[(100.0, 104.5, 99.5, 104.0), (103.0, 103.25, 102.25, 102.5), (103.0, 103.25, 102.25, 102.5),
-                  (103.0, 103.25, 102.25, 102.5), (102.5, 105.25, 102.25, 105.0)],
-                &[&[(100.0, 104.5, 99.5, 104.0), (103.0, 103.25, 102.25, 102.5), (103.0, 103.25, 102.25, 102.5),
-                  (103.0, 103.25, 102.25, 102.5), (102.5, 104.0, 102.25, 103.75)]]),
-            ("Rising Window - Bullish", 0, "RW",
-                &[(100.0, 101.5, 99.5, 101.0), (102.0, 103.0, 101.75, 102.5)],
-                &[&[(100.0, 101.5, 99.5, 101.0), (102.0, 103.0, 101.5, 102.5)]]),
-            ("Shooting Star - Bearish", 1, "SS", &[(100.0, 102.5, 100.0, 100.5)], &[&[(100.0, 102.5, 99.75, 100.5)]]),
-            ("Spinning Top Black", 2, "STB", &[(100.5, 102.0, 98.0, 100.0)], &[&[(100.5, 101.75, 98.0, 100.0)]]),
-            ("Spinning Top White", 2, "STW", &[(100.0, 102.0, 98.0, 100.5)], &[&[(100.0, 101.75, 98.0, 100.5)]]),
-            ("Three Black Crows - Bearish", 1, "3BC",
-                &[(104.0, 104.5, 102.0, 102.0), (103.0, 103.5, 101.0, 101.0), (102.0, 102.5, 100.0, 100.0)],
-                &[&[(104.0, 104.5, 102.0, 102.0), (103.0, 103.5, 101.0, 101.0), (102.0, 102.5, 99.5, 100.0)]]),
-            ("Three White Soldiers - Bullish", 0, "3WS",
-                &[(100.0, 102.0, 99.5, 102.0), (101.0, 103.0, 100.5, 103.0), (102.0, 104.0, 101.5, 104.0)],
-                &[&[(100.0, 102.0, 99.5, 102.0), (101.0, 103.0, 100.5, 103.0), (102.0, 104.5, 101.5, 104.0)]]),
-            ("Tri-Star - Bearish", 1, "3S",
-                &[(100.0, 101.0, 99.0, 100.0), (102.0, 103.0, 101.0, 102.0), (100.0, 101.0, 99.0, 100.0)],
-                &[&[(100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0)]]),
-            ("Tri-Star - Bullish", 0, "3S",
-                &[(100.0, 101.0, 99.0, 100.0), (98.0, 99.0, 97.0, 98.0), (100.0, 101.0, 99.0, 100.0)],
-                &[&[(100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0), (100.0, 101.0, 99.0, 100.0)]]),
-            ("Tweezer Bottom - Bullish", 0, "TB",
-                &[(103.0, 103.25, 99.5, 100.0), (100.0, 101.5, 99.5, 101.0)],
-                &[&[(103.0, 103.25, 99.5, 100.0), (100.0, 101.5, 99.25, 101.0)]]),
-            ("Tweezer Top - Bearish", 1, "TT",
-                &[(100.0, 103.5, 99.75, 103.0), (103.0, 103.5, 101.5, 102.0)],
-                &[&[(100.0, 103.5, 99.75, 103.0), (103.0, 103.75, 101.5, 102.0)]]),
-            ("Upside Tasuki Gap - Bullish", 0, "UTG",
-                &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 104.0, 104.25)],
-                &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 103.5, 103.75)],
-                  &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)],
-                  &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (105.5, 105.75, 104.0, 104.25)],
-                  &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5)],
-                  &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 104.0)]]),
-        ];
         let none = PatternTrend::NoDetection;
         // Bars near 100 are in a downtrend after closes falling to 90 and in an uptrend after
         // closes rising to 99. A reversal needs the trend it ends, a continuation the trend
@@ -968,7 +1549,7 @@ mod tests {
         // marked after either history.
         let falling = walk((90..150).rev().map(f64::from));
         let rising = walk((40..100).map(f64::from));
-        for (label, line, abbr, hit, miss) in cases {
+        for (label, line, abbr, hit, miss) in CASES {
             let index = PATTERNS
                 .iter()
                 .position(|pattern| pattern.label == label)
@@ -1010,7 +1591,7 @@ mod tests {
                             .filter(|&bar| study.values().value(1, bar).is_some())
                             .collect();
                         let expected_bars: Vec<_> = if expected {
-                            (flat.len()..data.len()).collect()
+                            vec![flat.len()]
                         } else {
                             Vec::new()
                         };
@@ -1157,10 +1738,215 @@ mod tests {
         assert_eq!(study.plot_text(2, last), None);
     }
 
-    /// A pattern study starts on SMA50, offers only the trend rule, and restores a changed
-    /// rule. Older combined studies keep their trend, side and individual toggles. Kicking -
+    /// With Consecutive candles only on, a bar without finite prices inside a formation prevents
+    /// its mark, label, alert and Background, while adjacent candles still form it; off, as for
+    /// new studies and saves made before the choice, the bar is skipped. Each row holds over a
+    /// full calculation, an appended bar, live and historical corrections, a saved template and a
+    /// chart.
+    #[test]
+    fn formations_can_require_consecutive_candles() {
+        use crate::studies::{IndicatorFactory, InputValue, StudyTemplate};
+
+        // The last bar's alert, mark and label, and the bars that Background tints.
+        type Outcome = (Option<bool>, bool, Option<String>, Vec<usize>);
+        let outcome = |study: &dyn Indicator, len: usize| -> Outcome {
+            let last = len - 1;
+            (
+                study.alert_condition(0, last),
+                study.values().value(0, last).is_some(),
+                study.plot_text(0, last),
+                (0..len)
+                    .filter(|&bar| study.values().value(BACKGROUND, bar).is_some())
+                    .collect(),
+            )
+        };
+        let study = |label: &str, on: bool| {
+            let mut study = IndicatorFactory::new().create(label).unwrap();
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+            study
+                .set_input("background_reveal", InputValue::Toggle(false))
+                .unwrap();
+            if on {
+                study
+                    .set_input("consecutive_candles", InputValue::Toggle(true))
+                    .unwrap();
+            }
+            study
+        };
+        let consecutive = |study: &dyn Indicator| {
+            study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "consecutive_candles")
+                .map(|input| input.value)
+        };
+        let candle = |&(o, h, l, c): &Ohlc| Bar::new(Utc::now(), o, h, l, c, 1.0);
+        // A doji that neither completes nor continues any of the formations below.
+        let doji = candle(&(100.0, 101.0, 99.0, 100.0));
+        let nan_open = Bar {
+            open: f64::NAN,
+            ..doji.clone()
+        };
+        let blank = Bar::whitespace(Utc::now());
+        let flat = walk((0..40).map(|i| 100.0 + f64::from(i % 2)));
+        #[rustfmt::skip]
+        let rows: [(&str, &str, &[Ohlc]); 8] = [
+            ("Abandoned Baby - Bearish", "AB",
+                &[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)]),
+            ("Abandoned Baby - Bullish", "AB",
+                &[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)]),
+            ("Dark Cloud Cover - Bearish", "DCC", &[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.0, 101.25)]),
+            ("Doji Star - Bearish", "DS", &[(100.0, 103.25, 99.75, 103.0), (103.5, 104.5, 102.5, 103.5625)]),
+            ("Doji Star - Bullish", "DS", &[(103.0, 103.25, 99.75, 100.0), (99.5, 100.5, 98.5, 99.4375)]),
+            ("Engulfing - Bearish", "BE", &[(100.5, 101.25, 100.25, 101.0), (101.25, 101.5, 99.75, 100.0)]),
+            ("Engulfing - Bullish", "BE", &[(101.0, 101.25, 100.25, 100.5), (100.25, 101.75, 100.0, 101.5)]),
+            ("Evening Doji Star - Bearish", "EDS",
+                &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.0625), (104.5, 104.75, 101.0, 101.5)]),
+        ];
+        for (label, abbr, formation) in rows {
+            let n = formation.len();
+            let found = |tinted: Vec<usize>| -> Outcome {
+                (Some(true), true, Some(abbr.to_owned()), tinted)
+            };
+            let missing: Outcome = (Some(false), false, None, Vec::new());
+            // Found on the last candle across the gap at 40 + n - 1, which stays untinted.
+            let skip = found((40..40 + n - 1).chain([40 + n]).collect());
+            let mut adjacent = flat.clone();
+            adjacent.extend(formation.iter().map(candle));
+            // The formation with `gap` before its last candle.
+            let with_gap = |gap: &Bar| {
+                let mut data = flat.clone();
+                data.extend(formation[..n - 1].iter().map(candle));
+                data.push(gap.clone());
+                data.push(candle(&formation[n - 1]));
+                data
+            };
+            let gap = 40 + n - 1;
+            assert_eq!(
+                study(label, false).alert_conditions(),
+                ["New pattern detected"],
+                "{label}"
+            );
+            for on in [false, true] {
+                let mode = if on { "on" } else { "off" };
+                let skipped = if on { missing.clone() } else { skip.clone() };
+                let cases = [
+                    ("adjacent", adjacent.clone(), found((40..40 + n).collect())),
+                    ("finite", with_gap(&doji), missing.clone()),
+                    ("non-finite open", with_gap(&nan_open), skipped.clone()),
+                    ("whitespace", with_gap(&blank), skipped.clone()),
+                ];
+                for (case, data, expected) in &cases {
+                    let mut full = study(label, on);
+                    full.calculate(data);
+                    let context = format!("{label}, {mode}, {case}");
+                    assert_eq!(outcome(full.as_ref(), data.len()), *expected, "{context}");
+                    let mut appended = study(label, on);
+                    appended.calculate(&data[..data.len() - 1]);
+                    appended.update(data, data.len() - 1);
+                    let result = outcome(appended.as_ref(), data.len());
+                    assert_eq!(result, *expected, "{context}, appended");
+                }
+
+                // A blank live bar completes the formation, then turns blank again.
+                let mut live = with_gap(&blank);
+                live.pop();
+                let last = live.len() - 1;
+                let mut corrected = study(label, on);
+                corrected.calculate(&live);
+                let result = outcome(corrected.as_ref(), live.len());
+                assert_eq!(result, missing, "{label}, {mode}, live blank");
+                live[last] = candle(&formation[n - 1]);
+                corrected.update(&live, last);
+                let result = outcome(corrected.as_ref(), live.len());
+                assert_eq!(
+                    result,
+                    found((40..40 + n).collect()),
+                    "{label}, {mode}, live"
+                );
+                live[last] = blank.clone();
+                corrected.update(&live, last);
+                let result = outcome(corrected.as_ref(), live.len());
+                assert_eq!(result, missing, "{label}, {mode}, live removal");
+
+                // Filling the blank bar before the last one, then blanking it again.
+                let mut data = with_gap(&blank);
+                let mut corrected = study(label, on);
+                corrected.calculate(&data);
+                data[gap] = doji.clone();
+                corrected.update(&data, gap);
+                let result = outcome(corrected.as_ref(), data.len());
+                assert_eq!(result, missing, "{label}, {mode}, filled");
+                data[gap] = blank.clone();
+                corrected.update(&data, gap);
+                let result = outcome(corrected.as_ref(), data.len());
+                assert_eq!(result, skipped, "{label}, {mode}, blanked");
+
+                // Saved on, the choice restores on; a save without it restores off.
+                if on {
+                    let mut template = StudyTemplate::from_study(study(label, true).as_ref());
+                    let saved = serde_json::to_string(&template).unwrap();
+                    let mut restored = serde_json::from_str::<StudyTemplate>(&saved)
+                        .unwrap()
+                        .create()
+                        .unwrap();
+                    assert_eq!(
+                        consecutive(restored.as_ref()),
+                        Some(InputValue::Toggle(true))
+                    );
+                    restored.calculate(&data);
+                    let result = outcome(restored.as_ref(), data.len());
+                    assert_eq!(result, missing, "{label}, saved");
+                    template
+                        .inputs
+                        .retain(|(id, _)| id != "consecutive_candles");
+                    let mut older = template.create().unwrap();
+                    assert_eq!(consecutive(older.as_ref()), Some(InputValue::Toggle(false)));
+                    older.calculate(&data);
+                    let result = outcome(older.as_ref(), data.len());
+                    assert_eq!(result, skip, "{label}, saved without the choice");
+                }
+
+                // On a chart only whitespace reaches a study; filling the slot breaks the pattern.
+                #[cfg(feature = "widget")]
+                {
+                    use crate::model::BarData;
+                    use crate::widget::{Chart, SeriesId, test_frames::frame};
+                    use chrono::TimeZone;
+
+                    let bars: Vec<Bar> = with_gap(&blank)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, bar)| Bar {
+                            time: Utc.timestamp_opt(1_700_000_000 + 60 * i as i64, 0).unwrap(),
+                            ..bar
+                        })
+                        .collect();
+                    let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+                    let id = chart.add_indicator(study(label, on));
+                    let read = |chart: &Chart| {
+                        let (_, added) = chart.indicators().find(|(at, _)| *at == id).unwrap();
+                        outcome(added, bars.len())
+                    };
+                    assert_eq!(read(&chart), skipped, "{label}, {mode}, chart");
+                    let filled = Bar {
+                        time: bars[gap].time,
+                        ..doji.clone()
+                    };
+                    chart.update(SeriesId::MAIN, filled);
+                    frame(&egui::Context::default(), &mut chart, 0.0, Vec::new());
+                    assert_eq!(read(&chart), missing, "{label}, {mode}, chart filled");
+                }
+            }
+        }
+    }
+
+    /// A pattern study starts on SMA50, offers no pattern type or toggles, and restores a
+    /// changed rule. Older combined studies keep their trend, side and individual toggles. Kicking -
     /// Bearish and Marubozu White - Bullish saved with the trend rule and three lines restore
-    /// without the rule, with their side's colour, and mark the same bar.
+    /// without the rule, with their side's colour, and mark the same bar. Dark Cloud Cover -
+    /// Bearish saved before Consecutive candles only restores with it off and keeps skipping a
+    /// whitespace bar.
     #[test]
     fn pattern_studies_restore_their_saved_inputs() {
         use crate::studies::{IndicatorFactory, InputValue, StudyTemplate};
@@ -1216,7 +2002,7 @@ mod tests {
 
         let mut study = IndicatorFactory::new().create("Hammer - Bullish").unwrap();
         let ids: Vec<String> = study.inputs().into_iter().map(|input| input.id).collect();
-        assert_eq!(ids, ["trend"]);
+        assert_eq!(ids, ["trend", "body_average", "label_offset"]);
         // Close 89.5 < SMA(50) 113.51, but SMA(50) > SMA(200) 92.5925.
         assert_eq!(marks(&mut study, &turned, 0).as_deref(), Some("H"));
         // After a rise SMA(50) is 75.29, below the hammer's close.
@@ -1261,7 +2047,10 @@ mod tests {
         // Saved on origin/main 2be0b0108, when each single pattern had one plot.
         let doji = r#"{"name":"Doji","inputs":[["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"Circles","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[8,8,8,16],"untagged_plots":[0],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
         let engulfing = r#"{"name":"Engulfing - Bearish","inputs":[["trend",{"Choice":2}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,3,4,16],"untagged_plots":[0],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
-        let saves: [(&str, Color32, &[Ohlc], &str); 4] = [
+        // Captured on origin/main b6346e7a9, with both plots visible.
+        let hammer = r#"{"name":"Hammer - Bullish","inputs":[["trend",{"Choice":2}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[4,10,26,26],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let saves: [(&str, Color32, &[Ohlc], &str); 5] = [
+            (hammer, palette::BLUE, &[(100.0, 100.5, 98.0, 100.5)], "H"),
             (
                 kicking,
                 Color32::from_rgb(255, 152, 0),
@@ -1290,13 +2079,45 @@ mod tests {
             let name = template.name.as_str();
             let mut restored = template.create().unwrap();
             assert_eq!(restored.registered_name(), name);
+            if let Some(input) = restored
+                .inputs()
+                .iter()
+                .find(|input| input.id == "background_reveal")
+            {
+                assert_eq!(input.value, InputValue::Toggle(false), "{name}");
+            }
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "label_offset")
+                    .unwrap()
+                    .value,
+                InputValue::Toggle(false),
+                "{name}"
+            );
+            if let Some(input) = restored
+                .inputs()
+                .iter()
+                .find(|input| input.id == "body_average")
+            {
+                assert_eq!(
+                    input.value,
+                    InputValue::Choice(1),
+                    "{name}: earlier body average"
+                );
+            }
             assert_eq!(
                 restored.inputs().iter().any(|input| input.id == "trend"),
-                name == "Engulfing - Bearish",
+                matches!(name, "Engulfing - Bearish" | "Hammer - Bullish"),
                 "{name}"
             );
             assert_eq!(restored.settings().plots.len(), 2, "{name}");
-            assert!(!restored.plot_style(1).visible, "{name}");
+            assert_eq!(
+                restored.plot_style(1).visible,
+                name == "Hammer - Bullish",
+                "{name}"
+            );
             assert_eq!(
                 restored.plot_style(1).plot_type,
                 crate::studies::PlotType::BackgroundColor,
@@ -1309,15 +2130,65 @@ mod tests {
                 .filter_map(|bar| Some((bar, restored.plot_text(0, bar)?)))
                 .collect();
             assert_eq!(marked, [(data.len() - 1, abbr.to_owned())], "{name}");
+            if name == "Kicking - Bearish" {
+                let tinted: Vec<_> = (0..data.len())
+                    .filter(|&i| restored.values().value(1, i).is_some())
+                    .collect();
+                assert_eq!(tinted, (flat.len()..data.len()).collect::<Vec<_>>());
+            }
+            if name == "Hammer - Bullish" {
+                assert_eq!(restored.settings(), template.settings);
+                let long = with(walk((0..40).map(|i| 100.0 + f64::from(i % 2))), bars);
+                restored.calculate(&long);
+                assert_eq!(
+                    restored.values().value(0, 40),
+                    Some(98.0),
+                    "saved candle-edge anchor"
+                );
+                let short = with(
+                    Vec::new(),
+                    &[(100.0, 102.0, 100.0, 102.0), (100.0, 100.5, 98.0, 100.5)],
+                );
+                restored.calculate(&short);
+                assert_eq!(
+                    restored.alert_condition(0, 1),
+                    Some(false),
+                    "saved mean seed"
+                );
+            }
         }
+
+        // Saved on origin/main b6346e7a9, before Consecutive candles only: Dark Cloud Cover -
+        // Bearish without trend detection restores with the choice off and still finds the
+        // pattern across a whitespace bar.
+        let dark_cloud = r#"{"name":"Dark Cloud Cover - Bearish","inputs":[["trend",{"Choice":2}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[25,6,7,26],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,3,4,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let mut restored = serde_json::from_str::<StudyTemplate>(dark_cloud)
+            .unwrap()
+            .create()
+            .unwrap();
+        let consecutive = restored
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == "consecutive_candles")
+            .map(|input| input.value);
+        assert_eq!(consecutive, Some(InputValue::Toggle(false)));
+        let mut data = with(flat.clone(), &[(100.0, 103.5, 99.5, 103.0)]);
+        data.push(Bar::whitespace(Utc::now()));
+        let data = with(data, &[(104.0, 104.5, 101.0, 101.25)]);
+        assert_eq!(marks(&mut restored, &data, 0).as_deref(), Some("DCC"));
     }
 
-    /// Each pattern's own study offers the trend rule only when its rule reads the trend, and
-    /// draws its side's marks and an independently editable Background plot.
+    /// Each pattern's own study offers the trend rule only when its rule reads the trend and
+    /// Consecutive candles only when it has two or more candles, and draws its side's marks and
+    /// an independently editable Background plot.
     #[test]
     fn single_studies_offer_only_the_settings_they_use() {
         use crate::studies::{IndicatorFactory, PlotType};
 
+        assert_eq!(
+            CandlestickPatterns::default().plot_style(0).color,
+            palette::LIGHT_BLUE
+        );
         // The rules without a trend condition in the definitions above.
         let trendless = [
             "Doji",
@@ -1333,20 +2204,55 @@ mod tests {
             "Three Black Crows - Bearish",
             "Three White Soldiers - Bullish",
         ];
+        let average_free = [
+            "Doji",
+            "Dragonfly Doji - Bullish",
+            "Falling Window - Bearish",
+            "Gravestone Doji - Bearish",
+            "Long Lower Shadow - Bullish",
+            "Long Upper Shadow - Bearish",
+            "Rising Window - Bullish",
+            "Spinning Top Black",
+            "Spinning Top White",
+            "Tri-Star - Bearish",
+            "Tri-Star - Bullish",
+        ];
         let factory = IndicatorFactory::new();
         let changed = Color32::from_rgb(1, 2, 3);
         for pattern in &PATTERNS {
             let label = pattern.label;
             let mut study = factory.create(label).unwrap();
             let ids: Vec<String> = study.inputs().into_iter().map(|input| input.id).collect();
-            let expected: &[&str] = if trendless.contains(&label) {
-                &[]
-            } else {
-                &["trend"]
-            };
+            let mut expected = Vec::new();
+            if !trendless.contains(&label) {
+                expected.push("trend");
+            }
+            if !average_free.contains(&label) {
+                expected.push("body_average");
+            }
+            expected.push("label_offset");
+            let one_candle = [
+                "Doji",
+                "Dragonfly Doji - Bullish",
+                "Gravestone Doji - Bearish",
+                "Hammer - Bullish",
+                "Hanging Man - Bearish",
+                "Inverted Hammer - Bullish",
+                "Long Lower Shadow - Bullish",
+                "Long Upper Shadow - Bearish",
+                "Marubozu Black - Bearish",
+                "Marubozu White - Bullish",
+                "Shooting Star - Bearish",
+                "Spinning Top Black",
+                "Spinning Top White",
+            ];
+            if !one_candle.contains(&label) {
+                expected.push("consecutive_candles");
+                expected.push("background_reveal");
+            }
             assert_eq!(ids, expected, "{label}");
             let (side, color, shape) = if label.ends_with(" - Bullish") {
-                ("Bullish", palette::BLUE, PlotType::TriangleUp)
+                ("Bullish", palette::LIGHT_BLUE, PlotType::TriangleUp)
             } else if label.ends_with(" - Bearish") {
                 ("Bearish", palette::RED, PlotType::TriangleDown)
             } else {
@@ -1357,7 +2263,7 @@ mod tests {
             assert_eq!(background.plot_type, PlotType::BackgroundColor, "{label}");
             assert!(background.visible && study.plot_color_only(1), "{label}");
             let (r, g, b) = match side {
-                "Bullish" => (41, 98, 255),
+                "Bullish" => (33, 150, 243),
                 "Bearish" => (242, 54, 69),
                 _ => (120, 123, 134),
             };
@@ -1379,6 +2285,18 @@ mod tests {
             let saved = crate::studies::StudyTemplate::from_study(study.as_ref());
             let restored = saved.create().unwrap();
             assert_eq!(restored.settings(), saved.settings, "{label}");
+            let restored_inputs = restored.inputs();
+            for input in study.inputs() {
+                assert_eq!(
+                    restored_inputs
+                        .iter()
+                        .find(|saved| saved.id == input.id)
+                        .map(|saved| &saved.value),
+                    Some(&input.value),
+                    "{label}: current {}",
+                    input.id
+                );
+            }
             assert!(restored.plot_style(1).visible, "{label}");
             assert_eq!(restored.plot_style(1).color, changed, "{label}");
         }

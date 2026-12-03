@@ -107,6 +107,9 @@ pub type PlotColorFn = Arc<dyn Fn(usize, usize, &IndicatorValues) -> Option<Colo
 ///     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
 ///         (condition == 0).then(|| self.sums.get(bar).map(|sum| *sum > 5.0)).flatten()
 ///     }
+///     fn alert_condition_message(&self, condition: usize) -> Option<String> {
+///         (condition == 0).then(|| "Sum above 5 at {{close}}".into())
+///     }
 ///     fn plot_color(&self, _line: usize, bar: usize) -> Option<ecolor::Color32> {
 ///         let sum = self.sums.get(bar)?;
 ///         Some(if *sum > 5.0 { ecolor::Color32::GREEN } else { ecolor::Color32::RED })
@@ -140,6 +143,8 @@ pub type PlotColorFn = Arc<dyn Fn(usize, usize, &IndicatorValues) -> Option<Colo
 /// assert_eq!(study.alert_condition(0, 1), Some(false));
 /// assert_eq!(study.alert_condition(0, 2), Some(true));
 /// assert_eq!(study.alert_condition(1, 2), None);
+/// assert_eq!(study.alert_condition_message(0).as_deref(), Some("Sum above 5 at {{close}}"));
+/// assert_eq!(study.alert_condition_message(1), None);
 /// assert_eq!(study.plot_color(0, 1), Some(ecolor::Color32::RED));
 /// assert_eq!(study.plot_color(0, 2), Some(ecolor::Color32::GREEN));
 /// assert_eq!(study.labels()[0].text, "8");
@@ -167,6 +172,19 @@ pub trait Resume: Send + Sync {
     /// [`Indicator::alert_condition`]. `None` for an unknown condition or bar, or one not decided
     /// there, which an alert counts as not holding. `None` by default.
     fn alert_condition(&self, _condition: usize, _bar: usize) -> Option<bool> {
+        None
+    }
+
+    /// The message condition `condition` carries at source bar `bar` as of the values the last
+    /// [`resume`](Self::resume) call left, which [`CustomIndicator`] gives as
+    /// [`Indicator::alert_message`]. `None` by default.
+    fn alert_message(&self, _condition: usize, _bar: usize) -> Option<&str> {
+        None
+    }
+
+    /// The message an alert on condition `condition` starts with, which [`CustomIndicator`]
+    /// gives as [`Indicator::alert_condition_message`]. `None` by default.
+    fn alert_condition_message(&self, _condition: usize) -> Option<String> {
         None
     }
 
@@ -215,9 +233,40 @@ pub trait Resume: Send + Sync {
     fn draws_on_other_bars(&self) -> bool {
         true
     }
+
+    /// Histories this calculation needs besides those of
+    /// [`with_data_requests`](CustomIndicator::with_data_requests), which [`CustomIndicator`]
+    /// adds to [`Indicator::data_requests`], each once. They may change with each
+    /// [`resume`](Self::resume) call; the chart supplies them in [`ResumeRun::histories`] from a
+    /// later call on. None by default.
+    fn data_requests(&self) -> Vec<super::StudyDataRequest> {
+        Vec::new()
+    }
+
+    /// The oldest time this calculation reads of `request`, one of its
+    /// [`data_requests`](Self::data_requests), which [`CustomIndicator`] gives as
+    /// [`Indicator::data_start`]. `None`, the default, counts as the chart's first bar.
+    fn data_start(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let _ = request;
+        None
+    }
+
+    /// Execution sources this calculation reads, which [`CustomIndicator`] gives as
+    /// [`Indicator::order_flow_inputs`]. Keep these inputs from call to call so the chart fills
+    /// them from its retained and live executions. [`ResumeRun::order_flow_changed`] reports
+    /// changes even when the bars stay the same. With any, the study needs order flow and the
+    /// chart no longer offers another calculation symbol or interval. Empty by default.
+    fn order_flow_inputs(&self) -> &[crate::data::OrderFlowInput] {
+        &[]
+    }
 }
 
-/// What a [`Resume::resume`] call works on.
+/// What a [`Resume::resume`] call works on. A study run inside another, such as one a
+/// [`ConfiguredStudy`](super::ConfiguredStudy) calculates on another symbol or interval, sees the
+/// context of the bars it runs on.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct ResumeRun<'a> {
@@ -231,6 +280,22 @@ pub struct ResumeRun<'a> {
     pub source: Option<&'a [f64]>,
     /// The histories the study requested, in request order.
     pub histories: &'a [super::StudyData<'a>],
+    /// The chart's interval, as [`Indicator::set_timeframe`] last gave it; `None` until the
+    /// chart gives one.
+    pub timeframe: Option<crate::model::Timeframe>,
+    /// The chart symbol's instrument, as [`Indicator::set_instrument`] last gave it.
+    pub instrument: Option<&'a crate::model::Instrument>,
+    /// The chart's symbol, as [`Indicator::set_chart_symbol`] last gave it; empty until then.
+    pub symbol: &'a str,
+    /// The chart's time-scale events, as [`Indicator::set_time_scale_events`] last gave them.
+    pub events: &'a [crate::model::TimeScaleEvent],
+    /// The boundaries of the chart's bars, as [`Indicator::set_bar_clock`] last gave them;
+    /// `None` until then.
+    pub clock: Option<&'a crate::model::BarClock>,
+    /// Whether the sources of [`Resume::order_flow_inputs`] changed since the previous call,
+    /// or are other sources. The bars from `from` may read changed executions even when their
+    /// prices stay the same. True on the first call with inputs.
+    pub order_flow_changed: bool,
 }
 
 /// How far a study's calculation has come, for the chart and its legend.
@@ -250,6 +315,8 @@ trait ResumeBox: Send + Sync {
     fn resume_box(&mut self, run: ResumeRun<'_>, values: &mut IndicatorValues) -> Calculation;
     fn alert_conditions_box(&self) -> Vec<String>;
     fn alert_condition_box(&self, condition: usize, bar: usize) -> Option<bool>;
+    fn alert_message_box(&self, condition: usize, bar: usize) -> Option<&str>;
+    fn alert_condition_message_box(&self, condition: usize) -> Option<String>;
     fn plot_color_box(&self, line: usize, bar: usize) -> Option<Color32>;
     fn labels_box(&self) -> &[super::StudyLabel];
     fn price_segments_box(&self) -> &[super::StudySegment];
@@ -257,6 +324,12 @@ trait ResumeBox: Send + Sync {
     fn markers_box(&self) -> &[super::IndicatorMarker];
     fn draws_only_plots_box(&self) -> bool;
     fn draws_on_other_bars_box(&self) -> bool;
+    fn data_requests_box(&self) -> Vec<super::StudyDataRequest>;
+    fn order_flow_inputs_box(&self) -> &[crate::data::OrderFlowInput];
+    fn data_start_box(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>>;
     fn clone_box(&self) -> Box<dyn ResumeBox>;
 }
 
@@ -269,6 +342,13 @@ impl<R: Resume + Clone + 'static> ResumeBox for R {
     }
     fn alert_condition_box(&self, condition: usize, bar: usize) -> Option<bool> {
         self.alert_condition(condition, bar)
+    }
+    fn alert_message_box(&self, condition: usize, bar: usize) -> Option<&str> {
+        self.alert_message(condition, bar)
+    }
+
+    fn alert_condition_message_box(&self, condition: usize) -> Option<String> {
+        self.alert_condition_message(condition)
     }
     fn plot_color_box(&self, line: usize, bar: usize) -> Option<Color32> {
         self.plot_color(line, bar)
@@ -290,6 +370,18 @@ impl<R: Resume + Clone + 'static> ResumeBox for R {
     }
     fn draws_on_other_bars_box(&self) -> bool {
         self.draws_on_other_bars()
+    }
+    fn data_requests_box(&self) -> Vec<super::StudyDataRequest> {
+        self.data_requests()
+    }
+    fn order_flow_inputs_box(&self) -> &[crate::data::OrderFlowInput] {
+        self.order_flow_inputs()
+    }
+    fn data_start_box(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.data_start(request)
     }
     fn clone_box(&self) -> Box<dyn ResumeBox> {
         Box::new(self.clone())
@@ -329,6 +421,15 @@ pub struct CustomIndicator {
     plot_color: Option<PlotColorFn>,
     resume: Option<Box<dyn ResumeBox>>,
     calculation: Option<Calculation>,
+    /// The chart's interval, instrument, symbol, time-scale events and bar clock, as the chart
+    /// last set them, which each [`ResumeRun`] passes on.
+    chart_timeframe: Option<crate::model::Timeframe>,
+    chart_instrument: Option<crate::model::Instrument>,
+    chart_symbol: String,
+    chart_events: Vec<crate::model::TimeScaleEvent>,
+    chart_clock: Option<crate::model::BarClock>,
+    /// Execution sources and their revisions when the resumed calculation last read them.
+    flow_revisions: Vec<(crate::data::OrderFlowInput, u64)>,
 }
 
 impl std::fmt::Debug for CustomIndicator {
@@ -374,6 +475,12 @@ impl CustomIndicator {
             plot_color: None,
             resume: None,
             calculation: None,
+            chart_timeframe: None,
+            chart_instrument: None,
+            chart_symbol: String::new(),
+            chart_events: Vec::new(),
+            chart_clock: None,
+            flow_revisions: Vec::new(),
         }
     }
 
@@ -505,6 +612,7 @@ impl CustomIndicator {
     /// then updates on every tick ([`Indicator::is_incremental`]), keeps drawing its values
     /// while a calculation runs or after one stopped, also after an input edit, and reports
     /// each call's result through [`Indicator::calculation`].
+    /// It receives the chart's calendar and the histories and executions its [`Resume`] requests.
     pub fn with_resume(mut self, resume: impl Resume + Clone + 'static) -> Self {
         self.resume = Some(Box::new(resume));
         self.calculation = None;
@@ -620,12 +728,32 @@ impl CustomIndicator {
         let Some(resume) = &mut self.resume else {
             return false;
         };
+        let flows = resume.order_flow_inputs_box();
+        let order_flow_changed = flows.len() != self.flow_revisions.len()
+            || flows
+                .iter()
+                .zip(&self.flow_revisions)
+                .any(|(flow, (seen, revision))| {
+                    !flow.same_source(seen) || flow.revision() != *revision
+                });
+        if order_flow_changed {
+            self.flow_revisions = flows
+                .iter()
+                .map(|flow| (flow.clone(), flow.revision()))
+                .collect();
+        }
         let run = ResumeRun {
             data,
             from,
             inputs: &self.inputs,
             source,
             histories,
+            timeframe: self.chart_timeframe,
+            instrument: self.chart_instrument.as_ref(),
+            symbol: &self.chart_symbol,
+            events: &self.chart_events,
+            clock: self.chart_clock.as_ref(),
+            order_flow_changed,
         };
         self.calculation = Some(resume.resume_box(run, &mut self.values));
         true
@@ -709,13 +837,17 @@ impl Indicator for CustomIndicator {
     }
 
     fn draws_only_plots(&self) -> bool {
-        // A study reading histories of its own keeps its inputs.
-        self.data_requests.is_none()
-            && (self.resume.as_ref()).is_none_or(|resume| resume.draws_only_plots_box())
+        // Resumed calls can discover histories while still drawing only movable plots.
+        let histories = self
+            .data_requests
+            .as_ref()
+            .is_some_and(|requests| self.resume.is_none() || !requests(&self.inputs).is_empty());
+        !histories && (self.resume.as_ref()).is_none_or(|resume| resume.draws_only_plots_box())
     }
 
     fn draws_on_other_bars(&self) -> bool {
-        (self.resume.as_ref()).is_none_or(|resume| resume.draws_on_other_bars_box())
+        !self.needs_order_flow()
+            && (self.resume.as_ref()).is_none_or(|resume| resume.draws_on_other_bars_box())
     }
 
     fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
@@ -780,8 +912,16 @@ impl Indicator for CustomIndicator {
         self.resume.as_ref()?.alert_condition_box(condition, bar)
     }
 
+    fn alert_message(&self, condition: usize, bar: usize) -> Option<&str> {
+        self.resume.as_ref()?.alert_message_box(condition, bar)
+    }
+
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        self.resume.as_ref()?.alert_condition_message_box(condition)
+    }
+
     fn source(&self) -> Option<super::StudySource> {
-        // The chart supplies either histories or a source column to a study.
+        // Declared histories read prices; discovery must not withdraw an existing Source link.
         if self.data_requests.is_some() {
             return None;
         }
@@ -789,9 +929,67 @@ impl Indicator for CustomIndicator {
     }
 
     fn data_requests(&self) -> Vec<super::StudyDataRequest> {
-        self.data_requests
+        let mut requests =
+            (self.data_requests.as_ref()).map_or_else(Vec::new, |requests| requests(&self.inputs));
+        let resumed =
+            (self.resume.as_ref()).map_or_else(Vec::new, |resume| resume.data_requests_box());
+        for request in resumed {
+            if !requests.contains(&request) {
+                requests.push(request);
+            }
+        }
+        requests
+    }
+
+    fn order_flow_inputs(&self) -> &[crate::data::OrderFlowInput] {
+        self.resume
             .as_ref()
-            .map_or_else(Vec::new, |requests| requests(&self.inputs))
+            .map_or(&[], |resume| resume.order_flow_inputs_box())
+    }
+
+    fn data_start(
+        &self,
+        request: &super::StudyDataRequest,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.resume.as_ref()?.data_start_box(request)
+    }
+
+    fn set_timeframe(&mut self, timeframe: crate::model::Timeframe) {
+        self.chart_timeframe = Some(timeframe);
+    }
+
+    /// A resumed calculation reads the chart's instrument, symbol, events and bar clock, so a
+    /// change of one recalculates it.
+    fn set_instrument(&mut self, instrument: Option<&crate::model::Instrument>) -> bool {
+        if self.chart_instrument.as_ref() == instrument {
+            return false;
+        }
+        self.chart_instrument = instrument.cloned();
+        self.resume.is_some()
+    }
+
+    fn set_chart_symbol(&mut self, symbol: &str) -> bool {
+        if self.chart_symbol == symbol {
+            return false;
+        }
+        symbol.clone_into(&mut self.chart_symbol);
+        self.resume.is_some()
+    }
+
+    fn set_time_scale_events(&mut self, events: &[crate::model::TimeScaleEvent]) -> bool {
+        if self.chart_events == events {
+            return false;
+        }
+        self.chart_events = events.to_vec();
+        self.resume.is_some()
+    }
+
+    fn set_bar_clock(&mut self, clock: &crate::model::BarClock) -> bool {
+        if self.chart_clock.as_ref() == Some(clock) {
+            return false;
+        }
+        self.chart_clock = Some(clock.clone());
+        self.resume.is_some()
     }
 
     fn offers_wait_for_close(&self) -> bool {
@@ -873,6 +1071,167 @@ impl Indicator for CustomIndicator {
 mod tests {
     use super::*;
 
+    /// Resumed calculations expose their sources and see execution-only changes once.
+    #[test]
+    fn resumed_studies_read_the_chart_clock_and_order_flow() {
+        use crate::data::{OrderFlowInput, OrderFlowKind};
+        use crate::model::{BarClock, Tick, Timeframe};
+        use crate::studies::{InputKind, InputValue, StudyDataRequest, StudyInput, StudySource};
+        use std::sync::Mutex;
+
+        type Record = (Option<BarClock>, bool, usize);
+        #[derive(Clone)]
+        struct Probe {
+            flows: Vec<OrderFlowInput>,
+            request: Option<StudyDataRequest>,
+            seen: Arc<Mutex<Vec<Record>>>,
+        }
+        impl Resume for Probe {
+            fn resume(&mut self, run: ResumeRun<'_>, values: &mut IndicatorValues) -> Calculation {
+                self.seen.lock().unwrap().push((
+                    run.clock.cloned(),
+                    run.order_flow_changed,
+                    run.from,
+                ));
+                if let Some(source) = run.source {
+                    values.clear();
+                    for value in source {
+                        values.push_lines(&[*value]);
+                    }
+                }
+                Calculation::Done(Duration::ZERO)
+            }
+            fn data_requests(&self) -> Vec<StudyDataRequest> {
+                self.request.iter().cloned().collect()
+            }
+            fn order_flow_inputs(&self) -> &[OrderFlowInput] {
+                &self.flows
+            }
+        }
+        let flow = OrderFlowInput::new(OrderFlowKind::FilteredCvd {
+            min: 0.0,
+            max: f64::MAX,
+        });
+        let request = StudyDataRequest {
+            symbol: String::new(),
+            timeframe: Some(Timeframe::Min1),
+            metric: None,
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let source = StudyInput::new(
+            "source",
+            "Source",
+            InputValue::Source(StudySource::Price(crate::model::PriceSource::Close)),
+            InputKind::Source,
+        );
+        let study = CustomIndicator::new("Probe", |_| Vec::new())
+            .with_inputs(vec![source.clone()], |_, _, _, _| Vec::new())
+            .unwrap()
+            .with_resume(Probe {
+                flows: vec![flow.clone()],
+                request: Some(request.clone()),
+                seen: seen.clone(),
+            });
+        assert!(study.order_flow_inputs()[0].same_source(&flow));
+        assert!(study.needs_order_flow());
+        assert_eq!(study.data_requests(), std::slice::from_ref(&request));
+        assert_eq!(
+            study.source(),
+            Some(StudySource::Price(crate::model::PriceSource::Close))
+        );
+        let mut study = study.with_data_requests(|_| Vec::new());
+        assert!(
+            study.draws_only_plots(),
+            "discovered histories keep movable plots"
+        );
+        let bars = [Bar::from_value(chrono::DateTime::UNIX_EPOCH, 10.0)];
+        study.update(&bars, 0);
+        let hour = BarClock::new(Timeframe::Hour1);
+        assert!(study.set_bar_clock(&hour));
+        assert!(!study.set_bar_clock(&hour));
+        study.update(&bars, 1);
+        flow.push_trade(&hour, &Tick::new(bars[0].time, 10.0, 5.0, None));
+        study.update(&bars, 1);
+        study.update(&bars, 1);
+        // A new source at the same revision still changes what the calculation reads.
+        let mut study = study.with_resume(Probe {
+            flows: vec![flow.frozen()],
+            request: Some(request),
+            seen: seen.clone(),
+        });
+        study.update(&bars, 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (None, true, 0),
+                (Some(hour.clone()), false, 1),
+                (Some(hour.clone()), true, 1),
+                (Some(hour.clone()), false, 1),
+                (Some(hour), true, 1),
+            ]
+        );
+
+        // Known executions bind the calculation to chart bars while keeping its Source usable.
+        for executions in [true, false] {
+            let custom = CustomIndicator::new("Source probe", |_| Vec::new())
+                .with_inputs(vec![source.clone()], |_, _, _, _| Vec::new())
+                .unwrap()
+                .with_resume(Probe {
+                    flows: if executions {
+                        vec![flow.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                    request: None,
+                    seen: seen.clone(),
+                });
+            let mut study = crate::studies::ConfiguredStudy::new(Box::new(custom));
+            assert_eq!(study.needs_order_flow(), executions);
+            assert!(study.data_requests().is_empty());
+            assert_eq!(
+                study.source(),
+                Some(StudySource::Price(crate::model::PriceSource::Close))
+            );
+            for (id, value) in [
+                ("calculation_symbol", InputValue::Symbol("OTHER".into())),
+                (
+                    "calculation_timeframe",
+                    InputValue::Timeframe(Some(Timeframe::Hour1)),
+                ),
+            ] {
+                assert_eq!(
+                    study.inputs().iter().any(|input| input.id == id),
+                    !executions,
+                    "{id} with executions={executions}"
+                );
+                assert_eq!(study.set_input(id, value).is_ok(), !executions, "{id}");
+            }
+            if !executions {
+                study
+                    .set_input("calculation_symbol", InputValue::Symbol(String::new()))
+                    .unwrap();
+                study
+                    .set_input("calculation_timeframe", InputValue::Timeframe(None))
+                    .unwrap();
+            }
+            let link = StudySource::Study { id: 7, plot: 0 };
+            study.set_input("source", InputValue::Source(link)).unwrap();
+            assert_eq!(study.source(), Some(link));
+            assert_eq!(
+                study
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "source")
+                    .unwrap()
+                    .value,
+                InputValue::Source(link)
+            );
+            study.update_source(&bars, 0, &[25.0]);
+            assert_eq!(study.values().value(0, 0), Some(25.0));
+            assert_eq!(study.source(), Some(link));
+        }
+    }
+
     #[test]
     fn declared_inputs_validate_edits_and_reach_cloned_calculations() {
         use crate::model::{PriceSource, Timeframe};
@@ -908,6 +1267,13 @@ mod tests {
                 InputValue::Symbol("TEST".into()),
                 InputKind::Symbol,
             ),
+            StudyInput::new(
+                "caption",
+                "Caption",
+                InputValue::Text(" padded ".into()),
+                InputKind::Text,
+            )
+            .with_default(InputValue::Text("  ".into())),
         ];
         let mut study = CustomIndicator::new("Inputs", |_| Vec::new())
             .with_inputs(schema, |bars, inputs, source, _| {
@@ -932,6 +1298,10 @@ mod tests {
             ("length", InputValue::Length(0)),
             ("length", InputValue::Number(2.0)),
             ("symbol", InputValue::Symbol("\n".into())),
+            ("symbol", InputValue::Symbol(" TEST".into())),
+            ("symbol", InputValue::Symbol("TEST ".into())),
+            ("caption", InputValue::Text("one\ntwo".into())),
+            ("caption", InputValue::Text("\t".into())),
             (
                 "source",
                 InputValue::Source(StudySource::Study { id: 999, plot: 0 }),
@@ -943,6 +1313,27 @@ mod tests {
         study.set_input("length", InputValue::Length(4)).unwrap();
         assert!(study.values().is_empty());
         assert_eq!(study.inputs()[0].default, InputValue::Length(2));
+        // Text keeps the spaces around it, or spaces alone, as given.
+        let caption = |study: &dyn Indicator| {
+            let input = study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "caption");
+            input.map(|input| (input.value, input.default)).unwrap()
+        };
+        assert_eq!(
+            caption(&study),
+            (
+                InputValue::Text(" padded ".into()),
+                InputValue::Text("  ".into())
+            )
+        );
+        for text in [" lead", "trail ", "   "] {
+            study
+                .set_input("caption", InputValue::Text(text.into()))
+                .unwrap();
+            assert_eq!(caption(&study).0, InputValue::Text(text.into()));
+        }
         let saved: Vec<_> = study
             .inputs()
             .into_iter()

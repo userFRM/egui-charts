@@ -4,7 +4,7 @@ use crate::model::Timeframe;
 use crate::studies::{
     BollingerBands, CCI, ConfiguredStudy, EMA, Indicator, IndicatorFactory, InputValue, MACD,
     MARibbon, MoneyFlowIndex, OnBalanceVolume, RSI, Stochastic, StochasticRSI, StudyInput,
-    StudyScale, StudySettings, Volume, WilliamsAlligator,
+    StudyScale, StudySettings, TechnicalRatings, Volume, WilliamsAlligator,
 };
 
 /// Serializable inputs and presentation of one study. Hosts may resolve `name` through their
@@ -291,6 +291,14 @@ impl StudyTemplate {
         {
             own = Some(Box::new(MARibbon::exponential()));
         }
+        #[cfg(feature = "drawings")]
+        if self.metric.is_none()
+            && !factory.is_host(&self.name)
+            && let Some(study) = own.as_mut()
+            && let Some(automatic) = study.concrete_mut::<crate::studies::AutoDrawing>()
+        {
+            automatic.restore_fibonacci_defaults();
+        }
         let own_inputs = own.as_ref().map_or_else(Vec::new, |study| study.inputs());
         let study_name = own
             .as_ref()
@@ -421,8 +429,12 @@ impl StudyTemplate {
         }
         // A host study registered under a built-in's name never had the presentation an upgrade
         // gives that built-in's older templates either. The options profile reads the host's
-        // option chain, so only a host registers it, and its own older templates are upgraded.
-        let settings = if factory.is_host(&self.name) && self.name != "Options Volume Profile" {
+        // option chain, so only a host registers it, and its own older templates are upgraded,
+        // as are those of the chart pattern detector under any name.
+        let settings = if factory.is_host(&self.name)
+            && self.name != "Options Volume Profile"
+            && !detects_chart_patterns(&declared)
+        {
             &self.settings
         } else {
             &template.settings
@@ -436,7 +448,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 18] = [
+        const NARROWED: [(&str, &str, InputValue); 25] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
@@ -454,7 +466,14 @@ impl StudyTemplate {
             ("Advance/Decline", "period", Length(1)),
             ("VWAP", "plot_offset", Integer(i32::MIN)),
             ("VWMA", "plot_offset", Integer(i32::MIN)),
+            ("CHOP", "offset", Integer(i32::MIN)),
             ("Volume", "period", Length(1)),
+            ("ZigZag", "depth", Length(1)),
+            ("SMI", "period", Length(1)),
+            ("SMI", "smoothing", Length(1)),
+            ("SMI", "smooth1", Length(1)),
+            ("SMI", "smooth2", Length(1)),
+            ("SMI", "signal_period", Length(1)),
         ];
         let saved = inputs
             .iter()
@@ -490,6 +509,23 @@ impl StudyTemplate {
         crate::studies::inputs::restoring(saved, || {
             study.apply_settings(&inputs, settings.clone())
         })?;
+        // Technical Ratings shaded its columns in fixed colours before its rating colours did. A
+        // study saved then keeps them where those colours differ. Its save lists its basis, or the
+        // lengths it had before that, while a host's defaults for new studies may list the colours
+        // alone.
+        let listed = |id: &str| self.inputs.iter().any(|(saved, _)| saved == id);
+        if study.name() == "Technical Ratings"
+            && !listed("original_columns")
+            && (listed("basis") || listed("fast"))
+            && study.inputs().iter().any(|input| {
+                TechnicalRatings::ORIGINAL_COLORS
+                    .iter()
+                    .any(|(id, color)| input.id == *id && input.value != InputValue::Color(*color))
+            })
+        {
+            // A host study of that name may not take the input.
+            let _ = study.set_input("original_columns", InputValue::Toggle(true));
+        }
         study.set_visible(template.visible);
         if let Some(scale) = template.scale {
             study.set_scale(scale);
@@ -683,20 +719,46 @@ impl StudyTemplate {
                     crate::studies::palette::LIGHT_BLUE.gamma_multiply_u8(13),
                 )];
             }
-            // Pivot levels had no labels before they could be labelled.
+            // Pivot levels had no labels before they could be labelled. Pivot Points Standard and
+            // Projected Pivot Points named their levels alone and read the chart's own bars before
+            // prices and daily-based values were on by default.
             "Pivot Points Standard" | "Intraday Pivot Points" | "Projected Pivot Points"
-                if !has("show_labels") =>
+                if !has("show_labels")
+                    || (builtin_source
+                        && study != "Intraday Pivot Points"
+                        && ["show_prices", "daily_bars"]
+                            .into_iter()
+                            .any(|id| declares(id) && !has(id))) =>
             {
-                template
-                    .inputs
-                    .push(("show_labels".to_owned(), InputValue::Toggle(false)));
-            }
-            // Sessions were only highlighted before they could be boxed and named.
-            "Trading Sessions" if !has("boxes") => {
-                for id in ["boxes", "name_labels"] {
+                if !has("show_labels") {
                     template
                         .inputs
-                        .push((id.to_owned(), InputValue::Toggle(false)));
+                        .push(("show_labels".to_owned(), InputValue::Toggle(false)));
+                }
+                if builtin_source && study != "Intraday Pivot Points" {
+                    for id in ["show_prices", "daily_bars"] {
+                        if declares(id) && !has(id) {
+                            template
+                                .inputs
+                                .push((id.to_owned(), InputValue::Toggle(false)));
+                        }
+                    }
+                }
+            }
+            // Sessions were only highlighted before they could be boxed and named, and drew solid
+            // open, close and average lines before those had styles.
+            "Trading Sessions" if !has("boxes") || !has("open_line_style") => {
+                if !has("boxes") {
+                    for id in ["boxes", "name_labels"] {
+                        template
+                            .inputs
+                            .push((id.to_owned(), InputValue::Toggle(false)));
+                    }
+                }
+                for id in ["open_line_style", "close_line_style", "average_line_style"] {
+                    if !has(id) {
+                        template.inputs.push((id.to_owned(), InputValue::Choice(0)));
+                    }
                 }
             }
             // Every TPO profile drew its midpoint before it had a setting, and shaded its volume
@@ -948,15 +1010,28 @@ impl StudyTemplate {
                 }
             }
             // An Elliott Wave saved before its swings could be sized by price counted bars, showed
-            // the developing wave and drew no projections or impulse drawings.
-            "Elliott Wave" if !has("swing_mode") => {
-                for (id, value) in [
+            // the developing wave and drew no projections or impulse drawings. One saved before
+            // Invert pattern found impulses in both directions and no corrections, and one saved
+            // before main waves drew its sub-waves alone.
+            "Elliott Wave"
+                if !has("swing_mode")
+                    || (declares("invert") && !has("invert"))
+                    || (declares("main_waves") && !has("main_waves")) =>
+            {
+                let mut added = vec![
                     ("swing_mode", InputValue::Choice(0)),
                     ("swing_move", InputValue::Number(5.0)),
                     ("show_developing", InputValue::Toggle(true)),
                     ("projections", InputValue::Toggle(false)),
                     ("as_drawings", InputValue::Toggle(false)),
-                ] {
+                ];
+                if declares("invert") && !has("invert") {
+                    added.push(("legacy_impulses", InputValue::Toggle(true)));
+                }
+                if declares("main_waves") {
+                    added.push(("main_waves", InputValue::Toggle(false)));
+                }
+                for (id, value) in added {
                     if !has(id) {
                         template.inputs.push((id.to_owned(), value));
                     }
@@ -1036,6 +1111,18 @@ impl StudyTemplate {
                 let declared = crate::studies::SuperTrend::default();
                 template.settings.plots.push(declared.plot_style(2));
                 template.settings.fills = hidden_fills(&declared);
+            }
+            // Lunar Phases drew only its two circles before it tinted the waxing and waning
+            // bars; hidden, the tints keep the styles they take once shown.
+            "Lunar Phases" if self.settings.plots.len() == 2 => {
+                let declared = crate::studies::LunarPhases::new();
+                template
+                    .settings
+                    .plots
+                    .extend((2..4).map(|line| crate::studies::PlotStyle {
+                        visible: false,
+                        ..declared.plot_style(line)
+                    }));
             }
             // Volume drew three plots before its smoothing line; shown once a type is chosen.
             "Volume" if self.settings.plots.len() == 3 => {
@@ -1278,6 +1365,78 @@ impl StudyTemplate {
             }
             _ => changed = false,
         }
+        // Older wedges keep post-discovery lines and unnamed marks, including omitted defaults.
+        if builtin_source
+            && matches!(study, "Rising Wedge" | "Falling Wedge")
+            && declares("draw_pattern")
+            && !has("draw_pattern")
+        {
+            template
+                .inputs
+                .push(("draw_pattern".to_owned(), InputValue::Toggle(false)));
+            if !has("touches") {
+                template
+                    .inputs
+                    .push(("touches".to_owned(), InputValue::Length(3)));
+            }
+            changed = true;
+        }
+        // Omitted Fibonacci fields keep the study defaults they were saved with, including
+        // the input identities used to place ordinary drawings on their study panes.
+        #[cfg(feature = "drawings")]
+        if builtin_source
+            && matches!(
+                study,
+                "Auto Fibonacci Retracement" | "Auto Fibonacci Extension"
+            )
+            && declares("fib_level_count")
+        {
+            use crate::studies::{AutoDrawing, AutoDrawingKind};
+            let kind = if study == "Auto Fibonacci Retracement" {
+                AutoDrawingKind::FibonacciRetracement
+            } else {
+                AutoDrawingKind::FibonacciExtension
+            };
+            let mut legacy = AutoDrawing::catalogue(kind);
+            legacy.restore_fibonacci_defaults();
+            let count = match value("fib_level_count") {
+                Some(InputValue::Length(count)) => *count,
+                _ => 24,
+            };
+            if !has("fib_level_count") {
+                template
+                    .inputs
+                    .insert(0, ("fib_level_count".to_owned(), InputValue::Length(count)));
+                changed = true;
+            }
+            for input in legacy.inputs() {
+                if input.id.starts_with("fib_")
+                    && input.id != "fib_level_count"
+                    && !has(&input.id)
+                    && input
+                        .id
+                        .rsplit_once('_')
+                        .and_then(|(_, n)| n.parse::<usize>().ok())
+                        .is_none_or(|slot| slot < count)
+                {
+                    template.inputs.push((input.id, input.value));
+                    changed = true;
+                }
+            }
+            if !has("swing_size") {
+                let choice = if has("deviation_percent") {
+                    1
+                } else if kind == AutoDrawingKind::FibonacciRetracement {
+                    0
+                } else {
+                    2
+                };
+                template
+                    .inputs
+                    .push(("swing_size".to_owned(), InputValue::Choice(choice)));
+                changed = true;
+            }
+        }
         // Two-plot saves keep the fixed crossing geometry and visibility they were saved with.
         if matches!(study, "MA Cross" | "EMA Cross" | "SMA/EMA Cross")
             && declares("legacy_crosses")
@@ -1452,6 +1611,25 @@ impl StudyTemplate {
                 template.inputs.retain(|(id, _)| id != "trend");
                 changed = true;
             }
+            // Earlier single patterns used the 14-candle seed, candle-edge marks and an
+            // immediate full-formation Background.
+            use crate::studies::CandlestickPatterns;
+            for (id, earlier) in [
+                (CandlestickPatterns::BODY_AVERAGE_ID, InputValue::Choice(1)),
+                (
+                    CandlestickPatterns::LABEL_OFFSET_ID,
+                    InputValue::Toggle(false),
+                ),
+                (
+                    CandlestickPatterns::BACKGROUND_REVEAL_ID,
+                    InputValue::Toggle(false),
+                ),
+            ] {
+                if declares(id) && !has(id) {
+                    template.inputs.push((id.to_owned(), earlier));
+                    changed = true;
+                }
+            }
             if self.settings.plots.len() == 3 {
                 let settings = &mut template.settings;
                 settings.plots = vec![self.settings.plots[line]];
@@ -1489,6 +1667,55 @@ impl StudyTemplate {
                 changed = true;
             }
         }
+        // Chart patterns saved without the switch, or with it on, keep their original rules, with
+        // the swing and span defaults of their family then, and inputs added since set so as not
+        // to change what they find. Their paths stay hidden, in the styles they take once shown.
+        if detects_chart_patterns(own) {
+            if !matches!(
+                value("original_calculation"),
+                Some(InputValue::Toggle(false))
+            ) {
+                // Reversal saves declare a depth and no pole, every formation both.
+                let (min_length, max_length, tolerance) =
+                    match (declares("depth"), declares("pole")) {
+                        (true, false) => (10, 200, 3.0),
+                        (true, true) => (8, 200, 1.0),
+                        _ => (8, 120, 1.0),
+                    };
+                for (id, value) in [
+                    ("original_calculation", InputValue::Toggle(true)),
+                    ("strength", InputValue::Length(3)),
+                    ("min_length", InputValue::Length(min_length)),
+                    ("max_length", InputValue::Length(max_length)),
+                    ("tolerance", InputValue::Number(tolerance)),
+                    ("touches", InputValue::Length(2)),
+                    ("pole", InputValue::Number(5.0)),
+                    ("depth", InputValue::Number(3.0)),
+                    ("handle", InputValue::Number(50.0)),
+                    ("deviation", InputValue::Number(10.0)),
+                    ("rollback", InputValue::Number(50.0)),
+                    ("in_progress", InputValue::Toggle(false)),
+                    ("tops_tolerance", InputValue::Number(10.0)),
+                    ("intermediate_tolerance", InputValue::Number(10.0)),
+                ] {
+                    if declares(id) && !has(id) {
+                        template.inputs.push((id.to_owned(), value));
+                        changed = true;
+                    }
+                }
+            }
+            if (3..5).contains(&template.settings.plots.len()) {
+                let declared = crate::studies::ChartPatterns::all();
+                for line in template.settings.plots.len()..5 {
+                    template.settings.plots.push(crate::studies::PlotStyle {
+                        visible: false,
+                        ..declared.plot_style(line)
+                    });
+                    template.settings.untagged_plots.push(line);
+                }
+                changed = true;
+            }
+        }
         // These studies changed calculation and presentation defaults. A save without the
         // switch keeps its original behavior, including when a host uses another study name.
         if matches!(
@@ -1504,6 +1731,16 @@ impl StudyTemplate {
             template
                 .inputs
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
+            changed = true;
+        }
+        // A pane stored before the study had this input holds it whichever columns it draws.
+        if study == "Technical Ratings"
+            && !has("original_columns")
+            && let Some(input) = own.iter().find(|input| input.id == "original_columns")
+        {
+            template
+                .inputs
+                .push((input.id.clone(), input.value.clone()));
             changed = true;
         }
         // Restore the preset before explicit sources so saved symbols win over its side effects.
@@ -1530,6 +1767,12 @@ impl StudyTemplate {
             plot
         }
     }
+}
+
+/// Whether a study declaring `inputs` is the chart pattern detector, whatever name it is
+/// registered under.
+fn detects_chart_patterns(inputs: &[StudyInput]) -> bool {
+    crate::studies::ChartPatterns::declared_by(inputs)
 }
 
 #[cfg(test)]
@@ -1605,7 +1848,20 @@ mod tests {
                     .create()
                     .unwrap();
                 for mut study in [initial, again] {
-                    assert_eq!(study.settings(), saved.settings, "{} styles", saved.name);
+                    let mut expected = saved.settings.clone();
+                    if saved.name == "Higher Interval Candles" {
+                        expected.plot_variants = vec![
+                            vec![crate::studies::PlotVariant::new(
+                                "Fill",
+                                Color32::from_rgba_premultiplied(0, 45, 41, 77),
+                            )],
+                            vec![crate::studies::PlotVariant::new(
+                                "Fill",
+                                Color32::from_rgba_premultiplied(74, 20, 16, 77),
+                            )],
+                        ];
+                    }
+                    assert_eq!(study.settings(), expected, "{} styles", saved.name);
                     assert_eq!(Some(study.scale()), saved.scale);
                     study.set_timeframe(Timeframe::Day1);
                     study.set_bar_clock(&BarClock::new(Timeframe::Day1));
@@ -2161,6 +2417,25 @@ mod tests {
         study.calculate(&bars);
         assert_eq!(shown(restored.as_ref()), shown(&study));
 
+        // Session names saved with spaces around them, or spaces alone, restore as saved.
+        let mut sessions = StudyTemplate::from_study(&TradingSessions::new());
+        let names = [("name [0]", " Tokyo "), ("name [1]", "   ")];
+        for (id, name) in names {
+            let saved = sessions.inputs.iter_mut().find(|(saved, _)| saved == id);
+            saved.unwrap().1 = InputValue::Text(name.to_owned());
+        }
+        let json = serde_json::to_string(&sessions).unwrap();
+        let restored = serde_json::from_str::<StudyTemplate>(&json)
+            .unwrap()
+            .create()
+            .unwrap();
+        let inputs = restored.inputs();
+        for (id, name) in names {
+            let value = inputs.iter().find(|input| input.id == id);
+            let value = value.map(|input| &input.value);
+            assert_eq!(value, Some(&InputValue::Text(name.to_owned())), "{id}");
+        }
+
         // Automatic drawings keep their swing inputs, and those saved before swings could be
         // sized by volatility restore on the fixed percentage with their saved deviation.
         #[cfg(feature = "drawings")]
@@ -2248,7 +2523,8 @@ mod tests {
             }
         }
         // Literal two-plot saves from before developing boundaries had their own style keep
-        // their input ids and styles, with the third plot in the style they already drew.
+        // their input ids and styles, with the third plot in the style they already drew and
+        // the paths drawn since hidden.
         for saved in [
             r#"{"name":"Continuation Chart Patterns","inputs":[["strength",{"Length":3}],["min_length",{"Length":8}],["max_length",{"Length":120}],["tolerance",{"Number":1.0}],["touches",{"Length":2}],["pole",{"Number":5.0}],["patterns[0]",{"Toggle":true}],["patterns[1]",{"Toggle":true}],["patterns[2]",{"Toggle":true}],["patterns[3]",{"Toggle":true}],["patterns[4]",{"Toggle":true}],["patterns[5]",{"Toggle":true}],["patterns[6]",{"Toggle":true}],["patterns[7]",{"Toggle":true}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false},{"color":[200,0,120,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
             r#"{"name":"Reversal Chart Patterns","inputs":[["strength",{"Length":3}],["min_length",{"Length":10}],["max_length",{"Length":200}],["tolerance",{"Number":3.0}],["depth",{"Number":3.0}],["handle",{"Number":50.0}],["patterns[0]",{"Toggle":true}],["patterns[1]",{"Toggle":true}],["patterns[2]",{"Toggle":true}],["patterns[3]",{"Toggle":true}],["patterns[4]",{"Toggle":true}],["patterns[5]",{"Toggle":true}],["patterns[6]",{"Toggle":true}],["patterns[7]",{"Toggle":true}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false},{"color":[200,0,120,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
@@ -2264,6 +2540,20 @@ mod tests {
                 visible: true,
             });
             expected.plot_variants.push(Vec::new());
+            for pattern in [
+                crate::model::LineStyle::Solid,
+                crate::model::LineStyle::Dotted,
+            ] {
+                expected.plots.push(crate::studies::PlotStyle {
+                    color: Color32::from_rgb(120, 123, 134),
+                    width: 1.0,
+                    pattern,
+                    plot_type: crate::studies::PlotType::Line,
+                    visible: false,
+                });
+                expected.plot_variants.push(Vec::new());
+            }
+            expected.untagged_plots = vec![3, 4];
             assert_eq!(restored.settings(), expected, "{}", saved.name);
             let inputs = restored.inputs();
             if saved.name == "Missed Pivot Levels" {
@@ -2301,6 +2591,273 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Literal chart pattern saves from before the original calculation switch keep the rules
+    /// they ran with, the swing and span defaults they omit, their inputs, legend captions, styles
+    /// and confirmations, with the paths drawn since hidden: restored twice, beside the fresh styles
+    /// an alert supplies, under a host's name for the detector and in the identity a stored pane
+    /// matches. Saves made since keep every new choice.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn saved_chart_patterns_restore_original_rules_and_paths() {
+        use crate::model::LineStyle;
+        use crate::studies::{
+            ChartPatterns, FormationKind, FormationStatus, PatternFamily, PlotStyle, PlotType,
+        };
+        use FormationKind::{BullFlag, TripleTop};
+        use InputValue::{Length, Number, Toggle};
+        let path = |anchors: &[f64]| -> Vec<Bar> {
+            let mut closes = vec![anchors[0]];
+            for pair in anchors.windows(2) {
+                closes.extend((1..=5).map(|i| pair[0] + (pair[1] - pair[0]) * f64::from(i) / 5.0));
+            }
+            closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    Bar::new(
+                        Utc.timestamp_opt(i as i64 * 60, 0).unwrap(),
+                        c,
+                        c,
+                        c,
+                        c,
+                        1.0,
+                    )
+                })
+                .collect()
+        };
+        // With pivots of 3 bars the flag confirms on bar 28 and is not found a bar before its last
+        // pivot is known; the triple top, its valleys 7 apart, confirms on bar 28 by the tops
+        // alone.
+        let flag = path(&[105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 135.0]);
+        let triple = path(&[100.0, 120.0, 105.0, 119.5, 112.0, 119.0, 60.0]);
+        let formations = |study: &mut Box<dyn Indicator>, bars: &[Bar]| {
+            study.calculate(bars);
+            let study = study.as_ref();
+            study
+                .concrete::<ConfiguredStudy>()
+                .map_or(study, ConfiguredStudy::declared_study)
+                .concrete::<ChartPatterns>()
+                .unwrap()
+                .formations()
+        };
+        let value = |study: &dyn Indicator, id: &str| {
+            study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == id)
+                .map(|input| input.value)
+        };
+        let parse = |text: &str| -> StudyTemplate { serde_json::from_str(text).unwrap() };
+        let bull_flag = parse(
+            r#"{"name":"Bull Flag","inputs":[["strength",{"Length":3}],["min_length",{"Length":8}],["max_length",{"Length":150}],["tolerance",{"Number":1.0}],["touches",{"Length":2}],["pole",{"Number":6.0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[0,160,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false},{"color":[200,0,120,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[230,150,0,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+        );
+        let triple_top = parse(
+            r#"{"name":"Triple Top","inputs":[["strength",{"Length":3}],["min_length",{"Length":10}],["max_length",{"Length":200}],["tolerance",{"Number":3.0}],["depth",{"Number":3.0}],["handle",{"Number":40.0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[0,160,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false},{"color":[200,0,120,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[230,150,0,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+        );
+        let all = parse(
+            r#"{"name":"All Chart Patterns","inputs":[["strength",{"Length":3}],["min_length",{"Length":8}],["max_length",{"Length":200}],["tolerance",{"Number":2.0}],["touches",{"Length":2}],["pole",{"Number":5.0}],["depth",{"Number":3.0}],["handle",{"Number":50.0}],["patterns[0]",{"Toggle":true}],["patterns[1]",{"Toggle":true}],["patterns[2]",{"Toggle":true}],["patterns[3]",{"Toggle":true}],["patterns[4]",{"Toggle":true}],["patterns[5]",{"Toggle":true}],["patterns[6]",{"Toggle":true}],["patterns[7]",{"Toggle":true}],["patterns[8]",{"Toggle":true}],["patterns[9]",{"Toggle":true}],["patterns[10]",{"Toggle":true}],["patterns[11]",{"Toggle":true}],["patterns[12]",{"Toggle":true}],["patterns[13]",{"Toggle":true}],["patterns[14]",{"Toggle":true}],["patterns[15]",{"Toggle":true}],["patterns[16]",{"Toggle":false}],["patterns[17]",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[0,160,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false},{"color":[200,0,120,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[230,150,0,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+        );
+        let without = |saved: &StudyTemplate, ids: &[&str]| {
+            let mut saved = saved.clone();
+            saved.inputs.retain(|(id, _)| !ids.contains(&id.as_str()));
+            saved
+        };
+        let mut fresh_styles = bull_flag.clone();
+        fresh_styles.settings =
+            ConfiguredStudy::new(IndicatorFactory::new().create("Bull Flag").unwrap()).settings();
+        let original = [
+            ("original_calculation", Toggle(true)),
+            ("strength", Length(3)),
+        ];
+        let flags = [
+            ("deviation", Number(10.0)),
+            ("rollback", Number(50.0)),
+            ("in_progress", Toggle(false)),
+        ];
+        let triples = [
+            ("tops_tolerance", Number(10.0)),
+            ("intermediate_tolerance", Number(10.0)),
+        ];
+        // A label, the save, the inputs it restores with, the bars, the formation they confirm and
+        // the legend caption it had, without the inputs added since.
+        type Row<'a> = (
+            &'a str,
+            StudyTemplate,
+            Vec<(&'a str, InputValue)>,
+            &'a [Bar],
+            FormationKind,
+            &'a str,
+        );
+        let flag_inputs = [
+            "strength",
+            "min_length",
+            "max_length",
+            "tolerance",
+            "touches",
+            "pole",
+        ];
+        let triple_inputs = [
+            "strength",
+            "min_length",
+            "max_length",
+            "tolerance",
+            "depth",
+            "handle",
+        ];
+        #[rustfmt::skip]
+        let rows: [Row<'_>; 8] = [
+            ("flag", bull_flag.clone(), [&original[..], &flags, &[("max_length", Length(150)), ("pole", Number(6.0))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
+            ("flag without inputs", without(&bull_flag, &flag_inputs), [&original[..], &flags, &[("min_length", Length(8)), ("max_length", Length(120)), ("tolerance", Number(1.0)), ("touches", Length(2)), ("pole", Number(5.0))]].concat(), &flag, BullFlag, "3 8 120 1 2 5"),
+            ("flag without its strength", without(&bull_flag, &["strength"]), [&original[..], &[("max_length", Length(150))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
+            ("flag without its span", without(&bull_flag, &["max_length"]), [&original[..], &[("max_length", Length(120))]].concat(), &flag, BullFlag, "3 8 120 1 2 6"),
+            ("flag with fresh styles", fresh_styles, [&original[..], &flags, &[("max_length", Length(150))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
+            ("triple top", triple_top.clone(), [&original[..], &triples, &[("max_length", Length(200)), ("handle", Number(40.0))]].concat(), &triple, TripleTop, "3 10 200 3 3 40"),
+            ("triple top without inputs", without(&triple_top, &triple_inputs), [&original[..], &triples, &[("min_length", Length(10)), ("max_length", Length(200)), ("tolerance", Number(3.0)), ("depth", Number(3.0)), ("handle", Number(50.0))]].concat(), &triple, TripleTop, "3 10 200 3 3 50"),
+            ("every formation", all, [&original[..], &flags, &triples, &[("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &triple, TripleTop, "3 8 200 2 2 5 3 50"),
+        ];
+        let hidden = |pattern| PlotStyle {
+            color: Color32::from_rgb(120, 123, 134),
+            width: 1.0,
+            pattern,
+            plot_type: PlotType::Line,
+            visible: false,
+        };
+        for (label, saved, inputs, bars, kind, caption) in rows {
+            let mut restored = saved.create().unwrap();
+            let mut again = StudyTemplate::from_study(restored.as_ref())
+                .create()
+                .unwrap();
+            for study in [&restored, &again] {
+                let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+                let id = chart.add_indicator(study.clone_box());
+                assert_eq!(chart.indicator_inputs(id), Some(caption), "{label}");
+            }
+            for study in [&restored, &again] {
+                for (id, expected) in &inputs {
+                    assert_eq!(
+                        value(study.as_ref(), id).as_ref(),
+                        Some(expected),
+                        "{label} {id}"
+                    );
+                }
+            }
+            assert_eq!(again.settings(), restored.settings(), "{label}");
+            let settings = restored.settings();
+            if saved.settings.plots.len() == 3 {
+                assert_eq!(settings.plots[..3], saved.settings.plots, "{label}");
+                assert_eq!(
+                    settings.plots[3..],
+                    [hidden(LineStyle::Solid), hidden(LineStyle::Dotted)],
+                    "{label}"
+                );
+            } else {
+                assert_eq!(settings, saved.settings, "{label}");
+            }
+            for study in [&mut restored, &mut again] {
+                let found = formations(study, bars);
+                assert!(
+                    found.iter().any(|f| (f.kind, f.status, f.confirmed_at)
+                        == (kind, FormationStatus::Confirmed, Some(28))),
+                    "{label}"
+                );
+                let early = formations(study, &bars[..27]);
+                assert!(
+                    early
+                        .iter()
+                        .all(|f| f.status != FormationStatus::InProgress),
+                    "{label}"
+                );
+            }
+            // A stored pane's identity of the same save, upgraded beside the restored study, holds
+            // the values that study restored with.
+            let declared = restored
+                .concrete::<ConfiguredStudy>()
+                .map_or(restored.as_ref(), ConfiguredStudy::declared_study)
+                .inputs();
+            let identity = StudyTemplate {
+                settings: restored.settings(),
+                ..saved.clone()
+            }
+            .upgraded(&saved.name, &declared, true)
+            .unwrap();
+            for (id, stored) in &identity.inputs {
+                assert_eq!(
+                    value(restored.as_ref(), id).as_ref(),
+                    Some(stored),
+                    "{label} {id}"
+                );
+            }
+        }
+
+        // A host that registers the detector under its own name restores it the same way.
+        let mut host = IndicatorFactory::new();
+        host.register("Swing Patterns", || {
+            Box::new(ChartPatterns::new(PatternFamily::Continuation))
+        });
+        let mut mine = bull_flag.clone();
+        mine.name = "Swing Patterns".into();
+        let mut restored = mine.create_with(&host).unwrap();
+        assert_eq!(value(restored.as_ref(), "strength"), Some(Length(3)));
+        assert_eq!(
+            restored.settings().plots[3..],
+            [hidden(LineStyle::Solid), hidden(LineStyle::Dotted)]
+        );
+        assert!(
+            formations(&mut restored, &flag)
+                .iter()
+                .any(|f| (f.kind, f.confirmed_at) == (BullFlag, Some(28)))
+        );
+
+        // A save made since keeps its new inputs and path styles through two restores, and one
+        // with a path style but no style for the last leg keeps the path as saved.
+        let mut since = ConfiguredStudy::new(
+            IndicatorFactory::new()
+                .create("All Chart Patterns")
+                .unwrap(),
+        );
+        for (id, value) in [
+            ("deviation", Number(12.5)),
+            ("rollback", Number(38.2)),
+            ("in_progress", Toggle(false)),
+            ("tops_tolerance", Number(20.0)),
+            ("intermediate_tolerance", Number(30.0)),
+        ] {
+            since.set_input(id, value).unwrap();
+        }
+        let mut settings = since.settings();
+        settings.plots[3] = PlotStyle {
+            color: Color32::from_rgb(0, 160, 80),
+            width: 2.0,
+            ..settings.plots[3]
+        };
+        settings.plots[4] = PlotStyle {
+            pattern: LineStyle::Dashed,
+            visible: false,
+            ..settings.plots[4]
+        };
+        since.apply_settings(&[], settings.clone()).unwrap();
+        let saved = StudyTemplate::from_study(&since);
+        let once = saved.create().unwrap();
+        let twice = StudyTemplate::from_study(once.as_ref()).create().unwrap();
+        let inputs = |study: &dyn Indicator| -> Vec<_> {
+            study
+                .inputs()
+                .into_iter()
+                .map(|input| (input.id, input.value))
+                .collect()
+        };
+        for study in [&once, &twice] {
+            assert_eq!(inputs(study.as_ref()), inputs(&since));
+            assert_eq!(study.settings(), since.settings());
+        }
+        let mut path_only = saved;
+        path_only.settings.plots.truncate(4);
+        assert_eq!(
+            path_only.create().unwrap().settings().plots[3..],
+            [settings.plots[3], hidden(LineStyle::Dotted)]
+        );
     }
 
     /// Older twelve-plot ribbons may omit any default input and retain explicit overrides.
@@ -2707,6 +3264,12 @@ mod tests {
                 vec![("period", Length(1))],
                 vec![("period", Length(1))],
             ),
+            // Saved when the depth counted bars from 1, before projected pivots had a setting.
+            (
+                "ZigZag",
+                vec![("depth", Length(1))],
+                vec![("depth", Length(1)), ("projected_pivots", Toggle(true))],
+            ),
             (
                 "C2C Vol",
                 vec![("period", Length(1)), ("trading_days", Number(0.0))],
@@ -2736,6 +3299,25 @@ mod tests {
                 "VWMA",
                 vec![("plot_offset", Integer(-600))],
                 vec![("plot_offset", Integer(-600))],
+            ),
+            (
+                "SMI",
+                vec![
+                    ("period", Length(20000)),
+                    ("smoothing", Length(5000)),
+                    ("signal_period", Length(5000)),
+                ],
+                vec![
+                    ("period", Length(20000)),
+                    ("smoothing", Length(5000)),
+                    ("signal_period", Length(5000)),
+                ],
+            ),
+            // A pair saved apart keeps both lengths.
+            (
+                "SMI",
+                vec![("smooth1", Length(5000)), ("smooth2", Length(6000))],
+                vec![("smooth1", Length(5000)), ("smooth2", Length(6000))],
             ),
             // Saved under the earlier name.
             (
@@ -2824,26 +3406,71 @@ mod tests {
                 vec![("period_0", Length(30))],
                 vec![("period_0", Length(30)), ("cross_first", Choice(0))],
             ),
-            // Saved before levels were labelled and sessions boxed, both on by default since.
+            // Saved before levels were labelled and sessions boxed, both on by default since, and
+            // before pivots showed prices from daily bars by default.
             (
                 "Pivot Points Standard",
                 vec![("pivots_back", Length(2))],
-                vec![("pivots_back", Length(2)), ("show_labels", Toggle(false))],
+                vec![
+                    ("pivots_back", Length(2)),
+                    ("show_labels", Toggle(false)),
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
+            ),
+            (
+                "Pivot Points Standard",
+                vec![("show_labels", Toggle(true))],
+                vec![
+                    ("show_labels", Toggle(true)),
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
+            ),
+            (
+                "Pivot Points Standard",
+                vec![("show_prices", Toggle(true))],
+                vec![("show_prices", Toggle(true)), ("daily_bars", Toggle(false))],
             ),
             (
                 "Projected Pivot Points",
                 vec![("show_labels", Toggle(true))],
-                vec![("show_labels", Toggle(true))],
+                vec![
+                    ("show_labels", Toggle(true)),
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
             ),
+            // Session lines were solid before they had styles; saved styles restore as saved.
             (
                 "Trading Sessions",
                 vec![("show [0]", Toggle(true))],
-                vec![("boxes", Toggle(false)), ("name_labels", Toggle(false))],
+                vec![
+                    ("boxes", Toggle(false)),
+                    ("name_labels", Toggle(false)),
+                    ("open_line_style", Choice(0)),
+                    ("close_line_style", Choice(0)),
+                    ("average_line_style", Choice(0)),
+                ],
             ),
             (
                 "Trading Sessions",
                 vec![("boxes", Toggle(true))],
                 vec![("boxes", Toggle(true)), ("name_labels", Toggle(true))],
+            ),
+            (
+                "Trading Sessions",
+                vec![
+                    ("boxes", Toggle(true)),
+                    ("open_line_style", Choice(2)),
+                    ("close_line_style", Choice(1)),
+                    ("average_line_style", Choice(2)),
+                ],
+                vec![
+                    ("open_line_style", Choice(2)),
+                    ("close_line_style", Choice(1)),
+                    ("average_line_style", Choice(2)),
+                ],
             ),
             // Saved before the midpoint had a setting, when every profile drew it, and before the
             // volume profile had settings, when its rows were shaded by the TPO value area.
@@ -3000,7 +3627,8 @@ mod tests {
                 vec![],
                 vec![("periods [0]", Length(3)), ("periods [11]", Length(60))],
             ),
-            // Saved before swings could be sized by price and the constructions drawn.
+            // Saved before swings could be sized by price and the constructions drawn, and before
+            // corrections, which keeps impulses in both directions.
             (
                 "Elliott Wave",
                 vec![
@@ -3017,8 +3645,12 @@ mod tests {
                     ("show_developing", Toggle(true)),
                     ("projections", Toggle(false)),
                     ("as_drawings", Toggle(false)),
+                    ("invert", Toggle(false)),
+                    ("legacy_impulses", Toggle(true)),
+                    ("main_waves", Toggle(false)),
                 ],
             ),
+            // Saved before corrections.
             (
                 "Elliott Wave",
                 vec![
@@ -3036,6 +3668,67 @@ mod tests {
                     ("show_developing", Toggle(false)),
                     ("projections", Toggle(true)),
                     ("as_drawings", Toggle(true)),
+                    ("invert", Toggle(false)),
+                    ("legacy_impulses", Toggle(true)),
+                    ("main_waves", Toggle(false)),
+                ],
+            ),
+            // Saved before main waves, which draws its sub-waves alone.
+            (
+                "Elliott Wave",
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                ],
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(false)),
+                ],
+            ),
+            (
+                "Elliott Wave",
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
+                ],
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(1)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
                 ],
             ),
             // Saved without a source while the study read the close: restored on the close.
@@ -3141,6 +3834,7 @@ mod tests {
                 "Volatility Stop" => Some(("multiplier", Number(0.125))),
                 "ASI" => Some(("limit_move", Number(0.075))),
                 "Advance/Decline" => Some(("period", Length(2001))),
+                "SMI" => Some(("period", Length(15001))),
                 _ => None,
             };
             if let Some((id, value)) = refused {
@@ -3178,15 +3872,42 @@ mod tests {
                 "{name}"
             );
         }
-        // Literal defaults saved on origin/main c629fa9da retain their sources and styles.
+        // Literal defaults saved on origin/main retain their sources, styles and toggles: c629fa9da
+        // for the first two, b6346e7a9 for Pivot Points Standard with prices and daily bars off.
         for (text, expected) in [
             (
                 r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
                 vec![("exchange", Choice(0))],
             ),
+            // Saved on origin/main b6346e7a9 with every session line shown, before the lines had
+            // styles: they restore solid.
+            (
+                r#"{"name":"Trading Sessions","inputs":[["show [0]",{"Toggle":true}],["name [0]",{"Text":"Tokyo"}],["start [0]",{"TimeOfDay":"09:00"}],["end [0]",{"TimeOfDay":"15:00"}],["zone [0]",{"TimeZone":"Asia/Tokyo"}],["show [1]",{"Toggle":true}],["name [1]",{"Text":"London"}],["start [1]",{"TimeOfDay":"08:30"}],["end [1]",{"TimeOfDay":"16:30"}],["zone [1]",{"TimeZone":"Europe/London"}],["show [2]",{"Toggle":true}],["name [2]",{"Text":"New York"}],["start [2]",{"TimeOfDay":"09:30"}],["end [2]",{"TimeOfDay":"16:00"}],["zone [2]",{"TimeZone":"America/New_York"}],["boxes",{"Toggle":true}],["name_labels",{"Toggle":true}],["range_labels",{"Toggle":false}],["average_labels",{"Toggle":false}],["open_lines",{"Toggle":true}],["close_lines",{"Toggle":true}],["average_lines",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TradingSessions.html","plots":[{"color":[6,15,38,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[38,23,0,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[1,23,19,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":0,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,1,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("open_line_style", Choice(0)),
+                    ("close_line_style", Choice(0)),
+                    ("average_line_style", Choice(0)),
+                ],
+            ),
             (
                 r#"{"name":"52W High/Low","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Week52HighLowLevels.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[233,30,99,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
                 vec![("high_source", Choice(1)), ("low_source", Choice(1))],
+            ),
+            (
+                r#"{"name":"Pivot Points Standard","inputs":[["method",{"Choice":0}],["timeframe",{"Choice":0}],["pivots_back",{"Length":15}],["show_labels",{"Toggle":true}],["show_prices",{"Toggle":false}],["label_side",{"Choice":0}],["daily_bars",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.PivotPoints.html","plots":[{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,9,0,16],"untagged_plots":[0,1,2,3,4,5,6,7,8,9,10],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("show_prices", Toggle(false)),
+                    ("daily_bars", Toggle(false)),
+                ],
+            ),
+            // Saved on origin/main b6346e7a9 with lengths longer than an edit takes now.
+            (
+                r#"{"name":"SMI","inputs":[["period",{"Length":20000}],["smoothing",{"Length":5000}],["signal_period",{"Length":5000}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.StochasticMomentumIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[60,62,67,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[4,10,26,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[{"colors":[[38,88,40,128],[0,0,0,0]],"visible":true},{"colors":[[0,0,0,0],[121,27,35,128]],"visible":true}]},"visible":true,"scale":"Independent"}"#,
+                vec![
+                    ("period", Length(20000)),
+                    ("smoothing", Length(5000)),
+                    ("signal_period", Length(5000)),
+                ],
             ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
@@ -3664,6 +4385,8 @@ mod tests {
         let inputs = study.inputs();
         for (id, kept) in [
             ("deviation_percent", Number(3.0)),
+            ("depth", Length(10)),
+            ("projected_pivots", Toggle(true)),
             ("price_labels", Toggle(true)),
             ("change_labels", Toggle(true)),
             ("change_mode", Choice(1)),
@@ -3691,7 +4414,9 @@ mod tests {
     /// input labels retain the ids, values and styles of the saved studies. Booker Reversal and
     /// Ziv Ghost Pivots saved before their marks changed keep their colours and crosses, and
     /// Booker levels saved as whole numbers restore as the same decimals. A Parabolic SAR saved
-    /// with its two trend plots restores one, as the chart showed it.
+    /// with its two trend plots restores one, as the chart showed it. A Lunar Phases saved before
+    /// it tinted the waxing and waning bars restores its circles as saved and the tints hidden,
+    /// and saving it again keeps them so.
     #[test]
     fn saved_studies_keep_the_plots_they_had_before_their_defaults_gained_more() {
         // Literal defaults saved on origin/main 834e0d769, before interval anchors and smoothing.
@@ -3890,7 +4615,20 @@ mod tests {
         ] {
             let saved: StudyTemplate = serde_json::from_str(saved).unwrap();
             let restored = saved.create().unwrap();
-            assert_eq!(restored.settings(), saved.settings, "{} styles", saved.name);
+            let mut expected = saved.settings.clone();
+            if saved.name == "Higher Interval Candles" {
+                expected.plot_variants = vec![
+                    vec![crate::studies::PlotVariant::new(
+                        "Fill",
+                        Color32::from_rgba_premultiplied(0, 45, 41, 77),
+                    )],
+                    vec![crate::studies::PlotVariant::new(
+                        "Fill",
+                        Color32::from_rgba_premultiplied(74, 20, 16, 77),
+                    )],
+                ];
+            }
+            assert_eq!(restored.settings(), expected, "{} styles", saved.name);
             let inputs = restored.inputs();
             for (id, value) in &saved.inputs {
                 let input = inputs.iter().find(|input| input.id == *id).unwrap();
@@ -4241,6 +4979,12 @@ mod tests {
         restored.calculate(&bars);
         fresh.calculate(&bars);
         for at in 0..bars.len() {
+            if restored.values().value(2, at).is_some() {
+                assert_eq!(
+                    restored.plot_color(2, at),
+                    Some(Color32::from_rgb(230, 81, 0))
+                );
+            }
             for line in 0..6 {
                 assert_eq!(
                     restored.values().value(line, at),
@@ -4275,6 +5019,7 @@ mod tests {
                 "Coverage"
             ]
         );
+        let older = saved;
         // The same study as saved once it had table inputs, its buy and neutral colours edited,
         // keeps the colours of its columns: those inputs colour its table alone.
         let saved: StudyTemplate = serde_json::from_str(
@@ -4300,6 +5045,85 @@ mod tests {
                 Color32::GOLD
             ]]
         );
+        // So does one saved on origin/main 4a2355d72, once its components had no inputs, with its
+        // neutral colour edited to gold and its moving averages shown in orange, and the one from
+        // before the table inputs where a host's constructor sets that neutral colour. They keep
+        // them when it is edited again. A study saved with its rating colours unedited, saved since
+        // or created under host defaults that name a colour alone shades its columns in them. Flat
+        // bars score zero, which draws the neutral colour at half opacity.
+        let later: StudyTemplate = serde_json::from_str(
+            r#"{"name":"Technical Ratings","inputs":[["basis",{"Choice":0}],["table_intervals",{"Toggle":false}],["table_timeframes [0]",{"Timeframe":"Hour1"}],["table_timeframes [1]",{"Timeframe":"Hour4"}],["table_timeframes [2]",{"Timeframe":"Day1"}],["table_timeframes [3]",{"Timeframe":"Week1"}],["table_timeframes [4]",{"Timeframe":"Month1"}],["table_position",{"Choice":8}],["table_size",{"Choice":2}],["table_strong_buy_color",{"Color":[41,98,255,255]}],["table_buy_color",{"Color":[91,156,246,255]}],["table_neutral_color",{"Color":[255,215,0,255]}],["table_sell_color",{"Color":[239,154,154,255]}],["table_strong_sell_color",{"Color":[244,67,54,255]}],["table_header_color",{"Color":[41,91,121,255]}],["table_text_color",{"Color":[255,255,255,255]}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TechnicalRatings.html","plots":[{"color":[230,81,0,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[46,78,123,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,77,77,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[11,11,12,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        )
+        .unwrap();
+        let recolored = || {
+            let mut study =
+                ConfiguredStudy::new(Box::new(crate::studies::TechnicalRatings::default()));
+            let gold = InputValue::Color(Color32::GOLD);
+            study.set_input("table_neutral_color", gold).unwrap();
+            study
+        };
+        let mut host = IndicatorFactory::new();
+        host.register("Technical Ratings", move || Box::new(recolored()));
+        let mut defaults = StudyTemplate::from_study(&recolored());
+        defaults
+            .inputs
+            .retain(|(id, _)| id == "table_neutral_color");
+        let mut themed = IndicatorFactory::new();
+        themed.set_defaults(&[defaults]).unwrap();
+        let mut flat = bars.clone();
+        for bar in &mut flat {
+            (bar.open, bar.high, bar.low, bar.close) = (100.0, 100.25, 99.75, 100.0);
+        }
+        let drawn = |study: &mut Box<dyn Indicator>| {
+            study.calculate(&flat);
+            assert_eq!(study.values().value(2, 259), Some(0.0));
+            [0, 2].map(|line| study.plot_color(line, 259).unwrap())
+        };
+        let orange = Color32::from_rgb(230, 81, 0);
+        let grey = Color32::from_rgba_premultiplied(84, 87, 94, 128);
+        let gold = Color32::from_rgba_premultiplied(128, 108, 0, 128);
+        let red = Color32::from_rgba_premultiplied(128, 0, 0, 128);
+        for (mut study, columns, kept) in [
+            (older.create().unwrap(), [grey, orange], false),
+            (saved.create().unwrap(), [grey, grey], true),
+            (later.create().unwrap(), [orange, grey], true),
+            (older.create_with(&host).unwrap(), [grey, orange], true),
+            (
+                StudyTemplate::from_study(&recolored()).create().unwrap(),
+                [gold, gold],
+                false,
+            ),
+            (
+                themed.create("Technical Ratings").unwrap(),
+                [gold, gold],
+                false,
+            ),
+        ] {
+            // As restored or created, then saved and restored again.
+            for _ in 0..2 {
+                assert_eq!(drawn(&mut study), columns);
+                let json = serde_json::to_string(&StudyTemplate::from_study(study.as_ref()));
+                let saved: StudyTemplate = serde_json::from_str(&json.unwrap()).unwrap();
+                study = saved.create().unwrap();
+            }
+            study
+                .set_input("table_neutral_color", InputValue::Color(Color32::RED))
+                .unwrap();
+            let edited = columns.map(|color| if kept || color == orange { color } else { red });
+            assert_eq!(drawn(&mut study), edited);
+        }
+        // A drawing stored in that study's pane on origin/main finds the study restored, and the
+        // one a host recolours itself.
+        #[cfg(all(feature = "widget", feature = "drawings"))]
+        for study in [later.create().unwrap(), Box::new(recolored())] {
+            let pane = serde_json::from_str(
+                r#"{"studies":[["Technical Ratings",[["basis",{"Choice":0}],["table_intervals",{"Toggle":false}],["table_timeframes [0]",{"Timeframe":"Hour1"}],["table_timeframes [1]",{"Timeframe":"Hour4"}],["table_timeframes [2]",{"Timeframe":"Day1"}],["table_timeframes [3]",{"Timeframe":"Week1"}],["table_timeframes [4]",{"Timeframe":"Month1"}],["table_position",{"Choice":8}],["table_size",{"Choice":2}],["table_strong_buy_color",{"Color":[41,98,255,255]}],["table_buy_color",{"Color":[91,156,246,255]}],["table_neutral_color",{"Color":[255,215,0,255]}],["table_sell_color",{"Color":[239,154,154,255]}],["table_strong_sell_color",{"Color":[244,67,54,255]}],["table_header_color",{"Color":[41,91,121,255]}],["table_text_color",{"Color":[255,255,255,255]}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]]]],"rank":0}"#,
+            )
+            .unwrap();
+            let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+            let id = chart.add_indicator(study);
+            assert_eq!(chart.stored_pane_owner(&pane), Some(id.0));
+        }
         for basis in [0, 1, 2] {
             let mut study =
                 ConfiguredStudy::new(Box::new(crate::studies::TechnicalRatings::default()));
@@ -4439,6 +5263,31 @@ mod tests {
         expected.price_line_plots = vec![0];
         expected.untagged_plots = vec![0];
         assert_eq!(restored.settings(), expected);
+
+        // Saved on origin/main b6346e7a9, with the New Moon recoloured and the Full Moon hidden.
+        let saved: StudyTemplate = serde_json::from_str(
+            r#"{"name":"Lunar Phases","inputs":[["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.LunarPhases.html","plots":[{"color":[255,0,0,255],"width":2.0,"pattern":"Solid","plot_type":"Circles","visible":true},{"color":[128,128,128,128],"width":2.0,"pattern":"Solid","plot_type":"Circles","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[1,3,8,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+        )
+        .unwrap();
+        let restored = saved.create().unwrap();
+        let mut expected = saved.settings.clone();
+        expected
+            .plots
+            .extend(
+                [palette::BLUE, palette::WHITE].map(|color| crate::studies::PlotStyle {
+                    color: color.gamma_multiply_u8(13),
+                    width: 1.0,
+                    pattern: crate::model::LineStyle::Solid,
+                    plot_type: PlotType::BackgroundColor,
+                    visible: false,
+                }),
+            );
+        expected.plot_variants.resize(4, Vec::new());
+        assert_eq!(restored.settings(), expected);
+        let again = StudyTemplate::from_study(restored.as_ref())
+            .create()
+            .unwrap();
+        assert_eq!(again.settings(), expected);
     }
 
     /// A Connors RSI saved with guides at 70, 50 and 30 and a Correlation Coefficient saved with
@@ -4505,6 +5354,19 @@ mod tests {
         use crate::studies::{CustomIndicator, IndicatorValue, InputKind};
         use InputValue::{Length, Number};
         let millis = || InputKind::Number(0.0, 1e13);
+        let patterns = || {
+            vec![
+                ("strength", Length(3), InputKind::Length(1, 50)),
+                ("min_length", Length(8), InputKind::Length(1, 500)),
+                ("max_length", Length(120), InputKind::Length(1, 5000)),
+                ("tolerance", Number(1.0), InputKind::Number(0.0, 100.0)),
+                (
+                    "original_calculation",
+                    InputValue::Toggle(false),
+                    InputKind::Toggle,
+                ),
+            ]
+        };
         let rows = [
             ("RSI", vec![], 1),
             (
@@ -4575,6 +5437,10 @@ mod tests {
                 vec![("start_time", Number(1_772_838_000_500.0), millis())],
                 1,
             ),
+            // A host's own patterns that share the detector's swing inputs and its switch keep
+            // their styles, and the switch's default where a save leaves it out.
+            ("Bull Flag", patterns(), 3),
+            ("Host Patterns", patterns(), 5),
         ];
         let mut factory = IndicatorFactory::new();
         for (name, inputs, lines) in rows.clone() {
@@ -4615,6 +5481,9 @@ mod tests {
             if name == "Woodies CCI" {
                 // A host's default source is its own even when an older save leaves it out.
                 saved.inputs.retain(|(id, _)| id != "source");
+            }
+            if name == "Host Patterns" {
+                saved.inputs.retain(|(id, _)| id != "original_calculation");
             }
             let mut restored = saved
                 .create_with(&factory)

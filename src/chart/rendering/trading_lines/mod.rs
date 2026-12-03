@@ -463,6 +463,7 @@ pub(crate) fn coverage_text(ctx: &egui::Context, coverage: (f64, f64)) -> String
 /// [`TradingLines::tags`]. A stop-limit order draws its stop and its limit as two lines joined
 /// at the node column; each is dragged on its own, and exits follow the stop.
 /// Equal prices share one line and move together.
+/// Positions without a reported average have no entry line; their priced exit orders still draw.
 pub fn render_trading_lines<'a>(
     ui: &mut Ui,
     mapping: &ChartMapping,
@@ -480,6 +481,9 @@ pub fn render_trading_lines<'a>(
     let mut submitted = None;
 
     for position in positions.iter().filter(|_| options.show_positions) {
+        let Some(entry) = position.known_average_price() else {
+            continue;
+        };
         let mut position_options = options.clone();
         let held = held_exits(position, orders.iter().copied());
         position_options.take_profit &= !held.0;
@@ -488,7 +492,7 @@ pub fn render_trading_lines<'a>(
             ui,
             mapping,
             &position_options,
-            position,
+            (position, entry),
             held,
             options
                 .coverage
@@ -607,12 +611,11 @@ pub fn render_trading_lines<'a>(
             if let Some(own) = look.and_then(|look| look.color) {
                 color = own;
             }
-            // A bracket's result if it is reached, from the entry or, for a market order, the
-            // last price.
-            let entry = parent
-                .map(|p| p.average_price)
-                .or(parent_price)
-                .or(options.last_price);
+            // A held position needs its own basis; a quote is only a fallback for an order.
+            let entry = match parent {
+                Some(position) => position.known_average_price(),
+                None => parent_price.or(options.last_price),
+            };
             let ctx = ui.ctx().clone();
             let body = |price: f64| {
                 if level == Level::Limit {
@@ -627,7 +630,7 @@ pub fn render_trading_lines<'a>(
                                 parent.map_or(direction(request.side), |p| p.quantity.signum());
                             let gain = (price - entry) * sign;
                             let money = gain * quantity * options.point_value;
-                            pnl_text(&ctx, unit, money, gain, entry, sign, options).0
+                            pnl_text(&ctx, unit, money, gain, Some(entry), sign, options).0
                         }
                         _ => name.clone(),
                     }
@@ -677,7 +680,7 @@ pub fn render_trading_lines<'a>(
                 let sign = direction(request.side);
                 let gain = (at - price) * sign;
                 let money = gain * open * options.point_value;
-                pnl_text(&ctx, unit, money, gain, price, sign, options).0
+                pnl_text(&ctx, unit, money, gain, Some(price), sign, options).0
             };
             let exits = if level == Level::Entry
                 && options.order_exits
@@ -749,11 +752,11 @@ pub fn render_trading_lines<'a>(
                 if let Some(stop) = parent_price {
                     connector(ui, mapping, stop, drawn, color);
                 }
-            } else if let Some(parent) = parent {
+            } else if let (Some(parent), Some(entry)) = (parent, entry) {
                 connector(
                     ui,
                     mapping,
-                    parent.average_price,
+                    entry,
                     drawn,
                     options
                         .position_appearance
@@ -1046,7 +1049,7 @@ pub(crate) fn pnl_text(
     unit: PnlUnit,
     money: f64,
     gain: f64,
-    entry: f64,
+    entry: Option<f64>,
     direction: f64,
     options: &TradingLineOptions<'_>,
 ) -> (String, f64) {
@@ -1054,12 +1057,12 @@ pub(crate) fn pnl_text(
         let scale = 10f64.powi(decimals);
         (value * scale).round() / scale
     };
-    let (value, text) = match unit {
-        PnlUnit::Money => {
+    let (value, text) = match (unit, entry) {
+        (PnlUnit::Money, _) => {
             let value = round(money, 2);
             (value, format!("{:.2} {}", value.abs(), options.currency))
         }
-        PnlUnit::Ticks => {
+        (PnlUnit::Ticks, Some(entry)) => {
             let grid = TickGrid::new(options.tick_size, options.tick_tiers);
             let value = if grid.is_flat() {
                 (gain / options.tick_size).round()
@@ -1071,12 +1074,13 @@ pub(crate) fn pnl_text(
                 l10n::format_text(ctx, "{0} ticks", &[("0", value.abs().to_string())]),
             )
         }
-        PnlUnit::Percent if entry != 0.0 && entry.is_finite() => {
+        (PnlUnit::Percent, Some(entry)) if entry != 0.0 && entry.is_finite() => {
             let value = round(gain / entry.abs() * 100.0, 2);
             (value, format!("{:.2}%", value.abs()))
         }
         // A percentage needs a finite, nonzero entry.
-        PnlUnit::Percent => (0.0, "-".to_owned()),
+        (PnlUnit::Percent, Some(_)) => (0.0, "-".to_owned()),
+        (_, None) => return (String::new(), 0.0),
     };
     let sign = if value > 0.0 {
         "+"
@@ -1704,6 +1708,61 @@ mod tests {
     use super::*;
     use crate::model::{OrderId, OrderStatus};
 
+    #[test]
+    fn an_unpriced_holding_draws_its_exit_but_not_an_entry_or_estimated_profit() {
+        let ctx = egui::Context::default();
+        let mut chart = crate::widget::test_frames::chart(&[-10.0], &[10.0]);
+        let holding = Position::without_average_price("SYM", 2.0);
+        let exit = Order::new(
+            OrderId::new("exit"),
+            super::position::exit_request(&holding, PositionBracket::TakeProfit, 4.0),
+            OrderStatus::Working,
+        );
+        let mut options = TradingLineOptions::new("USD", 0.25);
+        options.last_price = Some(1.0);
+        options.bracket_pnl = Some(PnlUnit::Money);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input(), |ui| {
+            chart.show(ui);
+        })
+        .drop_without_applying_deltas();
+        for (position, expected, label) in [
+            (holding, &[4.0][..], "TP"),
+            (Position::new("SYM", 2.0, 0.0), &[0.0, 4.0], "+8.00 USD"),
+            (Position::new("SYM", 2.0, -2.0), &[-2.0, 4.0], "+12.00 USD"),
+        ] {
+            let output = ctx.run_ui(input(), |ui| {
+                chart.show(ui);
+                let lines = render_trading_lines(
+                    ui,
+                    &chart.get_chart_mapping(),
+                    [&exit],
+                    [&position],
+                    &options,
+                );
+                assert_eq!(
+                    lines
+                        .tags
+                        .iter()
+                        .map(|(price, _)| *price)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            });
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)),
+                "exit label {label}"
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
     /// Order, bracket and position labels keep the account tables' quantity text.
     #[test]
     fn labels_write_quantities_in_the_host_text_or_at_their_own_decimals() {
@@ -1932,7 +1991,15 @@ mod tests {
             (f64::NAN, 1.0, "-", 0.0),
         ] {
             assert_eq!(
-                pnl_text(&ctx, PnlUnit::Percent, gain, gain, entry, 1.0, &options),
+                pnl_text(
+                    &ctx,
+                    PnlUnit::Percent,
+                    gain,
+                    gain,
+                    Some(entry),
+                    1.0,
+                    &options
+                ),
                 (expected.to_owned(), value)
             );
         }
@@ -1951,7 +2018,15 @@ mod tests {
             (25.0, -0.1, 1.0, ("-5 ticks", -5.0)),
         ] {
             assert_eq!(
-                pnl_text(&ctx, PnlUnit::Ticks, 0.0, gain, entry, direction, &options),
+                pnl_text(
+                    &ctx,
+                    PnlUnit::Ticks,
+                    0.0,
+                    gain,
+                    Some(entry),
+                    direction,
+                    &options
+                ),
                 (expected.0.to_owned(), expected.1),
                 "{entry} {gain} {direction}"
             );

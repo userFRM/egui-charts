@@ -436,10 +436,8 @@ impl Chart {
         if footprint_range.is_some_and(|before| before != self.state.visible_range())
             && !ui.ctx().will_discard()
             && self.can_scroll_prepared_footprints()
-            && let Some(mut link) = self.feed_link.take()
         {
-            self.scroll_footprints(&mut link);
-            self.feed_link = Some(link);
+            self.scroll_footprints();
         }
         self.record_host_events(ui);
         let needs_info = response.clicked()
@@ -903,14 +901,43 @@ impl Chart {
         let mut time_response =
             shared_plot.map_or_else(|| response.clone(), |plot| response.union(plot.clone()));
         time_response.flags.remove(readout_flags);
-        // Handle tracking mode
-        self.handle_tracking_mode(ui, &time_response);
 
         // Request focus on hover for keyboard shortcuts
         self.request_focus_if_needed(&mut time_response);
 
         // Handle keyboard shortcuts
+        let presses = |events: &[egui::Event]| {
+            use egui::Key::{Enter, Space};
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Enter | Space,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        // `raw` keeps the presses a host dispatched before showing the chart; only `events` has
+        // those it added itself.
+        let pressed = ui.input(|i| presses(&i.raw.events).max(presses(&i.events)));
         self.handle_keyboard_shortcuts(ui, &time_response, chart_width, chart_rect.min.x);
+        // egui reads Enter or Space on the focused chart as a click. A key a shortcut took, such as
+        // Enter finishing a path, is not also a click at the pointer, nor are the repeats of a held
+        // key that came with it.
+        if ui.input(|i| presses(&i.events)) < pressed {
+            for taken in [&mut response, &mut shown, &mut time_response] {
+                taken
+                    .flags
+                    .remove(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
+        }
+        // Handle tracking mode, after the keys: one a shortcut took is not a click that ends it.
+        self.handle_tracking_mode(ui, &time_response);
         // The market order keys press the buttons of the frame the user saw; this frame sets
         // the flag again where it draws them.
         self.quote_buttons = false;
@@ -1178,20 +1205,25 @@ impl Chart {
             ui.ctx().pixels_per_point(),
         );
 
-        #[cfg(feature = "studies")]
-        let execution_profiles = self
+        let session_flow = self
             .feed_link
             .as_ref()
             .and_then(|link| link.footprint.as_ref())
             .map(|flow| flow.view())
             .filter(|_| {
-                self.main_series_visible
+                cfg!(feature = "studies")
+                    && self.main_series_visible
                     && footprint.is_none()
                     && self.replay.is_none()
                     && self.chart_type == ChartType::SessionVolumeProfile
-            })
-            .and_then(|flow| {
-                let first = flow.complete_from()?;
+            });
+        // A missing join does not invalidate complete profile rows before it.
+        let first_profile_bar =
+            session_flow.and_then(|flow| flow.complete_bars(..).next().map(|bar| bar.time));
+        #[cfg(feature = "studies")]
+        let execution_profiles = session_flow
+            .zip(first_profile_bar)
+            .and_then(|(flow, first)| {
                 let candles = self.state.shown()[..end_idx].partition_point(|bar| bar.time < first);
                 let settings = self.trade_profile_settings();
                 let extend = settings.extend_poc || settings.extend_vah || settings.extend_val;
@@ -2056,7 +2088,7 @@ impl Chart {
             })
             .map(|(flow, config)| {
                 let first = if session_profiles {
-                    flow.complete_from()
+                    first_profile_bar
                 } else {
                     flow.bars(..)
                         .find(|bar| flow.complete_at(bar.time) || flow.partial_at(bar.time))
@@ -2580,10 +2612,10 @@ impl Chart {
                 paint_series(&data, params, merged.as_ref().map(|(merged, _)| merged));
                 if let Some((flow, config, candles)) = executions {
                     let has_cells = |bar: &crate::model::Bar| {
-                        session_profiles
-                            || flow.bar_at(bar.time).is_some_and(|source| {
-                                flow.complete_at(source.time) || flow.partial_at(source.time)
-                            })
+                        flow.bar_at(bar.time).is_some_and(|source| {
+                            flow.complete_at(source.time)
+                                || (!session_profiles && flow.partial_at(source.time))
+                        })
                     };
                     let mut first = start_idx + candles;
                     // A bar nothing traded in shows its candle among the cells.
@@ -2799,12 +2831,14 @@ impl Chart {
                     rendering::PlotLayer::Foreground,
                 );
             }
-            crate::chart::indicators::plots::paint_price_segments(
-                &clipped_painter,
-                study.as_ref(),
-                &price_map,
-                &coords,
-            );
+            if study.segments_on_price() {
+                crate::chart::indicators::plots::paint_price_segments(
+                    &clipped_painter,
+                    study.as_ref(),
+                    &price_map,
+                    &coords,
+                );
+            }
             if study.labels_on_price() {
                 crate::chart::indicators::plots::paint_labels(
                     &clipped_painter,

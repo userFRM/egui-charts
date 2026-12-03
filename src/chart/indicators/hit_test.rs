@@ -3,10 +3,11 @@
 //! Detects clicks on indicator lines (SMA, EMA, etc.) on the main chart
 //! and on indicator panes (RSI, MACD, etc.).
 
-use super::plots::{candle_geometry, zone_rect};
+use super::plots::{candle_geometry, plot_segments, segment_points, zone_rect};
 use super::projection::projection_rect;
 use crate::chart::coords::ChartMapping;
 use crate::chart::hit_test::{HIT_TOLERANCE, point_to_segment_distance};
+use crate::chart::rendering::PlotLayer;
 use crate::studies::{Indicator, PlotType};
 use egui::{Pos2, Rect};
 
@@ -19,7 +20,7 @@ pub struct IndicatorHitResult {
     pub bar_idx: usize,
 }
 
-/// Hit test an overlay indicator
+/// Hit test one painting layer of an overlay indicator.
 ///
 /// Returns the hit result if the click position is on or near the indicator line.
 pub fn hit_test_indicator<F>(
@@ -29,6 +30,7 @@ pub fn hit_test_indicator<F>(
     visible_range: std::ops::Range<usize>,
     coords: &ChartMapping,
     price_to_y: F,
+    layer: PlotLayer,
 ) -> Option<IndicatorHitResult>
 where
     F: Fn(f64) -> f32,
@@ -43,31 +45,53 @@ where
         return None;
     }
 
-    if let Some(bar_idx) = crate::chart::rendering::volume_profile::hit_profile(
-        click_pos,
-        indicator,
-        coords,
-        &price_to_y,
-    ) {
-        return Some(IndicatorHitResult {
-            indicator_idx,
-            bar_idx,
-        });
-    }
+    if layer == PlotLayer::Foreground {
+        if let Some(bar_idx) = crate::chart::rendering::volume_profile::hit_profile(
+            click_pos,
+            indicator,
+            coords,
+            &price_to_y,
+        ) {
+            return Some(IndicatorHitResult {
+                indicator_idx,
+                bar_idx,
+            });
+        }
 
-    #[cfg(feature = "drawings")]
-    if let Some(bar_idx) = hit_drawings(click_pos, indicator, coords, &price_to_y) {
-        return Some(IndicatorHitResult {
-            indicator_idx,
-            bar_idx,
-        });
+        #[cfg(feature = "drawings")]
+        if let Some(bar_idx) = hit_drawings(click_pos, indicator, coords, &price_to_y) {
+            return Some(IndicatorHitResult {
+                indicator_idx,
+                bar_idx,
+            });
+        }
     }
 
     let line_count = indicator.line_count();
+    // Geometry may use styling plots beyond the study's value outputs, as session boxes do.
+    let mut auxiliary: Vec<_> = indicator
+        .zones()
+        .iter()
+        .map(|zone| zone.plot)
+        .chain(indicator.candles().iter().map(|candle| candle.plot))
+        .chain(
+            indicator
+                .projections()
+                .iter()
+                .map(|projection| projection.plot),
+        )
+        .chain(plot_segments(indicator).iter().map(|segment| segment.plot))
+        .filter(|&plot| plot >= line_count)
+        .collect();
+    auxiliary.sort_unstable();
+    auxiliary.dedup();
 
     // Test each line of the indicator
-    for line_idx in 0..line_count {
-        if !indicator.plot_style(line_idx).visible {
+    for line_idx in (0..line_count).chain(auxiliary) {
+        let plot = indicator.plot_style(line_idx);
+        if !plot.visible
+            || (plot.plot_type == PlotType::BackgroundColor) != (layer == PlotLayer::Backgrounds)
+        {
             continue;
         }
         if let Some(bar_idx) = hit_test_indicator_line(
@@ -118,9 +142,9 @@ fn hit_test_indicator_line<F>(
 where
     F: Fn(f64) -> f32,
 {
-    // Plot 0 is hit through the drawings it styles, which the callers test first.
+    // Replaced plots are hit through their drawings, which the callers test first.
     #[cfg(feature = "drawings")]
-    if line_idx == 0 && !indicator.drawings().is_empty() && indicator.drawings_use_plot_style() {
+    if crate::chart::indicators::plots::drawings_replace_plot(indicator, line_idx) {
         return None;
     }
     let mut plot = indicator.plot_style(line_idx);
@@ -129,17 +153,26 @@ where
         return indicator
             .candles()
             .iter()
-            .filter(|candle| candle.plot == line_idx)
-            .find_map(|candle| {
-                let (body, wick) = candle_geometry(candle, coords, bar_spacing, &value_to_y)?;
+            .enumerate()
+            .filter(|(_, candle)| candle.plot == line_idx)
+            .find_map(|(index, candle)| {
+                let (body, wick) = candle_geometry(
+                    candle,
+                    indicator.candle_box(index),
+                    coords,
+                    bar_spacing,
+                    &value_to_y,
+                )?;
                 (body.expand(HIT_TOLERANCE).contains(click_pos)
-                    || point_to_segment_distance(click_pos, wick[0], wick[1])
-                        <= HIT_TOLERANCE + plot.width * 0.5)
-                    .then_some(
-                        coords
-                            .x_to_idx(click_pos.x)
-                            .clamp(candle.bars.start, candle.bars.end - 1),
-                    )
+                    || wick.is_some_and(|wick| {
+                        point_to_segment_distance(click_pos, wick[0], wick[1])
+                            <= HIT_TOLERANCE + plot.width * 0.5
+                    }))
+                .then_some(
+                    coords
+                        .x_to_idx(click_pos.x)
+                        .clamp(candle.bars.start, candle.bars.end - 1),
+                )
             });
     }
     if let Some(zone) = indicator
@@ -172,6 +205,14 @@ where
         })
     {
         return Some(projection.bars.start as usize);
+    }
+    if let Some(segment) = plot_segments(indicator).iter().find(|segment| {
+        segment.plot == line_idx
+            && segment_points(segment, coords, &value_to_y).is_some_and(|[start, end]| {
+                point_to_segment_distance(click_pos, start, end) <= HIT_TOLERANCE + plot.width * 0.5
+            })
+    }) {
+        return Some(segment.start_bar);
     }
     if plot.plot_type == PlotType::Columns
         || (indicator.is_volume() && plot.plot_type == PlotType::Histogram)
@@ -421,7 +462,15 @@ mod tests {
             settings.plots[0].plot_type = kind;
             study.apply_settings(&[], settings).unwrap();
             let found = if overlay {
-                hit_test_indicator(point, &study, 3, visible, coords, |v| 100.0 - v as f32)
+                hit_test_indicator(
+                    point,
+                    &study,
+                    3,
+                    visible,
+                    coords,
+                    |v| 100.0 - v as f32,
+                    PlotLayer::Foreground,
+                )
             } else {
                 hit_test_pane_indicator(point, &study, 3, visible, rect, coords)
             };
@@ -488,7 +537,7 @@ mod tests {
                 study.set_timeframe(crate::model::Timeframe::Hour1);
                 study.set_overlay(overlay);
                 let start: chrono::DateTime<chrono::Utc> = "2024-03-11T00:00:00Z".parse().unwrap();
-                study.calculate(&[
+                let bars = [
                     crate::model::Bar::new(start, 30.0, 80.0, 10.0, 50.0, 1.0),
                     crate::model::Bar::new(
                         start + chrono::TimeDelta::hours(1),
@@ -498,28 +547,45 @@ mod tests {
                         50.0,
                         1.0,
                     ),
-                ]);
-                for visible in [true, false] {
-                    let mut settings = study.settings();
-                    settings.plots[0].visible = visible;
-                    study.apply_settings(&[], settings).unwrap();
-                    for (point, expected) in [
-                        (Pos2::new(99.0, 60.0), true),
-                        (Pos2::new(99.0, 20.0), true),
-                        (Pos2::new(49.0, 20.0), false),
-                    ] {
-                        let found = if overlay {
-                            hit_test_indicator(point, &study, 3, 0..2, &coords, |v| {
-                                100.0 - v as f32
-                            })
-                        } else {
-                            hit_test_pane_indicator(point, &study, 3, 0..2, rect, &coords)
-                        };
-                        assert_eq!(
-                            found.is_some(),
-                            expected && visible,
-                            "candle, overlay {overlay}, {point:?}"
-                        );
+                ];
+                for calculation in [2, 0] {
+                    study
+                        .set_input(
+                            "calculation",
+                            crate::studies::InputValue::Choice(calculation),
+                        )
+                        .unwrap();
+                    study.calculate(&bars);
+                    for visible in [true, false] {
+                        let mut settings = study.settings();
+                        settings.plots[0].visible = visible;
+                        study.apply_settings(&[], settings).unwrap();
+                        for (point, expected) in [
+                            (Pos2::new(99.0, 60.0), true),
+                            (Pos2::new(99.0, 20.0), true),
+                            (Pos2::new(49.0, 20.0), calculation == 0),
+                            (Pos2::new(60.0, 20.0), calculation == 0),
+                            (Pos2::new(60.0, 98.0), false),
+                        ] {
+                            let found = if overlay {
+                                hit_test_indicator(
+                                    point,
+                                    &study,
+                                    3,
+                                    0..2,
+                                    &coords,
+                                    |v| 100.0 - v as f32,
+                                    PlotLayer::Foreground,
+                                )
+                            } else {
+                                hit_test_pane_indicator(point, &study, 3, 0..2, rect, &coords)
+                            };
+                            assert_eq!(
+                                found.is_some(),
+                                expected && visible,
+                                "candle, overlay {overlay}, {point:?}"
+                            );
+                        }
                     }
                 }
             }

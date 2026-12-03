@@ -1483,6 +1483,9 @@ pub(crate) fn without_declarations(source: &str) -> String {
         .filter_map(|(token, _, range)| Some((token?, range)))
         .collect();
     let mut running = String::with_capacity(source.len());
+    // A carriage return that ends a comment ends its line too, which it no longer does once the
+    // comment is blanked; a line feed in its place keeps the line.
+    let ends = comment_line_ends(source);
     let mut copied = 0;
     let mut at = 0;
     while let Some((token, range)) = tokens.get(at) {
@@ -1517,8 +1520,12 @@ pub(crate) fn without_declarations(source: &str) -> String {
             at += 1;
         }
         running.push_str(&source[copied..range.start]);
-        let blank = |c| if matches!(c, '\n' | '\r') { c } else { ' ' };
-        running.extend(source[range.start..end].chars().map(blank));
+        let blank = |(offset, c): (usize, char)| match c {
+            '\r' if ends.contains(&(range.start + offset)) => '\n',
+            '\n' | '\r' => c,
+            _ => ' ',
+        };
+        running.extend(source[range.start..end].char_indices().map(blank));
         copied = end;
     }
     running.push_str(&source[copied..]);
@@ -1697,4 +1704,18 @@ pub(crate) fn pieces(source: &str) -> Vec<(Option<Token<'_>>, Span, Range<usize>
         let start = source.len() - from.len();
         pieces.push((token, span, start..source.len() - reader.rest.len()));
     }
+}
+
+/// Where a lone carriage return ends a `//` comment of `source`, and with it a line, as a line
+/// feed does.
+pub(crate) fn comment_line_ends(source: &str) -> Vec<usize> {
+    let pieces = pieces(source).into_iter();
+    pieces
+        .filter(|(token, _, range)| {
+            let piece = &source[range.clone()];
+            let lone = piece.ends_with('\r') && !source[range.end..].starts_with('\n');
+            token.is_none() && piece.starts_with("//") && lone
+        })
+        .map(|(.., range)| range.end - 1)
+        .collect()
 }
