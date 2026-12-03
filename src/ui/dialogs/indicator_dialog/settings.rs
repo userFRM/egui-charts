@@ -88,6 +88,8 @@ pub struct IndicatorSettingsDialog {
     symbols: Vec<Instrument>,
     /// The id of the input the open search fills.
     symbol_target: Option<String>,
+    /// Where the dialog sat when last shown, after the modal kept it inside the window.
+    rect: Option<egui::Rect>,
     overlay: bool,
     price_scale: bool,
     original: Option<crate::studies::StudySettingsSnapshot>,
@@ -372,6 +374,13 @@ impl IndicatorSettingsDialog {
         true
     }
 
+    /// The screen rectangle of the dialog as last shown, for a host window that must not cover
+    /// it. The modal moves the dialog to fit small windows, so this is not where it was asked
+    /// to open. `None` while no edit is open.
+    pub fn rect(&self) -> Option<egui::Rect> {
+        self.edit.as_ref().and(self.rect)
+    }
+
     /// Whether an edit is open.
     pub fn is_open(&self) -> bool {
         self.edit.is_some()
@@ -472,6 +481,7 @@ impl IndicatorSettingsDialog {
         let title = l10n::format_text(ctx, "{name} settings", &[("name", self.study.as_str())]);
         // The input whose row asked for the symbol search, and the symbol to search from.
         let mut search_for = None;
+        let mut shown = None;
         Modal::new("indicator_settings", title)
             .width(620.0)
             .height(560.0)
@@ -989,7 +999,14 @@ impl IndicatorSettingsDialog {
                     .primary_enabled(valid)
                     .secondary("Cancel")
                     .show(ui);
+                let margin = crate::ui_kit::dialog::dialog_frame(ui.ctx()).total_margin();
+                let content = ui.min_rect();
+                shown = Some(egui::Rect::from_min_max(
+                    content.min - egui::vec2(margin.left, margin.top),
+                    content.max + egui::vec2(margin.right, margin.bottom),
+                ));
             });
+        self.rect = shown;
         // Shown after the settings, so it opens above them and takes their input until it closes.
         if let Some(search) = &mut self.symbol_search {
             if let Some((id, query)) = search_for {

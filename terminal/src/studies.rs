@@ -646,16 +646,18 @@ impl Terminal {
         if !state.indicator_settings.is_open() {
             state.zone_entry = None;
         }
-        if let Some(entry) = &mut state.zone_entry {
+        let dialog = state.indicator_settings.rect();
+        if let Some((entry, dialog)) = state.zone_entry.as_mut().zip(dialog) {
             let mut typed = false;
+            let (pos, pivot) = zone_entry_placement(ctx.content_rect(), dialog);
             egui::Window::new("Session time zone offset")
                 .id(egui::Id::unique("session_zone_offset"))
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .order(egui::Order::Tooltip)
-                // Above the settings dialog, clear of the zone lists that open below their rows.
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 76.0))
+                .pivot(pivot)
+                .fixed_pos(pos)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(l10n::text(ctx, "Time zone offset"));
@@ -728,6 +730,32 @@ impl Terminal {
         if let Err(error) = result {
             self.toasts.error(error);
         }
+    }
+}
+
+/// Room the offset entry needs, with the gap that keeps it off the dialog.
+const ZONE_ENTRY_SIZE: egui::Vec2 = egui::vec2(340.0, 48.0);
+const ZONE_ENTRY_GAP: f32 = 8.0;
+
+/// Where the offset entry sits so it never covers the settings dialog: above it, clear of the
+/// zone lists that open below their rows, else below it, else beside it on the roomier side.
+/// The modal moves the dialog to fit the window, so this follows the dialog as shown.
+fn zone_entry_placement(screen: egui::Rect, dialog: egui::Rect) -> (egui::Pos2, egui::Align2) {
+    let need = ZONE_ENTRY_SIZE.y + ZONE_ENTRY_GAP;
+    if dialog.top() - screen.top() >= need {
+        let at = egui::pos2(dialog.center().x, dialog.top() - ZONE_ENTRY_GAP);
+        return (at, egui::Align2::CENTER_BOTTOM);
+    }
+    if screen.bottom() - dialog.bottom() >= need {
+        let at = egui::pos2(dialog.center().x, dialog.bottom() + ZONE_ENTRY_GAP);
+        return (at, egui::Align2::CENTER_TOP);
+    }
+    if dialog.left() - screen.left() >= screen.right() - dialog.right() {
+        let at = egui::pos2(dialog.left() - ZONE_ENTRY_GAP, dialog.top());
+        (at, egui::Align2::RIGHT_TOP)
+    } else {
+        let at = egui::pos2(dialog.right() + ZONE_ENTRY_GAP, dialog.top());
+        (at, egui::Align2::LEFT_TOP)
     }
 }
 
@@ -870,6 +898,54 @@ mod tests {
             .restore_with(&snapshot, factory)
             .unwrap();
         assert_eq!(zone(&restored), expected);
+    }
+
+    #[test]
+    fn session_zone_entry_stays_off_the_settings_dialog_in_short_windows() {
+        use egui_charts::studies::TradingSessions;
+
+        for size in [SIZE, egui::vec2(1440.0, 600.0)] {
+            let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
+            for _ in 0..4 {
+                frame(&mut terminal, size, vec![]);
+            }
+            let id = terminal
+                .chart_mut()
+                .add_indicator(Box::new(TradingSessions::new()));
+            terminal.open_study_settings(id);
+            for _ in 0..6 {
+                frame(&mut terminal, size, vec![]);
+            }
+
+            let dialog = terminal
+                .studies
+                .indicator_settings
+                .rect()
+                .expect("the settings dialog is open");
+            let entry = terminal
+                .ctx
+                .as_ref()
+                .and_then(|ctx| {
+                    ctx.memory(|memory| memory.area_rect(egui::Id::unique("session_zone_offset")))
+                })
+                .expect("session settings offer an offset entry");
+            assert!(
+                !entry.intersects(dialog),
+                "{size:?}: entry {entry:?} covers dialog {dialog:?}"
+            );
+
+            // The tabs take clicks: Style replaces the Inputs tab's zone choices.
+            let shown = frame(&mut terminal, size, vec![]);
+            assert!(shown.painted_text_at("First session time zone").is_some());
+            let style = shown.text_at("Style").expect("the dialog lists its tabs");
+            assert!(!entry.contains(style), "{size:?}: entry covers the tabs");
+            click(&mut terminal, size, style);
+            let shown = frame(&mut terminal, size, vec![]);
+            assert!(
+                shown.painted_text_at("First session time zone").is_none(),
+                "{size:?}: the Style tab did not take the click"
+            );
+        }
     }
 
     #[test]
