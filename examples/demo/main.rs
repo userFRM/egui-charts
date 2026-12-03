@@ -437,7 +437,7 @@ mod tests {
                             .unwrap()
                             .1
                             .settings()
-                            .plots[3]
+                            .plots[4]
                             .visible
                     };
                     let defaults: Vec<_> = edits.iter().map(|&(_, id, _)| value(&h, id)).collect();
@@ -471,8 +471,9 @@ mod tests {
                         press(&mut h, label);
                     }
                     press(&mut h, "Style");
+                    assert!(h.query_by_label("Target").is_some(), "{name}");
                     assert!(h.query_by_label("In Progress leg").is_some(), "{name}");
-                    press(&mut h, "Formation path");
+                    press(&mut h, "Price line");
                     press(&mut h, "Apply");
                     for (_, id, number) in edits {
                         assert_eq!(value(&h, id), InputValue::Number(number), "{name} {id}");
@@ -480,7 +481,7 @@ mod tests {
                     if let Some((_, id)) = toggle {
                         assert_eq!(value(&h, id), InputValue::Toggle(false), "{name} {id}");
                     }
-                    assert!(!path_shown(&h), "{name} Formation path");
+                    assert!(!path_shown(&h), "{name} Price line");
                 }
             }
         }
