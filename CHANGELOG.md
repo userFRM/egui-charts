@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. With host storage, applied scripts reopen with saved layouts. Hosts can register personal studies with `IndicatorDialog::register_personal_study` or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))
+
 - Brokers can report a holding with `Position::without_average_price`. Its quantity remains visible, its average stays blank in Positions and CSV, and its chart entry line appears when the broker supplies the price. ([#4614](https://github.com/userFRM/egui-charts/issues/4614))
 
 - Brokers can use `Execution::with_id` to correct a retained fill without adding a second row to account history or its CSV export. Correcting the execution time does not skip unloaded history. Zero quantity cannot bust a fill. Fills without IDs still append and keep their last-price behavior on timestamp ties. Within a history page, tied fills keep broker order even when only some have IDs. ([#4575](https://github.com/userFRM/egui-charts/issues/4575))

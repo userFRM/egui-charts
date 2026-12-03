@@ -159,6 +159,7 @@ struct Open {
 pub struct StudyEditor {
     title: String,
     text: String,
+    apply_only: bool,
     /// The text as last opened or saved, to tell whether it was modified.
     saved: String,
     diagnostics: Vec<Diagnostic>,
@@ -200,6 +201,12 @@ impl StudyEditor {
     /// An empty, untitled document.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hides Open and Save for a host that applies studies without managing script documents.
+    pub fn with_apply_only(mut self) -> Self {
+        self.apply_only = true;
+        self
     }
 
     /// Replaces the document, clearing diagnostics, line notes and status and the modified
@@ -361,7 +368,7 @@ impl StudyEditor {
             let label = ui.label(RichText::new(l10n::text(ui.ctx(), "Title")).color(weak));
             let title = TextEdit::singleline(&mut self.title).id(title_editor);
             ui.add(title.desired_width(220.0)).labelled_by(label.id);
-            if self.is_modified() {
+            if !self.apply_only && self.is_modified() {
                 ui.label(RichText::new(l10n::text(ui.ctx(), "Unsaved changes")).color(weak));
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -371,14 +378,16 @@ impl StudyEditor {
                         text: self.text.clone(),
                     };
                 }
-                if Button::new("Save").show(ui).clicked() {
-                    action = StudyEditorAction::Save {
-                        title: self.title.clone(),
-                        text: self.text.clone(),
-                    };
-                }
-                if Button::new("Open").show(ui).clicked() {
-                    action = StudyEditorAction::Open;
+                if !self.apply_only {
+                    if Button::new("Save").show(ui).clicked() {
+                        action = StudyEditorAction::Save {
+                            title: self.title.clone(),
+                            text: self.text.clone(),
+                        };
+                    }
+                    if Button::new("Open").show(ui).clicked() {
+                        action = StudyEditorAction::Open;
+                    }
                 }
                 if !self.examples.is_empty() {
                     ui.menu_button(l10n::text(ui.ctx(), "Examples"), |ui| {

@@ -4,14 +4,16 @@ use super::core::Direction;
 use super::layout::Region;
 use super::{Action, Terminal};
 use egui_charts::scales::{DefaultPriceFormatter, PriceFormatter, instrument_price_precision};
-use egui_charts::services::UserSettings;
+use egui_charts::services::{ConflictChoice, StoreKind, UserSettings};
 use egui_charts::studies::{Indicator, IndicatorFactory, StudySource};
 use egui_charts::ui::Control;
 use egui_charts::ui::context_menu::{ChartContextAction, ContextMenuAction};
+use egui_charts::ui::dialogs::templates::TemplateStore;
 use egui_charts::ui::dialogs::{
     KeyboardShortcutsDialog, SeriesContextMenuAction, StudyContextMenuAction,
 };
 use egui_charts::ui::drawing_toolbar::DrawingToolbarAction;
+use egui_charts::ui::study_editor::{Diagnostic, Severity, StudyEditor, StudyEditorAction};
 use egui_charts::ui::top_toolbar::components::indicator_dialog::{
     IndicatorDialog, IndicatorDialogAction, IndicatorPreferences, IndicatorSettingsDialog,
     StudyEdit,
@@ -21,6 +23,9 @@ use egui_charts::ui::top_toolbar::{SettingsDialog, SymbolSearchDialog, TopToolba
 use egui_charts::ui::widget_bar::{RightBarIcon, WidgetBarAction};
 use egui_charts::widget::settings::ChartSettingsState;
 use egui_charts::widget::{ChartElementId, ChartEvent, PointerTarget, SeriesId};
+use egui_charts_scripting::Script;
+use serde_json::{Value, json};
+use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -32,8 +37,31 @@ pub(super) struct State {
     pub(super) settings: ChartSettingsState,
     pub(super) symbol_search: SymbolSearchDialog,
     shortcuts: KeyboardShortcutsDialog,
+    script_editor: Option<StudyEditor>,
+    script_open: bool,
+    scripts: ScriptCatalog,
     /// The symbol last entered in the recent symbols of the search.
     recorded: Option<String>,
+}
+
+/// Script documents use the same `source` field as the demo's `StoreKind::Scripts` catalog.
+struct ScriptCatalog {
+    store: TemplateStore<Value>,
+    loaded: bool,
+    writing: Option<String>,
+    /// These local sources are available to run, but a fresh terminal cannot read them yet.
+    unsaved: HashSet<String>,
+}
+
+impl Default for ScriptCatalog {
+    fn default() -> Self {
+        Self {
+            store: TemplateStore::new(StoreKind::Scripts),
+            loaded: false,
+            writing: None,
+            unsaved: HashSet::new(),
+        }
+    }
 }
 
 impl Terminal {
@@ -69,10 +97,12 @@ impl Terminal {
         if let Some(storage) = &self.services.storage {
             state.settings_dialog.templates.set_storage(storage.clone());
             state.symbol_search.set_storage(storage.clone());
+            state.scripts.store.set_storage(storage.clone());
         }
     }
 
-    pub(super) fn studies_poll(&mut self, _ctx: &egui::Context) {
+    pub(super) fn studies_poll(&mut self, ctx: &egui::Context) {
+        self.poll_script_storage(ctx);
         // Whichever way the symbol changed, the search lists it among the recent ones.
         let instrument = self.chart().instrument().cloned();
         if let Some(instrument) = instrument
@@ -81,6 +111,61 @@ impl Terminal {
             self.studies.symbol_search.record_symbol(&instrument);
             self.studies.recorded = Some(instrument.symbol);
         }
+    }
+
+    pub(super) fn poll_script_storage(&mut self, ctx: &egui::Context) -> bool {
+        let state = &mut self.studies;
+        let scripts = &mut state.scripts;
+        scripts.store.poll(ctx);
+        if !scripts.loaded && scripts.store.ready() {
+            let factory = IndicatorFactory::new();
+            for (title, document) in scripts.store.entries() {
+                if let Some(source) = document.get("source").and_then(Value::as_str)
+                    && let Ok(script) = Script::compile(title.as_str(), source, &factory)
+                    && !script.places_orders()
+                {
+                    state
+                        .indicators
+                        .register_personal_study(title, move || Box::new(script.study()));
+                }
+            }
+            scripts.loaded = true;
+        }
+        if let Some(name) = scripts.writing.as_deref() {
+            let error = if scripts.store.storage_conflict() == Some(name) {
+                scripts
+                    .store
+                    .resolve_storage_conflict(name, ConflictChoice::ReloadRemote);
+                Some("The script changed in storage. Apply again to save this version.".to_owned())
+            } else {
+                scripts.store.error.clone()
+            };
+            if let Some(error) = error {
+                scripts.writing = None;
+                if let Some(editor) = &mut state.script_editor {
+                    editor.apply_result(Err(format!("Script not saved: {error}")));
+                }
+            } else if scripts.store.ready() {
+                scripts.unsaved.remove(name);
+                scripts.writing = None;
+            }
+        }
+        scripts.unsaved.is_empty()
+    }
+
+    pub(super) fn script_catalog_loaded(&self) -> bool {
+        self.studies.scripts.loaded || self.studies.scripts.store.error.is_some()
+    }
+
+    pub(super) fn retry_script_catalog(&mut self) {
+        let scripts = &mut self.studies.scripts;
+        if !scripts.loaded && scripts.store.error.is_some() {
+            scripts.store.reload();
+        }
+    }
+
+    pub(super) fn is_script_unsaved(&self, name: &str) -> bool {
+        self.studies.scripts.unsaved.contains(name)
     }
 
     pub(super) fn studies_show(&mut self, ui: &mut egui::Ui, region: Region) {
@@ -177,6 +262,7 @@ impl Terminal {
             || state.settings_dialog.is_open
             || state.symbol_search.is_open()
             || state.shortcuts.is_open
+            || state.script_open
     }
 
     fn perform_chart_menu(&mut self, menu: ContextMenuAction) -> Option<Action> {
@@ -265,7 +351,13 @@ impl Terminal {
     /// Adds `study` as one undoable step, captioned with its inputs. A chart at its study cap
     /// refuses it and the user is told.
     fn add_study(&mut self, study: Box<dyn Indicator>) {
-        let added = self.user_action(|terminal| {
+        if let Err(error) = self.try_add_study(study) {
+            self.toasts.error(format!("Study not added: {error}"));
+        }
+    }
+
+    fn try_add_study(&mut self, study: Box<dyn Indicator>) -> Result<(), String> {
+        self.user_action(|terminal| {
             let chart = terminal.chart_mut();
             chart
                 .try_add_indicator(study)
@@ -273,10 +365,104 @@ impl Terminal {
                     chart.set_indicator_inputs(*id, "");
                 })
                 .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(super) fn open_study_script(&mut self) {
+        self.retry_script_catalog();
+        self.studies.script_open = true;
+        self.studies.script_editor.get_or_insert_with(|| {
+            let mut editor = StudyEditor::new().with_apply_only();
+            editor.open_document(
+                "Scripted Volume Delta",
+                r#"plot("Delta", study("Volume Delta", lower_interval = "1min"));"#,
+            );
+            editor
         });
-        if let Err(error) = added {
-            self.toasts.error(format!("Study not added: {error}"));
+    }
+
+    fn show_study_script(&mut self, ctx: &egui::Context) {
+        let state = &mut self.studies;
+        if !state.script_open {
+            return;
         }
+        let Some(editor) = &mut state.script_editor else {
+            return;
+        };
+        let action = egui::Window::new("Script editor")
+            .id(egui::Id::unique("terminal_study_script"))
+            .open(&mut state.script_open)
+            .default_size([600.0, 300.0])
+            .show(ctx, |ui| editor.show(ui))
+            .and_then(|response| response.inner);
+        let Some(StudyEditorAction::Apply { title, text }) = action else {
+            return;
+        };
+        let title = title.trim();
+        if title.is_empty() {
+            editor.set_diagnostics(Vec::new());
+            editor.apply_result(Err("Enter a title for the study.".to_owned()));
+            return;
+        }
+        let mut diagnostics = Vec::new();
+        let result = match Script::compile(title, &text, &IndicatorFactory::new()) {
+            Ok(script) if script.places_orders() => {
+                Err("The script editor applies studies. Order scripts are strategies.".to_owned())
+            }
+            Ok(script) => self.apply_study_script(script, text),
+            Err(error) => {
+                let message = error.to_string();
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    message.clone(),
+                    error.span(&text),
+                ));
+                Err(message)
+            }
+        };
+        if let Some(editor) = &mut self.studies.script_editor {
+            editor.set_diagnostics(diagnostics);
+            editor.apply_result(result);
+        }
+    }
+
+    fn apply_study_script(&mut self, script: Script, source: String) -> Result<(), String> {
+        let has_storage = self.services.storage.is_some();
+        if has_storage && !self.studies.scripts.store.ready() {
+            self.retry_script_catalog();
+            return Err("The script catalog is not ready.".to_owned());
+        }
+        let title = script.name().to_owned();
+        let scripts = &self.studies.scripts;
+        let retry = scripts.unsaved.contains(&title)
+            && scripts
+                .store
+                .entries()
+                .get(&title)
+                .and_then(|document| document.get("source"))
+                .and_then(Value::as_str)
+                == Some(&source)
+            && self
+                .chart()
+                .indicators()
+                .any(|(_, study)| study.registered_name() == title);
+        if !retry {
+            self.try_add_study(Box::new(script.study()))?;
+        }
+        let state = &mut self.studies;
+        if has_storage {
+            state
+                .scripts
+                .store
+                .save(&title, json!({ "source": source }))?;
+            state.scripts.unsaved.insert(title.clone());
+            state.scripts.writing = Some(title.clone());
+        }
+        state
+            .indicators
+            .register_personal_study(&title, move || Box::new(script.study()));
+        Ok(())
     }
 
     fn remove_all_studies(&mut self) {
@@ -416,6 +602,7 @@ impl Terminal {
         for action in emitted {
             self.emit(action);
         }
+        self.show_study_script(ctx);
     }
 
     /// Applies the inputs and styles the study settings dialog returned as one undoable step.
@@ -446,6 +633,313 @@ mod tests {
     use egui_charts::studies::{InputValue, SMA};
     use egui_charts::ui::dialogs::SeriesContextMenuAction;
     use egui_charts::widget::settings::{BackgroundType, PrecisionMode, WatermarkMode};
+
+    #[test]
+    fn applied_scripts_reopen_with_terminal_layouts() {
+        use egui::{Key, Modifiers};
+        use egui_charts::ui::top_toolbar::LayoutAction;
+
+        let title = "Scripted Volume Delta";
+        let storage = Arc::new(MemoryStorage::default());
+        let make = || Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
+        let open_and_apply = |terminal: &mut Terminal| {
+            for _ in 0..6 {
+                frame(terminal, SIZE, vec![]);
+            }
+            terminal.run(Action::TopToolbar(TopToolbarAction::OpenQuickSearch));
+            frame(
+                terminal,
+                SIZE,
+                vec![Event::Text("Script editor".to_owned())],
+            );
+            frame(
+                terminal,
+                SIZE,
+                vec![test_support::key(Key::Enter, Modifiers::NONE)],
+            );
+            let position = (0..6)
+                .find_map(|_| frame(terminal, SIZE, vec![]).painted_text_at("Apply"))
+                .expect("the editor offers Apply");
+            click(terminal, SIZE, position);
+            assert!(
+                terminal
+                    .chart()
+                    .indicators()
+                    .any(|(_, study)| study.name() == title)
+            );
+        };
+        let mut session = make();
+        open_and_apply(&mut session);
+        session
+            .chart()
+            .snapshot_with(session.studies.indicators.factory())
+            .unwrap();
+        assert!(session.flush_storage());
+
+        let mut terminal = make().with_storage(storage.clone());
+        for _ in 0..6 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        storage.hold();
+        open_and_apply(&mut terminal);
+        terminal.run(Action::Layout(LayoutAction::SaveAs("Pending".into())));
+        assert!(storage.get(StoreKind::Layouts, "Pending").is_none());
+        assert!(!terminal.flush_storage());
+        storage.reject_held();
+        assert!(!terminal.flush_storage());
+        terminal.run(Action::Layout(LayoutAction::SaveAs("Failed".into())));
+        assert!(storage.get(StoreKind::Layouts, "Failed").is_none());
+        assert!(storage.get(StoreKind::Scripts, title).is_none());
+
+        let position = frame(&mut terminal, SIZE, vec![])
+            .painted_text_at("Apply")
+            .unwrap();
+        click(&mut terminal, SIZE, position);
+        assert!(terminal.flush_storage());
+        assert_eq!(
+            terminal
+                .chart()
+                .indicators()
+                .filter(|(_, study)| study.name() == title)
+                .count(),
+            1
+        );
+        let saved = storage
+            .get(StoreKind::Scripts, title)
+            .expect("saved script source");
+        let document: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert!(
+            document["template"]["source"]
+                .as_str()
+                .unwrap()
+                .contains("lower_interval")
+        );
+        terminal.run(Action::Layout(LayoutAction::SaveAs("With volume".into())));
+        assert!(storage.get(StoreKind::Layouts, "With volume").is_some());
+
+        for fail_at_startup in [false, true] {
+            if fail_at_startup {
+                storage.fail_next_script_list();
+            }
+            let mut fresh = make().with_storage(storage.clone());
+            fresh.run(Action::Layout(LayoutAction::Open("With volume".into())));
+            for _ in 0..8 {
+                frame(&mut fresh, SIZE, vec![]);
+            }
+            if fail_at_startup {
+                assert!(fresh.studies.scripts.store.error.is_some());
+                assert!(
+                    !fresh
+                        .chart()
+                        .indicators()
+                        .any(|(_, study)| study.name() == title)
+                );
+                fresh.run(Action::Layout(LayoutAction::Open("With volume".into())));
+                for _ in 0..8 {
+                    frame(&mut fresh, SIZE, vec![]);
+                }
+            }
+            assert!(
+                fresh
+                    .chart()
+                    .indicators()
+                    .any(|(_, study)| study.name() == title)
+            );
+        }
+    }
+
+    #[test]
+    fn script_editor_applies_volume_studies_to_live_chart_inputs() {
+        use chrono::{DateTime, TimeDelta, Utc};
+        use egui::{Key, Modifiers};
+        use egui_charts::data::{Datafeed, HistoryPage, HistoryRequest, Reply, Sink, Subscription};
+        use egui_charts::model::{Bar, OrderSide, Tick, Timeframe};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Feed {
+            sinks: Mutex<Vec<(Timeframe, Sink)>>,
+        }
+        fn at(minute: i64) -> DateTime<Utc> {
+            let start: DateTime<Utc> = "2026-01-02T00:00:00Z".parse().unwrap();
+            start + TimeDelta::minutes(minute)
+        }
+        fn bar(minute: i64, open: f64, close: f64, volume: f64) -> Bar {
+            Bar::new(
+                at(minute),
+                open,
+                open.max(close),
+                open.min(close),
+                close,
+                volume,
+            )
+        }
+        impl Datafeed for Feed {
+            fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+                let bars = match request.timeframe {
+                    Timeframe::Min1 => vec![
+                        bar(0, 10.0, 11.0, 5.0),
+                        bar(1, 11.0, 10.5, 3.0),
+                        bar(60, 10.5, 12.0, 6.0),
+                    ],
+                    Timeframe::Hour1 => vec![bar(0, 10.0, 10.5, 8.0), bar(60, 10.5, 12.0, 6.0)],
+                    timeframe => panic!("unexpected history request {timeframe:?}"),
+                };
+                reply.send(Ok(HistoryPage::new(
+                    bars.into_iter()
+                        .filter(|bar| request.since.is_none_or(|since| bar.time >= since))
+                        .filter(|bar| request.before.is_none_or(|before| bar.time < before))
+                        .collect(),
+                    true,
+                )));
+            }
+
+            fn subscribe(&self, sub: Subscription) {
+                self.sinks.lock().unwrap().push((sub.timeframe, sub.sink));
+            }
+        }
+
+        let feed = Arc::new(Feed::default());
+        let mut terminal = Terminal::new(feed.clone())
+            .with_symbol("VOLUME")
+            .with_timeframe(Timeframe::Hour1);
+        frame(&mut terminal, SIZE, vec![]);
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenQuickSearch));
+        frame(
+            &mut terminal,
+            SIZE,
+            vec![Event::Text("Script editor".to_owned())],
+        );
+        frame(
+            &mut terminal,
+            SIZE,
+            vec![test_support::key(Key::Enter, Modifiers::NONE)],
+        );
+
+        for (name, args, scripted) in [
+            (
+                "Volume Delta",
+                r#"lower_interval = "1min""#,
+                "Editor candle delta",
+            ),
+            (
+                "Cumulative Volume Delta",
+                r#"aggregation = "Ticks""#,
+                "Editor tick delta",
+            ),
+        ] {
+            assert!(
+                terminal.studies.script_open,
+                "Quick Search opens the editor"
+            );
+            terminal
+                .studies
+                .script_editor
+                .as_mut()
+                .unwrap()
+                .open_document(
+                    scripted,
+                    format!(r#"plot("Delta", study("{name}", {args}));"#),
+                );
+            let pos = (0..6)
+                .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("Apply"))
+                .expect("the editor offers Apply");
+            click(&mut terminal, SIZE, pos);
+            assert!(
+                terminal
+                    .chart()
+                    .indicators()
+                    .any(|(_, study)| study.name() == scripted)
+            );
+            let mut native = IndicatorFactory::new().create(name).unwrap();
+            if name == "Cumulative Volume Delta" {
+                native
+                    .set_input("aggregation", InputValue::Choice(1))
+                    .unwrap();
+            } else {
+                native
+                    .set_input(
+                        "lower_interval",
+                        InputValue::Timeframe(Some(Timeframe::Min1)),
+                    )
+                    .unwrap();
+            }
+            terminal.chart_mut().add_indicator(native);
+        }
+
+        let sink_for = |interval| {
+            feed.sinks
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(timeframe, sink)| *timeframe == interval && sink.is_active())
+                .map(|(_, sink)| sink.clone())
+                .expect("the chart subscribed to the requested interval")
+        };
+        let wait_for = |terminal: &mut Terminal, candles: &[f64], ticks: &[f64]| {
+            let line = |terminal: &Terminal, name| {
+                terminal
+                    .chart()
+                    .indicators()
+                    .find(|(_, study)| study.name() == name)
+                    .unwrap()
+                    .1
+                    .values()
+                    .line(0)
+                    .to_vec()
+            };
+            for _ in 0..100 {
+                frame(terminal, SIZE, vec![]);
+                let compares = [
+                    (
+                        line(terminal, "Editor candle delta"),
+                        line(terminal, "Volume Delta"),
+                        candles,
+                    ),
+                    (
+                        line(terminal, "Editor tick delta"),
+                        line(terminal, "Cumulative Volume Delta"),
+                        ticks,
+                    ),
+                ];
+                if compares
+                    .iter()
+                    .all(|(script, native, expected)| script == native && native == expected)
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(line(terminal, "Volume Delta"), candles, "native candles");
+            assert_eq!(
+                line(terminal, "Editor candle delta"),
+                candles,
+                "scripted candles"
+            );
+            assert_eq!(
+                line(terminal, "Cumulative Volume Delta"),
+                ticks,
+                "native ticks"
+            );
+            assert_eq!(line(terminal, "Editor tick delta"), ticks, "scripted ticks");
+        };
+
+        for _ in 0..10 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let main = sink_for(Timeframe::Hour1);
+        main.push_tick(Tick::new(at(10), 10.0, 5.0, Some(OrderSide::Buy)));
+        main.push_tick(Tick::new(at(20), 10.0, 3.0, Some(OrderSide::Sell)));
+        main.push_tick(Tick::new(at(70), 11.0, 4.0, Some(OrderSide::Buy)));
+        wait_for(&mut terminal, &[2.0, 6.0], &[2.0, 6.0]);
+
+        sink_for(Timeframe::Min1).push_bar(bar(61, 12.0, 11.0, 2.0));
+        main.push_bar(bar(60, 10.5, 11.0, 8.0));
+        main.push_tick(Tick::new(at(80), 11.0, 1.0, Some(OrderSide::Sell)));
+        wait_for(&mut terminal, &[2.0, 4.0], &[2.0, 5.0]);
+    }
+
     use std::sync::Arc;
 
     fn terminal() -> Terminal {
