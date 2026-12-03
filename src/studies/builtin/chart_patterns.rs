@@ -1887,7 +1887,7 @@ impl Indicator for ChartPatterns {
                     } else {
                         4
                     };
-                    (&ends[..], plot)
+                    (ends, plot)
                 });
                 for (segment, plot) in formation
                     .boundaries
