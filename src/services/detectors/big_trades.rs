@@ -84,10 +84,14 @@ impl Kind {
 ///
 /// When the bar of the subscribed time interval that contains the first fill closes, the trade
 /// is in the body of that bar if its volume-weighted price lies between the bar's open and close,
-/// both included, and in a wick otherwise. Zones of the kinds not kept are then removed. Zones
-/// in a bar the service did not see open, the first one after tracking starts or the interval
-/// changes, or under a trade-based interval, stay. A trade that first becomes large after its
-/// first fill's bar has closed also keeps its zone: that bar is no longer held for classification.
+/// both included, and in a wick otherwise. A later trade in a new bar triggers this classification,
+/// removing zones of the unselected kinds.
+/// With both zone switches off, all zones awaiting classification are removed, including those
+/// in an incomplete first bar or first detected after their initial bar closed. Markers stay.
+/// With either switch on, zones in a bar the service did not see open, the first one after
+/// tracking starts or the interval changes, stay. A trade that first becomes large after its
+/// first fill's bar has closed also keeps its zone when either switch is on: that bar is no longer
+/// held for classification. Trade-based intervals keep zones without body or wick classification.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -454,13 +458,14 @@ impl BigTrades {
             // shortcut: late threshold crossings have no saved first bar,
             // retain bars if classification is needed.
             let body = (bottom..=top).contains(&zone.price);
-            if !bar.whole
-                || self.placement.open(clock, zone.from) < bar.open_time
-                || if body {
-                    rule.body_zones
-                } else {
-                    rule.wick_zones
-                }
+            if (rule.body_zones || rule.wick_zones)
+                && (!bar.whole
+                    || self.placement.open(clock, zone.from) < bar.open_time
+                    || if body {
+                        rule.body_zones
+                    } else {
+                        rule.wick_zones
+                    })
             {
                 return zone.to.is_none();
             }
@@ -508,10 +513,189 @@ fn zone_id(number: u64) -> SignalId {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::super::tests::{Host, fill, marker, zone};
     use super::*;
     use crate::data::MarketEvent;
+    use crate::data::inbox::Inbox;
     use crate::model::{Instrument, Timeframe};
+    use crate::services::Signals;
+    use crate::services::events::Listener;
+
+    #[test]
+    fn completed_big_trade_zones_obey_the_zone_switches() {
+        use OrderSide::{Buy, Sell};
+
+        struct Row {
+            name: &'static str,
+            fills: Vec<Tick>,
+            first_report: usize,
+            marker: SignalEvent,
+            zone: SignalEvent,
+            ended: Option<i64>,
+            continues: bool,
+            keep: [bool; 4],
+        }
+        let rows = [
+            Row {
+                name: "incomplete, open",
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(60, 100.0, 1.0, Buy, None),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: false,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "incomplete, already ended",
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(20, 99.0, 1.0, Buy, None),
+                    fill(60, 99.0, 1.0, Buy, None),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: Some(20),
+                continues: false,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "late threshold crossing",
+                fills: vec![
+                    fill(-1, 100.0, 1.0, Buy, None),
+                    fill(0, 100.0, 1.0, Buy, None),
+                    fill(10, 100.0, 4.0, Buy, Some(7)),
+                    fill(60, 100.0, 6.0, Buy, Some(7)),
+                    fill(120, 100.0, 1.0, Buy, Some(7)),
+                ],
+                first_report: 3,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: true,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "whole body",
+                fills: vec![
+                    fill(-1, 100.0, 1.0, Buy, None),
+                    fill(0, 100.0, 1.0, Buy, None),
+                    fill(10, 100.5, 10.0, Buy, Some(7)),
+                    fill(50, 101.0, 1.0, Buy, None),
+                    fill(60, 101.0, 1.0, Buy, None),
+                ],
+                first_report: 2,
+                marker: marker(1, 10, 100.5, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 100.375, 100.625),
+                ended: None,
+                continues: false,
+                keep: [false, true, false, true],
+            },
+            Row {
+                name: "whole wick",
+                fills: vec![
+                    fill(-1, 100.0, 1.0, Buy, None),
+                    fill(0, 100.0, 1.0, Buy, None),
+                    fill(10, 103.0, 10.0, Sell, Some(7)),
+                    fill(50, 101.0, 1.0, Buy, None),
+                    fill(60, 101.0, 1.0, Buy, None),
+                ],
+                first_report: 2,
+                marker: marker(1, 10, 103.0, Direction::Down, "10 aggressive"),
+                zone: zone(1, 10, None, 102.875, 103.125),
+                ended: None,
+                continues: false,
+                keep: [false, false, true, true],
+            },
+        ];
+        for row in rows {
+            for (i, (body, wick)) in [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .enumerate()
+            {
+                let host = Host::tracking(
+                    &Instrument::new("ES")
+                        .with_tick_size(0.25)
+                        .with_volume_decimals(0),
+                    Timeframe::Min1,
+                    Some(10.0),
+                );
+                let mut settings = host.detectors.settings();
+                settings.big_trades.rule.body_zones = body;
+                settings.big_trades.rule.wick_zones = wick;
+                host.detectors.set_settings(settings);
+                let mut latest_marker = row.marker.clone();
+                let mut latest_zone = row.zone.clone();
+                for (at, fill) in row.fills.iter().enumerate() {
+                    let mut expected = Vec::new();
+                    if at == row.first_report {
+                        expected.extend([latest_marker.clone(), latest_zone.clone()]);
+                    } else if row
+                        .ended
+                        .is_some_and(|second| fill.ts.timestamp() == second)
+                    {
+                        latest_zone = zone(1, 10, row.ended, 99.875, 100.125);
+                        expected.push(latest_zone.clone());
+                    }
+                    if at == row.fills.len() - 1 {
+                        if !row.keep[i] {
+                            expected.push(SignalEvent::Remove(SignalId("big-trade-zone-1".into())));
+                        }
+                        if row.continues {
+                            latest_marker = marker(1, 10, 100.0, Direction::Up, "11 aggressive");
+                            expected.push(latest_marker.clone());
+                            if row.keep[i] {
+                                expected.push(latest_zone.clone());
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        host.push(MarketEvent::Trade(fill.clone())),
+                        expected,
+                        "{}: body={body}, wick={wick}, fill={at}",
+                        row.name
+                    );
+                }
+                if row.continues {
+                    latest_marker = marker(1, 10, 100.0, Direction::Up, "12 aggressive");
+                    let mut expected = vec![latest_marker.clone()];
+                    if row.keep[i] {
+                        expected.push(latest_zone.clone());
+                    }
+                    assert_eq!(
+                        host.push(MarketEvent::Trade(fill(121, 100.0, 1.0, Buy, Some(7)))),
+                        expected,
+                        "{}: body={body}, wick={wick}, later fill",
+                        row.name
+                    );
+                }
+                let inbox = Arc::new(Inbox::default());
+                let (_listener, events) = Listener::new::<SignalEvent>(&inbox, 1);
+                host.detectors.subscribe("ES", Timeframe::Min1, events);
+                let retained: Vec<_> = inbox
+                    .drain()
+                    .answers
+                    .into_iter()
+                    .map(|(_, event)| *event.downcast::<SignalEvent>().unwrap())
+                    .collect();
+                let mut expected = vec![latest_marker];
+                if row.keep[i] {
+                    expected.push(latest_zone);
+                }
+                assert_eq!(
+                    retained, expected,
+                    "{}: body={body}, wick={wick}, retained signals",
+                    row.name
+                );
+            }
+        }
+    }
 
     #[test]
     fn big_trades_reach_the_threshold_by_kind() {
