@@ -104,7 +104,7 @@
 //! earlier detections unlabelled without delaying detection, alerts or Background. Turning it
 //! off, as older saves do, labels from the first candle, at its edge before ATR is ready. The Style tab's label offset
 //! switch keeps the edge position when off, as studies saved before the choice do.
-//! A pattern of two or more candles also offers Consecutive candles only, off by default:
+//! A pattern of two or more candles also offers Consecutive candles only, on by default:
 //! when on, a formation must lie on consecutive source bars, so a bar without finite open,
 //! high, low and close inside it prevents the mark, label, alert and Background; when off,
 //! such a bar is skipped as in every other study.
@@ -250,7 +250,7 @@ fn usable(bar: &Bar) -> bool {
 /// The factory also lists each pattern under its label, such as "Engulfing - Bearish". That
 /// study marks only its pattern, tints its candles, and offers the trend rule, SMA50 by
 /// default, only when the pattern's rule reads the trend. A study of two or more candles can
-/// also require them on consecutive source bars, off by default.
+/// also require them on consecutive source bars, on by default; older saves keep their choice.
 #[derive(Clone, Debug)]
 pub struct CandlestickPatterns {
     trend: PatternTrend,
@@ -345,6 +345,7 @@ impl CandlestickPatterns {
         let color = [palette::LIGHT_BLUE, palette::RED, palette::GRAY][PATTERNS[index].side.line()];
         Self {
             only: Some(index),
+            consecutive: true,
             first_body: true,
             atr_marks: true,
             trailing_tint: true,
@@ -514,7 +515,7 @@ impl Indicator for CandlestickPatterns {
                         InputValue::Toggle(self.consecutive),
                         InputKind::Toggle,
                     )
-                    .with_default(InputValue::Toggle(false)),
+                    .with_default(InputValue::Toggle(true)),
                 );
                 inputs.push(
                     StudyInput::new(
@@ -1853,6 +1854,9 @@ mod tests {
                 let mut gapped = completion.clone();
                 gapped.insert(41, Bar::whitespace(Utc::now()));
                 study
+                    .set_input("consecutive_candles", InputValue::Toggle(false))
+                    .unwrap();
+                study
                     .set_input("background_reveal", InputValue::Toggle(true))
                     .unwrap();
                 study.calculate(&gapped);
@@ -2102,7 +2106,7 @@ mod tests {
 
     /// With Consecutive candles only on, a bar without finite prices inside a formation prevents
     /// its mark, label, alert and Background, while adjacent candles still form it; off, as for
-    /// new studies and saves made before the choice, the bar is skipped. Each row holds over a
+    /// saves made before the choice, the bar is skipped. New studies require consecutive candles. Each row holds over a
     /// full calculation, an appended bar, live and historical corrections, a saved template and a
     /// chart.
     #[test]
@@ -2128,11 +2132,9 @@ mod tests {
             study
                 .set_input("background_reveal", InputValue::Toggle(false))
                 .unwrap();
-            if on {
-                study
-                    .set_input("consecutive_candles", InputValue::Toggle(true))
-                    .unwrap();
-            }
+            study
+                .set_input("consecutive_candles", InputValue::Toggle(on))
+                .unwrap();
             study
         };
         let consecutive = |study: &dyn Indicator| {
@@ -2165,7 +2167,17 @@ mod tests {
             ("Evening Doji Star - Bearish", "EDS",
                 &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.0625), (104.5, 104.75, 101.0, 101.5)]),
         ];
-        for (label, abbr, formation) in rows {
+        let additional = LABEL_CASES.iter().filter_map(|&(label, abbr)| {
+            let formation = CASES.iter().find(|row| row.0 == label).unwrap().3;
+            (formation.len() > 1).then_some((label, abbr, formation))
+        });
+        for (label, abbr, formation) in rows.into_iter().chain(additional) {
+            let fresh = single(label);
+            assert_eq!(
+                consecutive(fresh.as_ref()),
+                Some(InputValue::Toggle(true)),
+                "{label}: fresh"
+            );
             let n = formation.len();
             let found = |tinted: Vec<usize>| -> Outcome {
                 (Some(true), true, Some(abbr.to_owned()), tinted)
@@ -2183,6 +2195,52 @@ mod tests {
                 data.push(candle(&formation[n - 1]));
                 data
             };
+            // Correct an unavailable penultimate candle both in history and while it is live.
+            for unavailable in [&nan_open, &blank] {
+                let mut data = adjacent.clone();
+                let penultimate = data.len() - 2;
+                data[penultimate] = unavailable.clone();
+                let last = data.len() - 1;
+                let mut fresh = single(label);
+                fresh.calculate(&data);
+                assert_eq!(
+                    fresh.alert_condition(0, last),
+                    Some(false),
+                    "{label}: penultimate gap"
+                );
+                assert!(fresh.values().value(0, last).is_none());
+                assert!(fresh.plot_text(0, last).is_none());
+                assert!((40..data.len()).all(|bar| fresh.values().value(1, bar).is_none()));
+                for on in [false, true] {
+                    let mut corrected = study(label, on);
+                    corrected.calculate(&data);
+                    let mut filled = adjacent.clone();
+                    corrected.update(&filled, penultimate);
+                    same_as_fresh(corrected.as_ref(), &filled);
+                    assert_eq!(
+                        corrected.alert_condition(0, last),
+                        Some(true),
+                        "{label}: history filled"
+                    );
+                    corrected.calculate(&data[..last]);
+                    corrected.update(&filled[..last], penultimate);
+                    corrected.update(&filled, last);
+                    same_as_fresh(corrected.as_ref(), &filled);
+                    assert_eq!(
+                        corrected.alert_condition(0, last),
+                        Some(true),
+                        "{label}: live filled"
+                    );
+                    filled[last] = unavailable.clone();
+                    corrected.update(&filled, last);
+                    same_as_fresh(corrected.as_ref(), &filled);
+                    assert_eq!(
+                        corrected.alert_condition(0, last),
+                        Some(false),
+                        "{label}: withdrawn"
+                    );
+                }
+            }
             let gap = 40 + n - 1;
             assert_eq!(
                 study(label, false).alert_conditions(),
@@ -2470,6 +2528,16 @@ mod tests {
                 InputValue::Toggle(false),
                 "{name}"
             );
+            let consecutive = restored
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "consecutive_candles");
+            assert_eq!(
+                consecutive.map(|input| input.value),
+                matches!(name, "Kicking - Bearish" | "Engulfing - Bearish")
+                    .then_some(InputValue::Toggle(false)),
+                "{name}"
+            );
             if let Some(input) = restored
                 .inputs()
                 .iter()
@@ -2673,6 +2741,15 @@ mod tests {
                 expected.push("background_reveal");
             }
             assert_eq!(ids, expected, "{label}");
+            if !one_candle.contains(&label) {
+                let input = study
+                    .inputs()
+                    .into_iter()
+                    .find(|input| input.id == "consecutive_candles")
+                    .unwrap();
+                assert_eq!(input.value, InputValue::Toggle(true), "{label}");
+                assert_eq!(input.default, InputValue::Toggle(true), "{label}");
+            }
             let (side, color, shape) = if label.ends_with(" - Bullish") {
                 ("Bullish", palette::LIGHT_BLUE, PlotType::TriangleUp)
             } else if label.ends_with(" - Bearish") {

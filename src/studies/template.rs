@@ -1617,8 +1617,9 @@ impl StudyTemplate {
                     changed = true;
                 }
             }
-            // Earlier single patterns labelled every detection from the first candle.
-            for id in ["recent_labels", "atr_ready"] {
+            // Earlier single patterns labelled every detection from the first candle and skipped
+            // unavailable candles within a formation. Explicit saved choices still win.
+            for id in ["recent_labels", "atr_ready", "consecutive_candles"] {
                 if declares(id) && !has(id) {
                     template
                         .inputs
