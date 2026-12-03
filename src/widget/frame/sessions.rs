@@ -635,8 +635,8 @@ mod tests {
         use crate::studies::{Indicator, InputValue, TimePriceOpportunity};
         // The bars span 4.5, 18 ticks of 0.25: 0.225 ticks per row over 80 rows, rounded up to
         // rows of 5 ticks (1.25). A holds the row of 5000, B the rows of 5000 to 5002.5, C the row
-        // of 5002.5 and D the row of 5003.75, so the rows of 5001.25 and 5003.75 hold one TPO each
-        // and both paths highlight two single prints.
+        // of 5002.5 and D the row of 5003.75. Only 5001.25 is an interior count-one row, so
+        // both paths highlight one single print.
         let start: chrono::DateTime<chrono::Utc> = "2024-01-02T14:30:00Z".parse().unwrap();
         let single_print = crate::tokens::DESIGN_TOKENS.semantic.tpo.single_print;
         for study in [false, true] {
@@ -673,7 +673,7 @@ mod tests {
                 .iter()
                 .filter(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == single_print))
                 .count();
-            assert_eq!(highlighted, 2, "study {study}");
+            assert_eq!(highlighted, 1, "study {study}");
         }
     }
 
