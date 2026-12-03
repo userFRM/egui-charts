@@ -11192,12 +11192,13 @@ mod tests {
                 assert!(drawing.completed);
                 let id = drawing.id;
                 app.chart
-                    .drawings_mut()
-                    .edit_drawing(id, |d| {
-                        d.color = [18, 130, 220, 128];
-                        d.theme_shade = false;
-                        d.font_size = 96.0;
-                        d.glyph_angle = 90.0;
+                    .user_action(|chart| {
+                        chart.drawings_mut().edit_drawing(id, |d| {
+                            d.color = [18, 130, 220, 128];
+                            d.theme_shade = false;
+                            d.font_size = 96.0;
+                            d.glyph_angle = 90.0;
+                        })
                     })
                     .unwrap();
             }
@@ -11235,7 +11236,9 @@ mod tests {
                     vec![ChartPoint::new(anchor.bar_idx + i as f32, anchor.price)];
                 drawing.locked = i == 0;
                 drawing.visible = i != 0;
-                app.chart.drawings_mut().add_drawing(drawing).unwrap();
+                app.chart
+                    .user_action(|chart| chart.drawings_mut().add_drawing(drawing))
+                    .unwrap();
             }
             // A mesh is attributed by its anchor, so all six representatives must actually paint.
             let geometry = |app: &mut DemoApp| {
