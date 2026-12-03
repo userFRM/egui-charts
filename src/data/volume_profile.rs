@@ -1194,10 +1194,12 @@ impl VolumeProfile {
         bars: &'a [Bar],
         end: chrono::DateTime<chrono::Utc>,
         finer: &'a [Bar],
+        open: impl Fn(chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> + 'a,
     ) -> impl Iterator<Item = Option<&'a [Bar]>> + 'a {
         bars.iter().enumerate().map(move |(i, bar)| {
-            let next = bars.get(i + 1).map_or(end, |next| next.time);
-            let inside = &finer[finer.partition_point(|f| f.time < bar.time)
+            let start = open(bar.time);
+            let next = bars.get(i + 1).map_or(end, |next| open(next.time));
+            let inside = &finer[finer.partition_point(|f| f.time < start)
                 ..finer.partition_point(|f| f.time < next)];
             (!inside.is_empty()).then_some(inside)
         })
@@ -1213,10 +1215,11 @@ impl VolumeProfile {
         finer: &[Bar],
         rows: usize,
         row_size: Option<f64>,
+        open: impl Fn(chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc>,
     ) -> (Option<Self>, usize) {
         let mut inputs = Vec::new();
         let mut covered = 0;
-        for (bar, part) in bars.iter().zip(Self::finer_parts(bars, end, finer)) {
+        for (bar, part) in bars.iter().zip(Self::finer_parts(bars, end, finer, open)) {
             if let Some(part) = part {
                 covered += 1;
                 inputs.extend_from_slice(part);
