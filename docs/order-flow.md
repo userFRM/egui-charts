@@ -83,6 +83,23 @@ side shaded in four strengths by where its volume falls in that side's range. Th
 dominates under the imbalance settings gets a strip along its outer edge, and two dotted lines mark the value area.
 `text_color` defaults to white, so set the theme's text colour on a light chart.
 
+### Live partial quantities
+
+A stream attached mid-minute displays its known footprint quantities on the next frame.
+Dashed edges and **Partial data** mark missing coverage; its POC is a dashed provisional
+outline. Side totals and delta describe received executions only. Known rows stay partial
+until trustworthy history certifies them, including when the minute closes. Session Volume
+Profile includes these known contributions and keeps its **Partial executions** note.
+Complete prepared pages can also replace provisional raw rows before a frozen boundary.
+History replaces the provisional rows using the exclusive execution cutoff, so executions
+in both history and the stream count once. No missing quantity is estimated.
+Only the bar holding the stream's first execution is provisional: a bar that later loses
+executions to a dropped tape or a reconnect keeps the existing missing-coverage handling.
+
+Cumulative totals across missing coverage remain unavailable. Complete-only study readers,
+annotations and replay keep their coverage contract. Explicitly marked sealed partial pages
+keep their separate display-only contract below.
+
 ### Prepared history
 
 The built-in time-based footprint chart can request already aggregated history through
@@ -161,7 +178,7 @@ exclusive execution cutoff when each page is accepted. Of the shared page's bars
 unfinished boundary is copied into mutable rows; subsequent live trades use the existing accumulator.
 The owner must remain unchanged, and reading it must not allocate or perform I/O.
 Complete-only statistics and annotations use the same complete bars, including valid history
-before a missing join. Only the cell painter additionally displays explicitly partial rows.
+before a missing join. The cell painter also displays explicitly partial rows; live partial quantities follow the contract above.
 [`Footprint::bars()`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/data/struct.Footprint.html#method.bars)
 keeps its existing owned
 store API. Fixed range and anchored volume profile drawings also read these shared rows through

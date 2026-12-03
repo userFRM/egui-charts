@@ -395,7 +395,7 @@ impl Chart {
                 && flow.view().first_time().is_none()
                 && flow.live.prepared_before().is_none()
             {
-                flow.live.received_from(first.ts);
+                flow.live.stream_received_from(first.ts);
             }
             let bubbles = &mut link.bubbles;
             let footprint = &mut link.footprint;
@@ -461,10 +461,15 @@ impl Chart {
                 link.footprint = link
                     .footprint(None, &self.state.data().bars)
                     .map(crate::data::FootprintState::new);
-            } else if let (Some(first), Some(flow)) =
-                (link.unconfirmed_start(), &mut link.footprint)
-            {
-                flow.live.received_from(first);
+            } else if let Some(first) = link.unconfirmed_start() {
+                let streamed = link.streamed_first();
+                if let Some(flow) = &mut link.footprint {
+                    if streamed {
+                        flow.live.stream_received_from(first);
+                    } else {
+                        flow.live.received_from(first);
+                    }
+                }
             }
             if link
                 .footprint

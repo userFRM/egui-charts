@@ -183,6 +183,7 @@ impl PackedFootprintState {
                 max_bars: self.max_bars,
                 max_rows: self.max_rows,
                 incomplete_through: self.incomplete_through,
+                joined: None,
                 missing: self.missing.clone(),
                 partial_slots: None,
                 missing_bars: self.missing_bars.clone(),

@@ -6498,6 +6498,175 @@ fn completed_footprints_survive_raw_eviction_and_history_overlap() {
     }
 }
 
+/// A mid-minute stream paints known quantities on the next frame, then history owns them once.
+#[cfg(feature = "studies")]
+#[test]
+fn forming_partial_minute_is_live_and_history_replaces_it() {
+    use crate::model::{
+        FootprintColor, FootprintMode,
+        OrderSide::{Buy, Sell},
+        ProfileRows,
+    };
+    for kind in [ChartType::VolumeFootprint, ChartType::SessionVolumeProfile] {
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, false);
+        let start = bars(5)[4].time;
+        let fill = |second, price, size, side, id| {
+            Tick::new(start + TimeDelta::seconds(second), price, size, side).with_id(id)
+        };
+        let live = vec![
+            fill(30, 104.0, 2.0, Some(Sell), 3),
+            fill(31, 104.0, 5.0, Some(Buy), 4),
+            fill(32, 105.0, 3.0, None, 5),
+        ];
+        let mut params = chart.chart_type_params().clone();
+        params.footprint_modes = vec![FootprintMode::BidAsk];
+        params.footprint_color_by = FootprintColor::Side;
+        params.footprint_row_atr = false;
+        params.footprint_row_ticks = 1;
+        params.footprint_abbreviate = false;
+        chart.set_chart_type_params(params);
+        let mut settings = chart.trade_profile_settings().clone();
+        settings.rows = ProfileRows::Ticks(1);
+        settings.values = true;
+        chart.set_trade_profile_settings(settings);
+        chart.set_visible_logical_range(crate::model::LogicalRange::new(1.5, 4.5));
+        for trade in &live {
+            feed.sink().push_tick(trade.clone());
+        }
+        frames.time += 1.0 / 60.0;
+        let drawn = shapes(&frames.ctx, &mut chart, frames.time, Vec::new());
+        let texts: Vec<_> = drawn
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"2 × 5"), "{kind:?}: {texts:?}");
+        assert!(
+            texts.iter().any(|s| s.contains("Partial")),
+            "{kind:?}: {texts:?}"
+        );
+        let view = chart
+            .feed_link
+            .as_ref()
+            .unwrap()
+            .footprint
+            .as_ref()
+            .unwrap()
+            .view();
+        assert!(!view.complete_at(start));
+        assert_eq!(view.bar_at(start).unwrap().volume(), 10.0);
+        let history: Vec<_> = [
+            fill(1, 104.0, 11.0, Some(Sell), 1),
+            fill(2, 104.0, 7.0, Some(Buy), 2),
+        ]
+        .into_iter()
+        .chain(live)
+        .collect();
+        feed.footprints
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(prepared_page(
+                &history,
+                start + TimeDelta::seconds(33),
+                true,
+            )));
+        feed.sink().push_tick(fill(35, 104.0, 4.0, Some(Buy), 6));
+        frames.time += 1.0 / 60.0;
+        let drawn = shapes(&frames.ctx, &mut chart, frames.time, Vec::new());
+        let texts: Vec<_> = drawn
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"13 × 16"), "{kind:?}: {texts:?}");
+        let view = chart
+            .feed_link
+            .as_ref()
+            .unwrap()
+            .footprint
+            .as_ref()
+            .unwrap()
+            .view();
+        assert!(view.complete_at(start));
+        let bar = view.bar_at(start).unwrap();
+        assert_eq!((bar.bid, bar.ask, bar.unknown), (13.0, 16.0, 3.0));
+    }
+    // A recent prepared page keeps a known partial prefix whose raw fills have expired;
+    // the older complete page then replaces that prefix, rather than adding it again.
+    let (feed, mut chart, mut frames) =
+        prepared_chart_with_trade_policy(ChartType::SessionVolumeProfile, false);
+    chart.feed_link.as_mut().unwrap().trades = Trades::new(2);
+    let start = bars(5)[4].time;
+    let fill = |second, size, side, id| {
+        Tick::new(start + TimeDelta::seconds(second), 104.0, size, side).with_id(id)
+    };
+    let partial = [fill(30, 2.0, Some(Sell), 3), fill(31, 5.0, Some(Buy), 4)];
+    for trade in &partial {
+        feed.sink().push_tick(trade.clone());
+    }
+    frames.run(&mut chart);
+    let recent = [fill(60, 3.0, None, 5), fill(61, 4.0, Some(Buy), 6)];
+    for trade in &recent {
+        feed.sink().push_tick(trade.clone());
+    }
+    frames.run(&mut chart);
+    feed.footprints
+        .lock()
+        .unwrap()
+        .remove(0)
+        .send(Ok(prepared_page(
+            &recent,
+            start + TimeDelta::seconds(62),
+            false,
+        )));
+    frames.run(&mut chart);
+    let view = chart
+        .feed_link
+        .as_ref()
+        .unwrap()
+        .footprint
+        .as_ref()
+        .unwrap()
+        .view();
+    assert_eq!(view.bar_at(start).unwrap().volume(), 7.0);
+    assert!(!view.complete_at(start));
+    let full: Vec<_> = [fill(1, 11.0, Some(Sell), 1), fill(2, 7.0, Some(Buy), 2)]
+        .into_iter()
+        .chain(partial)
+        .collect();
+    let mut request = FootprintRequest::new("A", Timeframe::Min1, 10, 1.0);
+    request.before = Some(start + TimeDelta::minutes(1));
+    chart
+        .feed_link
+        .as_mut()
+        .unwrap()
+        .reply(Request::Footprints(request))
+        .send(Ok(prepared_page(
+            &full,
+            start + TimeDelta::minutes(1),
+            true,
+        )));
+    frames.run(&mut chart);
+    let view = chart
+        .feed_link
+        .as_ref()
+        .unwrap()
+        .footprint
+        .as_ref()
+        .unwrap()
+        .view();
+    assert!(view.complete_at(start));
+    let bar = view.bar_at(start).unwrap();
+    assert_eq!((bar.bid, bar.ask, bar.unknown), (13.0, 12.0, 0.0));
+    let total = view.profile(start, start + TimeDelta::minutes(1));
+    assert_eq!((total.bid, total.ask, total.unknown), (13.0, 16.0, 3.0));
+}
+
 /// Retaining completed rows does not certify the stream's initially incomplete minute.
 #[test]
 fn footprint_retention_keeps_initial_coverage_marker() {

@@ -302,6 +302,9 @@ pub struct Footprint {
     max_rows: usize,
     /// Bars opening up to this time lack executions that were dropped or never received.
     incomplete_through: Option<DateTime<Utc>>,
+    /// Bar of the stream's first execution, whose earlier executions were never received. Its
+    /// known rows display provisionally until certified; any later loss in it clears this.
+    joined: Option<DateTime<Utc>>,
     /// Execution coverage missing between prepared history and the retained stream.
     missing: Vec<(DateTime<Utc>, DateTime<Utc>)>,
     /// Explicitly incomplete prepared slots, independent of recoverable execution gaps.
@@ -445,6 +448,7 @@ impl Footprint {
             max_bars: usize::MAX,
             max_rows: usize::MAX,
             incomplete_through: None,
+            joined: None,
             missing: Vec::new(),
             partial_slots: None,
             missing_bars: Vec::new(),
@@ -673,6 +677,9 @@ impl Footprint {
                     .next()
                     .is_some_and(|live| std::ptr::eq(first, live))
             });
+            if let Some(first) = first.filter(|_| unconfirmed) {
+                self.joined = Some(self.place(first.ts));
+            }
             self.add_missing(
                 before,
                 first.map_or(DateTime::<Utc>::MAX_UTC, |trade| {
@@ -811,6 +818,7 @@ impl Footprint {
                 return;
             }
             let (first, open) = (self.place(before), self.place(through));
+            self.joined = self.joined.filter(|joined| *joined > open);
             let end = through
                 .checked_add_signed(chrono::TimeDelta::nanoseconds(1))
                 .unwrap_or(DateTime::<Utc>::MAX_UTC);
@@ -851,6 +859,7 @@ impl Footprint {
             return;
         }
         let open = self.place(through);
+        self.joined = self.joined.filter(|joined| *joined > open);
         let cut = self.incomplete_through.max(Some(open));
         let mut changed = cut != self.incomplete_through
             || self
@@ -905,6 +914,17 @@ impl Footprint {
         }
     }
 
+    /// As [`received_from`](Self::received_from) for the live stream's first execution: its
+    /// bar's known rows display provisionally until history certifies them.
+    #[cfg(feature = "widget")]
+    pub(crate) fn stream_received_from(&mut self, first: DateTime<Utc>) {
+        let cut = self.incomplete_through;
+        self.received_from(first);
+        if self.incomplete_through != cut {
+            self.joined = self.incomplete_through;
+        }
+    }
+
     fn enforce_budget(&mut self) {
         while self.bars.len() > 1 && (self.bars.len() > self.max_bars || self.rows > self.max_rows)
         {
@@ -912,6 +932,7 @@ impl Footprint {
                 self.pending = PendingInstant::default();
                 self.rows -= bar.levels.len();
                 self.trade_starts.remove(&time);
+                self.joined = self.joined.filter(|joined| *joined > time);
                 #[cfg(feature = "widget")]
                 if self.prepared_before().is_some() {
                     let end = self

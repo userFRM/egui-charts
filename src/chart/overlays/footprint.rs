@@ -406,12 +406,13 @@ pub(crate) fn render_footprint_read(
     let gutter = (mapping.bar_spacing * 0.04).min(2.5);
     let mut partial_visible = false;
     let mut partial_hovered = false;
-    // Ordinary loss fragments stay hidden; only explicit prepared partial rows opt in.
+    // Streamed fragments show known quantities while their coverage remains partial.
     for (index, bar) in bars.iter().enumerate().take(end).skip(first) {
         let Some(source) = flow.bar_at(bar.time) else {
             continue;
         };
-        let partial = flow.partial_at(source.time);
+        let provisional = flow.live_partial_at(source.time);
+        let partial = flow.partial_at(source.time) || provisional;
         if !partial && !flow.complete_at(source.time) {
             continue;
         }
@@ -488,7 +489,9 @@ pub(crate) fn render_footprint_read(
             .value_area
             .filter(|_| !partial)
             .and_then(|share| shown.value_area(share));
-        let poc = (config.show_poc && !partial).then(|| shown.poc()).flatten();
+        let poc = (config.show_poc && (!partial || provisional))
+            .then(|| shown.poc())
+            .flatten();
         let pullback = (config.pullback && !partial)
             .then(|| pullback_range_read(bar, flow))
             .flatten()
@@ -582,7 +585,7 @@ pub(crate) fn render_footprint_read(
                     (row.ask, config.ask_color, config.ask_step_colors, 1),
                 ]
                 .map(|(volume, color, chosen, side)| {
-                    if poc_row {
+                    if poc_row && !provisional {
                         config.text_color
                     } else if row.bid + row.ask == 0.0 && row.unknown > 0.0 {
                         step_color(config.neutral_color, 0, text_background)
@@ -739,7 +742,23 @@ pub(crate) fn render_footprint_read(
                             StrokeKind::Inside,
                         );
                     }
-                    if !steps && poc_row && rect.width() >= 12.0 && rect.height() >= 4.0 {
+                    if provisional && poc_row && rect.width() >= 12.0 && rect.height() >= 4.0 {
+                        for [from, to] in [
+                            [rect.left_top(), rect.right_top()],
+                            [rect.right_top(), rect.right_bottom()],
+                            [rect.right_bottom(), rect.left_bottom()],
+                            [rect.left_bottom(), rect.left_top()],
+                        ] {
+                            draw_dashed_line(
+                                &painter,
+                                from,
+                                to,
+                                Stroke::new(1.0, config.text_color),
+                                2.0,
+                                2.0,
+                            );
+                        }
+                    } else if !steps && poc_row && rect.width() >= 12.0 && rect.height() >= 4.0 {
                         painter.rect_stroke(
                             rect,
                             0,
@@ -860,7 +879,7 @@ pub(crate) fn render_footprint_read(
                     color,
                 );
             }
-            if config.info_box && !partial && text[column][0].is_some() {
+            if config.info_box && (!partial || provisional) && text[column][0].is_some() {
                 render_info_box(&painter, mapping, flow, &shown, group, block, config);
             }
         }
@@ -974,7 +993,7 @@ pub(crate) fn render_footprint_read(
                 pointer,
             ).show(|ui| {
                 ui.label(l10n::text(ui.ctx(), "Partial data"));
-                ui.label(l10n::text(ui.ctx(), "Marked bars contain recorded executions only. Missing executions are not reconstructed; profiles, statistics, studies and replay exclude these bars."));
+                ui.label(l10n::text(ui.ctx(), "Partial bars show known executions only. The forming bar has live side totals and a dashed provisional POC; Session Volume Profile includes it with a partial note. History replaces live partial rows. Sealed partial records remain excluded from profiles, statistics, studies and replay."));
             });
         }
     }
@@ -1764,19 +1783,26 @@ pub(crate) fn render_footprint_statistics_rows_read(
             (ask, bid) = (0.0, 0.0);
             cumulative_start = Some(flow.clock().bar_open(bar.time));
         }
-        let Some(row) = row.filter(|row| flow.complete_at(row.time)) else {
+        let Some(row) =
+            row.filter(|row| flow.complete_at(row.time) || flow.live_partial_at(row.time))
+        else {
             continue;
         };
-        // Sides summed over the run, so a run balanced up to rounding reads 0 as a bar does.
-        ask += row.ask;
-        bid += row.bid;
+        // A provisional bar shows its known values; cumulative runs count complete bars only.
+        let complete = flow.complete_at(row.time);
+        if complete {
+            // Sides summed over the run, so a run balanced up to rounding reads 0 as a bar does.
+            ask += row.ask;
+            bid += row.bid;
+        }
         let volume = row.volume();
         let first_volume = last_volume.is_none();
         let previous = last_volume
             .replace((row.time, volume))
             .filter(|(time, _)| !flow.span_has_gap(*time, Some(row.time)))
             .map(|(_, volume)| volume);
-        let cumulative_known = cumulative_start.is_none_or(|start| flow.complete_at(start))
+        let cumulative_known = complete
+            && cumulative_start.is_none_or(|start| flow.complete_at(start))
             && !flow.span_has_gap(
                 cumulative_start.unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
                 Some(row.time),
@@ -4459,7 +4485,8 @@ mod tests {
             ..Default::default()
         };
         for (filled, expected) in [
-            (false, vec!["CVD", "5", "n/a"]),
+            // The stream joins at 10:02:10: its known bar shows, its cumulative total does not.
+            (false, vec!["CVD", "5", "n/a", "n/a"]),
             (true, vec!["CVD", "5", "14", "25", "38"]),
         ] {
             if filled {
