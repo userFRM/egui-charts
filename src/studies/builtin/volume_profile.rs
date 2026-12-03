@@ -1104,12 +1104,26 @@ impl ProfileStudy {
 
     /// The chart bar's opening instant, which can precede its trading-date stamp.
     fn open(&self, stamp: DateTime<Utc>) -> DateTime<Utc> {
-        self.clock.profile_bar_bounds(self.interval, stamp).start
+        self.clock.profile_bar_open(self.interval, stamp)
     }
 
     /// The close of the chart bar at `stamp`, saturating past the calendar's end.
     fn close(&self, stamp: DateTime<Utc>) -> DateTime<Utc> {
         self.clock.profile_bar_bounds(self.interval, stamp).end
+    }
+
+    fn finer_end(&self, at: usize) -> DateTime<Utc> {
+        self.data.get(at + 1).map_or_else(
+            || self.close(self.data[at].time),
+            |next| self.open(next.time),
+        )
+    }
+
+    fn finer_inside<'a>(&self, at: usize, fine: &'a [Bar]) -> &'a [Bar] {
+        let start = self.open(self.data[at].time);
+        let end = self.finer_end(at);
+        &fine[fine.partition_point(|bar| bar.time < start)
+            ..fine.partition_point(|bar| bar.time < end)]
     }
 
     fn data_requests(&self) -> Vec<StudyDataRequest> {
@@ -1160,14 +1174,17 @@ impl ProfileStudy {
                 ranges.map(|range| range.start).min()
             };
             let at = earliest(true).filter(|at| Some(*at) != earliest(false));
-            return self.data.get(at.unwrap_or(0)).map(|bar| bar.time);
+            return self
+                .data
+                .get(at.unwrap_or(0))
+                .map(|bar| self.open(bar.time));
         }
         self.ranges_in(self.view.clone())
             .filter(reads)
             .map(|range| range.start)
             .min()
             .map_or(self.data.last(), |at| self.data.get(at))
-            .map(|bar| bar.time)
+            .map(|bar| self.open(bar.time))
     }
 
     /// Takes the finer bars of each requested interval, replacing all of them from bar 0 and
@@ -1181,7 +1198,7 @@ impl ProfileStudy {
             let bars = match old.iter().position(|(held, _)| *held == timeframe) {
                 Some(at) if from > 0 && !data.is_empty() => {
                     let mut bars = old.swap_remove(at).1;
-                    let cut = data[from.min(data.len() - 1)].time;
+                    let cut = self.open(data[from.min(data.len() - 1)].time);
                     bars.truncate(bars.partition_point(|bar| bar.time < cut));
                     let skip = source.bars.partition_point(|bar| bar.time < cut);
                     bars.extend_from_slice(&source.bars[skip..]);
@@ -1430,13 +1447,7 @@ impl ProfileStudy {
         let mut profile =
             VolumeProfile::empty(span.0, span.1, flat_high, config.rows(), config.row_size())?;
         for i in range {
-            let bar = &self.data[i];
-            let end = self
-                .data
-                .get(i + 1)
-                .map_or_else(|| self.close(bar.time), |next| next.time);
-            let inside = &fine[fine.partition_point(|fine| fine.time < bar.time)
-                ..fine.partition_point(|fine| fine.time < end)];
+            let inside = self.finer_inside(i, fine);
             for input in if inside.is_empty() {
                 &self.data[i..=i]
             } else {
@@ -1522,13 +1533,7 @@ impl ProfileStudy {
                 }
                 let config = self.range_config(state.span, base, false);
                 let inside = if finer {
-                    let start = self.data[i].time;
-                    let end = self
-                        .data
-                        .get(i + 1)
-                        .map_or_else(|| self.close(start), |bar| bar.time);
-                    &fine[fine.partition_point(|bar| bar.time < start)
-                        ..fine.partition_point(|bar| bar.time < end)]
+                    self.finer_inside(i, fine)
                 } else {
                     &[]
                 };
@@ -1607,10 +1612,11 @@ impl ProfileStudy {
                             if finer {
                                 VolumeProfile::of_finer(
                                     bars,
-                                    self.data[i].time,
+                                    self.open(self.data[i].time),
                                     fine,
                                     config.rows(),
                                     config.row_size(),
+                                    |stamp| self.open(stamp),
                                 )
                                 .0
                             } else {
@@ -2010,16 +2016,14 @@ impl ProfileStudy {
                     dirty: false,
                 });
             } else if let Some(at) = self.fine_at(span, &range) {
-                let end = self.data.get(range.end).map_or_else(
-                    || self.close(self.data[range.end - 1].time),
-                    |next| next.time,
-                );
+                let end = self.finer_end(range.end - 1);
                 let (profile, covered) = VolumeProfile::of_finer(
                     &self.data[range.clone()],
                     end,
                     &self.fine[at].1,
                     effective.rows(),
                     effective.row_size(),
+                    |stamp| self.open(stamp),
                 );
                 let coverage = covered as f64 / range.len() as f64;
                 let Some(mut profile) = profile else {

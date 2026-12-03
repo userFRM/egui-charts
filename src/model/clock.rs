@@ -394,13 +394,36 @@ impl BarClock {
                 return stamp..close;
             }
         };
-        let clock = self.for_timeframe(timeframe);
-        let open = clock.bar_open(stamp);
-        let close = clock
+        let open = self.profile_bar_open(timeframe, stamp);
+        let close = self
             .for_timeframe(Timeframe::Months(months))
             .next_open(open)
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
         open..close
+    }
+
+    /// First instant of a profile bar, rather than the date label of a monthly bar.
+    #[cfg(any(feature = "studies", feature = "drawings"))]
+    pub(crate) fn profile_bar_open(
+        &self,
+        timeframe: Timeframe,
+        stamp: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        match timeframe {
+            Timeframe::Month1 | Timeframe::Months(_) => {
+                self.for_timeframe(timeframe).bar_open(stamp)
+            }
+            _ => stamp,
+        }
+    }
+
+    /// Identifies the time zone that determines monthly profile partitions in drawing caches.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn profile_calendar_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.timezone.hash(&mut hasher);
+        hasher.finish()
     }
 
     pub(crate) fn for_timeframe(&self, timeframe: Timeframe) -> Self {
