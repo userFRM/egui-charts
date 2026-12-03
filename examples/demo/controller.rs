@@ -19555,8 +19555,22 @@ mod tests {
     /// Selecting seconds must rebuild the same executions, including the current partial minute.
     #[test]
     fn interval_switch_rebuilds_the_same_executions() {
+        check_interval_switch("2026-12-03T15:31:02Z", false);
+    }
+
+    #[test]
+    fn interval_switch_rebuilds_the_same_executions_at_empty_boundary() {
+        check_interval_switch("2026-12-03T15:30:00Z", true);
+    }
+
+    fn check_interval_switch(now: &str, empty_boundary_bar: bool) {
+        let now = now.parse().unwrap();
         let ctx = egui::Context::default();
-        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            now,
+            true,
+        );
         settle(&mut app, &ctx);
         let frame = |app: &mut DemoApp| {
             finish_feed(&app.live);
@@ -19657,16 +19671,30 @@ mod tests {
         }
         let clock = egui_charts::model::BarClock::new(timeframe)
             .with_timezone(egui_charts::config::TimezoneMode::nyse().to_tz().unwrap());
+        let bars = app.chart.bars(SeriesId::MAIN);
         assert!(
-            app.chart.bars(SeriesId::MAIN).len() >= 210,
+            bars.len() >= 210,
             "coarse intervals need older bar history beyond the trade buffer"
         );
         let last_trade = app.chart.trades(SeriesId::MAIN).last().unwrap().ts;
+        // The current candle may be empty while the newest execution belongs to an older bar.
+        let trade_bar = bars.iter().rfind(|bar| bar.time <= last_trade).unwrap();
         assert_eq!(
-            app.chart.bars(SeriesId::MAIN).last().unwrap().time,
+            trade_bar.time,
             clock.bar_open(last_trade),
-            "feed must use the selected local calendar"
+            "bar holding the newest trade must use the selected local calendar"
         );
+        assert_eq!(app.live.now(), now, "the feed clock must stay frozen");
+        let last_bar = bars.last().unwrap();
+        assert_eq!(last_bar.time, clock.bar_open(now));
+        assert_eq!(
+            last_bar.time > last_trade,
+            empty_boundary_bar,
+            "fixture must cover an empty boundary bar and a bar with executions"
+        );
+        if empty_boundary_bar {
+            assert_eq!(last_bar.volume, 0.0);
+        }
     }
 
     /// After a choice in the time axis menu, the clock shows the time and the zone of the time
