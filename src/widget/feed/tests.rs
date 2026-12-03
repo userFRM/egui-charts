@@ -11142,3 +11142,157 @@ fn resuming_keeps_the_bars_the_stream_built_before_the_pause() {
     }
     assert_eq!(chart.state.data().bars, bars(7));
 }
+
+#[cfg(all(feature = "drawings", feature = "studies"))]
+#[test]
+fn volume_profile_resolution_uses_calendar_bar_closes() {
+    use crate::drawings::{Drawing, DrawingToolType};
+    use crate::model::ProfileResolution;
+    use crate::studies::VolProfileFixed;
+
+    let mut cases = vec![
+        (
+            Timeframe::Month1,
+            "2026-01-01T00:00:00Z",
+            "2026-02-01T00:00:00Z",
+            None,
+        ),
+        (
+            Timeframe::Month1,
+            "2026-02-01T00:00:00Z",
+            "2026-03-01T00:00:00Z",
+            None,
+        ),
+        (
+            Timeframe::Month1,
+            "2024-02-01T00:00:00Z",
+            "2024-03-01T00:00:00Z",
+            None,
+        ),
+        (
+            Timeframe::Month1,
+            "2026-04-01T00:00:00Z",
+            "2026-05-01T00:00:00Z",
+            None,
+        ),
+        (
+            "3M".parse().unwrap(),
+            "2026-10-01T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+            None,
+        ),
+        (
+            Timeframe::Hour1,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00Z",
+            None,
+        ),
+        (
+            Timeframe::Day1,
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            None,
+        ),
+        (
+            Timeframe::Week1,
+            "2026-01-05T00:00:00Z",
+            "2026-01-12T00:00:00Z",
+            None,
+        ),
+    ];
+    if cfg!(feature = "timezones") {
+        cases.extend([
+            (
+                Timeframe::Month1,
+                "2026-03-01T05:00:00Z",
+                "2026-04-01T04:00:00Z",
+                Some(("America/New_York", None)),
+            ),
+            (
+                "3M".parse().unwrap(),
+                "2026-03-31T11:00:00Z",
+                "2026-06-30T12:00:00Z",
+                Some(("Pacific/Auckland", None)),
+            ),
+            (
+                Timeframe::Month1,
+                "2025-12-31T11:00:00Z",
+                "2026-01-31T11:00:00Z",
+                Some(("Pacific/Auckland", Some("2026-01-01T00:00:00Z"))),
+            ),
+            (
+                "3M".parse().unwrap(),
+                "2024-09-30T14:00:00Z",
+                "2024-12-31T13:00:00Z",
+                Some(("Australia/Sydney", Some("2024-10-01T00:00:00Z"))),
+            ),
+            (
+                Timeframe::Month1,
+                "2026-01-01T00:00:00Z",
+                "2026-02-01T00:00:00Z",
+                Some(("America/New_York", None)),
+            ),
+            (
+                Timeframe::Month1,
+                "2026-08-01T00:00:00Z",
+                "2026-09-01T00:00:00Z",
+                Some(("UTC", Some("2026-08-17T09:00:00Z"))),
+            ),
+        ]);
+    }
+
+    let mut mismatches = Vec::new();
+    for (timeframe, open, close, settings) in cases {
+        let (zone, stamp) = settings.map_or((None, open), |(zone, stamp)| {
+            (Some(zone), stamp.unwrap_or(open))
+        });
+        let stamp = stamp.parse::<DateTime<Utc>>().unwrap();
+        let open = open.parse::<DateTime<Utc>>().unwrap();
+        let close = close.parse::<DateTime<Utc>>().unwrap();
+        let span = close - open;
+        let less = TimeDelta::milliseconds(1);
+        for (limit, since, before, expected) in [
+            (Some(span), None, None, Timeframe::Min1),
+            (Some(span - less), None, None, Timeframe::Min5),
+            (None, None, Some(close), Timeframe::Min1),
+            (None, None, Some(close - less), Timeframe::Min5),
+            (None, Some(open), None, Timeframe::Min1),
+            (None, Some(open + less), None, Timeframe::Min5),
+        ] {
+            for drawing in [false, true] {
+                let mut chart = Chart::new(BarData::from_bars(vec![Bar::new(
+                    stamp, 100.0, 101.0, 99.0, 100.0, 10.0,
+                )]));
+                if let Some(zone) = zone {
+                    chart.chart_options.time_scale.timezone =
+                        crate::scales::TimezoneMode::Timezone(zone.parse().unwrap());
+                }
+                chart.set_timeframe(timeframe);
+                let instrument = Instrument::new("SYNTH").with_profile_resolutions([
+                    ProfileResolution::new(Timeframe::Min1, limit).with_history(since, before),
+                    ProfileResolution::new(Timeframe::Min5, None),
+                ]);
+                chart.set_instrument(Some(instrument));
+                if drawing {
+                    chart
+                        .create_drawing(
+                            Drawing::new(0, DrawingToolType::FixedRangeVolumeProfile),
+                            &[(stamp, 100.0), (stamp, 101.0)],
+                        )
+                        .unwrap();
+                } else {
+                    chart.add_indicator(Box::new(VolProfileFixed::new(8).with_range(stamp, stamp)));
+                }
+                let requests = chart.study_data_requests();
+                let actual: Vec<_> = requests
+                    .into_iter()
+                    .filter_map(|request| request.timeframe)
+                    .collect();
+                if actual != [expected] {
+                    mismatches.push(format!("{timeframe} {open}..{close} stamp={stamp} {zone:?}, hint={limit:?}/{since:?}/{before:?}, drawing={drawing}: {actual:?} instead of {expected}"));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
+}

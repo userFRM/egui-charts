@@ -78,7 +78,10 @@ impl Chart {
     }
 
     pub(super) fn current_bar_countdown(&self) -> Option<String> {
-        if !self.config.show_countdown || !self.config.show_symbol_last_val {
+        if !self.config.show_countdown
+            || !self.config.show_symbol_last_val
+            || self.chart_type.is_time_independent()
+        {
             return None;
         }
         let last = crate::model::last_with_value(&self.state.data().bars)?;
@@ -588,6 +591,76 @@ mod tests {
     use crate::widget::test_frames::chart;
     use crate::widget::test_frames::{frame, shapes};
     use egui::{Event, Pos2, Shape};
+
+    #[test]
+    fn countdown_requires_a_timed_chart_and_interval() {
+        use crate::model::{Bar, BarData, ChartType, Level1Quote, Timeframe};
+        use crate::widget::Chart;
+        use chrono::{DateTime, Duration, Utc};
+
+        let open: DateTime<Utc> = "2024-01-02T00:00:00Z".parse().unwrap();
+        let mut chart = Chart::new(BarData::from_bars(vec![Bar::new(
+            open, 100.0, 102.0, 99.0, 101.0, 1.0,
+        )]));
+        chart.config_mut().show_countdown = true;
+        chart.config_mut().show_symbol_last_val = true;
+        chart.set_quote(Some(Level1Quote {
+            symbol: "TEST".into(),
+            ts: open + Duration::seconds(30),
+            bid: 100.0,
+            ask: 102.0,
+            bid_size: 1.0,
+            ask_size: 1.0,
+        }));
+        let kinds = [
+            (ChartType::Bars, Some("00:30")),
+            (ChartType::Candles, Some("00:30")),
+            (ChartType::HollowCandles, Some("00:30")),
+            (ChartType::VolumeCandles, Some("00:30")),
+            (ChartType::Line, Some("00:30")),
+            (ChartType::LineWithMarkers, Some("00:30")),
+            (ChartType::StepLine, Some("00:30")),
+            (ChartType::Area, Some("00:30")),
+            (ChartType::HlcArea, Some("00:30")),
+            (ChartType::Baseline, Some("00:30")),
+            (ChartType::Columns, Some("00:30")),
+            (ChartType::HighLow, Some("00:30")),
+            (ChartType::VolumeFootprint, Some("00:30")),
+            (ChartType::TimePriceOpportunity, Some("00:30")),
+            (ChartType::SessionVolumeProfile, Some("00:30")),
+            (ChartType::Heikin, Some("00:30")),
+            (ChartType::Renko, None),
+            (ChartType::Kagi, None),
+            (ChartType::PointAndFigure, None),
+            (ChartType::LineBreak, None),
+            (ChartType::Range, None),
+        ];
+        for interval in ["1min", "10t", "100v", "10r", "100delta"] {
+            chart.set_timeframe(interval.parse::<Timeframe>().unwrap());
+            for (kind, timed_expected) in kinds {
+                chart.set_chart_type(kind);
+                for close in [None, Some(open + Duration::seconds(60))] {
+                    chart.set_bar_close_time(close);
+                    let expected = if interval == "1min" {
+                        timed_expected
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        chart.current_bar_countdown().as_deref(),
+                        expected,
+                        "{kind:?}, interval={interval}, close={close:?}",
+                    );
+                }
+            }
+        }
+        // Switching back to a timed chart retains the countdown preference.
+        chart.set_timeframe(Timeframe::Min1);
+        for kind in [ChartType::Candles, ChartType::Heikin] {
+            chart.set_chart_type(kind);
+            assert_eq!(chart.current_bar_countdown().as_deref(), Some("00:30"));
+        }
+    }
 
     #[cfg(feature = "timezones")]
     #[test]

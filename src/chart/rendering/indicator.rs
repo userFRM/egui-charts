@@ -2575,7 +2575,7 @@ mod tests {
     #[test]
     fn neutral_pattern_marks_sit_on_the_low_with_their_label_below() {
         use crate::studies::{
-            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, PatternTrend,
+            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, InputValue, PatternTrend,
         };
 
         for (name, ohlc, abbr) in [
@@ -2610,7 +2610,12 @@ mod tests {
                 let study: Box<dyn Indicator> = if name == "All Candlestick Patterns" {
                     Box::new(CandlestickPatterns::new(PatternTrend::NoDetection))
                 } else {
-                    IndicatorFactory::new().create(name).unwrap()
+                    let mut study = IndicatorFactory::new().create(name).unwrap();
+                    // This short fixture measures candle-edge geometry before ATR(30) is ready.
+                    study
+                        .set_input("atr_ready", InputValue::Toggle(false))
+                        .unwrap();
+                    study
                 };
                 let mut study = ConfiguredStudy::new(study);
                 study.calculate(&bars);
@@ -2887,8 +2892,10 @@ mod tests {
                 plot.color = color;
             }
             settings.plots[2].width = 2.0;
-            // Without the path through the anchors, only the boundaries are drawn and measured.
-            settings.plots[3].visible = false;
+            // Exercise the boundary independently of its target and price line.
+            for style in &mut settings.plots[3..] {
+                style.visible = false;
+            }
             study.apply_settings(&[], settings.clone()).unwrap();
             study.calculate(&bars);
             let paint = |study: &dyn Indicator| {

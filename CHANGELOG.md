@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- When the host provides a symbol search service, the terminal’s study settings use it to pick a Symbol input. Other terminal hosts can still enter a symbol directly. ([#4619](https://github.com/userFRM/egui-charts/issues/4619))
+
 - The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. Applying an edit keeps the study in its pane and restores its earlier calculation on Undo. With host storage, applied scripts reopen with saved layouts. Hosts can replace a study's calculation with `Chart::try_replace_indicator`, register personal studies with `IndicatorDialog::register_personal_study`, or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))
 
 - Brokers can report a holding with `Position::without_average_price`. Its quantity remains visible, its average stays blank in Positions and CSV, and its chart entry line appears when the broker supplies the price. ([#4614](https://github.com/userFRM/egui-charts/issues/4614))
@@ -33,6 +35,8 @@ All notable changes to this project are documented in this file. The format is b
 ### Fixed
 
 - The terminal Indicators chooser follows the active chart's current feed and instrument, so rebinding a chart with `Chart::set_feed` to a feed that supplies option chains offers the existing Options Volume Profile. ([#4684](https://github.com/userFRM/egui-charts/issues/4684))
+
+- Volume profile studies and drawings check feed resolution hints against the actual calendar close of monthly and multi-month bars. ([#4660](https://github.com/userFRM/egui-charts/issues/4660))
 
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
 
