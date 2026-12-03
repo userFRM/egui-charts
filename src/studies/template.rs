@@ -1668,6 +1668,16 @@ impl StudyTemplate {
                     changed = true;
                 }
             }
+            // Earlier single patterns labelled every detection from the first candle and skipped
+            // unavailable candles within a formation. Explicit saved choices still win.
+            for id in ["recent_labels", "atr_ready", "consecutive_candles"] {
+                if declares(id) && !has(id) {
+                    template
+                        .inputs
+                        .push((id.to_owned(), InputValue::Toggle(false)));
+                    changed = true;
+                }
+            }
             if self.settings.plots.len() == 3 {
                 let settings = &mut template.settings;
                 settings.plots = vec![self.settings.plots[line]];
