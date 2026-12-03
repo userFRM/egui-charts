@@ -44,7 +44,8 @@ test('published group tables and badges count only independently verified featur
   }
   const chartMarks = ['Earnings, dividends and splits marked on the chart', 'Economic events on the chart', 'News headlines marked on the chart time scale'];
   for (const feature of features.filter((feature) => feature.group === 'News, calendar and social')) {
-    assert.equal(feature.area, chartMarks.includes(feature.feature) ? 'Chart' : 'Workspace', feature.feature);
+    const terminalOnly = feature.source && feature.source.split(';').every((source) => source.startsWith('terminal/'));
+    assert.equal(feature.area, terminalOnly ? 'Terminal' : chartMarks.includes(feature.feature) ? 'Chart' : 'Workspace', feature.feature);
   }
   for (const feature of features.filter((feature) => feature.area === 'Terminal')) {
     assert.ok(feature.source && feature.source.split(';').every((source) => source.startsWith('terminal/')), feature.feature);
