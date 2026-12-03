@@ -318,9 +318,12 @@ struct CachedProfiles {
     units: Rc<ProfileUnits>,
 }
 
-/// Source ownership independent of viewport and row size.
+/// Source ownership depends on timestamps, not live prices or volume.
 struct CachedCustomOverlap {
-    span: SpanFingerprint,
+    revision: u64,
+    len: usize,
+    first_time: Option<chrono::DateTime<chrono::Utc>>,
+    last_time: Option<chrono::DateTime<chrono::Utc>>,
     session: crate::model::ProfileSession,
     regular_hours: Option<BarClock>,
     period_minutes: u32,
@@ -1061,12 +1064,16 @@ fn row_config(
         crate::model::ProfileSession::Custom(custom)
             if custom.overlap == crate::model::SessionOverlap::InBoth && custom.sessions.len() > 1)
     {
-        let span = SpanFingerprint::of(0, source_bars, revision);
+        let first_time = source_bars.first().map(|bar| bar.time);
+        let last_time = source_bars.last().map(|bar| bar.time);
         let interval = clock.timeframe();
         let shared = CUSTOM_OVERLAP_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(at) = cache.iter().position(|entry| {
-                entry.span == span
+                entry.revision == revision
+                    && entry.len == source_bars.len()
+                    && entry.first_time == first_time
+                    && entry.last_time == last_time
                     && entry.session == config.session
                     && entry.regular_hours == config.regular_hours
                     && entry.period_minutes == config.period_minutes
@@ -1084,7 +1091,10 @@ fn row_config(
                 cache.remove(0);
             }
             cache.push(CachedCustomOverlap {
-                span,
+                revision,
+                len: source_bars.len(),
+                first_time,
+                last_time,
                 session: config.session.clone(),
                 regular_hours: config.regular_hours.clone(),
                 period_minutes: config.period_minutes,
@@ -4971,6 +4981,107 @@ mod tests {
                 |profile, _, _, _, _| counts.push(profile.tpo_count_at(100.0)),
             );
             assert_eq!(counts, [1, 2]);
+        }
+
+        // Live values change profiles, but not the custom windows' source ownership.
+        CUSTOM_OVERLAP_CACHE.with_borrow_mut(|cache| cache.clear());
+        let mut custom = CustomProfileSessions::new([
+            CustomProfileSession::new(at(8), at(9)),
+            CustomProfileSession::new(at(10), at(11)),
+        ]);
+        custom.overlap = SessionOverlap::InBoth;
+        let config = TPOConfig {
+            session: ProfileSession::Custom(custom),
+            tick_size: 1.0,
+            show_volume_profile: true,
+            ..Default::default()
+        };
+        let mut bars: Vec<_> = [480, 510, 600, 630]
+            .into_iter()
+            .map(|m| {
+                Bar::new(
+                    start + Duration::minutes(m),
+                    100.0,
+                    100.0,
+                    100.0,
+                    100.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let revision = crate::model::next_revision();
+        for volume in [1.0, 2.0, 3.0, 4.0] {
+            bars.last_mut().unwrap().volume = volume;
+            let resolved = row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+            assert!(matches!(&resolved.session,
+                ProfileSession::Custom(custom) if custom.overlap == SessionOverlap::OwnProfile));
+            let cached = cached_profiles(&bars, revision, 0, &resolved, &clock, &clock.sessions());
+            let mut volumes = Vec::new();
+            place_profiles(
+                &cached,
+                &bars,
+                Rect::from_x_y_ranges(-1.0..=1000.0, 0.0..=1000.0),
+                &resolved,
+                &clock.sessions(),
+                |i| i as f32 * 10.0,
+                |profile, _, _, _, _| {
+                    volumes.push((profile.total_volume, profile.volume_at(100.0)));
+                },
+            );
+            assert_eq!(volumes, [(2.0, 2.0), (1.0 + volume, 1.0 + volume)]);
+            assert_eq!(
+                CUSTOM_OVERLAP_CACHE.with_borrow(|cache| cache.len()),
+                1,
+                "volume-only ticks reuse source ownership"
+            );
+        }
+
+        for change in [
+            "append",
+            "first time",
+            "last time",
+            "revision",
+            "hours",
+            "period",
+            "interval",
+            "regular hours",
+        ] {
+            CUSTOM_OVERLAP_CACHE.with_borrow_mut(|cache| cache.clear());
+            row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+            let mut bars = bars.clone();
+            let mut config = config.clone();
+            let mut revision = revision;
+            let mut clock = clock.clone();
+            match change {
+                "append" => bars.push(bars.last().unwrap().clone()),
+                "first time" => bars[0].time += Duration::nanoseconds(1),
+                "last time" => bars[3].time += Duration::nanoseconds(1),
+                "revision" => {
+                    bars[1].time = start + Duration::minutes(600);
+                    revision += 1;
+                }
+                "hours" => {
+                    let ProfileSession::Custom(custom) = &mut config.session else {
+                        unreachable!()
+                    };
+                    custom.sessions[1].start = at(8);
+                }
+                "period" => config.period_minutes = 60,
+                "interval" => clock = BarClock::new(Timeframe::Min1),
+                "regular hours" => config.regular_hours = Some(clock.clone()),
+                _ => unreachable!(),
+            }
+            let resolved = row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+            assert_eq!(
+                CUSTOM_OVERLAP_CACHE.with_borrow(|cache| cache.len()),
+                2,
+                "ownership invalidation: {change}"
+            );
+            assert_eq!(
+                resolved.join_disjoint_custom_sessions,
+                change != "hours",
+                "ownership after {change}"
+            );
         }
     }
 
