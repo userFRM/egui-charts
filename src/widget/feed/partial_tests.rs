@@ -197,6 +197,65 @@ fn unavailable_older_span_counts_complete_trades_once() {
 }
 
 #[test]
+fn older_trades_page_through_a_refused_session_but_not_an_offscreen_footprint() {
+    for kind in [
+        ChartType::VolumeFootprint,
+        #[cfg(feature = "studies")]
+        ChartType::SessionVolumeProfile,
+    ] {
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, true);
+        let mut tape = five_bar_tape();
+        let latest = tape.split_off(2);
+        deliver(
+            &feed,
+            &mut chart,
+            &mut frames,
+            prepared_page(&latest, at(5), false),
+        );
+        assert!(chart.set_visible_logical_range(crate::model::LogicalRange {
+            left: 4.0,
+            right: 4.0
+        }));
+        deliver(
+            &feed,
+            &mut chart,
+            &mut frames,
+            FootprintPage::unavailable(at(0), at(2)),
+        );
+        assert_eq!(chart.state.visible_range(), (4, 5));
+        feed.calls();
+        feed.trades
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(TradePage::new(latest, false)));
+        frames.run(&mut chart);
+        assert_eq!(prepared_view(&chart).profile(at(0), at(4)).ask, 31.0);
+        if kind == ChartType::VolumeFootprint {
+            assert!(feed.trades.lock().unwrap().is_empty());
+            continue;
+        }
+        assert!(matches!(&feed.calls()[..], [Call::Trades(r)] if r.before == Some(at(2))));
+        feed.trades
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(TradePage::new(tape, false)));
+        frames.run(&mut chart);
+        assert_eq!(prepared_view(&chart).profile(at(0), at(4)).ask, 36.0);
+        assert!(matches!(&feed.calls()[..], [Call::Trades(r)] if r.before == Some(at(0))));
+        // An earlier trade proves bar 0 without claiming the feed has no more pages.
+        feed.trades
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(TradePage::new(recorded(-1..0), false)));
+        assert_five_bar_profile(&mut chart, &mut frames);
+        assert!(feed.trades.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn off_grid_trade_in_unavailable_first_page_leaves_whole_minute_unpriced() {
     check_off_grid_refusal(false);
 }

@@ -1207,8 +1207,7 @@ impl Chart {
                         .is_none_or(|flow| flow.live.prepared_before().is_none())))
     }
 
-    /// Asks for trades older than the oldest held once the view reaches it, for the order flow
-    /// that consumes them: bubbles, a footprint or a study.
+    /// Pages older trades for the visible tape or a refused span needed by a footprint consumer.
     fn scroll_trades(&mut self, link: &mut FeedLink, executions: bool) {
         if link.initial_trades != InitialTrades::Requested {
             if link.subscription.is_some() && self.needs_initial_trades(link, executions) {
@@ -1237,13 +1236,13 @@ impl Chart {
         else {
             return;
         };
-        if !self.older_bars_drawn
-            || self
+        let visible = self.older_bars_drawn
+            && self
                 .state
                 .shown()
                 .get(self.state.visible_range().0)
-                .is_none_or(|bar| bar.time > before)
-        {
+                .is_some_and(|bar| bar.time <= before);
+        if !visible && !self.needs_older_footprint_trades(link, before) {
             return;
         }
         let request = TradeRequest {

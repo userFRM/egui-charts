@@ -114,6 +114,34 @@ impl Chart {
             .zip(through)
     }
 
+    /// A refused span needs older trades only while it overlaps active footprint demand
+    /// and the tape has not passed its oldest needed bar.
+    pub(super) fn needs_older_footprint_trades(
+        &self,
+        link: &FeedLink,
+        before: DateTime<Utc>,
+    ) -> bool {
+        let gaps = &link.footprint_unavailable;
+        let Some(&(first, _)) = gaps.first() else {
+            return false;
+        };
+        let oldest = link.clock.instant_open(before);
+        if oldest < first {
+            return false;
+        }
+        let studies = link
+            .study_inputs
+            .iter()
+            .any(|(input, _)| input.is_footprint());
+        let Some((from, through)) = self.footprint_demand(studies) else {
+            return false;
+        };
+        let from = link.clock.bar_open(from);
+        let end = oldest.min(through);
+        let i = gaps.partition_point(|&(_, until)| until <= from);
+        from <= end && gaps.get(i).is_some_and(|&(start, _)| start <= end)
+    }
+
     fn initial_footprint_count(&self, studies: bool, limit: usize) -> usize {
         // No time bounds yet: the source, not the last visible candle, owns the live join.
         // A restored view can be far behind it. Page that view by time once the join is known.
