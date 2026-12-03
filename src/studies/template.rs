@@ -1617,8 +1617,8 @@ impl StudyTemplate {
                     changed = true;
                 }
             }
-            // Earlier single patterns labelled every detection, without a retention limit.
-            for id in ["recent_labels"] {
+            // Earlier single patterns labelled every detection from the first candle.
+            for id in ["recent_labels", "atr_ready"] {
                 if declares(id) && !has(id) {
                     template
                         .inputs

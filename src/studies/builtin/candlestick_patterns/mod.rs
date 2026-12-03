@@ -100,7 +100,9 @@
 //! offers Body average: From the first candle (the default) or From the first 14 candles.
 //! Studies saved before the choice retain the 14-candle seed. Single-study marks, labels and
 //! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
-//! candles give ATR(30), and at the candle edge before then. The Style tab's label offset
+//! candles give ATR(30). Wait for ATR(30) before labelling, on for new single studies, keeps
+//! earlier detections unlabelled without delaying detection, alerts or Background. Turning it
+//! off, as older saves do, labels from the first candle, at its edge before ATR is ready. The Style tab's label offset
 //! switch keeps the edge position when off, as studies saved before the choice do.
 //! A pattern of two or more candles also offers Consecutive candles only, off by default:
 //! when on, a formation must lie on consecutive source bars, so a bar without finite open,
@@ -273,6 +275,8 @@ pub struct CandlestickPatterns {
     trailing_tint: bool,
     /// Keep only the latest single-pattern labels, leaving detections and tint intact.
     recent_labels: bool,
+    /// Wait for ATR(30) before showing a single-pattern label.
+    atr_ready: bool,
     /// Labelled source bars and mark values, oldest first, including hidden history.
     labels: Vec<(usize, f64)>,
     /// First source bar shown under the label limit after the last run.
@@ -321,6 +325,7 @@ impl CandlestickPatterns {
             atr_marks: false,
             trailing_tint: false,
             recent_labels: false,
+            atr_ready: false,
             labels: Vec::new(),
             shown_from: 0,
             values: IndicatorValues::new(),
@@ -344,6 +349,7 @@ impl CandlestickPatterns {
             atr_marks: true,
             trailing_tint: true,
             recent_labels: true,
+            atr_ready: true,
             background: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
             ..Self::new(PatternTrend::Sma50).with_patterns(|pattern| pattern == label)
         }
@@ -467,6 +473,15 @@ impl Indicator for CandlestickPatterns {
                 )
                 .with_default(InputValue::Toggle(true)),
             );
+            inputs.push(
+                StudyInput::new(
+                    "atr_ready",
+                    "Wait for ATR(30) before labelling",
+                    InputValue::Toggle(self.atr_ready),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(true)),
+            );
             if !AVERAGE_FREE.contains(&PATTERNS[k].label) {
                 inputs.push(
                     StudyInput::new(
@@ -560,6 +575,7 @@ impl Indicator for CandlestickPatterns {
             ("trend", InputValue::Choice(k)) => self.trend = TRENDS[k],
             ("pattern_type", InputValue::Choice(k)) => self.pattern_type = TYPES[k],
             ("recent_labels", InputValue::Toggle(on)) => self.recent_labels = on,
+            ("atr_ready", InputValue::Toggle(on)) => self.atr_ready = on,
             (Self::BODY_AVERAGE_ID, InputValue::Choice(k)) => self.first_body = k == 0,
             (Self::LABEL_OFFSET_ID, InputValue::Toggle(on)) => self.atr_marks = on,
             (Self::BACKGROUND_REVEAL_ID, InputValue::Toggle(on)) => self.trailing_tint = on,
@@ -837,7 +853,11 @@ impl Indicator for CandlestickPatterns {
                 // A single study draws only its side's line.
                 match own {
                     Some(line) => {
-                        let mark = marks[line];
+                        let mark = if !self.atr_ready || state.atr.is_some() {
+                            marks[line]
+                        } else {
+                            f64::NAN
+                        };
                         if mark.is_finite() {
                             self.labels.push((at, mark));
                         }
@@ -937,7 +957,7 @@ impl Indicator for CandlestickPatterns {
 
     fn set_colors(&mut self, colors: Vec<Color32>) {
         for (line, color) in colors.into_iter().take(self.line_count()).enumerate() {
-            if self.only.is_some() && (line == BACKGROUND || self.values.value(0, bar).is_none()) {
+            if self.only.is_some() && line == BACKGROUND {
                 self.background = color;
             } else {
                 let slot = self.combined_line(line);
@@ -1043,6 +1063,12 @@ mod tests {
         };
         let rule = TRENDS.iter().position(|&rule| rule == trend).unwrap();
         study.set_input("trend", InputValue::Choice(rule)).unwrap();
+        // These formations follow short histories, labelled before ATR(30) is ready.
+        if !label.is_empty() {
+            study
+                .set_input("atr_ready", InputValue::Toggle(false))
+                .unwrap();
+        }
         study.calculate(&data);
         let line = if label.is_empty() { line } else { 0 };
         study.plot_text(line, data.len() - 1)
@@ -1344,6 +1370,59 @@ mod tests {
         }
     }
 
+    /// ATR(30) first exists on usable candle 30; earlier detections keep their alerts and tint
+    /// but never acquire a label retroactively.
+    #[test]
+    fn single_patterns_wait_for_atr_before_labelling() {
+        for (label, abbr) in LABEL_CASES {
+            let formation = CASES.iter().find(|row| row.0 == label).unwrap().3;
+            for (count, gap) in [(29, false), (30, false), (29, true)] {
+                let mut data = walk((0..count - formation.len()).map(|i| 100.0 + (i % 2) as f64));
+                if gap {
+                    data.insert(10, Bar::whitespace(Utc::now()));
+                }
+                let first = data.len();
+                data.extend(formation.iter().copied().map(candle));
+                let last = data.len() - 1;
+                let ready = count == 30;
+                let mut study = single(label);
+                study.calculate(&data);
+                assert_eq!(study.alert_condition(0, last), Some(true), "{label}");
+                assert!(study.values().value(1, first).is_some(), "{label}: tint");
+                assert_eq!(
+                    study.values().value(0, last).is_some(),
+                    ready,
+                    "{label}: candle {count}, gap={gap}"
+                );
+                assert_eq!(
+                    study.plot_text(0, last).as_deref(),
+                    ready.then_some(abbr),
+                    "{label}"
+                );
+                assert_eq!(study.plot_tooltip(0, last).is_some(), ready, "{label}");
+                study.calculate(&data[..last]);
+                study.update(&data, last);
+                same_as_fresh(study.as_ref(), &data);
+                data.push(separator());
+                study.update(&data, last + 1);
+                assert_eq!(
+                    study.plot_text(0, last).is_some(),
+                    ready,
+                    "{label}: later candle"
+                );
+                study
+                    .set_input("atr_ready", InputValue::Toggle(false))
+                    .unwrap();
+                study.calculate(&data);
+                assert_eq!(
+                    study.plot_text(0, last).as_deref(),
+                    Some(abbr),
+                    "{label}: readiness off"
+                );
+            }
+        }
+    }
+
     /// The label limit applies to the whole history, through panning and either scale direction.
     #[cfg(feature = "widget")]
     #[test]
@@ -1455,6 +1534,9 @@ mod tests {
                             .set_input("body_average", InputValue::Choice(1))
                             .unwrap();
                     }
+                    study
+                        .set_input("atr_ready", InputValue::Toggle(false))
+                        .unwrap();
                     study.calculate(&data);
                     let marked: Vec<_> = (0..data.len())
                         .filter(|&i| study.alert_condition(0, i) == Some(true))
@@ -1498,6 +1580,9 @@ mod tests {
                     for trend in [0, 1] {
                         let mut study = factory.create(name).unwrap();
                         study.set_input("trend", InputValue::Choice(trend)).unwrap();
+                        study
+                            .set_input("atr_ready", InputValue::Toggle(false))
+                            .unwrap();
                         study.calculate(&data);
                         assert!(
                             (0..data.len()).all(|i| study.alert_condition(0, i) == Some(false)),
@@ -1671,6 +1756,10 @@ mod tests {
             study.set_input("trend", InputValue::Choice(2)).unwrap();
             study
                 .set_input("label_offset", InputValue::Toggle(offset))
+                .unwrap();
+            // Anchor placement remains available before ATR is ready when requested.
+            study
+                .set_input("atr_ready", InputValue::Toggle(false))
                 .unwrap();
             study.calculate(&data);
             assert!((study.values().value(0, data.len() - 1).unwrap() - expected).abs() < 1e-9);
@@ -2277,7 +2366,13 @@ mod tests {
         let ids: Vec<String> = study.inputs().into_iter().map(|input| input.id).collect();
         assert_eq!(
             ids,
-            ["trend", "recent_labels", "body_average", "label_offset"]
+            [
+                "trend",
+                "recent_labels",
+                "atr_ready",
+                "body_average",
+                "label_offset"
+            ]
         );
         // Close 89.5 < SMA(50) 113.51, but SMA(50) > SMA(200) 92.5925.
         assert_eq!(marks(&mut study, &turned, 0).as_deref(), Some("H"));
@@ -2355,6 +2450,16 @@ mod tests {
             let name = template.name.as_str();
             let mut restored = template.create().unwrap();
             assert_eq!(restored.registered_name(), name);
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "atr_ready")
+                    .unwrap()
+                    .value,
+                InputValue::Toggle(false),
+                "{name}"
+            );
             assert_eq!(
                 restored
                     .inputs()
@@ -2543,6 +2648,7 @@ mod tests {
                 expected.push("trend");
             }
             expected.push("recent_labels");
+            expected.push("atr_ready");
             if !average_free.contains(&label) {
                 expected.push("body_average");
             }
