@@ -599,6 +599,9 @@ impl Terminal {
         state
             .indicators
             .set_metric_source(Some(self.feed.clone()), chart.symbol());
+        state
+            .indicators
+            .set_feed_capabilities(chart.feed_capabilities(), chart.instrument());
         state.indicators.set_full(
             chart
                 .study_limit()
@@ -1103,6 +1106,169 @@ mod tests {
             frame(&mut terminal, SIZE, vec![]);
         }
         terminal
+    }
+
+    fn open_profiles_dialog(terminal: &mut Terminal) {
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenIndicators));
+        for _ in 0..12 {
+            frame(terminal, SIZE, vec![]);
+            if terminal
+                .studies
+                .indicators
+                .factory()
+                .has("Options Volume Profile")
+            {
+                break;
+            }
+        }
+        let profiles = frame(terminal, SIZE, vec![])
+            .text_at("Profiles")
+            .expect("the chooser offers the Profiles page");
+        click(terminal, SIZE, profiles);
+    }
+
+    /// The terminal's chooser passes the resolved instrument and feed capabilities to the
+    /// dialog, so a declared chain registers the existing Options Volume Profile. The profile
+    /// keeps its chain defaults and derived status caption, while Expected move method waits
+    /// for Expected move to be enabled.
+    #[test]
+    fn terminal_options_profile_uses_chain_capabilities_and_derived_caption() {
+        use egui_charts::data::{
+            FeedError, FeedService, OptionChain, OptionChainQuery, OptionKind,
+        };
+
+        let dates = TestFeed::option_dates();
+        assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
+        let chain = OptionChain::new(
+            &TestFeed,
+            OptionChainQuery::new("AAPL", dates[0]..=*dates.last().unwrap()),
+            || {},
+        )
+        .unwrap();
+        let rows = chain.rows();
+        assert!(!rows.is_empty());
+        assert!(rows.windows(2).all(|pair| pair[0].symbol != pair[1].symbol));
+        assert!(rows.iter().all(|row| {
+            row.expiry >= dates[0]
+                && row.expiry <= *dates.last().unwrap()
+                && row.multiplier == Some(100.0)
+                && row.bid.is_some()
+                && row.ask.is_some()
+                && row.volume.is_some()
+                && row.open_interest.is_some()
+                && row.implied_volatility.is_some()
+                && matches!(row.kind, OptionKind::Call | OptionKind::Put)
+        }));
+        let unsupported = OptionChain::new(
+            &TestFeed,
+            OptionChainQuery::new("EURUSD", dates[0]..=*dates.last().unwrap()),
+            || {},
+        )
+        .unwrap();
+        assert!(matches!(unsupported.error(), Some(FeedError::NotSupported)));
+
+        let mut terminal = terminal();
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the feed resolves AAPL");
+        assert_eq!(instrument.symbol, "AAPL");
+        assert!(
+            terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+
+        open_profiles_dialog(&mut terminal);
+        let row = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Options Volume Profile"))
+            .expect("the registered chain profile is listed");
+        click(&mut terminal, SIZE, row);
+        let id = terminal
+            .chart()
+            .indicators()
+            .find(|(_, study)| study.name() == "Options Volume Profile")
+            .map(|(id, _)| id)
+            .expect("the chooser adds the chain profile");
+
+        let study = terminal.chart_mut().indicator_mut(id).unwrap();
+        let inputs = study.inputs();
+        let input = |id: &str| inputs.iter().find(|input| input.id == id).unwrap();
+        assert_eq!(input("layout").value, InputValue::Choice(1));
+        assert!(input("values_color").style);
+        assert!(matches!(input("values_color").value, InputValue::Color(_)));
+        assert!(!input("move_method").is_shown(&inputs));
+        assert!(matches!(
+            input("expected_move").value,
+            InputValue::Toggle(false)
+        ));
+
+        let caption = terminal
+            .chart()
+            .indicator_inputs(id)
+            .expect("the chart derives the status caption");
+        assert!(caption.starts_with("At expiration"), "{caption}");
+        assert!(caption.contains("Volume"), "{caption}");
+
+        let study = terminal.chart_mut().indicator_mut(id).unwrap();
+        study
+            .set_input("expected_move", InputValue::Toggle(true))
+            .unwrap();
+        let inputs = study.inputs();
+        assert!(
+            inputs
+                .iter()
+                .find(|input| input.id == "move_method")
+                .unwrap()
+                .is_shown(&inputs)
+        );
+    }
+
+    /// Without the chain service there is no profile to add, and the terminal stays on its
+    /// existing catalogue.
+    #[test]
+    fn terminal_options_profile_stays_hidden_without_chain_support() {
+        use egui_charts::data::FeedService;
+
+        let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("EURUSD");
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the feed resolves EURUSD");
+        assert_eq!(instrument.symbol, "EURUSD");
+        assert!(
+            terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    !capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenIndicators));
+        for _ in 0..8 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        assert!(
+            !terminal
+                .studies
+                .indicators
+                .factory()
+                .has("Options Volume Profile")
+        );
+        assert!(
+            !terminal
+                .studies
+                .indicators
+                .indicators()
+                .iter()
+                .any(|info| info.id == "Options Volume Profile")
+        );
     }
 
     fn settings(terminal: &mut Terminal, state: ChartSettingsState) {
