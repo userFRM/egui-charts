@@ -3933,7 +3933,16 @@ mod tests {
             (
                 "GK Vol",
                 vec![("period", Length(20))],
-                vec![("period", Length(20)), ("trading_days", Number(252.0))],
+                vec![
+                    ("period", Length(20)),
+                    ("trading_days", Number(252.0)),
+                    ("closed_fraction", Number(0.0)),
+                ],
+            ),
+            (
+                "GK Vol",
+                vec![("closed_fraction", Number(0.25))],
+                vec![("closed_fraction", Number(0.25))],
             ),
             (
                 "Zero-Trend Vol",
