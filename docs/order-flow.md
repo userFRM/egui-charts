@@ -89,7 +89,8 @@ In footprint display settings, **Sell x buy profile** applies one sell x buy num
 column over a horizontal histogram. Each row's width follows its total volume; the sell,
 neutral unknown and buy segments follow their quantities in that order. Theme side colours
 use half opacity and the POC has a thin outline. Hosts can apply the same appearance with
-`ChartTypeParams::apply_sell_buy_profile` and then `Chart::set_chart_type_params`.
+[`ChartTypeParams::apply_sell_buy_profile`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/struct.ChartTypeParams.html#method.apply_sell_buy_profile)
+and then [`Chart::set_chart_type_params`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.set_chart_type_params).
 Grouping, font and statistics choices stay as configured.
 
 This preset is optional. The existing ladder default, equal-half **Side colours**, custom
