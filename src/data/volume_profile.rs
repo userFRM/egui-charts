@@ -495,6 +495,9 @@ pub enum ProfileSource {
     /// Bar volume spread over each bar's high-low range, split by candle direction, from the
     /// chart's bars or from finer bars where they cover the chart bars.
     Estimated,
+    /// Volume of finer candles covering every chart bar of the span, spread over each candle's
+    /// high-low range and split by its direction, as a study whose source is candles reads it.
+    Candles,
     /// Executed volume in each price row, split by aggressor side or, when a study selects it,
     /// candle direction, with unclassified volume
     /// apart. `complete` is false when the span starts before held coverage or includes a bar
@@ -564,6 +567,8 @@ pub struct VolumeProfile {
     fixed_height: bool,
     /// Session study value areas stop before the next adjacent row exceeds their target.
     pub(crate) bounded_value_area: bool,
+    /// Built from finer candles covering every chart bar, as a study's candle source reads them.
+    pub(crate) candles: bool,
     /// Original price of an all-flat span, before padding its grid.
     flat_price: Option<f64>,
     /// Volume per row, lowest prices first.
@@ -909,6 +914,7 @@ impl VolumeProfile {
             down: vec![0.0; count as usize],
             executions: None,
             options: true,
+            candles: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             exposure: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
@@ -989,6 +995,7 @@ impl VolumeProfile {
                 complete,
             }),
             options: false,
+            candles: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             exposure: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
@@ -1039,11 +1046,13 @@ impl VolumeProfile {
         if self.options {
             return ProfileSource::Options;
         }
-        self.executions
-            .as_ref()
-            .map_or(ProfileSource::Estimated, |e| ProfileSource::Executions {
+        match &self.executions {
+            Some(e) => ProfileSource::Executions {
                 complete: e.complete,
-            })
+            },
+            None if self.candles => ProfileSource::Candles,
+            None => ProfileSource::Estimated,
+        }
     }
 
     /// Bottom edge of the first row.
@@ -1124,6 +1133,7 @@ impl VolumeProfile {
             down: vec![0.0; rows],
             executions: None,
             options: false,
+            candles: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             exposure: None,
             #[cfg(any(feature = "studies", feature = "widget"))]

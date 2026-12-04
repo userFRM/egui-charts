@@ -1508,6 +1508,16 @@ impl StudyTemplate {
                     .push(("legacy_value_area".to_owned(), InputValue::Toggle(true)));
                 changed = true;
             }
+            // Session profiles saved before candles became their default source kept executions.
+            if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
+                && declares("volume_source")
+                && !has("volume_source")
+            {
+                template
+                    .inputs
+                    .push(("volume_source".to_owned(), InputValue::Choice(1)));
+                changed = true;
+            }
             if declares("advertised_source") && !has("advertised_source") {
                 template
                     .inputs
@@ -4370,6 +4380,7 @@ mod tests {
             ("session_overlap", InputValue::Choice(0)),
             ("clip_hours", InputValue::Toggle(false)),
             ("legacy_value_area", InputValue::Toggle(true)),
+            ("volume_source", InputValue::Choice(1)),
         ] {
             assert_eq!(
                 restored

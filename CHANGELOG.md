@@ -28,6 +28,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - With viewport-sized footprint history enabled, panning into missing rows starts the same bounded request on the pan frame instead of waiting for the next feed pump. ([#4238](https://github.com/userFRM/egui-charts/issues/4238))
 
+- `VolProfileSession` and `VolProfileSessionHd` have a Volume source input. The default, Candles, builds each session from finer candles where the host supplies them, otherwise from the chart's bars, so every profile covers its session's full price range; a candle's volume is up when it closes at or above its open. Trades keeps the earlier execution source, including its partial coverage note. Profiles built from finer candles that cover every bar report `ProfileSource::Candles` and carry no source note.
+
 - **Breaking:** Migrate matches from `NotificationsAction::OpenStory(id)` to `NotificationsAction::OpenStory { id, time }`. Resolve the story by its stable ID and publication time.
 
 ### Fixed
@@ -55,6 +57,8 @@ All notable changes to this project are documented in this file. The format is b
 ### Migration
 
 - Saved `VolProfileSession` and `VolProfileSessionHd` studies retain their earlier paired-row value-area calculation through the study template upgrade. Newly added studies use adjacent rows, resolving ties by distance from the point of control and then upward. Re-add a study to adopt the new calculation.
+
+- Saved `VolProfileSession` and `VolProfileSessionHd` studies keep reading executions: the study template upgrade sets their Volume source to Trades. Newly added studies read candles. Set Volume source to Candles to adopt the new default.
 
 ## [0.3.0-alpha.1] - 2026-11-24
 
