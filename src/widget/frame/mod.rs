@@ -2788,6 +2788,42 @@ impl Chart {
             });
         }
 
+        if self.main_series_visible
+            && time_based
+            && host.is_none()
+            && self.replay.is_none()
+            && (self.chart_type_params.bar_volume_labels || self.chart_type_params.bar_delta_labels)
+            && self.chart_type != ChartType::VolumeFootprint
+            && self.chart_type != ChartType::SessionVolumeProfile
+            && let Some(flow) = self
+                .feed_link
+                .as_ref()
+                .and_then(|link| link.footprint.as_ref())
+        {
+            let config = FootprintConfig {
+                volume_decimals,
+                ..FootprintConfig::from_chart_params(
+                    &self.chart_type_params,
+                    [colors.bullish, colors.bearish, colors.text, colors.text],
+                    1,
+                )
+            };
+            crate::chart::overlays::render_bar_labels(
+                &clipped_painter,
+                &crate::chart::coords::ChartMapping {
+                    price: price_map,
+                    ..coords.clone()
+                },
+                &self.state.data().bars,
+                flow.view(),
+                &config,
+                [
+                    self.chart_type_params.bar_volume_labels,
+                    self.chart_type_params.bar_delta_labels,
+                ],
+            );
+        }
+
         for id in front.iter().filter(|id| **id != super::SeriesId::MAIN) {
             #[cfg(feature = "drawings")]
             if layered {

@@ -1,8 +1,12 @@
 //! Prepared pages use the normal request lifecycle and retain their rows outside the tape.
 
 use super::pump::non_progressing;
-use super::{FeedLink, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN};
-use crate::data::{FeedError, FootprintPage, FootprintRequest, FootprintState, StudyDataRequest};
+use super::{
+    FOOTPRINT_BARS, FOOTPRINT_ROWS, FeedLink, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN,
+};
+use crate::data::{
+    FeedError, Footprint, FootprintPage, FootprintRequest, FootprintState, StudyDataRequest,
+};
 use crate::model::ChartType;
 use crate::widget::Chart;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -23,6 +27,9 @@ impl Chart {
     pub(super) fn chart_reads_executions(&self) -> bool {
         self.chart_type == ChartType::VolumeFootprint
             || (cfg!(feature = "studies") && self.chart_type == ChartType::SessionVolumeProfile)
+            || (!self.chart_type.is_time_independent()
+                && (self.chart_type_params.bar_volume_labels
+                    || self.chart_type_params.bar_delta_labels))
     }
 
     pub(super) fn chart_requests_footprints(&self) -> bool {
@@ -110,6 +117,34 @@ impl Chart {
             .zip(through)
     }
 
+    /// A refused span needs older trades only while it overlaps active footprint demand
+    /// and the tape has not passed its oldest needed bar.
+    pub(super) fn needs_older_footprint_trades(
+        &self,
+        link: &FeedLink,
+        before: DateTime<Utc>,
+    ) -> bool {
+        let gaps = &link.footprint_unavailable;
+        let Some(&(first, _)) = gaps.first() else {
+            return false;
+        };
+        let oldest = link.clock.instant_open(before);
+        if oldest < first {
+            return false;
+        }
+        let studies = link
+            .study_inputs
+            .iter()
+            .any(|(input, _)| input.is_footprint());
+        let Some((from, through)) = self.footprint_demand(studies) else {
+            return false;
+        };
+        let from = link.clock.bar_open(from);
+        let end = oldest.min(through);
+        let i = gaps.partition_point(|&(_, until)| until <= from);
+        from <= end && gaps.get(i).is_some_and(|&(start, _)| start <= end)
+    }
+
     fn initial_footprint_count(&self, studies: bool, limit: usize) -> usize {
         // No time bounds yet: the source, not the last visible candle, owns the live join.
         // A restored view can be far behind it. Page that view by time once the join is known.
@@ -170,6 +205,8 @@ impl Chart {
         let Some(tick_size) = link.footprint_tick_size() else {
             return;
         };
+        // An unavailable first answer gives paging a cursor, not a prepared/live join.
+        let cutoff = cutoff.or_else(|| link.footprint_unavailable.last().map(|&(_, end)| end));
         let (before, since) = if let Some(cutoff) = cutoff {
             let Some((from, through)) = self.footprint_demand(studies) else {
                 return;
@@ -328,6 +365,11 @@ impl Chart {
                 "internal footprint fills must be aligned and precede the live boundary",
             ));
         }
+        if !supplied && prepared.is_none() {
+            link.suppress_footprint_span(from, before);
+            link.discard_unpriced_footprints();
+            return Ok(());
+        }
         let retain = link
             .footprint
             .as_ref()
@@ -357,6 +399,23 @@ impl Chart {
         if !supplied && from < end {
             link.suppress_footprint_span(from, end);
         }
+        self.publish_footprint_span(link, from, before, supplied)?;
+        link.discard_unpriced_footprints();
+        if !supplied {
+            self.fill_unavailable_footprints(link)?;
+        }
+        link.footprints_complete |=
+            page.end_of_history || (available && empty && continuation.is_none());
+        Ok(())
+    }
+
+    fn publish_footprint_span(
+        &self,
+        link: &FeedLink,
+        from: DateTime<Utc>,
+        before: DateTime<Utc>,
+        supplied: bool,
+    ) -> Result<(), FeedError> {
         let held = link.footprint.as_ref().unwrap();
         for (input, _) in &link.study_inputs {
             if input.is_footprint() {
@@ -370,18 +429,135 @@ impl Chart {
                 )?;
             }
         }
-        link.footprints_complete |=
-            page.end_of_history || (available && empty && continuation.is_none());
+        Ok(())
+    }
+
+    pub(super) fn fill_unavailable_footprints(&self, link: &mut FeedLink) -> Result<(), FeedError> {
+        if link.footprint_unavailable.is_empty() || link.trades.len() == 0 {
+            return Ok(());
+        }
+        let Some(cutoff) = link
+            .footprint
+            .as_ref()
+            .and_then(|f| f.live.prepared_before())
+        else {
+            return Ok(());
+        };
+        let boundary = link.clock.instant_open(cutoff);
+        for i in 0..link.footprint_unavailable.len() {
+            let (start, end) = link.footprint_unavailable[i];
+            let mut end = end.min(boundary);
+            while let Some((from, before)) =
+                link.footprint.as_ref().unwrap().history_gap(start, end)
+            {
+                end = from;
+                if from >= before {
+                    break;
+                }
+                let mut raw = link.trades_in_footprint_gap(from, before)?;
+                let mut until = before;
+                while let Some((span, page)) =
+                    FootprintState::take_complete_span(&mut raw, from, until)
+                {
+                    until = span.start;
+                    let held = link.footprint.as_mut().unwrap();
+                    held.insert_prepared(page, span.start, span.end)?;
+                    held.record_prepared_span(span.start, span.end, true);
+                    self.publish_footprint_span(link, span.start, span.end, true)?;
+                }
+            }
+        }
         Ok(())
     }
 }
 
 impl FeedLink {
+    /// Record the whole refused bar, not just the unplaceable trade: a partial price ladder
+    /// would still certify the wrong distribution. Other consumers keep the original tape.
+    pub(super) fn note_unpriced_trade(
+        slots: &mut std::collections::BTreeSet<DateTime<Utc>>,
+        refused: &[(DateTime<Utc>, DateTime<Utc>)],
+        clock: &crate::model::BarClock,
+        tick_size: Option<f64>,
+        trade: &crate::model::Tick,
+    ) -> bool {
+        if refused.is_empty() {
+            return false;
+        }
+        let open = clock.instant_open(trade.ts);
+        if slots.contains(&open) {
+            return true;
+        }
+        let i = refused.partition_point(|&(_, end)| end <= open);
+        refused.get(i).is_some_and(|&(start, _)| start <= open)
+            && tick_size.is_some_and(|tick| !Footprint::price_on_tick(tick, trade.price))
+            && slots.insert(open)
+    }
+
+    pub(super) fn discard_unpriced_footprints(&mut self) {
+        if self.footprint_unpriced.is_empty() {
+            return;
+        }
+        if let Some(flow) = &mut self.footprint {
+            flow.discard_unpriced(&self.footprint_unpriced);
+        }
+        for (input, _) in &self.study_inputs {
+            if input.is_footprint() {
+                input.discard_unpriced_footprints(&self.footprint_unpriced);
+            }
+        }
+        self.replay_footprint = None;
+    }
+
     pub(super) fn footprint_tick_size(&self) -> Option<f64> {
         self.instrument
             .as_ref()?
             .tick_size
             .filter(|tick| tick.is_finite() && *tick > 0.0)
+    }
+
+    /// Aggregate only the refused window, in exchange order, under the usual raw-row budget.
+    fn trades_in_footprint_gap(
+        &self,
+        from: DateTime<Utc>,
+        before: DateTime<Utc>,
+    ) -> Result<Footprint, FeedError> {
+        let start = self.clock.bar_start(from);
+        let end = self.clock.bar_start(before);
+        let tick = self.footprint.as_ref().unwrap().live.tick_size();
+        let mut raw = Footprint::new(self.clock.clone(), tick, 1)?;
+        raw.set_budget(FOOTPRINT_BARS, FOOTPRINT_ROWS);
+        let trades = self
+            .trades
+            .iter()
+            .filter(|t| start <= t.ts && t.ts < end)
+            .collect();
+        for trade in self.priced_trades_in_time_order(trades) {
+            raw.push(trade)?;
+        }
+        for &open in self.footprint_unpriced.range(from..before) {
+            raw.discard_unpriced_bar(open);
+        }
+        if let Some(cut) = self
+            .trades
+            .lost_until()
+            .or_else(|| self.unconfirmed_start())
+        {
+            raw.received_from(cut);
+        }
+        raw.refresh_trade_coverage(
+            start,
+            &self.trades,
+            Some(start),
+            self.trades.retained_until(),
+        );
+        if let (Some(first), Some(last)) = (
+            self.trades.first_retained_until(),
+            self.trades.retained_until(),
+        ) {
+            raw.add_missing(first, last);
+        }
+        Ok(raw)
     }
 
     /// Skip only context-local unavailable intervals, without walking retained bars.
@@ -390,11 +566,19 @@ impl FeedLink {
         from: DateTime<Utc>,
         mut before: DateTime<Utc>,
     ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        let flow = self.footprint.as_ref()?;
+        let flow = self
+            .footprint
+            .as_ref()
+            .filter(|flow| flow.live.prepared_before().is_some());
         while from < before {
-            let (start, end) = flow.history_gap(from, before)?;
+            let (start, end) = match flow {
+                Some(flow) => flow.history_gap(from, before)?,
+                None => (from, before),
+            };
             if self.footprints_complete
-                && flow.view().covered_from().is_some_and(|held| end <= held)
+                && flow
+                    .and_then(|flow| flow.view().covered_from())
+                    .is_some_and(|held| end <= held)
             {
                 return None;
             }
@@ -413,6 +597,16 @@ impl FeedLink {
     }
 
     fn suppress_footprint_span(&mut self, mut from: DateTime<Utc>, mut before: DateTime<Utc>) {
+        let tick = self.footprint_tick_size();
+        for trade in self.trades.iter() {
+            Self::note_unpriced_trade(
+                &mut self.footprint_unpriced,
+                &[(from, before)],
+                &self.clock,
+                tick,
+                trade,
+            );
+        }
         let first = self
             .footprint_unavailable
             .partition_point(|(_, end)| *end < from);
