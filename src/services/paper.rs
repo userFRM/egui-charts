@@ -1,7 +1,7 @@
 //! A simulated account behind the [`Broker`] service.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 
@@ -11,7 +11,7 @@ use crate::model::rounding_tolerance;
 use crate::model::{
     Account, BalanceChange, Capabilities, ClosedPosition, Execution, JournalEntry, Order, OrderId,
     OrderRequest, OrderSide, OrderStatus, OrderType, Position, PositionBracket, StrategyExit,
-    StrategyReport, StrategyTrade, TimeInForce, Timeframe, TradingRules, TrailDistance,
+    StrategyReport, StrategyTrade, SymbolType, TimeInForce, Timeframe, TradingRules, TrailDistance,
 };
 
 /// The times in force the account supports, the default first.
@@ -58,11 +58,13 @@ const MAX_TAKE_PROFIT_LEVELS: usize = 4;
 /// against it books the realised profit or loss of the closed quantity, and a fill beyond it opens
 /// the other side at the fill price. A fill that flattens or reverses a symbol records its completed
 /// round trip, including partial closes, with profit or loss before commissions. Values use the
-/// point value and leverage of the symbol's [rules](Self::set_rules); a symbol without rules has a
-/// point value of 1 and the account's leverage. A position holds its market value divided by the
+/// point value and leverage of the symbol's [rules](Self::set_rules); without them a symbol has a
+/// point value of 1 and the leverage of its class, else the account's (see
+/// [`set_settings`](Self::set_settings)). A position holds its market value divided by the
 /// leverage as margin, and a working order the same for its quantity at its price. Each fill pays
 /// its commission: the rate times its value, plus the amount per order and the amount per unit of
-/// its quantity, booked as one balance change. Placement and modification reserve buying power
+/// its quantity, booked as one balance change. The amount per unit can be limited to asset
+/// classes. Placement and modification reserve buying power
 /// across all symbols, including working orders and their commissions. Market orders that reduce
 /// exposure remain possible when funds are insufficient. Position exits only reduce the remaining
 /// position, and their quantity cannot be changed: the account sizes them when they are placed and
@@ -82,15 +84,11 @@ const MAX_TAKE_PROFIT_LEVELS: usize = 4;
 pub struct PaperAccount {
     currency: String,
     initial: f64,
-    leverage: f64,
-    commission: f64,
-    commission_per_order: f64,
-    commission_per_unit: f64,
     state: Mutex<State>,
 }
 
 /// What a [`PaperAccount`] keeps between sessions, from [`PaperAccount::save`]: its settings,
-/// symbol rules, balance, working orders with their exits, positions and history, without the
+/// symbol rules, symbol types, balance, working orders with their exits, positions and history, without the
 /// prices, quotes and replay clock, which the host feeds again, or the equity marked during
 /// replay. Write it in any serde format and read it back for [`PaperAccount::restore`].
 ///
@@ -122,6 +120,13 @@ pub struct SavedPaperAccount {
     trails: Vec<(OrderId, f64)>,
     #[serde(default)]
     paired: Vec<OrderId>,
+    #[serde(default)]
+    leverage_by_class: Vec<(SymbolType, f64)>,
+    #[serde(default)]
+    commission_per_unit_classes: Option<Vec<SymbolType>>,
+    /// Sorted by symbol.
+    #[serde(default)]
+    symbol_types: Vec<(String, SymbolType)>,
 }
 
 /// The account a replay trading session starts with, as the replay start menu offers it: its
@@ -185,16 +190,89 @@ impl ReplayAccountSettings {
     }
 }
 
+/// The terms a [`PaperAccount`] trades on, which an account settings dialog edits: its leverage,
+/// overall and by asset class, and its commissions. Read them with [`PaperAccount::settings`] and
+/// change them on a running account with [`PaperAccount::set_settings`].
+///
+/// ```
+/// use egui_charts::model::SymbolType;
+/// use egui_charts::services::{PaperAccount, PaperAccountSettings};
+///
+/// let mut settings = PaperAccountSettings::default();
+/// settings.leverage = 2.0;
+/// settings.leverage_by_class = vec![(SymbolType::Futures, 20.0)];
+/// settings.commission_per_unit = 2.25;
+/// settings.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
+/// let paper = PaperAccount::new("USD", 100_000.0);
+/// paper.set_symbol_type("ESZ2026", Some(SymbolType::Futures));
+/// paper.set_settings(settings.clone());
+/// assert_eq!(paper.settings(), settings);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PaperAccountSettings {
+    /// The leverage of symbols without their own: margin is the market value divided by it.
+    /// Values below 1, and values that are not finite, count as 1.
+    pub leverage: f64,
+    /// The leverage of each asset class, for symbols whose
+    /// [type](PaperAccount::set_symbol_type) is known, such as 20 for futures. The first entry of
+    /// a class counts; values count as `leverage` does. A symbol's own [`TradingRules::leverage`]
+    /// comes first. Empty, the default.
+    pub leverage_by_class: Vec<(SymbolType, f64)>,
+    /// The commission each fill pays as a fraction of its value, such as 0.001 for 0.1%.
+    /// Negative and non-finite rates count as 0.
+    pub commission: f64,
+    /// A fixed commission each fill pays per order, in the account's currency. Negative and
+    /// non-finite amounts count as 0.
+    pub commission_per_order: f64,
+    /// A commission each fill pays per unit of its quantity, such as per contract, in the
+    /// account's currency. Negative and non-finite amounts count as 0.
+    pub commission_per_unit: f64,
+    /// The asset classes [`commission_per_unit`](Self::commission_per_unit) applies to, such as
+    /// futures and options for a per-contract fee. `None`, the default, applies it to every
+    /// symbol; with a list, a symbol whose type is unknown pays none.
+    pub commission_per_unit_classes: Option<Vec<SymbolType>>,
+}
+
+impl Default for PaperAccountSettings {
+    /// No leverage or commission, as [`PaperAccount::new`] starts.
+    fn default() -> Self {
+        Self {
+            leverage: 1.0,
+            leverage_by_class: Vec::new(),
+            commission: 0.0,
+            commission_per_order: 0.0,
+            commission_per_unit: 0.0,
+            commission_per_unit_classes: None,
+        }
+    }
+}
+
+impl PaperAccountSettings {
+    /// These settings with values out of range counted as the fields say.
+    fn normalized(mut self) -> Self {
+        self.leverage = leverage_of(self.leverage);
+        for (_, leverage) in &mut self.leverage_by_class {
+            *leverage = leverage_of(*leverage);
+        }
+        self.commission = cost(self.commission);
+        self.commission_per_order = cost(self.commission_per_order);
+        self.commission_per_unit = cost(self.commission_per_unit);
+        self
+    }
+}
+
 impl std::fmt::Debug for PaperAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PaperAccount")
+        let mut debug = f.debug_struct("PaperAccount");
+        debug
             .field("currency", &self.currency)
-            .field("initial", &self.initial)
-            .field("leverage", &self.leverage)
-            .field("commission", &self.commission)
-            .field("commission_per_order", &self.commission_per_order)
-            .field("commission_per_unit", &self.commission_per_unit)
-            .finish_non_exhaustive()
+            .field("initial", &self.initial);
+        // Never block or deadlock while formatting, as from inside a locked call.
+        if let Ok(state) = self.state.try_lock() {
+            debug.field("settings", &state.settings);
+        }
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -229,6 +307,8 @@ struct State {
     journal: Vec<JournalEntry>,
     /// Equity marked at each replay time the account was priced or filled at, oldest first.
     equity: Vec<(DateTime<Utc>, f64)>,
+    settings: PaperAccountSettings,
+    symbol_types: HashMap<String, SymbolType>,
 }
 
 /// Negative and non-finite costs count as zero.
@@ -237,6 +317,15 @@ fn cost(value: f64) -> f64 {
         value.max(0.0)
     } else {
         0.0
+    }
+}
+
+/// Leverage below 1 and non-finite leverage count as 1.
+fn leverage_of(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(1.0)
+    } else {
+        1.0
     }
 }
 
@@ -301,27 +390,19 @@ impl PaperAccount {
         Self {
             currency: currency.into(),
             initial: balance,
-            leverage: 1.0,
-            commission: 0.0,
-            commission_per_order: 0.0,
-            commission_per_unit: 0.0,
             state: Mutex::new(state),
         }
     }
 
     /// Sets the leverage: margin is the market value divided by it. Values below 1 count as 1.
     pub fn leverage(mut self, leverage: f64) -> Self {
-        self.leverage = if leverage.is_finite() {
-            leverage.max(1.0)
-        } else {
-            1.0
-        };
+        self.settings_mut().leverage = leverage_of(leverage);
         self
     }
 
     /// Sets the commission each fill pays, as a fraction of its value, such as 0.001 for 0.1%.
     pub fn commission(mut self, rate: f64) -> Self {
-        self.commission = cost(rate);
+        self.settings_mut().commission = cost(rate);
         self
     }
 
@@ -329,7 +410,7 @@ impl PaperAccount {
     /// rate of [`commission`](Self::commission) and the amount per unit. Negative and non-finite
     /// amounts count as 0.
     pub fn commission_per_order(mut self, amount: f64) -> Self {
-        self.commission_per_order = cost(amount);
+        self.settings_mut().commission_per_order = cost(amount);
         self
     }
 
@@ -337,12 +418,50 @@ impl PaperAccount {
     /// contract, in the account's currency, beside the rate and the amount per order. Negative
     /// and non-finite amounts count as 0.
     pub fn commission_per_unit(mut self, amount: f64) -> Self {
-        self.commission_per_unit = cost(amount);
+        self.settings_mut().commission_per_unit = cost(amount);
         self
     }
 
-    fn commission_of(&self, quantity: f64, value: f64) -> f64 {
-        value * self.commission + self.commission_per_order + quantity * self.commission_per_unit
+    fn settings_mut(&mut self) -> &mut PaperAccountSettings {
+        &mut self
+            .state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .settings
+    }
+
+    /// The account's leverage and commissions.
+    pub fn settings(&self) -> PaperAccountSettings {
+        self.lock().settings.clone()
+    }
+
+    /// Replaces the account's leverage and commissions, counting values out of range as
+    /// [`PaperAccountSettings`] says. Revalues the open positions at the new leverage and pushes
+    /// them and the account; working orders, earlier fills and the history keep their terms, and
+    /// later fills pay the new commissions.
+    pub fn set_settings(&self, settings: PaperAccountSettings) {
+        let mut state = self.lock();
+        state.settings = settings.normalized();
+        let mut symbols: Vec<_> = state.positions.keys().cloned().collect();
+        symbols.sort();
+        for symbol in symbols {
+            state.revalue(&symbol);
+        }
+        state.push(state.account(self));
+    }
+
+    /// Tells the account that `symbol` is of `symbol_type`, such as futures, for the leverage and
+    /// per-unit commission of its class (see [`PaperAccountSettings`]). `None` forgets it. Give
+    /// each contract a type, not its continuous symbol. Revalues its position and pushes the
+    /// account.
+    pub fn set_symbol_type(&self, symbol: &str, symbol_type: Option<SymbolType>) {
+        let mut state = self.lock();
+        match symbol_type {
+            Some(symbol_type) => state.symbol_types.insert(symbol.to_owned(), symbol_type),
+            None => state.symbol_types.remove(symbol),
+        };
+        state.revalue(symbol);
+        state.push(state.account(self));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -361,14 +480,11 @@ impl PaperAccount {
         let mut state = self.lock();
         if state.last.insert(symbol.to_owned(), price) != Some(price) {
             state.reach(self, symbol, price);
-            if let Some(mut position) = state.positions.remove(symbol) {
-                state.value(self, &mut position);
-                state.positions.insert(symbol.to_owned(), position.clone());
-                state.push(AccountEvent::Position(position));
+            if state.revalue(symbol) {
                 state.push(state.account(self));
             }
         }
-        state.mark(self);
+        state.mark();
     }
 
     /// Takes `bid` and `ask` as the quote of `symbol`: while both are known and the bid is not
@@ -392,7 +508,7 @@ impl PaperAccount {
     /// point value, leverage and times in force that [`rules`](Broker::rules) answers, so the
     /// order ticket sizes its orders by them. Fills, profit and loss, trade and market values,
     /// margin, commissions and buying power use the symbol's point value and leverage. Rules
-    /// without a leverage take the account's, and a leverage below 1 counts as 1. Times in force
+    /// without a leverage take their class's or the account's, and a leverage below 1 counts as 1. Times in force
     /// the account does not support are left out, and good till cancelled is offered when none is
     /// left. Replaces earlier rules of the symbol, revalues its position and pushes the account.
     /// The account checks no quantity against the rules. Returns `false`, and keeps the earlier
@@ -427,11 +543,7 @@ impl PaperAccount {
         let mut state = self.lock();
         let symbol = rules.symbol.clone();
         state.rules.insert(symbol.clone(), rules);
-        if let Some(mut position) = state.positions.remove(&symbol) {
-            state.value(self, &mut position);
-            state.positions.insert(symbol, position.clone());
-            state.push(AccountEvent::Position(position));
-        }
+        state.revalue(&symbol);
         state.push(state.account(self));
         true
     }
@@ -566,13 +678,20 @@ impl PaperAccount {
             .filter(|order| state.paired.contains(&order.id))
             .map(|order| order.id.clone())
             .collect();
+        let mut symbol_types: Vec<_> = state
+            .symbol_types
+            .iter()
+            .map(|(symbol, symbol_type)| (symbol.clone(), *symbol_type))
+            .collect();
+        symbol_types.sort_by(|a, b| a.0.cmp(&b.0));
+        let settings = &state.settings;
         SavedPaperAccount {
             currency: self.currency.clone(),
             initial: self.initial,
-            leverage: self.leverage,
-            commission: self.commission,
-            commission_per_order: self.commission_per_order,
-            commission_per_unit: self.commission_per_unit,
+            leverage: settings.leverage,
+            commission: settings.commission,
+            commission_per_order: settings.commission_per_order,
+            commission_per_unit: settings.commission_per_unit,
             rules,
             balance: state.balance,
             next_id: state.next_id,
@@ -587,10 +706,13 @@ impl PaperAccount {
             closed_positions: state.closed_positions.clone(),
             trails,
             paired,
+            leverage_by_class: settings.leverage_by_class.clone(),
+            commission_per_unit_classes: settings.commission_per_unit_classes.clone(),
+            symbol_types,
         }
     }
 
-    /// The account `saved` describes, with its settings, symbol rules, balance, working orders and
+    /// The account `saved` describes, with its settings, symbol rules and types, balance, working orders and
     /// their exits, positions and history, and order ids that continue from it. Feed the prices of
     /// its symbols with [`set_price`](Self::set_price): until then its orders cannot be placed or
     /// changed, and the first price fills the working orders it reaches. Settings out of range
@@ -609,11 +731,7 @@ impl PaperAccount {
         {
             return None;
         }
-        let paper = Self::new(saved.currency, saved.initial)
-            .leverage(saved.leverage)
-            .commission(saved.commission)
-            .commission_per_order(saved.commission_per_order)
-            .commission_per_unit(saved.commission_per_unit);
+        let paper = Self::new(saved.currency, saved.initial);
         for rules in saved.rules {
             paper.set_rules(rules);
         }
@@ -634,6 +752,16 @@ impl PaperAccount {
             .drain(..saved.journal.len().saturating_sub(HISTORY));
         {
             let mut state = paper.lock();
+            state.settings = PaperAccountSettings {
+                leverage: saved.leverage,
+                leverage_by_class: saved.leverage_by_class,
+                commission: saved.commission,
+                commission_per_order: saved.commission_per_order,
+                commission_per_unit: saved.commission_per_unit,
+                commission_per_unit_classes: saved.commission_per_unit_classes,
+            }
+            .normalized();
+            state.symbol_types = saved.symbol_types.into_iter().collect();
             state.balance = saved.balance;
             state.next_id = saved.next_id;
             state.working = saved.working;
@@ -684,7 +812,7 @@ impl PaperAccount {
     }
 
     /// Returns the account to its starting balance without orders, positions or history. It keeps
-    /// its settings and symbol rules, the host's prices, quotes and replay clock, and the count its
+    /// its settings, symbol rules and symbol types, the host's prices, quotes and replay clock, and the count its
     /// order ids continue from. It ends the event stream of the last [`connect`](Broker::connect),
     /// so the terminal connects again at its next poll and shows the fresh account; a host that
     /// reads the stream itself calls `connect` again once [`Events::is_active`] is false.
@@ -699,6 +827,8 @@ impl PaperAccount {
             last,
             rules,
             quotes,
+            settings,
+            symbol_types,
             ..
         } = std::mem::take(&mut *state);
         *state = State {
@@ -708,21 +838,51 @@ impl PaperAccount {
             last,
             rules,
             quotes,
+            settings,
+            symbol_types,
             ..State::default()
         };
     }
 }
 
 impl State {
-    /// The point value and leverage of `symbol`: its rules', else 1 and the account's leverage.
-    fn terms_of(&self, terms: &PaperAccount, symbol: &str) -> (f64, f64) {
+    /// The point value and leverage of `symbol`: its rules', else 1 and the leverage of its
+    /// class, else the account's. The most specific term wins.
+    fn terms_of(&self, symbol: &str) -> (f64, f64) {
         let rules = self.rules.get(symbol);
+        let class = || {
+            let symbol_type = self.symbol_types.get(symbol)?;
+            let classes = &self.settings.leverage_by_class;
+            let (_, leverage) = classes.iter().find(|(class, _)| class == symbol_type)?;
+            Some(*leverage)
+        };
         (
             rules.map_or(1.0, |rules| rules.point_value),
             rules
                 .and_then(|rules| rules.leverage)
-                .unwrap_or(terms.leverage),
+                .or_else(class)
+                .unwrap_or(self.settings.leverage),
         )
+    }
+
+    /// The commission of a fill of `quantity` of `symbol` worth `value`.
+    fn commission_of(&self, symbol: &str, quantity: f64, value: f64) -> f64 {
+        let settings = &self.settings;
+        let per_unit = settings
+            .commission_per_unit_classes
+            .as_ref()
+            .is_none_or(|classes| {
+                self.symbol_types
+                    .get(symbol)
+                    .is_some_and(|symbol_type| classes.contains(symbol_type))
+            });
+        value * settings.commission
+            + settings.commission_per_order
+            + if per_unit {
+                quantity * settings.commission_per_unit
+            } else {
+                0.0
+            }
     }
 
     /// The times in force `symbol` accepts.
@@ -743,11 +903,11 @@ impl State {
 
     /// Marks the equity at the replay time, replacing marks at or after it, which a move back
     /// over bars without changes leaves behind. Live time marks nothing.
-    fn mark(&mut self, terms: &PaperAccount) {
+    fn mark(&mut self) {
         let Some(time) = self.replay_time else {
             return;
         };
-        let (equity, _) = self.equity_and_margin(terms);
+        let (equity, _) = self.equity_and_margin();
         while self.equity.last().is_some_and(|&(at, _)| at >= time) {
             self.equity.pop();
         }
@@ -782,14 +942,25 @@ impl State {
         self.balance_history.push(change);
     }
 
+    /// Revalues the position of `symbol` and pushes it. Returns whether there is one.
+    fn revalue(&mut self, symbol: &str) -> bool {
+        let Some(mut position) = self.positions.remove(symbol) else {
+            return false;
+        };
+        self.value(&mut position);
+        self.positions.insert(symbol.to_owned(), position.clone());
+        self.push(AccountEvent::Position(position));
+        true
+    }
+
     /// Values `position` at the symbol's last price.
-    fn value(&self, terms: &PaperAccount, position: &mut Position) {
+    fn value(&self, position: &mut Position) {
         let last = self
             .last
             .get(&position.symbol)
             .copied()
             .unwrap_or(position.last_price.unwrap_or(position.average_price));
-        let (pv, lev) = self.terms_of(terms, &position.symbol);
+        let (pv, lev) = self.terms_of(&position.symbol);
         let size = position.quantity.abs();
         position.last_price = Some(last);
         position.unrealized_pnl = Some((last - position.average_price) * position.quantity * pv);
@@ -822,8 +993,8 @@ impl State {
                 modify: true,
             },
         );
-        let (equity, margin) = self.equity_and_margin(terms);
-        let (orders_margin, commissions) = self.reservations(terms, None);
+        let (equity, margin) = self.equity_and_margin();
+        let (orders_margin, commissions) = self.reservations(None);
         account.equity = Some(equity);
         account.realized_pnl = Some(self.balance - terms.initial);
         account.margin = Some(margin);
@@ -833,7 +1004,7 @@ impl State {
         AccountEvent::Account(account)
     }
 
-    fn equity_and_margin(&self, terms: &PaperAccount) -> (f64, f64) {
+    fn equity_and_margin(&self) -> (f64, f64) {
         let mut equity = self.balance;
         let mut margin = 0.0;
         for position in self.positions.values() {
@@ -842,14 +1013,14 @@ impl State {
                 .get(&position.symbol)
                 .copied()
                 .unwrap_or(position.last_price.unwrap_or(position.average_price));
-            let (pv, lev) = self.terms_of(terms, &position.symbol);
+            let (pv, lev) = self.terms_of(&position.symbol);
             equity += (price - position.average_price) * position.quantity * pv;
             margin += position.quantity.abs() * price.abs() * pv / lev;
         }
         (equity, margin)
     }
 
-    fn reservations(&self, terms: &PaperAccount, replacing: Option<&OrderId>) -> (f64, f64) {
+    fn reservations(&self, replacing: Option<&OrderId>) -> (f64, f64) {
         self.working
             .iter()
             .filter(|order| {
@@ -863,11 +1034,12 @@ impl State {
                     OrderType::StopLimit { limit, .. } => limit,
                     _ => self.last.get(&order.request.symbol).copied().unwrap_or(0.0),
                 };
-                let (pv, lev) = self.terms_of(terms, &order.request.symbol);
-                let value = order.request.quantity * price.abs() * pv;
+                let request = &order.request;
+                let (pv, lev) = self.terms_of(&request.symbol);
+                let value = request.quantity * price.abs() * pv;
                 (
                     value / lev,
-                    terms.commission_of(order.request.quantity, value),
+                    self.commission_of(&request.symbol, request.quantity, value),
                 )
             })
             .fold((0.0, 0.0), |(margin, commission), (m, c)| {
@@ -922,14 +1094,14 @@ impl State {
         if immediate && after.abs() < held.abs() {
             return Ok(());
         }
-        let (equity, mut margin) = self.equity_and_margin(terms);
+        let (equity, mut margin) = self.equity_and_margin();
         let price = fill.unwrap_or(match request.order_type {
             OrderType::Limit(price) | OrderType::Stop(price) => price,
             OrderType::StopLimit { limit, .. } => limit,
             _ => last,
         });
-        let (reserved, commissions) = self.reservations(terms, replacing);
-        let (pv, lev) = self.terms_of(terms, &request.symbol);
+        let (reserved, commissions) = self.reservations(replacing);
+        let (pv, lev) = self.terms_of(&request.symbol);
         let value = request.quantity * price.abs() * pv;
         if immediate {
             margin += (after.abs() - held.abs()) * last.abs() * pv / lev;
@@ -942,8 +1114,11 @@ impl State {
         } else {
             0.0
         };
-        let needed =
-            margin + reserved + commissions + terms.commission_of(request.quantity, value) + spread;
+        let needed = margin
+            + reserved
+            + commissions
+            + self.commission_of(&request.symbol, request.quantity, value)
+            + spread;
         if !needed.is_finite() || !equity.is_finite() || needed > equity {
             return Err(FeedError::Other(format!(
                 "Insufficient buying power: {needed:.2} {} needed, {equity:.2} available",
@@ -1057,8 +1232,12 @@ impl State {
             .remove(&request.symbol)
             .unwrap_or_else(|| Position::new(&request.symbol, 0.0, price));
         let held = position.quantity;
-        let (pv, _) = self.terms_of(terms, &request.symbol);
-        let commission = terms.commission_of(request.quantity, request.quantity * price.abs() * pv);
+        let (pv, _) = self.terms_of(&request.symbol);
+        let commission = self.commission_of(
+            &request.symbol,
+            request.quantity,
+            request.quantity * price.abs() * pv,
+        );
         let mut realized = 0.0;
         if held * signed >= 0.0 {
             position.average_price =
@@ -1085,7 +1264,7 @@ impl State {
             position.quantity,
             commission,
         );
-        self.value(terms, &mut position);
+        self.value(&mut position);
         if position.quantity != 0.0 {
             self.positions
                 .insert(request.symbol.clone(), position.clone());
@@ -1273,7 +1452,7 @@ impl State {
             self.working.push(exit);
         }
         self.push(self.account(terms));
-        self.mark(terms);
+        self.mark();
     }
 
     /// Cancels the working order `id`; for an exit of a take-profit level with its own stop
@@ -1455,7 +1634,7 @@ impl Broker for PaperAccount {
         let Some(&last) = state.last.get(&order.symbol) else {
             return reply.send(Err(FeedError::SymbolNotFound(order.symbol)));
         };
-        if let Err(error) = validate(&order, last, state.terms_of(self, &order.symbol).0) {
+        if let Err(error) = validate(&order, last, state.terms_of(&order.symbol).0) {
             return reply.send(Err(error));
         }
         if !state
@@ -1555,7 +1734,7 @@ impl Broker for PaperAccount {
         let Some(&last) = state.last.get(&order.symbol) else {
             return reply.send(Err(FeedError::SymbolNotFound(order.symbol)));
         };
-        if let Err(error) = validate(&order, last, state.terms_of(self, &order.symbol).0) {
+        if let Err(error) = validate(&order, last, state.terms_of(&order.symbol).0) {
             return reply.send(Err(error));
         }
         if order.time_in_force != TimeInForce::GoodTillCancelled {
@@ -1618,7 +1797,7 @@ impl Broker for PaperAccount {
             rules.time_in_force = TIMES_IN_FORCE.to_vec();
             rules
         });
-        rules.leverage = Some(state.terms_of(self, symbol).1);
+        rules.leverage = Some(state.terms_of(symbol).1);
         drop(state);
         reply.send(Ok(rules));
     }
@@ -1924,6 +2103,77 @@ mod tests {
         }
     }
 
+    /// Settings change on a running account: class leverage applies to typed symbols without
+    /// their own, the amount per unit only to the listed classes, and a reset keeps both.
+    #[test]
+    fn account_settings_set_leverage_by_class_and_limit_the_per_unit_commission() {
+        let paper = PaperAccount::new("USD", 100_000.0);
+        let mut rules = TradingRules::new("FUT");
+        rules.point_value = 50.0;
+        assert!(paper.set_rules(rules));
+        paper.set_symbol_type("FUT", Some(SymbolType::Futures));
+        paper.set_symbol_type("STK", Some(SymbolType::Stock));
+        for (symbol, price) in [("FUT", 100.0), ("STK", 10.0), ("OTHER", 10.0)] {
+            paper.set_price(symbol, price);
+        }
+        let buy = |symbol, quantity| {
+            place(
+                &paper,
+                OrderRequest::new(symbol, OrderSide::Buy, quantity, OrderType::Market),
+            )
+            .unwrap()
+        };
+        buy("FUT", 2.0);
+        assert_eq!(paper.lock().positions["FUT"].margin, Some(10_000.0));
+
+        let mut settings = PaperAccountSettings::default();
+        settings.leverage = 2.0;
+        settings.leverage_by_class = vec![(SymbolType::Futures, 20.0)];
+        settings.commission_per_unit = 1.5;
+        settings.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
+        paper.set_settings(settings.clone());
+        assert_eq!(paper.settings(), settings);
+        let position = paper.lock().positions["FUT"].clone();
+        assert_eq!(
+            (position.leverage, position.margin),
+            (Some(20.0), Some(500.0))
+        );
+        for (symbol, leverage) in [("FUT", 20.0), ("STK", 2.0), ("OTHER", 2.0)] {
+            assert_eq!(
+                rules_of(&paper, symbol).leverage,
+                Some(leverage),
+                "{symbol}"
+            );
+        }
+        buy("STK", 10.0);
+        buy("OTHER", 10.0);
+        assert!(paper.lock().balance_history.is_empty());
+        assert_eq!(paper.lock().positions["STK"].margin, Some(50.0));
+        buy("FUT", 1.0);
+        let state = paper.lock();
+        assert_eq!(state.balance_history.last().unwrap().amount, -1.5);
+        assert_eq!(state.balance, 99_998.5);
+        drop(state);
+
+        let mut out_of_range = settings.clone();
+        out_of_range.leverage = f64::NAN;
+        out_of_range.leverage_by_class = vec![(SymbolType::Futures, 0.5)];
+        out_of_range.commission_per_unit = -1.0;
+        paper.set_settings(out_of_range);
+        let normalized = paper.settings();
+        assert_eq!(
+            (
+                normalized.leverage,
+                normalized.leverage_by_class,
+                normalized.commission_per_unit
+            ),
+            (1.0, vec![(SymbolType::Futures, 1.0)], 0.0)
+        );
+        paper.set_settings(settings);
+        paper.reset();
+        assert_eq!(rules_of(&paper, "FUT").leverage, Some(20.0));
+    }
+
     #[test]
     fn restoring_a_paper_holding_requires_its_cost_basis() {
         let mut saved = PaperAccount::new("USD", 10_000.0).save();
@@ -2106,6 +2356,10 @@ mod tests {
         }"#;
         let saved: SavedPaperAccount = serde_json::from_str(json).unwrap();
         let paper = PaperAccount::restore(saved).unwrap();
+        // Accounts saved before asset classes charge the amount per unit on every symbol.
+        let settings = paper.settings();
+        assert_eq!(settings.commission_per_unit_classes, None);
+        assert!(settings.leverage_by_class.is_empty());
         let saved = paper.save();
         assert_eq!(saved.balance, 9_988.5);
         assert_eq!(saved.rules[0].point_value, 50.0);
@@ -2365,6 +2619,11 @@ mod tests {
             .commission(0.001)
             .commission_per_order(1.0)
             .commission_per_unit(0.25);
+        let mut settings = paper.settings();
+        settings.leverage_by_class = vec![(SymbolType::Futures, 30.0)];
+        settings.commission_per_unit_classes = Some(vec![SymbolType::Futures]);
+        paper.set_settings(settings);
+        paper.set_symbol_type("ES", Some(SymbolType::Futures));
         paper.set_replay_time(Some(time));
         let mut rules = TradingRules::new("ES");
         (
@@ -2428,6 +2687,7 @@ mod tests {
         saved.commission = -1.0;
         saved.commission_per_order = f64::INFINITY;
         saved.commission_per_unit = f64::NAN;
+        saved.leverage_by_class = vec![(SymbolType::Futures, 0.5)];
         saved.rules[0].point_value = 0.0;
         saved.finished = vec![saved.finished[0].clone(); HISTORY + 3];
         saved.executions = vec![saved.executions[0].clone(); HISTORY + 3];
@@ -2444,6 +2704,7 @@ mod tests {
             ),
             (1.0, 0.0, 0.0, 0.0)
         );
+        assert_eq!(saved.leverage_by_class, vec![(SymbolType::Futures, 1.0)]);
         assert!(saved.rules.is_empty());
         assert_eq!(
             [
