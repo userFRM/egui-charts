@@ -910,6 +910,8 @@ Terminal,Drawing management,Per-tool settings dialog,incomplete,host,terminal/sr
 Terminal,Drawings,Polyline,unverified,host,terminal/src/drawings.rs,
 Terminal,Indicator infrastructure,Indicator templates,incomplete,host,terminal/src/compare.rs,
 Terminal,Indicator infrastructure,Other-symbol inputs,unverified,host,terminal/src/studies.rs,4619
+Terminal,Indicator infrastructure,Typed session time zone offsets,unverified,host,terminal/src/studies.rs,4696
+Terminal,Indicators,Options Volume Profile,unverified,host,terminal/src/studies.rs,4684
 Terminal,Keyboard shortcuts,Digits or comma to change interval,incomplete,host,terminal/src/time.rs,3023
 Terminal,Keyboard shortcuts,Quick search,incomplete,host,terminal/src/commands.rs,3938
 Terminal,Keyboard shortcuts,Snapshot,incomplete,host,terminal/src/commands.rs,4028
