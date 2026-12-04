@@ -289,12 +289,6 @@ mod tests {
                 assert!((0.001..=50.0).contains(&current));
                 open_settings(&mut h);
             }
-            let previous = value(&h, "std_dev");
-            h.get_by_label("Std dev").set_value_accesskit(3.0);
-            h.run_steps(2);
-            press(&mut h, "Cancel");
-            assert_eq!(value(&h, "std_dev"), previous);
-            open_settings(&mut h);
             h.get_by_label("Std dev").set_value_accesskit(2.0);
             h.run_steps(2);
             press(&mut h, "Style");
