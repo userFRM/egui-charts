@@ -1,4 +1,4 @@
-//! Coordinates tab - staged price and UTC time points; freehand strokes have none.
+//! Coordinates tab - staged price, bar index and UTC time points; freehand strokes have none.
 
 use crate::drawings::{ChartPoint, Drawing, DrawingInteractionMode, DrawingToolType};
 use crate::localization as l10n;
@@ -19,15 +19,44 @@ pub struct CoordinatePoint {
     pub date: String,
     /// UTC time, HH:MM[:SS[.fraction]].
     pub time: String,
-    /// Fractional bar index, used when no timestamp is available.
+    /// Fractional logical bar index, the alternative to the UTC date and time for placing the
+    /// anchor; it may lie before the first bar or after the last.
     pub bar_index: String,
     original: Option<(ChartPoint, Option<DateTime<Utc>>)>,
     /// The drawing's line is fitted to the bars between its points, so their prices do not
     /// move it.
     fitted: bool,
+    /// The position control last edited in the tab; price edits leave it as it is.
+    source: Option<CoordinateSource>,
+    /// A clicked end of a curve, listed before its bend controls without moving its anchors.
+    endpoint_first: bool,
+}
+
+/// The way an anchor was last placed horizontally in the tab.
+#[derive(Clone, Copy, Debug)]
+enum CoordinateSource {
+    /// At the entered logical bar index.
+    BarIndex,
+    /// At the entered UTC date and time.
+    UtcTime,
 }
 
 /// Coordinates staged independently of the live drawing until Apply.
+///
+/// In the tab, the bar index or UTC time edited last places each anchor. A draft filled in
+/// by code places an anchor at its date and time when either differs from the drawing's, at
+/// its bar index when only that differs, and keeps the anchor where it is otherwise. A point
+/// without a drawing behind it uses its date and time, or its bar index when both are empty.
+///
+/// ```
+/// use egui_charts::ui::dialogs::drawing_properties::{CoordinatePoint, CoordinatesState};
+///
+/// // Halfway between bars 2 and 3; an empty date and time leave the bar index in charge.
+/// let mut point = CoordinatePoint::default();
+/// point.price = "101.25".into();
+/// point.bar_index = "2.5".into();
+/// let state = CoordinatesState { points: vec![point] };
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct CoordinatesState {
     /// One entry for every anchor of the selected drawing; none for a freehand stroke, which
@@ -44,7 +73,8 @@ impl CoordinatesState {
             points: drawing
                 .chart_points
                 .iter()
-                .map(|point| {
+                .enumerate()
+                .map(|(i, point)| {
                     let time = chart.drawing_point_time(point);
                     let mut original = *point;
                     original.time_anchor = time.map(|time| (time, point.bar_idx));
@@ -56,6 +86,13 @@ impl CoordinatesState {
                             .map_or_else(String::new, |t| t.format("%H:%M:%S%.f").to_string()),
                         original: Some((original, time)),
                         fitted: drawing.tool_type == DrawingToolType::RegressionTrend,
+                        source: None,
+                        // Stored as [start, controls.., end]; a registered tool keeps its own order.
+                        endpoint_first: matches!(
+                            drawing.tool_type,
+                            DrawingToolType::Curve | DrawingToolType::DoubleCurve
+                        ) && drawing.custom_tool.is_none()
+                            && (i == 0 || i + 1 == drawing.chart_points.len()),
                     }
                 })
                 .collect(),
@@ -64,14 +101,16 @@ impl CoordinatesState {
 
     pub(crate) fn resolve(&self, chart: &Chart) -> Result<Vec<ChartPoint>, &'static str> {
         if self.points.iter().all(|point| {
-            point.original.is_some_and(|(original, time)| {
-                point.price == original.price.to_string()
-                    && point.bar_index == original.bar_idx.to_string()
-                    && point.date
-                        == time.map_or_else(String::new, |t| t.format("%Y-%m-%d").to_string())
-                    && point.time
-                        == time.map_or_else(String::new, |t| t.format("%H:%M:%S%.f").to_string())
-            })
+            point.source.is_none()
+                && point.original.is_some_and(|(original, time)| {
+                    point.price == original.price.to_string()
+                        && point.bar_index == original.bar_idx.to_string()
+                        && point.date
+                            == time.map_or_else(String::new, |t| t.format("%Y-%m-%d").to_string())
+                        && point.time
+                            == time
+                                .map_or_else(String::new, |t| t.format("%H:%M:%S%.f").to_string())
+                })
         }) {
             return Ok(Vec::new());
         }
@@ -85,14 +124,39 @@ impl CoordinatesState {
                     .ok()
                     .filter(|v| v.is_finite())
                     .ok_or("Enter a finite price for every point")?;
-                if point.date.is_empty() && point.time.is_empty() {
-                    let index = point
+                let index = || {
+                    point
                         .bar_index
                         .parse::<f32>()
                         .ok()
                         .filter(|v| v.is_finite())
-                        .ok_or("Enter a finite bar index for every point")?;
-                    return Ok(ChartPoint::new(index, price));
+                        .ok_or("Enter a finite bar index for every point")
+                };
+                let by_index = match (point.source, point.original) {
+                    (Some(CoordinateSource::BarIndex), _) => true,
+                    (Some(CoordinateSource::UtcTime), _) | (None, None) => {
+                        point.date.is_empty() && point.time.is_empty()
+                    }
+                    (None, Some((original, time))) => {
+                        let time_edited = point.date
+                            != time.map_or_else(String::new, |t| t.format("%Y-%m-%d").to_string())
+                            || point.time
+                                != time.map_or_else(String::new, |t| {
+                                    t.format("%H:%M:%S%.f").to_string()
+                                });
+                        (point.date.is_empty() && point.time.is_empty())
+                            || (!time_edited
+                                && point.bar_index != original.bar_idx.to_string()
+                                && index()? != original.bar_idx)
+                    }
+                };
+                if by_index {
+                    // A fresh point: the old time belongs to the old index, and mapping the new
+                    // index's time back would lose its place among bars sharing that time.
+                    let index = index()?;
+                    let mut fresh = ChartPoint::new(index, price);
+                    fresh.time_anchor = chart.drawing_point_time(&fresh).map(|t| (t, index));
+                    return Ok(fresh);
                 }
                 let date = NaiveDate::parse_from_str(&point.date, "%Y-%m-%d")
                     .map_err(|_| "Enter dates as YYYY-MM-DD")?;
@@ -133,6 +197,8 @@ impl CoordinatesTab {
         tool.interaction_mode() != DrawingInteractionMode::ContinuousDraw
     }
 
+    /// Lists each anchor's price, bar index and UTC date and time; a curve lists its clicked
+    /// ends before its bend controls.
     pub fn show(ui: &mut Ui, state: &mut CoordinatesState) {
         ui.space_md();
         if state.points.is_empty() {
@@ -148,26 +214,36 @@ impl CoordinatesTab {
             ));
             ui.space_sm();
         }
-        for (i, point) in state.points.iter_mut().enumerate() {
-            if i > 0 {
+        if !state.points.is_empty() {
+            ui.label(l10n::text(
+                ui.ctx(),
+                "The last edited bar index or UTC time sets the position.",
+            ));
+            ui.space_sm();
+        }
+        let mut points: Vec<_> = state.points.iter_mut().enumerate().collect();
+        points.sort_by_key(|(_, point)| !point.endpoint_first);
+        for (shown, (i, point)) in points.into_iter().enumerate() {
+            if shown > 0 {
                 ui.space_sm();
             }
             ui.group(|ui| {
                 ui.strong(l10n::format_text(
                     ui.ctx(),
                     "Point {0}",
-                    &[("0", format!("{}", i + 1))],
+                    &[("0", format!("{}", shown + 1))],
                 ));
                 ui.space_sm();
                 FormGrid::new(format!("coord_grid_{i}"))
                     .spacing(ui.active_theme().spacing.lg, ui.active_theme().spacing.sm)
                     .show(ui, |ui| {
                         field(ui, "Price", &mut point.price, "");
-                        if point.original.is_some_and(|(_, time)| time.is_none()) {
-                            field(ui, "Bar index", &mut point.bar_index, "");
-                        } else {
-                            field(ui, "Date (UTC)", &mut point.date, "YYYY-MM-DD");
-                            field(ui, "Time (UTC)", &mut point.time, "HH:MM:SS");
+                        if field(ui, "Bar index", &mut point.bar_index, "") {
+                            point.source = Some(CoordinateSource::BarIndex);
+                        }
+                        let date = field(ui, "Date (UTC)", &mut point.date, "YYYY-MM-DD");
+                        if field(ui, "Time (UTC)", &mut point.time, "HH:MM:SS") || date {
+                            point.source = Some(CoordinateSource::UtcTime);
                         }
                     });
             });
@@ -175,15 +251,19 @@ impl CoordinatesTab {
     }
 }
 
-fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
+/// A labelled text row; true when its text changed this frame.
+fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
     let label = ui.label(l10n::text(ui.ctx(), label));
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(DESIGN_TOKENS.sizing.dialog.input_width)
-            .hint_text(l10n::text(ui.ctx(), hint)),
-    )
-    .labelled_by(label.id);
+    let changed = ui
+        .add(
+            egui::TextEdit::singleline(value)
+                .desired_width(DESIGN_TOKENS.sizing.dialog.input_width)
+                .hint_text(l10n::text(ui.ctx(), hint)),
+        )
+        .labelled_by(label.id)
+        .changed();
     ui.end_row();
+    changed
 }
 
 #[cfg(test)]
