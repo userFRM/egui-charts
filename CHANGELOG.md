@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The terminal’s study settings offer a time zone offset entry beside session time zone choices. Typing `GMT-5`, `GMT+0630` or `UTC+11` adds the zone to the lists, and invalid text keeps the last valid zone on offer. ([#4696](https://github.com/userFRM/egui-charts/issues/4696))
+
 - When the host provides a symbol search service, the terminal’s study settings use it to pick a Symbol input. Other terminal hosts can still enter a symbol directly. ([#4619](https://github.com/userFRM/egui-charts/issues/4619))
 
 - The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. Applying an edit keeps the study in its pane and restores its earlier calculation on Undo. With host storage, applied scripts reopen with saved layouts. Hosts can replace a study's calculation with `Chart::try_replace_indicator`, register personal studies with `IndicatorDialog::register_personal_study`, or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))
