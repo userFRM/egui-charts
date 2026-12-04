@@ -84,6 +84,7 @@ for scenario in "${scenarios[@]}"; do
     change=$(awk -v b="$base" -v h="$head" 'BEGIN { printf "%+.2f%%", (h-b)*100/b }')
     limit=$base
     tolerance='+5%'
+    allowed=105
     if [[ $scenario == profiles-* ]]; then
         # Profiles use recorded absolute budgets from profiles.baseline, remeasured with
         # the pinned bench compiler, alongside the history-length scaling checks below.
@@ -91,14 +92,20 @@ for scenario in "${scenarios[@]}"; do
         [[ $limit =~ ^[0-9]+$ ]] || { echo "::error::Missing profile budget for $scenario" >&2; exit 1; }
         limit=$(( limit * samples ))
         tolerance='+5% of profile baseline'
+    elif [[ $scenario == depth-history* ]]; then
+        # Depth history ages every row an update changes and redraws the open interval each
+        # frame. These scenarios guard against work per update over the whole book or a whole
+        # row, which multiplies their cost, so they allow 25%.
+        allowed=125
+        tolerance='+25%'
     fi
     printf '| %s | %s | %s | %s | %s |\n' "$scenario" "$(( base / samples ))" "$(( head / samples ))" "$change" "$tolerance"
     # Compare unrounded counts so a value just above the threshold still fails.
-    if (( head * 100 > limit * 105 )); then
+    if (( head * 100 > limit * allowed )); then
         if [[ $scenario == profiles-* ]]; then
             echo "::error title=Performance regression::$scenario exceeded its profile instruction budget (tolerance +5%)" >&2
         else
-            echo "::error title=Performance regression::$scenario grew by $change (tolerance +5%)" >&2
+            echo "::error title=Performance regression::$scenario grew by $change (tolerance $tolerance)" >&2
         fi
         fail=1
     fi

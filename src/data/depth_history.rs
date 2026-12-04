@@ -557,8 +557,8 @@ struct ObservedOrder {
 #[derive(Clone)]
 pub(crate) struct Sampler {
     pub(crate) config: DepthHistoryConfig,
-    /// Start of the period of the last update, whose sample is not taken yet.
-    open: Option<DateTime<Utc>>,
+    /// Start and end of the period of the last update, whose sample is not taken yet.
+    open: Option<(DateTime<Utc>, DateTime<Utc>)>,
     observed: Option<DateTime<Utc>>,
     /// Time of the last observation whose open interval the chart has not been sent yet.
     pending: Option<DateTime<Utc>>,
@@ -594,9 +594,7 @@ impl Sampler {
     /// Whether an update stamped `ts` opens a period after the open one, so that `sample` reads
     /// the book.
     pub(crate) fn due(&self, ts: DateTime<Utc>) -> bool {
-        start(ts, self.config.cadence)
-            .zip(self.open)
-            .is_some_and(|(period, open)| period > open)
+        self.open.is_some_and(|(_, end)| ts >= end)
     }
 
     /// The book cannot be sampled: the period that was open has no column, nor does the time until
@@ -624,11 +622,12 @@ impl Sampler {
         largest: Option<&Book>,
         queue: Option<(&OrderQueue, DateTime<Utc>)>,
     ) -> Option<DepthColumn> {
-        let period = start(ts, self.config.cadence)?;
-        let open = self.open.replace(period.max(self.open.unwrap_or(period)))?;
-        if period <= open {
+        if self.open.is_some_and(|(_, end)| ts < end) {
             return None;
         }
+        let period = start(ts, self.config.cadence)?;
+        let end = period.checked_add_signed(self.config.cadence)?;
+        let (open, _) = self.open.replace((period, end))?;
         self.column(open, period - open, period, book, largest, queue)
     }
 
@@ -769,8 +768,8 @@ impl Sampler {
         queue: Option<(&OrderQueue, DateTime<Utc>)>,
     ) -> Option<DepthColumn> {
         let ts = self.pending.take()?;
-        let open = self.open?;
-        if start(ts, self.config.cadence)? != open {
+        let (open, end) = self.open?;
+        if ts < open || ts >= end {
             return None;
         }
         self.column(open, self.config.cadence, ts, book, largest, queue)
