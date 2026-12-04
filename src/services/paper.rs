@@ -2264,11 +2264,13 @@ mod tests {
         buy("FUT", 2.0);
         assert_eq!(paper.lock().positions["FUT"].margin, Some(10_000.0));
 
-        let mut settings = PaperAccountSettings::default();
-        settings.leverage = 2.0;
-        settings.leverage_by_class = vec![(SymbolType::Futures, 20.0)];
-        settings.commission_per_unit = 1.5;
-        settings.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
+        let settings = PaperAccountSettings {
+            leverage: 2.0,
+            leverage_by_class: vec![(SymbolType::Futures, 20.0)],
+            commission_per_unit: 1.5,
+            commission_per_unit_classes: Some(vec![SymbolType::Futures, SymbolType::Option]),
+            ..PaperAccountSettings::default()
+        };
         paper.set_settings(settings.clone());
         assert_eq!(paper.settings(), settings);
         let position = paper.lock().positions["FUT"].clone();
