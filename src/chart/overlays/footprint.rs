@@ -1112,7 +1112,7 @@ pub(super) fn cell_text(
 
 /// The number of a ladder cell: at most two decimals, trailing zeros dropped, when abbreviated
 /// (the volume decimals from two up), one when the column is too narrow.
-fn ladder_text(value: f64, config: &FootprintConfig, compact: bool) -> String {
+pub(super) fn ladder_text(value: f64, config: &FootprintConfig, compact: bool) -> String {
     if value == 0.0 && !config.show_zero {
         return String::new();
     }
