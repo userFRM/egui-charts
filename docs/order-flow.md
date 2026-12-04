@@ -684,7 +684,7 @@ provider can supply the two size-seconds vectors in `DepthColumn`; without them,
 mode shows no inferred age. The sampler processes the current bounded book and order state per update,
 never the historical columns. Its additional moment costs eight bytes per sampled row.
 
-`VolumeBubblesConfig::outlined()` selects translucent teal buys and purple sells, area sizing,
+[`VolumeBubblesConfig::outlined()`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/chart/overlays/struct.VolumeBubblesConfig.html#method.outlined) selects translucent teal buys and purple sells, area sizing,
 side-coloured outlines, labels on discs at least 24 points across and 150 ms burst grouping.
 A burst ends on an aggressor-side change or a longer pause and sits at its last execution's
 time and volume-weighted price. New trades update the newest group; rare out-of-order
