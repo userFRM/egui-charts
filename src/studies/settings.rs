@@ -298,6 +298,28 @@ pub(super) fn declared_levels<S: Indicator + ?Sized>(
     (levels, pane.fill_between_levels, study.level_fill_color())
 }
 
+/// Built-in studies, by name, that show a longer calculation interval only at its closes while
+/// they wait for them ([`StudySettings::closes_only`]).
+const CLOSES_ONLY: [&str; 17] = [
+    "CHOP",
+    "KAMA",
+    "BBTrend",
+    "BBW",
+    "%B",
+    "CMF",
+    "EMA",
+    "LSMA",
+    "DEMA",
+    "Force Index",
+    "EoM",
+    "DMI",
+    "Klinger",
+    "Mass Index",
+    "MACD",
+    "MA Cross",
+    "SMA/EMA Cross",
+];
+
 /// The presentation a study declares, as the defaults of its settings.
 pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettings {
     let (levels, fill_between_levels, level_fill_color) = declared_levels(study);
@@ -318,6 +340,7 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         mfi_auto_range: false,
         tsi_unit_range: false,
         seasonality_month_boxes: false,
+        closes_only: CLOSES_ONLY.contains(&study.name()),
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -719,6 +742,12 @@ pub struct StudySettings {
     /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) seasonality_month_boxes: bool,
+    /// Show the values of a longer calculation interval only on the chart bar where each of its
+    /// bars closes while the study waits for interval close, leaving the chart bars between
+    /// without a value. Off in settings saved before it, which repeat the latest closed value on
+    /// every chart bar; on for a new study whose usual form has gaps between those closes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) closes_only: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -772,6 +801,7 @@ impl Default for StudySettings {
             mfi_auto_range: false,
             tsi_unit_range: false,
             seasonality_month_boxes: false,
+            closes_only: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -918,7 +948,12 @@ impl StudySettingsSnapshot {
 /// the values on the chart reach their bar. A drawing with an anchor between bars, on a bar no
 /// chart bar shares time with or not reached yet is hidden, as are the study's labels, price
 /// segments and projections. Its visible range is the range of its own bars that share time with
-/// the chart bars in view.
+/// the chart bars in view. While it waits for interval close on a longer interval, a new
+/// Choppiness Index, KAMA, BBTrend, Bollinger BandWidth, Bollinger Bands %b, Chaikin Money Flow,
+/// EMA, LSMA, DEMA, Elder's Force Index, Ease of Movement, Directional Movement, Klinger
+/// Oscillator, Mass Index, MACD, MA Cross or MA with EMA Cross has a value only on the chart bar
+/// where each bar of that interval closes, and its lines join those values; other studies, and
+/// these saved before they did so, repeat the latest closed value on every chart bar.
 pub struct ConfiguredStudy {
     study: Box<dyn Indicator>,
     /// The stable factory key, independent of the wrapped study's display name.
@@ -1748,6 +1783,10 @@ impl Indicator for ConfiguredStudy {
             .filter(|_| longer)
             .map(|time| source.clock.bar_open(time));
         self.aligned_bars.clear();
+        // A study showing a longer interval at its closes leaves the chart bars between them
+        // without a value.
+        let closes_only = self.settings.closes_only && self.wait_for_close && longer;
+        let mut confirmed = None;
         for (at, bar) in data.iter().enumerate() {
             let held = source.bar_on(&self.clock, bar.time).is_some()
                 || forming.is_some_and(|open| source.slot_on(&self.clock, bar.time) == open);
@@ -1761,6 +1800,13 @@ impl Indicator for ConfiguredStudy {
                     )
                 })
                 .flatten();
+            let output = if closes_only {
+                let first = output.filter(|&index| Some(index) > confirmed);
+                confirmed = confirmed.max(first);
+                first
+            } else {
+                output
+            };
             self.aligned_bars.push(output);
         }
         let shown = self.aligned_bars.iter().flatten().max().copied();
@@ -4179,6 +4225,240 @@ mod tests {
                     .iter()
                     .any(|input| input.id == "calculation_symbol")
             );
+        }
+    }
+
+    /// A KAMA on a longer Interval that waits for its closes shows each value on the chart bar
+    /// where its interval bar closes and leaves the bars between, and the forming newest bar,
+    /// without a value. Without waiting, and when saved before it showed closes alone, it
+    /// repeats the last closed value, and without waiting the newest bar reads the forming one.
+    #[test]
+    fn kama_shows_a_longer_interval_at_its_closes_while_waiting() {
+        use crate::model::BarClock;
+        use crate::studies::{KAMA, StudyData, StudyTemplate};
+        let start: chrono::DateTime<chrono::Utc> = "2026-02-02T09:00:00Z".parse().unwrap();
+        let bar = |interval: Timeframe, at: usize, close: f64| {
+            let time = start + interval.duration() * i32::try_from(at).unwrap();
+            Bar::new(time, close, close, close, close, 1.0)
+        };
+        let five: Vec<_> = [10.0, 20.0, 30.0, 40.0, 50.0]
+            .into_iter()
+            .enumerate()
+            .map(|(at, close)| bar(Timeframe::Min5, at, close))
+            .collect();
+        let run = |study: &mut dyn Indicator, len: usize, wait: bool| {
+            study.set_timeframe(Timeframe::Min1);
+            study
+                .set_input("wait_for_close", InputValue::Toggle(wait))
+                .unwrap();
+            let chart: Vec<_> = (0..len).map(|at| bar(Timeframe::Min1, at, 1.0)).collect();
+            let request = study.data_requests().remove(0);
+            study.update_data(
+                &chart,
+                0,
+                &[StudyData {
+                    request,
+                    // The interval bars opened before the chart's newest bar closes.
+                    bars: &five[..len.div_ceil(5)],
+                    clock: BarClock::new(Timeframe::Min5),
+                    instrument: None,
+                    timeframe: Timeframe::Min5,
+                    chart: None,
+                }],
+            );
+            (0..len)
+                .map(|at| {
+                    assert_eq!(study.plot_value(0, at), study.values().value(0, at), "{at}");
+                    // Nine decimals: the recursion rounds 2540/81 one ulp below it.
+                    study.plot_value(0, at).map(|value| (value * 1e9).round())
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut study = ConfiguredStudy::new(Box::new(KAMA::new(1)));
+        study.set_timeframe(Timeframe::Min1);
+        study
+            .set_input(
+                "calculation_timeframe",
+                InputValue::Timeframe(Some(Timeframe::Min5)),
+            )
+            .unwrap();
+        let json = serde_json::to_value(StudyTemplate::from_study(&study)).unwrap();
+        assert_eq!(json["settings"]["closes_only"], true);
+        let mut older_json = json.clone();
+        older_json["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("closes_only");
+        let mut saved = serde_json::from_value::<StudyTemplate>(json)
+            .unwrap()
+            .create()
+            .unwrap();
+        let mut older = serde_json::from_value::<StudyTemplate>(older_json)
+            .unwrap()
+            .create()
+            .unwrap();
+        // KAMA(1), fast 2, slow 30: 20 at s1, then 20 + 4/9 * 10 and 220/9 + 4/9 * 140/9.
+        let (s1, s2, s3) = (20.0, 220.0 / 9.0, 2540.0 / 81.0);
+        let at = |pairs: &[(usize, f64)], len: usize| {
+            let mut row = vec![None; len];
+            for &(bar, value) in pairs {
+                row[bar] = Some((value * 1e9).round());
+            }
+            row
+        };
+        let repeated = |len: usize, newest: f64| {
+            let mut row: Vec<_> = (0..len)
+                .map(|bar| match bar {
+                    9..=13 => Some(s1),
+                    14..=18 => Some(s2),
+                    _ => None,
+                })
+                .collect();
+            row[len - 1] = Some(newest);
+            row.into_iter()
+                .map(|value| value.map(|value: f64| (value * 1e9).round()))
+                .collect::<Vec<_>>()
+        };
+        let closes = at(&[(9, s1), (14, s2)], 20);
+        assert_eq!(run(&mut study, 20, true), closes, "new, waiting");
+        assert_eq!(run(saved.as_mut(), 20, true), closes, "saved, waiting");
+        assert_eq!(
+            run(&mut study, 21, true),
+            at(&[(9, s1), (14, s2), (19, s3)], 21),
+            "appended, waiting"
+        );
+        assert_eq!(
+            run(&mut study, 20, false),
+            repeated(20, s3),
+            "new, not waiting"
+        );
+        assert_eq!(
+            run(older.as_mut(), 20, true),
+            repeated(20, s2),
+            "older, waiting"
+        );
+    }
+
+    /// Each built-in study whose usual form has no value between the closes of a longer
+    /// Interval opens showing those closes alone while it waits for them, in its plots and
+    /// alert conditions; saved before, or any other study, it repeats the last closed value.
+    #[test]
+    fn studies_with_interval_gaps_open_showing_closes_alone() {
+        use crate::model::BarClock;
+        use crate::studies::{IndicatorFactory, StudyData, StudyTemplate};
+        let start: chrono::DateTime<chrono::Utc> = "2026-02-02T09:00:00Z".parse().unwrap();
+        let five: Vec<_> = (0..81)
+            .map(|at| {
+                let x = f64::from(at);
+                let close = 100.0 + 10.0 * (x * 0.7).sin() + x * 0.1;
+                let open = close - (x * 1.3).cos();
+                let high = open.max(close) + 1.0 + f64::from(at % 3);
+                let low = open.min(close) - 1.0 - f64::from(at % 2);
+                let time = start + Timeframe::Min5.duration() * at;
+                Bar::new(
+                    time,
+                    open,
+                    high,
+                    low,
+                    close,
+                    100.0 + f64::from(at % 7) * 10.0,
+                )
+            })
+            .collect();
+        let run = |study: &mut dyn Indicator, len: usize| {
+            study.set_timeframe(Timeframe::Min1);
+            let chart: Vec<_> = (0..len)
+                .map(|at| {
+                    let time = start + Timeframe::Min1.duration() * i32::try_from(at).unwrap();
+                    Bar::new(time, 1.0, 1.0, 1.0, 1.0, 1.0)
+                })
+                .collect();
+            let request = study.data_requests().remove(0);
+            study.update_data(
+                &chart,
+                0,
+                &[StudyData {
+                    request,
+                    bars: &five[..len.div_ceil(5)],
+                    clock: BarClock::new(Timeframe::Min5),
+                    instrument: None,
+                    timeframe: Timeframe::Min5,
+                    chart: None,
+                }],
+            );
+            (0..len)
+                .map(|at| {
+                    let plots = (0..study.line_count()).map(|line| study.plot_value(line, at));
+                    let alerts = (0..study.alert_conditions().len())
+                        .map(|condition| study.alert_condition(condition, at).map(f64::from));
+                    plots.chain(alerts).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let factory = IndicatorFactory::new();
+        let names = [
+            "CHOP",
+            "KAMA",
+            "BBTrend",
+            "BBW",
+            "%B",
+            "CMF",
+            "EMA",
+            "LSMA",
+            "DEMA",
+            "Force Index",
+            "EoM",
+            "DMI",
+            "Klinger",
+            "Mass Index",
+            "MACD",
+            "MA Cross",
+            "SMA/EMA Cross",
+        ];
+        for (name, closes_only) in names
+            .map(|name| (name, true))
+            .into_iter()
+            .chain([("SMA", false), ("RSI", false)])
+        {
+            let mut study = ConfiguredStudy::new(factory.create(name).unwrap());
+            study.set_timeframe(Timeframe::Min1);
+            study
+                .set_input(
+                    "calculation_timeframe",
+                    InputValue::Timeframe(Some(Timeframe::Min5)),
+                )
+                .unwrap();
+            let mut json = serde_json::to_value(StudyTemplate::from_study(&study)).unwrap();
+            assert_eq!(
+                json["settings"].get("closes_only").is_some(),
+                closes_only,
+                "{name}"
+            );
+            json["settings"]
+                .as_object_mut()
+                .unwrap()
+                .remove("closes_only");
+            let mut older = serde_json::from_value::<StudyTemplate>(json)
+                .unwrap()
+                .create()
+                .unwrap();
+            for len in [400, 401] {
+                let new = run(&mut study, len);
+                let old = run(older.as_mut(), len);
+                let mut between = false;
+                for at in 4..len - 1 {
+                    let closing = at - (at + 1) % 5;
+                    assert_eq!(old[at], old[closing], "{name} older {len} {at}");
+                    between |= at != closing && old[at].iter().any(Option::is_some);
+                    let expected = if closes_only && at != closing {
+                        vec![None; old[at].len()]
+                    } else {
+                        old[at].clone()
+                    };
+                    assert_eq!(new[at], expected, "{name} {len} {at}");
+                }
+                assert!(between, "{name} has values between closes");
+            }
         }
     }
 
