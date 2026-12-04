@@ -487,13 +487,12 @@ impl VolumeBubbles {
     }
 
     fn append_burst(&mut self, trade: &Tick) {
-        if let Some(last) = self.bursts.back_mut() {
-            if trade.side == last.side()
-                && trade.ts - last.at <= TimeDelta::milliseconds(self.window)
-            {
-                last.add_execution(trade);
-                return;
-            }
+        if let Some(last) = self.bursts.back_mut()
+            && trade.side == last.side()
+            && trade.ts - last.at <= TimeDelta::milliseconds(self.window)
+        {
+            last.add_execution(trade);
+            return;
         }
         self.bursts.push_back(Bubble::of(trade));
     }

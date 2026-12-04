@@ -452,7 +452,7 @@ fn depth_history(frames: usize, orders: bool) {
         asks: (0..100).map(|i| level(1001.0 + i as f64, 10.0)).collect(),
     };
     let resting = |id: u64| {
-        let (side, price) = if id % 2 == 0 {
+        let (side, price) = if id.is_multiple_of(2) {
             (OrderSide::Buy, 1000.0 - (id % 200) as f64 / 2.0)
         } else {
             (OrderSide::Sell, 1001.0 + (id % 200) as f64 / 2.0)
