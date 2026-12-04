@@ -7894,14 +7894,6 @@ mod tests {
                     "2026-11-03T15:00:00Z".parse().unwrap(),
                     true,
                 );
-                if *name == "GK Vol" {
-                    app.theme = if size.x > 600.0 {
-                        Theme::dark()
-                    } else {
-                        Theme::light()
-                    };
-                    app.chart.set_theme(&ctx, &app.theme);
-                }
                 app.chart.set_feed_paused(true);
                 settle(&mut app, &ctx);
                 let id = app
