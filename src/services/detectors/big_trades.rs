@@ -91,7 +91,8 @@ impl Kind {
 /// With either switch on, zones in a bar the service did not see open, the first one after
 /// tracking starts or the interval changes, stay. A trade that first becomes large after its
 /// first fill's bar has closed also keeps its zone when either switch is on: that bar is no longer
-/// held for classification. Trade-based intervals keep zones without body or wick classification.
+/// held for classification. Without a time-based interval, zones are created without body or wick
+/// classification only when either zone switch is on.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -401,17 +402,19 @@ impl BigTrades {
             Some(number) => number,
             None => {
                 self.next += 1;
-                self.zones.push(Zone {
-                    number: self.next,
-                    side: trade.side,
-                    price: trade.price,
-                    from: trade.first_time,
-                    to: None,
-                    low,
-                    high,
-                    // Without bars there is nothing to classify by.
-                    classified: self.clock.is_none(),
-                });
+                if self.clock.is_some() || rule.body_zones || rule.wick_zones {
+                    self.zones.push(Zone {
+                        number: self.next,
+                        side: trade.side,
+                        price: trade.price,
+                        from: trade.first_time,
+                        to: None,
+                        low,
+                        high,
+                        // Without bars there is nothing to classify by.
+                        classified: self.clock.is_none(),
+                    });
+                }
                 *trade.number.insert(self.next)
             }
         };
@@ -520,15 +523,17 @@ mod tests {
     use crate::data::MarketEvent;
     use crate::data::inbox::Inbox;
     use crate::model::{Instrument, Timeframe};
-    use crate::services::Signals;
     use crate::services::events::Listener;
+    use crate::services::{OrderFlowDetectors, Signals};
 
     #[test]
     fn completed_big_trade_zones_obey_the_zone_switches() {
         use OrderSide::{Buy, Sell};
 
+        let ticks = Timeframe::Ticks(std::num::NonZeroU64::new(100).unwrap());
         struct Row {
             name: &'static str,
+            timeframe: Option<Timeframe>,
             fills: Vec<Tick>,
             first_report: usize,
             marker: SignalEvent,
@@ -540,6 +545,7 @@ mod tests {
         let rows = [
             Row {
                 name: "incomplete, open",
+                timeframe: Some(Timeframe::Min1),
                 fills: vec![
                     fill(10, 100.0, 10.0, Buy, Some(7)),
                     fill(60, 100.0, 1.0, Buy, None),
@@ -553,6 +559,7 @@ mod tests {
             },
             Row {
                 name: "incomplete, already ended",
+                timeframe: Some(Timeframe::Min1),
                 fills: vec![
                     fill(10, 100.0, 10.0, Buy, Some(7)),
                     fill(20, 99.0, 1.0, Buy, None),
@@ -567,6 +574,7 @@ mod tests {
             },
             Row {
                 name: "late threshold crossing",
+                timeframe: Some(Timeframe::Min1),
                 fills: vec![
                     fill(-1, 100.0, 1.0, Buy, None),
                     fill(0, 100.0, 1.0, Buy, None),
@@ -583,6 +591,7 @@ mod tests {
             },
             Row {
                 name: "whole body",
+                timeframe: Some(Timeframe::Min1),
                 fills: vec![
                     fill(-1, 100.0, 1.0, Buy, None),
                     fill(0, 100.0, 1.0, Buy, None),
@@ -599,6 +608,7 @@ mod tests {
             },
             Row {
                 name: "whole wick",
+                timeframe: Some(Timeframe::Min1),
                 fills: vec![
                     fill(-1, 100.0, 1.0, Buy, None),
                     fill(0, 100.0, 1.0, Buy, None),
@@ -613,29 +623,80 @@ mod tests {
                 continues: false,
                 keep: [false, false, true, true],
             },
+            Row {
+                name: "trade-based interval",
+                timeframe: Some(ticks),
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(60, 100.0, 1.0, Buy, Some(7)),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: true,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "no subscription",
+                timeframe: None,
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(60, 100.0, 1.0, Buy, Some(7)),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: true,
+                keep: [false, true, true, true],
+            },
         ];
         for row in rows {
             for (i, (body, wick)) in [(false, false), (true, false), (false, true), (true, true)]
                 .into_iter()
                 .enumerate()
             {
-                let host = Host::tracking(
-                    &Instrument::new("ES")
-                        .with_tick_size(0.25)
-                        .with_volume_decimals(0),
-                    Timeframe::Min1,
-                    Some(10.0),
-                );
-                let mut settings = host.detectors.settings();
+                let detectors = OrderFlowDetectors::new();
+                detectors
+                    .track(
+                        &Instrument::new("ES")
+                            .with_tick_size(0.25)
+                            .with_volume_decimals(0),
+                    )
+                    .unwrap();
+                let mut settings = detectors.settings();
+                settings.big_trades.enabled = true;
+                settings.big_trades.rule.threshold = Threshold::Fixed(10.0);
                 settings.big_trades.rule.body_zones = body;
                 settings.big_trades.rule.wick_zones = wick;
-                host.detectors.set_settings(settings);
+                detectors.set_settings(settings);
+                let inbox = Arc::new(Inbox::default());
+                let (_listener, events) = Listener::new::<SignalEvent>(&inbox, 1);
+                if let Some(timeframe) = row.timeframe {
+                    detectors.subscribe("ES", timeframe, events);
+                }
+                let push = |trade: Tick| {
+                    detectors.push("ES", trade.ts, &MarketEvent::Trade(trade));
+                    inbox
+                        .drain()
+                        .answers
+                        .into_iter()
+                        .map(|(_, event)| *event.downcast::<SignalEvent>().unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let has_bars = row
+                    .timeframe
+                    .is_some_and(|timeframe| !timeframe.is_trade_based());
                 let mut latest_marker = row.marker.clone();
                 let mut latest_zone = row.zone.clone();
                 for (at, fill) in row.fills.iter().enumerate() {
                     let mut expected = Vec::new();
                     if at == row.first_report {
-                        expected.extend([latest_marker.clone(), latest_zone.clone()]);
+                        expected.push(latest_marker.clone());
+                        if has_bars || row.keep[i] {
+                            expected.push(latest_zone.clone());
+                        }
                     } else if row
                         .ended
                         .is_some_and(|second| fill.ts.timestamp() == second)
@@ -644,7 +705,7 @@ mod tests {
                         expected.push(latest_zone.clone());
                     }
                     if at == row.fills.len() - 1 {
-                        if !row.keep[i] {
+                        if has_bars && !row.keep[i] {
                             expected.push(SignalEvent::Remove(SignalId("big-trade-zone-1".into())));
                         }
                         if row.continues {
@@ -655,8 +716,11 @@ mod tests {
                             }
                         }
                     }
+                    if row.timeframe.is_none() {
+                        expected.clear();
+                    }
                     assert_eq!(
-                        host.push(MarketEvent::Trade(fill.clone())),
+                        push(fill.clone()),
                         expected,
                         "{}: body={body}, wick={wick}, fill={at}",
                         row.name
@@ -668,8 +732,11 @@ mod tests {
                     if row.keep[i] {
                         expected.push(latest_zone.clone());
                     }
+                    if row.timeframe.is_none() {
+                        expected.clear();
+                    }
                     assert_eq!(
-                        host.push(MarketEvent::Trade(fill(121, 100.0, 1.0, Buy, Some(7)))),
+                        push(fill(121, 100.0, 1.0, Buy, Some(7))),
                         expected,
                         "{}: body={body}, wick={wick}, later fill",
                         row.name
@@ -677,7 +744,7 @@ mod tests {
                 }
                 let inbox = Arc::new(Inbox::default());
                 let (_listener, events) = Listener::new::<SignalEvent>(&inbox, 1);
-                host.detectors.subscribe("ES", Timeframe::Min1, events);
+                detectors.subscribe("ES", row.timeframe.unwrap_or(ticks), events);
                 let retained: Vec<_> = inbox
                     .drain()
                     .answers
@@ -693,6 +760,29 @@ mod tests {
                     "{}: body={body}, wick={wick}, retained signals",
                     row.name
                 );
+                if !has_bars && row.keep[i] {
+                    let mut settings = detectors.settings();
+                    settings.big_trades.rule.body_zones = false;
+                    settings.big_trades.rule.wick_zones = false;
+                    detectors.set_settings(settings);
+                    let trade = fill(122, 100.0, 1.0, Buy, Some(7));
+                    detectors.push("ES", trade.ts, &MarketEvent::Trade(trade));
+                    let updates: Vec<_> = inbox
+                        .drain()
+                        .answers
+                        .into_iter()
+                        .map(|(_, event)| *event.downcast::<SignalEvent>().unwrap())
+                        .collect();
+                    assert_eq!(
+                        updates,
+                        vec![
+                            marker(1, 10, 100.0, Direction::Up, "13 aggressive"),
+                            row.zone.clone(),
+                        ],
+                        "{}: later settings keep classified zones",
+                        row.name
+                    );
+                }
             }
         }
     }
