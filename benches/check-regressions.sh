@@ -36,7 +36,7 @@ instructions() {
     [[ $count =~ ^[0-9]+$ ]] || { cat "$log" >&2; exit 1; }
     echo "$count"
 }
-scenarios=(frame-1000 frame-100000 frame-1000000 heikin tick tick-studies append append-studies bar-limit studies drawings depth depth-history bubbles tpo-400 tpo-1600 trade-replay session-resample breadth-update markers events comparisons-1 comparisons-2 comparisons-5 profiles-tick-1000 profiles-tick-4000 profiles-calculate-1000 profiles-calculate-4000)
+scenarios=(frame-1000 frame-100000 frame-1000000 heikin tick tick-studies append append-studies bar-limit studies drawings depth depth-history order-history bubbles tpo-400 tpo-1600 trade-replay session-resample breadth-update markers events comparisons-1 comparisons-2 comparisons-5 profiles-tick-1000 profiles-tick-4000 profiles-calculate-1000 profiles-calculate-4000)
 # A replay already looks up 100,000 ids; one measured frame is enough.
 samples_of() { if [[ $1 == trade-replay || $1 == profiles-* ]]; then echo 1; else echo 20; fi; }
 if [[ $mode == --measure ]]; then
