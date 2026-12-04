@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The terminal’s study settings offer a time zone offset entry beside session time zone choices. Typing `GMT-5`, `GMT+0630` or `UTC+11` adds the zone to the lists, and invalid text keeps the last valid zone on offer. ([#4696](https://github.com/userFRM/egui-charts/issues/4696))
+
 - Liquidity heatmaps can use `persistence_seconds` to hide rows at or below their column's mean size and shade larger rows by retained size and observed age. Open heatmap intervals refresh on every depth update. Historical depth pages can supply `DepthColumn::bid_size_seconds` and `ask_size_seconds`; missing ages stay transparent in this mode.
 - `VolumeBubblesConfig::outlined()` offers flat translucent discs with side-coloured outlines and volume labels. `BubbleGrouping::Burst` retains one volume-weighted bubble per same-side burst as trades arrive. Existing bubble and heatmap defaults remain unchanged.
 
