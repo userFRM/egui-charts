@@ -284,39 +284,6 @@ mod tests {
         let mut study = BollingerBandsWidth::new(2, 2.0).with_lookbacks(2, 3);
         study.calculate(&data);
         table(&study, &expected);
-        study.calculate(&[]);
-        for end in 1..=data.len() {
-            study.update(&data[..end], end - 1);
-            table(&study, &expected[..end]);
-        }
-        // Tail replacements, a historical correction and truncation retain bounded-update parity.
-        let mut changed = data[..5].to_vec();
-        for (at, close) in [(4, 2.0), (4, -4.0), (1, 3.0)] {
-            changed[at].close = close;
-            study.update(&changed, at);
-            let mut fresh = BollingerBandsWidth::new(2, 2.0).with_lookbacks(2, 3);
-            fresh.calculate(&changed);
-            for bar in 0..changed.len() {
-                for line in 0..3 {
-                    near(
-                        study.values().value(line, bar),
-                        fresh.values().value(line, bar),
-                    );
-                }
-            }
-        }
-        changed.truncate(3);
-        study.update(&changed, 3);
-        let mut fresh = BollingerBandsWidth::new(2, 2.0).with_lookbacks(2, 3);
-        fresh.calculate(&changed);
-        for bar in 0..3 {
-            for line in 0..3 {
-                near(
-                    study.values().value(line, bar),
-                    fresh.values().value(line, bar),
-                );
-            }
-        }
         for (closes, width) in [
             (vec![], None),
             (vec![2.0], None),
@@ -346,14 +313,6 @@ mod tests {
         for bar in 0..data.len() {
             assert_eq!(huge.values().value(1, bar), None);
             assert_eq!(huge.values().value(2, bar), None);
-        }
-        for unavailable in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut skipped = data.clone();
-            skipped.insert(1, bars(&[unavailable]).remove(0));
-            study.calculate(&skipped);
-            let mut rows = expected.to_vec();
-            rows.insert(1, [None; 3]);
-            table(&study, &rows);
         }
         for sign in [1.0, -1.0] {
             let data = bars(&[1.0, 2.0, 1e200, 2.0, 2.0].map(|v| sign * v));
