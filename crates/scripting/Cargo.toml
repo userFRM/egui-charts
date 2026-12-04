@@ -1,6 +1,6 @@
 [package]
 name = "egui-charts-scripting"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -13,7 +13,7 @@ repository = "https://github.com/userFRM/egui-charts"
 
 [dependencies]
 # Studies and the backtester without egui, so the default build of this crate stays headless.
-egui-charts = { path = "../..", version = "=0.3.0-alpha.1", default-features = false, features = ["studies", "strategies"] }
+egui-charts = { path = "../..", version = "=0.3.0-alpha.2", default-features = false, features = ["studies", "strategies"] }
 # No default features: no runtime random seed, so the wasm32 build needs no JavaScript random
 # source; `no_time` and `no_module` remove the clock and file imports.
 rhai = { version = "1.27.0", default-features = false, features = ["std", "sync", "no_time", "no_module"] }
@@ -26,7 +26,7 @@ chrono = { version = "0.4.43", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The example is an `eframe` app on the chart widget, built as the library's examples are.
-egui-charts = { path = "../..", version = "=0.3.0-alpha.1", default-features = false, features = ["studies", "widget"] }
+egui-charts = { path = "../..", version = "=0.3.0-alpha.2", default-features = false, features = ["studies", "widget"] }
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "glow", "x11", "wayland"] }
 egui = "0.37.0"
 
