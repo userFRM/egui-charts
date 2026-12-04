@@ -27,6 +27,9 @@ impl Chart {
     pub(super) fn chart_reads_executions(&self) -> bool {
         self.chart_type == ChartType::VolumeFootprint
             || (cfg!(feature = "studies") && self.chart_type == ChartType::SessionVolumeProfile)
+            || (!self.chart_type.is_time_independent()
+                && (self.chart_type_params.bar_volume_labels
+                    || self.chart_type_params.bar_delta_labels))
     }
 
     pub(super) fn chart_requests_footprints(&self) -> bool {
