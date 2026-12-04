@@ -21006,9 +21006,20 @@ mod tests {
         assert!(!painted(&mut app, &ctx, blue));
         app.handle_chart_context(ContextMenuAction::OpenSeriesSettings);
         assert!(app.series_settings.is_open);
-        app.series_settings.active_tab = SeriesSettingsTab::ScalesAndLines;
         let mut texts = Vec::new();
         for _ in 0..3 {
+            texts = ui_frame(&ctx, SIZE, vec![], |ui| app.show_dialogs(ui.ctx()));
+        }
+        let tab = texts
+            .iter()
+            .find(|(text, _)| text == "Alerts")
+            .expect("the Alerts tab")
+            .1
+            .center();
+        ui_click(&ctx, SIZE, tab, |ui| app.show_dialogs(ui.ctx()));
+        assert_eq!(app.series_settings.active_tab, SeriesSettingsTab::Alerts);
+        // Past the double-click window of the tab click.
+        for _ in 0..20 {
             texts = ui_frame(&ctx, SIZE, vec![], |ui| app.show_dialogs(ui.ctx()));
         }
         let at = texts

@@ -550,6 +550,20 @@ fn dialogs_expose_titles_and_label_their_fields() {
             &[
                 (Role::ComboBox, "Scale mode"),
                 (Role::CheckBox, "Invert scale"),
+            ],
+        ),
+        (
+            "Main series · Candles",
+            |ctx| {
+                let mut dialog = SeriesSettingsDialog::new();
+                dialog.open(crate::widget::SeriesId::MAIN, Default::default());
+                dialog.active_tab = SeriesSettingsTab::Alerts;
+                dialog.settings.chart_type = crate::model::ChartType::Candles;
+                dialog.show(ctx);
+            },
+            &[
+                (Role::CheckBox, "Show alerts"),
+                (Role::CheckBox, "Show alert labels"),
                 (Role::CheckBox, "Custom"),
             ],
         ),
@@ -616,7 +630,11 @@ fn dialogs_expose_titles_and_label_their_fields() {
                 dialog.open(crate::widget::SeriesId::MAIN, Default::default());
                 dialog.show(ctx);
             },
-            &[(Role::Tab, "Symbol")],
+            &[
+                (Role::Tab, "Symbol"),
+                (Role::Tab, "Scales and lines"),
+                (Role::Tab, "Alerts"),
+            ],
         ),
         (
             "Create Alert",
