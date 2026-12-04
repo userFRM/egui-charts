@@ -14,6 +14,10 @@ All notable changes to this project are documented in this file. The format is b
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
+### Changed
+
+- `VolProfileSession` and `VolProfileSessionHd` have a Volume source input. The default, Candles, builds each session from finer candles where the host supplies them, otherwise from the chart's bars, so every profile covers its session's full price range; a candle's volume is up when it closes at or above its open. Trades keeps the earlier execution source, including its partial coverage note. Their profiles report `ProfileSource::Candles` and carry no source note. Migration: Saved `VolProfileSession` and `VolProfileSessionHd` studies keep reading executions: the study template upgrade sets their Volume source to Trades. Newly added studies read candles. Set Volume source to Candles to adopt the new default.
+
 ## [0.3.0-alpha.2] - 2026-12-04
 
 ### Added
