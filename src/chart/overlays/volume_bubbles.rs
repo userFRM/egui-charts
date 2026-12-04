@@ -259,9 +259,10 @@ impl Bubble {
         let rest = self.volume - trade.size;
         let price = if rest > self.volume * 1e-9 {
             (self.price * self.volume - trade.price * trade.size) / rest
-        } else if rest.abs() <= self.volume * 1e-9 {
+        } else if self.volume == 0.0 {
             last.price
         } else {
+            // Subtraction lost the small remainder's price and may have lost its volume too.
             f64::NAN
         };
         if !price.is_finite() {
@@ -1587,6 +1588,21 @@ mod tests {
                 (450, 104.0, 20.0, 20.0, 0.0)
             ]
         );
+
+        // Removing nearly all volume must retain the small trades' weighted price.
+        let ticks = [
+            tick(0, 100.0, 100.0, Some(OrderSide::Buy)),
+            tick(50, 100.0, 1e-8, Some(OrderSide::Buy)),
+            tick(100, 102.0, 1e-8, Some(OrderSide::Buy)),
+        ];
+        let mut bubbles = VolumeBubbles::new(
+            bubbles.config.clone(),
+            BarClock::new(Timeframe::Min1),
+            Some(1.0),
+            ticks.iter(),
+        );
+        bubbles.fold(&ticks[0], false);
+        assert_eq!(values(&bubbles, at), [(100, 101.0, 2e-8, 2e-8, 0.0)]);
     }
 
     #[test]
