@@ -176,11 +176,12 @@ impl Chart {
             return Vec::new();
         };
         let bars = self.state.shown();
+        let clock = self.bar_clock();
         drawings
             .drawings
             .iter()
             .filter_map(|drawing| {
-                drawing.profile_history(bars, timeframe, &instrument.profile_resolutions)
+                drawing.profile_history(bars, timeframe, &clock, &instrument.profile_resolutions)
             })
             .collect()
     }
@@ -572,7 +573,7 @@ impl Chart {
 
         drawing_manager.update_pane_screen_coords(bar_to_x, price_to_y, timescale.bar_spacing());
 
-        let finer = self.study_data.data(
+        let mut finer = self.study_data.data(
             self.profile_histories(drawing_manager)
                 .into_iter()
                 .map(|(request, _)| request)
@@ -581,6 +582,20 @@ impl Chart {
             self.timeframe,
             self.replay_time(),
         );
+        if !finer.is_empty()
+            && matches!(
+                self.drawing_timeframe(),
+                Some(crate::model::Timeframe::Month1 | crate::model::Timeframe::Months(_))
+            )
+        {
+            let chart = crate::data::StudyChart {
+                clock: self.bar_clock(),
+                wait_for_close: true,
+            };
+            for history in &mut finer {
+                history.chart = Some(chart.clone());
+            }
+        }
         let price_member = self.pane_price_member(pane);
         let price_formatter = price_member.and_then(|id| self.series_price_formatter(id));
         // Drawings write dates as the crosshair labels the same bar; a host horizontal scale has

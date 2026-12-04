@@ -1429,6 +1429,23 @@ impl OrderFlowInput {
         }
     }
 
+    #[cfg(feature = "widget")]
+    pub(crate) fn discard_unpriced_footprints(
+        &self,
+        slots: &std::collections::BTreeSet<DateTime<Utc>>,
+    ) {
+        let mut state = self.state();
+        if let Some(open) = state
+            .footprint
+            .as_mut()
+            .and_then(|flow| flow.discard_unpriced(slots))
+        {
+            state.revision = state.revision.wrapping_add(1);
+            let revision = state.revision;
+            state.changes.insert(open, revision);
+        }
+    }
+
     /// Records that a footprint source lacks no execution in `from..end`, as a trade page proved,
     /// and has the studies on it update from the bar holding `from`.
     #[cfg(feature = "widget")]
