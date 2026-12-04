@@ -31,7 +31,9 @@ impl Chart {
     /// They are drawn as dotted lines from the close on their publication date, in the colours of
     /// [`ChartConfig::price_target_positive_color`](crate::config::ChartConfig::price_target_positive_color)
     /// and [`price_target_negative_color`](crate::config::ChartConfig::price_target_negative_color).
-    /// A forecast waits until a bar with a value on or after its publication date in UTC is shown.
+    /// A forecast waits until a valued shown bar reaches its UTC publication date, including
+    /// dates covered by the bar's trading period. With exchange hours, that period ends at its
+    /// final selected session close; otherwise it ends at the next interval boundary.
     /// Its origin is a blue circle whose hover details include the analyst count and dates.
     ///
     /// With the `studies` feature, the targets are the Analyst price forecast study's, which the
@@ -167,9 +169,30 @@ impl Chart {
             return None;
         }
         let last = crate::model::last_with_value(self.state.shown())?;
-        // Wait for a valued bar on or after the publication date.
         if last.time.date_naive() < targets.published {
-            return None;
+            use crate::model::Timeframe;
+
+            let clock = self.bar_clock();
+            let open = clock.bar_open(last.time);
+            // Session-open stamps can belong to the following trading date.
+            let mut close = clock.bar_close(open.max(clock.instant_open(last.time)))?;
+            if !clock.has_session()
+                && !matches!(
+                    self.timeframe,
+                    Some(
+                        Timeframe::Week1
+                            | Timeframe::Weeks(_)
+                            | Timeframe::Month1
+                            | Timeframe::Months(_)
+                    )
+                )
+            {
+                // Fixed intervals without session hours run from the supplied open.
+                close = close.checked_add_signed(last.time - open)?;
+            }
+            if close <= targets.published.and_hms_opt(0, 0, 0)?.and_utc() {
+                return None;
+            }
         }
         let horizon = targets.horizon.and_hms_opt(0, 0, 0)?.and_utc();
         let range = self.visible_time_range()?;
@@ -1295,9 +1318,9 @@ mod tests {
     /// Off-session answers wait for valued shown data, without changing their publication base.
     #[test]
     fn off_session_targets_wait_for_a_valued_bar_without_changing_the_base() {
-        use crate::model::{Bar, LogicalRange, Timeframe};
+        use crate::model::{Bar, Instrument, LogicalRange, Session, SessionWindow, Timeframe};
         use crate::theme::Theme;
-        use chrono::{NaiveDate, TimeZone, Utc};
+        use chrono::{NaiveDate, NaiveTime, TimeZone, Utc, Weekday::*};
 
         let at = |day| Utc.with_ymd_and_hms(2024, 2, day, 0, 0, 0).unwrap();
         let published = NaiveDate::from_ymd_opt(2024, 2, 4).unwrap();
@@ -1330,7 +1353,7 @@ mod tests {
             time += 0.01;
             test_frames::frame(&ctx, chart, time, vec![]);
             if let Some(index) =
-                chart.time_to_index(horizon.and_hms_opt(0, 0, 0).unwrap().and_utc())
+                chart.time_to_index(accepted.horizon.and_hms_opt(0, 0, 0).unwrap().and_utc())
             {
                 chart.set_visible_logical_range(LogicalRange::new(-1.0, index as f32 + 10.0));
             }
@@ -1478,6 +1501,60 @@ mod tests {
         ] {
             chart.set_replay_time(cutoff);
             check(&mut chart, case, visible, &answer);
+        }
+
+        let weekdays = [Mon, Tue, Wed, Thu, Fri];
+        let hours = |open, close| {
+            Session::new([SessionWindow::new(
+                weekdays,
+                NaiveTime::from_hms_opt(open, 0, 0).unwrap(),
+                NaiveTime::from_hms_opt(close, 0, 0).unwrap(),
+            )])
+        };
+        // A coarse bar witnesses its whole trading period, including a session crossing UTC midnight.
+        #[rustfmt::skip]
+        let periods = [
+            ("weekly, no sessions", Timeframe::Week1, None, "2024-01-29T00:00:00Z", "2024-02-05T00:00:00Z", "2024-02-07", true, "2024-02-12T00:00:00Z"),
+            ("monthly, no sessions", Timeframe::Month1, None, "2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z", "2024-02-14", true, "2024-03-01T00:00:00Z"),
+            ("weekly, after period boundary", Timeframe::Week1, None, "2024-01-29T00:00:00Z", "2024-02-05T00:00:00Z", "2024-02-12", false, "2024-02-12T00:00:00Z"),
+            ("monthly, after period boundary", Timeframe::Month1, None, "2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z", "2024-03-01", false, "2024-03-01T00:00:00Z"),
+            ("weekly, mid-period", Timeframe::Week1, Some(hours(9, 17)), "2024-01-29T00:00:00Z", "2024-02-05T00:00:00Z", "2024-02-07", true, "2024-02-12T00:00:00Z"),
+            ("monthly, mid-period", Timeframe::Month1, Some(hours(9, 17)), "2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z", "2024-02-14", true, "2024-03-01T00:00:00Z"),
+            ("weekly, after final session", Timeframe::Week1, Some(hours(9, 17)), "2024-01-29T00:00:00Z", "2024-02-05T00:00:00Z", "2024-02-10", false, "2024-02-12T00:00:00Z"),
+            ("monthly, after final session", Timeframe::Month1, Some(hours(9, 17)), "2024-02-01T00:00:00Z", "2024-03-01T00:00:00Z", "2024-03-30", false, "2024-04-01T00:00:00Z"),
+            ("monthly, final date is a holiday", Timeframe::Month1, Some(hours(9, 17).with_holidays([at(29).date_naive()])), "2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z", "2024-02-29", false, "2024-03-01T00:00:00Z"),
+            ("daily, overnight session", Timeframe::Day1, Some(hours(23, 22)), "2024-02-01T23:00:00Z", "2024-02-04T23:00:00Z", "2024-02-05", true, "2024-02-05T23:00:00Z"),
+            ("daily, overnight without sessions", Timeframe::Day1, None, "2024-02-01T23:00:00Z", "2024-02-04T23:00:00Z", "2024-02-05", true, "2024-02-05T23:00:00Z"),
+        ];
+        let bar =
+            |stamp: &str, price| Bar::new(stamp.parse().unwrap(), price, price, price, price, 1.0);
+        for (case, timeframe, session, first, last, published, visible, next) in periods {
+            chart.set_timeframe(timeframe);
+            chart.set_instrument(session.map(|session| Instrument::new("A").with_session(session)));
+            chart.set_data(SeriesId::MAIN, vec![bar(first, 130.0), bar(last, 100.0)]);
+            let answer = PriceTargets::new(
+                120.0,
+                110.0,
+                80.0,
+                12,
+                published.parse().unwrap(),
+                NaiveDate::from_ymd_opt(2024, 5, 4).unwrap(),
+            );
+            chart.reload_price_targets();
+            chart.pump_targets(&ctx);
+            feed.0
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .1
+                .send(Ok(answer.clone()));
+            check(&mut chart, case, visible, &answer);
+            // Whitespace in the next period does not release an off-session forecast.
+            chart.update(SeriesId::MAIN, Bar::whitespace(next.parse().unwrap()));
+            check(&mut chart, case, visible, &answer);
+            chart.update(SeriesId::MAIN, bar(next, 90.0));
+            check(&mut chart, case, true, &answer);
         }
     }
 
