@@ -77,6 +77,26 @@ impl SymbolTab {
                 Self::line_width_and_style(ui, line, "tpo_line_style");
             }
             Self::parameters(ui, settings);
+            if !settings.chart_type.is_time_independent()
+                && !tpo
+                && !matches!(
+                    settings.chart_type,
+                    ChartType::VolumeFootprint | ChartType::SessionVolumeProfile
+                )
+            {
+                let params = &mut settings.chart_type_params;
+                Self::switch(ui, "Executed volume labels", &mut params.bar_volume_labels);
+                Self::switch(ui, "Execution delta labels", &mut params.bar_delta_labels);
+                if params.bar_volume_labels || params.bar_delta_labels {
+                    let [buy, sell, _, _] = &mut params.footprint_colors;
+                    Self::custom_colors_row(
+                        ui,
+                        "Delta colour",
+                        [buy, sell],
+                        [settings.bullish_color, settings.bearish_color],
+                    );
+                }
+            }
             let styles = &mut settings.chart_type_params.styles;
             match settings.chart_type {
                 ChartType::Line => {

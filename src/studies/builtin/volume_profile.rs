@@ -84,6 +84,7 @@ struct ProfileStudy {
     hd: bool,
     rows: usize,
     value_area: f64,
+    legacy_value_area: bool,
     row_size: f64,
     /// Instrument ticks per row, in place of `row_size`; 0 for `row_size`.
     row_ticks: usize,
@@ -94,6 +95,9 @@ struct ProfileStudy {
     right: bool,
     show_values: bool,
     extend: [bool; 3],
+    previous_levels: bool,
+    untested_poc: bool,
+    level_labels: bool,
     display: ProfileDisplay,
     start_time: f64,
     end_time: f64,
@@ -281,6 +285,19 @@ impl Level {
                     && low == self.row + 1.0
                     && self.row < high)
     }
+
+    /// Whether `bar` trades at the price in the middle of the level's row. Prices are placed
+    /// on the grid in half rows, as `touched_by` places them in rows, so a bar reaching the
+    /// middle at a tick ends the level whichever way its computed price rounds.
+    fn traded_at_middle(&self, bar: &Bar) -> bool {
+        let half = |price| grid_row(self.grid.0, self.grid.1 / 2.0, price);
+        let (middle, (low, on_edge), high) = (2.0 * self.row + 1.0, half(bar.low), half(bar.high));
+        bar.volume > 0.0
+            && bar.low.is_finite()
+            && bar.high.is_finite()
+            && (low < middle || low == middle && on_edge)
+            && middle <= high.0
+    }
 }
 
 const PERIODS: [AnchorPeriod; 7] = [
@@ -390,6 +407,7 @@ impl ProfileStudy {
             hd: false,
             rows: rows.max(1),
             value_area: 0.7,
+            legacy_value_area: false,
             row_size: 0.0,
             row_ticks: 0,
             whole_ticks: true,
@@ -397,6 +415,9 @@ impl ProfileStudy {
             right: kind == Kind::Visible,
             show_values: false,
             extend: [false; 3],
+            previous_levels: false,
+            untested_poc: false,
+            level_labels: false,
             display: ProfileDisplay::UpDown,
             start_time: -8e15,
             end_time: 8e15,
@@ -609,6 +630,15 @@ impl ProfileStudy {
             ));
         }
         if self.kind == Kind::Session {
+            inputs.push(
+                StudyInput::new(
+                    "legacy_value_area",
+                    "Paired value area rows",
+                    InputValue::Toggle(self.legacy_value_area),
+                    InputKind::Toggle,
+                )
+                .shown_when("sessions", Vec::new()),
+            );
             inputs.push(StudyInput::new(
                 "adaptive_rows",
                 "Adapt rows to zoom",
@@ -754,6 +784,24 @@ impl ProfileStudy {
                     id,
                     label,
                     InputValue::Toggle(self.extend[i]),
+                    InputKind::Toggle,
+                ));
+            }
+        }
+        if self.kind == Kind::Session {
+            for (id, label, on) in [
+                (
+                    "previous_levels",
+                    "Previous session levels",
+                    self.previous_levels,
+                ),
+                ("untested_poc", "Extend untested POCs", self.untested_poc),
+                ("level_labels", "Level captions", self.level_labels),
+            ] {
+                inputs.push(StudyInput::new(
+                    id,
+                    label,
+                    InputValue::Toggle(on),
                     InputKind::Toggle,
                 ));
             }
@@ -919,6 +967,7 @@ impl ProfileStudy {
             ("source_interval", InputValue::Timeframe(v)) => self.source = v,
             ("feed_source", InputValue::Toggle(v)) => self.feed_source = v,
             ("advertised_source", InputValue::Toggle(v)) => self.advertised_source = v,
+            ("legacy_value_area", InputValue::Toggle(v)) => self.legacy_value_area = v,
             ("candle_sides", InputValue::Toggle(v)) => self.candle_sides = v,
             ("exact_opacity", InputValue::Toggle(v)) => self.exact_opacity = v,
             ("adaptive_rows", InputValue::Toggle(v)) => self.adaptive = v,
@@ -955,6 +1004,9 @@ impl ProfileStudy {
             ("anchor", InputValue::Choice(v)) => self.anchor = ANCHORS[v].0,
             ("length", InputValue::Length(v)) => self.length = v,
             ("width", InputValue::Number(v)) => self.width = v / 100.0,
+            ("previous_levels", InputValue::Toggle(v)) => self.previous_levels = v,
+            ("untested_poc", InputValue::Toggle(v)) => self.untested_poc = v,
+            ("level_labels", InputValue::Toggle(v)) => self.level_labels = v,
             ("extend_poc", InputValue::Toggle(v)) => self.extend[0] = v,
             ("extend_vah", InputValue::Toggle(v)) => self.extend[1] = v,
             ("extend_val", InputValue::Toggle(v)) => self.extend[2] = v,
@@ -1168,7 +1220,7 @@ impl ProfileStudy {
         let by_date = self.by_date();
         let reads = |range: &Range<usize>| !by_date || wanted(self.finer_of(span, range));
         // A finished profile anywhere left of the view can carry a level into it.
-        if self.extend.contains(&true) {
+        if self.extend.contains(&true) || self.previous_levels || self.untested_poc {
             let earliest = |reading: bool| {
                 let ranges = self.all_ranges().filter(|range| !reading || reads(range));
                 ranges.map(|range| range.start).min()
@@ -1590,7 +1642,7 @@ impl ProfileStudy {
                         };
                     }
                 }
-                let histogram = if i + 1 == range.end {
+                let mut histogram = if i + 1 == range.end {
                     layout = config;
                     opening = cached
                         .as_ref()
@@ -1648,6 +1700,10 @@ impl ProfileStudy {
                 } else {
                     None
                 };
+                for profile in histogram.iter_mut().chain(state.profile.iter_mut()) {
+                    profile.bounded_value_area =
+                        self.kind == Kind::Session && !self.legacy_value_area;
+                }
                 let profile = if i + 1 == range.end {
                     histogram.as_ref()
                 } else {
@@ -1991,11 +2047,12 @@ impl ProfileStudy {
                     volume_decimals: self.volume_decimals,
                     ..plot.plot.clone()
                 });
-            } else if let Some((profile, effective)) = held
+            } else if let Some((mut profile, effective)) = held
                 .get_or_insert_with(|| self.held_executions(range.start))
                 .as_ref()
                 .and_then(|flow| self.executed_profile(&range, &config, flow))
             {
+                profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
                     bars: range.clone(),
                     profile: Arc::new(profile),
@@ -2032,6 +2089,7 @@ impl ProfileStudy {
                 if covered == 0 {
                     self.count_one_bar(&range, &mut profile);
                 }
+                profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
                     bars: range.clone(),
                     profile: Arc::new(profile),
@@ -2079,6 +2137,7 @@ impl ProfileStudy {
                     continue;
                 };
                 self.count_one_bar(&range, &mut profile);
+                profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
                     bars: range.clone(),
                     profile: Arc::new(profile),
@@ -2119,8 +2178,15 @@ impl ProfileStudy {
     /// profile to the first later bar that touches it (see [`Level::touched_by`]), or to the last
     /// bar.
     fn levels(&self, visible: Range<usize>) -> Vec<ProfileLevel> {
+        self.level_plots(visible)
+            .into_iter()
+            .map(|(level, _)| level)
+            .collect()
+    }
+
+    fn level_plots(&self, visible: Range<usize>) -> Vec<(ProfileLevel, &'static str)> {
         let len = self.data.len();
-        if !self.extend.contains(&true) {
+        if !self.extend.contains(&true) && !self.previous_levels && !self.untested_poc {
             return Vec::new();
         }
         let in_view: Vec<_> = self.ranges_in(visible.clone()).collect();
@@ -2174,35 +2240,75 @@ impl ProfileStudy {
             if end >= len || end >= visible.end {
                 continue;
             }
+            let next = self
+                .ranges
+                .get(self.ranges.partition_point(|range| range.start < end));
             for level in levels {
-                if level.touch.is_none() && level.searched < len {
+                let index = LEVELS.iter().position(|kind| *kind == level.kind).unwrap();
+                let carries = self.extend[index] || (self.untested_poc && index == 0);
+                if carries && level.touch.is_none() && level.searched < len {
                     let from = level.searched.max(end);
                     level.touch = self.data[from..]
                         .iter()
-                        .position(|bar| level.touched_by(bar))
+                        .position(|bar| {
+                            if self.untested_poc && level.kind == ProfileLevelKind::PointOfControl {
+                                level.traded_at_middle(bar)
+                            } else {
+                                level.touched_by(bar)
+                            }
+                        })
                         .map(|i| from + i);
                     level.searched = len;
                 }
                 let last = level.touch.unwrap_or(len - 1);
-                if last >= visible.start {
-                    found.push(ProfileLevel {
-                        bars: end..last + 1,
-                        price: level.price,
-                        kind: level.kind,
-                        color: match level.kind {
-                            ProfileLevelKind::ValueAreaHigh
-                                if self.line_colors[0] != Color32::PLACEHOLDER =>
-                            {
-                                self.line_colors[0].to_srgba_unmultiplied()
-                            }
-                            ProfileLevelKind::ValueAreaLow
-                                if self.line_colors[1] != Color32::PLACEHOLDER =>
-                            {
-                                self.line_colors[1].to_srgba_unmultiplied()
-                            }
-                            _ => color,
-                        },
-                    });
+                let color = match level.kind {
+                    ProfileLevelKind::ValueAreaHigh
+                        if self.line_colors[0] != Color32::PLACEHOLDER =>
+                    {
+                        self.line_colors[0].to_srgba_unmultiplied()
+                    }
+                    ProfileLevelKind::ValueAreaLow
+                        if self.line_colors[1] != Color32::PLACEHOLDER =>
+                    {
+                        self.line_colors[1].to_srgba_unmultiplied()
+                    }
+                    _ => color,
+                };
+                let mut add = |bars: Range<usize>, caption| {
+                    if !bars.is_empty() && bars.end > visible.start && bars.start < visible.end {
+                        found.push((
+                            ProfileLevel {
+                                bars,
+                                price: level.price,
+                                kind: level.kind,
+                                color,
+                            },
+                            caption,
+                        ));
+                    }
+                };
+                if self.previous_levels
+                    && let Some(next) = next
+                {
+                    let extended = carries && last + 1 > next.end;
+                    let caption = match level.kind {
+                        ProfileLevelKind::PointOfControl if extended => "Untested POC",
+                        ProfileLevelKind::PointOfControl => "Previous POC",
+                        ProfileLevelKind::ValueAreaHigh => "Previous VAH",
+                        ProfileLevelKind::ValueAreaLow => "Previous VAL",
+                    };
+                    // One continuous line avoids a half-bar gap at the session boundary.
+                    add(
+                        next.start..if extended { last + 1 } else { next.end },
+                        caption,
+                    );
+                } else if carries {
+                    let caption = match level.kind {
+                        ProfileLevelKind::PointOfControl => "Untested POC",
+                        ProfileLevelKind::ValueAreaHigh => "VAH",
+                        ProfileLevelKind::ValueAreaLow => "VAL",
+                    };
+                    add(end..last + 1, caption);
                 }
             }
         }
@@ -2225,7 +2331,10 @@ impl ProfileStudy {
         LEVELS
             .into_iter()
             .zip(self.extend)
-            .filter(|(_, on)| *on)
+            .filter(|(kind, on)| {
+                *on || self.previous_levels
+                    || (self.untested_poc && *kind == ProfileLevelKind::PointOfControl)
+            })
             .map(|(kind, _)| {
                 let (price, row) = match kind {
                     ProfileLevelKind::PointOfControl => (low + (poc as f64 + 0.5) * height, poc),
@@ -2405,6 +2514,16 @@ macro_rules! profile_study {
             }
             fn profile_levels(&self, visible: Range<usize>) -> Vec<ProfileLevel> {
                 self.profile.levels(visible)
+            }
+            fn profile_level_labels(&self, visible: Range<usize>) -> Vec<(ProfileLevel, String)> {
+                if !self.profile.level_labels {
+                    return Vec::new();
+                }
+                self.profile
+                    .level_plots(visible)
+                    .into_iter()
+                    .map(|(level, caption)| (level, caption.to_owned()))
+                    .collect()
             }
             fn set_instrument(&mut self, instrument: Option<&Instrument>) -> bool {
                 let resolutions =
@@ -2626,6 +2745,121 @@ mod tests {
         .collect()
     }
 
+    /// The previous area lasts all of the next session; only an untouched POC continues
+    /// beyond it, and an intrabar trade at its exact price ends that continuation.
+    #[test]
+    fn previous_session_levels_keep_the_area_and_stop_untested_pocs_on_live_touch() {
+        use crate::data::ProfileLevelKind::{
+            PointOfControl as P, ValueAreaHigh as H, ValueAreaLow as V,
+        };
+        let mut bars = level_bars();
+        bars[5] = Bar::new(bars[5].time, 105.0, 105.0, 105.0, 105.0, 1.0);
+        bars[6] = Bar::new(bars[6].time, 105.0, 105.0, 105.0, 105.0, 1.0);
+        let mut study = VolProfileSession::new(24);
+        study
+            .set_input("row_size", InputValue::Number(2.0))
+            .unwrap();
+        study
+            .set_input("previous_levels", InputValue::Toggle(true))
+            .unwrap();
+        study
+            .set_input("untested_poc", InputValue::Toggle(true))
+            .unwrap();
+        study
+            .set_input("level_labels", InputValue::Toggle(true))
+            .unwrap();
+        let levels = |s: &dyn Indicator| {
+            s.profile_levels(0..7)
+                .into_iter()
+                .map(|l| (l.kind, l.price, l.bars))
+                .collect::<Vec<_>>()
+        };
+        study.calculate(&bars);
+        assert_eq!(
+            levels(&study),
+            [
+                (P, 101.0, 3..7),
+                (H, 102.0, 3..5),
+                (V, 100.0, 3..5),
+                (P, 103.0, 5..7),
+                (H, 104.0, 5..7),
+                (V, 102.0, 5..7),
+            ]
+        );
+        assert_eq!(
+            study
+                .profile_level_labels(0..7)
+                .into_iter()
+                .map(|(l, text)| (l.price, l.bars, text))
+                .collect::<Vec<_>>(),
+            [
+                (101.0, 3..7, "Untested POC".to_owned()),
+                (102.0, 3..5, "Previous VAH".to_owned()),
+                (100.0, 3..5, "Previous VAL".to_owned()),
+                (103.0, 5..7, "Previous POC".to_owned()),
+                (104.0, 5..7, "Previous VAH".to_owned()),
+                (102.0, 5..7, "Previous VAL".to_owned()),
+            ]
+        );
+        // A row contact, invalid price or empty heartbeat does not touch the exact POC.
+        for (low, high, volume, end) in [
+            (101.5, 105.0, 1.0, 7),
+            (101.0, 105.0, 1.0, 6),
+            (101.0, f64::INFINITY, 1.0, 7),
+            (f64::NAN, 105.0, 1.0, 7),
+            (101.0, 105.0, 0.0, 7),
+            (101.5, 105.0, 1.0, 7),
+        ] {
+            (bars[5].low, bars[5].high, bars[5].volume) = (low, high, volume);
+            study.update(&bars, 5);
+            assert_eq!(levels(&study)[0], (P, 101.0, 3..end));
+            let mut fresh = study.clone();
+            fresh.calculate(&bars);
+            assert_eq!(levels(&study), levels(&fresh));
+        }
+        // On a cent grid the computed POC middle can round to either side of the tick a later
+        // bar reaches it at; reaching that tick still ends the extension.
+        let mut cent = study.clone();
+        cent.set_input("row_size", InputValue::Number(0.02))
+            .unwrap();
+        for (prices, low, high, end) in [
+            ([50.02, 50.05, 50.09], 49.99, 50.05, 4),
+            ([50.02, 50.05, 50.09], 49.99, 50.04, 5),
+            ([50.04, 50.09, 50.13], 50.09, 50.2, 4),
+            ([50.04, 50.09, 50.13], 50.1, 50.2, 5),
+        ] {
+            let mut cents: Vec<_> = bars[..3]
+                .iter()
+                .zip(prices)
+                .map(|(bar, price)| Bar::new(bar.time, price, price, price, price, bar.volume))
+                .collect();
+            for (hour, low, high) in [(24, low, high), (48, 51.0, 51.0)] {
+                let time = bars[0].time + TimeDelta::hours(hour);
+                cents.push(Bar::new(time, low, high, low, high, 1.0));
+            }
+            cent.calculate(&cents);
+            let poc = cent.profile_levels(0..5).into_iter().next().unwrap();
+            assert_eq!(
+                (poc.kind, poc.bars),
+                (P, 3..end),
+                "{prices:?} {low}..{high}"
+            );
+        }
+        let saved = crate::studies::StudyTemplate::from_study(&study);
+        let restored = saved.create().unwrap();
+        for id in ["previous_levels", "untested_poc"] {
+            assert_eq!(
+                restored
+                    .inputs()
+                    .into_iter()
+                    .find(|i| i.id == id)
+                    .unwrap()
+                    .value,
+                InputValue::Toggle(true)
+            );
+        }
+    }
+
     /// Finished session and periodic levels survive untouched sessions, end at independent
     /// row revisits and stay consistent through corrections, appends, recomputes and eviction.
     #[test]
@@ -2656,6 +2890,11 @@ mod tests {
             Box::new(VolProfileSession::new(24)) as Box<dyn Indicator>,
             Box::new(periodic),
         ] {
+            if study.name() == "Vol Profile Session" {
+                study
+                    .set_input("legacy_value_area", InputValue::Toggle(true))
+                    .unwrap();
+            }
             study.calculate(&bars);
             assert!(study.profile_levels(0..7).is_empty());
             study
@@ -3204,12 +3443,18 @@ mod tests {
                     footprint.push(trade).unwrap();
                 }
                 let span = footprint.profile(bars[range.start].time, bars[range.end - 1].time);
-                let independent = VolumeProfile::from_executions(
+                let mut independent = VolumeProfile::from_executions(
                     &span,
                     footprint.price_step(),
                     footprint.tick_size(),
                     source == complete,
                 );
+                if matches!(
+                    study.name(),
+                    "Vol Profile Session" | "Vol Profile Session HD"
+                ) {
+                    independent.as_mut().unwrap().bounded_value_area = true;
+                }
                 assert_eq!(Some(profile), independent.as_ref(), "{label}");
             }
         }
@@ -4360,6 +4605,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn session_value_area_stops_before_exceeding_its_volume_target() {
+        for (volumes, expected, saved_expected) in [
+            (
+                vec![5.0, 5.0, 6.0, 10.0, 4.0, 4.0],
+                [103.5, 104.0, 101.0],
+                [103.5, 105.0, 101.0],
+            ),
+            (
+                vec![1.0, 4.0, 10.0, 4.0, 1.0],
+                [102.5, 104.0, 102.0],
+                [102.5, 104.0, 101.0],
+            ),
+            (
+                vec![6.0, 10.0, 6.0],
+                [101.5, 102.0, 101.0],
+                [101.5, 103.0, 100.0],
+            ),
+            (
+                vec![3.0, 0.0, 10.0, 0.0, 3.0],
+                [102.5, 104.0, 102.0],
+                [102.5, 105.0, 100.0],
+            ),
+        ] {
+            // Leave untraded rows above each fixture for the default 24-row adaptive layout.
+            let mut volumes = volumes;
+            volumes.resize(24, 0.0);
+            let bars: Vec<_> = volumes
+                .iter()
+                .enumerate()
+                .map(|(i, &volume)| {
+                    let low = 100.0 + i as f64;
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::minutes(i as i64),
+                        low,
+                        low + 1.0,
+                        low,
+                        low + 1.0,
+                        volume,
+                    )
+                })
+                .collect();
+            for mut study in [
+                Box::new(VolProfileSession::new(volumes.len())) as Box<dyn Indicator>,
+                Box::new(VolProfileSessionHd::new(volumes.len())),
+            ] {
+                let saved = crate::studies::StudyTemplate::from_study(study.as_ref());
+                let mut roundtrip = saved.create().unwrap();
+                roundtrip.calculate(&bars);
+                let mut older = saved;
+                older.inputs.retain(|(id, _)| id != "legacy_value_area");
+                let mut older = older.create().unwrap();
+                older.calculate(&bars);
+                study.calculate(&bars);
+                let plot = study.volume_profiles(0..bars.len()).remove(0);
+                let profile = &plot.profile;
+                let (poc, (low, high)) = profile.poc_and_value_area(0.7).unwrap();
+                assert_eq!(
+                    [poc as f64 + 0.5, high as f64 + 1.0, low as f64]
+                        .map(|row| profile.low() + row * profile.row_height()),
+                    expected,
+                );
+                let mut closed = bars.clone();
+                closed.push(Bar::new(
+                    DateTime::UNIX_EPOCH + TimeDelta::days(1),
+                    200.0,
+                    200.0,
+                    200.0,
+                    200.0,
+                    1.0,
+                ));
+                for id in ["extend_vah", "extend_val"] {
+                    study.set_input(id, InputValue::Toggle(true)).unwrap();
+                }
+                study.calculate(&closed);
+                let levels: Vec<_> = study
+                    .profile_levels(24..25)
+                    .into_iter()
+                    .map(|level| level.price)
+                    .collect();
+                assert_eq!(levels, [expected[1], expected[2]]);
+                for (line, value) in saved_expected.into_iter().enumerate() {
+                    assert_eq!(older.values().value(line, bars.len() - 1), Some(value));
+                }
+                for (line, value) in expected.into_iter().enumerate() {
+                    assert_eq!(roundtrip.values().value(line, bars.len() - 1), Some(value));
+                    assert_eq!(
+                        study.values().value(line, bars.len() - 1),
+                        Some(value),
+                        "{} {volumes:?} line {line}",
+                        study.name()
+                    );
+                }
+            }
+        }
+    }
+
     /// Prefix volumes set the developing levels, restarting at the session, view or anchor.
     #[test]
     fn developing_levels_restart_with_each_profile() {
@@ -4478,7 +4820,16 @@ mod tests {
         type Case = (Box<dyn Indicator>, Range<usize>, [Option<[f64; 3]>; 4]);
         let cases: Vec<Case> = vec![
             (Box::new(periodic), 0..4, session),
-            (Box::new(VolProfileSession::default()), 0..4, session),
+            (
+                Box::new(VolProfileSession::default()),
+                0..4,
+                [
+                    Some([10.5, 11.0, 10.0]),
+                    Some([12.5, 13.0, 12.0]),
+                    Some([12.5, 13.0, 12.0]),
+                    Some([20.5, 21.0, 20.0]),
+                ],
+            ),
             (Box::new(auto), 0..4, [None, None, None, session[3]]),
             (
                 Box::new(VolProfileVisible::default()),
@@ -4977,7 +5328,7 @@ mod rendering_tests {
             (vec![("show_poc", false)], false, 390.0, 10.5, false),
             (vec![], false, 20.0, 12.5, true),
             (vec![("show_rows", false)], false, 20.0, 12.5, false),
-            (vec![], true, 390.0, 15.5, true),
+            (vec![], true, 390.0, 15.5, false),
             (vec![], true, 10.0, 15.5, false),
         ] {
             let mut study = VolProfileSession::new(10);
@@ -5018,6 +5369,9 @@ mod rendering_tests {
             (&dark, None, 120.0),
         ] {
             let mut study = VolProfileSession::new(24);
+            study
+                .set_input("legacy_value_area", InputValue::Toggle(true))
+                .unwrap();
             study
                 .set_input("row_size", InputValue::Number(2.0))
                 .unwrap();
@@ -5238,8 +5592,7 @@ mod rendering_tests {
         let light = crate::theme::Theme::light();
         let dark = crate::theme::Theme::dark();
         // Study, theme, saved colours, the rows outside and inside the value area, the line
-        // colour, the width input and where the widest row ends: each profile spans the plot,
-        // 0 to 400.
+        // colour, width input and widest row end. Bar profiles span -1..599; the plot is 0..400.
         let session = || Box::new(VolProfileSession::new(10)) as Box<dyn Indicator>;
         let cases = [
             (
@@ -5249,9 +5602,9 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
             ),
-            (session(), &dark, None, defaults, dark.ui.text, None, 120.0),
+            (session(), &dark, None, defaults, dark.ui.text, None, 179.0),
             (
                 session(),
                 &light,
@@ -5259,7 +5612,7 @@ mod rendering_tests {
                 stored,
                 saved[0],
                 None,
-                120.0,
+                179.0,
             ),
             (
                 session(),
@@ -5268,7 +5621,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 Some(90.0),
-                360.0,
+                539.0,
             ),
             (
                 Box::new(VolProfileAutoAnchored::new(10)) as Box<dyn Indicator>,
@@ -5277,7 +5630,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
             ),
             (
                 Box::new(VolProfileAnchored::new(10)) as Box<dyn Indicator>,
@@ -5286,7 +5639,7 @@ mod rendering_tests {
                 defaults,
                 dark.ui.text,
                 Some(50.0),
-                200.0,
+                299.0,
             ),
             (
                 Box::new(VolProfileFixed::new(10)) as Box<dyn Indicator>,
@@ -5295,7 +5648,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
             ),
         ]
         .into_iter()
@@ -5322,7 +5675,7 @@ mod rendering_tests {
                 stored,
                 saved[0],
                 None,
-                120.0,
+                179.0,
                 [
                     "poc_color",
                     "up_color",
@@ -5345,7 +5698,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
                 vec![("show_rows", InputValue::Toggle(false))],
                 false,
                 1,
@@ -5358,7 +5711,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
                 vec![("show_poc", InputValue::Toggle(false))],
                 true,
                 0,
@@ -5371,7 +5724,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
                 vec![
                     ("show_vah", InputValue::Toggle(true)),
                     ("vah_color", InputValue::Color(Color32::BLUE)),
@@ -5382,7 +5735,7 @@ mod rendering_tests {
             ),
         ])
         .map(|(a, b, c, d, e, f, g, h, i, j, k)| {
-            (a, b, c, d, e, f, g, h, i, j, k, 0.0, None::<Vec<String>>)
+            (a, b, c, d, e, f, g, h, i, j, k, -1.0, None::<Vec<String>>)
         })
         .chain([
             (
@@ -5437,12 +5790,12 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                400.0,
+                599.0,
                 vec![("placement", InputValue::Choice(1))],
                 true,
                 1,
                 false,
-                280.0,
+                419.0,
                 None,
             ),
             (
@@ -5452,7 +5805,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
                 vec![
                     ("show_values", InputValue::Toggle(true)),
                     ("display", InputValue::Choice(0)),
@@ -5460,7 +5813,7 @@ mod rendering_tests {
                 true,
                 1,
                 false,
-                0.0,
+                -1.0,
                 Some([vec!["60.00".to_owned(); 2], vec!["22.50".to_owned(); 8]].concat()),
             ),
             (
@@ -5470,12 +5823,12 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                120.0,
+                179.0,
                 vec![("show_values", InputValue::Toggle(true))],
                 true,
                 1,
                 false,
-                0.0,
+                -1.0,
                 Some(
                     [
                         vec!["50.00 / 10.00".to_owned(); 2],
@@ -5491,7 +5844,7 @@ mod rendering_tests {
                 defaults,
                 light.ui.text,
                 None,
-                80.0,
+                119.0,
                 vec![
                     ("show_values", InputValue::Toggle(true)),
                     ("display", InputValue::Choice(2)),
@@ -5499,7 +5852,7 @@ mod rendering_tests {
                 true,
                 1,
                 false,
-                0.0,
+                -1.0,
                 Some([vec!["+40.00".to_owned(); 2], vec!["+2.50".to_owned(); 8]].concat()),
             ),
         ]);

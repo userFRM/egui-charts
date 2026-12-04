@@ -23,9 +23,8 @@ pub(crate) fn profile_span(plot: &StudyProfile, coords: &super::ChartMapping) ->
             coords.rect.left()..coords.rect.left() + width
         }
     } else {
-        (coords.idx_to_x(plot.bars.start) - coords.bar_spacing * 0.5).max(coords.rect.left())
-            ..(coords.idx_to_x(plot.bars.end - 1) + coords.bar_spacing * 0.5)
-                .min(coords.rect.right())
+        coords.idx_to_x(plot.bars.start) - coords.bar_spacing * 0.5
+            ..coords.idx_to_x(plot.bars.end - 1) + coords.bar_spacing * 0.5
     }
 }
 
@@ -131,4 +130,68 @@ pub(crate) fn hit_profile(
                 .clamp(plot.bars.start, plot.bars.end - 1)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{VolumeProfile, VolumeProfileConfig};
+    use crate::model::Bar;
+    use crate::scales::{PriceMap, PriceRange, PriceTransform};
+
+    #[test]
+    fn profile_geometry_keeps_its_bar_anchors_outside_the_view() {
+        let config = VolumeProfileConfig::new(2, 0.7).unwrap();
+        let profile = VolumeProfile::from_bars(
+            &[Bar::new(
+                chrono::DateTime::UNIX_EPOCH,
+                10.0,
+                12.0,
+                10.0,
+                12.0,
+                10.0,
+            )],
+            config,
+        )
+        .unwrap();
+        let rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 200.0));
+        let price = PriceMap::new(
+            PriceTransform::default(),
+            PriceRange::new(9.0, 13.0),
+            0.0,
+            200.0,
+            false,
+        );
+        let coords = super::super::ChartMapping {
+            base_idx: 9,
+            ..super::super::ChartMapping::new(rect, 40.0, 0, 0, 0.0, price)
+        };
+        // Session bars, placement, optional viewport strip and expected uncut span.
+        for (bars, right_aligned, strip, expected) in [
+            (0..10, false, None, -1.0..399.0),
+            (0..10, true, None, -1.0..399.0),
+            (0..12, false, None, -1.0..479.0),
+            (0..12, true, None, -1.0..479.0),
+            (0..1, false, None, -1.0..39.0),
+            (0..10, false, Some(0.3), 0.0..120.0),
+            (0..10, true, Some(0.3), 280.0..400.0),
+        ] {
+            let plot = StudyProfile {
+                bars,
+                profile: std::sync::Arc::new(profile.clone()),
+                config,
+                color: [0, 0, 0, 255],
+                strip,
+                width: 0.3,
+                right_aligned,
+                volume_decimals: None,
+            };
+            let span = profile_span(&plot, &coords);
+            assert!(
+                (span.start - expected.start).abs() < 1e-3
+                    && (span.end - expected.end).abs() < 1e-3,
+                "{span:?} != {expected:?}",
+            );
+        }
+    }
 }

@@ -1,10 +1,13 @@
 //! A deterministic feed, in-memory storage and frame helpers for the terminal's tests.
 
 use super::{Action, Terminal};
-use chrono::{NaiveTime, TimeDelta, TimeZone, Utc, Weekday};
+use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc, Weekday};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
-use egui_charts::data::{Datafeed, HistoryPage, HistoryRequest, Reply};
-use egui_charts::model::{Bar, Instrument, Session, SessionWindow, TimezoneId};
+use egui_charts::data::{
+    Datafeed, FeedCapabilities, FeedError, HistoryPage, HistoryRequest, OptionChainQuery,
+    OptionChainSink, OptionKind, OptionQuote, Reply,
+};
+use egui_charts::model::{Bar, FeedService, Instrument, Session, SessionWindow, TimezoneId};
 use egui_charts::services::{Revision, SaveOutcome, Storage, StoreKind, Versioned};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,6 +23,13 @@ pub(super) struct TestFeed;
 
 impl TestFeed {
     const BARS: i32 = 500;
+    const OPTION_SYMBOL: &str = "AAPL";
+    const OPTION_STRIKES: [f64; 5] = [170.0, 175.0, 180.0, 185.0, 190.0];
+
+    pub(super) fn option_dates() -> Vec<NaiveDate> {
+        let today = Utc::now().date_naive();
+        vec![today + TimeDelta::days(30), today + TimeDelta::days(60)]
+    }
 
     fn instrument(symbol: &str) -> Instrument {
         let weekdays = [
@@ -42,7 +52,8 @@ impl TestFeed {
                     weekdays,
                     time(9, 30),
                     time(16, 0),
-                )])),
+                )]))
+                .with_services([FeedService::OptionChain]),
             "EURUSD" => instrument
                 .with_exchange("FX")
                 .with_price_decimals(5)
@@ -50,12 +61,14 @@ impl TestFeed {
                     weekdays,
                     time(0, 0),
                     time(0, 0),
-                )])),
+                )]))
+                .with_services([]),
             "BTCUSD" => instrument
                 .with_exchange("Crypto")
                 .with_price_decimals(2)
-                .with_session(Session::new(Vec::new())),
-            _ => instrument,
+                .with_session(Session::new(Vec::new()))
+                .with_services([]),
+            _ => instrument.with_services([]),
         }
     }
 
@@ -69,8 +82,61 @@ impl TestFeed {
 }
 
 impl Datafeed for TestFeed {
+    fn capabilities(&self, reply: Reply<FeedCapabilities>) {
+        reply.send(Ok(
+            FeedCapabilities::new().with_services([FeedService::OptionChain])
+        ));
+    }
+
     fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
         reply.send(Ok(Self::instrument(symbol)));
+    }
+
+    fn option_expiries(&self, underlying: &str, reply: Reply<Vec<NaiveDate>>) {
+        if underlying == Self::OPTION_SYMBOL {
+            reply.send(Ok(Self::option_dates()));
+        } else {
+            reply.send(Err(FeedError::NotSupported));
+        }
+    }
+
+    fn option_chain(&self, query: OptionChainQuery, sink: OptionChainSink) {
+        if query.symbol != Self::OPTION_SYMBOL {
+            sink.report_error(FeedError::NotSupported);
+            return;
+        }
+        let time = query.as_of.unwrap_or_else(Utc::now);
+        let mut rows = Vec::new();
+        for expiry in Self::option_dates() {
+            if !query.expiries.contains(&expiry) {
+                continue;
+            }
+            for strike in Self::OPTION_STRIKES {
+                for kind in [OptionKind::Call, OptionKind::Put] {
+                    let side = match kind {
+                        OptionKind::Call => "C",
+                        _ => "P",
+                    };
+                    let mut row = OptionQuote::new(
+                        format!("{}-{expiry}-{strike}-{side}", query.symbol),
+                        expiry,
+                        strike,
+                        kind,
+                        time,
+                    );
+                    row.multiplier = Some(100.0);
+                    row.bid = Some(2.0);
+                    row.ask = Some(2.2);
+                    row.last = Some(2.1);
+                    row.volume = Some(1_000.0);
+                    row.open_interest = Some(5_000.0);
+                    row.implied_volatility = Some(0.25);
+                    row.underlying_price = Some(Self::base_price(Self::OPTION_SYMBOL));
+                    rows.push(row);
+                }
+            }
+        }
+        let _ = sink.push(rows);
     }
 
     fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
@@ -94,6 +160,24 @@ impl Datafeed for TestFeed {
             .collect();
         let start = bars.len().saturating_sub(request.count);
         reply.send(Ok(HistoryPage::new(bars[start..].to_vec(), start == 0)));
+    }
+}
+
+/// A history-only feed that resolves `AAPL` without the option-chain service, so a test can
+/// rebind a chart to [`TestFeed`] and observe the chooser follow the active feed.
+pub(super) struct PlainFeed;
+
+impl Datafeed for PlainFeed {
+    fn capabilities(&self, reply: Reply<FeedCapabilities>) {
+        reply.send(Ok(FeedCapabilities::new()));
+    }
+
+    fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
+        reply.send(Ok(TestFeed::instrument(symbol).with_services([])));
+    }
+
+    fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+        TestFeed.history(request, reply);
     }
 }
 
