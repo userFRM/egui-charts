@@ -64,7 +64,9 @@ const MAX_TAKE_PROFIT_LEVELS: usize = 4;
 /// leverage as margin, and a working order the same for its quantity at its price. Each fill pays
 /// its commission: the rate times its value, plus the amount per order and the amount per unit of
 /// its quantity, booked as one balance change. The amount per unit can be limited to asset
-/// classes. Placement and modification reserve buying power
+/// classes. A contract with an [expiry](Self::set_expiration) closes when the account's clock
+/// reaches it, and a [continuous symbol](Self::set_continuous) trades its current contract.
+/// Placement and modification reserve buying power
 /// across all symbols, including working orders and their commissions. Market orders that reduce
 /// exposure remain possible when funds are insufficient. Position exits only reduce the remaining
 /// position, and their quantity cannot be changed: the account sizes them when they are placed and
@@ -88,7 +90,7 @@ pub struct PaperAccount {
 }
 
 /// What a [`PaperAccount`] keeps between sessions, from [`PaperAccount::save`]: its settings,
-/// symbol rules, symbol types, balance, working orders with their exits, positions and history, without the
+/// symbol rules, symbol types, expiries and continuous contracts, balance, working orders with their exits, positions and history, without the
 /// prices, quotes and replay clock, which the host feeds again, or the equity marked during
 /// replay. Write it in any serde format and read it back for [`PaperAccount::restore`].
 ///
@@ -127,6 +129,12 @@ pub struct SavedPaperAccount {
     /// Sorted by symbol.
     #[serde(default)]
     symbol_types: Vec<(String, SymbolType)>,
+    /// Sorted by symbol.
+    #[serde(default)]
+    expirations: Vec<(String, DateTime<Utc>)>,
+    /// Sorted by symbol.
+    #[serde(default)]
+    continuous: Vec<(String, String)>,
 }
 
 /// The account a replay trading session starts with, as the replay start menu offers it: its
@@ -309,6 +317,9 @@ struct State {
     equity: Vec<(DateTime<Utc>, f64)>,
     settings: PaperAccountSettings,
     symbol_types: HashMap<String, SymbolType>,
+    expirations: HashMap<String, DateTime<Utc>>,
+    /// The contract each continuous symbol trades.
+    continuous: HashMap<String, String>,
 }
 
 /// Negative and non-finite costs count as zero.
@@ -464,6 +475,38 @@ impl PaperAccount {
         state.push(state.account(self));
     }
 
+    /// Gives the contract `symbol` its expiry, or none with `None`. Once the account's clock (the
+    /// replay time, else UTC now) reaches it, the account cancels the contract's working orders
+    /// and closes its position at the contract's last price, booked and journalled like any
+    /// close, and refuses new orders on it. The clock is read when prices, replay times, orders
+    /// and expiries arrive. Positions report it as [`Position::expiration`]. An expiry already
+    /// reached applies at once.
+    pub fn set_expiration(&self, symbol: &str, expiration: Option<DateTime<Utc>>) {
+        let mut state = self.lock();
+        match expiration {
+            Some(expiration) => state.expirations.insert(symbol.to_owned(), expiration),
+            None => state.expirations.remove(symbol),
+        };
+        state.revalue(symbol);
+        state.expire(self);
+    }
+
+    /// Routes `symbol`, such as a continuous future, to `contract`: orders placed or modified on
+    /// `symbol` and its [`rules`](Broker::rules) go to `contract`, so positions, history and
+    /// expiry are the contract's. Change it at each roll: positions and orders on the earlier
+    /// contract stay there. `None` or an empty `contract` removes the route. Routes are not
+    /// chained. Prices and quotes are not routed: feed the contract's own, since a continuous
+    /// series may be adjusted.
+    pub fn set_continuous(&self, symbol: &str, contract: Option<&str>) {
+        let mut state = self.lock();
+        match contract.filter(|contract| !contract.is_empty()) {
+            Some(contract) => state
+                .continuous
+                .insert(symbol.to_owned(), contract.to_owned()),
+            None => state.continuous.remove(symbol),
+        };
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -478,6 +521,8 @@ impl PaperAccount {
             return;
         }
         let mut state = self.lock();
+        // A contract that expired before this price closes at the price before it.
+        state.expire(self);
         if state.last.insert(symbol.to_owned(), price) != Some(price) {
             state.reach(self, symbol, price);
             if state.revalue(symbol) {
@@ -562,6 +607,7 @@ impl PaperAccount {
             return false;
         }
         state.replay_time = time;
+        state.expire(self);
         true
     }
 
@@ -684,6 +730,18 @@ impl PaperAccount {
             .map(|(symbol, symbol_type)| (symbol.clone(), *symbol_type))
             .collect();
         symbol_types.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expirations: Vec<_> = state
+            .expirations
+            .iter()
+            .map(|(symbol, expiration)| (symbol.clone(), *expiration))
+            .collect();
+        expirations.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut continuous: Vec<_> = state
+            .continuous
+            .iter()
+            .map(|(symbol, contract)| (symbol.clone(), contract.clone()))
+            .collect();
+        continuous.sort_by(|a, b| a.0.cmp(&b.0));
         let settings = &state.settings;
         SavedPaperAccount {
             currency: self.currency.clone(),
@@ -709,10 +767,13 @@ impl PaperAccount {
             leverage_by_class: settings.leverage_by_class.clone(),
             commission_per_unit_classes: settings.commission_per_unit_classes.clone(),
             symbol_types,
+            expirations,
+            continuous,
         }
     }
 
-    /// The account `saved` describes, with its settings, symbol rules and types, balance, working orders and
+    /// The account `saved` describes, with its settings, symbol rules and types, expiries,
+    /// continuous contracts, balance, working orders and
     /// their exits, positions and history, and order ids that continue from it. Feed the prices of
     /// its symbols with [`set_price`](Self::set_price): until then its orders cannot be placed or
     /// changed, and the first price fills the working orders it reaches. Settings out of range
@@ -762,6 +823,8 @@ impl PaperAccount {
             }
             .normalized();
             state.symbol_types = saved.symbol_types.into_iter().collect();
+            state.expirations = saved.expirations.into_iter().collect();
+            state.continuous = saved.continuous.into_iter().collect();
             state.balance = saved.balance;
             state.next_id = saved.next_id;
             state.working = saved.working;
@@ -812,7 +875,7 @@ impl PaperAccount {
     }
 
     /// Returns the account to its starting balance without orders, positions or history. It keeps
-    /// its settings, symbol rules and symbol types, the host's prices, quotes and replay clock, and the count its
+    /// its settings, symbol rules, symbol types, expiries and continuous contracts, the host's prices, quotes and replay clock, and the count its
     /// order ids continue from. It ends the event stream of the last [`connect`](Broker::connect),
     /// so the terminal connects again at its next poll and shows the fresh account; a host that
     /// reads the stream itself calls `connect` again once [`Events::is_active`] is false.
@@ -829,6 +892,8 @@ impl PaperAccount {
             quotes,
             settings,
             symbol_types,
+            expirations,
+            continuous,
             ..
         } = std::mem::take(&mut *state);
         *state = State {
@@ -840,6 +905,8 @@ impl PaperAccount {
             quotes,
             settings,
             symbol_types,
+            expirations,
+            continuous,
             ..State::default()
         };
     }
@@ -883,6 +950,64 @@ impl State {
             } else {
                 0.0
             }
+    }
+
+    /// The contract `symbol` trades: the one it is routed to, else itself.
+    fn route<'a>(&'a self, symbol: &'a str) -> &'a str {
+        self.continuous.get(symbol).map_or(symbol, String::as_str)
+    }
+
+    /// Whether the clock reached the expiry of `symbol`.
+    fn expired(&self, symbol: &str) -> bool {
+        (self.expirations.get(symbol)).is_some_and(|&expiration| self.now() >= expiration)
+    }
+
+    /// Ends the contracts whose expiry the clock reached: cancels their working orders and closes
+    /// their positions at their last price.
+    fn expire(&mut self, terms: &PaperAccount) {
+        if self.expirations.is_empty() {
+            return;
+        }
+        let mut symbols: Vec<_> = (self.expirations.keys())
+            .filter(|symbol| {
+                self.expired(symbol)
+                    && (self.positions.contains_key(*symbol)
+                        || (self.working.iter()).any(|order| order.request.symbol == **symbol))
+            })
+            .cloned()
+            .collect();
+        if symbols.is_empty() {
+            return;
+        }
+        symbols.sort();
+        for symbol in symbols {
+            self.log(format!("{symbol} expired"));
+            let orders: Vec<_> = (self.working.iter())
+                .filter(|order| order.request.symbol == symbol)
+                .map(|order| order.id.clone())
+                .collect();
+            for id in orders {
+                self.cancel_working(&id);
+            }
+            let Some(position) = self.positions.get(&symbol) else {
+                continue;
+            };
+            let price = (self.last.get(&symbol).copied())
+                .or(position.last_price)
+                .unwrap_or(position.average_price);
+            let side = if position.quantity > 0.0 {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            };
+            let mut request =
+                OrderRequest::new(&symbol, side, position.quantity.abs(), OrderType::Market);
+            request.time_in_force = TimeInForce::GoodTillCancelled;
+            let mut order = Order::new(self.id(), request, OrderStatus::Working);
+            order.placed = Some(self.now());
+            self.fill(terms, order, price);
+        }
+        self.push(self.account(terms));
     }
 
     /// The times in force `symbol` accepts.
@@ -968,6 +1093,7 @@ impl State {
         position.market_value = Some(size * last * pv);
         position.leverage = Some(lev);
         position.margin = Some(size * last.abs() * pv / lev);
+        position.expiration = self.expirations.get(&position.symbol).copied();
     }
 
     fn account(&self, terms: &PaperAccount) -> AccountEvent {
@@ -1629,8 +1755,16 @@ impl Broker for PaperAccount {
         }
     }
 
-    fn place(&self, order: OrderRequest, reply: Reply<OrderId>) {
+    fn place(&self, mut order: OrderRequest, reply: Reply<OrderId>) {
         let mut state = self.lock();
+        state.expire(self);
+        order.symbol = state.route(&order.symbol).to_owned();
+        if state.expired(&order.symbol) {
+            return reply.send(Err(FeedError::Other(format!(
+                "{} has expired",
+                order.symbol
+            ))));
+        }
         let Some(&last) = state.last.get(&order.symbol) else {
             return reply.send(Err(FeedError::SymbolNotFound(order.symbol)));
         };
@@ -1716,8 +1850,11 @@ impl Broker for PaperAccount {
         }
     }
 
-    fn modify(&self, id: OrderId, order: OrderRequest, reply: Reply<()>) {
+    fn modify(&self, id: OrderId, mut order: OrderRequest, reply: Reply<()>) {
         let mut state = self.lock();
+        // An expired contract's orders are already cancelled.
+        state.expire(self);
+        order.symbol = state.route(&order.symbol).to_owned();
         let Some(working) = state.working.iter().find(|working| working.id == id) else {
             return reply.send(Err(FeedError::Other(format!(
                 "order {id} is no longer working"
@@ -1792,6 +1929,7 @@ impl Broker for PaperAccount {
 
     fn rules(&self, symbol: &str, reply: Reply<TradingRules>) {
         let state = self.lock();
+        let symbol = state.route(symbol);
         let mut rules = state.rules.get(symbol).cloned().unwrap_or_else(|| {
             let mut rules = TradingRules::new(symbol);
             rules.time_in_force = TIMES_IN_FORCE.to_vec();
@@ -2172,6 +2310,153 @@ mod tests {
         paper.set_settings(settings);
         paper.reset();
         assert_eq!(rules_of(&paper, "FUT").leverage, Some(20.0));
+    }
+
+    /// Orders and rule requests on a continuous symbol go to the contract it names; a roll leaves
+    /// earlier positions on their contract.
+    #[test]
+    fn orders_on_a_continuous_symbol_go_to_its_current_contract() {
+        let paper = PaperAccount::new("USD", 100_000.0);
+        for contract in ["FUTZ", "FUTH"] {
+            let mut rules = TradingRules::new(contract);
+            rules.point_value = 50.0;
+            assert!(paper.set_rules(rules));
+        }
+        paper.set_continuous("FUT1!", Some("FUTZ"));
+        paper.set_price("FUTZ", 100.0);
+        let rules = rules_of(&paper, "FUT1!");
+        assert_eq!((rules.symbol.as_str(), rules.point_value), ("FUTZ", 50.0));
+        let market = OrderRequest::new("FUT1!", OrderSide::Buy, 1.0, OrderType::Market);
+        place(&paper, market.clone()).unwrap();
+        let mut limit = OrderRequest::new("FUT1!", OrderSide::Buy, 1.0, OrderType::Limit(90.0));
+        limit.time_in_force = TimeInForce::GoodTillCancelled;
+        let id = place(&paper, limit.clone()).unwrap();
+        let state = paper.lock();
+        assert_eq!(state.positions.keys().collect::<Vec<_>>(), ["FUTZ"]);
+        assert_eq!(state.positions["FUTZ"].quantity, 1.0);
+        assert_eq!(state.working[0].request.symbol, "FUTZ");
+        drop(state);
+        limit.order_type = OrderType::Limit(91.0);
+        let inbox = Arc::new(Inbox::default());
+        paper.modify(id, limit, inbox.reply(0));
+        assert_eq!(
+            *inbox
+                .drain()
+                .answers
+                .pop()
+                .unwrap()
+                .1
+                .downcast::<Result<(), FeedError>>()
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            paper.lock().working[0].request.order_type,
+            OrderType::Limit(91.0)
+        );
+
+        paper.set_continuous("FUT1!", Some("FUTH"));
+        paper.set_price("FUTH", 101.0);
+        place(&paper, market.clone()).unwrap();
+        let state = paper.lock();
+        let held = |symbol: &str| {
+            let position = &state.positions[symbol];
+            (position.quantity, position.average_price)
+        };
+        assert_eq!((held("FUTZ"), held("FUTH")), ((1.0, 100.0), (1.0, 101.0)));
+        drop(state);
+        paper.set_continuous("FUT1!", None);
+        assert_eq!(
+            place(&paper, market),
+            Err(FeedError::SymbolNotFound("FUT1!".into()))
+        );
+    }
+
+    /// Reaching a contract's expiry cancels its working orders and closes its position at the
+    /// last price before it, booked and journalled like any close; later orders are refused.
+    #[test]
+    fn an_expired_contract_cancels_its_orders_and_closes_at_its_last_price() {
+        let t = |minutes: i64| DateTime::from_timestamp(1_704_067_200 + minutes * 60, 0).unwrap();
+        let paper = PaperAccount::new("USD", 100_000.0).commission_per_order(1.0);
+        let mut rules = TradingRules::new("FUT");
+        rules.point_value = 50.0;
+        assert!(paper.set_rules(rules));
+        paper.set_replay_time(Some(t(0)));
+        paper.set_price("FUT", 100.0);
+        paper.set_expiration("FUT", Some(t(60)));
+        let market =
+            |symbol, side, quantity| OrderRequest::new(symbol, side, quantity, OrderType::Market);
+        let mut entry = market("FUT", OrderSide::Buy, 2.0);
+        entry.take_profit = Some(110.0);
+        entry.stop_loss = Some(95.0);
+        place(&paper, entry).unwrap();
+        place(
+            &paper,
+            OrderRequest::new("FUT", OrderSide::Buy, 1.0, OrderType::Limit(90.0)),
+        )
+        .unwrap();
+        assert_eq!(paper.lock().positions["FUT"].expiration, Some(t(60)));
+        paper.set_replay_time(Some(t(59)));
+        paper.set_price("FUT", 104.0);
+        assert_eq!(paper.lock().positions["FUT"].quantity, 2.0);
+
+        assert!(paper.set_replay_time(Some(t(60))));
+        let state = paper.lock();
+        assert!(state.positions.is_empty() && state.working.is_empty());
+        let journal: Vec<_> = (state.journal.iter())
+            .map(|entry| (entry.time, entry.text.as_str()))
+            .collect();
+        assert_eq!(
+            journal[journal.len() - 6..],
+            [
+                (t(60), "FUT expired"),
+                (t(60), "Order 2 cancelled: sell 2 FUT limit 110"),
+                (t(60), "Order 3 cancelled: sell 2 FUT stop 95"),
+                (t(60), "Order 4 cancelled: buy 1 FUT limit 90"),
+                (t(60), "Order 5 filled: sell 2 FUT at market at 104"),
+                (t(60), "Position FUT closed"),
+            ]
+        );
+        let closed = state.closed_positions.last().unwrap();
+        assert_eq!(
+            (closed.side, closed.quantity, closed.average_price),
+            (OrderSide::Buy, 2.0, 100.0)
+        );
+        assert_eq!(
+            (closed.exit_price, closed.realized_pnl, closed.commission),
+            (104.0, 400.0, Some(2.0))
+        );
+        assert_eq!((closed.opened, closed.closed), (Some(t(0)), t(60)));
+        let amounts: Vec<_> = (state.balance_history.iter())
+            .map(|change| change.amount)
+            .collect();
+        assert_eq!(amounts, [-1.0, 400.0, -1.0]);
+        assert_eq!(state.balance, 100_398.0);
+        drop(state);
+        paper.set_price("FUT", 200.0);
+        assert_eq!(
+            place(&paper, market("FUT", OrderSide::Buy, 1.0)),
+            Err(FeedError::Other("FUT has expired".into()))
+        );
+        assert!(paper.lock().positions.is_empty());
+
+        // An expiry already reached applies at once.
+        paper.set_price("SYM", 10.0);
+        place(&paper, market("SYM", OrderSide::Buy, 1.0)).unwrap();
+        paper.set_expiration("SYM", Some(t(0)));
+        let state = paper.lock();
+        assert!(state.positions.is_empty());
+        let closed = state.closed_positions.last().unwrap();
+        assert_eq!(
+            (
+                closed.symbol.as_str(),
+                closed.exit_price,
+                closed.realized_pnl,
+                closed.commission
+            ),
+            ("SYM", 10.0, 0.0, Some(2.0))
+        );
+        assert_eq!(state.balance, 100_396.0);
     }
 
     #[test]
@@ -2624,6 +2909,8 @@ mod tests {
         settings.commission_per_unit_classes = Some(vec![SymbolType::Futures]);
         paper.set_settings(settings);
         paper.set_symbol_type("ES", Some(SymbolType::Futures));
+        paper.set_expiration("ES", DateTime::from_timestamp(4_102_444_800, 0));
+        paper.set_continuous("ES1!", Some("ES"));
         paper.set_replay_time(Some(time));
         let mut rules = TradingRules::new("ES");
         (
