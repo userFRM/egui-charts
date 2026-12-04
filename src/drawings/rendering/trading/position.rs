@@ -90,7 +90,16 @@ impl Drawing {
         } else {
             (0, &[][..])
         };
-        let exit = position_exit(after_entry, entry_price, target_price, stop_price, is_long);
+        let mut exit = position_exit(after_entry, entry_price, target_price, stop_price, is_long);
+        // Until a bar follows the entry, the entry bar's latest close marks the open position.
+        if let Some((price, false, None)) = &mut exit
+            && entry_bar >= 0.0
+            && let Some(bar) = view.bars.get(entry_bar as usize)
+            && !bar.is_whitespace()
+            && bar.close.is_finite()
+        {
+            *price = bar.close;
+        }
         let right = Self::position_right(entry, target);
 
         for (level_y, color) in [(target.y, target_zone), (stop_y, stop_zone)] {
@@ -191,7 +200,8 @@ impl Drawing {
         let currency = self.position_readout.account_currency.as_deref();
         let (summary, summary_fill, summary_text) = match exit {
             Some((exit_price, closed, _)) => {
-                let change = side * (exit_price - entry_price);
+                // Adding zero turns a short's -0.0 into 0.0, so an unchanged price prints unsigned.
+                let change = side * (exit_price - entry_price) + 0.0;
                 let change_text = view.price_formatter.map_or_else(
                     || group_thousands(format!("{change:.2}"), view.thousands_sep),
                     |formatter| formatter.format(change),
@@ -1222,6 +1232,72 @@ mod tests {
         ];
         for (after, entry, target, stop, is_long, want) in cases {
             assert_eq!(position_exit(after, entry, target, stop, is_long), want);
+        }
+    }
+
+    /// A position placed on the forming bar is marked at that bar's latest close on every
+    /// update, in either direction, and an unchanged price reads unsigned. The entry bar's
+    /// earlier range still cannot close it.
+    #[test]
+    fn position_on_the_forming_bar_follows_its_close() {
+        use crate::drawings::{ChartPoint, DrawingToolType};
+        use crate::widget::SeriesId;
+        use crate::widget::test_frames::{chart, shapes};
+        for (tool, target, stop, first, second) in [
+            (
+                DrawingToolType::LongPos,
+                105.0,
+                95.0,
+                "Open P&L: 1.00",
+                "Open P&L: 0.00",
+            ),
+            (
+                DrawingToolType::ShortPos,
+                95.0,
+                105.0,
+                "Open P&L: -1.00",
+                "Open P&L: 0.00",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut chart = chart(&[90.0], &[110.0]);
+            chart.set_instrument(Some(
+                crate::model::Instrument::new("TEST")
+                    .with_price_decimals(2)
+                    .with_tick_size(0.25),
+            ));
+            chart.price_scale_mut().set_range(85.0, 115.0);
+            shapes(&ctx, &mut chart, 0.0, vec![]);
+            chart.set_visible_logical_range(crate::model::LogicalRange {
+                left: 90.0,
+                right: 120.0,
+            });
+            let mut drawing = Drawing::new(1, tool);
+            drawing.chart_points = vec![
+                ChartPoint::new(99.0, 100.0),
+                ChartPoint::new(110.0, target),
+                ChartPoint::new(110.0, stop),
+            ];
+            drawing.position_readout.persistent = true;
+            drawing.completed = true;
+            chart.drawings_mut().drawings.push(drawing);
+            let time = chart.bars(SeriesId::MAIN)[99].time;
+            for (at, close, expected) in [(1.0, 101.0, first), (2.0, 100.0, second)] {
+                chart.update(
+                    SeriesId::MAIN,
+                    Bar::new(time, 100.0, 110.0, 90.0, close, 1.0),
+                );
+                let summary = shapes(&ctx, &mut chart, at, vec![])
+                    .into_iter()
+                    .find_map(|shape| match shape {
+                        egui::Shape::Text(text) if text.galley.text().starts_with("Open P&L:") => {
+                            Some(text.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .expect("open position summary");
+                assert!(summary.starts_with(expected), "{tool:?}: {summary}");
+            }
         }
     }
 }

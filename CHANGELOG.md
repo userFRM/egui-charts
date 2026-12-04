@@ -36,6 +36,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
+
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
 
 - Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))
