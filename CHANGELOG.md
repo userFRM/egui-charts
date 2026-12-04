@@ -6,23 +6,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
-- Liquidity heatmaps can use `persistence_seconds` to hide rows at or below their column's mean size and shade larger rows by retained size and observed age. Open heatmap intervals refresh on every depth update. Historical depth pages can supply `DepthColumn::bid_size_seconds` and `ask_size_seconds`; missing ages stay transparent in this mode.
-
-- `VolumeBubblesConfig::outlined()` offers flat translucent discs with side-coloured outlines and volume labels. `BubbleGrouping::Burst` retains one volume-weighted bubble per same-side burst as trades arrive. Existing bubble and heatmap defaults remain unchanged.
-
 - Session volume profile studies can carry the previous session's value-area boundaries and point of control across the following session, extend untested points of control until their first traded price contact, and show level captions. All three options start disabled, preserving existing saved studies and extension settings.
 
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
 
 ### Fixed
 
-- Volume bubbles with an explicit minimum size no longer let offscreen trades compress the size scale when zooming or panning.
-
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
 ### Changed
 
-- Full `VolumeBubblesConfig` struct literals need `border_by_side` and `label_min_diameter`, or `..Default::default()`. Serialized settings missing those fields retain the earlier appearance. No overlay defaults or study-template inputs changed. Live depth history retains an additional eight bytes per sampled row for age, including in size-only mode.
+- `VolProfileSession` and `VolProfileSessionHd` have a Volume source input. The default, Candles, builds each session from finer candles where the host supplies them, otherwise from the chart's bars, so every profile covers its session's full price range; a candle's volume is up when it closes at or above its open. Trades keeps the earlier execution source, including its partial coverage note. Their profiles report `ProfileSource::Candles` and carry no source note. Migration: Saved `VolProfileSession` and `VolProfileSessionHd` studies keep reading executions: the study template upgrade sets their Volume source to Trades. Newly added studies read candles. Set Volume source to Candles to adopt the new default.
 
 ## [0.3.0-alpha.2] - 2026-12-04
 
