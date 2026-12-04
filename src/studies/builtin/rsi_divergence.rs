@@ -686,9 +686,11 @@ mod tests {
         let study = |on: [bool; 4]| {
             RsiDivergence::new(2, 1, 1, 1, 2).with_divergences(on[0], on[1], on[2], on[3])
         };
+        // The confirming bars of each kind, in the order of the conditions.
+        type Kinds = [&'static [usize]; 4];
         // An unusable bar between the pivot at 6 and the bar after it moves both confirmations a
         // bar further from their marks.
-        let rows: [(bool, Option<f64>, [&[usize]; 4]); 4] = [
+        let rows: [(bool, Option<f64>, Kinds); 4] = [
             (false, None, [&[8], &[], &[], &[7]]),
             (true, None, [&[], &[7], &[8], &[]]),
             (false, Some(f64::NAN), [&[9], &[], &[], &[8]]),
