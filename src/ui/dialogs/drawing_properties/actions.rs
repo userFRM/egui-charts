@@ -469,6 +469,7 @@ impl DrawingProps {
                     elliott_degree,
                     elliott_show_wave,
                     smoothing,
+                    brush_smooth,
                 );
                 // Each config takes only its edited members, keeping the peer's other settings.
                 macro_rules! edited_config {

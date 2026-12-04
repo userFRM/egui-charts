@@ -58,6 +58,7 @@ impl InputsTab {
                 | Tool::ElliottDoubleCombo
                 | Tool::ElliottTripleCombo
                 | Tool::Table
+                | Tool::Brush
         )
     }
 
@@ -904,6 +905,9 @@ impl InputsTab {
                 });
             }
             Tool::Table => table(ui, drawing),
+            Tool::Brush => {
+                ui.checkbox(&mut drawing.brush_smooth, l10n::text(ui.ctx(), "Smooth"));
+            }
             _ => {}
         }
     }
@@ -2557,6 +2561,60 @@ mod tests {
                 }
                 assert_eq!(h.state().0.drawings().drawings[0].projection, original);
             }
+        }
+    }
+
+    /// A brush's Smooth switch previews on the stroke without history, Cancel restores it and Ok
+    /// records it as one undo step.
+    #[test]
+    fn brush_smooth_previews_cancels_and_commits() {
+        use egui::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        for confirm in [false, true] {
+            let mut chart = crate::widget::test_frames::chart(&[80.0], &[200.0]);
+            let mut drawing = Drawing::new(7, Tool::Brush);
+            drawing.completed = true;
+            drawing.chart_points = vec![
+                ChartPoint::new(10.0, 100.0),
+                ChartPoint::new(20.0, 150.0),
+                ChartPoint::new(40.0, 120.0),
+            ];
+            chart.drawings_mut().drawings.push(drawing);
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            dialog.active_tab = PropertiesTab::Inputs;
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_accessibility_check(false)
+                .allow_missing_glyphs()
+                .build_ui_state(
+                    |ui, (chart, dialog): &mut (Chart, DrawingPropertiesDialog)| {
+                        dialog.show_and_apply(ui.ctx(), chart);
+                    },
+                    (chart, dialog),
+                );
+            let smooth = |h: &Harness<'_, (Chart, DrawingPropertiesDialog)>| {
+                h.state().0.drawings().drawings[0].brush_smooth
+            };
+            h.run();
+            // A tool without the tab would have fallen back to Style.
+            assert_eq!(h.state().1.active_tab, PropertiesTab::Inputs);
+            assert!(smooth(&h));
+            h.get_by_role_and_label(Role::CheckBox, "Smooth").click();
+            h.run();
+            assert!(!smooth(&h), "preview");
+            assert!(!h.state().0.can_undo());
+            if confirm {
+                h.get_by_role_and_label(Role::Button, "Ok").click();
+                h.run();
+                assert!(!smooth(&h));
+                assert!(h.state_mut().0.undo());
+                assert!(!h.state().0.can_undo());
+            } else {
+                h.state_mut().1.close();
+                h.run();
+            }
+            assert!(smooth(&h), "confirm {confirm}");
         }
     }
 
