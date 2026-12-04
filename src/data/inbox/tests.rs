@@ -897,7 +897,12 @@ fn depth_updates_keep_age_moments_and_refresh_the_open_interval() {
     sink.push_order_snapshot(
         12,
         time,
-        vec![RestingOrder::new(1, crate::model::OrderSide::Buy, 100.0, 10.0)],
+        vec![RestingOrder::new(
+            1,
+            crate::model::OrderSide::Buy,
+            100.0,
+            10.0,
+        )],
     );
     sink.push_order_event(
         13,
