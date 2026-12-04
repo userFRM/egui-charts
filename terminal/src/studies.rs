@@ -3,9 +3,11 @@
 use super::core::Direction;
 use super::layout::Region;
 use super::{Action, Terminal};
+use egui_charts::localization as l10n;
+use egui_charts::model::TimezoneId;
 use egui_charts::scales::{DefaultPriceFormatter, PriceFormatter, instrument_price_precision};
 use egui_charts::services::{ConflictChoice, StoreKind, UserSettings};
-use egui_charts::studies::{Indicator, IndicatorFactory, StudySource};
+use egui_charts::studies::{Indicator, IndicatorFactory, InputKind, StudySource};
 use egui_charts::ui::Control;
 use egui_charts::ui::context_menu::{ChartContextAction, ContextMenuAction};
 use egui_charts::ui::dialogs::templates::TemplateStore;
@@ -42,6 +44,15 @@ pub(super) struct State {
     scripts: ScriptCatalog,
     /// The symbol last entered in the recent symbols of the search.
     recorded: Option<String>,
+    /// The zone offset entry beside the open study's zone choices.
+    zone_entry: Option<ZoneEntry>,
+}
+
+/// The offset a user types beside session zone choices.
+struct ZoneEntry {
+    text: String,
+    /// The zone of the last valid text, which stays on offer while the text is invalid.
+    typed: Option<TimezoneId>,
 }
 
 /// Script documents use the same `source` field as the demo's `StoreKind::Scripts` catalog.
@@ -94,6 +105,14 @@ impl Terminal {
         state
             .symbol_search
             .set_search_service(self.services.symbol_search.clone());
+        if let Some(service) = &self.services.symbol_search {
+            let mut search = SymbolSearchDialog::new();
+            search.set_search_service(Some(service.clone()));
+            // The toolbar search owns the saved recents.
+            state
+                .indicator_settings
+                .set_symbol_search(Some(search), Vec::new());
+        }
         if let Some(storage) = &self.services.storage {
             state.settings_dialog.templates.set_storage(storage.clone());
             state.symbol_search.set_storage(storage.clone());
@@ -516,12 +535,27 @@ impl Terminal {
     fn open_study_settings(&mut self, id: SeriesId) {
         if id == SeriesId::MAIN {
             self.open_chart_settings();
-        } else if !self
+        } else if self
             .studies
             .indicator_settings
             .open_for_chart(&self.charts[self.active], id)
-            && self.chart().series().any(|(series, _)| series == id)
         {
+            let zoned = self.chart().indicators().any(|(study, indicator)| {
+                study == id
+                    && indicator
+                        .inputs()
+                        .iter()
+                        .any(|input| matches!(input.kind, InputKind::TimeZone { .. }))
+            });
+            // Offsets typed for another study leave its list; a zone a study holds keeps a row.
+            self.studies
+                .indicator_settings
+                .set_time_zones(egui_charts::ui::timeframe_toolbar::default_time_zones());
+            self.studies.zone_entry = zoned.then(|| ZoneEntry {
+                text: String::new(),
+                typed: None,
+            });
+        } else if self.chart().series().any(|(series, _)| series == id) {
             self.emit(Action::TopToolbar(TopToolbarAction::OpenCompare));
         }
     }
@@ -598,7 +632,10 @@ impl Terminal {
 
         state
             .indicators
-            .set_metric_source(Some(self.feed.clone()), chart.symbol());
+            .set_metric_source(chart.feed().cloned(), chart.symbol());
+        state
+            .indicators
+            .set_feed_capabilities(chart.feed_capabilities(), chart.instrument());
         state.indicators.set_full(
             chart
                 .study_limit()
@@ -609,6 +646,74 @@ impl Terminal {
             action => emitted.push(Action::Indicators(action)),
         }
         let edit = state.indicator_settings.show(ctx, theme);
+        if !state.indicator_settings.is_open() {
+            state.zone_entry = None;
+        }
+        // A nested picker is drawn above the settings dialog and larger than it.
+        let dialog = state
+            .indicator_settings
+            .rect()
+            .filter(|_| !state.indicator_settings.nested_dialog_open());
+        let placement = dialog.and_then(|dialog| zone_entry_placement(ctx.content_rect(), dialog));
+        if let Some((entry, (pos, pivot, layout))) = state.zone_entry.as_mut().zip(placement) {
+            let mut typed = false;
+            egui::Window::new("Session time zone offset")
+                .id(egui::Id::unique("session_zone_offset"))
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Tooltip)
+                .pivot(pivot)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    let mut show_field = |ui: &mut egui::Ui, width: f32| {
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut entry.text)
+                                .hint_text(l10n::text(ctx, "GMT-5, GMT+0630 or UTC+11"))
+                                .desired_width(width),
+                        );
+                        field.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::TextInput,
+                                true,
+                                "Session time zone offset",
+                            )
+                        });
+                        typed = field.changed();
+                    };
+                    match layout {
+                        ZoneEntryLayout::Wide => {
+                            ui.horizontal(|ui| {
+                                ui.label(l10n::text(ctx, "Time zone offset"));
+                                show_field(ui, 180.0);
+                            });
+                        }
+                        ZoneEntryLayout::Compact(width) => {
+                            ui.set_max_width(width - ZONE_ENTRY_FRAME);
+                            ui.label(l10n::text(ctx, "Time zone offset"));
+                            show_field(ui, width - ZONE_ENTRY_FRAME);
+                        }
+                        // No room for the label: the field keeps its accessible name.
+                        ZoneEntryLayout::Tight(width) => {
+                            ui.set_max_width(width - ZONE_ENTRY_FRAME);
+                            show_field(ui, width - ZONE_ENTRY_FRAME);
+                        }
+                    }
+                });
+            // Text that is not an offset leaves the last valid zone on offer.
+            if let Some(zone) = typed
+                .then(|| TimezoneId::named(entry.text.trim()))
+                .flatten()
+                && entry.typed.as_ref() != Some(&zone)
+            {
+                // The typed zone leads the list, ahead of the default zones.
+                let defaults = egui_charts::ui::timeframe_toolbar::default_time_zones();
+                let mut zones = vec![zone.clone()];
+                zones.extend(defaults.into_iter().filter(|listed| *listed != zone));
+                state.indicator_settings.set_time_zones(zones);
+                entry.typed = Some(zone);
+            }
+        }
         match state.settings_dialog.show(ctx, theme) {
             SettingsAction::None => {}
             action => emitted.push(Action::Settings(action)),
@@ -652,16 +757,364 @@ impl Terminal {
     }
 }
 
+/// Room the offset entry needs, with the gap that keeps it off the dialog.
+const ZONE_ENTRY_SIZE: egui::Vec2 = egui::vec2(340.0, 48.0);
+const ZONE_ENTRY_GAP: f32 = 8.0;
+/// Window frame and field margins around the entry's text, measured in the headless test.
+const ZONE_ENTRY_FRAME: f32 = 26.0;
+/// Narrowest side column that still holds the label above the field, and the field alone.
+const ZONE_ENTRY_COMPACT_MIN: f32 = 150.0;
+const ZONE_ENTRY_TIGHT_MIN: f32 = 80.0;
+
+/// How the offset entry lays out. `Compact` and `Tight` carry the window width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZoneEntryLayout {
+    /// Label and field in one row.
+    Wide,
+    /// Label above the field, for a side column.
+    Compact(f32),
+    /// The field alone, for a narrow side column.
+    Tight(f32),
+}
+
+/// Where the offset entry sits so it never covers the settings dialog: above it, clear of the
+/// zone lists that open below their rows, else below it, else in the roomier side column that
+/// fits it, in a narrower layout when the column is tight. `None` when nothing outside the
+/// dialog fits: the entry is then not shown, and the zone list still offers its choices. The
+/// modal moves the dialog to fit the window, so this follows the dialog as shown.
+fn zone_entry_placement(
+    screen: egui::Rect,
+    dialog: egui::Rect,
+) -> Option<(egui::Pos2, egui::Align2, ZoneEntryLayout)> {
+    let need = ZONE_ENTRY_SIZE.y + ZONE_ENTRY_GAP;
+    if dialog.top() - screen.top() >= need && screen.width() >= ZONE_ENTRY_SIZE.x {
+        let at = egui::pos2(dialog.center().x, dialog.top() - ZONE_ENTRY_GAP);
+        return Some((at, egui::Align2::CENTER_BOTTOM, ZoneEntryLayout::Wide));
+    }
+    if screen.bottom() - dialog.bottom() >= need && screen.width() >= ZONE_ENTRY_SIZE.x {
+        let at = egui::pos2(dialog.center().x, dialog.bottom() + ZONE_ENTRY_GAP);
+        return Some((at, egui::Align2::CENTER_TOP, ZoneEntryLayout::Wide));
+    }
+    let left = dialog.left() - screen.left() - ZONE_ENTRY_GAP;
+    let right = screen.right() - dialog.right() - ZONE_ENTRY_GAP;
+    let (room, side_left) = if left >= right {
+        (left, true)
+    } else {
+        (right, false)
+    };
+    let layout = if room >= ZONE_ENTRY_SIZE.x {
+        ZoneEntryLayout::Wide
+    } else if room >= ZONE_ENTRY_COMPACT_MIN {
+        ZoneEntryLayout::Compact(room.min(ZONE_ENTRY_SIZE.x))
+    } else if room >= ZONE_ENTRY_TIGHT_MIN {
+        ZoneEntryLayout::Tight(room)
+    } else {
+        return None;
+    };
+    Some(if side_left {
+        let at = egui::pos2(dialog.left() - ZONE_ENTRY_GAP, dialog.top());
+        (at, egui::Align2::RIGHT_TOP, layout)
+    } else {
+        let at = egui::pos2(dialog.right() + ZONE_ENTRY_GAP, dialog.top());
+        (at, egui::Align2::LEFT_TOP, layout)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{self, MemoryStorage, SIZE, TestFeed, click, frame};
+    use crate::test_support::{self, MemoryStorage, PlainFeed, SIZE, TestFeed, click, frame};
     use egui::{Color32, Event, PointerButton, Pos2};
     use egui_charts::config::BackgroundStyle;
     use egui_charts::model::LineStyle;
     use egui_charts::studies::{InputValue, SMA};
     use egui_charts::ui::dialogs::SeriesContextMenuAction;
     use egui_charts::widget::settings::{BackgroundType, PrecisionMode, WatermarkMode};
+
+    #[test]
+    fn study_symbol_search_applies_only_to_the_study() {
+        use egui_charts::model::{Instrument, Timeframe};
+
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol("AAPL")
+            .with_symbol_search(Arc::new(vec![
+                Instrument::new("EURUSD").with_description("Euro"),
+                Instrument::new("BTCUSD").with_description("Bitcoin"),
+            ]));
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let id = terminal.chart_mut().add_indicator(Box::new(SMA::new(2)));
+        terminal
+            .chart_mut()
+            .indicator_mut(id)
+            .unwrap()
+            .set_input(
+                "calculation_timeframe",
+                InputValue::Timeframe(Some(Timeframe::Week1)),
+            )
+            .unwrap();
+        terminal.open_study_settings(id);
+
+        let symbol = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("Chart symbol"))
+            .expect("study settings show a symbol picker");
+        click(&mut terminal, SIZE, symbol);
+        for _ in 0..3 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        frame(&mut terminal, SIZE, vec![Event::Text("EUR".into())]);
+        let euro = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("EURUSD"))
+            .expect("the host symbol service supplies a matching result");
+        click(&mut terminal, SIZE, euro);
+        assert_eq!(terminal.chart().study_data_requests()[0].symbol, "AAPL");
+
+        let apply = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Apply"))
+            .expect("study settings offer Apply");
+        click(&mut terminal, SIZE, apply);
+        assert_eq!(terminal.chart().symbol(), "AAPL");
+        let requests = terminal.chart().study_data_requests();
+        assert_eq!(requests.len(), 1, "only the study requests a new symbol");
+        assert_eq!(requests[0].symbol, "EURUSD");
+        assert_eq!(requests[0].timeframe, Some(Timeframe::Week1));
+        assert!(terminal.chart_mut().undo());
+        assert_eq!(terminal.chart().study_data_requests()[0].symbol, "AAPL");
+
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenSymbolSearch));
+        for _ in 0..3 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        frame(&mut terminal, SIZE, vec![Event::Text("BTC".into())]);
+        let bitcoin = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("BTCUSD"))
+            .expect("the toolbar still searches through the host's symbol service");
+        click(&mut terminal, SIZE, bitcoin);
+        assert_eq!(terminal.chart().symbol(), "BTCUSD");
+    }
+
+    #[test]
+    fn session_zone_takes_a_typed_gmt_offset_and_keeps_it_through_save_and_restore() {
+        use egui_charts::studies::TradingSessions;
+
+        let mut terminal = terminal();
+        let id = terminal
+            .chart_mut()
+            .add_indicator(Box::new(TradingSessions::new()));
+        terminal.open_study_settings(id);
+
+        let entry = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Session time zone offset"))
+            .expect("session settings offer an offset entry beside the zone choices");
+        click(&mut terminal, SIZE, entry);
+        // Typed a character at a time, so GMT+06 offers +06:00 until GMT+0630 replaces it.
+        for typed in "GMT+0630".chars() {
+            frame(&mut terminal, SIZE, vec![Event::Text(typed.into())]);
+        }
+        // Text that is not an offset leaves the last valid zone on offer.
+        frame(&mut terminal, SIZE, vec![Event::Text("x".into())]);
+        // The zone list sits in the row of its label, in the column of the session times.
+        let shown = frame(&mut terminal, SIZE, vec![]);
+        let row = shown
+            .painted_text_at("First session time zone")
+            .expect("session settings choose the first session's zone");
+        let column = shown.text_at("First session start hours").unwrap();
+        click(&mut terminal, SIZE, Pos2::new(column.x, row.y));
+        let zone = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("+06:30"))
+            .expect("the typed offset is offered as +06:30");
+        assert!(
+            frame(&mut terminal, SIZE, vec![])
+                .text_at("+06:00")
+                .is_none()
+        );
+        click(&mut terminal, SIZE, zone);
+        let apply = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Apply"))
+            .expect("study settings offer Apply");
+        click(&mut terminal, SIZE, apply);
+
+        let zone = |terminal: &Terminal| {
+            terminal
+                .chart()
+                .indicators()
+                .find(|(_, study)| study.name() == "Trading Sessions")
+                .and_then(|(_, study)| {
+                    study
+                        .inputs()
+                        .into_iter()
+                        .find(|input| input.id == "zone [0]")
+                })
+                .map(|input| input.value)
+        };
+        let expected = Some(InputValue::TimeZone("+06:30".to_owned()));
+        assert_eq!(zone(&terminal), expected);
+
+        let factory = terminal.studies.indicators.factory();
+        let snapshot = terminal.chart().snapshot_with(factory).unwrap();
+        let mut restored = self::terminal();
+        restored
+            .chart_mut()
+            .restore_with(&snapshot, factory)
+            .unwrap();
+        assert_eq!(zone(&restored), expected);
+    }
+
+    #[test]
+    fn session_zone_entry_leaves_the_symbol_picker_alone() {
+        use egui_charts::model::Instrument;
+        use egui_charts::studies::VolumeWeightedAvgPrice;
+
+        let size = egui::vec2(1440.0, 800.0);
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol("AAPL")
+            .with_symbol_search(Arc::new(vec![
+                Instrument::new("EURUSD").with_description("Euro"),
+                Instrument::new("BTCUSD").with_description("Bitcoin"),
+            ]));
+        for _ in 0..4 {
+            frame(&mut terminal, size, vec![]);
+        }
+        let id = terminal
+            .chart_mut()
+            .add_indicator(Box::new(VolumeWeightedAvgPrice::new()));
+        terminal.open_study_settings(id);
+        // Memory keeps the rect of a window no longer shown, so ask whether it was shown.
+        let entry_area = |terminal: &Terminal| {
+            let id = egui::Id::unique("session_zone_offset");
+            let layer = egui::LayerId::new(egui::Order::Tooltip, id);
+            terminal.ctx.as_ref().and_then(|ctx| {
+                ctx.memory(|memory| {
+                    memory
+                        .areas()
+                        .is_visible(&layer)
+                        .then(|| memory.area_rect(id))
+                        .flatten()
+                })
+            })
+        };
+        let symbol = (0..6)
+            .find_map(|_| frame(&mut terminal, size, vec![]).painted_text_at("Chart symbol"))
+            .expect("study settings show a symbol picker");
+        assert!(
+            entry_area(&terminal).is_some(),
+            "the entry shows beside the settings"
+        );
+
+        click(&mut terminal, size, symbol);
+        for _ in 0..4 {
+            frame(&mut terminal, size, vec![]);
+        }
+        assert!(terminal.studies.indicator_settings.nested_dialog_open());
+        assert!(
+            entry_area(&terminal).is_none(),
+            "the entry stays out of the open symbol picker"
+        );
+        // The search input takes a click at its centre, then the typing.
+        let ctx = terminal.ctx.clone().unwrap();
+        let input = egui::Id::unique("symbol_search_input");
+        let search = ctx
+            .read_response(input)
+            .expect("the symbol picker shows its search input")
+            .rect
+            .center();
+        ctx.memory_mut(|memory| memory.surrender_focus(input));
+        click(&mut terminal, size, search);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(input)),
+            "the search input takes the click"
+        );
+        frame(&mut terminal, size, vec![Event::Text("EUR".into())]);
+        let euro = (0..6)
+            .find_map(|_| frame(&mut terminal, size, vec![]).painted_text_at("EURUSD"))
+            .expect("the symbol picker lists a match");
+        assert!(entry_area(&terminal).is_none());
+        click(&mut terminal, size, euro);
+        for _ in 0..6 {
+            frame(&mut terminal, size, vec![]);
+        }
+        assert!(!terminal.studies.indicator_settings.nested_dialog_open());
+        assert!(
+            entry_area(&terminal).is_some(),
+            "the entry returns once the picker closes"
+        );
+    }
+
+    #[test]
+    fn session_zone_entry_stays_off_the_settings_dialog_in_short_windows() {
+        use egui_charts::studies::TradingSessions;
+
+        for (size, offered) in [
+            (SIZE, true),
+            (egui::vec2(1440.0, 600.0), true),
+            (egui::vec2(1000.0, 600.0), true),
+            (egui::vec2(800.0, 600.0), true),
+            // No column beside the dialog holds even the bare field.
+            (egui::vec2(700.0, 600.0), false),
+        ] {
+            let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
+            for _ in 0..4 {
+                frame(&mut terminal, size, vec![]);
+            }
+            let id = terminal
+                .chart_mut()
+                .add_indicator(Box::new(TradingSessions::new()));
+            terminal.open_study_settings(id);
+            for _ in 0..6 {
+                frame(&mut terminal, size, vec![]);
+            }
+
+            let dialog = terminal
+                .studies
+                .indicator_settings
+                .rect()
+                .expect("the settings dialog is open");
+            let entry = terminal.ctx.as_ref().and_then(|ctx| {
+                ctx.memory(|memory| memory.area_rect(egui::Id::unique("session_zone_offset")))
+            });
+            assert_eq!(entry.is_some(), offered, "{size:?}: entry {entry:?}");
+            if let Some(entry) = entry {
+                assert!(
+                    !entry.intersects(dialog),
+                    "{size:?}: entry {entry:?} covers dialog {dialog:?}"
+                );
+            }
+
+            // The tabs take clicks: Style replaces the Inputs tab's zone choices.
+            let shown = frame(&mut terminal, size, vec![]);
+            assert!(shown.painted_text_at("First session time zone").is_some());
+            let style = shown.text_at("Style").expect("the dialog lists its tabs");
+            assert!(
+                !entry.is_some_and(|entry| entry.contains(style)),
+                "{size:?}: entry covers the tabs"
+            );
+            click(&mut terminal, size, style);
+            let shown = frame(&mut terminal, size, vec![]);
+            assert!(
+                shown.painted_text_at("First session time zone").is_none(),
+                "{size:?}: the Style tab did not take the click"
+            );
+        }
+    }
+
+    #[test]
+    fn study_symbol_remains_editable_without_a_search_service() {
+        let mut terminal = terminal();
+        let id = terminal.chart_mut().add_indicator(Box::new(SMA::new(2)));
+        terminal.open_study_settings(id);
+        let input = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_input)
+            .expect("study settings show a typed symbol input without host search");
+        click(&mut terminal, SIZE, input);
+        frame(&mut terminal, SIZE, vec![Event::Text("EURUSD".into())]);
+        let apply = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Apply"))
+            .expect("study settings offer Apply");
+        click(&mut terminal, SIZE, apply);
+        assert_eq!(terminal.chart().symbol(), "AAPL");
+        assert_eq!(terminal.chart().study_data_requests()[0].symbol, "EURUSD");
+    }
 
     fn apply_editor_script(terminal: &mut Terminal, title: &str, source: &str) {
         terminal.open_study_script();
@@ -1103,6 +1556,222 @@ mod tests {
             frame(&mut terminal, SIZE, vec![]);
         }
         terminal
+    }
+
+    fn open_profiles_dialog(terminal: &mut Terminal) {
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenIndicators));
+        for _ in 0..12 {
+            frame(terminal, SIZE, vec![]);
+            if terminal
+                .studies
+                .indicators
+                .factory()
+                .has("Options Volume Profile")
+            {
+                break;
+            }
+        }
+        let profiles = frame(terminal, SIZE, vec![])
+            .text_at("Profiles")
+            .expect("the chooser offers the Profiles page");
+        click(terminal, SIZE, profiles);
+    }
+
+    /// The terminal's chooser passes the resolved instrument and feed capabilities to the
+    /// dialog, so a declared chain registers the existing Options Volume Profile. The profile
+    /// keeps its chain defaults and derived status caption, while Expected move method waits
+    /// for Expected move to be enabled.
+    #[test]
+    fn terminal_options_profile_uses_chain_capabilities_and_derived_caption() {
+        use egui_charts::data::{
+            FeedError, FeedService, OptionChain, OptionChainQuery, OptionKind,
+        };
+
+        let dates = TestFeed::option_dates();
+        assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
+        let chain = OptionChain::new(
+            &TestFeed,
+            OptionChainQuery::new("AAPL", dates[0]..=*dates.last().unwrap()),
+            || {},
+        )
+        .unwrap();
+        let rows = chain.rows();
+        assert!(!rows.is_empty());
+        assert!(rows.windows(2).all(|pair| pair[0].symbol != pair[1].symbol));
+        assert!(rows.iter().all(|row| {
+            row.expiry >= dates[0]
+                && row.expiry <= *dates.last().unwrap()
+                && row.multiplier == Some(100.0)
+                && row.bid.is_some()
+                && row.ask.is_some()
+                && row.volume.is_some()
+                && row.open_interest.is_some()
+                && row.implied_volatility.is_some()
+                && matches!(row.kind, OptionKind::Call | OptionKind::Put)
+        }));
+        let unsupported = OptionChain::new(
+            &TestFeed,
+            OptionChainQuery::new("EURUSD", dates[0]..=*dates.last().unwrap()),
+            || {},
+        )
+        .unwrap();
+        assert!(matches!(unsupported.error(), Some(FeedError::NotSupported)));
+
+        let mut terminal = terminal();
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the feed resolves AAPL");
+        assert_eq!(instrument.symbol, "AAPL");
+        assert!(
+            terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+
+        open_profiles_dialog(&mut terminal);
+        let row = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Options Volume Profile"))
+            .expect("the registered chain profile is listed");
+        click(&mut terminal, SIZE, row);
+        let id = terminal
+            .chart()
+            .indicators()
+            .find(|(_, study)| study.name() == "Options Volume Profile")
+            .map(|(id, _)| id)
+            .expect("the chooser adds the chain profile");
+
+        let study = terminal.chart_mut().indicator_mut(id).unwrap();
+        let inputs = study.inputs();
+        let input = |id: &str| inputs.iter().find(|input| input.id == id).unwrap();
+        assert_eq!(input("layout").value, InputValue::Choice(1));
+        assert!(input("values_color").style);
+        assert!(matches!(input("values_color").value, InputValue::Color(_)));
+        assert!(!input("move_method").is_shown(&inputs));
+        assert!(matches!(
+            input("expected_move").value,
+            InputValue::Toggle(false)
+        ));
+
+        let caption = terminal
+            .chart()
+            .indicator_inputs(id)
+            .expect("the chart derives the status caption");
+        assert!(caption.starts_with("At expiration"), "{caption}");
+        assert!(caption.contains("Volume"), "{caption}");
+
+        let study = terminal.chart_mut().indicator_mut(id).unwrap();
+        study
+            .set_input("expected_move", InputValue::Toggle(true))
+            .unwrap();
+        let inputs = study.inputs();
+        assert!(
+            inputs
+                .iter()
+                .find(|input| input.id == "move_method")
+                .unwrap()
+                .is_shown(&inputs)
+        );
+    }
+
+    /// Rebinding the active chart to a feed with option chains asks that feed for expiries
+    /// instead of the terminal's original feed.
+    #[test]
+    fn terminal_options_profile_follows_rebound_chart_feed() {
+        use egui_charts::data::FeedService;
+
+        let mut terminal = Terminal::new(Arc::new(PlainFeed)).with_symbol("AAPL");
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the original feed resolves AAPL");
+        assert!(
+            !terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+
+        terminal.chart_mut().set_feed(Arc::new(TestFeed));
+        for _ in 0..8 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the replacement feed resolves AAPL");
+        assert!(
+            terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+
+        open_profiles_dialog(&mut terminal);
+        let row = (0..6)
+            .find_map(|_| frame(&mut terminal, SIZE, vec![]).text_at("Options Volume Profile"))
+            .expect("the chooser follows the rebound chart feed");
+        click(&mut terminal, SIZE, row);
+        assert!(
+            terminal
+                .chart()
+                .indicators()
+                .any(|(_, study)| study.name() == "Options Volume Profile")
+        );
+    }
+
+    /// Without the chain service there is no profile to add, and the terminal stays on its
+    /// existing catalogue.
+    #[test]
+    fn terminal_options_profile_stays_hidden_without_chain_support() {
+        use egui_charts::data::FeedService;
+
+        let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("EURUSD");
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let instrument = terminal
+            .chart()
+            .instrument()
+            .expect("the feed resolves EURUSD");
+        assert_eq!(instrument.symbol, "EURUSD");
+        assert!(
+            terminal
+                .chart()
+                .feed_capabilities()
+                .is_some_and(|capabilities| {
+                    !capabilities.declares(FeedService::OptionChain, instrument)
+                })
+        );
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenIndicators));
+        for _ in 0..8 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        assert!(
+            !terminal
+                .studies
+                .indicators
+                .factory()
+                .has("Options Volume Profile")
+        );
+        assert!(
+            !terminal
+                .studies
+                .indicators
+                .indicators()
+                .iter()
+                .any(|info| info.id == "Options Volume Profile")
+        );
     }
 
     fn settings(terminal: &mut Terminal, state: ChartSettingsState) {

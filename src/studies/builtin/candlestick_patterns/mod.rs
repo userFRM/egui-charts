@@ -92,15 +92,21 @@
 //! bar. Unusable bars stay outside detection and tinting. Tint candles as later bars arrive,
 //! on by default, can instead tint the whole span immediately, as older saves do. A live bar that stops
 //! completing a pattern removes its tint. The marks
-//! carry only that pattern's abbreviation and hover text. A neutral pattern keeps
-//! its own line even when a bearish pattern completes on the same bar. A pattern whose rule
+//! carry only that pattern's abbreviation and hover text. Keep only the 50 latest labels,
+//! on for new single studies, hides older marks, text and hover targets across the whole history,
+//! while their detections, alerts and Background remain. Older saves keep all their labels.
+//! A neutral pattern keeps its own line even when a bearish pattern completes on the same bar.
+//! A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
 //! offers Body average: From the first candle (the default) or From the first 14 candles.
 //! Studies saved before the choice retain the 14-candle seed. Single-study marks, labels and
 //! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
-//! candles give ATR(30), and at the candle edge before then. The Style tab's label offset
+//! candles give ATR(30). Wait for ATR(30) before labelling, on for new single studies, keeps
+//! earlier detections unlabelled without delaying detection, alerts or Background. Turning it
+//! off, as older saves do, labels from the first candle, at its edge before ATR is ready.
+//! The Style tab's label offset
 //! switch keeps the edge position when off, as studies saved before the choice do.
-//! A pattern of two or more candles also offers Consecutive candles only, off by default:
+//! A pattern of two or more candles also offers Consecutive candles only, on by default:
 //! when on, a formation must lie on consecutive source bars, so a bar without finite open,
 //! high, low and close inside it prevents the mark, label, alert and Background; when off,
 //! such a bar is skipped as in every other study.
@@ -212,6 +218,8 @@ const ON_BY_DEFAULT: [&str; 7] = [
 
 /// The line of a single pattern study that tints the pattern's candles.
 const BACKGROUND: usize = 1;
+/// Labels retained by a single study with its recent-label limit on.
+const RECENT_LABELS: usize = 50;
 /// ATR period and multiple used to place single-pattern marks.
 const MARK_ATR: usize = 30;
 const MARK_OFFSET: f64 = 0.6;
@@ -244,7 +252,7 @@ fn usable(bar: &Bar) -> bool {
 /// The factory also lists each pattern under its label, such as "Engulfing - Bearish". That
 /// study marks only its pattern, tints its candles, and offers the trend rule, SMA50 by
 /// default, only when the pattern's rule reads the trend. A study of two or more candles can
-/// also require them on consecutive source bars, off by default.
+/// also require them on consecutive source bars, on by default; older saves keep their choice.
 #[derive(Clone, Debug)]
 pub struct CandlestickPatterns {
     trend: PatternTrend,
@@ -267,6 +275,14 @@ pub struct CandlestickPatterns {
     atr_marks: bool,
     /// Reveal later formation candles as following source bars arrive.
     trailing_tint: bool,
+    /// Keep only the latest single-pattern labels, leaving detections and tint intact.
+    recent_labels: bool,
+    /// Wait for ATR(30) before showing a single-pattern label.
+    atr_ready: bool,
+    /// Labelled source bars and mark values, oldest first, including hidden history.
+    labels: Vec<(usize, f64)>,
+    /// First source bar shown under the label limit after the last run.
+    shown_from: usize,
     values: IndicatorValues,
     stepper: Stepper<State>,
     colors: [Color32; 3],
@@ -310,6 +326,10 @@ impl CandlestickPatterns {
             first_body: false,
             atr_marks: false,
             trailing_tint: false,
+            recent_labels: false,
+            atr_ready: false,
+            labels: Vec::new(),
+            shown_from: 0,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
             colors: [palette::LIGHT_BLUE, palette::RED, palette::GRAY],
@@ -327,9 +347,12 @@ impl CandlestickPatterns {
         let color = [palette::LIGHT_BLUE, palette::RED, palette::GRAY][PATTERNS[index].side.line()];
         Self {
             only: Some(index),
+            consecutive: true,
             first_body: true,
             atr_marks: true,
             trailing_tint: true,
+            recent_labels: true,
+            atr_ready: true,
             background: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
             ..Self::new(PatternTrend::Sma50).with_patterns(|pattern| pattern == label)
         }
@@ -363,7 +386,7 @@ impl CandlestickPatterns {
     /// The patterns one line labels at a source bar: its side's, joined by neutral names on
     /// the bearish line, or the bullish line when there is no bearish pattern.
     fn labelled(&self, line: usize, bar: usize) -> Vec<&'static Pattern> {
-        if self.only.is_some() && line == BACKGROUND {
+        if self.only.is_some() && (line == BACKGROUND || self.values.value(0, bar).is_none()) {
             return Vec::new();
         }
         let Some(side) = [Bullish, Bearish, Neutral]
@@ -444,6 +467,24 @@ impl Indicator for CandlestickPatterns {
             .into_iter()
             .collect();
         if let Some(k) = self.only {
+            inputs.push(
+                StudyInput::new(
+                    "recent_labels",
+                    "Keep only the 50 latest labels",
+                    InputValue::Toggle(self.recent_labels),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(true)),
+            );
+            inputs.push(
+                StudyInput::new(
+                    "atr_ready",
+                    "Wait for ATR(30) before labelling",
+                    InputValue::Toggle(self.atr_ready),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(true)),
+            );
             if !AVERAGE_FREE.contains(&PATTERNS[k].label) {
                 inputs.push(
                     StudyInput::new(
@@ -476,7 +517,7 @@ impl Indicator for CandlestickPatterns {
                         InputValue::Toggle(self.consecutive),
                         InputKind::Toggle,
                     )
-                    .with_default(InputValue::Toggle(false)),
+                    .with_default(InputValue::Toggle(true)),
                 );
                 inputs.push(
                     StudyInput::new(
@@ -536,6 +577,8 @@ impl Indicator for CandlestickPatterns {
         match (id, value) {
             ("trend", InputValue::Choice(k)) => self.trend = TRENDS[k],
             ("pattern_type", InputValue::Choice(k)) => self.pattern_type = TYPES[k],
+            ("recent_labels", InputValue::Toggle(on)) => self.recent_labels = on,
+            ("atr_ready", InputValue::Toggle(on)) => self.atr_ready = on,
             (Self::BODY_AVERAGE_ID, InputValue::Choice(k)) => self.first_body = k == 0,
             (Self::LABEL_OFFSET_ID, InputValue::Toggle(on)) => self.atr_marks = on,
             (Self::BACKGROUND_REVEAL_ID, InputValue::Toggle(on)) => self.trailing_tint = on,
@@ -645,6 +688,8 @@ impl Indicator for CandlestickPatterns {
             .copied()
             .min();
         self.spans.truncate(start);
+        let kept = self.labels.partition_point(|&(bar, _)| bar < start);
+        self.labels.truncate(kept);
         let own = self.only.map(|k| PATTERNS[k].side.line());
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
@@ -810,11 +855,36 @@ impl Indicator for CandlestickPatterns {
                 ];
                 // A single study draws only its side's line.
                 match own {
-                    Some(line) => IndicatorValue::Multiple(vec![marks[line], f64::NAN]),
+                    Some(line) => {
+                        let mark = if !self.atr_ready || state.atr.is_some() {
+                            marks[line]
+                        } else {
+                            f64::NAN
+                        };
+                        if mark.is_finite() {
+                            self.labels.push((at, mark));
+                        }
+                        IndicatorValue::Multiple(vec![mark, f64::NAN])
+                    }
                     None => IndicatorValue::Multiple(marks.to_vec()),
                 }
             });
         if let Some(k) = self.only {
+            if self.recent_labels {
+                let first = self
+                    .labels
+                    .len()
+                    .checked_sub(RECENT_LABELS)
+                    .map_or(0, |oldest| self.labels[oldest].0);
+                // Earlier labels stay hidden; only changed limits and recalculated bars need work.
+                let lowest = self.shown_from.min(first).min(start);
+                let from = self.labels.partition_point(|&(bar, _)| bar < lowest);
+                for &(bar, mark) in &self.labels[from..] {
+                    self.values
+                        .set_value(0, bar, if bar >= first { mark } else { f64::NAN });
+                }
+                self.shown_from = first;
+            }
             let reveal = if self.trailing_tint {
                 PATTERNS[k].bars - 1
             } else {
@@ -996,6 +1066,12 @@ mod tests {
         };
         let rule = TRENDS.iter().position(|&rule| rule == trend).unwrap();
         study.set_input("trend", InputValue::Choice(rule)).unwrap();
+        // These formations follow short histories, labelled before ATR(30) is ready.
+        if !label.is_empty() {
+            study
+                .set_input("atr_ready", InputValue::Toggle(false))
+                .unwrap();
+        }
         study.calculate(&data);
         let line = if label.is_empty() { line } else { 0 };
         study.plot_text(line, data.len() - 1)
@@ -1127,6 +1203,296 @@ mod tests {
               &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 104.0)]]),
     ];
 
+    const LABEL_CASES: [(&str, &str); 10] = [
+        ("Evening Star - Bearish", "ES"),
+        ("Falling Three Methods - Bearish", "FTM"),
+        ("Falling Window - Bearish", "FW"),
+        ("Gravestone Doji - Bearish", "GD"),
+        ("Hammer - Bullish", "H"),
+        ("Hanging Man - Bearish", "HM"),
+        ("Harami - Bearish", "BH"),
+        ("Harami - Bullish", "BH"),
+        ("Harami Cross - Bearish", "HC"),
+        ("Harami Cross - Bullish", "HC"),
+    ];
+
+    fn candle((o, h, l, c): Ohlc) -> Bar {
+        Bar::new(Utc::now(), o, h, l, c, 1.0)
+    }
+
+    fn separator() -> Bar {
+        candle((100.0, 101.25, 99.75, 101.0))
+    }
+
+    fn single(label: &str) -> Box<dyn Indicator> {
+        let mut study = crate::studies::IndicatorFactory::new()
+            .create(label)
+            .unwrap();
+        if study.inputs().iter().any(|input| input.id == "trend") {
+            study.set_input("trend", InputValue::Choice(2)).unwrap();
+        }
+        study
+    }
+
+    /// Sixty isolated formations, with ten ordinary candles between each pair.
+    fn repeated(label: &str) -> (Vec<Bar>, Vec<usize>) {
+        let formation = CASES.iter().find(|row| row.0 == label).unwrap().3;
+        let mut data = walk((0..60).map(|i| 100.0 + f64::from(i % 2)));
+        let mut completions = Vec::new();
+        for _ in 0..60 {
+            data.extend(formation.iter().copied().map(candle));
+            completions.push(data.len() - 1);
+            data.extend(std::iter::repeat_with(separator).take(10));
+        }
+        (data, completions)
+    }
+
+    fn same_as_fresh(study: &dyn Indicator, data: &[Bar]) {
+        let mut fresh = crate::studies::StudyTemplate::from_study(study)
+            .create()
+            .unwrap();
+        fresh.calculate(data);
+        assert_eq!(
+            format!("{:?}", study.values()),
+            format!("{:?}", fresh.values()),
+            "{}",
+            study.name()
+        );
+        for bar in 0..data.len() {
+            assert_eq!(study.alert_condition(0, bar), fresh.alert_condition(0, bar));
+            assert_eq!(study.plot_text(0, bar), fresh.plot_text(0, bar));
+            assert_eq!(study.plot_tooltip(0, bar), fresh.plot_tooltip(0, bar));
+        }
+    }
+
+    /// Expired labels disappear together with their marks and hover targets, keeping detections
+    /// and Background. Live withdrawal brings the oldest retained label back.
+    #[test]
+    fn single_patterns_keep_their_fifty_latest_labels() {
+        use crate::studies::StudyTemplate;
+        for (label, abbr) in LABEL_CASES {
+            let (data, completions) = repeated(label);
+            let n = CASES.iter().find(|row| row.0 == label).unwrap().3.len();
+            let mut study = single(label);
+            study.calculate(&data);
+            for bar in 0..data.len() {
+                assert_eq!(
+                    study.alert_condition(0, bar),
+                    Some(completions.contains(&bar)),
+                    "{label}: {bar}"
+                );
+                let tinted = completions
+                    .iter()
+                    .any(|&end| (end + 1 - n..=end).contains(&bar));
+                assert_eq!(
+                    study.values().value(1, bar).is_some(),
+                    tinted,
+                    "{label}: tint {bar}"
+                );
+            }
+            for (k, &bar) in completions.iter().enumerate() {
+                assert_eq!(
+                    study.values().value(0, bar).is_some(),
+                    k >= 10,
+                    "{label}: mark {k}"
+                );
+                assert_eq!(
+                    study.plot_text(0, bar).as_deref(),
+                    (k >= 10).then_some(abbr),
+                    "{label}: text {k}"
+                );
+                assert_eq!(
+                    study.plot_tooltip(0, bar).is_some(),
+                    k >= 10,
+                    "{label}: hover {k}"
+                );
+            }
+            let shown = |study: &dyn Indicator, len: usize| {
+                (0..len)
+                    .filter(|&bar| study.values().value(0, bar).is_some())
+                    .collect::<Vec<_>>()
+            };
+            let anchors: Vec<_> = completions[10..]
+                .iter()
+                .map(|&bar| study.values().value(0, bar).unwrap())
+                .collect();
+            for limited in [true, false] {
+                study
+                    .set_input("recent_labels", InputValue::Toggle(limited))
+                    .unwrap();
+                let json =
+                    serde_json::to_string(&StudyTemplate::from_study(study.as_ref())).unwrap();
+                let mut restored = serde_json::from_str::<StudyTemplate>(&json)
+                    .unwrap()
+                    .create()
+                    .unwrap();
+                restored.calculate(&data);
+                assert_eq!(
+                    shown(restored.as_ref(), data.len()),
+                    completions[if limited { 10 } else { 0 }..],
+                    "{label}: restored"
+                );
+                for (&bar, &anchor) in completions[10..].iter().zip(&anchors) {
+                    assert_eq!(
+                        restored.values().value(0, bar),
+                        Some(anchor),
+                        "{label}: retained anchor {bar}"
+                    );
+                }
+            }
+            study
+                .set_input("recent_labels", InputValue::Toggle(true))
+                .unwrap();
+            study.calculate(&data);
+            let mut appended = data.clone();
+            let formation = CASES.iter().find(|row| row.0 == label).unwrap().3;
+            appended.extend(formation.iter().copied().map(candle));
+            study.update(&appended, data.len());
+            let last = appended.len() - 1;
+            assert_eq!(
+                shown(study.as_ref(), appended.len()),
+                completions[11..]
+                    .iter()
+                    .copied()
+                    .chain([last])
+                    .collect::<Vec<_>>(),
+                "{label}: append"
+            );
+            same_as_fresh(study.as_ref(), &appended);
+            appended[last] = separator();
+            study.update(&appended, last);
+            assert_eq!(
+                shown(study.as_ref(), appended.len()),
+                completions[10..],
+                "{label}: withdrawal"
+            );
+            same_as_fresh(study.as_ref(), &appended);
+            let mut corrected = data.clone();
+            corrected[completions[30]] = separator();
+            study.update(&corrected, completions[30]);
+            let expected: Vec<_> = completions[9..]
+                .iter()
+                .copied()
+                .filter(|&bar| bar != completions[30])
+                .collect();
+            assert_eq!(
+                shown(study.as_ref(), corrected.len()),
+                expected,
+                "{label}: correction"
+            );
+            same_as_fresh(study.as_ref(), &corrected);
+        }
+    }
+
+    /// ATR(30) first exists on usable candle 30; earlier detections keep their alerts and tint
+    /// but never acquire a label retroactively.
+    #[test]
+    fn single_patterns_wait_for_atr_before_labelling() {
+        for (label, abbr) in LABEL_CASES {
+            let formation = CASES.iter().find(|row| row.0 == label).unwrap().3;
+            for (count, gap) in [(29, false), (30, false), (29, true)] {
+                let mut data = walk((0..count - formation.len()).map(|i| 100.0 + (i % 2) as f64));
+                if gap {
+                    data.insert(10, Bar::whitespace(Utc::now()));
+                }
+                let first = data.len();
+                data.extend(formation.iter().copied().map(candle));
+                let last = data.len() - 1;
+                let ready = count == 30;
+                let mut study = single(label);
+                study.calculate(&data);
+                assert_eq!(study.alert_condition(0, last), Some(true), "{label}");
+                assert!(study.values().value(1, first).is_some(), "{label}: tint");
+                assert_eq!(
+                    study.values().value(0, last).is_some(),
+                    ready,
+                    "{label}: candle {count}, gap={gap}"
+                );
+                assert_eq!(
+                    study.plot_text(0, last).as_deref(),
+                    ready.then_some(abbr),
+                    "{label}"
+                );
+                assert_eq!(study.plot_tooltip(0, last).is_some(), ready, "{label}");
+                study.calculate(&data[..last]);
+                study.update(&data, last);
+                same_as_fresh(study.as_ref(), &data);
+                data.push(separator());
+                study.update(&data, last + 1);
+                assert_eq!(
+                    study.plot_text(0, last).is_some(),
+                    ready,
+                    "{label}: later candle"
+                );
+                study
+                    .set_input("atr_ready", InputValue::Toggle(false))
+                    .unwrap();
+                study.calculate(&data);
+                assert_eq!(
+                    study.plot_text(0, last).as_deref(),
+                    Some(abbr),
+                    "{label}: readiness off"
+                );
+            }
+        }
+    }
+
+    /// The label limit applies to the whole history, through panning and either scale direction.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn single_pattern_labels_paint_the_latest_fifty() {
+        use crate::model::{BarData, LogicalRange};
+        use crate::widget::{
+            Chart,
+            test_frames::{frame, shapes},
+        };
+        use chrono::TimeZone;
+        use egui::{Context, Event, Shape};
+        for (label, abbr) in LABEL_CASES {
+            let (mut data, completions) = repeated(label);
+            for (i, bar) in data.iter_mut().enumerate() {
+                bar.time = Utc.timestamp_opt(1_700_000_000 + i as i64 * 60, 0).unwrap();
+            }
+            for inverted in [false, true] {
+                let ctx = Context::default();
+                let mut chart = Chart::new(BarData::from_bars(data.clone()));
+                chart.config_mut().show_volume = false;
+                chart.price_scale_mut().options_mut().invert_scale = inverted;
+                let study = single(label);
+                let tint = study.plot_style(1).color;
+                let id = chart.add_indicator(study);
+                frame(&ctx, &mut chart, 0., vec![Event::PointerGone]);
+                for (limited, end, expected) in [
+                    (true, data.len(), 50),
+                    (true, completions[9] + 2, 0),
+                    (false, data.len(), 60),
+                ] {
+                    chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .set_input("recent_labels", InputValue::Toggle(limited))
+                        .unwrap();
+                    assert!(
+                        chart.set_visible_logical_range(LogicalRange::new(-0.5, end as f32 - 0.5))
+                    );
+                    frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
+                    let painted = shapes(&ctx, &mut chart, 0.2, vec![Event::PointerGone]);
+                    let count = painted.iter().filter(|shape| matches!(shape, Shape::Text(text) if text.galley.text() == abbr && text.galley.job.sections.iter().all(|section| section.format.color == Color32::WHITE))).count();
+                    assert_eq!(
+                        count, expected,
+                        "{label}: inverted={inverted}, limited={limited}, end={end}"
+                    );
+                    assert!(
+                        painted
+                            .iter()
+                            .any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == tint)),
+                        "{label}: background survives panning"
+                    );
+                }
+            }
+        }
+    }
+
     /// Uneven opening bodies distinguish a first-body EMA from a 14-body mean seed.
     #[test]
     fn single_pattern_body_averages_start_at_the_first_candle() {
@@ -1135,6 +1501,8 @@ mod tests {
         let black = (100.5, 100.75, 99.75, 100.0);
         #[rustfmt::skip]
         let early: &[(&str, &[Ohlc])] = &[
+            ("Evening Star - Bearish", &[(99.,100.25,98.75,100.), (100.,104.25,99.75,104.), (105.,106.,104.5,105.5), (104.5,104.75,101.,101.5)]),
+            ("Falling Three Methods - Bearish", &[(99.,100.25,98.75,100.), (104.,104.5,99.5,100.), (101.,101.75,100.75,101.5), (101.,101.75,100.75,101.5), (101.,101.75,100.75,101.5), (101.5,101.75,98.5,99.)]),
             ("Hammer - Bullish", &[(100.,102.,100.,102.), (100.,100.5,98.,100.5)]),
             ("Hanging Man - Bearish", &[(100.,102.,100.,102.), (100.,100.5,98.,100.5)]),
             ("Inverted Hammer - Bullish", &[(100.,102.,100.,102.), (100.,102.5,100.,100.5)]),
@@ -1182,6 +1550,9 @@ mod tests {
                             .set_input("body_average", InputValue::Choice(1))
                             .unwrap();
                     }
+                    study
+                        .set_input("atr_ready", InputValue::Toggle(false))
+                        .unwrap();
                     study.calculate(&data);
                     let marked: Vec<_> = (0..data.len())
                         .filter(|&i| study.alert_condition(0, i) == Some(true))
@@ -1225,6 +1596,9 @@ mod tests {
                     for trend in [0, 1] {
                         let mut study = factory.create(name).unwrap();
                         study.set_input("trend", InputValue::Choice(trend)).unwrap();
+                        study
+                            .set_input("atr_ready", InputValue::Toggle(false))
+                            .unwrap();
                         study.calculate(&data);
                         assert!(
                             (0..data.len()).all(|i| study.alert_condition(0, i) == Some(false)),
@@ -1399,6 +1773,10 @@ mod tests {
             study
                 .set_input("label_offset", InputValue::Toggle(offset))
                 .unwrap();
+            // Anchor placement remains available before ATR is ready when requested.
+            study
+                .set_input("atr_ready", InputValue::Toggle(false))
+                .unwrap();
             study.calculate(&data);
             assert!((study.values().value(0, data.len() - 1).unwrap() - expected).abs() < 1e-9);
         }
@@ -1409,6 +1787,8 @@ mod tests {
     fn single_pattern_backgrounds_follow_the_bars_after_a_formation() {
         use crate::studies::{IndicatorFactory, StudyTemplate};
         let names = [
+            "Evening Star - Bearish",
+            "Falling Three Methods - Bearish",
             "Falling Window - Bearish",
             "Harami - Bearish",
             "Harami - Bullish",
@@ -1445,7 +1825,15 @@ mod tests {
         for name in names {
             let row = CASES.iter().find(|r| r.0 == name).unwrap();
             let formation = row.3;
-            let mut data = walk((0..40).map(|i| 100. + f64::from(i % 2)));
+            let first = if matches!(
+                name,
+                "Evening Star - Bearish" | "Falling Three Methods - Bearish"
+            ) {
+                60
+            } else {
+                40
+            };
+            let mut data = walk((0..first).map(|i| 100. + (i % 2) as f64));
             data.extend(
                 formation
                     .iter()
@@ -1458,13 +1846,17 @@ mod tests {
             for following in 0..formation.len() {
                 if following > 0 {
                     let len = data.len();
-                    let close = data.last().unwrap().close;
-                    data.push(Bar::new(Utc::now(), close, close, close, close, 1.));
+                    if first == 60 {
+                        data.push(separator());
+                    } else {
+                        let close = data.last().unwrap().close;
+                        data.push(Bar::new(Utc::now(), close, close, close, close, 1.));
+                    }
                     study.update(&data, len);
                 }
                 assert_eq!(
                     tinted(study.as_ref(), &data),
-                    (40..=40 + following).collect::<Vec<_>>(),
+                    (first..=first + following).collect::<Vec<_>>(),
                     "{name}: {following}"
                 );
                 assert_eq!(study.alert_condition(0, completion.len() - 1), Some(true));
@@ -1484,12 +1876,15 @@ mod tests {
             study.calculate(&completion);
             assert_eq!(
                 tinted(study.as_ref(), &completion),
-                (40..completion.len()).collect::<Vec<_>>(),
+                (first..completion.len()).collect::<Vec<_>>(),
                 "{name}: immediate"
             );
             if name == "Falling Window - Bearish" {
                 let mut gapped = completion.clone();
                 gapped.insert(41, Bar::whitespace(Utc::now()));
+                study
+                    .set_input("consecutive_candles", InputValue::Toggle(false))
+                    .unwrap();
                 study
                     .set_input("background_reveal", InputValue::Toggle(true))
                     .unwrap();
@@ -1502,6 +1897,8 @@ mod tests {
                 assert_eq!(study.alert_condition(0, 42), Some(true));
             }
             if [
+                "Evening Star - Bearish",
+                "Falling Three Methods - Bearish",
                 "Falling Window - Bearish",
                 "Morning Star - Bullish",
                 "Rising Three Methods - Bullish",
@@ -1515,7 +1912,7 @@ mod tests {
                 study.update(&completion, completion.len());
                 assert_eq!(
                     tinted(study.as_ref(), &completion),
-                    [40],
+                    [first],
                     "{name}: truncation"
                 );
                 let mut corrected = completion.clone();
@@ -1740,7 +2137,8 @@ mod tests {
 
     /// With Consecutive candles only on, a bar without finite prices inside a formation prevents
     /// its mark, label, alert and Background, while adjacent candles still form it; off, as for
-    /// new studies and saves made before the choice, the bar is skipped. Each row holds over a
+    /// saves made before the choice, the bar is skipped. New studies require consecutive candles.
+    /// Each row holds over a
     /// full calculation, an appended bar, live and historical corrections, a saved template and a
     /// chart.
     #[test]
@@ -1766,11 +2164,9 @@ mod tests {
             study
                 .set_input("background_reveal", InputValue::Toggle(false))
                 .unwrap();
-            if on {
-                study
-                    .set_input("consecutive_candles", InputValue::Toggle(true))
-                    .unwrap();
-            }
+            study
+                .set_input("consecutive_candles", InputValue::Toggle(on))
+                .unwrap();
             study
         };
         let consecutive = |study: &dyn Indicator| {
@@ -1803,7 +2199,17 @@ mod tests {
             ("Evening Doji Star - Bearish", "EDS",
                 &[(100.0, 104.25, 99.75, 104.0), (105.0, 106.0, 104.5, 105.0625), (104.5, 104.75, 101.0, 101.5)]),
         ];
-        for (label, abbr, formation) in rows {
+        let additional = LABEL_CASES.iter().filter_map(|&(label, abbr)| {
+            let formation = CASES.iter().find(|row| row.0 == label).unwrap().3;
+            (formation.len() > 1).then_some((label, abbr, formation))
+        });
+        for (label, abbr, formation) in rows.into_iter().chain(additional) {
+            let fresh = single(label);
+            assert_eq!(
+                consecutive(fresh.as_ref()),
+                Some(InputValue::Toggle(true)),
+                "{label}: fresh"
+            );
             let n = formation.len();
             let found = |tinted: Vec<usize>| -> Outcome {
                 (Some(true), true, Some(abbr.to_owned()), tinted)
@@ -1821,6 +2227,52 @@ mod tests {
                 data.push(candle(&formation[n - 1]));
                 data
             };
+            // Correct an unavailable penultimate candle both in history and while it is live.
+            for unavailable in [&nan_open, &blank] {
+                let mut data = adjacent.clone();
+                let penultimate = data.len() - 2;
+                data[penultimate] = unavailable.clone();
+                let last = data.len() - 1;
+                let mut fresh = single(label);
+                fresh.calculate(&data);
+                assert_eq!(
+                    fresh.alert_condition(0, last),
+                    Some(false),
+                    "{label}: penultimate gap"
+                );
+                assert!(fresh.values().value(0, last).is_none());
+                assert!(fresh.plot_text(0, last).is_none());
+                assert!((40..data.len()).all(|bar| fresh.values().value(1, bar).is_none()));
+                for on in [false, true] {
+                    let mut corrected = study(label, on);
+                    corrected.calculate(&data);
+                    let mut filled = adjacent.clone();
+                    corrected.update(&filled, penultimate);
+                    same_as_fresh(corrected.as_ref(), &filled);
+                    assert_eq!(
+                        corrected.alert_condition(0, last),
+                        Some(true),
+                        "{label}: history filled"
+                    );
+                    corrected.calculate(&data[..last]);
+                    corrected.update(&filled[..last], penultimate);
+                    corrected.update(&filled, last);
+                    same_as_fresh(corrected.as_ref(), &filled);
+                    assert_eq!(
+                        corrected.alert_condition(0, last),
+                        Some(true),
+                        "{label}: live filled"
+                    );
+                    filled[last] = unavailable.clone();
+                    corrected.update(&filled, last);
+                    same_as_fresh(corrected.as_ref(), &filled);
+                    assert_eq!(
+                        corrected.alert_condition(0, last),
+                        Some(false),
+                        "{label}: withdrawn"
+                    );
+                }
+            }
             let gap = 40 + n - 1;
             assert_eq!(
                 study(label, false).alert_conditions(),
@@ -1941,7 +2393,7 @@ mod tests {
         }
     }
 
-    /// A pattern study starts on SMA50, offers no pattern type or toggles, and restores a
+    /// A pattern study starts on SMA50, offers no pattern type or per-pattern toggles, and restores a
     /// changed rule. Older combined studies keep their trend, side and individual toggles. Kicking -
     /// Bearish and Marubozu White - Bullish saved with the trend rule and three lines restore
     /// without the rule, with their side's colour, and mark the same bar. Dark Cloud Cover -
@@ -2002,7 +2454,16 @@ mod tests {
 
         let mut study = IndicatorFactory::new().create("Hammer - Bullish").unwrap();
         let ids: Vec<String> = study.inputs().into_iter().map(|input| input.id).collect();
-        assert_eq!(ids, ["trend", "body_average", "label_offset"]);
+        assert_eq!(
+            ids,
+            [
+                "trend",
+                "recent_labels",
+                "atr_ready",
+                "body_average",
+                "label_offset"
+            ]
+        );
         // Close 89.5 < SMA(50) 113.51, but SMA(50) > SMA(200) 92.5925.
         assert_eq!(marks(&mut study, &turned, 0).as_deref(), Some("H"));
         // After a rise SMA(50) is 75.29, below the hammer's close.
@@ -2079,6 +2540,36 @@ mod tests {
             let name = template.name.as_str();
             let mut restored = template.create().unwrap();
             assert_eq!(restored.registered_name(), name);
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "atr_ready")
+                    .unwrap()
+                    .value,
+                InputValue::Toggle(false),
+                "{name}"
+            );
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == "recent_labels")
+                    .unwrap()
+                    .value,
+                InputValue::Toggle(false),
+                "{name}"
+            );
+            let consecutive = restored
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "consecutive_candles");
+            assert_eq!(
+                consecutive.map(|input| input.value),
+                matches!(name, "Kicking - Bearish" | "Engulfing - Bearish")
+                    .then_some(InputValue::Toggle(false)),
+                "{name}"
+            );
             if let Some(input) = restored
                 .inputs()
                 .iter()
@@ -2158,6 +2649,35 @@ mod tests {
             }
         }
 
+        // Captured on origin/main 18730ee82, after body-average and Background choices.
+        let harami = r#"{"name":"Harami - Bearish","inputs":[["trend",{"Choice":2}],["body_average",{"Choice":0}],["label_offset",{"Toggle":true}],["consecutive_candles",{"Toggle":false}],["background_reveal",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[25,6,7,26],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,3,4,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let template: StudyTemplate = serde_json::from_str(harami).unwrap();
+        let mut restored = template.create().unwrap();
+        let (data, completions) = repeated("Harami - Bearish");
+        for _ in 0..2 {
+            restored.calculate(&data);
+            let labelled: Vec<_> = (0..data.len())
+                .filter(|&bar| restored.plot_text(0, bar).is_some())
+                .collect();
+            assert_eq!(labelled, completions, "earlier unlimited labels");
+            assert_eq!(restored.settings(), template.settings);
+            let json =
+                serde_json::to_string(&StudyTemplate::from_study(restored.as_ref())).unwrap();
+            restored = serde_json::from_str::<StudyTemplate>(&json)
+                .unwrap()
+                .create()
+                .unwrap();
+        }
+        let mut gapped = data[..62].to_vec();
+        gapped.insert(61, Bar::whitespace(Utc::now()));
+        restored.calculate(&gapped);
+        assert_eq!(
+            restored.alert_condition(0, 62),
+            Some(true),
+            "earlier skipped candle"
+        );
+        assert_eq!(restored.plot_text(0, 62).as_deref(), Some("BH"));
+
         // Saved on origin/main b6346e7a9, before Consecutive candles only: Dark Cloud Cover -
         // Bearish without trend detection restores with the choice off and still finds the
         // pattern across a whitespace bar.
@@ -2227,6 +2747,8 @@ mod tests {
             if !trendless.contains(&label) {
                 expected.push("trend");
             }
+            expected.push("recent_labels");
+            expected.push("atr_ready");
             if !average_free.contains(&label) {
                 expected.push("body_average");
             }
@@ -2251,6 +2773,15 @@ mod tests {
                 expected.push("background_reveal");
             }
             assert_eq!(ids, expected, "{label}");
+            if !one_candle.contains(&label) {
+                let input = study
+                    .inputs()
+                    .into_iter()
+                    .find(|input| input.id == "consecutive_candles")
+                    .unwrap();
+                assert_eq!(input.value, InputValue::Toggle(true), "{label}");
+                assert_eq!(input.default, InputValue::Toggle(true), "{label}");
+            }
             let (side, color, shape) = if label.ends_with(" - Bullish") {
                 ("Bullish", palette::LIGHT_BLUE, PlotType::TriangleUp)
             } else if label.ends_with(" - Bearish") {
