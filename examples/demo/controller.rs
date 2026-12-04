@@ -11385,7 +11385,7 @@ mod tests {
                 .unwrap();
             assert!(hidden.locked && !hidden.visible);
             hidden.visible = true;
-            frame(&mut app, vec![]).drop_without_applying_deltas();
+            // Only the first frame has the path: later unchanged frames reuse its mesh.
             let output = frame(&mut app, vec![]);
             let old_up = app
                 .chart
