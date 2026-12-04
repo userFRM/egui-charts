@@ -7011,6 +7011,12 @@ fn heatmap_refreshes_each_depth_event_before_the_cadence_closes() {
             0
         );
     }
+    // A reload drops the open strip with the depth it showed.
+    let strip = |chart: &Chart| chart.feed_link.as_ref().unwrap().depth_preview.is_some();
+    assert!(strip(&chart));
+    chart.reload_feed();
+    frames.run(&mut chart);
+    assert!(!strip(&chart));
 }
 
 /// Releasing history frees its textures, restarts paging and leaves the open sample intact.
