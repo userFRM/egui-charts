@@ -7870,6 +7870,10 @@ mod tests {
             ("Bull Bear Power", Change::Zero),
             ("SMI", Change::Precision),
             (
+                "GK Vol",
+                Change::Inputs(&[("Market closed fraction", "closed_fraction", 0.25)]),
+            ),
+            (
                 "Trend Strength Index",
                 Change::Inputs(&[("Length", "period", 7.0)]),
             ),
@@ -8017,7 +8021,7 @@ mod tests {
                     .as_ref()
                     .expect("a formatted demo reading");
                 assert_eq!(
-                    text.rsplit_once('.').unwrap().1.len(),
+                    text.trim_end_matches('%').rsplit_once('.').unwrap().1.len(),
                     precision,
                     "{name}: {text}"
                 );

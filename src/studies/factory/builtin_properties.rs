@@ -451,6 +451,13 @@ fn every_update_equals_a_fresh_calculate() {
                 .with_lines(true, true, true),
         )
     };
+    let closed_fraction = || -> Box<dyn Indicator> {
+        let mut study = OhlcVolatility::new(5);
+        study
+            .set_input("closed_fraction", InputValue::Number(0.25))
+            .unwrap();
+        Box::new(study)
+    };
     // The catalogue's extension finds its swings by bars, here 2 on each side.
     #[cfg(feature = "drawings")]
     let bar_swings = || -> Box<dyn Indicator> {
@@ -463,6 +470,7 @@ fn every_update_equals_a_fresh_calculate() {
     studies.push(pivot_labels());
     studies.push(zigzag_labels());
     studies.push(session_labels());
+    studies.push(closed_fraction());
     #[cfg(feature = "drawings")]
     studies.push(bar_swings());
     for study in &studies {
@@ -482,6 +490,7 @@ fn every_update_equals_a_fresh_calculate() {
     twins.push(pivot_labels());
     twins.push(zigzag_labels());
     twins.push(session_labels());
+    twins.push(closed_fraction());
     #[cfg(feature = "drawings")]
     twins.push(bar_swings());
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
