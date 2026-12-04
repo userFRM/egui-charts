@@ -6499,6 +6499,7 @@ fn completed_footprints_survive_raw_eviction_and_history_overlap() {
 }
 
 /// A mid-minute stream paints known quantities on the next frame, then history owns them once.
+/// Prepared history answering before the stream starts shows the forming minute live as well.
 #[cfg(feature = "studies")]
 #[test]
 fn forming_partial_minute_is_live_and_history_replaces_it() {
@@ -6507,17 +6508,7 @@ fn forming_partial_minute_is_live_and_history_replaces_it() {
         OrderSide::{Buy, Sell},
         ProfileRows,
     };
-    for kind in [ChartType::VolumeFootprint, ChartType::SessionVolumeProfile] {
-        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, false);
-        let start = bars(5)[4].time;
-        let fill = |second, price, size, side, id| {
-            Tick::new(start + TimeDelta::seconds(second), price, size, side).with_id(id)
-        };
-        let live = vec![
-            fill(30, 104.0, 2.0, Some(Sell), 3),
-            fill(31, 104.0, 5.0, Some(Buy), 4),
-            fill(32, 105.0, 3.0, None, 5),
-        ];
+    let style = |chart: &mut Chart| {
         let mut params = chart.chart_type_params().clone();
         params.footprint_modes = vec![FootprintMode::BidAsk];
         params.footprint_color_by = FootprintColor::Side;
@@ -6530,19 +6521,33 @@ fn forming_partial_minute_is_live_and_history_replaces_it() {
         settings.values = true;
         chart.set_trade_profile_settings(settings);
         chart.set_visible_logical_range(crate::model::LogicalRange::new(1.5, 4.5));
+    };
+    let painted = |frames: &mut Frames, chart: &mut Chart| -> Vec<String> {
+        frames.time += 1.0 / 60.0;
+        (shapes(&frames.ctx, chart, frames.time, Vec::new()).iter())
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    for kind in [ChartType::VolumeFootprint, ChartType::SessionVolumeProfile] {
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, false);
+        let start = bars(5)[4].time;
+        let fill = |second, price, size, side, id| {
+            Tick::new(start + TimeDelta::seconds(second), price, size, side).with_id(id)
+        };
+        let live = vec![
+            fill(30, 104.0, 2.0, Some(Sell), 3),
+            fill(31, 104.0, 5.0, Some(Buy), 4),
+            fill(32, 105.0, 3.0, None, 5),
+        ];
+        style(&mut chart);
         for trade in &live {
             feed.sink().push_tick(trade.clone());
         }
-        frames.time += 1.0 / 60.0;
-        let drawn = shapes(&frames.ctx, &mut chart, frames.time, Vec::new());
-        let texts: Vec<_> = drawn
-            .iter()
-            .filter_map(|shape| match shape {
-                egui::Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.contains(&"2 × 5"), "{kind:?}: {texts:?}");
+        let texts = painted(&mut frames, &mut chart);
+        assert!(texts.iter().any(|s| s == "2 × 5"), "{kind:?}: {texts:?}");
         assert!(
             texts.iter().any(|s| s.contains("Partial")),
             "{kind:?}: {texts:?}"
@@ -6574,16 +6579,8 @@ fn forming_partial_minute_is_live_and_history_replaces_it() {
                 true,
             )));
         feed.sink().push_tick(fill(35, 104.0, 4.0, Some(Buy), 6));
-        frames.time += 1.0 / 60.0;
-        let drawn = shapes(&frames.ctx, &mut chart, frames.time, Vec::new());
-        let texts: Vec<_> = drawn
-            .iter()
-            .filter_map(|shape| match shape {
-                egui::Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.contains(&"13 × 16"), "{kind:?}: {texts:?}");
+        let texts = painted(&mut frames, &mut chart);
+        assert!(texts.iter().any(|s| s == "13 × 16"), "{kind:?}: {texts:?}");
         let view = chart
             .feed_link
             .as_ref()
@@ -6595,6 +6592,54 @@ fn forming_partial_minute_is_live_and_history_replaces_it() {
         assert!(view.complete_at(start));
         let bar = view.bar_at(start).unwrap();
         assert_eq!((bar.bid, bar.ask, bar.unknown), (13.0, 16.0, 3.0));
+    }
+    // Prepared history answers before the stream starts, with or without trade history on demand.
+    for (kind, on_demand) in [ChartType::VolumeFootprint, ChartType::SessionVolumeProfile]
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+    {
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, on_demand);
+        let start = bars(5)[4].time;
+        let fill = |second, size, side, id| {
+            Tick::new(start + TimeDelta::seconds(second), 104.0, size, Some(side)).with_id(id)
+        };
+        let history = [fill(1, 11.0, Sell, 1), fill(2, 7.0, Buy, 2)];
+        style(&mut chart);
+        feed.footprints
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(prepared_page(
+                &history,
+                start + TimeDelta::seconds(20),
+                true,
+            )));
+        frames.run(&mut chart);
+        let live = [fill(30, 2.0, Sell, 3), fill(31, 5.0, Buy, 4)];
+        for trade in &live {
+            feed.sink().push_tick(trade.clone());
+        }
+        let texts = painted(&mut frames, &mut chart);
+        assert!(texts.iter().any(|s| s == "13 × 12"), "{kind:?}: {texts:?}");
+        assert!(
+            texts.iter().any(|s| s.contains("Partial")),
+            "{kind:?}: {texts:?}"
+        );
+        assert!(prepared_view(&chart).live_partial_at(start), "{kind:?}");
+        if on_demand {
+            continue;
+        }
+        let full: Vec<_> = history.into_iter().chain(live).collect();
+        (feed.trades.lock().unwrap().remove(0)).send(Ok(TradePage::new(full, false)));
+        frames.run(&mut chart);
+        let view = prepared_view(&chart);
+        assert!(view.complete_at(start), "{kind:?}");
+        let bar = view.bar_at(start).unwrap();
+        assert_eq!(
+            (bar.bid, bar.ask, bar.unknown),
+            (13.0, 12.0, 0.0),
+            "{kind:?}"
+        );
     }
     // A recent prepared page keeps a known partial prefix whose raw fills have expired;
     // the older complete page then replaces that prefix, rather than adding it again.

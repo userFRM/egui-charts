@@ -789,12 +789,12 @@ impl Footprint {
                     .retained_until()
                     .is_none_or(|until| trade.ts >= until)
             })
-            .map(|trade| after(trade.ts));
+            .map(|trade| trade.ts);
         if let Some(retained) = retained {
             missing(
                 self,
                 retained.max(before),
-                stream.unwrap_or(DateTime::<Utc>::MAX_UTC),
+                stream.map_or(DateTime::<Utc>::MAX_UTC, after),
             );
         }
         // Once a stream begins, only the open-ended join gains a known upper boundary.
@@ -802,10 +802,15 @@ impl Footprint {
             && end == DateTime::<Utc>::MAX_UTC
             && let Some(first) = stream
         {
-            let from = first.max(from);
+            let from = after(first).max(from);
             let revision = self.revision();
             self.cover_missing(from, end);
             if self.revision() != revision {
+                // Prepared history answered first: the first execution's bar shows its known
+                // rows live until history certifies them; a reconnect gap stays missing.
+                if trades.retained_until().is_none() {
+                    self.joined = Some(self.place(first));
+                }
                 changed = Some(changed.map_or(from, |first| first.min(from)));
             }
         }
