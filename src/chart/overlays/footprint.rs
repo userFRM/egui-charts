@@ -680,6 +680,7 @@ pub(crate) fn render_footprint_read(
                             .then_some((rect, config.neutral_color.gamma_multiply(0.12))),
                         Some((fill, color.gamma_multiply(0.5))),
                         None,
+                        None,
                     ];
                     if steps && (ladder || *mode == FootprintMode::Volume) {
                         fills[1] = Some((fill, shades[side]));
@@ -687,6 +688,30 @@ pub(crate) fn render_footprint_read(
                         let (bid, ask) = fill.split_left_right_at_x(fill.center().x);
                         fills[1] = Some((bid, shades[0]));
                         fills[2] = Some((ask, shades[1]));
+                    } else if config.color_by == FootprintColor::SideVolume {
+                        if ladder {
+                            fills[1] = Some((
+                                fill,
+                                [config.bid_color, config.ask_color][side].gamma_multiply(0.5),
+                            ));
+                        } else {
+                            let total = row.volume();
+                            let share = |volume| {
+                                if total > 0.0 {
+                                    (volume / total) as f32
+                                } else {
+                                    0.0
+                                }
+                            };
+                            let sell_end = fill.left() + fill.width() * share(row.bid);
+                            let buy_start =
+                                fill.left() + fill.width() * share(row.bid + row.unknown);
+                            let (sell, rest) = fill.split_left_right_at_x(sell_end);
+                            let (unknown, buy) = rest.split_left_right_at_x(buy_start);
+                            fills[1] = Some((sell, config.bid_color.gamma_multiply(0.5)));
+                            fills[2] = Some((unknown, config.neutral_color.gamma_multiply(0.5)));
+                            fills[3] = Some((buy, config.ask_color.gamma_multiply(0.5)));
+                        }
                     } else if matches!(
                         config.color_by,
                         FootprintColor::LargerSide | FootprintColor::Side
@@ -1589,7 +1614,8 @@ fn cell_color(
         FootprintColor::Fixed
         | FootprintColor::VolumeSteps
         | FootprintColor::LargerSide
-        | FootprintColor::Side => config.neutral_color,
+        | FootprintColor::Side
+        | FootprintColor::SideVolume => config.neutral_color,
         FootprintColor::DeltaOpacity if row.delta() == 0.0 => config.neutral_color,
         FootprintColor::DeltaOpacity => {
             let side = if row.delta() > 0.0 {
@@ -5562,6 +5588,104 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The optional preset splits literal known sides and preserves the old equal-half style.
+    #[test]
+    fn sell_buy_profile_preset_paints_proportional_sides_and_unknowns() {
+        let mut params = ChartTypeParams::default();
+        params.apply_sell_buy_profile();
+        assert_eq!(params.footprint_modes, [FootprintMode::BidAsk]);
+        assert_eq!(params.footprint_colors, [None; 4]);
+        let legacy: ChartTypeParams = serde_json::from_str(r#"{"footprint_modes":["BidAsk"],"footprint_color_by":"Side","footprint_profile":true}"#).unwrap();
+        assert_eq!(legacy.footprint_color_by, FootprintColor::Side);
+        assert_eq!(
+            serde_json::from_str::<ChartTypeParams>(&serde_json::to_string(&legacy).unwrap())
+                .unwrap(),
+            legacy
+        );
+        assert_eq!(
+            ChartTypeParams::default().footprint_color_by,
+            FootprintColor::VolumeSteps
+        );
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            let mut config = FootprintConfig::from_chart_params(
+                &params,
+                [
+                    Color32::GREEN,
+                    Color32::RED,
+                    theme.chart.axis_text,
+                    Color32::GRAY,
+                ],
+                1,
+            );
+            config.font_size = [12.0, 12.0];
+            config.abbreviate = false;
+            let time = "2026-01-05T10:00:00Z".parse().unwrap();
+            let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
+            for (price, size, side) in [
+                (100.0, 2.0, Some(OrderSide::Sell)),
+                (100.0, 3.0, None),
+                (100.0, 5.0, Some(OrderSide::Buy)),
+                (101.0, 20.0, Some(OrderSide::Buy)),
+            ] {
+                flow.push(&Tick::new(time, price, size, side)).unwrap();
+            }
+            let bars = [Bar::new(time, 100.0, 101.0, 100.0, 101.0, 30.0)];
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 400.0));
+            let map = ChartMapping::new(
+                rect,
+                120.0,
+                0,
+                0,
+                0.0,
+                PriceMap::new(
+                    PriceTransform::default(),
+                    PriceRange::new(99.0, 104.0),
+                    0.0,
+                    400.0,
+                    false,
+                ),
+            );
+            let ctx = egui::Context::default();
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| render_footprint(ui.painter(), &map, &bars, &flow, &config),
+            );
+            output.textures_delta.clear();
+            let fills = quads(&output.shapes);
+            let y = map.price_to_y(100.5) + 2.0;
+            let width = |color| {
+                fills
+                    .iter()
+                    .filter(|(rect, ink)| *ink == color && rect.y_range().contains(y))
+                    .map(|(rect, _)| rect.width())
+                    .sum::<f32>()
+            };
+            let full = (120.0 * 0.92 - 0.5) * 0.5;
+            for (color, expected) in [
+                (Color32::RED.gamma_multiply(0.5), 0.2),
+                (Color32::GRAY.gamma_multiply(0.5), 0.3),
+                (Color32::GREEN.gamma_multiply(0.5), 0.5),
+            ] {
+                assert!(
+                    (width(color) / full - expected).abs() < 0.00001,
+                    "{color:?}: {} / {full}, expected {expected}",
+                    width(color)
+                );
+            }
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "2 × 5"))
+            );
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.stroke.width == 1.0 && r.rect.contains(pos2(map.idx_to_x(0), map.price_to_y(101.0))))));
         }
     }
 }

@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
+
 - When the host provides a symbol search service, the terminal’s study settings use it to pick a Symbol input. Other terminal hosts can still enter a symbol directly. ([#4619](https://github.com/userFRM/egui-charts/issues/4619))
 
 - The terminal’s Quick Search opens a Script editor for applying studies to the active chart, including volume studies that read lower intervals or ticks. Applying an edit keeps the study in its pane and restores its earlier calculation on Undo. With host storage, applied scripts reopen with saved layouts. Hosts can replace a study's calculation with `Chart::try_replace_indicator`, register personal studies with `IndicatorDialog::register_personal_study`, or hide Open and Save in the editor with `StudyEditor::with_apply_only`. ([#4671](https://github.com/userFRM/egui-charts/issues/4671))

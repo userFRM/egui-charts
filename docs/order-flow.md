@@ -83,6 +83,19 @@ side shaded in four strengths by where its volume falls in that side's range. Th
 dominates under the imbalance settings gets a strip along its outer edge, and two dotted lines mark the value area.
 `text_color` defaults to white, so set the theme's text colour on a light chart.
 
+### Sell x buy profile appearance
+
+In footprint display settings, **Sell x buy profile** applies one sell x buy numeric
+column over a horizontal histogram. Each row's width follows its total volume; the sell,
+neutral unknown and buy segments follow their quantities in that order. Theme side colours
+use half opacity and the POC has a thin outline. Hosts can apply the same appearance with
+`ChartTypeParams::apply_sell_buy_profile` and then `Chart::set_chart_type_params`.
+Grouping, font and statistics choices stay as configured.
+
+This preset is optional. The existing ladder default, equal-half **Side colours**, custom
+palettes and saved styles restore exactly as before. **Side proportions** is also available
+as a separate colouring choice. No study template upgrade or saved-layout migration is needed.
+
 ### Live partial quantities
 
 A stream attached mid-minute displays its known footprint quantities on the next frame.
