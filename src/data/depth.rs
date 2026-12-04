@@ -211,27 +211,45 @@ impl Book {
         Some([group(&self.bids, 0), group(&self.asks, u64::MAX)])
     }
 
-    /// The row of `ticks_per_row` integer ticks that `price` falls in on one side, numbered as
-    /// [`rows`](Self::rows) numbers it, and the sum of its levels in the order `rows` adds them.
-    /// `None` like `rows`.
-    pub(crate) fn row(&self, bid: bool, price: f64, ticks_per_row: u32) -> Option<(i64, f64)> {
+    /// The rows of `ticks_per_row` integer ticks that `levels` fall in on one side, each once,
+    /// numbered as [`rows`](Self::rows) numbers them, with the sum of their levels in the order
+    /// `rows` adds them. `changed` holds the rows, so a delta of many levels in one row sums that
+    /// row once. `None` like `rows`.
+    pub(crate) fn changed_rows<'a>(
+        &'a self,
+        bid: bool,
+        levels: &[OrderBookLevel],
+        ticks_per_row: u32,
+        changed: &'a mut Vec<i64>,
+    ) -> Option<impl Iterator<Item = (i64, f64)> + 'a> {
         let tick = self.tick?;
         self.sequence?;
         let ticks = i64::from(ticks_per_row);
-        let row = ((price / tick).round() as i64).div_euclid(ticks);
+        changed.clear();
+        for level in levels {
+            let row = ((level.price / tick).round() as i64).div_euclid(ticks);
+            if changed.last() != Some(&row) {
+                changed.push(row);
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
         let (side, order) = if bid {
             (&self.bids, 0)
         } else {
             (&self.asks, u64::MAX)
         };
-        let first = row.saturating_mul(ticks);
-        let [a, b] = [first, first.saturating_add(ticks - 1)].map(|t| t as u64 ^ 1 << 63 ^ order);
-        let from = side.partition_point(|(key, _)| *key < a.min(b));
-        let to = side.partition_point(|(key, _)| *key <= a.max(b));
-        let size = (side[from..to].iter().rev())
-            .map(|(_, level)| level.size)
-            .reduce(|a, b| (a + b).min(f64::MAX));
-        Some((row, size.unwrap_or(0.0)))
+        Some(changed.iter().map(move |&row| {
+            let first = row.saturating_mul(ticks);
+            let [a, b] =
+                [first, first.saturating_add(ticks - 1)].map(|t| t as u64 ^ 1 << 63 ^ order);
+            let from = side.partition_point(|(key, _)| *key < a.min(b));
+            let to = side.partition_point(|(key, _)| *key <= a.max(b));
+            let size = (side[from..to].iter().rev())
+                .map(|(_, level)| level.size)
+                .reduce(|a, b| (a + b).min(f64::MAX));
+            (row, size.unwrap_or(0.0))
+        }))
     }
 
     /// Holds `changes` for the next snapshot. A delta that does not extend the held run starts a

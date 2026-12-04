@@ -77,8 +77,15 @@ pub fn run(name: &str, frames: usize) {
         depth(frames);
         return;
     }
-    if name == "depth-history" || name == "order-history" {
-        depth_history(frames, name == "order-history");
+    if matches!(
+        name,
+        "depth-history" | "depth-history-grouped" | "order-history"
+    ) {
+        depth_history(
+            frames,
+            name == "order-history",
+            name == "depth-history-grouped",
+        );
         return;
     }
     if name == "breadth-update" {
@@ -404,8 +411,10 @@ fn depth(frames: usize) {
 }
 
 /// Depth updates into a liquidity heatmap chart: aggregate deltas, or order events with
-/// `orders`, so per-update work on the whole book or the whole order queue shows.
-fn depth_history(frames: usize, orders: bool) {
+/// `orders`, so per-update work on the whole book or the whole order queue shows. With
+/// `grouped`, one delta per measured frame changes all 10,000 levels of a book that fills one
+/// row, so work per changed level on that whole row shows.
+fn depth_history(frames: usize, orders: bool, grouped: bool) {
     use egui_charts::data::{
         Datafeed, DepthHistory, DepthHistoryConfig, HistoryPage, HistoryRequest, OrderEvent,
         OrderFilter, Reply, RestingOrder, Sink, Subscription,
@@ -437,6 +446,9 @@ fn depth_history(frames: usize, orders: bool) {
         .build();
     let mut config = DepthHistoryConfig::default();
     config.orders = orders.then(OrderFilter::default);
+    if grouped {
+        config.ticks_per_row = 10_000;
+    }
     chart.set_depth_history(Some(DepthHistory::new(config).unwrap()));
     chart.set_liquidity_heatmap(true);
     let level = |price, size| OrderBookLevel {
@@ -451,6 +463,10 @@ fn depth_history(frames: usize, orders: bool) {
         bids: (0..100).map(|i| level(1000.0 - i as f64, 10.0)).collect(),
         asks: (0..100).map(|i| level(1001.0 + i as f64, 10.0)).collect(),
     };
+    if grouped {
+        changes.bids = (0..10_000).map(|i| level(i as f64, 10.0)).collect();
+        changes.asks.clear();
+    }
     let resting = |id: u64| {
         let (side, price) = if id.is_multiple_of(2) {
             (OrderSide::Buy, 1000.0 - (id % 200) as f64 / 2.0)
@@ -460,15 +476,27 @@ fn depth_history(frames: usize, orders: bool) {
         RestingOrder::new(id, side, price, 1.0)
     };
     let mut sequence = 0;
+    let mut frame = 0;
+    let mut initialized = false;
     let samples = super::frame::run(vec2(1440.0, 900.0), pos2(700.0, 350.0), frames, |ui| {
+        frame += 1;
         if let Some(sink) = feed.0.lock().unwrap().as_ref() {
-            match (orders, sequence) {
-                (false, 0) => sink.push_depth_snapshot(0, changes.clone()),
-                (true, 0) => sink.push_order_snapshot(0, start, (0..2000).map(resting).collect()),
-                _ => {}
+            if !initialized {
+                if orders {
+                    sink.push_order_snapshot(0, start, (0..2000).map(resting).collect());
+                } else {
+                    sink.push_depth_snapshot(0, changes.clone());
+                }
+                initialized = true;
             }
             // One second of updates per frame, so each frame also closes a column.
-            let count = if orders { 200 } else { 1000 };
+            let count = if grouped {
+                i64::from(frame > super::frame::WARMUP)
+            } else if orders {
+                200
+            } else {
+                1000
+            };
             for _ in 0..count {
                 sequence += 1;
                 let ts = start + chrono::TimeDelta::milliseconds(sequence as i64 * 1000 / count);
@@ -480,6 +508,12 @@ fn depth_history(frames: usize, orders: bool) {
                         keep_priority: true,
                     };
                     sink.push_order_event(sequence as u64, ts, event);
+                } else if grouped {
+                    changes.ts = ts;
+                    for level in &mut changes.bids {
+                        level.size = 1.0 + (sequence % 7) as f64;
+                    }
+                    sink.push_depth_delta(sequence as u64, &changes);
                 } else {
                     let price = 1000.0 - (sequence % 100) as f64;
                     changes.ts = ts;

@@ -566,6 +566,8 @@ pub(crate) struct Sampler {
     stale: bool,
     /// Every row of aggregate depth, by side: at most as many as the book has levels.
     resting: [BTreeMap<i64, Aged>; 2],
+    /// Reused distinct row keys of one side's changed levels.
+    changed: Vec<i64>,
     /// Every order of an order-level source, by id, observed whatever the filter.
     orders: HashMap<u64, ObservedOrder>,
 }
@@ -579,6 +581,7 @@ impl Sampler {
             pending: None,
             stale: false,
             resting: Default::default(),
+            changed: Vec::new(),
             orders: HashMap::new(),
         }
     }
@@ -589,6 +592,7 @@ impl Sampler {
             .iter()
             .map(|side| side.len().saturating_mul(64))
             .fold(self.orders.len().saturating_mul(128), usize::saturating_add)
+            .saturating_add(self.changed.len().saturating_mul(size_of::<i64>()))
     }
 
     /// Whether an update stamped `ts` opens a period after the open one, so that `sample` reads
@@ -686,11 +690,14 @@ impl Sampler {
             return;
         };
         for (side, levels) in levels.into_iter().enumerate() {
-            for level in levels {
-                let Some((row, size)) = book.row(side == 0, level.price, ticks) else {
-                    self.lose();
-                    return;
-                };
+            if levels.is_empty() {
+                continue;
+            }
+            let Some(rows) = book.changed_rows(side == 0, levels, ticks, &mut self.changed) else {
+                self.lose();
+                return;
+            };
+            for (row, size) in rows {
                 let held = &mut self.resting[side];
                 if size <= 0.0 {
                     held.remove(&row);
@@ -699,6 +706,9 @@ impl Sampler {
                         .and_modify(|aged| aged.set(ts, size))
                         .or_insert_with(|| Aged::fresh(size, ts));
                 }
+            }
+            if self.changed.capacity() > super::depth::MAX_LEVELS {
+                self.changed = Vec::new();
             }
         }
     }
