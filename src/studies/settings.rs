@@ -4389,6 +4389,9 @@ mod tests {
             session
                 .set_input("extend_poc", InputValue::Toggle(true))
                 .unwrap();
+            session
+                .set_input("level_labels", InputValue::Toggle(true))
+                .unwrap();
             let mut studies = [
                 calculated(Box::new(session), true),
                 calculated(Box::new(VolProfileVisible::new(1)), true),
@@ -4401,6 +4404,12 @@ mod tests {
                 .map(|level| (level.bars, level.price))
                 .collect();
             assert_eq!(extended, [levels], "{name}");
+            let captioned: Vec<_> = studies[0]
+                .profile_level_labels(0..chart.len())
+                .into_iter()
+                .map(|(level, _)| (level.bars, level.price))
+                .collect();
+            assert_eq!(captioned, extended, "{name}");
             assert_eq!(profiles(&studies[1], view), [visible], "{name}");
             let marked: Vec<_> = studies[2]
                 .markers()
