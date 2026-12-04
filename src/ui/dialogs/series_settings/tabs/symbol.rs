@@ -77,7 +77,13 @@ impl SymbolTab {
                 Self::line_width_and_style(ui, line, "tpo_line_style");
             }
             Self::parameters(ui, settings);
-            if !settings.chart_type.is_time_independent() && !tpo {
+            if !settings.chart_type.is_time_independent()
+                && !tpo
+                && !matches!(
+                    settings.chart_type,
+                    ChartType::VolumeFootprint | ChartType::SessionVolumeProfile
+                )
+            {
                 let params = &mut settings.chart_type_params;
                 Self::switch(ui, "Executed volume labels", &mut params.bar_volume_labels);
                 Self::switch(ui, "Execution delta labels", &mut params.bar_delta_labels);
