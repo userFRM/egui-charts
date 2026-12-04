@@ -495,8 +495,9 @@ pub enum ProfileSource {
     /// Bar volume spread over each bar's high-low range, split by candle direction, from the
     /// chart's bars or from finer bars where they cover the chart bars.
     Estimated,
-    /// Volume of finer candles covering every chart bar of the span, spread over each candle's
-    /// high-low range and split by its direction, as a study whose source is candles reads it.
+    /// Candle volume spread over each candle's high-low range and split by its direction, from
+    /// finer candles where they cover the chart bars and from the chart's bars otherwise, as a
+    /// study whose source is candles reads it.
     Candles,
     /// Executed volume in each price row, split by aggressor side or, when a study selects it,
     /// candle direction, with unclassified volume
@@ -567,7 +568,7 @@ pub struct VolumeProfile {
     fixed_height: bool,
     /// Session study value areas stop before the next adjacent row exceeds their target.
     pub(crate) bounded_value_area: bool,
-    /// Built from finer candles covering every chart bar, as a study's candle source reads them.
+    /// Built from candles because a study's volume source selects them.
     pub(crate) candles: bool,
     /// Original price of an all-flat span, before padding its grid.
     flat_price: Option<f64>,

@@ -14,8 +14,9 @@
 //! [`ProfileInput`] tells how much of a profile the finer bars cover.
 //! The chart notes each profile "Estimated from bars", also when finer bars cover all of it:
 //! they narrow the estimate without making it exact. Session profiles instead read candles by
-//! default, as their Volume source input selects: one whose chart bars all have finer bars
-//! reports the [`Candles`](ProfileSource::Candles) source, which the chart does not note.
+//! default, as their Volume source input selects, finer ones where held and the chart's bars
+//! otherwise, and report the [`Candles`](ProfileSource::Candles) source, which the chart does not
+//! note.
 //! Where the chart holds the executions of a profile's bars, through
 //! [`Indicator::order_flow_inputs`], other profiles and session profiles with the Trades source
 //! sum them instead, in rows of whole ticks: the Height input, or Height in ticks, rounded to
@@ -2067,8 +2068,8 @@ impl ProfileStudy {
                 if covered == 0 {
                     self.count_one_bar(&range, &mut profile);
                 }
-                // Candles are the source the profile asked for, so complete coverage is no estimate.
-                profile.candles = !self.trades && covered == range.len();
+                // The study asked for candles, so the chart notes no estimate.
+                profile.candles = !self.trades;
                 profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
                     bars: range.clone(),
@@ -2117,6 +2118,7 @@ impl ProfileStudy {
                     continue;
                 };
                 self.count_one_bar(&range, &mut profile);
+                profile.candles = !self.trades;
                 profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
                     bars: range.clone(),
@@ -6000,8 +6002,8 @@ mod rendering_tests {
         assert_eq!(other.profile_inputs(0..2)[0].coverage, 0.0);
     }
     /// A session profile reads candles by default: finer candles over the whole session, up when
-    /// they close at or above their open, with no source note once they cover every bar, and the
-    /// chart's bars without them. Trades reads the executions held, here for the last bar only.
+    /// they close at or above their open, and the chart's bars without them, both with no source
+    /// note. Trades reads the executions held, here for the last bar only.
     #[test]
     fn session_profiles_read_candles_unless_trades_are_chosen() {
         use crate::data::ProfileSource;
@@ -6036,7 +6038,7 @@ mod rendering_tests {
         );
         type Expected = (ProfileSource, f64, Vec<f64>, Vec<f64>);
         let candles: Expected = (ProfileSource::Candles, 100.0, fine_up, fine_down);
-        let estimated: Expected = (ProfileSource::Estimated, 100.0, bars_up, bars_down);
+        let chart_bars: Expected = (ProfileSource::Candles, 100.0, bars_up, bars_down);
         let partial: Expected = (
             ProfileSource::Executions { complete: false },
             102.5,
@@ -6045,7 +6047,7 @@ mod rendering_tests {
         );
         for (label, source, finer, expected) in [
             ("finer candles", None, true, candles),
-            ("chart candles", None, false, estimated),
+            ("chart candles", None, false, chart_bars),
             ("trades", Some(1), true, partial),
         ] {
             for mut study in [
