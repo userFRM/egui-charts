@@ -41,7 +41,7 @@ glyphs! {
             &[(12., 2.), (22., 12.), (15., 12.), (15., 22.), (9., 22.), (9., 12.), (2., 12.)],
             &[[0, 1, 6], [5, 2, 3], [5, 3, 4]]
         );
-        "icon:solid-arrow-down", "Arrow down" => (
+        "icon:solid-arrow-down", "Solid arrow down" => (
             &[(9., 2.), (15., 2.), (15., 12.), (12., 22.), (2., 12.), (9., 12.), (22., 12.)],
             &[[0, 1, 2], [3, 4, 5], [2, 6, 3], [5, 0, 2], [2, 3, 5]]
         );
@@ -1223,14 +1223,10 @@ mod tests {
                 .filter(|g| g.id.starts_with("icon:"))
                 .collect();
             assert_eq!(icons.len(), 212);
-            assert_eq!(
-                icons
-                    .iter()
-                    .map(|g| g.id)
-                    .collect::<std::collections::HashSet<_>>()
-                    .len(),
-                212
-            );
+            // Persistent IDs, and the names cells show and announce, each tell icons apart.
+            let (ids, names): (std::collections::HashSet<_>, std::collections::HashSet<_>) =
+                icons.iter().map(|g| (g.id, g.name)).unzip();
+            assert_eq!((ids.len(), names.len()), (212, 212));
             let mut groups = Vec::new();
             for g in &icons {
                 if groups.last().map(|&(name, _)| name) != Some(g.category) {
