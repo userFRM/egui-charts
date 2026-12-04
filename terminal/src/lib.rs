@@ -216,19 +216,19 @@ impl Terminal {
         self
     }
 
-    /// Keeps drawings, settings, layouts and templates in `service`. Before the application
-    /// closes, wait until [`flush_storage`](Self::flush_storage) returns `true`, or edits still
-    /// being written are lost.
+    /// Keeps drawings, settings, layouts, templates and applied scripts in `service`. Before the
+    /// application closes, wait until [`flush_storage`](Self::flush_storage) returns `true`, or
+    /// edits still being written are lost.
     pub fn with_storage(mut self, service: Arc<dyn Storage>) -> Self {
         self.settings = Some(SettingsStore::new(service.clone()));
         self.services.storage = Some(service);
         self
     }
 
-    /// Writes changed drawings and settings now and retries failed writes, taking in the answers
-    /// storage gave already without waiting for others. Returns `true` once storage has
-    /// acknowledged the drawings of every chart and the settings, and at once without
-    /// [`with_storage`](Self::with_storage).
+    /// Writes changed drawings and settings now and retries their failed writes. Receives replies
+    /// already sent by storage, including for applied scripts. Returns `true` once storage has
+    /// acknowledged the drawings of every chart, settings and applied scripts, or immediately
+    /// without [`with_storage`](Self::with_storage). Apply a script again to retry a failed write.
     ///
     /// Dropping the terminal does this once without waiting, so a write queued behind an
     /// unanswered one is lost. To keep every edit, a host waits for `true` before it lets the
@@ -247,6 +247,9 @@ impl Terminal {
         }
         for chart in &mut self.charts {
             flushed &= chart.flush_stored_drawings();
+        }
+        if let Some(ctx) = self.ctx.clone() {
+            flushed &= self.poll_script_storage(&ctx);
         }
         flushed
     }

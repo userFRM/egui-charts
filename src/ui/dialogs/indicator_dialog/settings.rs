@@ -88,6 +88,8 @@ pub struct IndicatorSettingsDialog {
     symbols: Vec<Instrument>,
     /// The id of the input the open search fills.
     symbol_target: Option<String>,
+    /// Where the dialog sat when last shown, after the modal kept it inside the window.
+    rect: Option<egui::Rect>,
     overlay: bool,
     price_scale: bool,
     original: Option<crate::studies::StudySettingsSnapshot>,
@@ -372,6 +374,23 @@ impl IndicatorSettingsDialog {
         true
     }
 
+    /// The screen rectangle of the dialog as last shown, for a host window that must not cover
+    /// it. The modal moves the dialog to fit small windows, so this is not where it was asked
+    /// to open. `None` while no edit is open.
+    pub fn rect(&self) -> Option<egui::Rect> {
+        self.edit.as_ref().and(self.rect)
+    }
+
+    /// Whether a picker opened from the dialog, such as the symbol search, is showing above it.
+    /// A host window beside the dialog must stay out of its way.
+    pub fn nested_dialog_open(&self) -> bool {
+        self.edit.is_some()
+            && self
+                .symbol_search
+                .as_ref()
+                .is_some_and(|search| search.is_open())
+    }
+
     /// Whether an edit is open.
     pub fn is_open(&self) -> bool {
         self.edit.is_some()
@@ -472,6 +491,7 @@ impl IndicatorSettingsDialog {
         let title = l10n::format_text(ctx, "{name} settings", &[("name", self.study.as_str())]);
         // The input whose row asked for the symbol search, and the symbol to search from.
         let mut search_for = None;
+        let mut shown = None;
         Modal::new("indicator_settings", title)
             .width(620.0)
             .height(560.0)
@@ -989,7 +1009,14 @@ impl IndicatorSettingsDialog {
                     .primary_enabled(valid)
                     .secondary("Cancel")
                     .show(ui);
+                let margin = crate::ui_kit::dialog::dialog_frame(ui.ctx()).total_margin();
+                let content = ui.min_rect();
+                shown = Some(egui::Rect::from_min_max(
+                    content.min - egui::vec2(margin.left, margin.top),
+                    content.max + egui::vec2(margin.right, margin.bottom),
+                ));
             });
+        self.rect = shown;
         // Shown after the settings, so it opens above them and takes their input until it closes.
         if let Some(search) = &mut self.symbol_search {
             if let Some((id, query)) = search_for {
@@ -4269,7 +4296,7 @@ mod tests {
                 3,
                 &[],
             ),
-            // Nine plot colours and six bar colours.
+            // Nine plot colours, six bar colours and the figure colour.
             (
                 Box::new(profile),
                 None,
@@ -4286,11 +4313,10 @@ mod tests {
                 ],
                 7,
                 7,
-                15,
+                16,
                 &["Call wall", "Put wall"],
             ),
-            // Developing only styles the boundaries of formations not yet confirmed, and the
-            // other two the paths through their anchors.
+            // Developing, Target and Price line only style drawings.
             (
                 Box::new(ChartPatterns::all()),
                 None,
@@ -4298,12 +4324,13 @@ mod tests {
                     "Bullish",
                     "Bearish",
                     "Developing",
-                    "Formation path",
+                    "Target",
+                    "Price line",
                     "In Progress leg",
                 ],
-                5,
+                6,
                 2,
-                5,
+                6,
                 &[],
             ),
             // The chart draws the targets dotted at a fixed width.

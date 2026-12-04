@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
+#[cfg(feature = "widget")]
+mod grid;
 mod read;
 pub(crate) use read::FootprintState;
 #[cfg(any(feature = "widget", feature = "studies"))]
@@ -302,6 +304,9 @@ pub struct Footprint {
     max_rows: usize,
     /// Bars opening up to this time lack executions that were dropped or never received.
     incomplete_through: Option<DateTime<Utc>>,
+    /// Bar of the stream's first execution, whose earlier executions were never received. Its
+    /// known rows display provisionally until certified; any later loss in it clears this.
+    joined: Option<DateTime<Utc>>,
     /// Execution coverage missing between prepared history and the retained stream.
     missing: Vec<(DateTime<Utc>, DateTime<Utc>)>,
     /// Explicitly incomplete prepared slots, independent of recoverable execution gaps.
@@ -318,6 +323,9 @@ pub struct Footprint {
     /// Only the partial boundary is copied; completed prepared trees stay in `bars`.
     #[cfg(feature = "widget")]
     prepared: Option<(DateTime<Utc>, Option<FootprintBar>)>,
+    /// Raw executions before this instant are owned by the retained completed prefix.
+    #[cfg(feature = "widget")]
+    frozen_before: Option<DateTime<Utc>>,
     revision: u64,
 }
 
@@ -442,6 +450,7 @@ impl Footprint {
             max_bars: usize::MAX,
             max_rows: usize::MAX,
             incomplete_through: None,
+            joined: None,
             missing: Vec::new(),
             partial_slots: None,
             missing_bars: Vec::new(),
@@ -449,6 +458,8 @@ impl Footprint {
             covered_from: None,
             #[cfg(feature = "widget")]
             prepared: None,
+            #[cfg(feature = "widget")]
+            frozen_before: None,
             revision: next_revision(),
         })
     }
@@ -616,6 +627,27 @@ impl Footprint {
         self.prepared.as_ref().map(|(before, _)| *before)
     }
 
+    /// The raw suffix can be replayed without touching either retained owner.
+    #[cfg(feature = "widget")]
+    pub(crate) fn replay_before(&self) -> Option<DateTime<Utc>> {
+        self.prepared_before().max(self.frozen_before)
+    }
+
+    /// Freeze completed bars before the tape forgets their executions. The current bar still
+    /// follows the loss contract; coverage markers are kept, never promoted by retention.
+    #[cfg(feature = "widget")]
+    pub(crate) fn freeze_completed(&mut self, through: DateTime<Utc>) {
+        if self.clock.timeframe().is_none_or(|tf| tf.is_trade_based()) {
+            return;
+        }
+        let Some(last) = self.last else { return };
+        let current = self.place(last);
+        let lost = self.place(through);
+        let end = self.clock.next_open(lost).unwrap_or(current).min(current);
+        let before = self.clock.bar_start(end);
+        self.frozen_before = self.frozen_before.max(Some(before));
+    }
+
     #[cfg(feature = "widget")]
     pub(crate) fn prepared_boundary(&self) -> Option<&FootprintBar> {
         self.prepared.as_ref().and_then(|(_, bar)| bar.as_ref())
@@ -647,6 +679,9 @@ impl Footprint {
                     .next()
                     .is_some_and(|live| std::ptr::eq(first, live))
             });
+            if let Some(first) = first.filter(|_| unconfirmed) {
+                self.joined = Some(self.place(first.ts));
+            }
             self.add_missing(
                 before,
                 first.map_or(DateTime::<Utc>::MAX_UTC, |trade| {
@@ -667,7 +702,7 @@ impl Footprint {
     /// before held ones, never completed history.
     #[cfg(feature = "widget")]
     pub(crate) fn rebuild_prepared(&mut self, trades: &super::trades::Trades) {
-        let Some(before) = self.prepared_before() else {
+        let Some(before) = self.replay_before() else {
             return;
         };
         let open = self.place(before);
@@ -690,7 +725,11 @@ impl Footprint {
 
     #[cfg(feature = "widget")]
     fn restore_boundary(&mut self) {
-        if let Some(bar) = self.prepared.as_ref().and_then(|(_, bar)| bar.as_ref()) {
+        if let Some(bar) = self.prepared.as_ref().and_then(|(before, bar)| {
+            (Some(*before) >= self.frozen_before)
+                .then_some(bar.as_ref())
+                .flatten()
+        }) {
             self.rows += bar.levels.len();
             self.bars.insert(bar.time, bar.clone());
         }
@@ -711,7 +750,17 @@ impl Footprint {
         lost_from: Option<DateTime<Utc>>,
         retained: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
-        let before = self.prepared_before()?;
+        self.refresh_trade_coverage(self.replay_before()?, trades, lost_from, retained)
+    }
+
+    #[cfg(feature = "widget")]
+    pub(crate) fn refresh_trade_coverage(
+        &mut self,
+        before: DateTime<Utc>,
+        trades: &super::trades::Trades,
+        lost_from: Option<DateTime<Utc>>,
+        retained: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
         let after = |at: DateTime<Utc>| {
             at.checked_add_signed(chrono::TimeDelta::nanoseconds(1))
                 .unwrap_or(DateTime::<Utc>::MAX_UTC)
@@ -740,12 +789,12 @@ impl Footprint {
                     .retained_until()
                     .is_none_or(|until| trade.ts >= until)
             })
-            .map(|trade| after(trade.ts));
+            .map(|trade| trade.ts);
         if let Some(retained) = retained {
             missing(
                 self,
                 retained.max(before),
-                stream.unwrap_or(DateTime::<Utc>::MAX_UTC),
+                stream.map_or(DateTime::<Utc>::MAX_UTC, after),
             );
         }
         // Once a stream begins, only the open-ended join gains a known upper boundary.
@@ -753,10 +802,15 @@ impl Footprint {
             && end == DateTime::<Utc>::MAX_UTC
             && let Some(first) = stream
         {
-            let from = first.max(from);
+            let from = after(first).max(from);
             let revision = self.revision();
             self.cover_missing(from, end);
             if self.revision() != revision {
+                // Prepared history answered first: the first execution's bar shows its known
+                // rows live until history certifies them; a reconnect gap stays missing.
+                if trades.retained_until().is_none() {
+                    self.joined = Some(self.place(first));
+                }
                 changed = Some(changed.map_or(from, |first| first.min(from)));
             }
         }
@@ -776,11 +830,16 @@ impl Footprint {
         held: impl IntoIterator<Item = &'a Tick>,
     ) {
         #[cfg(feature = "widget")]
-        if let Some(before) = self.prepared_before() {
+        if let Some(before) = self.replay_before() {
             if through < before {
                 return;
             }
             let (first, open) = (self.place(before), self.place(through));
+            self.joined = self.joined.filter(|joined| *joined > open);
+            let end = through
+                .checked_add_signed(chrono::TimeDelta::nanoseconds(1))
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            self.add_missing(before, end);
             while let Some((&time, _)) = self.bars.range(first..=open).next() {
                 self.rows -= self.bars.remove(&time).unwrap().levels.len();
             }
@@ -817,6 +876,7 @@ impl Footprint {
             return;
         }
         let open = self.place(through);
+        self.joined = self.joined.filter(|joined| *joined > open);
         let cut = self.incomplete_through.max(Some(open));
         let mut changed = cut != self.incomplete_through
             || self
@@ -871,6 +931,17 @@ impl Footprint {
         }
     }
 
+    /// As [`received_from`](Self::received_from) for the live stream's first execution: its
+    /// bar's known rows display provisionally until history certifies them.
+    #[cfg(feature = "widget")]
+    pub(crate) fn stream_received_from(&mut self, first: DateTime<Utc>) {
+        let cut = self.incomplete_through;
+        self.received_from(first);
+        if self.incomplete_through != cut {
+            self.joined = self.incomplete_through;
+        }
+    }
+
     fn enforce_budget(&mut self) {
         while self.bars.len() > 1 && (self.bars.len() > self.max_bars || self.rows > self.max_rows)
         {
@@ -878,7 +949,21 @@ impl Footprint {
                 self.pending = PendingInstant::default();
                 self.rows -= bar.levels.len();
                 self.trade_starts.remove(&time);
-                self.incomplete_through = self.incomplete_through.max(Some(time));
+                self.joined = self.joined.filter(|joined| *joined > time);
+                #[cfg(feature = "widget")]
+                if self.prepared_before().is_some() {
+                    let end = self
+                        .clock
+                        .next_open(time)
+                        .map_or(DateTime::<Utc>::MAX_UTC, |next| self.clock.bar_start(next));
+                    self.add_missing(self.clock.bar_start(time), end);
+                } else {
+                    self.incomplete_through = self.incomplete_through.max(Some(time));
+                }
+                #[cfg(not(feature = "widget"))]
+                {
+                    self.incomplete_through = self.incomplete_through.max(Some(time));
+                }
                 self.revision = next_revision();
             }
         }

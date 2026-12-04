@@ -1441,11 +1441,16 @@ mod tests {
     /// The flyout searches all families, emits the picked glyph and shows session recents first.
     #[test]
     fn glyph_flyout_searches_places_and_shows_recents() {
+        type Frame = (
+            Option<DrawingToolbarAction>,
+            Vec<egui::Shape>,
+            Vec<(String, egui::accesskit::Rect)>,
+        );
         fn frame(
             toolbar: &mut DrawingToolbar,
             ctx: &egui::Context,
             events: Vec<egui::Event>,
-        ) -> (Option<DrawingToolbarAction>, Vec<egui::Shape>) {
+        ) -> Frame {
             let mut action = None;
             let output = ctx.run_ui(
                 egui::RawInput {
@@ -1457,8 +1462,18 @@ mod tests {
                 },
             );
             let shapes = output.shapes.iter().map(|s| s.shape.clone()).collect();
+            let cells = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+                .filter_map(|(_, node)| Some((node.label()?.to_owned(), node.bounds()?)))
+                .collect();
             output.drop_without_applying_deltas();
-            (action, shapes)
+            (action, shapes, cells)
         }
         fn click(
             toolbar: &mut DrawingToolbar,
@@ -1483,6 +1498,7 @@ mod tests {
         for dark in [false, true] {
             for (width, height) in [(240.0, 320.0), (320.0, 400.0), (1440.0, 900.0)] {
                 let ctx = egui::Context::default();
+                ctx.enable_accesskit();
                 ctx.set_visuals(if dark {
                     egui::Visuals::dark()
                 } else {
@@ -1507,6 +1523,12 @@ mod tests {
                 let mut rows = vec![
                     ("star", "icon:star", 48.0),
                     ("etoile", "icon:star", 48.0),
+                    ("solid arrow up", "icon:solid-arrow-up", 48.0),
+                    ("euro", "icon:solid-euro", 48.0),
+                    ("thumbs", "icon:solid-thumbs-up", 48.0),
+                    ("leaf", "icon:solid-leaf", 48.0),
+                    ("bell", "icon:solid-bell", 48.0),
+                    ("flag", "icon:solid-flag", 48.0),
                     ("grinning", "😀", 48.0),
                     ("idea", "sticker:idea", 110.0),
                     ("", "sticker:idea", 110.0),
@@ -1514,7 +1536,7 @@ mod tests {
                 // The full set: a flag and an Emoji 18.0 food, each in its category and in colour.
                 #[cfg(feature = "color-emoji")]
                 rows.splice(
-                    3..3,
+                    9..9,
                     [
                         ("flag: france", "\u{1f1eb}\u{1f1f7}", 48.0),
                         ("pickle", "\u{1fadd}", 48.0),
@@ -1523,7 +1545,13 @@ mod tests {
                 for (query, glyph, size) in rows {
                     toolbar.toggle_category(&ctx, "Icons/Emojis", anchor);
                     frame(&mut toolbar, &ctx, vec![]);
-                    let (_, shapes) = frame(&mut toolbar, &ctx, vec![]);
+                    let (_, shapes, _) = frame(&mut toolbar, &ctx, vec![]);
+                    if previous != "Search icons, emoji and stickers" {
+                        assert!(
+                            label(&shapes, "Recent").is_some(),
+                            "no recent for {previous}"
+                        );
+                    }
                     let input =
                         label(&shapes, previous).expect("the flyout must have a search field");
                     assert!(
@@ -1565,9 +1593,9 @@ mod tests {
                                 .to_vec(),
                         );
                     }
-                    let (_, shapes) = frame(&mut toolbar, &ctx, vec![]);
+                    let (_, shapes, _) = frame(&mut toolbar, &ctx, vec![]);
                     if query == "star" {
-                        assert!(label(&shapes, "Icons: shapes").is_some());
+                        assert!(label(&shapes, "Icons: Symbols and flags").is_some());
                         // The full set has more stars; its first star category is the one on screen.
                         let emoji = if cfg!(feature = "color-emoji") {
                             "Emoji: smileys and emotion"
@@ -1594,18 +1622,37 @@ mod tests {
                     if query.is_empty() {
                         assert!(
                             label(&shapes, "Recent").unwrap().top()
-                                < label(&shapes, "Icons: signals").unwrap().top()
+                                < label(&shapes, "Icons: Arrows").unwrap().top()
                         );
                     }
-                    let cell = shapes
-                        .iter()
-                        .find_map(|s| match s {
-                            egui::Shape::Rect(r) if r.rect.size() == Vec2::splat(40.0) => {
-                                Some(r.rect.center())
-                            }
-                            _ => None,
-                        })
-                        .unwrap();
+                    let (_, _, cells) = frame(&mut toolbar, &ctx, vec![]);
+                    let new = match query {
+                        "solid arrow up" => Some(("Solid arrow up", "Icons: Arrows")),
+                        "euro" => Some(("Euro", "Icons: Currency")),
+                        "thumbs" => Some(("Thumbs up (solid)", "Icons: Gestures and smileys")),
+                        "leaf" => Some(("Leaf", "Icons: Nature")),
+                        "bell" => Some(("Bell", "Icons: Objects")),
+                        "flag" => Some(("Flag (solid)", "Icons: Symbols and flags")),
+                        _ => None,
+                    };
+                    let cell = if let Some((name, category)) = new {
+                        assert!(label(&shapes, category).is_some(), "{query}: {category}");
+                        let (_, r) = cells
+                            .iter()
+                            .find(|(label, _)| label == name)
+                            .unwrap_or_else(|| panic!("missing {name}"));
+                        Pos2::new((r.x0 + r.x1) as f32 / 2., (r.y0 + r.y1) as f32 / 2.)
+                    } else {
+                        shapes
+                            .iter()
+                            .find_map(|s| match s {
+                                egui::Shape::Rect(r) if r.rect.size() == Vec2::splat(40.0) => {
+                                    Some(r.rect.center())
+                                }
+                                _ => None,
+                            })
+                            .unwrap()
+                    };
                     assert!(
                         screen.contains(cell),
                         "first glyph outside {screen:?}: {cell:?}"

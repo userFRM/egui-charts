@@ -898,7 +898,8 @@ impl FootprintPage {
     ///
     /// The answer covers `[from, before)` and a bounded request requires `before` to equal
     /// its exclusive boundary. It carries no bars. Loading can continue before `from`;
-    /// this span is not retried automatically until the feed is refreshed or reconnected.
+    /// prepared rows for this span are not retried until refresh or reconnect. Complete trade
+    /// history can still supply its executions.
     /// Invalid boundaries or a subsequently added bar are rejected during admission.
     ///
     /// ```

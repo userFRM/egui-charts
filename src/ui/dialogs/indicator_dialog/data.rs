@@ -65,22 +65,20 @@ impl IndicatorInfo {
         let mut infos: Vec<IndicatorInfo> = factory
             .list()
             .into_iter()
-            .filter_map(|id| {
-                let study = factory.create(&id)?;
-                // A description reads "Full name - what it measures", as `Indicator::desc`
-                // shows; one without a full name keeps the registered name.
-                let (name, desc) = study
-                    .desc()
-                    .split_once(" - ")
-                    .unwrap_or((id.as_str(), study.desc()));
-                let mut info = IndicatorInfo::new(id.clone(), name, desc);
-                info.category = factory.category(&id).unwrap_or_default().to_string();
-                info.is_overlay = study.is_overlay();
-                Some(info)
-            })
+            .filter_map(|id| Self::from_registered(factory, &id))
             .collect();
         infos.sort_by_key(|info| info.name.to_lowercase());
         infos
+    }
+
+    pub(super) fn from_registered(factory: &IndicatorFactory, id: &str) -> Option<Self> {
+        let study = factory.create(id)?;
+        // A description reads "Full name - what it measures"; otherwise keep the registered name.
+        let (name, desc) = study.desc().split_once(" - ").unwrap_or((id, study.desc()));
+        let mut info = Self::new(id, name, desc);
+        info.category = factory.category(id).unwrap_or_default().to_string();
+        info.is_overlay = study.is_overlay();
+        Some(info)
     }
 
     /// Further names a built-in study is found by in the browser: conventional full and short
