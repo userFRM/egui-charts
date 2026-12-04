@@ -94,6 +94,7 @@ impl Drawing {
         // Until a bar follows the entry, the entry bar's latest close marks the open position.
         if let Some((price, false, None)) = &mut exit
             && entry_bar >= 0.0
+            && entry_bar as usize + 1 == view.bars.len()
             && let Some(bar) = view.bars.get(entry_bar as usize)
             && !bar.is_whitespace()
             && bar.close.is_finite()
@@ -1237,15 +1238,18 @@ mod tests {
 
     /// A position placed on the forming bar is marked at that bar's latest close on every
     /// update, in either direction, and an unchanged price reads unsigned. The entry bar's
-    /// earlier range still cannot close it.
+    /// earlier range still cannot close it. A zero-width position on an older bar keeps its
+    /// entry price.
     #[test]
     fn position_on_the_forming_bar_follows_its_close() {
         use crate::drawings::{ChartPoint, DrawingToolType};
         use crate::widget::SeriesId;
         use crate::widget::test_frames::{chart, shapes};
-        for (tool, target, stop, first, second) in [
+        for (tool, entry, end, target, stop, first, second) in [
             (
                 DrawingToolType::LongPos,
+                99.0,
+                110.0,
                 105.0,
                 95.0,
                 "Open P&L: 1.00",
@@ -1253,9 +1257,20 @@ mod tests {
             ),
             (
                 DrawingToolType::ShortPos,
+                99.0,
+                110.0,
                 95.0,
                 105.0,
                 "Open P&L: -1.00",
+                "Open P&L: 0.00",
+            ),
+            (
+                DrawingToolType::LongPos,
+                98.0,
+                98.0,
+                105.0,
+                95.0,
+                "Open P&L: 0.00",
                 "Open P&L: 0.00",
             ),
         ] {
@@ -1274,9 +1289,9 @@ mod tests {
             });
             let mut drawing = Drawing::new(1, tool);
             drawing.chart_points = vec![
-                ChartPoint::new(99.0, 100.0),
-                ChartPoint::new(110.0, target),
-                ChartPoint::new(110.0, stop),
+                ChartPoint::new(entry, 100.0),
+                ChartPoint::new(end, target),
+                ChartPoint::new(end, stop),
             ];
             drawing.position_readout.persistent = true;
             drawing.completed = true;
