@@ -285,6 +285,19 @@ impl Level {
                     && low == self.row + 1.0
                     && self.row < high)
     }
+
+    /// Whether `bar` trades at the price in the middle of the level's row. Prices are placed
+    /// on the grid in half rows, as `touched_by` places them in rows, so a bar reaching the
+    /// middle at a tick ends the level whichever way its computed price rounds.
+    fn traded_at_middle(&self, bar: &Bar) -> bool {
+        let half = |price| grid_row(self.grid.0, self.grid.1 / 2.0, price);
+        let (middle, (low, on_edge), high) = (2.0 * self.row + 1.0, half(bar.low), half(bar.high));
+        bar.volume > 0.0
+            && bar.low.is_finite()
+            && bar.high.is_finite()
+            && (low < middle || low == middle && on_edge)
+            && middle <= high.0
+    }
 }
 
 const PERIODS: [AnchorPeriod; 7] = [
@@ -2239,11 +2252,7 @@ impl ProfileStudy {
                         .iter()
                         .position(|bar| {
                             if self.untested_poc && level.kind == ProfileLevelKind::PointOfControl {
-                                bar.volume > 0.0
-                                    && bar.low.is_finite()
-                                    && bar.high.is_finite()
-                                    && bar.low <= level.price
-                                    && level.price <= bar.high
+                                level.traded_at_middle(bar)
                             } else {
                                 level.touched_by(bar)
                             }
@@ -2807,6 +2816,34 @@ mod tests {
             let mut fresh = study.clone();
             fresh.calculate(&bars);
             assert_eq!(levels(&study), levels(&fresh));
+        }
+        // On a cent grid the computed POC middle can round to either side of the tick a later
+        // bar reaches it at; reaching that tick still ends the extension.
+        let mut cent = study.clone();
+        cent.set_input("row_size", InputValue::Number(0.02))
+            .unwrap();
+        for (prices, low, high, end) in [
+            ([50.02, 50.05, 50.09], 49.99, 50.05, 4),
+            ([50.02, 50.05, 50.09], 49.99, 50.04, 5),
+            ([50.04, 50.09, 50.13], 50.09, 50.2, 4),
+            ([50.04, 50.09, 50.13], 50.1, 50.2, 5),
+        ] {
+            let mut cents: Vec<_> = bars[..3]
+                .iter()
+                .zip(prices)
+                .map(|(bar, price)| Bar::new(bar.time, price, price, price, price, bar.volume))
+                .collect();
+            for (hour, low, high) in [(24, low, high), (48, 51.0, 51.0)] {
+                let time = bars[0].time + TimeDelta::hours(hour);
+                cents.push(Bar::new(time, low, high, low, high, 1.0));
+            }
+            cent.calculate(&cents);
+            let poc = cent.profile_levels(0..5).into_iter().next().unwrap();
+            assert_eq!(
+                (poc.kind, poc.bars),
+                (P, 3..end),
+                "{prices:?} {low}..{high}"
+            );
         }
         let saved = crate::studies::StudyTemplate::from_study(&study);
         let restored = saved.create().unwrap();
