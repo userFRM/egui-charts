@@ -263,6 +263,16 @@ struct MainSeries {
 struct StudyChange {
     id: SeriesId,
     before: Option<Study>,
+    replaced: bool,
+}
+
+impl StudyChange {
+    fn retain_implementation(&mut self, indicator: Box<dyn Indicator>, replaced: bool) {
+        if let Some(study) = &mut self.before {
+            self.replaced = replaced;
+            study.indicator = Some(indicator);
+        }
+    }
 }
 
 struct Study {
@@ -782,7 +792,7 @@ impl Chart {
         action.studies.retain(
             |change| match (&change.before, Study::capture(self, change.id)) {
                 (None, None) => false,
-                (Some(before), Some(after)) => !before.same(&after),
+                (Some(before), Some(after)) => change.replaced || !before.same(&after),
                 _ => true,
             },
         );
@@ -1013,30 +1023,64 @@ impl Chart {
                 .unwrap()
                 .before
                 .studies
-                .push(StudyChange { id, before });
+                .push(StudyChange {
+                    id,
+                    before,
+                    replaced: false,
+                });
         }
     }
 
+    pub(super) fn retain_replaced_study(&mut self, id: SeriesId, indicator: Box<dyn Indicator>) {
+        self.retain_study_implementation(id, indicator, true);
+    }
+
     pub(super) fn retain_removed_study(&mut self, id: SeriesId, indicator: Box<dyn Indicator>) {
-        let change = if let Some(pending) = &mut self.history.pending {
-            pending
+        self.retain_study_implementation(id, indicator, false);
+    }
+
+    fn retain_study_implementation(
+        &mut self,
+        id: SeriesId,
+        indicator: Box<dyn Indicator>,
+        replaced: bool,
+    ) {
+        if let Some(pending) = &mut self.history.pending {
+            if let Some(change) = pending
                 .before
                 .studies
                 .iter_mut()
-                .find(|change| change.id == id)
-        } else {
-            // Host removal does not record an action, but existing edits must remain replayable.
-            self.history
-                .undo
-                .iter_mut()
-                .rev()
-                .chain(self.history.redo.iter_mut().rev())
-                .flat_map(|action| &mut action.studies)
-                .find(|change| change.id == id && change.before.is_some())
-        };
-        if let Some(study) = change.and_then(|change| change.before.as_mut()) {
-            study.indicator = Some(indicator);
+                .find(|change| change.id == id && !change.replaced)
+            {
+                change.retain_implementation(indicator, replaced);
+            }
+            return;
         }
+
+        // A host edit creates no action. Either stack can be replayed next, using the
+        // implementation of the state nearest the current one. A recorded replacement already
+        // owns the other implementation, and must not absorb the current one.
+        let undo = Self::nearest_study_edit(&mut self.history.undo, id);
+        let redo = Self::nearest_study_edit(&mut self.history.redo, id);
+        match (undo, redo) {
+            (Some(undo), Some(redo)) => {
+                undo.retain_implementation(indicator.clone_box(), replaced);
+                redo.retain_implementation(indicator, replaced);
+            }
+            (Some(change), None) | (None, Some(change)) => {
+                change.retain_implementation(indicator, replaced);
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn nearest_study_edit(stack: &mut [Action], id: SeriesId) -> Option<&mut StudyChange> {
+        stack
+            .iter_mut()
+            .rev()
+            .flat_map(|action| &mut action.studies)
+            .find(|change| change.id == id && (change.before.is_some() || change.replaced))
+            .filter(|change| !change.replaced)
     }
 
     /// Exchanges the added series with those of `set`. A series the chart lacks comes from the
@@ -1260,15 +1304,19 @@ impl Chart {
         let restore: Option<Vec<_>> = action
             .studies
             .iter()
-            .filter_map(|change| change.before.as_ref().map(|study| (change.id, study)))
-            .map(|(id, study)| {
-                let original = self
+            .filter_map(|change| change.before.as_ref().map(|study| (change, study)))
+            .map(|(change, study)| {
+                let id = change.id;
+                let current = self
                     .study_ids
                     .iter()
                     .position(|candidate| *candidate == id)
-                    .map(|at| self.studies.indicators()[at].as_ref())
-                    .or(study.indicator.as_deref())
-                    .or_else(|| {
+                    .map(|at| self.studies.indicators()[at].as_ref());
+                let stored = study.indicator.as_deref();
+                let original = if change.replaced {
+                    stored
+                } else {
+                    current.or(stored).or_else(|| {
                         self.history
                             .undo
                             .iter()
@@ -1276,11 +1324,13 @@ impl Chart {
                             .flat_map(|action| &action.studies)
                             .filter(|change| change.id == id)
                             .find_map(|change| change.before.as_ref()?.indicator.as_deref())
-                    })?;
+                    })
+                }?;
                 let mut indicator = original.clone_box();
                 let mut settings = study.settings.clone();
                 // Editing permission belongs to the host, independently of user history.
-                settings.settings.user_edit_enabled = original.settings().user_edit_enabled;
+                settings.settings.user_edit_enabled =
+                    current.unwrap_or(original).settings().user_edit_enabled;
                 indicator.restore_settings(&settings).ok()?;
                 Some((
                     id,
@@ -1475,7 +1525,7 @@ impl Chart {
         let show_price_targets = self.show_price_targets;
         for (change, current) in action.studies.iter().zip(&mut current) {
             let indicator = self.take_study(change.id);
-            if change.before.is_none()
+            if (change.before.is_none() || change.replaced)
                 && let Some(current) = current
             {
                 current.indicator = indicator;
@@ -1560,7 +1610,7 @@ mod tests {
     #[cfg(feature = "drawings")]
     use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
     use crate::model::BarData;
-    use crate::studies::{InputValue, RSI, SMA};
+    use crate::studies::{IndicatorValue, InputValue, RSI, SMA};
     use crate::widget::test_frames::chart;
     use egui::Color32;
     #[cfg(feature = "drawings")]
@@ -1696,6 +1746,141 @@ mod tests {
         );
         assert!(chart.redo());
         assert!(chart.indicators().next().is_none());
+    }
+
+    fn constant_replacement(value: f64) -> Box<dyn Indicator> {
+        Box::new(crate::studies::CustomIndicator::new(
+            "Constant",
+            move |bars| vec![IndicatorValue::Single(value); bars.len()],
+        ))
+    }
+
+    #[test]
+    fn study_replacement_keeps_edits_before_a_host_replacement_replayable() {
+        let mut chart = chart(&[10.0; 4], &[20.0; 4]);
+        let id = chart.add_indicator(Box::new(SMA::new(2)));
+        chart.user_action(|chart| {
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input("period", InputValue::Length(3))
+                .unwrap();
+        });
+        chart
+            .try_replace_indicator(id, constant_replacement(11.0))
+            .unwrap();
+
+        assert!(chart.undo());
+        let study = chart.indicators().next().unwrap().1;
+        assert!(
+            study
+                .inputs()
+                .iter()
+                .any(|input| { input.id == "period" && input.value == InputValue::Length(2) })
+        );
+        assert!(chart.redo());
+        assert_eq!(
+            chart.indicators().next().unwrap().1.values().value(0, 3),
+            Some(11.0)
+        );
+    }
+
+    #[test]
+    fn study_replacement_keeps_both_history_directions_at_the_edit_cursor() {
+        let mut chart = chart(&[10.0; 6], &[20.0; 6]);
+        let id = chart.add_indicator(Box::new(SMA::new(2)));
+        for period in [3, 4] {
+            chart.user_action(|chart| {
+                chart
+                    .indicator_mut(id)
+                    .unwrap()
+                    .set_input("period", InputValue::Length(period))
+                    .unwrap();
+            });
+        }
+        assert!(chart.undo());
+        chart
+            .try_replace_indicator(id, constant_replacement(11.0))
+            .unwrap();
+        let period = |chart: &Chart| {
+            chart
+                .indicators()
+                .next()
+                .unwrap()
+                .1
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "period")
+                .map(|input| input.value)
+        };
+        assert!(chart.redo());
+        assert_eq!(period(&chart), Some(InputValue::Length(4)));
+        assert!(chart.undo());
+        assert_eq!(
+            chart.indicators().next().unwrap().1.values().value(0, 5),
+            Some(11.0)
+        );
+        assert!(chart.undo());
+        assert_eq!(period(&chart), Some(InputValue::Length(2)));
+        assert!(chart.redo());
+        assert_eq!(
+            chart.indicators().next().unwrap().1.values().value(0, 5),
+            Some(11.0)
+        );
+        assert!(chart.redo());
+        assert_eq!(period(&chart), Some(InputValue::Length(4)));
+    }
+
+    #[test]
+    fn study_replacement_redoes_visibility_of_latest_calculation_after_host_removal() {
+        let mut chart = chart(&[10.0; 4], &[20.0; 4]);
+        let id = chart.add_indicator(constant_replacement(7.0));
+        chart.user_action(|chart| {
+            chart
+                .try_replace_indicator(id, constant_replacement(11.0))
+                .unwrap();
+        });
+        chart.user_action(|chart| assert!(chart.set_indicator_visible(id, false)));
+        assert!(chart.undo());
+        assert!(chart.remove_series(id));
+
+        assert!(chart.redo());
+        let study = chart.indicators().next().unwrap().1;
+        assert!(!study.is_visible());
+        assert_eq!(study.values().value(0, 3), Some(11.0));
+    }
+
+    #[test]
+    fn study_replacement_preserves_global_and_interval_visibility_separately() {
+        let mut chart = chart(&[10.0; 4], &[20.0; 4]);
+        chart.set_timeframe(Timeframe::Min1);
+        let id = chart.add_indicator(constant_replacement(7.0));
+        let study = chart.indicator_mut(id).unwrap();
+        let mut settings = study.settings();
+        settings.hidden_intervals = vec![Timeframe::Min1];
+        settings.timeframe_visibility =
+            crate::model::TimeframeVisibility::lower_intervals(Timeframe::Min5);
+        study.apply_settings(&[], settings).unwrap();
+        assert!(!chart.indicators().next().unwrap().1.is_visible());
+
+        chart
+            .try_replace_indicator(id, constant_replacement(11.0))
+            .unwrap();
+        assert!(!chart.indicators().next().unwrap().1.is_visible());
+
+        chart.set_timeframe(Timeframe::Min5);
+        assert!(chart.indicators().next().unwrap().1.is_visible());
+
+        chart.set_timeframe(Timeframe::Hour1);
+        assert!(!chart.indicators().next().unwrap().1.is_visible());
+        chart.set_timeframe(Timeframe::Min5);
+        assert!(chart.indicators().next().unwrap().1.is_visible());
+
+        assert!(chart.set_indicator_visible(id, false));
+        chart
+            .try_replace_indicator(id, constant_replacement(19.0))
+            .unwrap();
+        assert!(!chart.indicators().next().unwrap().1.is_visible());
     }
 
     #[test]

@@ -376,6 +376,56 @@ impl BarClock {
             .or_else(|| self.next_open(open))
     }
 
+    /// Bounds for volume profile history. Monthly feed bars may carry any stamp inside their
+    /// period, including a UTC trading-date label after the bar has opened in its calendar.
+    #[cfg(any(feature = "studies", feature = "drawings"))]
+    pub(crate) fn profile_bar_bounds(
+        &self,
+        timeframe: Timeframe,
+        stamp: DateTime<Utc>,
+    ) -> Range<DateTime<Utc>> {
+        let months = match timeframe {
+            Timeframe::Month1 => std::num::NonZeroU32::MIN,
+            Timeframe::Months(count) => count,
+            _ => {
+                let close = stamp
+                    .checked_add_signed(timeframe.duration())
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                return stamp..close;
+            }
+        };
+        let open = self.profile_bar_open(timeframe, stamp);
+        let close = self
+            .for_timeframe(Timeframe::Months(months))
+            .next_open(open)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        open..close
+    }
+
+    /// First instant of a profile bar, rather than the date label of a monthly bar.
+    #[cfg(any(feature = "studies", feature = "drawings"))]
+    pub(crate) fn profile_bar_open(
+        &self,
+        timeframe: Timeframe,
+        stamp: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        match timeframe {
+            Timeframe::Month1 | Timeframe::Months(_) => {
+                self.for_timeframe(timeframe).bar_open(stamp)
+            }
+            _ => stamp,
+        }
+    }
+
+    /// Identifies the time zone that determines monthly profile partitions in drawing caches.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn profile_calendar_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.timezone.hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub(crate) fn for_timeframe(&self, timeframe: Timeframe) -> Self {
         Self {
             timeframe: Some(timeframe),

@@ -622,6 +622,17 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             ],
         ),
         (
+            "GK Vol",
+            "closed_fraction",
+            "Market closed fraction",
+            vec![
+                (Number(-0.001), false),
+                (Number(0.0), true),
+                (Number(0.999), true),
+                (Number(1.0), false),
+            ],
+        ),
+        (
             "Volatility Stop",
             "length",
             "Length",

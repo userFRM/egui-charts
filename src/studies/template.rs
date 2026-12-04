@@ -320,6 +320,16 @@ impl StudyTemplate {
             });
         }
         let builtin_source = self.metric.is_none() && !factory.is_host(&self.name);
+        // BandWidth's deviation was already decimal before its edit range narrowed.
+        if builtin_source
+            && study_name == "BBW"
+            && self.inputs.iter().any(|(id, value)| {
+                id == "std_dev"
+                    && !matches!(value, InputValue::Number(v) if v.is_finite() && *v >= 0.0)
+            })
+        {
+            return Err(crate::studies::StudyError::invalid_input("std_dev"));
+        }
         let upgraded = if self.metric.is_none() {
             self.upgraded(study_name, &own_inputs, builtin_source)
         } else {
@@ -448,8 +458,9 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 25] = [
+        const NARROWED: [(&str, &str, InputValue); 26] = [
             ("BB", "std_dev", Number(0.0)),
+            ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
             ("MFI", "period", Length(1)),
@@ -493,6 +504,7 @@ impl StudyTemplate {
                     && matches!(value, Length(v) if *v >= 1))
                     || NARROWED.iter().any(|(name, input, bottom)| {
                         *name == study.name()
+                            && (*name != "BBW" || builtin_source)
                             && *input == id
                             && match (value, bottom) {
                                 (Length(value), Length(bottom)) => value >= bottom,
@@ -540,7 +552,7 @@ impl StudyTemplate {
     /// the study being restored, which a host may register under another name. `own` holds the
     /// inputs of the study registered under the saved name, or the chart's study a stored pane is
     /// matched against; a saved input that study takes as saved is neither renamed nor converted.
-    /// `builtin_source` permits the default-source migration only for the built-in study.
+    /// `builtin_source` permits built-in upgrades without changing a host study of the same name.
     pub(crate) fn upgraded(
         &self,
         study: &str,
@@ -624,6 +636,12 @@ impl StudyTemplate {
         let mut template = self.clone();
         let mut changed = true;
         match study {
+            // Older BandWidth saves retain their zero-basis values and percent readouts.
+            "BBW" if builtin_source && declares("original_values") && !has("original_values") => {
+                template
+                    .inputs
+                    .push(("original_values".to_owned(), InputValue::Toggle(true)));
+            }
             // Before the switch existed, a chosen lower interval was always in use, including
             // in the input identity a drawing saved for its study pane.
             "Up/Down Volume" | "Volume Delta" | "Cumulative Volume Delta"
@@ -1365,6 +1383,13 @@ impl StudyTemplate {
             }
             _ => changed = false,
         }
+        // Saved trend lines keep adjacent pivots until all pairs are enabled.
+        if study == "Auto Trend Line" && declares("all_pivot_pairs") && !has("all_pivot_pairs") {
+            template
+                .inputs
+                .push(("all_pivot_pairs".to_owned(), InputValue::Toggle(false)));
+            changed = true;
+        }
         // Older wedges keep post-discovery lines and unnamed marks, including omitted defaults.
         if builtin_source
             && matches!(study, "Rising Wedge" | "Falling Wedge")
@@ -1499,6 +1524,25 @@ impl StudyTemplate {
                 | "Vol Profile Auto Anchored"
         ) && declares("show_rows")
         {
+            if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
+                && declares("legacy_value_area")
+                && !has("legacy_value_area")
+            {
+                template
+                    .inputs
+                    .push(("legacy_value_area".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
+            // Session profiles saved before candles became their default source kept executions.
+            if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
+                && declares("volume_source")
+                && !has("volume_source")
+            {
+                template
+                    .inputs
+                    .push(("volume_source".to_owned(), InputValue::Choice(1)));
+                changed = true;
+            }
             if declares("advertised_source") && !has("advertised_source") {
                 template
                     .inputs
@@ -1548,6 +1592,19 @@ impl StudyTemplate {
                 changed = true;
             }
         }
+        // Profiles saved before the layout and figure switches drew the nearest expiry at
+        // the plot's edge without figures.
+        if study == "Options Volume Profile" && declares("layout") {
+            for (id, value) in [
+                ("layout", InputValue::Choice(0)),
+                ("show_values", InputValue::Toggle(false)),
+            ] {
+                if !has(id) {
+                    template.inputs.push((id.to_owned(), value));
+                    changed = true;
+                }
+            }
+        }
         // An options profile drew puts divided by calls in its puts colour before they had one
         // of their own.
         if study == "Options Volume Profile" && declares("ratio_color") && !has("ratio_color") {
@@ -1590,6 +1647,44 @@ impl StudyTemplate {
                 .retain(|(id, _)| id != "call_wall" && id != "put_wall");
             changed |= template.inputs.len() != listed;
         }
+        // Earlier path-only saves insert a target style before their two path styles.
+        if detects_chart_patterns(own) && !has("price_targets") {
+            template
+                .inputs
+                .push(("price_targets".to_owned(), InputValue::Choice(3)));
+            if has("original_calculation") && (4..6).contains(&template.settings.plots.len()) {
+                let settings = &mut template.settings;
+                settings
+                    .plots
+                    .insert(3, crate::studies::ChartPatterns::all().plot_style(3));
+                if settings.plot_variants.len() > 3 {
+                    settings.plot_variants.insert(3, Vec::new());
+                }
+                for line in settings
+                    .untagged_plots
+                    .iter_mut()
+                    .chain(&mut settings.price_line_plots)
+                {
+                    if *line >= 3 {
+                        *line += 1;
+                    }
+                }
+                settings.untagged_plots.push(3);
+            }
+            if template.settings.plots.len() == 3 {
+                template.settings.plots.push(
+                    crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                        .plot_style(3),
+                );
+                template.settings.plots.push(crate::studies::PlotStyle {
+                    visible: false,
+                    ..crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                        .plot_style(4)
+                });
+                template.settings.untagged_plots.extend([3, 4]);
+            }
+            changed = true;
+        }
         // A single candlestick pattern study saved while it drew the bullish, bearish and
         // neutral lines of All Candlestick Patterns, and took the trend rule whatever its rule
         // reads, keeps the style of its side's line and drops a rule it now ignores.
@@ -1614,6 +1709,16 @@ impl StudyTemplate {
             ] {
                 if declares(id) && !has(id) {
                     template.inputs.push((id.to_owned(), earlier));
+                    changed = true;
+                }
+            }
+            // Earlier single patterns labelled every detection from the first candle and skipped
+            // unavailable candles within a formation. Explicit saved choices still win.
+            for id in ["recent_labels", "atr_ready", "consecutive_candles"] {
+                if declares(id) && !has(id) {
+                    template
+                        .inputs
+                        .push((id.to_owned(), InputValue::Toggle(false)));
                     changed = true;
                 }
             }
@@ -1691,9 +1796,9 @@ impl StudyTemplate {
                     }
                 }
             }
-            if (3..5).contains(&template.settings.plots.len()) {
+            if (3..6).contains(&template.settings.plots.len()) {
                 let declared = crate::studies::ChartPatterns::all();
-                for line in template.settings.plots.len()..5 {
+                for line in template.settings.plots.len()..6 {
                     template.settings.plots.push(crate::studies::PlotStyle {
                         visible: false,
                         ..declared.plot_style(line)
@@ -1718,6 +1823,13 @@ impl StudyTemplate {
             template
                 .inputs
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
+            changed = true;
+        }
+        // Older period lists skipped units without a count.
+        if study == "Performance" && declares("bare_periods") && !has("bare_periods") {
+            template
+                .inputs
+                .push(("bare_periods".to_owned(), InputValue::Toggle(false)));
             changed = true;
         }
         // A pane stored before the study had this input holds it whichever columns it draws.
@@ -2094,6 +2206,185 @@ mod tests {
             styles,
             study.scale(),
         )
+    }
+
+    /// Omitted pairing inputs keep saved geometry and styles through templates and layouts.
+    #[cfg(feature = "drawings")]
+    #[test]
+    fn saved_auto_trend_lines_keep_their_pairing_rule() {
+        use InputValue::Toggle;
+        // Captured on origin/main with edited Support and Resistance styles.
+        const SAVED: &str = r#"{"name":"Auto Trend Line","inputs":[["bars_to_breakout",{"Length":3}],["line_size",{"Choice":0}],["show_pivots",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoTrendLines.html","plots":[{"color":[41,98,255,255],"width":2.0,"pattern":"Dashed","plot_type":"TriangleUp","visible":true},{"color":[210,80,40,255],"width":3.0,"pattern":"Dotted","plot_type":"TriangleDown","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let turns = [
+            (0, 110.0),
+            (20, 100.0),
+            (30, 106.0),
+            (40, 102.0),
+            (50, 110.0),
+            (60, 104.0),
+            (80, 112.0),
+            (100, 112.0),
+        ];
+        let bars: Vec<_> = (0..=100)
+            .map(|k| {
+                let pair = turns.windows(2).find(|p| k <= p[1].0).unwrap();
+                let (a, b) = (pair[0], pair[1]);
+                let p = a.1 + (b.1 - a.1) * (k - a.0) as f64 / (b.0 - a.0) as f64;
+                Bar::new(
+                    Utc.timestamp_opt(k * 60, 0).unwrap(),
+                    p,
+                    p + 1.0,
+                    p - 1.0,
+                    p,
+                    1.0,
+                )
+            })
+            .collect();
+        let check = |study: &mut dyn Indicator, all: bool, pivots: bool| {
+            study.calculate(&bars);
+            let lines: Vec<_> = study
+                .drawings()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| study.drawing_plot(*i) == Some(0))
+                .map(|(_, d)| {
+                    (
+                        d.chart_points[0].bar_idx,
+                        d.chart_points[0].price,
+                        d.chart_points[1].bar_idx,
+                        d.chart_points[1].price,
+                        d.extend_right,
+                    )
+                })
+                .collect();
+            let expected = if all {
+                vec![(20.0, 99.0, 60.0, 103.0, true)]
+            } else {
+                vec![
+                    (20.0, 99.0, 40.0, 101.0, false),
+                    (40.0, 101.0, 60.0, 103.0, true),
+                ]
+            };
+            assert_eq!(lines, expected);
+            for k in 0..bars.len() {
+                let mark = if !pivots {
+                    None
+                } else {
+                    match k {
+                        20 => Some(99.0),
+                        40 if !all => Some(101.0),
+                        60 => Some(103.0),
+                        _ => None,
+                    }
+                };
+                assert_eq!(
+                    study.values().value(0, k).filter(|p| p.is_finite()),
+                    mark,
+                    "mark {k}"
+                );
+            }
+        };
+        let mut fresh = IndicatorFactory::new().create("Auto Trend Line").unwrap();
+        check(fresh.as_mut(), true, false);
+        for (inputs, all, pivots) in [
+            (None, false, true),
+            (Some(r#"[]"#), false, false),
+            (
+                Some(
+                    r#"[["bars_to_breakout",{"Length":3}],["line_size",{"Choice":0}],["show_pivots",{"Toggle":true}],["all_pivot_pairs",{"Toggle":false}]]"#,
+                ),
+                false,
+                true,
+            ),
+            (
+                Some(
+                    r#"[["bars_to_breakout",{"Length":3}],["line_size",{"Choice":0}],["show_pivots",{"Toggle":true}],["all_pivot_pairs",{"Toggle":true}]]"#,
+                ),
+                true,
+                true,
+            ),
+        ] {
+            let mut saved: StudyTemplate = serde_json::from_str(SAVED).unwrap();
+            if let Some(inputs) = inputs {
+                saved.inputs = serde_json::from_str(inputs).unwrap();
+            }
+            let mut restored = saved.create().unwrap();
+            for _ in 0..2 {
+                assert_eq!(restored.settings(), saved.settings);
+                check(restored.as_mut(), all, pivots);
+                let captured = StudyTemplate::from_study(restored.as_ref());
+                assert_eq!(
+                    captured
+                        .inputs
+                        .iter()
+                        .find(|(id, _)| id == "all_pivot_pairs")
+                        .unwrap()
+                        .1,
+                    Toggle(all)
+                );
+                restored = captured.create().unwrap();
+            }
+            let declared = crate::studies::AutoTrendLines::new().inputs();
+            if saved.inputs.iter().all(|(id, _)| id != "all_pivot_pairs") {
+                let identity = saved.upgraded("Auto Trend Line", &declared, false).unwrap();
+                assert!(
+                    identity
+                        .inputs
+                        .contains(&("all_pivot_pairs".into(), Toggle(false)))
+                );
+                assert!(
+                    identity
+                        .upgraded("Auto Trend Line", &declared, false)
+                        .is_none()
+                );
+            } else {
+                assert!(
+                    saved
+                        .upgraded("Auto Trend Line", &declared, false)
+                        .is_none()
+                );
+            }
+            #[cfg(feature = "ui")]
+            {
+                // This envelope was captured before All pivot pairs existed.
+                let mut snapshot: crate::widget::ChartSnapshot =
+                    serde_json::from_str(r#"{"main_scale":"Right","symbol":"","interval":null,"extended_hours":false,"overnight_hours":false,"chart_type":"Candles","chart_type_params":{"footprint_modes":["Ladder"],"footprint_profile":false,"footprint_color_by":"VolumeSteps","footprint_intensity":"Bar","footprint_colors":[null,null,null,null],"footprint_imbalance_colors":[null,null],"footprint_step_colors":[[null,null,null,null],[null,null,null,null]],"footprint_row_ticks":0,"footprint_row_atr":false,"footprint_row_atr_length":14,"footprint_auto_row_height":16.0,"footprint_min_text_height":12.0,"footprint_imbalance":true,"footprint_poc":true,"footprint_value_area":0.7,"footprint_imbalance_ratio":3.0,"footprint_imbalance_min_volume":0.0,"footprint_diagonal":true,"footprint_stacked_imbalances":false,"footprint_stack":3,"footprint_zones_until_broken":false,"footprint_naked_poc":false,"footprint_delta_poc":false,"footprint_unfinished_auctions":false,"footprint_cluster_share":null,"footprint_single_print_max":null,"footprint_delta_percent":null,"footprint_ratio":null,"footprint_extend_bars":null,"footprint_extreme_ratio":false,"footprint_pullback":false,"footprint_abbreviate":true,"footprint_show_zero":true,"footprint_font_size":[10.0,10.0],"footprint_info_box":true,"footprint_statistics":false,"footprint_statistics_rows":["Volume","Delta","DeltaPercent"],"footprint_session_cumulative_delta":false,"profile":{"session":"Chart","rows":{"Count":24},"mode":"BidAsk","developing_poc":false,"developing_value_area":false,"extend_poc":false,"extend_vah":false,"extend_val":false,"nodes":null,"value_area":0.7,"value_area_guides":false,"poc":true,"poc_color":null,"value_area_high":true,"value_area_high_color":null,"value_area_low":true,"value_area_low_color":null,"up_volume_color":null,"down_volume_color":null,"value_area_up_color":null,"value_area_down_color":null,"right_aligned":false,"width":1.0,"values":false,"values_color":null,"session_box":true,"session_box_color":null},"styles":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_gradient":false,"line_gradient_start":[41,98,255,255],"line_gradient_end":[156,39,176,255],"step_line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_with_markers":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":3.0,"area":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"top_fill":[18,44,115,115],"bottom_fill":[0,0,0,0],"relative_gradient":true,"invert_filled_area":false},"baseline":{"above":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"below":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"above_fill":[2,43,36,71],"below_fill":[67,15,19,71],"above_fill_at_base":[0,8,7,13],"below_fill_at_base":[12,3,4,13]},"line_price_source":null,"step_line_price_source":null,"line_with_markers_price_source":null,"area_price_source":null,"baseline_price_source":null,"hlc_area":{"high_line_visible":true,"high_line":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"low_line_visible":true,"low_line":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"close_line":{"color":[134,137,147,255],"width":2.0,"style":"Solid","line_type":"Simple"},"high_to_close_fill_visible":true,"high_to_close_fill":[2,31,26,51],"close_to_low_fill_visible":true,"close_to_low_fill":[48,11,14,51]},"candles":{"body_visible":true,"wick_visible":true,"color_by_previous_close":false},"hollow":{"body_visible":true,"border_visible":true,"wick_visible":true,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"volume_candles":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"heikin":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255],"real_price_only":false},"bars":{"open_visible":true,"thin_bars":true,"color_by_previous_close":false},"columns":{"price_source":"Close","color_by_previous_close":true,"up_color":[4,77,65,128],"down_color":[121,27,35,128]},"high_low":{"bar_color":[41,98,255,255],"labels_visible":true,"label_color":[64,254,0,128],"label_font_size":7.0},"renko":{"border_visible":true,"border_up":null,"border_down":null,"wick_up":null,"wick_down":null},"line_break":{"border_visible":true,"border_up":null,"border_down":null},"kagi":{"thick_width":2.5,"thin_width":1.5,"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"point_figure":{"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"range":{"thin_bars":true,"blocks":false,"phantom_bars":false,"legacy_gap_bars":false,"up_color":[8,153,129,255],"down_color":[242,54,69,255],"forming_up":[169,220,195,255],"forming_down":[245,166,174,255]},"tpo_line":{"color":[64,254,0,128],"width":1.0,"style":"Solid","line_type":"Simple"},"tpo_price_source":"Close","crosshair_marker_radius":0.0,"crosshair_marker_fill":null,"crosshair_marker_border_color":null,"crosshair_marker_border_width":2.0,"last_price_animation":"Disabled"},"renko_size_method":"Fixed","kagi_size_method":"Fixed","range_size_method":"Fixed","pnf_size_method":"Fixed","renko_source":"Close","kagi_source":"Close","line_break_source":"Close","pnf_source":"HighLow","renko_wicks":false,"renko_brick_size":1.0,"kagi_reversal":1.0,"range_size":1.0,"pnf_box_size":1.0,"pnf_reversal":3,"line_break_count":3,"pnf_one_step_back":false,"renko_real_price":true,"kagi_real_price":true,"line_break_real_price":true,"pnf_real_price":true,"baseline":{"PercentOfPane":50.0},"columns_base":null,"tpo_period_minutes":30,"tpo_initial_balance_minutes":60,"tpo_initial_balance_periods":0,"tpo_poor_highs_lows":false,"tpo_poor_high":false,"tpo_poor_low":false,"tpo_extend_poor":false,"tpo_extend_poc":false,"tpo_extend_vah":false,"tpo_extend_val":false,"tpo_extend_single_prints":false,"tpo_initial_balance_extensions":false,"tpo_row_ticks":0,"tpo_auto_rows_nearest":false,"tpo_value_area":70.0,"tpo_split_sessions":false,"tpo_session":"Chart","tpo_single_prints":false,"tpo_midpoint":false,"tpo_letters":true,"tpo_blocks":true,"tpo_statistics":false,"tpo_statistics_rows":{"high_low_range":false,"poc":true,"value_area_high":true,"value_area_low":true,"value_area_range":false,"initial_balance_high":false,"initial_balance_low":false,"initial_balance_range":true,"tpos_above":true,"tpos_below":true,"total_tpos":false,"total_volume":false,"rotation_factor":true,"range_extension":true},"tpo_colored_blocks":true,"tpo_block_colors":[[214,56,100,255],[90,197,97,255],[84,185,209,255],[93,36,245,255]],"tpo_block_color":[189,189,189,255],"tpo_outside_value_area_opacity":45,"tpo_profile_period":"Session","tpo_profile_periods":1,"tpo_split_periods":false,"tpo_initial_balance":true,"tpo_labels":{"poc":true,"value_area_high":true,"value_area_low":true,"midpoint":true,"initial_balance_high":false,"initial_balance_low":false,"opening_price":false,"closing_price":false,"poor_high":false,"poor_low":false,"single_prints":false,"prices":false},"tpo_level_tags":false,"tpo_poc":true,"tpo_value_area_levels":true,"tpo_open_price":true,"tpo_close_price":false,"tpo_volume_profile":false,"tpo_volume":{"poc":false,"poc_color":null,"poc_style":"Solid","value_area_high":false,"value_area_high_color":null,"value_area_high_style":"Solid","value_area_low":false,"value_area_low_color":null,"value_area_low_style":"Solid","values":false,"values_color":null,"color":null,"value_area_color":null,"left":false,"tpo_value_area_rows":false},"tpo_composites":[],"tpo_splits":[]},"main_series_visible":true,"main_series_alerts":{"visible":true,"labels":true},"settings":{"chart_type":"Candles","chart_type_params":{"footprint_modes":["Ladder"],"footprint_profile":false,"footprint_color_by":"VolumeSteps","footprint_intensity":"Bar","footprint_colors":[null,null,null,null],"footprint_imbalance_colors":[null,null],"footprint_step_colors":[[null,null,null,null],[null,null,null,null]],"footprint_row_ticks":0,"footprint_row_atr":false,"footprint_row_atr_length":14,"footprint_auto_row_height":16.0,"footprint_min_text_height":12.0,"footprint_imbalance":true,"footprint_poc":true,"footprint_value_area":0.7,"footprint_imbalance_ratio":3.0,"footprint_imbalance_min_volume":0.0,"footprint_diagonal":true,"footprint_stacked_imbalances":false,"footprint_stack":3,"footprint_zones_until_broken":false,"footprint_naked_poc":false,"footprint_delta_poc":false,"footprint_unfinished_auctions":false,"footprint_cluster_share":null,"footprint_single_print_max":null,"footprint_delta_percent":null,"footprint_ratio":null,"footprint_extend_bars":null,"footprint_extreme_ratio":false,"footprint_pullback":false,"footprint_abbreviate":true,"footprint_show_zero":true,"footprint_font_size":[10.0,10.0],"footprint_info_box":true,"footprint_statistics":false,"footprint_statistics_rows":["Volume","Delta","DeltaPercent"],"footprint_session_cumulative_delta":false,"profile":{"session":"Chart","rows":{"Count":24},"mode":"BidAsk","developing_poc":false,"developing_value_area":false,"extend_poc":false,"extend_vah":false,"extend_val":false,"nodes":null,"value_area":0.7,"value_area_guides":false,"poc":true,"poc_color":null,"value_area_high":true,"value_area_high_color":null,"value_area_low":true,"value_area_low_color":null,"up_volume_color":null,"down_volume_color":null,"value_area_up_color":null,"value_area_down_color":null,"right_aligned":false,"width":1.0,"values":false,"values_color":null,"session_box":true,"session_box_color":null},"styles":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_gradient":false,"line_gradient_start":[41,98,255,255],"line_gradient_end":[156,39,176,255],"step_line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_with_markers":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":3.0,"area":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"top_fill":[18,44,115,115],"bottom_fill":[0,0,0,0],"relative_gradient":true,"invert_filled_area":false},"baseline":{"above":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"below":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"above_fill":[2,43,36,71],"below_fill":[67,15,19,71],"above_fill_at_base":[0,8,7,13],"below_fill_at_base":[12,3,4,13]},"line_price_source":null,"step_line_price_source":null,"line_with_markers_price_source":null,"area_price_source":null,"baseline_price_source":null,"hlc_area":{"high_line_visible":true,"high_line":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"low_line_visible":true,"low_line":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"close_line":{"color":[134,137,147,255],"width":2.0,"style":"Solid","line_type":"Simple"},"high_to_close_fill_visible":true,"high_to_close_fill":[2,31,26,51],"close_to_low_fill_visible":true,"close_to_low_fill":[48,11,14,51]},"candles":{"body_visible":true,"wick_visible":true,"color_by_previous_close":false},"hollow":{"body_visible":true,"border_visible":true,"wick_visible":true,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"volume_candles":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"heikin":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255],"real_price_only":false},"bars":{"open_visible":true,"thin_bars":true,"color_by_previous_close":false},"columns":{"price_source":"Close","color_by_previous_close":true,"up_color":[4,77,65,128],"down_color":[121,27,35,128]},"high_low":{"bar_color":[41,98,255,255],"labels_visible":true,"label_color":[64,254,0,128],"label_font_size":7.0},"renko":{"border_visible":true,"border_up":null,"border_down":null,"wick_up":null,"wick_down":null},"line_break":{"border_visible":true,"border_up":null,"border_down":null},"kagi":{"thick_width":2.5,"thin_width":1.5,"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"point_figure":{"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"range":{"thin_bars":true,"blocks":false,"phantom_bars":false,"legacy_gap_bars":false,"up_color":[8,153,129,255],"down_color":[242,54,69,255],"forming_up":[169,220,195,255],"forming_down":[245,166,174,255]},"tpo_line":{"color":[64,254,0,128],"width":1.0,"style":"Solid","line_type":"Simple"},"tpo_price_source":"Close","crosshair_marker_radius":0.0,"crosshair_marker_fill":null,"crosshair_marker_border_color":null,"crosshair_marker_border_width":2.0,"last_price_animation":"Disabled"},"renko_size_method":"Fixed","kagi_size_method":"Fixed","range_size_method":"Fixed","pnf_size_method":"Fixed","renko_source":"Close","kagi_source":"Close","line_break_source":"Close","pnf_source":"HighLow","renko_wicks":false,"renko_brick_size":1.0,"kagi_reversal":1.0,"range_size":1.0,"pnf_box_size":1.0,"pnf_reversal":3,"line_break_count":3,"pnf_one_step_back":false,"renko_real_price":true,"kagi_real_price":true,"line_break_real_price":true,"pnf_real_price":true,"baseline":{"PercentOfPane":50.0},"columns_base":null,"tpo_period_minutes":30,"tpo_initial_balance_minutes":60,"tpo_initial_balance_periods":0,"tpo_poor_highs_lows":false,"tpo_poor_high":false,"tpo_poor_low":false,"tpo_extend_poor":false,"tpo_extend_poc":false,"tpo_extend_vah":false,"tpo_extend_val":false,"tpo_extend_single_prints":false,"tpo_initial_balance_extensions":false,"tpo_row_ticks":0,"tpo_auto_rows_nearest":false,"tpo_value_area":70.0,"tpo_split_sessions":false,"tpo_session":"Chart","tpo_single_prints":false,"tpo_midpoint":false,"tpo_letters":true,"tpo_blocks":true,"tpo_statistics":false,"tpo_statistics_rows":{"high_low_range":false,"poc":true,"value_area_high":true,"value_area_low":true,"value_area_range":false,"initial_balance_high":false,"initial_balance_low":false,"initial_balance_range":true,"tpos_above":true,"tpos_below":true,"total_tpos":false,"total_volume":false,"rotation_factor":true,"range_extension":true},"tpo_colored_blocks":true,"tpo_block_colors":[[214,56,100,255],[90,197,97,255],[84,185,209,255],[93,36,245,255]],"tpo_block_color":[189,189,189,255],"tpo_outside_value_area_opacity":45,"tpo_profile_period":"Session","tpo_profile_periods":1,"tpo_split_periods":false,"tpo_initial_balance":true,"tpo_labels":{"poc":true,"value_area_high":true,"value_area_low":true,"midpoint":true,"initial_balance_high":false,"initial_balance_low":false,"opening_price":false,"closing_price":false,"poor_high":false,"poor_low":false,"single_prints":false,"prices":false},"tpo_level_tags":false,"tpo_poc":true,"tpo_value_area_levels":true,"tpo_open_price":true,"tpo_close_price":false,"tpo_volume_profile":false,"tpo_volume":{"poc":false,"poc_color":null,"poc_style":"Solid","value_area_high":false,"value_area_high_color":null,"value_area_high_style":"Solid","value_area_low":false,"value_area_low_color":null,"value_area_low_style":"Solid","values":false,"values_color":null,"color":null,"value_area_color":null,"left":false,"tpo_value_area_rows":false},"tpo_composites":[],"tpo_splits":[]},"price_source":"Close","candle_colors":{"color_by_previous_close":false,"show_body":true,"show_border":false,"show_wick":true,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"precision":"Default","timezone":"UTC","show_price_targets":false,"price_target_positive_color":[64,254,0,128],"price_target_negative_color":[64,254,0,128],"adjust_for_dividends":false,"session_background":{"show_extended_hours":true,"extended_hours_color":[64,254,0,128],"premarket_color":[20,12,0,20],"postmarket_color":[3,8,20,20],"shade_premarket":true,"shade_postmarket":true,"shade_overnight":true,"overnight_hours_color":[17,0,20,20]},"back_adjust_futures":false,"settlement_as_close":true,"order_flow":{"show_heatmap":false,"heatmap":{"brightness":1.0,"lower_cutoff":0.0,"full_intensity_size":null},"heatmap_retention":null,"show_order_book":false,"order_book":{"filter":{"min_size":0.0,"min_age":null,"max_age":null,"exclude_participants":[]},"profile":"Total","quantity_unit":null,"tiers":null,"tier_colors":null},"show_volume_bubbles":false,"volume_bubbles":{"min_diameter":4.0,"max_diameter":40.0,"opacity":128,"buy_color":[8,153,129,255],"sell_color":[242,54,69,255],"neutral_color":[150,150,150,255],"color_by":"Side","scaling_mode":"Area","clamp_std_devs":null,"show_border":false,"border_color":[100,100,100,100],"min_size_filter":null,"grouping":"Ungrouped","shaded":true}},"status_line":{"show_logo":true,"show_symbol":true,"title_as_description":true,"show_market_status":true,"show_quote_boxes":true,"quote_panel":false,"show_indicator_titles":true,"show_indicator_inputs":true,"show_indicator_values":true,"show_ohlc":true,"show_change":true,"show_change_percent":true,"show_volume":false,"show_last_day_change":false,"compact_legend":true,"compact_legend_day_change":true,"show_indicator_background":true,"indicator_background_opacity":60},"scales_and_lines":{"axis_layout":{"side":null,"hide_unused":true},"show_currency":true,"show_unit":true,"currency_unit_on_hover":true,"show_scale_mode_buttons":true,"show_plus_button":true,"allow_label_overlap":false,"lock_price_to_bar_ratio":false,"price_to_bar_ratio":1.0,"symbol_price_color":null,"price_line_width":1.0,"price_line_style":"Dashed","show_last_price_change":false,"show_study_values":true,"study_value_color":null,"show_symbol_name":false,"show_study_names":false,"show_extended_session_price":true,"extended_session_price_color":[251,142,1,255],"auto_scale":true,"log_scale":false,"percentage_scale":false,"indexed_to_100":false,"invert_scale":false,"price_scale_left":false,"show_last_price_label":true,"show_prev_close_label":false,"show_price_line":true,"price_line_source":"LastBar","thousands_sep":"Comma","date_format":"Default","use_24_hour":true,"weekday_names":"Default","keep_left_edge_on_interval_change":false,"show_countdown":true,"show_bid_ask":false,"show_bid_ask_lines":null,"show_high_low":false,"show_high_low_lines":null,"show_prev_close":false,"prev_close_line":{"color":null,"width":1.0,"style":"Dotted"}},"chart_basic_styles":{"background_type":"Solid","background_color":[0,0,0,255],"background_gradient_top":[0,0,0,255],"background_gradient_bottom":[0,0,0,255]},"grid_lines":{"mode":"Both","horizontal_color":[34,34,34,255],"vertical_color":[34,34,34,255]},"crosshair":{"color":[64,254,0,128],"line_width":1.0,"line_style":"Dashed"},"crosshair_lines":{"vertical_line":true,"horizontal_line":true,"time_label":true,"price_label":true},"conflation":{"Threshold":1.0},"watermark":{"mode":"ReplayMode","color":[34,34,34,255]},"scales_appearance":{"text_color":[255,255,255,255],"font_size":12,"font_family":"Proportional","lines_color":[0,0,0,0]},"btns":{"navigation":"VisibleOnMouseOver","pane":"VisibleOnMouseOver"},"margins":{"top_percent":10.0,"bottom_percent":8.0,"right_bars":2.5},"trading":{"instant_orders":false,"compact_ticket":false,"undocked_ticket":false,"bid_ask_labels":false,"play_execution_sound":false,"execution_sound":"","execution_sound_volume":1.0,"notifications":"All","show_positions":true,"position_pnl":true,"position_pnl_unit":"Money","reverse_button":true,"extend_lines":true,"label_alignment":"Right","separate_labels":false,"include_in_image":false,"show_orders":true,"bracket_pnl":true,"bracket_pnl_unit":"Money","show_executions":true,"show_execution_labels":true,"show_execution_prices":false},"alerts":{"sound":"","sound_volume":1.0,"show_alerts":true,"show_alert_labels":true,"alert_color":[255,152,0,255],"show_active_only":true,"notification_seconds":20,"close_toasts":true,"desktop_notifications":false},"events":{"show_dividends":true,"show_splits":true,"show_earnings":false,"show_earnings_breaks":false,"show_economic_events":false,"show_news":true,"show_news_notifications":false,"show_ideas":true},"show_session_breaks":false},"config":null,"palette":null,"options":null,"price_scale":null,"maximized":null,"studies":[{"id":2,"study":{"name":"Auto Trend Line","inputs":[["bars_to_breakout",{"Length":3}],["line_size",{"Choice":0}],["show_pivots",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoTrendLines.html","plots":[{"color":[41,98,255,255],"width":2.0,"pattern":"Dashed","plot_type":"TriangleUp","visible":true},{"color":[210,80,40,255],"width":3.0,"pattern":"Dotted","plot_type":"TriangleDown","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"},"caption":"","autoscale":true,"pane":0}],"series":[],"main_annotations":{"markers":[],"options":{"auto_scale":true,"z_order":"Normal"},"price_lines":[]},"panes":[{"main":true,"stretch":3.0,"collapsed":null,"preserve":false,"members":[0,2],"scale":null,"scales":[],"axes":{"side":null,"hide_unused":true}}],"bar_spacing":7.7198067,"right_offset":2.5,"drawings":{"drawings":[],"metadata":{"app_version":null,"created_at":1796295681227,"modified_at":1796295681227},"saved_by":12833647172116278394,"symbol":"","timeframe":null,"version":11},"saved_by":12833647172116278394}"#).unwrap();
+                snapshot.studies[0].study = saved.clone();
+                let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+                chart
+                    .restore_with(&snapshot, &IndicatorFactory::new())
+                    .unwrap();
+                assert_eq!(chart.indicators().count(), 1);
+                let id = chart.indicators().next().unwrap().0;
+                let study = chart.indicator_mut(id).unwrap();
+                assert_eq!(study.settings(), saved.settings);
+                check(study, all, pivots);
+            }
+        }
+        let mut alias: StudyTemplate = serde_json::from_str(SAVED).unwrap();
+        alias.name = "Host trend lines".into();
+        let mut host = IndicatorFactory::new();
+        host.register("Host trend lines", || {
+            Box::new(crate::studies::AutoTrendLines::new())
+        });
+        let mut restored = alias.create_with(&host).unwrap();
+        check(restored.as_mut(), false, true);
+        // A replacement with no pairing input is restored with its own input contract.
+        host.register("Auto Trend Line", || {
+            Box::new(
+                crate::studies::CustomIndicator::new("Auto Trend Line", |_| Vec::new())
+                    .with_line_count(2),
+            )
+        });
+        let mut replacement: StudyTemplate = serde_json::from_str(SAVED).unwrap();
+        replacement.inputs.clear();
+        let restored = replacement.create_with(&host).unwrap();
+        assert!(restored.inputs().iter().all(|i| i.id != "all_pivot_pairs"));
+        assert!(
+            replacement
+                .upgraded("Auto Trend Line", &restored.inputs(), false)
+                .is_none()
+        );
     }
 
     /// A study written out as a template and read back is recreated as it was, with its
@@ -2492,6 +2783,7 @@ mod tests {
             for (id, expected) in [
                 ("bars_to_breakout", InputValue::Length(3)),
                 ("line_size", InputValue::Choice(2)),
+                ("all_pivot_pairs", InputValue::Toggle(false)),
                 ("show_pivots", InputValue::Toggle(false)),
             ] {
                 assert_eq!(
@@ -2526,23 +2818,33 @@ mod tests {
                 plot_type: crate::studies::PlotType::Line,
                 visible: true,
             });
-            expected.plot_variants.push(Vec::new());
-            for pattern in [
-                crate::model::LineStyle::Solid,
-                crate::model::LineStyle::Dotted,
-            ] {
-                expected.plots.push(crate::studies::PlotStyle {
-                    color: Color32::from_rgb(120, 123, 134),
-                    width: 1.0,
-                    pattern,
-                    plot_type: crate::studies::PlotType::Line,
-                    visible: false,
-                });
-                expected.plot_variants.push(Vec::new());
-            }
-            expected.untagged_plots = vec![3, 4];
+            expected.plots.push(
+                crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                    .plot_style(3),
+            );
+            expected.plots.push(crate::studies::PlotStyle {
+                visible: false,
+                ..crate::studies::ChartPatterns::new(crate::studies::PatternFamily::Reversal)
+                    .plot_style(4)
+            });
+            expected
+                .plot_variants
+                .extend([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+            expected.plots.push(crate::studies::PlotStyle {
+                visible: false,
+                ..crate::studies::ChartPatterns::all().plot_style(5)
+            });
+            expected.untagged_plots = vec![3, 4, 5];
             assert_eq!(restored.settings(), expected, "{}", saved.name);
             let inputs = restored.inputs();
+            assert_eq!(
+                inputs
+                    .iter()
+                    .find(|input| input.id == "price_targets")
+                    .unwrap()
+                    .value,
+                InputValue::Choice(3)
+            );
             if saved.name == "Missed Pivot Levels" {
                 assert_eq!(
                     inputs
@@ -2578,6 +2880,23 @@ mod tests {
                 );
             }
         }
+        let mut old = StudyTemplate::from_study(&crate::studies::ChartPatterns::only(
+            crate::studies::FormationKind::BullFlag,
+        ));
+        old.inputs
+            .retain(|(id, _)| !matches!(id.as_str(), "price_targets" | "pattern_filter"));
+        old.settings.plots.truncate(3);
+        old.settings.plot_variants.truncate(3);
+        let restored = old.create().unwrap();
+        for (id, expected) in [("price_targets", 3), ("pattern_filter", 0)] {
+            assert_eq!(
+                restored.inputs().iter().find(|i| i.id == id).unwrap().value,
+                InputValue::Choice(expected)
+            );
+        }
+        assert_eq!(&restored.settings().plots[..3], &old.settings.plots);
+        assert!(restored.settings().plots[3].visible);
+        assert!(!restored.settings().plots[4].visible);
     }
 
     /// Literal chart pattern saves from before the original calculation switch keep the rules
@@ -2736,7 +3055,11 @@ mod tests {
                 assert_eq!(settings.plots[..3], saved.settings.plots, "{label}");
                 assert_eq!(
                     settings.plots[3..],
-                    [hidden(LineStyle::Solid), hidden(LineStyle::Dotted)],
+                    [
+                        ChartPatterns::all().plot_style(3),
+                        hidden(LineStyle::Solid),
+                        hidden(LineStyle::Dotted)
+                    ],
                     "{label}"
                 );
             } else {
@@ -2745,8 +3068,9 @@ mod tests {
             for study in [&mut restored, &mut again] {
                 let found = formations(study, bars);
                 assert!(
-                    found.iter().any(|f| (f.kind, f.status, f.confirmed_at)
-                        == (kind, FormationStatus::Confirmed, Some(28))),
+                    found
+                        .iter()
+                        .any(|f| (f.kind, f.confirmed_at) == (kind, Some(28))),
                     "{label}"
                 );
                 let early = formations(study, &bars[..27]);
@@ -2789,7 +3113,11 @@ mod tests {
         assert_eq!(value(restored.as_ref(), "strength"), Some(Length(3)));
         assert_eq!(
             restored.settings().plots[3..],
-            [hidden(LineStyle::Solid), hidden(LineStyle::Dotted)]
+            [
+                ChartPatterns::all().plot_style(3),
+                hidden(LineStyle::Solid),
+                hidden(LineStyle::Dotted)
+            ]
         );
         assert!(
             formations(&mut restored, &flag)
@@ -2840,10 +3168,123 @@ mod tests {
             assert_eq!(study.settings(), since.settings());
         }
         let mut path_only = saved;
-        path_only.settings.plots.truncate(4);
+        path_only.settings.plots.truncate(5);
         assert_eq!(
             path_only.create().unwrap().settings().plots[3..],
-            [settings.plots[3], hidden(LineStyle::Dotted)]
+            [
+                settings.plots[3],
+                settings.plots[4],
+                hidden(LineStyle::Dotted)
+            ]
+        );
+    }
+
+    #[test]
+    fn host_pattern_choice_schemas_keep_their_defaults_and_styles() {
+        use crate::studies::{ChartPatterns, CustomIndicator, InputKind};
+        for id in ["pattern_filter", "price_targets"] {
+            let mut schema = ChartPatterns::all().inputs();
+            schema.iter_mut().find(|input| input.id == id).unwrap().kind =
+                InputKind::Choice(vec!["All".into(), "None".into()]);
+            let mut factory = IndicatorFactory::new();
+            factory.register("All Chart Patterns", move || {
+                Box::new(
+                    CustomIndicator::new("All Chart Patterns", |_| Vec::new())
+                        .with_line_count(3)
+                        .with_inputs(schema.clone(), |_, _, _, _| Vec::new())
+                        .unwrap(),
+                )
+            });
+            let original = factory.create("All Chart Patterns").unwrap();
+            let mut saved = StudyTemplate::from_study(original.as_ref());
+            saved.inputs.retain(|(input, _)| input != id);
+            let restored = saved.create_with(&factory).unwrap();
+            assert_eq!(restored.settings(), saved.settings);
+            assert_eq!(
+                restored
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == id)
+                    .unwrap()
+                    .value,
+                InputValue::Choice(0)
+            );
+        }
+    }
+
+    #[test]
+    fn saved_pattern_targets_and_paths_keep_their_styles() {
+        use crate::studies::ChartPatterns;
+        let mut current = StudyTemplate::from_study(&ChartPatterns::all());
+        current.settings.precision = Some(4);
+        for (line, style) in current.settings.plots.iter_mut().enumerate() {
+            style.color = Color32::from_rgb(line as u8 * 30, 60, 90);
+            style.width = line as f32 + 1.0;
+            style.visible = line % 2 == 0;
+        }
+        // A path-only save has no target input or style; its two paths keep their settings
+        // when the target style is inserted, including plot-indexed presentation choices.
+        let mut paths = current.clone();
+        paths
+            .inputs
+            .retain(|(id, _)| !matches!(id.as_str(), "pattern_filter" | "price_targets"));
+        paths.settings.plots.remove(3);
+        paths.settings.plot_variants = vec![Vec::new(); 5];
+        paths.settings.untagged_plots = vec![0, 2, 3];
+        paths.settings.price_line_plots = vec![1, 4];
+        for count in [4, 5] {
+            let mut saved = paths.clone();
+            saved.settings.plots.truncate(count);
+            saved.settings.price_line_plots.retain(|&line| line < count);
+            let restored = saved.create().unwrap();
+            let settings = restored.settings();
+            assert_eq!(&settings.plots[..3], &saved.settings.plots[..3]);
+            assert_eq!(&settings.plots[4..count + 1], &saved.settings.plots[3..]);
+            assert_eq!(settings.plot_variants[4], saved.settings.plot_variants[3]);
+            assert_eq!(
+                settings.untagged_plots,
+                if count == 4 {
+                    vec![0, 2, 3, 4, 5]
+                } else {
+                    vec![0, 2, 3, 4]
+                }
+            );
+            assert_eq!(
+                settings.price_line_plots,
+                if count == 5 { vec![1, 5] } else { vec![1] }
+            );
+            assert_eq!(settings.precision, Some(4));
+            assert_eq!(
+                StudyTemplate::from_study(restored.as_ref())
+                    .create()
+                    .unwrap()
+                    .settings(),
+                settings
+            );
+        }
+        // A target save predates the preview leg and retains all five original plot styles.
+        let mut targets = current;
+        targets.inputs.retain(|(id, _)| {
+            !matches!(
+                id.as_str(),
+                "original_calculation"
+                    | "deviation"
+                    | "rollback"
+                    | "in_progress"
+                    | "tops_tolerance"
+                    | "intermediate_tolerance"
+            )
+        });
+        targets.settings.plots.truncate(5);
+        let restored = targets.create().unwrap();
+        assert_eq!(&restored.settings().plots[..5], &targets.settings.plots);
+        assert!(!restored.settings().plots[5].visible);
+        assert_eq!(
+            StudyTemplate::from_study(restored.as_ref())
+                .create()
+                .unwrap()
+                .settings(),
+            restored.settings()
         );
     }
 
@@ -3212,6 +3653,11 @@ mod tests {
             ),
             // Saved before these ranges narrowed: restored as saved.
             (
+                "BBW",
+                vec![("std_dev", Number(50.5))],
+                vec![("std_dev", Number(50.5)), ("original_values", Toggle(true))],
+            ),
+            (
                 "BB",
                 vec![("std_dev", Number(0.0))],
                 vec![("std_dev", Number(0.0))],
@@ -3520,7 +3966,16 @@ mod tests {
             (
                 "GK Vol",
                 vec![("period", Length(20))],
-                vec![("period", Length(20)), ("trading_days", Number(252.0))],
+                vec![
+                    ("period", Length(20)),
+                    ("trading_days", Number(252.0)),
+                    ("closed_fraction", Number(0.0)),
+                ],
+            ),
+            (
+                "GK Vol",
+                vec![("closed_fraction", Number(0.25))],
+                vec![("closed_fraction", Number(0.25))],
             ),
             (
                 "Zero-Trend Vol",
@@ -3814,6 +4269,7 @@ mod tests {
             }
             // Keeping a legacy value does not admit new values outside the declared range.
             let refused = match name {
+                "BBW" => Some(("std_dev", Number(51.0))),
                 "Double MA" => Some(("period_1", Length(10001))),
                 "MA Cross" => Some(("period_0", Length(2001))),
                 "Volume" => Some(("period", Length(2001))),
@@ -3862,6 +4318,11 @@ mod tests {
         // Literal defaults saved on origin/main retain their sources, styles and toggles: c629fa9da
         // for the first two, b6346e7a9 for Pivot Points Standard with prices and daily bars off.
         for (text, expected) in [
+            // Saved on origin/main 18730ee82 before BandWidth's values and readouts changed.
+            (
+                r#"{"name":"BBW","inputs":[["period",{"Length":2}],["std_dev",{"Number":50.5}],["expansion",{"Length":2}],["contraction",{"Length":3}]],"settings":{"user_edit_enabled":true,"plot_variants":[[],[],[]],"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[121,27,35,128],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[4,77,65,128],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":3,"hidden_intervals":[]},"visible":true,"scale":"Independent"}"#,
+                vec![("std_dev", Number(50.5)), ("original_values", Toggle(true))],
+            ),
             (
                 r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
                 vec![("exchange", Choice(0))],
@@ -4124,6 +4585,15 @@ mod tests {
         let study = hd.create().unwrap();
         assert_eq!(study.name(), "Vol Profile Session HD");
         assert!(!study.inputs().iter().any(|input| input.id == "row_count"));
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|input| input.id == "volume_source")
+                .unwrap()
+                .value,
+            InputValue::Choice(1)
+        );
         let template = StudyTemplate::from_study(study.as_ref());
         let restored =
             serde_json::from_str::<StudyTemplate>(&serde_json::to_string(&template).unwrap())
@@ -4140,9 +4610,14 @@ mod tests {
         let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile Session","inputs":[["row_count",{"Length":30}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["row_ticks",{"Length":0}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["adaptive_rows",{"Toggle":false}],["sessions",{"Choice":0}],["session_start",{"Length":0}],["session_end",{"Length":0}],["session_zone",{"Text":""}],["hours_only",{"Toggle":false}],["width",{"Number":30.0}],["extend_poc",{"Toggle":false}],["extend_vah",{"Toggle":false}],["extend_val",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfileSession.html","plots":[],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[4,16,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
         let restored = saved.create().unwrap();
         for (id, expected) in [
+            ("previous_levels", InputValue::Toggle(false)),
+            ("untested_poc", InputValue::Toggle(false)),
+            ("level_labels", InputValue::Toggle(false)),
             ("custom_sessions", InputValue::Choice(0)),
             ("session_overlap", InputValue::Choice(0)),
             ("clip_hours", InputValue::Toggle(false)),
+            ("legacy_value_area", InputValue::Toggle(true)),
+            ("volume_source", InputValue::Choice(1)),
         ] {
             assert_eq!(
                 restored
@@ -5356,6 +5831,8 @@ mod tests {
         };
         let rows = [
             ("RSI", vec![], 1),
+            ("Bear Flag", vec![], 3),
+            ("Host projections", vec![], 3),
             (
                 "Woodies CCI",
                 vec![(
@@ -5431,10 +5908,28 @@ mod tests {
         ];
         let mut factory = IndicatorFactory::new();
         for (name, inputs, lines) in rows.clone() {
-            let schema: Vec<_> = inputs
+            let mut schema: Vec<_> = inputs
                 .into_iter()
                 .map(|(id, value, kind)| StudyInput::new(id, id, value, kind))
                 .collect();
+            if matches!(name, "Bull Flag" | "Bear Flag" | "Host projections") {
+                let choices = if name == "Bear Flag" {
+                    vec![
+                        "First".into(),
+                        "Second".into(),
+                        "Third".into(),
+                        "Fourth".into(),
+                    ]
+                } else {
+                    vec!["All".into(), "None".into()]
+                };
+                schema.push(StudyInput::new(
+                    "price_targets",
+                    "Projected levels",
+                    InputValue::Choice(0),
+                    InputKind::Choice(choices),
+                ));
+            }
             factory.register(name, move || {
                 Box::new(
                     CustomIndicator::new(name, |_| Vec::new())
@@ -5462,6 +5957,15 @@ mod tests {
             // Echo is a literal chart study saved on origin/main before source routing changed.
             let mut saved = if name == "Echo" {
                 serde_json::from_str(r#"{"name":"Echo","inputs":[["source",{"Source":{"Price":"HL2"}}],["basis",{"Source":{"Price":"OHLC4"}}],["symbol",{"Symbol":"OTHER"}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[240,145,40,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,9,3,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#).unwrap()
+            } else if matches!(name, "Bull Flag" | "Bear Flag" | "Host projections") {
+                let old = CustomIndicator::new(name, |_| Vec::new()).with_line_count(lines);
+                let mut saved = StudyTemplate::from_study(&old);
+                saved.settings.plots[0].visible = false;
+                saved.settings.plots[1].width = 3.0;
+                saved.settings.precision = Some(4);
+                saved.visible = false;
+                saved.scale = Some(StudyScale::Independent);
+                saved
             } else {
                 StudyTemplate::from_study(original.as_ref())
             };
@@ -5476,6 +5980,20 @@ mod tests {
                 .create_with(&factory)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!((restored.name(), restored.line_count()), (name, lines));
+            if matches!(name, "Bull Flag" | "Bear Flag" | "Host projections") {
+                assert_eq!(restored.settings(), saved.settings);
+                assert_eq!(restored.is_visible(), saved.visible);
+                assert_eq!(Some(restored.scale()), saved.scale);
+                assert_eq!(
+                    restored
+                        .inputs()
+                        .iter()
+                        .find(|input| input.id == "price_targets")
+                        .unwrap()
+                        .value,
+                    InputValue::Choice(0)
+                );
+            }
             #[cfg(feature = "widget")]
             if name == "Woodies CCI" {
                 #[derive(Clone, Default)]

@@ -1179,11 +1179,21 @@ pub trait Indicator: Send + ConcreteStudy {
         Vec::new()
     }
 
-    /// Levels of finished price-row profiles carried right past their own bars, each to the
-    /// first later bar that trades in its row of the profile, or on the line for the value area
-    /// high, or to the last bar: those whose bars intersect the half-open visible source-bar
-    /// range, including levels of profiles left of it. Empty by default.
+    /// Levels of finished price-row profiles carried past their own bars: those intersecting
+    /// the half-open visible source-bar range, including levels of profiles left of it. A study
+    /// chooses each span, such as the following session or through the first traded contact.
+    /// Empty by default.
     fn profile_levels(&self, visible: std::ops::Range<usize>) -> Vec<crate::data::ProfileLevel> {
+        let _ = visible;
+        Vec::new()
+    }
+
+    /// Optional captions for carried profile levels intersecting the visible source bars.
+    /// The chart fits each caption inside its line and omits captions that collide. Empty by default.
+    fn profile_level_labels(
+        &self,
+        visible: std::ops::Range<usize>,
+    ) -> Vec<(crate::data::ProfileLevel, String)> {
         let _ = visible;
         Vec::new()
     }

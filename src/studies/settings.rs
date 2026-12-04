@@ -865,6 +865,11 @@ impl StudySettingsSnapshot {
         }
     }
 
+    #[cfg(feature = "widget")]
+    pub(crate) fn global_visibility(&self) -> bool {
+        self.visible
+    }
+
     pub(super) fn restore(
         &self,
         study: &mut (impl Indicator + ?Sized),
@@ -2641,6 +2646,25 @@ impl Indicator for ConfiguredStudy {
             })
             .collect()
     }
+    fn profile_level_labels(
+        &self,
+        visible: std::ops::Range<usize>,
+    ) -> Vec<(crate::data::ProfileLevel, String)> {
+        if self.kept.is_some() {
+            return Vec::new();
+        }
+        if self.aligned.is_none() {
+            return self.study.profile_level_labels(visible);
+        }
+        self.study
+            .profile_level_labels(source_bars(&self.spans, &visible))
+            .into_iter()
+            .filter_map(|(mut level, caption)| {
+                level.bars = chart_bars(&self.spans, &level.bars)?;
+                Some((level, caption))
+            })
+            .collect()
+    }
     fn zones(&self) -> &[super::StudyZone] {
         if self.aligned.is_some() {
             &self.aligned_zones
@@ -4365,6 +4389,9 @@ mod tests {
             session
                 .set_input("extend_poc", InputValue::Toggle(true))
                 .unwrap();
+            session
+                .set_input("level_labels", InputValue::Toggle(true))
+                .unwrap();
             let mut studies = [
                 calculated(Box::new(session), true),
                 calculated(Box::new(VolProfileVisible::new(1)), true),
@@ -4377,6 +4404,12 @@ mod tests {
                 .map(|level| (level.bars, level.price))
                 .collect();
             assert_eq!(extended, [levels], "{name}");
+            let captioned: Vec<_> = studies[0]
+                .profile_level_labels(0..chart.len())
+                .into_iter()
+                .map(|(level, _)| (level.bars, level.price))
+                .collect();
+            assert_eq!(captioned, extended, "{name}");
             assert_eq!(profiles(&studies[1], view), [visible], "{name}");
             let marked: Vec<_> = studies[2]
                 .markers()

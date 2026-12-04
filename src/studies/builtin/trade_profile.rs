@@ -217,6 +217,18 @@ pub(crate) fn trade_profiles_with_rows_read(
     ranges: &TradeProfileRanges,
     rows: ProfileRows,
 ) -> Vec<TradeProfile> {
+    trade_profiles_with_live(flow, ranges, rows, false)
+}
+
+pub(crate) fn trade_profiles_with_live(
+    flow: FootprintView<'_>,
+    ranges: &TradeProfileRanges,
+    rows: ProfileRows,
+    include_live: bool,
+) -> Vec<TradeProfile> {
+    let included = |bar: &crate::data::FootprintBarView<'_>| {
+        flow.complete_at(bar.time) || (include_live && flow.live_partial_at(bar.time))
+    };
     ranges
         .ranges()
         .iter()
@@ -229,7 +241,8 @@ pub(crate) fn trade_profiles_with_rows_read(
                 }
                 ProfileRows::Count(count) => {
                     let (low, high) = flow
-                        .complete_bars(range.clone())
+                        .bars(range.clone())
+                        .filter(included)
                         .flat_map(|bar| bar.levels.keys().copied())
                         .fold((i64::MAX, i64::MIN), |(low, high), l| {
                             (low.min(l), high.max(l))
@@ -247,7 +260,7 @@ pub(crate) fn trade_profiles_with_rows_read(
             };
             let mut volume = FootprintBar::empty(range.start);
             let mut developing_poc = Vec::new();
-            for bar in flow.complete_bars(range.clone()) {
+            for bar in flow.bars(range.clone()).filter(included) {
                 volume.absorb_grouped(bar, group);
                 if let Some(poc) = volume.poc() {
                     developing_poc.push((bar.time, poc));

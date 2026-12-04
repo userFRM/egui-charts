@@ -410,6 +410,10 @@ pub enum FootprintColor {
     /// whatever was traded. A column with one cell per row fills its left half in the sell colour
     /// and its right half in the buy colour.
     Side,
+    /// Proportional sell, unknown and buy segments, in that order, at half opacity.
+    /// Combined columns include unknown volume as a neutral middle segment. With a ladder,
+    /// each side keeps its own colour. Enable the in-bar profile to scale each row's total.
+    SideVolume,
 }
 
 /// What footprint cell shades and number sizes are measured against: the shades of
@@ -1140,6 +1144,12 @@ pub enum BaselineLevel {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChartTypeParams {
+    /// On time charts, write each bar's exact executed volume above its price range. Off by
+    /// default, including saved charts without the field. Labels hide when the bar pitch is too narrow.
+    pub bar_volume_labels: bool,
+    /// On time charts, write buy minus sell execution volume beside the volume label, in the
+    /// footprint buy/sell colours. Unknown sides contribute volume and no delta. Off by default.
+    pub bar_delta_labels: bool,
     /// Footprint: up to four content columns.
     pub footprint_modes: Vec<FootprintMode>,
     /// Footprint: proportional volume profiles behind the numbers.
@@ -1433,6 +1443,8 @@ fn tpo_midpoint_drawn() -> bool {
 impl Default for ChartTypeParams {
     fn default() -> Self {
         Self {
+            bar_volume_labels: false,
+            bar_delta_labels: false,
             footprint_modes: vec![FootprintMode::Ladder],
             footprint_profile: false,
             footprint_color_by: FootprintColor::VolumeSteps,
@@ -1550,6 +1562,21 @@ impl Default for ChartTypeParams {
 }
 
 impl ChartTypeParams {
+    /// Apply the optional Sell x buy profile appearance: one numeric column, proportional
+    /// side segments with a neutral unknown segment, theme colours and a thin POC outline.
+    /// Row grouping, fonts and statistics keep their settings. Defaults and saved styles are
+    /// unaffected until the host or user explicitly applies this preset.
+    pub fn apply_sell_buy_profile(&mut self) {
+        self.footprint_modes = vec![FootprintMode::BidAsk];
+        self.footprint_profile = true;
+        self.footprint_color_by = FootprintColor::SideVolume;
+        self.footprint_colors = [None; 4];
+        self.footprint_poc = true;
+        self.footprint_value_area = None;
+        self.footprint_imbalance = false;
+        self.footprint_info_box = false;
+    }
+
     /// The TPO settings for an instrument with minimum price increment `tick_size`, as the TPO
     /// chart type builds its profiles with them. The chart reads the hours of `tpo_session` on a
     /// calendar of those hours, which it builds from the instrument; on another calendar the

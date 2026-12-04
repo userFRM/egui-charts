@@ -92,6 +92,67 @@ impl Chart {
         Ok(self.add_indicator(indicator))
     }
 
+    /// Replaces an editable study's calculation while keeping its id, pane, price scale and
+    /// visibility settings.
+    /// The replacement must not read another study's output, and must provide the plots
+    /// other studies read from `id`. Refusal leaves the chart unchanged. Within a
+    /// [`user_action`](Self::user_action), undo and redo restore the two calculations.
+    pub fn try_replace_indicator(
+        &mut self,
+        id: SeriesId,
+        indicator: Box<dyn Indicator>,
+    ) -> Result<(), String> {
+        let at = self
+            .study_ids
+            .iter()
+            .position(|candidate| *candidate == id)
+            .ok_or_else(|| StudyError::UnknownStudyId(id.0).to_string())?;
+        let previous = &self.studies.indicators()[at];
+        if !previous.user_edit_enabled() {
+            return Err(format!("The study {} is read-only.", previous.name()));
+        }
+        if self
+            .study_limit
+            .is_some_and(|limit| self.study_ids.len() > limit)
+        {
+            return Err("Study limit reached".to_owned());
+        }
+        if reads_study(indicator.as_ref()) {
+            return Err("The replacement cannot read another study's output.".to_owned());
+        }
+        if self.indicators().any(|(_, study)| {
+            matches!(study.source(), Some(StudySource::Study { id: source, plot })
+                if source == id.0 && plot >= indicator.line_count())
+        }) {
+            return Err("The replacement removes a plot another study reads.".to_owned());
+        }
+        let (overlay, scale) = (previous.is_overlay(), previous.scale());
+        let previous = previous.snapshot_settings();
+        let visible = previous.global_visibility();
+        let mut indicator = self.configure_indicator(indicator);
+        if (indicator.is_overlay() != overlay && !indicator.set_overlay(overlay))
+            || (indicator.scale() != scale && !indicator.set_scale(scale))
+        {
+            return Err("The replacement cannot use the study's pane and scale.".to_owned());
+        }
+        let mut settings = indicator.settings();
+        if settings.hidden_intervals != previous.settings.hidden_intervals
+            || settings.timeframe_visibility != previous.settings.timeframe_visibility
+        {
+            settings.hidden_intervals = previous.settings.hidden_intervals;
+            settings.timeframe_visibility = previous.settings.timeframe_visibility;
+            indicator
+                .apply_settings(&[], settings)
+                .map_err(|error| error.to_string())?;
+        }
+        indicator.set_visible(visible);
+        self.record_study(id);
+        let previous = std::mem::replace(&mut self.studies.indicators_mut()[at], indicator);
+        self.retain_replaced_study(id, previous);
+        self.edit_study(at);
+        Ok(())
+    }
+
     /// `indicator` set to this chart's interval, instrument and events, not yet computed.
     pub(super) fn configure_indicator(
         &self,
@@ -453,7 +514,8 @@ impl Chart {
 
     /// The chart's studies with their ids, in the order they were added. Their values reflect the
     /// bars as of the last [`show`](Self::show), or of the call to
-    /// [`add_indicator`](Self::add_indicator). A study that is not updated incrementally can lag
+    /// [`add_indicator`](Self::add_indicator). Footprint readers reflect every drained update.
+    /// Other studies that are not updated incrementally can lag
     /// the bars by its wait between full recomputes, at least 0.25 s; after the bars changed from
     /// the first one on, as when `set_data` loads other bars or older bars are loaded in front, it
     /// has no values until it is recomputed. After a bar limit or
@@ -502,7 +564,8 @@ impl Chart {
     }
 
     /// Updates every study with a pending change, as of `now` in seconds. An incremental study
-    /// whose change starts at its last bar or later is updated at once. Any other change
+    /// whose change starts at its last bar or later is updated at once. Footprint readers also
+    /// update at once, including history joins and corrections. Any other change
     /// recomputes the study in full, for at most one study per call: of the studies whose change
     /// starts at the first bar or whose `next_refresh` has passed, the one whose `next_refresh`
     /// is earliest. Its next full recompute then waits, from the end of this one,
@@ -744,10 +807,19 @@ fn derived_caption(study: &dyn Indicator) -> String {
     };
     let source = study.source();
     let inputs = study.inputs();
+    #[cfg(feature = "studies")]
+    let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs);
+    #[cfg(not(feature = "studies"))]
+    let pattern_filters = false;
     let mut caption: Vec<_> = inputs
         .iter()
+        // Drawing filters leave the calculation and its saved caption unchanged.
+        .filter(|input| {
+            !pattern_filters || !matches!(input.id.as_str(), "pattern_filter" | "price_targets")
+        })
         // List sizes, painted widths and minutes after midnight mean nothing alone; the study's
-        // source goes below.
+        // source goes below. A profile's volume source stays out, so restored profiles keep
+        // their caption.
         .filter(|input| {
             input.is_shown(&inputs)
                 // Leave Time aggregation and the Original fork out to keep earlier captions.
@@ -756,7 +828,12 @@ fn derived_caption(study: &dyn Indicator) -> String {
                 && !input.style
                 && !matches!(
                     input.id.as_str(),
-                    "band_count" | "body_average" | "event_count" | "width"
+                    "band_count"
+                        | "body_average"
+                        | "event_count"
+                        | "width"
+                        | "profile_width"
+                        | "volume_source"
                 )
                 && !matches!(input.kind, InputKind::Length(0, 1439))
                 && (source.is_none() || input.id != "source")
@@ -911,9 +988,14 @@ pub(super) fn refresh_values(
             continue;
         };
         let len = studies[at].values().len();
-        let incremental = running(studies[at].as_ref())
+        // Footprint readers must paint every drained fill, including history joins.
+        let immediate = studies[at]
+            .order_flow_inputs()
+            .iter()
+            .any(crate::data::OrderFlowInput::is_footprint)
+            || running(studies[at].as_ref())
             || studies[at].is_incremental() && len > 0 && from + 1 >= len && bars.len() >= len;
-        if !incremental {
+        if !immediate {
             if recomputed {
                 continue;
             }
@@ -934,10 +1016,14 @@ pub(super) fn refresh_values(
                         && !running(studies[at].as_ref())
                         && pending(pending_from, stale, at).is_some_and(|from| {
                             let len = studies[at].values().len();
-                            !(studies[at].is_incremental()
-                                && len > 0
-                                && from + 1 >= len
-                                && bars.len() >= len)
+                            !(studies[at]
+                                .order_flow_inputs()
+                                .iter()
+                                .any(crate::data::OrderFlowInput::is_footprint)
+                                || (studies[at].is_incremental()
+                                    && len > 0
+                                    && from + 1 >= len
+                                    && bars.len() >= len))
                                 && (pending_from[at] == Some(0) || now >= next_refresh[at])
                         })
                 })
@@ -962,7 +1048,7 @@ pub(super) fn refresh_values(
         super::studies::update(studies, ids, at, bars, from, sources);
         pending_from[at] = running(studies[at].as_ref()).then_some(bars.len());
         stale[at] = false;
-        if !incremental {
+        if !immediate {
             recomputed = true;
             let cost = started.elapsed().as_secs_f64();
             next_refresh[at] = now + cost + REFRESH_INTERVAL.max(4.0 * cost);
@@ -2300,6 +2386,63 @@ mod tests {
                     && !caption.split(' ').any(|item| item == "None"),
                 "{name}: {caption}"
             );
+        }
+        // A chain profile names its layout or expiry, measure, display, strike count and side,
+        // and its move method only while Expected move is on (#3568).
+        use crate::data::{
+            Datafeed, HistoryPage, HistoryRequest, OptionChain, OptionChainQuery, OptionChainSink,
+            OptionKind, OptionQuote, Reply,
+        };
+        struct Feed(chrono::NaiveDate);
+        impl Datafeed for Feed {
+            fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::default()));
+            }
+            fn option_chain(&self, _: OptionChainQuery, sink: OptionChainSink) {
+                let mut call = OptionQuote::new(
+                    "SAMPLE-C100",
+                    self.0,
+                    100.0,
+                    OptionKind::Call,
+                    chrono::Utc::now(),
+                );
+                call.volume = Some(20.0);
+                sink.push(vec![call]).unwrap();
+            }
+        }
+        let expiry = chrono::NaiveDate::from_ymd_opt(2099, 12, 18).unwrap();
+        let chain = OptionChain::new(
+            &Feed(expiry),
+            OptionChainQuery::new("SAMPLE", expiry..=expiry),
+            || {},
+        )
+        .unwrap();
+        let profile =
+            crate::studies::OptionsVolumeProfile::from_chain(chain, "SAMPLE", vec![expiry])
+                .unwrap();
+        let id = chart.add_indicator(Box::new(profile));
+        assert_eq!(
+            chart.indicator_inputs(id),
+            Some("At expiration 10 Each expiration Volume Split 10 Right")
+        );
+        for (input, value, expected) in [
+            (
+                "layout",
+                InputValue::Choice(0),
+                "Edge of plot Nearest Volume Split 10 Right",
+            ),
+            (
+                "expected_move",
+                InputValue::Toggle(true),
+                "Edge of plot Nearest Volume Split 10 Right ATM straddle",
+            ),
+        ] {
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input(input, value)
+                .unwrap();
+            assert_eq!(chart.indicator_inputs(id), Some(expected), "{input}");
         }
         let vwap = chart.add_indicator(factory.create("VWAP").unwrap());
         assert_eq!(chart.indicator_inputs(vwap), Some("Session 1"));
