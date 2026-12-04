@@ -656,8 +656,10 @@ mod tests {
         history.push(DepthColumn {
             time: "2026-01-05T10:00:00Z".parse().unwrap(),
             span: TimeDelta::seconds(1),
-            bids: vec![(100, 5.0)],
-            asks: vec![(101, 15.0)],
+            // A mean size of 10: bids aged an hour, asks without ages.
+            bids: vec![(100, 16.0), (99, 10.0), (98, 4.0)],
+            asks: vec![(101, 12.0), (102, 8.0)],
+            bid_size_seconds: vec![57_600.0, 36_000.0, 14_400.0],
             ..Default::default()
         });
         let mut heatmap = LiquidityHeatmap {
@@ -666,9 +668,12 @@ mod tests {
         };
         let (uploads, _) = draw(&ctx, &mut heatmap, &history, 1.0, &OrderBookView::default());
         let egui::ImageData::Color(pixels) = &uploads[0].image;
+        // Only the aged row above the mean draws: the aged mean row and the larger unmeasured
+        // row stay transparent.
+        assert!(pixels.pixels[100].a() > 0);
         assert_eq!(
-            [pixels.pixels[100], pixels.pixels[101]],
-            [Color32::TRANSPARENT; 2]
+            [98, 99, 101, 102].map(|row| pixels.pixels[row]),
+            [Color32::TRANSPARENT; 4]
         );
     }
 
