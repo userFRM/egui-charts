@@ -802,7 +802,9 @@ fn paint_source_note(
     let note = match source {
         ProfileSource::Estimated => "Estimated from bars",
         ProfileSource::Executions { complete: false } => "Partial executions",
-        ProfileSource::Executions { complete: true } | ProfileSource::Options => return,
+        ProfileSource::Executions { complete: true }
+        | ProfileSource::Candles
+        | ProfileSource::Options => return,
     };
     if !rect.is_finite() {
         return;

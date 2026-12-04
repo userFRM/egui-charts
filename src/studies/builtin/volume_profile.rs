@@ -13,11 +13,15 @@
 //! explicit sources and feed suggestions still apply.
 //! [`ProfileInput`] tells how much of a profile the finer bars cover.
 //! The chart notes each profile "Estimated from bars", also when finer bars cover all of it:
-//! they narrow the estimate without making it exact.
+//! they narrow the estimate without making it exact. Session profiles instead read candles by
+//! default, as their Volume source input selects, finer ones where held and the chart's bars
+//! otherwise, and report the [`Candles`](ProfileSource::Candles) source, which the chart does not
+//! note.
 //! Where the chart holds the executions of a profile's bars, through
-//! [`Indicator::order_flow_inputs`], the profile sums them instead, in rows of whole ticks: the
-//! Height input, or Height in ticks, rounded to whole ticks, or, with Whole ticks per row, the
-//! whole ticks per row that cover the traded ticks in the number of rows closest to Row count.
+//! [`Indicator::order_flow_inputs`], other profiles and session profiles with the Trades source
+//! sum them instead, in rows of whole ticks: the Height input, or Height in ticks, rounded to
+//! whole ticks, or, with Whole ticks per row, the whole ticks per row that cover the traded
+//! ticks in the number of rows closest to Row count.
 //! A profile whose executions start after its first bar sums those held and reports itself
 //! partial; one without them, or whose bars do not each hold their own executions, keeps the bars.
 //!
@@ -121,6 +125,8 @@ struct ProfileStudy {
     feed_source: bool,
     /// Advertised fallback, disabled when restoring studies saved before it existed.
     advertised_source: bool,
+    /// Sum held executions where they exist; session profiles read candles unless Trades is chosen.
+    trades: bool,
     /// Count executions by candle direction instead of their aggressor side.
     candle_sides: bool,
     /// Paint row colours at their selected opacity beneath price bars.
@@ -434,6 +440,7 @@ impl ProfileStudy {
             source: None,
             feed_source: true,
             advertised_source: true,
+            trades: kind != Kind::Session,
             candle_sides: false,
             exact_opacity: false,
             adaptive: false,
@@ -630,6 +637,16 @@ impl ProfileStudy {
             ));
         }
         if self.kind == Kind::Session {
+            // Executions are read only for Trades, so their candle-direction option goes with it.
+            for input in inputs.iter_mut().filter(|input| input.id == "candle_sides") {
+                *input = input.clone().shown_when("volume_source", [1]);
+            }
+            inputs.push(StudyInput::new(
+                "volume_source",
+                "Volume source",
+                InputValue::Choice(usize::from(self.trades)),
+                InputKind::Choice(vec!["Candles".into(), "Trades".into()]),
+            ));
             inputs.push(
                 StudyInput::new(
                     "legacy_value_area",
@@ -969,6 +986,7 @@ impl ProfileStudy {
             ("advertised_source", InputValue::Toggle(v)) => self.advertised_source = v,
             ("legacy_value_area", InputValue::Toggle(v)) => self.legacy_value_area = v,
             ("candle_sides", InputValue::Toggle(v)) => self.candle_sides = v,
+            ("volume_source", InputValue::Choice(v)) => self.trades = v == 1,
             ("exact_opacity", InputValue::Toggle(v)) => self.exact_opacity = v,
             ("adaptive_rows", InputValue::Toggle(v)) => self.adaptive = v,
             ("sessions", InputValue::Choice(v)) => self.sessions = v,
@@ -2047,10 +2065,11 @@ impl ProfileStudy {
                     volume_decimals: self.volume_decimals,
                     ..plot.plot.clone()
                 });
-            } else if let Some((mut profile, effective)) = held
-                .get_or_insert_with(|| self.held_executions(range.start))
-                .as_ref()
-                .and_then(|flow| self.executed_profile(&range, &config, flow))
+            } else if self.trades
+                && let Some((mut profile, effective)) = held
+                    .get_or_insert_with(|| self.held_executions(range.start))
+                    .as_ref()
+                    .and_then(|flow| self.executed_profile(&range, &config, flow))
             {
                 profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
@@ -2089,6 +2108,8 @@ impl ProfileStudy {
                 if covered == 0 {
                     self.count_one_bar(&range, &mut profile);
                 }
+                // The study asked for candles, so the chart notes no estimate.
+                profile.candles = !self.trades;
                 profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
                     bars: range.clone(),
@@ -2137,6 +2158,7 @@ impl ProfileStudy {
                     continue;
                 };
                 self.count_one_bar(&range, &mut profile);
+                profile.candles = !self.trades;
                 profile.bounded_value_area = self.kind == Kind::Session && !self.legacy_value_area;
                 let plot = StudyProfile {
                     bars: range.clone(),
@@ -2894,6 +2916,9 @@ mod tests {
                 study
                     .set_input("legacy_value_area", InputValue::Toggle(true))
                     .unwrap();
+                study
+                    .set_input("volume_source", InputValue::Choice(1))
+                    .unwrap();
             }
             study.calculate(&bars);
             assert!(study.profile_levels(0..7).is_empty());
@@ -3040,6 +3065,9 @@ mod tests {
                 .set_input("row_size", InputValue::Number(2.0))
                 .unwrap();
             study
+                .set_input("volume_source", InputValue::Choice(1))
+                .unwrap();
+            study
                 .set_input("extend_poc", InputValue::Toggle(true))
                 .unwrap();
             let flow = &study.order_flow_inputs()[0];
@@ -3178,6 +3206,13 @@ mod tests {
         shared.insert(3, bars[2].clone());
         let fixed = |rows, first: &Bar, last: &Bar| -> Box<dyn Indicator> {
             Box::new(VolProfileFixed::new(rows).with_range(first.time, last.time))
+        };
+        let trades_session = || -> Box<dyn Indicator> {
+            let mut study = VolProfileSession::new(24);
+            study
+                .set_input("volume_source", InputValue::Choice(1))
+                .unwrap();
+            Box::new(study)
         };
         let mut height = fixed(24, &bars[2], &bars[3]);
         height
@@ -3321,7 +3356,7 @@ mod tests {
             ),
             (
                 "a session before the executions",
-                Box::new(VolProfileSession::new(24)),
+                trades_session(),
                 bars.clone(),
                 trades.clone(),
                 minute.clone(),
@@ -5226,6 +5261,9 @@ mod rendering_tests {
                     .set_input("row_size", InputValue::Number(2.0))
                     .unwrap();
                 study
+                    .set_input("volume_source", InputValue::Choice(1))
+                    .unwrap();
+                study
                     .set_input("extend_poc", InputValue::Toggle(true))
                     .unwrap();
                 let input = study.order_flow_inputs()[0].clone();
@@ -6178,6 +6216,117 @@ mod rendering_tests {
         other.update_data(&chart, 0, &[]);
         assert_eq!(other.profile_inputs(0..2)[0].coverage, 0.0);
     }
+    /// A session profile reads candles by default: finer candles over the whole session, up when
+    /// they close at or above their open, and the chart's bars without them, both with no source
+    /// note. Trades reads the executions held, here for the last bar only.
+    #[test]
+    fn session_profiles_read_candles_unless_trades_are_chosen() {
+        use crate::data::ProfileSource;
+        use crate::model::{BarClock, OrderSide::Buy, Tick};
+        let at = |minutes: i64| {
+            "2026-03-02T09:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+                + chrono::Duration::minutes(minutes)
+        };
+        let chart = [
+            Bar::new(at(0), 100.0, 110.0, 100.0, 105.0, 100.0),
+            Bar::new(at(60), 105.0, 106.0, 101.0, 102.0, 100.0),
+        ];
+        // An unchanged close counts as up.
+        let fine = [
+            Bar::new(at(0), 100.0, 100.9, 100.0, 100.5, 70.0),
+            Bar::new(at(30), 109.5, 110.0, 109.1, 109.5, 30.0),
+            Bar::new(at(60), 105.9, 105.9, 105.1, 105.1, 40.0),
+            Bar::new(at(90), 101.9, 101.9, 101.1, 101.1, 60.0),
+        ];
+        let rows = |pairs: &[(usize, f64)]| {
+            let mut row = vec![0.0; 10];
+            pairs.iter().for_each(|&(i, v)| row[i] = v);
+            row
+        };
+        let (fine_up, fine_down) = (rows(&[(0, 70.0), (9, 30.0)]), rows(&[(1, 60.0), (5, 40.0)]));
+        // Two hourly bars, the first up and the second down, spread evenly over their ranges.
+        let (bars_up, bars_down) = (
+            vec![10.0; 10],
+            rows(&[(1, 20.0), (2, 20.0), (3, 20.0), (4, 20.0), (5, 20.0)]),
+        );
+        type Expected = (ProfileSource, f64, Vec<f64>, Vec<f64>);
+        let candles: Expected = (ProfileSource::Candles, 100.0, fine_up, fine_down);
+        let chart_bars: Expected = (ProfileSource::Candles, 100.0, bars_up, bars_down);
+        let partial: Expected = (
+            ProfileSource::Executions { complete: false },
+            102.5,
+            vec![5.0],
+            vec![0.0],
+        );
+        for (label, source, finer, expected) in [
+            ("finer candles", None, true, candles),
+            ("chart candles", None, false, chart_bars),
+            ("trades", Some(1), true, partial),
+        ] {
+            for mut study in [
+                Box::new(VolProfileSession::new(10)) as Box<dyn Indicator>,
+                Box::new(VolProfileSessionHd::new(10)),
+            ] {
+                study.set_timeframe(Timeframe::Hour1);
+                if let Some(source) = source {
+                    study
+                        .set_input("volume_source", InputValue::Choice(source))
+                        .unwrap();
+                }
+                study
+                    .set_input(
+                        "source_interval",
+                        InputValue::Timeframe(Some(Timeframe::Min30)),
+                    )
+                    .unwrap();
+                let hour = BarClock::new(Timeframe::Hour1);
+                study.set_bar_clock(&hour);
+                let flow = study.order_flow_inputs()[0].clone();
+                flow.set_tick_size(Some(1.0));
+                flow.push_trade(&hour, &Tick::new(at(70), 103.0, 5.0, Some(Buy)));
+                study.calculate(&chart);
+                let bars: &[Bar] = if finer { &fine } else { &[] };
+                study.update_data(
+                    &chart,
+                    0,
+                    &[StudyData {
+                        request: StudyDataRequest {
+                            symbol: String::new(),
+                            timeframe: Some(Timeframe::Min30),
+                            metric: None,
+                        },
+                        bars,
+                        clock: BarClock::new(Timeframe::Min30),
+                        instrument: None,
+                        timeframe: Timeframe::Min30,
+                        chart: None,
+                    }],
+                );
+                let got = study.volume_profiles(0..2).remove(0);
+                let profile = &got.profile;
+                let close = |a: &[f64], b: &[f64]| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9)
+                };
+                let (source, low, up, down) = &expected;
+                assert_eq!(
+                    (profile.source(), profile.low()),
+                    (*source, *low),
+                    "{label} {}",
+                    study.name()
+                );
+                assert!(
+                    close(profile.up(), up) && close(profile.down(), down),
+                    "{label} {}: {:?} {:?}",
+                    study.name(),
+                    profile.up(),
+                    profile.down()
+                );
+            }
+        }
+    }
+
     /// Every profile kind selects advertised detail and keeps its own requested history start.
     #[test]
     fn advertised_intervals_serve_every_profile_kind() {
