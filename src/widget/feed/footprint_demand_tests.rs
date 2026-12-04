@@ -426,3 +426,100 @@ fn fixed_study_profile_keeps_its_offscreen_execution_volume() {
         325.0 * 23.0
     );
 }
+
+/// Normal time charts request exact executions for their optional bar summaries. Each trade
+/// changes the forming bar immediately; narrowing the pitch hides complete labels.
+#[test]
+fn flow_labels_on_time_charts_follow_each_trade_and_fit_the_bar_pitch() {
+    use crate::model::OrderSide::{Buy, Sell};
+    for kind in [ChartType::Bars, ChartType::Line, ChartType::Candles] {
+        let (mut chart, feed) = chart_and_feed();
+        chart.set_chart_type(kind);
+        let mut params = serde_json::to_value(chart.chart_type_params()).unwrap();
+        params["bar_volume_labels"] = true.into();
+        params["bar_delta_labels"] = true.into();
+        let up = egui::Color32::from_rgba_unmultiplied(38, 166, 154, 180);
+        let down = egui::Color32::from_rgba_unmultiplied(145, 85, 210, 150);
+        params["footprint_colors"] =
+            serde_json::to_value([Some(up), Some(down), None, None]).unwrap();
+        chart.set_chart_type_params(serde_json::from_value(params).unwrap());
+        let mut frames = Frames::new();
+        frames.run(&mut chart);
+        resolve(&feed);
+        frames.run(&mut chart);
+        let history = bars(5);
+        feed.page().send(page(history.clone(), true));
+        frames.run(&mut chart);
+        frames.run(&mut chart);
+        let _ = request(&feed);
+        let at = history[4].time;
+        let tape = [
+            Tick::new(at, 104.0, 1200.0, Some(Buy)),
+            Tick::new(at + TimeDelta::seconds(1), 104.0, 400.0, Some(Sell)),
+        ];
+        feed.footprints
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(prepared_page(&tape, at + TimeDelta::seconds(2), true)));
+        frames.run(&mut chart);
+        chart.set_visible_bars(12);
+        chart.price_scale_mut().set_range(95.0, 110.0);
+        let texts = |chart: &mut Chart, frames: &Frames| {
+            shapes(&frames.ctx, chart, frames.time, vec![])
+                .into_iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Text(t) if t.pos.x < chart.get_rendered_price_rect().right() => {
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Trades between the page and the first live one are unknown, so the joining bar
+        // stays unlabelled; the next bar is complete and each trade updates it.
+        feed.sink().push_tick(Tick::new(
+            at + TimeDelta::seconds(2),
+            104.0,
+            600.0,
+            Some(Sell),
+        ));
+        frames.run(&mut chart);
+        assert!(!texts(&mut chart, &frames).contains(&"2.2K".into()));
+        let ink = |chart: &mut Chart, frames: &Frames, label: &str| {
+            shapes(&frames.ctx, chart, frames.time, vec![])
+                .into_iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.job.sections[0].format.color)
+                    }
+                    _ => None,
+                })
+        };
+        let next = at + TimeDelta::minutes(1);
+        // An execution without a side adds volume and no delta.
+        for (second, size, side, total, delta, color) in [
+            (0, 1200.0, None, "1.2K", "0", None),
+            (1, 400.0, Some(Sell), "1.6K", "-400", Some(down)),
+            (2, 1100.0, Some(Buy), "2.7K", "700", Some(up)),
+        ] {
+            feed.sink().push_tick(Tick::new(
+                next + TimeDelta::seconds(second),
+                104.0,
+                size,
+                side,
+            ));
+            frames.run(&mut chart);
+            let drawn = texts(&mut chart, &frames);
+            assert!(drawn.contains(&total.into()), "{kind:?}: {drawn:?}");
+            assert!(drawn.contains(&delta.into()), "{kind:?}: {drawn:?}");
+            if color.is_some() {
+                assert_eq!(ink(&mut chart, &frames, delta), color, "{kind:?}");
+            }
+        }
+        chart.set_visible_bars(2000);
+        let drawn = texts(&mut chart, &frames);
+        assert!(!drawn.contains(&"2.7K".into()));
+        assert!(!drawn.contains(&"700".into()));
+    }
+}

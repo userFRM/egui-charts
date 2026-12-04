@@ -381,6 +381,8 @@ fn apply_to_other_chart(
         // Every field is named, so that a new one has to be sorted into the look, which follows
         // the source, or the values that suit each chart's own prices, sizes and sessions.
         let params = ChartTypeParams {
+            bar_volume_labels: source.bar_volume_labels,
+            bar_delta_labels: source.bar_delta_labels,
             footprint_modes: source.footprint_modes,
             footprint_profile: source.footprint_profile,
             footprint_color_by: source.footprint_color_by,
@@ -1337,6 +1339,8 @@ mod tests {
         };
         params.tpo_labels = labels;
         params.tpo_level_tags = true;
+        params.bar_volume_labels = true;
+        params.bar_delta_labels = true;
         params.footprint_modes = vec![FootprintMode::BidAsk, FootprintMode::Delta];
         params.footprint_profile = true;
         params.footprint_color_by = FootprintColor::Delta;
@@ -1582,6 +1586,10 @@ mod tests {
                 false, true, true,
             ],
             "the footprint display switches follow the source"
+        );
+        assert_eq!(
+            [params.bar_volume_labels, params.bar_delta_labels],
+            [true, true]
         );
         assert_eq!(
             (
