@@ -23,6 +23,8 @@ macro_rules! glyphs {
         #[cfg(feature = "ui")]
         pub(crate) const GLYPHS: &[Glyph] = &[$($(Glyph { id: $id, name: $name, category: $category },)*)*];
 
+        // Artwork coordinates, not approximations of mathematical constants.
+        #[allow(clippy::approx_constant)]
         fn solid_icon(id: &str) -> Option<SolidIcon> {
             match id {
                 $($($($id => Some(SolidIcon { vertices: $vertices, triangles: $triangles }),)?)*)*
@@ -1339,7 +1341,7 @@ mod tests {
                                             points.push(v.pos);
                                         }
                                     }
-                                    for t in mesh.indices.chunks_exact(3) {
+                                    for t in mesh.indices.as_chunks::<3>().0 {
                                         assert!(
                                             t.iter().all(|&i| (i as usize) < mesh.vertices.len())
                                         );
@@ -1422,6 +1424,7 @@ mod tests {
         use crate::drawings::persistence::{
             DrawingStorage, StoredCoord, StoredDrawing, stored_to_drawing,
         };
+        #[allow(clippy::type_complexity)]
         let old_paths: &[(&str, &[(f32, f32)], bool)] = &[
             (
                 "icon:up",
