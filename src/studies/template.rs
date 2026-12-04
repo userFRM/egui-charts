@@ -320,6 +320,16 @@ impl StudyTemplate {
             });
         }
         let builtin_source = self.metric.is_none() && !factory.is_host(&self.name);
+        // BandWidth's deviation was already decimal before its edit range narrowed.
+        if builtin_source
+            && study_name == "BBW"
+            && self.inputs.iter().any(|(id, value)| {
+                id == "std_dev"
+                    && !matches!(value, InputValue::Number(v) if v.is_finite() && *v >= 0.0)
+            })
+        {
+            return Err(crate::studies::StudyError::invalid_input("std_dev"));
+        }
         let upgraded = if self.metric.is_none() {
             self.upgraded(study_name, &own_inputs, builtin_source)
         } else {
@@ -448,8 +458,9 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 25] = [
+        const NARROWED: [(&str, &str, InputValue); 26] = [
             ("BB", "std_dev", Number(0.0)),
+            ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
             ("MFI", "period", Length(1)),
@@ -493,6 +504,7 @@ impl StudyTemplate {
                     && matches!(value, Length(v) if *v >= 1))
                     || NARROWED.iter().any(|(name, input, bottom)| {
                         *name == study.name()
+                            && (*name != "BBW" || builtin_source)
                             && *input == id
                             && match (value, bottom) {
                                 (Length(value), Length(bottom)) => value >= bottom,
@@ -540,7 +552,7 @@ impl StudyTemplate {
     /// the study being restored, which a host may register under another name. `own` holds the
     /// inputs of the study registered under the saved name, or the chart's study a stored pane is
     /// matched against; a saved input that study takes as saved is neither renamed nor converted.
-    /// `builtin_source` permits the default-source migration only for the built-in study.
+    /// `builtin_source` permits built-in upgrades without changing a host study of the same name.
     pub(crate) fn upgraded(
         &self,
         study: &str,
@@ -624,6 +636,12 @@ impl StudyTemplate {
         let mut template = self.clone();
         let mut changed = true;
         match study {
+            // Older BandWidth saves retain their zero-basis values and percent readouts.
+            "BBW" if builtin_source && declares("original_values") && !has("original_values") => {
+                template
+                    .inputs
+                    .push(("original_values".to_owned(), InputValue::Toggle(true)));
+            }
             // Before the switch existed, a chosen lower interval was always in use, including
             // in the input identity a drawing saved for its study pane.
             "Up/Down Volume" | "Volume Delta" | "Cumulative Volume Delta"
@@ -1513,6 +1531,16 @@ impl StudyTemplate {
                 template
                     .inputs
                     .push(("legacy_value_area".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
+            // Session profiles saved before candles became their default source kept executions.
+            if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
+                && declares("volume_source")
+                && !has("volume_source")
+            {
+                template
+                    .inputs
+                    .push(("volume_source".to_owned(), InputValue::Choice(1)));
                 changed = true;
             }
             if declares("advertised_source") && !has("advertised_source") {
@@ -3625,6 +3653,11 @@ mod tests {
             ),
             // Saved before these ranges narrowed: restored as saved.
             (
+                "BBW",
+                vec![("std_dev", Number(50.5))],
+                vec![("std_dev", Number(50.5)), ("original_values", Toggle(true))],
+            ),
+            (
                 "BB",
                 vec![("std_dev", Number(0.0))],
                 vec![("std_dev", Number(0.0))],
@@ -4236,6 +4269,7 @@ mod tests {
             }
             // Keeping a legacy value does not admit new values outside the declared range.
             let refused = match name {
+                "BBW" => Some(("std_dev", Number(51.0))),
                 "Double MA" => Some(("period_1", Length(10001))),
                 "MA Cross" => Some(("period_0", Length(2001))),
                 "Volume" => Some(("period", Length(2001))),
@@ -4284,6 +4318,11 @@ mod tests {
         // Literal defaults saved on origin/main retain their sources, styles and toggles: c629fa9da
         // for the first two, b6346e7a9 for Pivot Points Standard with prices and daily bars off.
         for (text, expected) in [
+            // Saved on origin/main 18730ee82 before BandWidth's values and readouts changed.
+            (
+                r#"{"name":"BBW","inputs":[["period",{"Length":2}],["std_dev",{"Number":50.5}],["expansion",{"Length":2}],["contraction",{"Length":3}]],"settings":{"user_edit_enabled":true,"plot_variants":[[],[],[]],"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[121,27,35,128],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[4,77,65,128],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":3,"hidden_intervals":[]},"visible":true,"scale":"Independent"}"#,
+                vec![("std_dev", Number(50.5)), ("original_values", Toggle(true))],
+            ),
             (
                 r#"{"name":"Cumulative Volume Index","inputs":[["advancing_symbol",{"Symbol":"ADVANCING_VOLUME"}],["declining_symbol",{"Symbol":"DECLINING_VOLUME"}],["timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.CumulativeVolumeIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
                 vec![("exchange", Choice(0))],
@@ -4546,6 +4585,15 @@ mod tests {
         let study = hd.create().unwrap();
         assert_eq!(study.name(), "Vol Profile Session HD");
         assert!(!study.inputs().iter().any(|input| input.id == "row_count"));
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|input| input.id == "volume_source")
+                .unwrap()
+                .value,
+            InputValue::Choice(1)
+        );
         let template = StudyTemplate::from_study(study.as_ref());
         let restored =
             serde_json::from_str::<StudyTemplate>(&serde_json::to_string(&template).unwrap())
@@ -4562,10 +4610,14 @@ mod tests {
         let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile Session","inputs":[["row_count",{"Length":30}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["row_ticks",{"Length":0}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["adaptive_rows",{"Toggle":false}],["sessions",{"Choice":0}],["session_start",{"Length":0}],["session_end",{"Length":0}],["session_zone",{"Text":""}],["hours_only",{"Toggle":false}],["width",{"Number":30.0}],["extend_poc",{"Toggle":false}],["extend_vah",{"Toggle":false}],["extend_val",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfileSession.html","plots":[],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[4,16,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
         let restored = saved.create().unwrap();
         for (id, expected) in [
+            ("previous_levels", InputValue::Toggle(false)),
+            ("untested_poc", InputValue::Toggle(false)),
+            ("level_labels", InputValue::Toggle(false)),
             ("custom_sessions", InputValue::Choice(0)),
             ("session_overlap", InputValue::Choice(0)),
             ("clip_hours", InputValue::Toggle(false)),
             ("legacy_value_area", InputValue::Toggle(true)),
+            ("volume_source", InputValue::Choice(1)),
         ] {
             assert_eq!(
                 restored

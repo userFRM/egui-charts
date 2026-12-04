@@ -67,15 +67,16 @@ pub struct StudyProfile {
     pub volume_decimals: Option<u8>,
 }
 
-/// A level of a finished study profile carried right past the profile's bars: from the bar
-/// after its last to the first later bar that trades in the level's row, or on the line for the
-/// value area high, or to the last bar. Prices fall in rows as the profile binned its volume.
+/// A level of a finished study profile carried past its bars. Session studies can keep the
+/// previous profile's levels across the following session or extend an untested POC until
+/// a traded price range reaches its line. Legacy extensions end at the first later bar that
+/// trades in the profile row (or on the line for the value area high).
 /// Exhaustive, so that a custom study can build it in `studies::Indicator::profile_levels`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileLevel {
-    /// Chart bars the line spans. It starts at the left edge of the first, which follows the
-    /// profile, and ends at the centre of the last: the bar that trades in the level's row, or
-    /// on the line for the value area high, or the last bar when none has.
+    /// Chart bars the line spans, from the left edge of the first to the centre of the last.
+    /// The last may be the end of the following session, the first contact bar, or the latest
+    /// bar while the level remains untested.
     pub bars: Range<usize>,
     /// Price of the line: the middle of the point of control row, or the top or bottom edge of
     /// the value area.
@@ -495,6 +496,10 @@ pub enum ProfileSource {
     /// Bar volume spread over each bar's high-low range, split by candle direction, from the
     /// chart's bars or from finer bars where they cover the chart bars.
     Estimated,
+    /// Candle volume spread over each candle's high-low range and split by its direction, from
+    /// finer candles where they cover the chart bars and from the chart's bars otherwise, as a
+    /// study whose source is candles reads it.
+    Candles,
     /// Executed volume in each price row, split by aggressor side or, when a study selects it,
     /// candle direction, with unclassified volume
     /// apart. `complete` is false when the span starts before held coverage or includes a bar
@@ -564,6 +569,8 @@ pub struct VolumeProfile {
     fixed_height: bool,
     /// Session study value areas stop before the next adjacent row exceeds their target.
     pub(crate) bounded_value_area: bool,
+    /// Built from candles because a study's volume source selects them.
+    pub(crate) candles: bool,
     /// Original price of an all-flat span, before padding its grid.
     flat_price: Option<f64>,
     /// Volume per row, lowest prices first.
@@ -909,6 +916,7 @@ impl VolumeProfile {
             down: vec![0.0; count as usize],
             executions: None,
             options: true,
+            candles: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             exposure: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
@@ -989,6 +997,7 @@ impl VolumeProfile {
                 complete,
             }),
             options: false,
+            candles: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             exposure: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
@@ -1039,11 +1048,13 @@ impl VolumeProfile {
         if self.options {
             return ProfileSource::Options;
         }
-        self.executions
-            .as_ref()
-            .map_or(ProfileSource::Estimated, |e| ProfileSource::Executions {
+        match &self.executions {
+            Some(e) => ProfileSource::Executions {
                 complete: e.complete,
-            })
+            },
+            None if self.candles => ProfileSource::Candles,
+            None => ProfileSource::Estimated,
+        }
     }
 
     /// Bottom edge of the first row.
@@ -1124,6 +1135,7 @@ impl VolumeProfile {
             down: vec![0.0; rows],
             executions: None,
             options: false,
+            candles: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             exposure: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
