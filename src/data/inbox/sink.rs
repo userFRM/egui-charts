@@ -428,7 +428,9 @@ impl Sink {
             live.orders = None;
             live.orders_changed = true;
             let levels = [&changes.bids[..], &changes.asks[..]];
-            live.depth(changes.ts, Some(levels), |depth| depth.delta(sequence, changes));
+            live.depth(changes.ts, Some(levels), |depth| {
+                depth.delta(sequence, changes)
+            });
         });
     }
 
@@ -1070,7 +1072,12 @@ impl Live {
                 let levels = self.orders.as_ref().and_then(|queue| {
                     let summed = queue.filtered(&self.symbol, filter).ok()?;
                     let filtered = (queue, summed.ts);
-                    Some((summed, queue.largest_levels(filter), queue.sequence(), filtered))
+                    Some((
+                        summed,
+                        queue.largest_levels(filter),
+                        queue.sequence(),
+                        filtered,
+                    ))
                 });
                 let Some((summed, sizes, sequence, filtered)) = levels else {
                     sampler.lose();
@@ -1206,6 +1213,8 @@ impl Live {
                     }
                 }
             }
+        } else if let Some(sampler) = &mut self.sampler {
+            sampler.skip();
         }
     }
 }

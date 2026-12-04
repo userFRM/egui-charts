@@ -403,8 +403,8 @@ fn depth(frames: usize) {
     black_box(samples);
 }
 
-/// Depth updates into charts that keep a depth history: aggregate deltas on one, order events
-/// on another, so per-update work on the whole book or the whole order queue shows.
+/// Depth updates into liquidity heatmap charts: aggregate deltas on one, order events on
+/// another, so per-update work on the whole book or the whole order queue shows.
 fn depth_history(frames: usize) {
     use egui_charts::data::{
         Datafeed, DepthHistory, DepthHistoryConfig, HistoryPage, HistoryRequest, OrderEvent,
@@ -439,6 +439,7 @@ fn depth_history(frames: usize) {
         let mut config = DepthHistoryConfig::default();
         config.orders = orders;
         chart.set_depth_history(Some(DepthHistory::new(config).unwrap()));
+        chart.set_liquidity_heatmap(true);
         (feed, chart)
     };
     let (levels, mut aggregate) = chart(None);
@@ -465,7 +466,10 @@ fn depth_history(frames: usize) {
     };
     let (mut sequence, mut events, mut started) = (0, 0, false);
     let samples = super::frame::run(vec2(1440.0, 900.0), pos2(700.0, 350.0), frames, |ui| {
-        let sinks = (levels.0.lock().unwrap().clone(), queue.0.lock().unwrap().clone());
+        let sinks = (
+            levels.0.lock().unwrap().clone(),
+            queue.0.lock().unwrap().clone(),
+        );
         if let (Some(levels), Some(queue)) = sinks {
             if !started {
                 started = true;
