@@ -13877,7 +13877,7 @@ mod tests {
         }
     }
 
-    /// The browser adds the study to the chart, where touched and contained bases are filtered.
+    /// The browser adds the study, filters bases and edits its pairing through Apply and Cancel.
     #[test]
     fn auto_trend_line_browser_reaches_both_filters() {
         use eframe::App;
@@ -14002,6 +14002,56 @@ mod tests {
                         assert_eq!(point.bar_idx, bar);
                         assert!((point.price - price).abs() < 1e-9);
                     }
+                }
+                let pairs = path(
+                    &[
+                        (0, 110.0),
+                        (20, 100.0),
+                        (30, 106.0),
+                        (40, 102.0),
+                        (50, 110.0),
+                        (60, 104.0),
+                        (80, 112.0),
+                        (100, 112.0),
+                    ],
+                    1.0,
+                );
+                h.state_mut().chart.set_data(SeriesId::MAIN, pairs);
+                h.state_mut().chart.fit_content();
+                h.run_steps(5);
+                let id = h
+                    .state()
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == "Auto Trend Line")
+                    .unwrap()
+                    .0;
+                let pairing = |app: &mut DemoApp| {
+                    app.chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .inputs()
+                        .into_iter()
+                        .find(|input| input.id == "all_pivot_pairs")
+                        .expect("Auto Trend Line declares All pivot pairs")
+                        .value
+                };
+                assert_eq!(
+                    pairing(h.state_mut()),
+                    egui_charts::studies::InputValue::Toggle(true)
+                );
+                for (close, expected) in [("Cancel", true), ("Apply", false), ("Apply", true)] {
+                    h.state_mut().open_indicator_settings(id);
+                    h.run_steps(5);
+                    h.get_by_label("All pivot pairs").click();
+                    h.run_steps(5);
+                    h.get_by_label(close).click();
+                    h.run_steps(5);
+                    assert!(!h.state().indicator_settings.is_open());
+                    assert_eq!(
+                        pairing(h.state_mut()),
+                        egui_charts::studies::InputValue::Toggle(expected)
+                    );
                 }
             }
         }
