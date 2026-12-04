@@ -404,6 +404,12 @@ pub struct Drawing {
     /// and draw as they did. Other tools ignore it.
     #[serde(default)]
     pub smoothing: u8,
+    /// Whether a brush stroke is drawn as a smooth curve through its recorded samples; off joins
+    /// the samples with straight segments. The stroke is filled and selected along the path it is
+    /// drawn on. New brushes and brushes saved before this setting are smooth; other tools ignore
+    /// it.
+    #[serde(default = "enabled")]
+    pub brush_smooth: bool,
     /// Level lines and band fill of the pitchfork tools.
     #[serde(default)]
     pub pitchfork: Option<PitchforkConfig>,
@@ -874,6 +880,7 @@ impl Drawing {
             } else {
                 0
             },
+            brush_smooth: true,
             gann: matches!(
                 tool_type,
                 DrawingToolType::GannBox
@@ -1849,9 +1856,10 @@ mod tests {
         assert_eq!(
             (
                 Drawing::new(1, T::Highlighter).smoothing,
-                Drawing::new(1, T::Brush).smoothing
+                Drawing::new(1, T::Brush).smoothing,
+                Drawing::new(1, T::Brush).brush_smooth
             ),
-            (5, 0)
+            (5, 0, true)
         );
         for tool in [
             T::Pitchfork,
