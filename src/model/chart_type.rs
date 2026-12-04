@@ -1144,6 +1144,12 @@ pub enum BaselineLevel {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChartTypeParams {
+    /// On time charts, write each bar's exact executed volume above its price range. Off by
+    /// default, including saved charts without the field. Labels hide when the bar pitch is too narrow.
+    pub bar_volume_labels: bool,
+    /// On time charts, write buy minus sell execution volume beside the volume label, in the
+    /// footprint buy/sell colours. Unknown sides contribute volume and no delta. Off by default.
+    pub bar_delta_labels: bool,
     /// Footprint: up to four content columns.
     pub footprint_modes: Vec<FootprintMode>,
     /// Footprint: proportional volume profiles behind the numbers.
@@ -1437,6 +1443,8 @@ fn tpo_midpoint_drawn() -> bool {
 impl Default for ChartTypeParams {
     fn default() -> Self {
         Self {
+            bar_volume_labels: false,
+            bar_delta_labels: false,
             footprint_modes: vec![FootprintMode::Ladder],
             footprint_profile: false,
             footprint_color_by: FootprintColor::VolumeSteps,

@@ -3653,6 +3653,7 @@ fn footprint_and_session_profile_write_the_instrument_volume_decimals() {
         for (id, value) in [
             ("show_values", InputValue::Toggle(true)),
             ("display", InputValue::Choice(0)),
+            ("volume_source", InputValue::Choice(1)),
         ] {
             crate::studies::Indicator::set_input(&mut profile, id, value).unwrap();
         }
