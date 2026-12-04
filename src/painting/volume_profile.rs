@@ -314,12 +314,8 @@ pub(crate) fn paint_profile_pass(
         // Ordered on screen: the upper row edge is lower down on an inverted scale.
         let (upper, lower) = (y_at_row(row + 1), y_at_row(row));
         let (top, bottom) = (upper.min(lower), upper.max(lower));
-        // A drawing's rows are parted by one physical pixel.
-        let gap = ((bottom - top) * 0.5).min(if drawing {
-            1.0 / painter.pixels_per_point()
-        } else {
-            1.0
-        });
+        // Keep the separator to one physical pixel at every display density.
+        let gap = ((bottom - top) * 0.5).min(1.0 / painter.pixels_per_point());
         let width = (volume / max_volume) as f32 * max_width;
 
         // An options profile's rows are strikes, all painted alike.
@@ -1003,20 +999,24 @@ mod tests {
         let color = [51, 74, 212, 255];
         let tone = Color32::from_rgb(51, 74, 212);
         // Drawing, row gap, point of control line width and volume display.
-        for (drawing, exact, row_gap, poc_width, display) in [
-            (false, false, 1.0, 2.0, ProfileDisplay::Total),
-            (false, true, 1.0, 2.0, ProfileDisplay::Total),
-            (false, false, 1.0, 2.0, ProfileDisplay::UpDown),
-            (false, true, 1.0, 2.0, ProfileDisplay::UpDown),
-            (false, false, 1.0, 2.0, ProfileDisplay::Delta),
-            (false, true, 1.0, 2.0, ProfileDisplay::Delta),
-            (true, false, 1.0, 2.0, ProfileDisplay::Total),
-            (true, false, 1.0, 2.0, ProfileDisplay::UpDown),
-            (true, false, 1.0, 2.0, ProfileDisplay::Delta),
+        for (drawing, exact, pixels_per_point, row_gap, poc_width, display) in [
+            (false, false, 1.0, 1.0, 2.0, ProfileDisplay::Total),
+            (false, true, 1.0, 1.0, 2.0, ProfileDisplay::Total),
+            (false, false, 1.0, 1.0, 2.0, ProfileDisplay::UpDown),
+            (false, true, 1.0, 1.0, 2.0, ProfileDisplay::UpDown),
+            (false, false, 1.0, 1.0, 2.0, ProfileDisplay::Delta),
+            (false, true, 1.0, 1.0, 2.0, ProfileDisplay::Delta),
+            (true, false, 1.0, 1.0, 2.0, ProfileDisplay::Total),
+            (true, false, 1.0, 1.0, 2.0, ProfileDisplay::UpDown),
+            (true, false, 1.0, 1.0, 2.0, ProfileDisplay::Delta),
+            (false, false, 2.0, 0.5, 2.0, ProfileDisplay::UpDown),
+            (false, true, 2.0, 0.5, 2.0, ProfileDisplay::UpDown),
+            (true, false, 2.0, 0.5, 2.0, ProfileDisplay::UpDown),
         ] {
             config.display = display;
             config.exact_row_opacity = exact;
             let ctx = Context::default();
+            ctx.set_pixels_per_point(pixels_per_point);
             let text = ctx.active_theme().ui.text;
             let mut output = ctx.run_ui(RawInput::default(), |ui| {
                 paint_profile(

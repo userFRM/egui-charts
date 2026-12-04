@@ -2575,7 +2575,7 @@ mod tests {
     #[test]
     fn neutral_pattern_marks_sit_on_the_low_with_their_label_below() {
         use crate::studies::{
-            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, PatternTrend,
+            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, InputValue, PatternTrend,
         };
 
         for (name, ohlc, abbr) in [
@@ -2610,7 +2610,12 @@ mod tests {
                 let study: Box<dyn Indicator> = if name == "All Candlestick Patterns" {
                     Box::new(CandlestickPatterns::new(PatternTrend::NoDetection))
                 } else {
-                    IndicatorFactory::new().create(name).unwrap()
+                    let mut study = IndicatorFactory::new().create(name).unwrap();
+                    // This short fixture measures candle-edge geometry before ATR(30) is ready.
+                    study
+                        .set_input("atr_ready", InputValue::Toggle(false))
+                        .unwrap();
+                    study
                 };
                 let mut study = ConfiguredStudy::new(study);
                 study.calculate(&bars);
