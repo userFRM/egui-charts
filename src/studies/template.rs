@@ -1499,6 +1499,15 @@ impl StudyTemplate {
                 | "Vol Profile Auto Anchored"
         ) && declares("show_rows")
         {
+            if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
+                && declares("legacy_value_area")
+                && !has("legacy_value_area")
+            {
+                template
+                    .inputs
+                    .push(("legacy_value_area".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
             if declares("advertised_source") && !has("advertised_source") {
                 template
                     .inputs
@@ -1668,6 +1677,16 @@ impl StudyTemplate {
                     changed = true;
                 }
             }
+            // Earlier single patterns labelled every detection from the first candle and skipped
+            // unavailable candles within a formation. Explicit saved choices still win.
+            for id in ["recent_labels", "atr_ready", "consecutive_candles"] {
+                if declares(id) && !has(id) {
+                    template
+                        .inputs
+                        .push((id.to_owned(), InputValue::Toggle(false)));
+                    changed = true;
+                }
+            }
             if self.settings.plots.len() == 3 {
                 let settings = &mut template.settings;
                 settings.plots = vec![self.settings.plots[line]];
@@ -1769,6 +1788,13 @@ impl StudyTemplate {
             template
                 .inputs
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
+            changed = true;
+        }
+        // Older period lists skipped units without a count.
+        if study == "Performance" && declares("bare_periods") && !has("bare_periods") {
+            template
+                .inputs
+                .push(("bare_periods".to_owned(), InputValue::Toggle(false)));
             changed = true;
         }
         // A pane stored before the study had this input holds it whichever columns it draws.
@@ -4346,6 +4372,7 @@ mod tests {
             ("custom_sessions", InputValue::Choice(0)),
             ("session_overlap", InputValue::Choice(0)),
             ("clip_hours", InputValue::Toggle(false)),
+            ("legacy_value_area", InputValue::Toggle(true)),
         ] {
             assert_eq!(
                 restored

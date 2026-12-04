@@ -28,6 +28,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Chart data tables can have independent window IDs and display a fixed symbol without intercepting typed input. ([#4156](https://github.com/userFRM/egui-charts/issues/4156))
 
+- `Chart::feed` returns the feed the chart currently loads from, or its market replay driver, so a host can reach services the chart itself does not consume. ([#4684](https://github.com/userFRM/egui-charts/issues/4684))
+
 ### Changed
 
 - With viewport-sized footprint history enabled, panning into missing rows starts the same bounded request on the pan frame instead of waiting for the next feed pump. ([#4238](https://github.com/userFRM/egui-charts/issues/4238))
@@ -38,7 +40,15 @@ All notable changes to this project are documented in this file. The format is b
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
+- The terminal Indicators chooser follows the active chart's current feed and instrument, so rebinding a chart with `Chart::set_feed` to a feed that supplies option chains offers the existing Options Volume Profile. ([#4684](https://github.com/userFRM/egui-charts/issues/4684))
+
+- Session volume profile studies keep their original bar anchors and full histogram width when partly outside the viewport. Profile row separators use one physical pixel at any display density. New session profiles select value-area rows individually and stop before another row would exceed the configured volume target.
+
+- Volume profile studies and drawings check feed resolution hints against the actual calendar close of monthly and multi-month bars. ([#4660](https://github.com/userFRM/egui-charts/issues/4660))
+
 - Session Volume Profile now uses complete prepared footprint rows even without individual trade history. Missing rows are never estimated from candles; feeds without prepared history can still supply trades. ([#4672](https://github.com/userFRM/egui-charts/issues/4672))
+
+- Volume Footprint and Session Volume Profile request trades when prepared rows are unavailable. Complete on-grid bars fill the gap without double-counting prepared volume; a bar containing an off-grid trade stays unpriced. ([#4674](https://github.com/userFRM/egui-charts/issues/4674))
 
 - Time and sales rows, their fill breakdown and hotlist last prices keep extra decimals when the instrument's usual precision would round a trade, up to eight decimal places. ([#4665](https://github.com/userFRM/egui-charts/issues/4665))
 
@@ -51,6 +61,10 @@ All notable changes to this project are documented in this file. The format is b
 - An empty Watchlist keeps its hint above symbol details when the window shrinks. Scroll the list if the hint does not fit. ([#4161](https://github.com/userFRM/egui-charts/issues/4161))
 
 - Saving an indicator template in the terminal can keep the active chart's symbol and interval when selected. ([#4639](https://github.com/userFRM/egui-charts/issues/4639))
+
+### Migration
+
+- Saved `VolProfileSession` and `VolProfileSessionHd` studies retain their earlier paired-row value-area calculation through the study template upgrade. Newly added studies use adjacent rows, resolving ties by distance from the point of control and then upward. Re-add a study to adopt the new calculation.
 
 ## [0.3.0-alpha.1] - 2026-11-24
 

@@ -563,6 +563,8 @@ pub struct VolumeProfile {
     pub(crate) high: f64,
     pub(crate) row_height: f64,
     fixed_height: bool,
+    /// Session study value areas stop before the next adjacent row exceeds their target.
+    pub(crate) bounded_value_area: bool,
     /// Original price of an all-flat span, before padding its grid.
     flat_price: Option<f64>,
     /// Volume per row, lowest prices first.
@@ -901,6 +903,7 @@ impl VolumeProfile {
             high,
             row_height: row_size,
             fixed_height: false,
+            bounded_value_area: false,
             flat_price: None,
             volume: vec![0.0; count as usize],
             up: vec![0.0; count as usize],
@@ -976,6 +979,7 @@ impl VolumeProfile {
             high,
             row_height: step,
             fixed_height: true,
+            bounded_value_area: false,
             flat_price: None,
             volume: vec![0.0; count as usize],
             up: vec![0.0; count as usize],
@@ -1114,6 +1118,7 @@ impl VolumeProfile {
             high,
             row_height,
             fixed_height: row_size.is_some(),
+            bounded_value_area: false,
             flat_price,
             volume: vec![0.0; rows],
             up: vec![0.0; rows],
@@ -1190,10 +1195,12 @@ impl VolumeProfile {
         bars: &'a [Bar],
         end: chrono::DateTime<chrono::Utc>,
         finer: &'a [Bar],
+        open: impl Fn(chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> + 'a,
     ) -> impl Iterator<Item = Option<&'a [Bar]>> + 'a {
         bars.iter().enumerate().map(move |(i, bar)| {
-            let next = bars.get(i + 1).map_or(end, |next| next.time);
-            let inside = &finer[finer.partition_point(|f| f.time < bar.time)
+            let start = open(bar.time);
+            let next = bars.get(i + 1).map_or(end, |next| open(next.time));
+            let inside = &finer[finer.partition_point(|f| f.time < start)
                 ..finer.partition_point(|f| f.time < next)];
             (!inside.is_empty()).then_some(inside)
         })
@@ -1209,10 +1216,11 @@ impl VolumeProfile {
         finer: &[Bar],
         rows: usize,
         row_size: Option<f64>,
+        open: impl Fn(chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc>,
     ) -> (Option<Self>, usize) {
         let mut inputs = Vec::new();
         let mut covered = 0;
-        for (bar, part) in bars.iter().zip(Self::finer_parts(bars, end, finer)) {
+        for (bar, part) in bars.iter().zip(Self::finer_parts(bars, end, finer, open)) {
             if let Some(part) = part {
                 covered += 1;
                 inputs.extend_from_slice(part);
@@ -1340,7 +1348,8 @@ impl VolumeProfile {
     /// The row with the most volume (point of control), and the lowest and
     /// highest row of the value area, which holds `share` of the volume;
     /// `None` when no volume traded. POC ties take the lower row. The value
-    /// area grows as [`FootprintBar::value_area`] describes, whatever the source.
+    /// area grows as [`FootprintBar::value_area`] describes, except for a new session study's
+    /// profiles, which select adjacent rows and stop before exceeding the target.
     pub fn poc_and_value_area(&self, share: f64) -> Option<(usize, (usize, usize))> {
         if !share.is_finite() || share <= 0.0 || share > 1.0 {
             return None;
@@ -1350,13 +1359,18 @@ impl VolumeProfile {
         if !total.is_finite() || total <= 0.0 {
             return None;
         }
-        if let Some(e) = &self.executions {
+        if let Some(e) = &self.executions
+            && !self.bounded_value_area
+        {
             let row = |level: i64| (level - e.first_level) as usize;
             let (low, high) = e.bar.value_area(share)?;
             return Some((row(e.bar.poc()?), (row(low), row(high))));
         }
         let poc = (0..volume.len())
             .max_by(|&a, &b| volume[a].total_cmp(&volume[b]).then_with(|| b.cmp(&a)))?;
+        if self.bounded_value_area {
+            return Some((poc, adjacent_value_area(volume, poc, total * share)));
+        }
         let (low, high) = value_area(volume.len(), |i| (i as i64, volume[i]), poc, total * share);
         Some((poc, (low as usize, high as usize)))
     }
@@ -1537,6 +1551,31 @@ fn steps_per_row(config: &VolumeProfileConfig, step: f64, first: i64, last: i64)
         (span + rows - 2) / (rows - 1)
     };
     i64::try_from(steps).ok()
+}
+
+/// Add the heavier adjacent row, breaking ties by distance to POC then upward.
+/// The POC is always included, even when its volume alone exceeds the target.
+fn adjacent_value_area(volume: &[f64], poc: usize, target: f64) -> (usize, usize) {
+    let (mut low, mut high, mut sum) = (poc, poc, volume[poc]);
+    while sum < target && (low > 0 || high + 1 < volume.len()) {
+        let above = high + 1;
+        let below = low.saturating_sub(1);
+        let up = low == 0
+            || above < volume.len()
+                && (volume[above] > volume[below]
+                    || volume[above] == volume[below] && above - poc <= poc - below);
+        let next = if up { above } else { below };
+        if sum + volume[next] > target {
+            break;
+        }
+        sum += volume[next];
+        if up {
+            high = next;
+        } else {
+            low = next;
+        }
+    }
+    (low, high)
 }
 
 /// Lowest and highest key of the rows around the point of control that hold `target` volume.
