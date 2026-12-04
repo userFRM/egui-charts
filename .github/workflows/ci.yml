@@ -320,13 +320,14 @@ jobs:
           key: ${{ steps.linux-cache.outputs.cache-primary-key }}
 
   # The demo recompiles the library with its own features and profile, so on Windows it shares only
-  # the dependency cache with the test job, and its own job keeps both under ten minutes.
+  # the dependency cache with the test job. Its build and controller tests take about 16 minutes with
+  # a warm cache and longer when a version change rebuilds the library, so the job gets 30.
   native-demo:
     needs: changes
     if: "!cancelled() && github.event.pull_request.draft != true"
     name: Native demo (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
