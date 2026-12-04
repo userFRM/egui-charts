@@ -149,7 +149,7 @@ Use Rust 1.95 or newer, and egui and eframe 0.37 throughout your application so 
 
 ```toml
 [dependencies]
-egui-charts = "=0.3.0-alpha.1"
+egui-charts = "=0.3.0-alpha.2"
 eframe = "0.37"
 ```
 
@@ -246,7 +246,7 @@ The default build includes the chart, studies, drawings and UI components, plus 
 For example:
 
 ```toml
-egui-charts = { version = "=0.3.0-alpha.1", default-features = false, features = ["widget", "studies"] }
+egui-charts = { version = "=0.3.0-alpha.2", default-features = false, features = ["widget", "studies"] }
 ```
 
 `Theme::dark()`, `Theme::light()` and `Theme::high_contrast()` provide starting palettes. A `Theme` exposes its UI colours, chart colours, typography, spacing and corner radii as public fields. Apply it at startup and after a theme change:
