@@ -7616,7 +7616,7 @@ mod tests {
                                 &mut app,
                                 "Timeframe list",
                                 Action::SetValue,
-                                Some(ActionData::Value("YTD".into())),
+                                Some(ActionData::Value("D,W,M,Y,YTD".into())),
                             );
                         }
                         "Higher Interval Candles" => {
@@ -7759,10 +7759,27 @@ mod tests {
                         }
                         "Performance" => {
                             let table = app.chart.indicator_mut(id).unwrap().table().unwrap();
-                            assert_eq!(table.rows[0][1], StudyCell::Percent(Some(10.0)));
+                            assert_eq!(table.columns, ["", "1D", "1W", "1M", "1Y", "YTD"]);
+                            assert_eq!(
+                                table.rows[0][1..],
+                                [
+                                    StudyCell::Percent(Some(10.0)),
+                                    StudyCell::Percent(Some(10.0)),
+                                    StudyCell::Percent(Some(10.0)),
+                                    StudyCell::Text("No data".into()),
+                                    StudyCell::Percent(Some(10.0)),
+                                ]
+                            );
                             assert_eq!(
                                 table.cell_tooltips[0],
-                                ["Demo performance symbol", "01 Jan 2025"]
+                                [
+                                    "Demo performance symbol",
+                                    "01 Jan 2025",
+                                    "01 Jan 2025",
+                                    "01 Jan 2025",
+                                    "",
+                                    "01 Jan 2025"
+                                ]
                             );
                             let (_, texts) = frame(&mut app, vec![egui::Event::PointerGone]);
                             assert!(texts.iter().any(|(text, _)| text == "10.00%"));
@@ -7778,7 +7795,6 @@ mod tests {
                                 let (_, texts) = frame(&mut app, vec![egui::Event::PointerGone]);
                                 let rect = texts
                                     .iter()
-                                    .rev()
                                     .find(|(text, _)| text == needle)
                                     .unwrap_or_else(|| panic!("painted {needle}: {texts:?}"))
                                     .1;
@@ -13415,7 +13431,7 @@ mod tests {
         app.live.set_paused(true);
         settle(&mut app, &ctx);
         *app.chart = Chart::new(BarData::new());
-        let mut bars: Vec<_> = (0..14)
+        let mut bars: Vec<_> = (0..29)
             .map(|i| {
                 let close = 100.0 + f64::from(i % 2);
                 let open = if i == 0 {
@@ -13434,7 +13450,7 @@ mod tests {
             })
             .collect();
         bars.push(Bar::new(
-            start + chrono::TimeDelta::minutes(14),
+            start + chrono::TimeDelta::minutes(29),
             100.0,
             102.0,
             98.0,
@@ -13495,10 +13511,10 @@ mod tests {
         let tinted: Vec<_> = (0..bars.len())
             .filter_map(|i| study.values().value(1, i).map(|value| (i, value)))
             .collect();
-        assert_eq!(tinted, [(14, 100.0625)]);
+        assert_eq!(tinted, [(29, 100.0625)]);
 
         let map = app.chart.get_chart_mapping();
-        let x = map.idx_to_x(14);
+        let x = map.idx_to_x(29);
         let color = egui::Color32::from_rgba_unmultiplied(120, 123, 134, 26);
         let backgrounds: Vec<_> = shapes
             .iter()
@@ -13605,7 +13621,7 @@ mod tests {
         }
     }
 
-    /// The browser adds the study to the chart, where touched and contained bases are filtered.
+    /// The browser adds the study, filters bases and edits its pairing through Apply and Cancel.
     #[test]
     fn auto_trend_line_browser_reaches_both_filters() {
         use eframe::App;
@@ -13730,6 +13746,56 @@ mod tests {
                         assert_eq!(point.bar_idx, bar);
                         assert!((point.price - price).abs() < 1e-9);
                     }
+                }
+                let pairs = path(
+                    &[
+                        (0, 110.0),
+                        (20, 100.0),
+                        (30, 106.0),
+                        (40, 102.0),
+                        (50, 110.0),
+                        (60, 104.0),
+                        (80, 112.0),
+                        (100, 112.0),
+                    ],
+                    1.0,
+                );
+                h.state_mut().chart.set_data(SeriesId::MAIN, pairs);
+                h.state_mut().chart.fit_content();
+                h.run_steps(5);
+                let id = h
+                    .state()
+                    .chart
+                    .indicators()
+                    .find(|(_, study)| study.name() == "Auto Trend Line")
+                    .unwrap()
+                    .0;
+                let pairing = |app: &mut DemoApp| {
+                    app.chart
+                        .indicator_mut(id)
+                        .unwrap()
+                        .inputs()
+                        .into_iter()
+                        .find(|input| input.id == "all_pivot_pairs")
+                        .expect("Auto Trend Line declares All pivot pairs")
+                        .value
+                };
+                assert_eq!(
+                    pairing(h.state_mut()),
+                    egui_charts::studies::InputValue::Toggle(true)
+                );
+                for (close, expected) in [("Cancel", true), ("Apply", false), ("Apply", true)] {
+                    h.state_mut().open_indicator_settings(id);
+                    h.run_steps(5);
+                    h.get_by_label("All pivot pairs").click();
+                    h.run_steps(5);
+                    h.get_by_label(close).click();
+                    h.run_steps(5);
+                    assert!(!h.state().indicator_settings.is_open());
+                    assert_eq!(
+                        pairing(h.state_mut()),
+                        egui_charts::studies::InputValue::Toggle(expected)
+                    );
                 }
             }
         }
@@ -19555,8 +19621,22 @@ mod tests {
     /// Selecting seconds must rebuild the same executions, including the current partial minute.
     #[test]
     fn interval_switch_rebuilds_the_same_executions() {
+        check_interval_switch("2026-12-03T15:31:02Z", false);
+    }
+
+    #[test]
+    fn interval_switch_rebuilds_the_same_executions_at_empty_boundary() {
+        check_interval_switch("2026-12-03T15:30:00Z", true);
+    }
+
+    fn check_interval_switch(now: &str, empty_boundary_bar: bool) {
+        let now = now.parse().unwrap();
         let ctx = egui::Context::default();
-        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            now,
+            true,
+        );
         settle(&mut app, &ctx);
         let frame = |app: &mut DemoApp| {
             finish_feed(&app.live);
@@ -19657,16 +19737,30 @@ mod tests {
         }
         let clock = egui_charts::model::BarClock::new(timeframe)
             .with_timezone(egui_charts::config::TimezoneMode::nyse().to_tz().unwrap());
+        let bars = app.chart.bars(SeriesId::MAIN);
         assert!(
-            app.chart.bars(SeriesId::MAIN).len() >= 210,
+            bars.len() >= 210,
             "coarse intervals need older bar history beyond the trade buffer"
         );
         let last_trade = app.chart.trades(SeriesId::MAIN).last().unwrap().ts;
+        // The current candle may be empty while the newest execution belongs to an older bar.
+        let trade_bar = bars.iter().rfind(|bar| bar.time <= last_trade).unwrap();
         assert_eq!(
-            app.chart.bars(SeriesId::MAIN).last().unwrap().time,
+            trade_bar.time,
             clock.bar_open(last_trade),
-            "feed must use the selected local calendar"
+            "bar holding the newest trade must use the selected local calendar"
         );
+        assert_eq!(app.live.now(), now, "the feed clock must stay frozen");
+        let last_bar = bars.last().unwrap();
+        assert_eq!(last_bar.time, clock.bar_open(now));
+        assert_eq!(
+            last_bar.time > last_trade,
+            empty_boundary_bar,
+            "fixture must cover an empty boundary bar and a bar with executions"
+        );
+        if empty_boundary_bar {
+            assert_eq!(last_bar.volume, 0.0);
+        }
     }
 
     /// After a choice in the time axis menu, the clock shows the time and the zone of the time

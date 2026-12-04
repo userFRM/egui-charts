@@ -3346,6 +3346,10 @@ fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
                         if study.inputs().iter().any(|input| input.id == "trend") {
                             study.set_input("trend", InputValue::Choice(2)).unwrap();
                         }
+                        // A short history, labelled before ATR(30) is ready.
+                        study
+                            .set_input("atr_ready", InputValue::Toggle(false))
+                            .unwrap();
                         if study
                             .inputs()
                             .iter()
@@ -3649,6 +3653,7 @@ fn footprint_and_session_profile_write_the_instrument_volume_decimals() {
         for (id, value) in [
             ("show_values", InputValue::Toggle(true)),
             ("display", InputValue::Choice(0)),
+            ("volume_source", InputValue::Choice(1)),
         ] {
             crate::studies::Indicator::set_input(&mut profile, id, value).unwrap();
         }

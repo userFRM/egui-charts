@@ -21,3 +21,10 @@ The other README images are stills. Every scene waits for the active chart's his
 ```sh
 cargo run --release --manifest-path docs/capture/Cargo.toml -- /tmp/egui-charts-stills
 ```
+
+The `flow` still filter captures thin OHLC bars and a close line with execution bubbles,
+compact execution totals and a proportional Execution Delta column pane, a 2,000-bar density
+view with all retained executions, session profiles with carried levels and developing value
+area, and both position drawing tools. These use the same streaming synthetic feed as the
+other scenes. The capture log includes 30-frame CPU layout/paint timings; GPU rendering and
+PNG encoding are outside that measurement.

@@ -805,10 +805,19 @@ fn derived_caption(study: &dyn Indicator) -> String {
     };
     let source = study.source();
     let inputs = study.inputs();
+    #[cfg(feature = "studies")]
+    let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs);
+    #[cfg(not(feature = "studies"))]
+    let pattern_filters = false;
     let mut caption: Vec<_> = inputs
         .iter()
+        // Drawing filters leave the calculation and its saved caption unchanged.
+        .filter(|input| {
+            !pattern_filters || !matches!(input.id.as_str(), "pattern_filter" | "price_targets")
+        })
         // List sizes, painted widths and minutes after midnight mean nothing alone; the study's
-        // source goes below.
+        // source goes below. A profile's volume source stays out, so restored profiles keep
+        // their caption.
         .filter(|input| {
             input.is_shown(&inputs)
                 // Leave Time aggregation and the Original fork out to keep earlier captions.
@@ -817,7 +826,12 @@ fn derived_caption(study: &dyn Indicator) -> String {
                 && !input.style
                 && !matches!(
                     input.id.as_str(),
-                    "band_count" | "body_average" | "event_count" | "width"
+                    "band_count"
+                        | "body_average"
+                        | "event_count"
+                        | "width"
+                        | "profile_width"
+                        | "volume_source"
                 )
                 && !matches!(input.kind, InputKind::Length(0, 1439))
                 && (source.is_none() || input.id != "source")
@@ -2361,6 +2375,63 @@ mod tests {
                     && !caption.split(' ').any(|item| item == "None"),
                 "{name}: {caption}"
             );
+        }
+        // A chain profile names its layout or expiry, measure, display, strike count and side,
+        // and its move method only while Expected move is on (#3568).
+        use crate::data::{
+            Datafeed, HistoryPage, HistoryRequest, OptionChain, OptionChainQuery, OptionChainSink,
+            OptionKind, OptionQuote, Reply,
+        };
+        struct Feed(chrono::NaiveDate);
+        impl Datafeed for Feed {
+            fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::default()));
+            }
+            fn option_chain(&self, _: OptionChainQuery, sink: OptionChainSink) {
+                let mut call = OptionQuote::new(
+                    "SAMPLE-C100",
+                    self.0,
+                    100.0,
+                    OptionKind::Call,
+                    chrono::Utc::now(),
+                );
+                call.volume = Some(20.0);
+                sink.push(vec![call]).unwrap();
+            }
+        }
+        let expiry = chrono::NaiveDate::from_ymd_opt(2099, 12, 18).unwrap();
+        let chain = OptionChain::new(
+            &Feed(expiry),
+            OptionChainQuery::new("SAMPLE", expiry..=expiry),
+            || {},
+        )
+        .unwrap();
+        let profile =
+            crate::studies::OptionsVolumeProfile::from_chain(chain, "SAMPLE", vec![expiry])
+                .unwrap();
+        let id = chart.add_indicator(Box::new(profile));
+        assert_eq!(
+            chart.indicator_inputs(id),
+            Some("At expiration 10 Each expiration Volume Split 10 Right")
+        );
+        for (input, value, expected) in [
+            (
+                "layout",
+                InputValue::Choice(0),
+                "Edge of plot Nearest Volume Split 10 Right",
+            ),
+            (
+                "expected_move",
+                InputValue::Toggle(true),
+                "Edge of plot Nearest Volume Split 10 Right ATM straddle",
+            ),
+        ] {
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input(input, value)
+                .unwrap();
+            assert_eq!(chart.indicator_inputs(id), Some(expected), "{input}");
         }
         let vwap = chart.add_indicator(factory.create("VWAP").unwrap());
         assert_eq!(chart.indicator_inputs(vwap), Some("Session 1"));
