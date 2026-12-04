@@ -3356,6 +3356,23 @@ mod tests {
         let mut dialog = DataSourceDialog::new(storage.clone(), true);
         dialog.open();
 
+        let zone = |screen: &Screen| {
+            screen
+                .nodes
+                .iter()
+                .find(|node| node.role == accesskit::Role::TextInput && node.text == "UTC")
+                .cloned()
+        };
+        reveal(&ctx, &mut dialog, "Time zone", zone);
+        let zone = zone(&draw(&ctx, &mut dialog, vec![])).unwrap();
+        let request = egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: zone.id,
+            data: Some(accesskit::ActionData::Value("GMT+0630".into())),
+        });
+        draw(&ctx, &mut dialog, vec![request]);
+
         // History: Test proposes the place of the rows, their layout and the fields it knows.
         click(&ctx, &mut dialog, "History");
         click(&ctx, &mut dialog, "Test");
@@ -3457,6 +3474,7 @@ mod tests {
                 ],
                 ..typed.stream.clone().unwrap()
             }),
+            time_zone: TimezoneId::fixed_offset(23_400).unwrap(),
             ..typed.clone()
         };
         assert!(secrets.is_empty());
