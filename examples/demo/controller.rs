@@ -11048,129 +11048,385 @@ mod tests {
         );
     }
 
-    /// The drawing bar's picker places a colour flag, which restarts with an emoji saved before the full set.
+    /// Real picker selections retain solid artwork and earlier glyph identities through application storage.
     #[test]
-    fn emoji_picker_places_colour_emoji_that_survive_a_restart() {
+    fn glyph_picker_places_solid_icons_and_emoji_that_survive_a_restart() {
         use egui::accesskit::Role;
         use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType};
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        let at = "2026-11-10T19:29:50Z".parse().unwrap();
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = DemoApp::new_at(&cc, at, true);
-        app.live.set_paused(true);
-        settle(&mut app, &ctx);
-        let frame = |app: &mut DemoApp, events| {
-            ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1440.0, 900.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()),
-            )
-        };
-        let press = |app: &mut DemoApp, pos| {
-            frame(app, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
-            for pressed in [true, false] {
-                let button = egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                };
-                frame(app, vec![button]).drop_without_applying_deltas();
-            }
-        };
-        // The control `role` labelled or, for a text field, hinted `label`.
-        let click = |app: &mut DemoApp, role, label: &str| {
-            let output = frame(app, vec![]);
-            let bounds = output
-                .platform_output
-                .accesskit_update
-                .as_ref()
-                .unwrap()
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.role() == role
-                        && (node.label() == Some(label) || node.placeholder() == Some(label))
-                })
-                .and_then(|(_, node)| node.bounds())
-                .unwrap_or_else(|| panic!("missing control: {label}"));
-            output.drop_without_applying_deltas();
-            let center = egui::pos2(
-                (bounds.x0 + bounds.x1) as f32 * 0.5,
-                (bounds.y0 + bounds.y1) as f32 * 0.5,
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let at = "2026-11-10T19:29:50Z".parse().unwrap();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = DemoApp::new_at(&cc, at, true);
+            app.live.set_paused(true);
+            app.theme = if dark { Theme::dark() } else { Theme::light() };
+            app.chart.set_theme(&ctx, &app.theme);
+            settle(&mut app, &ctx);
+            let frame = |app: &mut DemoApp, events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()),
+                )
+            };
+            let press = |app: &mut DemoApp, pos| {
+                frame(app, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+                for pressed in [true, false] {
+                    let button = egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    frame(app, vec![button]).drop_without_applying_deltas();
+                }
+            };
+            // The control `role` labelled or, for a text field, hinted `label`.
+            let click = |app: &mut DemoApp, role, label: &str| {
+                let output = frame(app, vec![]);
+                let bounds = output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.role() == role
+                            && (node.label() == Some(label) || node.placeholder() == Some(label))
+                    })
+                    .and_then(|(_, node)| node.bounds())
+                    .unwrap_or_else(|| panic!("missing control: {label}"));
+                output.drop_without_applying_deltas();
+                let center = egui::pos2(
+                    (bounds.x0 + bounds.x1) as f32 * 0.5,
+                    (bounds.y0 + bounds.y1) as f32 * 0.5,
+                );
+                press(app, center);
+            };
+            let emoji = |app: &DemoApp| -> Vec<Option<String>> {
+                app.chart
+                    .drawings()
+                    .drawings
+                    .iter()
+                    .filter(|drawing| {
+                        drawing.tool_type == DrawingToolType::FontIcon
+                            && !drawing.text.as_deref().unwrap_or("").starts_with("icon:")
+                    })
+                    .map(|drawing| drawing.text.clone())
+                    .collect()
+            };
+            let flag = "\u{1f1eb}\u{1f1f7}";
+            let mut legacy = Drawing::new(900, DrawingToolType::FontIcon);
+            legacy.text = Some("✈".into());
+            legacy.completed = true;
+            let bars = app.chart.bars(SeriesId::MAIN);
+            let price = bars[bars.len() - 10].close;
+            legacy.chart_points = vec![ChartPoint::new(bars.len() as f32 - 10.0, price)];
+            app.chart.drawings_mut().drawings.push(legacy);
+
+            click(&mut app, Role::Button, "Icons/Emojis");
+            click(
+                &mut app,
+                Role::TextInput,
+                "Search icons, emoji and stickers",
             );
-            press(app, center);
-        };
-        let emoji = |app: &DemoApp| -> Vec<Option<String>> {
-            app.chart
+            frame(&mut app, vec![egui::Event::Text("flag: france".into())])
+                .drop_without_applying_deltas();
+            click(&mut app, Role::Button, "Flag: France");
+            // Past the double click interval.
+            for _ in 0..30 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+            }
+            let rect = app.chart.get_rendered_price_rect();
+            press(
+                &mut app,
+                rect.left_center() + egui::vec2(rect.width() / 4.0, 0.0),
+            );
+            assert_eq!(emoji(&app), [Some("✈".into()), Some(flag.into())]);
+
+            let rows = [
+                ("solid arrow up", "Solid arrow up", "icon:solid-arrow-up"),
+                ("euro", "Euro", "icon:solid-euro"),
+                ("thumbs", "Thumbs up (solid)", "icon:solid-thumbs-up"),
+                ("leaf", "Leaf", "icon:solid-leaf"),
+                ("bell", "Bell", "icon:solid-bell"),
+                ("flag", "Flag (solid)", "icon:solid-flag"),
+            ];
+            app.drawing_toolbar.state.glyph_picker.size = 48.0;
+            for (i, (query, name, glyph)) in rows.iter().enumerate() {
+                click(&mut app, Role::Button, "Icons/Emojis");
+                click(
+                    &mut app,
+                    Role::TextInput,
+                    "Search icons, emoji and stickers",
+                );
+                let modifiers = egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                };
+                frame(
+                    &mut app,
+                    [true, false]
+                        .map(|pressed| egui::Event::Key {
+                            key: egui::Key::A,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        })
+                        .to_vec(),
+                )
+                .drop_without_applying_deltas();
+                frame(&mut app, vec![egui::Event::Text((*query).into())])
+                    .drop_without_applying_deltas();
+                click(&mut app, Role::Button, name);
+                for _ in 0..30 {
+                    frame(&mut app, vec![]).drop_without_applying_deltas();
+                }
+                let rect = app.chart.get_rendered_price_rect();
+                press(
+                    &mut app,
+                    rect.min + egui::vec2(rect.width() * (i + 1) as f32 / 8.0, rect.height() * 0.4),
+                );
+                let drawing = app
+                    .chart
+                    .drawings()
+                    .drawings
+                    .iter()
+                    .find(|d| d.text.as_deref() == Some(*glyph))
+                    .unwrap();
+                assert_eq!(drawing.font_size, 48.0, "{glyph}: picker size");
+                assert!(drawing.completed);
+                let id = drawing.id;
+                app.chart
+                    .user_action(|chart| {
+                        chart.drawings_mut().edit_drawing(id, |d| {
+                            d.color = [18, 130, 220, 128];
+                            d.theme_shade = false;
+                            d.font_size = 96.0;
+                            d.glyph_angle = 90.0;
+                        })
+                    })
+                    .unwrap();
+            }
+            let legacy_ids = [
+                "icon:up",
+                "icon:down",
+                "icon:check",
+                "icon:cross",
+                "icon:flag",
+                "icon:target",
+                "icon:star",
+                "icon:heart",
+                "icon:bolt",
+                "icon:diamond",
+                "icon:circle",
+                "icon:square",
+            ];
+            let anchor = app
+                .chart
                 .drawings()
                 .drawings
                 .iter()
-                .filter(|drawing| drawing.tool_type == DrawingToolType::FontIcon)
-                .map(|drawing| drawing.text.clone())
-                .collect()
-        };
-        let flag = "\u{1f1eb}\u{1f1f7}";
-        let mut legacy = Drawing::new(900, DrawingToolType::FontIcon);
-        legacy.text = Some("✈".into());
-        legacy.completed = true;
-        let bars = app.chart.bars(SeriesId::MAIN);
-        let price = bars[bars.len() - 10].close;
-        legacy.chart_points = vec![ChartPoint::new(bars.len() as f32 - 10.0, price)];
-        app.chart.drawings_mut().drawings.push(legacy);
-
-        click(&mut app, Role::Button, "Icons/Emojis");
-        click(
-            &mut app,
-            Role::TextInput,
-            "Search icons, emoji and stickers",
-        );
-        frame(&mut app, vec![egui::Event::Text("flag: france".into())])
-            .drop_without_applying_deltas();
-        click(&mut app, Role::Button, "Flag: France");
-        // Past the double click interval.
-        for _ in 0..30 {
-            frame(&mut app, vec![]).drop_without_applying_deltas();
-        }
-        let rect = app.chart.get_rendered_price_rect();
-        press(
-            &mut app,
-            rect.left_center() + egui::vec2(rect.width() / 4.0, 0.0),
-        );
-        assert_eq!(emoji(&app), [Some("✈".into()), Some(flag.into())]);
-
-        assert!(app.chart.flush_stored_drawings());
-        let mut storage = AppStorage::default();
-        eframe::App::save(&mut *app, &mut storage);
-        drop(app);
-        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        cc.storage = Some(&storage);
-        let mut app = DemoApp::new_at(&cc, at, true);
-        app.live.set_paused(true);
-        app.poll_storage(&ctx);
-        settle(&mut app, &ctx);
-        assert_eq!(emoji(&app), [Some("✈".into()), Some(flag.into())]);
-        frame(&mut app, vec![]).drop_without_applying_deltas();
-        let output = frame(&mut app, vec![]);
-        for text in ["✈", flag] {
-            assert!(
-                output
-                    .shapes
+                .find(|d| d.text.as_deref() == Some("icon:solid-arrow-up"))
+                .unwrap()
+                .chart_points[0];
+            for (i, glyph) in legacy_ids.iter().enumerate() {
+                let mut drawing = Drawing::new(1000 + i, DrawingToolType::FontIcon);
+                drawing.text = Some((*glyph).into());
+                drawing.color = [18, 130, 220, 128];
+                drawing.theme_shade = false;
+                drawing.font_size = 96.0;
+                drawing.glyph_angle = 90.0;
+                drawing.completed = true;
+                drawing.chart_points =
+                    vec![ChartPoint::new(anchor.bar_idx + i as f32, anchor.price)];
+                drawing.locked = i == 0;
+                drawing.visible = i != 0;
+                app.chart
+                    .user_action(|chart| chart.drawings_mut().add_drawing(drawing))
+                    .unwrap();
+            }
+            // A mesh is attributed by its anchor, so all six representatives must actually paint.
+            let geometry = |app: &mut DemoApp| {
+                let output = frame(app, vec![]);
+                let tint = egui::Color32::from_rgba_unmultiplied(18, 130, 220, 128);
+                let mut result = Vec::new();
+                for (_, _, id) in rows {
+                    let d = app
+                        .chart
+                        .drawings()
+                        .drawings
+                        .iter()
+                        .find(|d| d.text.as_deref() == Some(id))
+                        .unwrap();
+                    let center = d.points[0];
+                    assert!(!output.shapes.iter().any(
+                        |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == id)
+                    ));
+                    let mesh = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Mesh(m)
+                                if !m.vertices.is_empty()
+                                    && m.vertices.iter().all(|v| {
+                                        v.color == tint
+                                            && egui::Rect::from_center_size(
+                                                center,
+                                                egui::Vec2::splat(98.0),
+                                            )
+                                            .contains(v.pos)
+                                    }) =>
+                            {
+                                Some(m)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{id} has no tinted vector geometry"));
+                    assert!(!mesh.indices.is_empty());
+                    if id == "icon:solid-arrow-up" {
+                        assert!(
+                            mesh.vertices
+                                .iter()
+                                .any(|v| v.pos.distance(center + egui::vec2(40., 0.)) < 0.001)
+                        );
+                    }
+                    result.push((
+                        id,
+                        mesh.vertices
+                            .iter()
+                            .map(|v| v.pos - center)
+                            .collect::<Vec<_>>(),
+                        mesh.indices.clone(),
+                    ));
+                }
+                output.drop_without_applying_deltas();
+                result
+            };
+            let before_geometry = geometry(&mut app);
+            let layout = app.capture_layout().unwrap().to_json().unwrap();
+            let restored_layout = egui_charts::widget::SavedLayout::from_json(&layout).unwrap();
+            assert_eq!(restored_layout.to_json().unwrap(), layout);
+            assert!(app.chart.flush_stored_drawings());
+            let snapshot = |app: &DemoApp| {
+                app.chart
+                    .drawings()
+                    .drawings
                     .iter()
-                    .any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    .filter(|d| d.text.as_deref().unwrap_or("").starts_with("icon:"))
+                    .map(|d| {
+                        (
+                            d.text.clone().unwrap(),
+                            (
+                                d.color,
+                                d.font_size,
+                                d.glyph_angle,
+                                d.chart_points.clone(),
+                                d.visible,
+                                d.locked,
+                            ),
+                        )
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let before = snapshot(&app);
+            assert_eq!(before.len(), 18);
+            let mut storage = AppStorage::default();
+            eframe::App::save(&mut *app, &mut storage);
+            let documents: std::collections::HashMap<String, String> =
+                eframe::get_value(&storage, "templates").unwrap();
+            let document = &documents[&format!("Drawings/{}", app.state.symbol)];
+            let (stored, skipped) =
+                egui_charts::drawings::persistence::DrawingStorage::from_json(document).unwrap();
+            assert!(skipped.is_empty());
+            let records: std::collections::BTreeMap<_, _> = stored
+                .drawings
+                .into_iter()
+                .filter(|r| r.drawing.text.as_deref().unwrap_or("").starts_with("icon:"))
+                .map(|r| (r.drawing.text.clone().unwrap(), r))
+                .collect();
+            assert_eq!(records.len(), 18);
+            drop(app);
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&storage);
+            let mut app = DemoApp::new_at(&cc, at, true);
+            app.live.set_paused(true);
+            app.poll_storage(&ctx);
+            settle(&mut app, &ctx);
+            assert_eq!(emoji(&app), [Some("✈".into()), Some(flag.into())]);
+            assert_eq!(snapshot(&app), before);
+            for (glyph, record) in records {
+                let drawing = app
+                    .chart
+                    .drawings()
+                    .drawings
+                    .iter()
+                    .find(|d| d.text.as_deref() == Some(glyph.as_str()))
+                    .unwrap();
+                assert_eq!(
+                    drawing.stored_id.as_deref(),
+                    Some(record.id.as_str()),
+                    "{glyph}"
+                );
+                assert_eq!(drawing.created_at, Some(record.created_at), "{glyph}");
+                assert_eq!(drawing.modified_at, Some(record.modified_at), "{glyph}");
+            }
+            let after_geometry = geometry(&mut app);
+            for ((id, a, indices), (restored, b, restored_indices)) in
+                before_geometry.iter().zip(&after_geometry)
+            {
+                assert_eq!(id, restored);
+                assert_eq!(indices, restored_indices);
+                assert_eq!(a.len(), b.len());
+                for (a, b) in a.iter().zip(b) {
+                    assert!((*a - *b).length() < 0.001, "{id}: changed artwork");
+                }
+            }
+            let hidden = app
+                .chart
+                .drawings_mut()
+                .drawings
+                .iter_mut()
+                .find(|d| d.text.as_deref() == Some("icon:up"))
+                .unwrap();
+            assert!(hidden.locked && !hidden.visible);
+            hidden.visible = true;
+            // Only the first frame has the path: later unchanged frames reuse its mesh.
+            let output = frame(&mut app, vec![]);
+            let old_up = app
+                .chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.text.as_deref() == Some("icon:up"))
+                .unwrap();
+            let tip = old_up.points[0] + egui::vec2(24.0, 0.0);
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Path(p) if !p.closed && p.points.len()==5
+                    && p.points.iter().any(|p| p.distance(tip)<0.001))));
+            for text in ["✈", flag] {
+                assert!(
+                    output
+                        .shapes
+                        .iter()
+                        .any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.job.text == text
                         && t.galley.rows.iter().any(|r| r.glyphs.iter().any(|g| g.is_color)))),
-                "{text:?} is not drawn in colour after the restart"
-            );
+                    "{text:?} is not drawn in colour after the restart"
+                );
+            }
+            output.drop_without_applying_deltas();
         }
-        output.drop_without_applying_deltas();
     }
 
     #[test]
