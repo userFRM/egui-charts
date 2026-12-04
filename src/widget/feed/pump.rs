@@ -321,6 +321,7 @@ impl Chart {
                 link.footprints_complete = false;
                 link.footprints_stopped = false;
                 link.footprint_unavailable.clear();
+                link.footprint_unpriced.clear();
                 link.pending
                     .retain(|(_, request, _)| !matches!(request, Request::Footprints(_)));
                 link.retries
@@ -397,6 +398,7 @@ impl Chart {
             {
                 flow.live.stream_received_from(first.ts);
             }
+            let tick_size = link.footprint_tick_size();
             let bubbles = &mut link.bubbles;
             let footprint = &mut link.footprint;
             let inputs = &link.study_inputs;
@@ -414,11 +416,21 @@ impl Chart {
             }
             let mut evicted = false;
             let mut unplaced = false;
+            let mut unpriced = false;
             let fold = &mut |trade: &Tick, added| {
                 bubbles.iter_mut().for_each(|b| b.fold(trade, added));
                 evicted |= !added;
                 if added {
+                    let withheld = FeedLink::note_unpriced_trade(
+                        &mut link.footprint_unpriced,
+                        &link.footprint_unavailable,
+                        clock,
+                        tick_size,
+                        trade,
+                    );
+                    unpriced |= withheld;
                     if let Some(flow) = footprint
+                        && !withheld
                         && clock.timeframe().is_none_or(|tf| !tf.is_trade_based())
                         && flow
                             .live
@@ -429,7 +441,9 @@ impl Chart {
                     }
                     if clock.timeframe().is_none_or(|tf| !tf.is_trade_based()) {
                         for (input, _) in inputs {
-                            input.push_trade(clock, trade);
+                            if !withheld || !input.is_footprint() {
+                                input.push_trade(clock, trade);
+                            }
                         }
                     }
                 }
@@ -488,6 +502,9 @@ impl Chart {
                         input.refresh_footprint_coverage(&link.trades, None, retained_gap);
                     }
                 }
+            }
+            if unpriced || unplaced {
+                link.discard_unpriced_footprints();
             }
             link.time = link.time.max(updates.time);
             if let Some(now) = link.time {
@@ -699,6 +716,7 @@ impl Chart {
         link.depth_complete = false;
         link.footprints_stopped = false;
         link.footprint_unavailable.clear();
+        link.footprint_unpriced.clear();
         if !resume {
             link.footprints_complete = false;
             link.footprint = link
@@ -800,6 +818,7 @@ impl Chart {
             link.footprints_complete = false;
             link.footprints_stopped = false;
             link.footprint_unavailable.clear();
+            link.footprint_unpriced.clear();
         }
         link.rebuild_bubbles(&self.state.data().bars);
         if !allowed {
@@ -1065,8 +1084,18 @@ impl Chart {
         });
         let mut tail_changed = false;
         let mut changed = false;
+        let tick_size = link.instrument.as_ref().and_then(|i| i.tick_size);
         let fold = &mut |trade: &Tick, added| {
             changed |= added;
+            if added {
+                FeedLink::note_unpriced_trade(
+                    &mut link.footprint_unpriced,
+                    &link.footprint_unavailable,
+                    &link.clock,
+                    tick_size,
+                    trade,
+                );
+            }
             tail_changed |= prepared_before.is_some_and(|before| trade.ts >= before);
             bubbles.iter_mut().for_each(|b| b.fold(trade, added));
         };
@@ -1140,6 +1169,13 @@ impl Chart {
                 input.refresh_footprint_coverage(&link.trades, None, None);
             }
         }
+        link.discard_unpriced_footprints();
+        if !reset
+            && rejected == 0
+            && let Err(error) = self.fill_unavailable_footprints(link)
+        {
+            self.feed.last_error = Some(error);
+        }
         link.trade_cursor = continuation;
         link.trades_complete |=
             // The latest page can repeat a retained tape without reaching its oldest execution.
@@ -1184,15 +1220,15 @@ impl Chart {
             }
         }
         (executions || wants_prepared)
-            && (!wants_prepared || link.footprints_stopped || link.footprints_complete)
-            && link
-                .footprint
-                .as_ref()
-                .is_none_or(|flow| flow.live.prepared_before().is_none())
+            && (!link.footprint_unavailable.is_empty()
+                || ((!wants_prepared || link.footprints_stopped || link.footprints_complete)
+                    && link
+                        .footprint
+                        .as_ref()
+                        .is_none_or(|flow| flow.live.prepared_before().is_none())))
     }
 
-    /// Asks for trades older than the oldest held once the view reaches it, for the order flow
-    /// that consumes them: bubbles, a footprint or a study.
+    /// Pages older trades for the visible tape or a refused span needed by a footprint consumer.
     fn scroll_trades(&mut self, link: &mut FeedLink, executions: bool) {
         if link.initial_trades != InitialTrades::Requested {
             if link.subscription.is_some() && self.needs_initial_trades(link, executions) {
@@ -1221,13 +1257,13 @@ impl Chart {
         else {
             return;
         };
-        if !self.older_bars_drawn
-            || self
+        let visible = self.older_bars_drawn
+            && self
                 .state
                 .shown()
                 .get(self.state.visible_range().0)
-                .is_none_or(|bar| bar.time > before)
-        {
+                .is_some_and(|bar| bar.time <= before);
+        if !visible && !self.needs_older_footprint_trades(link, before) {
             return;
         }
         let request = TradeRequest {

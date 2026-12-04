@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
+#[cfg(feature = "widget")]
+mod grid;
 mod read;
 pub(crate) use read::FootprintState;
 #[cfg(any(feature = "widget", feature = "studies"))]
@@ -748,7 +750,17 @@ impl Footprint {
         lost_from: Option<DateTime<Utc>>,
         retained: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
-        let before = self.replay_before()?;
+        self.refresh_trade_coverage(self.replay_before()?, trades, lost_from, retained)
+    }
+
+    #[cfg(feature = "widget")]
+    pub(crate) fn refresh_trade_coverage(
+        &mut self,
+        before: DateTime<Utc>,
+        trades: &super::trades::Trades,
+        lost_from: Option<DateTime<Utc>>,
+        retained: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
         let after = |at: DateTime<Utc>| {
             at.checked_add_signed(chrono::TimeDelta::nanoseconds(1))
                 .unwrap_or(DateTime::<Utc>::MAX_UTC)

@@ -107,6 +107,8 @@ pub(crate) struct FeedLink {
     footprints_stopped: bool,
     /// Unavailable spans suppressed only for the current feed context.
     footprint_unavailable: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+    /// Refused time bars containing a trade that cannot be assigned its exact price row.
+    footprint_unpriced: BTreeSet<chrono::DateTime<chrono::Utc>>,
     /// Where older history continues after an empty page, by source: bars, trades, depth. The
     /// bar cursor keeps the oldest bar held when the feed named it and lapses once that bar goes.
     bar_cursor: Option<(
@@ -225,6 +227,9 @@ impl FeedLink {
         }
         input.set_tick_size(self.instrument.as_ref().and_then(|i| i.tick_size));
         input.replace_trades(&self.clock, &self.trades, history, self.footprint.as_ref());
+        if !self.footprint_unpriced.is_empty() && input.is_footprint() {
+            input.discard_unpriced_footprints(&self.footprint_unpriced);
+        }
         self.rebuild_paged_trade_rate(input, history);
         if let Some(now) = self.time {
             input.advance_time(&self.clock, now);
@@ -273,6 +278,7 @@ impl FeedLink {
             footprints_complete: true,
             footprints_stopped: true,
             footprint_unavailable: Vec::new(),
+            footprint_unpriced: self.footprint_unpriced.clone(),
             bar_cursor: None,
             trade_cursor: None,
             initial_trades: InitialTrades::Waiting,
@@ -415,12 +421,10 @@ impl FeedLink {
                 end = start;
             }
         } else if !trade_based || lost.is_none() || self.trades.live().next().is_none() {
-            // A stream can stamp its first trades before held ones: take them in time order.
-            let mut ordered: Vec<_> = held()
+            let trades = held()
                 .filter(|trade| before.is_none_or(|time| trade.ts < time))
                 .collect();
-            ordered.sort_by_key(|trade| trade.ts);
-            for trade in ordered {
+            for trade in self.priced_trades_in_time_order(trades) {
                 let _ = flow.push(trade);
             }
         }
@@ -474,7 +478,26 @@ impl FeedLink {
                 flow.drop_through(lost, trades());
             }
         }
+        for &open in &self.footprint_unpriced {
+            if before.is_none_or(|cut| self.clock.bar_start(open) < cut) {
+                flow.discard_unpriced_bar(open);
+            }
+        }
         Some(flow)
+    }
+
+    fn priced_trades_in_time_order<'a>(
+        &'a self,
+        mut trades: Vec<&'a Tick>,
+    ) -> impl Iterator<Item = &'a Tick> {
+        // A live print can precede held ones; keep feed order for equal timestamps.
+        trades.sort_by_key(|trade| trade.ts);
+        trades.into_iter().filter(|trade| {
+            self.footprint_unpriced.is_empty()
+                || !self
+                    .footprint_unpriced
+                    .contains(&self.clock.instant_open(trade.ts))
+        })
     }
 
     /// The oldest held trade, where the footprint starts, while executions before it may
@@ -683,6 +706,7 @@ impl Chart {
             footprints_complete: false,
             footprints_stopped: false,
             footprint_unavailable: Vec::new(),
+            footprint_unpriced: BTreeSet::new(),
             bar_cursor: None,
             trade_cursor: None,
             initial_trades: InitialTrades::Waiting,
@@ -698,6 +722,13 @@ impl Chart {
             time: None,
             paging_stopped: false,
         });
+    }
+
+    /// The feed this chart currently loads from, or the market replay driver while replay runs.
+    /// `None` only without a feed. The handle can answer services that the chart itself does not
+    /// consume, such as option chains for a study chooser.
+    pub fn feed(&self) -> Option<&Arc<dyn Datafeed>> {
+        self.feed_link.as_ref().map(|link| &link.feed)
     }
 
     /// What the feed offers as a whole, once it has answered [`Datafeed::capabilities`]. Pass it
