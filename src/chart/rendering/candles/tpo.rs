@@ -5083,6 +5083,45 @@ mod tests {
                 "ownership after {change}"
             );
         }
+
+        // A chart's live ticks keep ownership; an interior timestamp correction rebuilds it.
+        let end = chrono::DateTime::UNIX_EPOCH + Duration::days(70) + Duration::minutes(630);
+        let mut bars: Vec<_> = (0..300)
+            .map(|i| {
+                Bar::new(
+                    end - Duration::minutes(299 - i),
+                    100.0,
+                    102.0,
+                    99.0,
+                    101.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let mut chart = crate::widget::Chart::new(crate::model::BarData::from_bars(bars.clone()));
+        chart.set_timeframe(Timeframe::Min1);
+        chart.set_chart_type(crate::model::ChartType::TimePriceOpportunity);
+        let mut params = chart.chart_type_params().clone();
+        params.tpo_session = config.session.clone();
+        params.tpo_period_minutes = 30;
+        params.tpo_volume_profile = true;
+        chart.set_chart_type_params(params);
+        chart.set_visible_bars(200);
+        let ctx = egui::Context::default();
+        CUSTOM_OVERLAP_CACHE.with_borrow_mut(|cache| cache.clear());
+        let entries = || CUSTOM_OVERLAP_CACHE.with_borrow(|cache| cache.len());
+        crate::widget::test_frames::shapes(&ctx, &mut chart, 0.0, vec![]);
+        assert_eq!(entries(), 1);
+        for volume in [2.0, 3.0, 4.0] {
+            bars.last_mut().unwrap().volume = volume;
+            chart.update(crate::widget::SeriesId::MAIN, bars[299].clone());
+            crate::widget::test_frames::shapes(&ctx, &mut chart, volume, vec![]);
+            assert_eq!(entries(), 1, "volume tick {volume}");
+        }
+        bars[150].time += Duration::seconds(30);
+        chart.set_data(crate::widget::SeriesId::MAIN, bars);
+        crate::widget::test_frames::shapes(&ctx, &mut chart, 5.0, vec![]);
+        assert_eq!(entries(), 2, "interior timestamp correction");
     }
 
     #[test]

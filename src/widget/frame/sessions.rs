@@ -440,9 +440,11 @@ impl Chart {
         )
     }
 
-    /// Profile caches must also rebuild after corrections inside their period history.
+    /// Changes when the chart's bars or a period history change before their last bar, so profile
+    /// caches rebuild after corrections. Live ticks on the last bar keep it: the caches compare
+    /// the last bar themselves, and custom session ownership depends only on the timestamps.
     pub(crate) fn tpo_revision(&self) -> u64 {
-        self.state.revision().max(self.readout_revision)
+        self.state.revision().max(self.tpo_history_revision)
     }
 
     /// The calendar and settings the TPO chart type draws with: its parameters at the
