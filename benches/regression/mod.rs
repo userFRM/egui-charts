@@ -77,6 +77,10 @@ pub fn run(name: &str, frames: usize) {
         depth(frames);
         return;
     }
+    if name == "depth-history" {
+        depth_history(frames);
+        return;
+    }
     if name == "breadth-update" {
         breadth_update(frames);
         return;
@@ -396,5 +400,108 @@ fn depth(frames: usize) {
             / samples.len() as f64;
         println!("depth: {mean:.2} us/frame");
     }
+    black_box(samples);
+}
+
+/// Depth updates into charts that keep a depth history: aggregate deltas on one, order events
+/// on another, so per-update work on the whole book or the whole order queue shows.
+fn depth_history(frames: usize) {
+    use egui_charts::data::{
+        Datafeed, DepthHistory, DepthHistoryConfig, HistoryPage, HistoryRequest, OrderEvent,
+        OrderFilter, Reply, RestingOrder, Sink, Subscription,
+    };
+    use egui_charts::model::{Instrument, OrderBook, OrderBookLevel, OrderSide, Timeframe};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Feed(Mutex<Option<Sink>>);
+    impl Datafeed for Feed {
+        fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
+            reply.send(Ok(Instrument::new(symbol).with_tick_size(1.0)));
+        }
+        fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+            let mut page = HistoryPage::default();
+            page.bars = (0..200).map(|i| super::example::sample_bar(i, 0)).collect();
+            page.end_of_history = true;
+            reply.send(Ok(page));
+        }
+        fn subscribe(&self, subscription: Subscription) {
+            *self.0.lock().unwrap() = Some(subscription.sink);
+        }
+    }
+    let chart = |orders| {
+        let feed = Arc::new(Feed::default());
+        let mut chart = egui_charts::ChartBuilder::new()
+            .with_symbol("DEPTH")
+            .with_timeframe(Timeframe::Min1)
+            .with_feed(feed.clone())
+            .build();
+        let mut config = DepthHistoryConfig::default();
+        config.orders = orders;
+        chart.set_depth_history(Some(DepthHistory::new(config).unwrap()));
+        (feed, chart)
+    };
+    let (levels, mut aggregate) = chart(None);
+    let (queue, mut orders) = chart(Some(OrderFilter::default()));
+    let level = |price, size| OrderBookLevel {
+        price,
+        size,
+        order_cnt: None,
+    };
+    let start = chrono::DateTime::UNIX_EPOCH;
+    let snapshot = OrderBook {
+        ts: start,
+        symbol: "DEPTH".into(),
+        bids: (0..100).map(|i| level(1000.0 - i as f64, 10.0)).collect(),
+        asks: (0..100).map(|i| level(1001.0 + i as f64, 10.0)).collect(),
+    };
+    let resting = |id: u64| {
+        let (side, price) = if id % 2 == 0 {
+            (OrderSide::Buy, 1000.0 - (id % 200) as f64 / 2.0)
+        } else {
+            (OrderSide::Sell, 1001.0 + (id % 200) as f64 / 2.0)
+        };
+        RestingOrder::new(id, side, price, 1.0)
+    };
+    let (mut sequence, mut events, mut started) = (0, 0, false);
+    let samples = super::frame::run(vec2(1440.0, 900.0), pos2(700.0, 350.0), frames, |ui| {
+        let sinks = (levels.0.lock().unwrap().clone(), queue.0.lock().unwrap().clone());
+        if let (Some(levels), Some(queue)) = sinks {
+            if !started {
+                started = true;
+                levels.push_depth_snapshot(0, snapshot.clone());
+                queue.push_order_snapshot(0, start, (0..2000).map(resting).collect());
+            }
+            for _ in 0..1000 {
+                sequence += 1;
+                let ts = start + chrono::TimeDelta::milliseconds(sequence as i64);
+                let price = 1000.0 - (sequence % 100) as f64;
+                let changes = OrderBook {
+                    ts,
+                    bids: vec![level(price, 1.0 + (sequence % 7) as f64)],
+                    asks: Vec::new(),
+                    ..snapshot.clone()
+                };
+                levels.push_depth_delta(sequence, &changes);
+            }
+            for _ in 0..100 {
+                events += 1;
+                let ts = start + chrono::TimeDelta::milliseconds(events as i64 * 10);
+                let event = OrderEvent::Modify {
+                    id: events % 2000,
+                    price: None,
+                    size: Some(1.0 + (events % 5) as f64),
+                    keep_priority: true,
+                };
+                queue.push_order_event(events, ts, event);
+            }
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.columns(2, |columns| {
+                aggregate.show(&mut columns[0]);
+                orders.show(&mut columns[1]);
+            });
+        });
+    });
     black_box(samples);
 }

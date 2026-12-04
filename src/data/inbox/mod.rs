@@ -298,6 +298,7 @@ impl Inbox {
             .subscriptions
             .iter_mut()
             .map(|(id, live)| {
+                live.depth_preview();
                 let next = Updates::new(live.updates.trades.empty());
                 let mut updates = std::mem::replace(&mut live.updates, next);
                 // The executions queued next continue the stream's grouping after these.

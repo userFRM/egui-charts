@@ -9,7 +9,7 @@ use crate::data::trades::{self, Trades};
 use crate::data::{
     FeedError, FeedStatus, OrderEvent, OrderQueue, RestingOrder, SubscriptionId, ViewId,
 };
-use crate::model::{Bar, BarClock, Level1Quote, OrderBook, Placement, Tick};
+use crate::model::{Bar, BarClock, Level1Quote, OrderBook, OrderBookLevel, Placement, Tick};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::btree_map::Entry;
 use std::collections::{HashSet, VecDeque};
@@ -407,7 +407,7 @@ impl Sink {
         self.update(|live| {
             live.orders = None;
             live.orders_changed = true;
-            live.depth(book.ts, |depth| depth.snapshot(sequence, book));
+            live.depth(book.ts, None, |depth| depth.snapshot(sequence, book));
         });
     }
 
@@ -427,7 +427,8 @@ impl Sink {
         self.update(|live| {
             live.orders = None;
             live.orders_changed = true;
-            live.depth(changes.ts, |depth| depth.delta(sequence, changes));
+            let levels = [&changes.bids[..], &changes.asks[..]];
+            live.depth(changes.ts, Some(levels), |depth| depth.delta(sequence, changes));
         });
     }
 
@@ -449,7 +450,7 @@ impl Sink {
                 .get_or_insert_with(|| OrderQueue::new(live.tick_size));
             let result = book.set_snapshot(sequence, time, orders);
             let trades = book.take_executions();
-            live.sync_orders(time, result);
+            live.sync_orders(time, result, None);
             for trade in trades {
                 live.tick(trade, Utc::now());
             }
@@ -466,9 +467,15 @@ impl Sink {
             let book = live
                 .orders
                 .get_or_insert_with(|| OrderQueue::new(live.tick_size));
+            let id = match &event {
+                OrderEvent::Add(order) => order.id,
+                OrderEvent::Modify { id, .. }
+                | OrderEvent::Cancel { id }
+                | OrderEvent::Execute { id, .. } => *id,
+            };
             let result = book.event(sequence, time, event);
             let trades = book.take_executions();
-            live.sync_orders(time, result);
+            live.sync_orders(time, result, Some(id));
             for trade in trades {
                 live.tick(trade, Utc::now());
             }
@@ -1058,13 +1065,14 @@ impl Live {
         // The orders a filtered history samples, summed and the largest at each price, as they
         // stood before this update, only when the update opens a period.
         let (mut summed_book, mut largest_book);
-        let (book, largest) = match &sampler.config.orders {
+        let (book, largest, queue) = match &sampler.config.orders {
             Some(filter) if sampler.due(ts) => {
                 let levels = self.orders.as_ref().and_then(|queue| {
                     let summed = queue.filtered(&self.symbol, filter).ok()?;
-                    Some((summed, queue.largest_levels(filter), queue.sequence()))
+                    let filtered = (queue, summed.ts);
+                    Some((summed, queue.largest_levels(filter), queue.sequence(), filtered))
                 });
-                let Some((summed, sizes, sequence)) = levels else {
+                let Some((summed, sizes, sequence, filtered)) = levels else {
                     sampler.lose();
                     return false;
                 };
@@ -1076,11 +1084,11 @@ impl Live {
                     let _ = summed_book.snapshot(sequence, summed);
                     let _ = largest_book.snapshot(sequence, sizes);
                 }
-                (&summed_book, Some(&largest_book))
+                (&summed_book, Some(&largest_book), Some(filtered))
             }
-            _ => (&self.book, None),
+            _ => (&self.book, None, None),
         };
-        if let Some(column) = sampler.sample(ts, book, largest) {
+        if let Some(column) = sampler.sample(ts, book, largest, queue) {
             self.updates.depth_preview = Some(None);
             if let Some(history) = &mut self.updates.replay_depth {
                 history.push(column);
@@ -1096,7 +1104,38 @@ impl Live {
         false
     }
 
-    fn sync_orders(&mut self, time: DateTime<Utc>, result: Result<(), Lost>) {
+    /// Sends the chart the open depth interval as the book stands now, once per drain rather
+    /// than after every update.
+    pub(super) fn depth_preview(&mut self) {
+        let Some(sampler) = self.sampler.as_mut().filter(|sampler| sampler.previewing()) else {
+            return;
+        };
+        let preview = match &sampler.config.orders {
+            None => sampler.preview(&self.book, None, None),
+            Some(filter) => {
+                let books = self.orders.as_ref().and_then(|queue| {
+                    let summed = queue.filtered(&self.symbol, filter).ok()?;
+                    let filtered = (queue, summed.ts);
+                    let mut book = Book::new(self.tick_size);
+                    let mut largest = Book::new(self.tick_size);
+                    book.snapshot(0, summed).ok()?;
+                    largest.snapshot(0, queue.largest_levels(filter)).ok()?;
+                    Some((book, largest, filtered))
+                });
+                let Some((book, largest, filtered)) = books else {
+                    sampler.lose();
+                    self.updates.depth_preview = Some(None);
+                    return;
+                };
+                sampler.preview(&book, Some(&largest), Some(filtered))
+            }
+        };
+        self.updates.depth_preview = Some(preview);
+    }
+
+    /// Derives the aggregate book from the order queue after the event naming order `id`, or
+    /// after a snapshot for `None`.
+    fn sync_orders(&mut self, time: DateTime<Utc>, result: Result<(), Lost>, id: Option<u64>) {
         self.orders_changed = true;
         let queue = self.orders.as_ref().expect("order book");
         // The book derived from a queue that waits for a snapshot waits too, rather than holding
@@ -1107,16 +1146,23 @@ impl Live {
                 .snapshot(sequence, queue.aggregate(&self.symbol, 0.0)),
             None => Err(self.book.lose(false)),
         };
-        self.depth_result(time, result.and(derived));
+        self.depth_result(time, result.and(derived), Touched::Order(id));
     }
 
-    fn depth(&mut self, ts: DateTime<Utc>, apply: impl FnOnce(&mut Book) -> Result<(), Lost>) {
+    /// Applies an aggregate update that changes `levels`, bids then asks, or replaces the book
+    /// for `None`.
+    fn depth(
+        &mut self,
+        ts: DateTime<Utc>,
+        levels: Option<[&[OrderBookLevel]; 2]>,
+        apply: impl FnOnce(&mut Book) -> Result<(), Lost>,
+    ) {
         self.sample_book(ts);
         let result = apply(&mut self.book);
-        self.depth_result(ts, result);
+        self.depth_result(ts, result, Touched::Levels(levels));
     }
 
-    fn depth_result(&mut self, ts: DateTime<Utc>, result: Result<(), Lost>) {
+    fn depth_result(&mut self, ts: DateTime<Utc>, result: Result<(), Lost>, touched: Touched) {
         self.note_non_trade();
         let lost = result.is_err();
         match result {
@@ -1130,36 +1176,22 @@ impl Live {
         if (Utc::now().checked_add_signed(self.offset + TimeDelta::minutes(1)))
             .is_some_and(|limit| ts <= limit)
         {
+            // Only what the update changed is observed; the open interval is built on drain.
             if let Some(sampler) = &mut self.sampler {
-                let selected = sampler.config.orders.as_ref().and_then(|filter| {
-                    let queue = self.orders.as_ref()?;
-                    let snapshot = queue.filtered(&self.symbol, filter).ok()?;
-                    let mut summed = Book::new(self.tick_size);
-                    let mut largest = Book::new(self.tick_size);
-                    summed.snapshot(0, snapshot).ok()?;
-                    largest.snapshot(0, queue.largest_levels(filter)).ok()?;
-                    Some((summed, largest))
-                });
-                let source = if lost {
-                    None
-                } else if sampler.config.orders.is_some() {
-                    selected
-                        .as_ref()
-                        .map(|(book, largest)| (book, Some(largest)))
-                } else {
-                    Some((&self.book, None))
-                };
-                let preview = if let Some((book, largest)) = source {
-                    sampler.observe(ts, book);
-                    if let Some(queue) = &self.orders {
-                        sampler.observe_orders(ts, self.tick_size, queue);
+                match (&sampler.config.orders, &self.orders, touched) {
+                    _ if lost => sampler.lose(),
+                    (Some(_), None, _) => sampler.lose(),
+                    (Some(_), Some(queue), Touched::Order(id)) => {
+                        sampler.observe_orders(ts, self.tick_size, queue, id)
                     }
-                    sampler.preview(ts, book, largest)
-                } else {
-                    sampler.lose();
-                    None
-                };
-                self.updates.depth_preview = Some(preview);
+                    // Aggregate depth never reaches an order-level history.
+                    (Some(_), Some(_), Touched::Levels(_)) => {}
+                    (None, _, Touched::Order(_)) => sampler.observe(ts, &self.book, None),
+                    (None, _, Touched::Levels(levels)) => sampler.observe(ts, &self.book, levels),
+                }
+                if !sampler.previewing() {
+                    self.updates.depth_preview = Some(None);
+                }
             }
             for input in &self.study_inputs {
                 match input.order_filter() {
@@ -1176,4 +1208,12 @@ impl Live {
             }
         }
     }
+}
+
+/// What a depth update changed, so that the depth history observes only that.
+enum Touched<'a> {
+    /// These aggregate levels, bids then asks, or the whole book.
+    Levels(Option<[&'a [OrderBookLevel]; 2]>),
+    /// The order of this id, or every order.
+    Order(Option<u64>),
 }

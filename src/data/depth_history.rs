@@ -4,8 +4,9 @@
 
 use super::FeedError;
 use super::depth::Book;
+use super::{OrderQueue, RestingOrder};
 use chrono::{DateTime, TimeDelta, Utc};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Resolutions a history keeps: the newest columns, then columns merged from two of them, from
@@ -507,13 +508,46 @@ impl DepthHistory {
     }
 }
 
+/// Size resting since `at`, with its size-weighted age in seconds at that time.
+#[derive(Clone)]
+struct Aged {
+    size: f64,
+    moment: f64,
+    at: DateTime<Utc>,
+}
+
+impl Aged {
+    fn fresh(size: f64, at: DateTime<Utc>) -> Self {
+        Self {
+            size,
+            moment: 0.0,
+            at,
+        }
+    }
+
+    /// Size times age at `ts`: the size held since `at` aged with it.
+    fn moment(&self, ts: DateTime<Utc>) -> f64 {
+        (self.moment + self.size * (ts - self.at).as_seconds_f64().max(0.0)).min(f64::MAX)
+    }
+
+    /// Holds `size` from `ts`: added size starts at zero, a reduction keeps its share of the age.
+    fn set(&mut self, ts: DateTime<Utc>, size: f64) {
+        let aged = self.moment(ts);
+        self.moment = if size < self.size {
+            aged * (size / self.size)
+        } else {
+            aged
+        };
+        (self.size, self.at) = (size, ts);
+    }
+}
+
+/// An order seen in the queue, with the row it rests in.
 #[derive(Clone)]
 struct ObservedOrder {
     side: usize,
     row: i64,
-    size: f64,
-    moment: f64,
-    at: DateTime<Utc>,
+    aged: Aged,
 }
 
 /// Samples a book into columns on the grid of a [`DepthHistoryConfig`].
@@ -523,9 +557,12 @@ pub(crate) struct Sampler {
     /// Start of the period of the last update, whose sample is not taken yet.
     open: Option<DateTime<Utc>>,
     observed: Option<DateTime<Utc>>,
-    /// Current row size and size-weighted age at `observed`, bounded by the sampled rows.
-    resting: [BTreeMap<i64, (f64, f64)>; 2],
-    orders: BTreeMap<u64, ObservedOrder>,
+    /// Time of the last observation whose open interval the chart has not been sent yet.
+    pending: Option<DateTime<Utc>>,
+    /// Every row of aggregate depth, by side: at most as many as the book has levels.
+    resting: [BTreeMap<i64, Aged>; 2],
+    /// Every order of an order-level source, by id, observed whatever the filter.
+    orders: HashMap<u64, ObservedOrder>,
 }
 
 impl Sampler {
@@ -534,8 +571,9 @@ impl Sampler {
             config,
             open: None,
             observed: None,
+            pending: None,
             resting: Default::default(),
-            orders: BTreeMap::new(),
+            orders: HashMap::new(),
         }
     }
 
@@ -560,6 +598,7 @@ impl Sampler {
     pub(crate) fn lose(&mut self) {
         self.open = None;
         self.observed = None;
+        self.pending = None;
         self.resting = Default::default();
         self.orders.clear();
     }
@@ -570,128 +609,153 @@ impl Sampler {
     /// samples nothing. `None` also for a book without a tick size or a snapshot: the periods up
     /// to the update's have no column, and the update's period opens. `largest` holds the largest
     /// order at each price of the orders `book` sums and gives the column's largest orders; `None`
-    /// for aggregate depth, whose columns record none.
+    /// for aggregate depth, whose columns record none. `queue` holds those orders, with the time
+    /// `book` filtered them at.
     pub(crate) fn sample(
         &mut self,
         ts: DateTime<Utc>,
         book: &Book,
         largest: Option<&Book>,
+        queue: Option<(&OrderQueue, DateTime<Utc>)>,
     ) -> Option<DepthColumn> {
         let period = start(ts, self.config.cadence)?;
         let open = self.open.replace(period.max(self.open.unwrap_or(period)))?;
         if period <= open {
             return None;
         }
-        self.column(open, period - open, period, book, largest)
+        self.column(open, period - open, period, book, largest, queue)
     }
 
-    /// Observes the validated book after each update, without walking any history. A size
-    /// increase adds fresh volume; a decrease removes a proportional share of the age moment.
-    pub(crate) fn observe(&mut self, ts: DateTime<Utc>, book: &Book) {
-        // Sequence order owns the book; a late exchange timestamp cannot rewind its age clock.
+    /// The time an update stamped `ts` is observed at: sequence order owns the book, so a late
+    /// exchange timestamp cannot rewind the age clock.
+    fn observe_at(&mut self, ts: DateTime<Utc>) -> DateTime<Utc> {
         let ts = ts.max(self.observed.unwrap_or(ts));
-        let Some(sides) = book.rows(self.config.ticks_per_row, self.config.rows, |a, b| {
-            (a + b).min(f64::MAX)
-        }) else {
-            self.lose();
+        (self.observed, self.pending) = (Some(ts), Some(ts));
+        ts
+    }
+
+    /// Observes aggregate rows after an update: the rows of the changed `levels`, bids then
+    /// asks, or every row for `None`. Only those rows are touched. A size increase adds fresh
+    /// volume; a decrease removes a proportional share of the age moment.
+    pub(crate) fn observe(
+        &mut self,
+        ts: DateTime<Utc>,
+        book: &Book,
+        levels: Option<[&[crate::model::OrderBookLevel]; 2]>,
+    ) {
+        let ticks = self.config.ticks_per_row;
+        let Some(levels) = levels else {
+            let Some(sides) = book.rows(ticks, usize::MAX, |a, b| (a + b).min(f64::MAX)) else {
+                self.lose();
+                return;
+            };
+            let ts = self.observe_at(ts);
+            for (held, rows) in self.resting.iter_mut().zip(sides) {
+                let mut old = std::mem::take(held);
+                for (row, size) in rows {
+                    let aged = match old.remove(&row) {
+                        Some(mut aged) => {
+                            aged.set(ts, size);
+                            aged
+                        }
+                        None => Aged::fresh(size, ts),
+                    };
+                    held.insert(row, aged);
+                }
+            }
             return;
         };
-        let elapsed = self
-            .observed
-            .map_or(0.0, |last| (ts - last).as_seconds_f64());
-        for (held, rows) in self.resting.iter_mut().zip(sides) {
-            let mut next = BTreeMap::new();
-            for (row, size) in rows {
-                let moment = held.get(&row).map_or(0.0, |&(old_size, old_moment)| {
-                    let aged = (old_moment + old_size * elapsed).min(f64::MAX);
-                    if size < old_size {
-                        aged * (size / old_size)
-                    } else {
-                        aged
-                    }
-                });
-                next.insert(row, (size, moment));
+        let ts = self.observe_at(ts);
+        for (side, levels) in levels.into_iter().enumerate() {
+            for level in levels {
+                let Some((row, size)) = book.row(side == 0, level.price, ticks) else {
+                    self.lose();
+                    return;
+                };
+                let held = &mut self.resting[side];
+                if size <= 0.0 {
+                    held.remove(&row);
+                } else {
+                    (held.entry(row))
+                        .and_modify(|aged| aged.set(ts, size))
+                        .or_insert_with(|| Aged::fresh(size, ts));
+                }
             }
-            *held = next;
         }
-        self.observed = Some(ts);
     }
 
-    /// Track the surviving orders separately: cancelling an old order does not age a young one.
-    /// Placement times seed snapshots; fresh size and price-row changes start at zero.
+    /// Observes the orders of an order-level source after an update: the order `id` names, or
+    /// every order for `None`. Each surviving order keeps its own age, so cancelling an old order
+    /// does not age a young one. Placement times seed orders seen for the first time; added size
+    /// and a move to another row start at zero.
     pub(crate) fn observe_orders(
         &mut self,
         ts: DateTime<Utc>,
         tick: Option<f64>,
-        queue: &crate::data::OrderQueue,
+        queue: &OrderQueue,
+        id: Option<u64>,
     ) {
-        let Some(observed) = self.observed else {
-            return;
-        };
-        let ts = ts.max(observed);
+        let ts = self.observe_at(ts);
         let Some(tick) = tick.filter(|tick| tick.is_finite() && *tick > 0.0) else {
             return;
         };
-        let Some(filter) = &self.config.orders else {
-            return;
-        };
-        let mut previous = std::mem::take(&mut self.orders);
-        let mut moments = [BTreeMap::<i64, f64>::new(), BTreeMap::new()];
-        for order in queue.orders().filter(|order| filter.accepts(order, ts)) {
+        let ticks = i64::from(self.config.ticks_per_row);
+        let observe = |orders: &mut HashMap<u64, ObservedOrder>, order: &RestingOrder| {
             let side = usize::from(order.side == crate::model::OrderSide::Sell);
-            let row = ((order.price / tick).round() as i64)
-                .div_euclid(i64::from(self.config.ticks_per_row));
-            if !self.resting[side].contains_key(&row) {
-                continue;
-            }
-            let moment = match previous.remove(&order.id) {
-                Some(old) if (old.side, old.row) == (side, row) => {
-                    let aged = (old.moment + old.size * (ts - old.at).as_seconds_f64().max(0.0))
-                        .min(f64::MAX);
-                    if order.size < old.size {
-                        aged * (order.size / old.size)
-                    } else {
-                        aged
-                    }
+            let row = ((order.price / tick).round() as i64).div_euclid(ticks);
+            let aged = match orders.remove(&order.id) {
+                Some(mut old) if (old.side, old.row) == (side, row) => {
+                    old.aged.set(ts, order.size);
+                    old.aged
                 }
-                Some(_) => 0.0,
-                None => order.placed.map_or(0.0, |placed| {
-                    (order.size * (ts - placed).as_seconds_f64().max(0.0)).min(f64::MAX)
-                }),
-            };
-            let sum = moments[side].entry(row).or_default();
-            *sum = (*sum + moment).min(f64::MAX);
-            self.orders.insert(
-                order.id,
-                ObservedOrder {
-                    side,
-                    row,
-                    size: order.size,
-                    moment,
-                    at: ts,
+                Some(_) => Aged::fresh(order.size, ts),
+                None => Aged {
+                    moment: order.placed.map_or(0.0, |placed| {
+                        (order.size * (ts - placed).as_seconds_f64().max(0.0)).min(f64::MAX)
+                    }),
+                    ..Aged::fresh(order.size, ts)
                 },
-            );
-        }
-        for (held, moments) in self.resting.iter_mut().zip(moments) {
-            for (row, value) in held {
-                value.1 = moments.get(row).copied().unwrap_or(0.0);
+            };
+            orders.insert(order.id, ObservedOrder { side, row, aged });
+        };
+        match id {
+            Some(id) => match queue.orders().find(|order| order.id == id) {
+                Some(order) => observe(&mut self.orders, order),
+                None => {
+                    self.orders.remove(&id);
+                }
+            },
+            None => {
+                let mut old = std::mem::take(&mut self.orders);
+                for order in queue.orders() {
+                    if let Some(seen) = old.remove(&order.id) {
+                        self.orders.insert(order.id, seen);
+                    }
+                    observe(&mut self.orders, order);
+                }
             }
         }
     }
 
-    /// The open cadence interval, replaced by the next update and never put in archived tiers.
+    /// The open cadence interval at the last observation, once per call after it: replaced by
+    /// the next one and never put in archived tiers. Arguments as for [`sample`](Self::sample).
     pub(crate) fn preview(
-        &self,
-        ts: DateTime<Utc>,
+        &mut self,
         book: &Book,
         largest: Option<&Book>,
+        queue: Option<(&OrderQueue, DateTime<Utc>)>,
     ) -> Option<DepthColumn> {
+        let ts = self.pending.take()?;
         let open = self.open?;
-        let ts = ts.max(self.observed.unwrap_or(ts));
         if start(ts, self.config.cadence)? != open {
             return None;
         }
-        self.column(open, self.config.cadence, ts, book, largest)
+        self.column(open, self.config.cadence, ts, book, largest, queue)
+    }
+
+    /// Whether an observation waits for [`preview`](Self::preview).
+    pub(crate) fn previewing(&self) -> bool {
+        self.pending.is_some()
     }
 
     fn column(
@@ -701,6 +765,7 @@ impl Sampler {
         at: DateTime<Utc>,
         book: &Book,
         largest: Option<&Book>,
+        queue: Option<(&OrderQueue, DateTime<Utc>)>,
     ) -> Option<DepthColumn> {
         let (ticks, rows) = (self.config.ticks_per_row, self.config.rows);
         let [bids, asks] = book.rows(ticks, rows, |a, b| (a + b).min(f64::MAX))?;
@@ -708,18 +773,25 @@ impl Sampler {
             .and_then(|book| book.rows(ticks, rows, f64::max))
             .map(|sides| sides.map(|side| side.into_iter().map(|(_, size)| size).collect()))
             .unwrap_or_default();
-        let elapsed = self
-            .observed
-            .map_or(0.0, |last| (at - last).as_seconds_f64().max(0.0));
+        // The accepted orders' ages summed by row, or the aggregate rows' ages.
+        let mut summed = [BTreeMap::<i64, f64>::new(), BTreeMap::new()];
+        let by_order = self.config.orders.as_ref().zip(queue);
+        if let Some((filter, (queue, filtered))) = by_order {
+            for order in queue.orders().filter(|order| filter.accepts(order, filtered)) {
+                if let Some(seen) = self.orders.get(&order.id) {
+                    let sum = summed[seen.side].entry(seen.row).or_default();
+                    *sum = (*sum + seen.aged.moment(at)).min(f64::MAX);
+                }
+            }
+        }
         let moments = |side: usize, rows: &[(i64, f64)]| {
             if self.observed.is_none() {
                 return Vec::new();
             }
             rows.iter()
-                .map(|(row, _)| {
-                    self.resting[side].get(row).map_or(0.0, |&(size, moment)| {
-                        (moment + size * elapsed).min(f64::MAX)
-                    })
+                .map(|(row, _)| match by_order {
+                    Some(_) => summed[side].get(row).copied().unwrap_or(0.0),
+                    None => (self.resting[side].get(row)).map_or(0.0, |aged| aged.moment(at)),
                 })
                 .collect()
         };

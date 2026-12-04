@@ -211,6 +211,29 @@ impl Book {
         Some([group(&self.bids, 0), group(&self.asks, u64::MAX)])
     }
 
+    /// The row of `ticks_per_row` integer ticks that `price` falls in on one side, numbered as
+    /// [`rows`](Self::rows) numbers it, and the sum of its levels in the order `rows` adds them.
+    /// `None` like `rows`.
+    pub(crate) fn row(&self, bid: bool, price: f64, ticks_per_row: u32) -> Option<(i64, f64)> {
+        let tick = self.tick?;
+        self.sequence?;
+        let ticks = i64::from(ticks_per_row);
+        let row = ((price / tick).round() as i64).div_euclid(ticks);
+        let (side, order) = if bid {
+            (&self.bids, 0)
+        } else {
+            (&self.asks, u64::MAX)
+        };
+        let first = row.saturating_mul(ticks);
+        let [a, b] = [first, first.saturating_add(ticks - 1)].map(|t| t as u64 ^ 1 << 63 ^ order);
+        let from = side.partition_point(|(key, _)| *key < a.min(b));
+        let to = side.partition_point(|(key, _)| *key <= a.max(b));
+        let size = (side[from..to].iter().rev())
+            .map(|(_, level)| level.size)
+            .reduce(|a, b| (a + b).min(f64::MAX));
+        Some((row, size.unwrap_or(0.0)))
+    }
+
     /// Holds `changes` for the next snapshot. A delta that does not extend the held run starts a
     /// new one, since a run with a hole cannot be applied past it; a replayed one is ignored.
     fn hold(&mut self, sequence: u64, changes: &OrderBook) {
