@@ -286,6 +286,7 @@ impl DrawingPropertiesDialog {
                 drawing.time_axis_label = old.time_axis_label;
                 drawing.elliott_degree = old.elliott_degree;
                 drawing.elliott_show_wave = old.elliott_show_wave;
+                drawing.brush_smooth = old.brush_smooth;
                 drawing.font_weight = old.font_weight;
                 drawing.italic = old.italic;
                 drawing.text_wrap = old.text_wrap;
