@@ -8,6 +8,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The terminal’s study settings offer a time zone offset entry beside session time zone choices. Typing `GMT-5`, `GMT+0630` or `UTC+11` adds the zone to the lists, and invalid text keeps the last valid zone on offer. ([#4696](https://github.com/userFRM/egui-charts/issues/4696))
+
 - Single candlestick pattern studies keep only their 50 latest labels and wait for ATR(30), from the 30th usable candle, before labelling. Multi-candle studies require consecutive source candles by default, so an unavailable candle breaks a formation. Label retention and readiness leave detections, alerts and Background tints intact. The choices are saved inputs; earlier studies, templates and layouts keep unlimited labels from the first candle and their saved treatment of unavailable candles. Migration: factory-created single studies offer `recent_labels` and `atr_ready`; set them to `InputValue::Toggle(false)` to label every detection immediately. `consecutive_candles` defaults to true; set it to false to skip unavailable candles. Unlabelled bars have no mark value in `values()`. ([#3568](https://github.com/userFRM/egui-charts/issues/3568))
 
 - `TimezoneId` accepts signed hour and minute offsets prefixed with `GMT` or `UTC`, including `GMT-5`, `GMT+0630` and `UTC+11`, in every build. Migration: existing zone strings and omitted defaults keep their meaning; newly accepted prefixed offsets save as canonical signed offsets such as `-05:00` and `+06:30`. ([#3568](https://github.com/userFRM/egui-charts/issues/3568))
@@ -300,11 +302,15 @@ All notable changes to this project are documented in this file. The format is b
 
 - Chart data tables can have independent window IDs and display a fixed symbol without intercepting typed input. ([#4156](https://github.com/userFRM/egui-charts/issues/4156))
 
+- `Chart::feed` returns the feed the chart currently loads from, or its market replay driver, so a host can reach services the chart itself does not consume. ([#4684](https://github.com/userFRM/egui-charts/issues/4684))
+
 - `Chart::set_footprint_history_by_view` sizes the initial prepared footprint page to the visible bars and footprint consumers without shortening candle history. The feed still chooses the prepared/live cutoff. Panning into missing rows starts the same bounded request on the pan frame. ([#4142](https://github.com/userFRM/egui-charts/issues/4142), [#4238](https://github.com/userFRM/egui-charts/issues/4238))
 
 - Nightly builds of the demo for Linux x86_64, Windows x86_64 and macOS arm64. Once a day, the newest main commit whose CI passed is built and published as the `nightly` pre-release on GitHub, with a `SHA256SUMS` file for the archives.
 
 ### Fixed
+
+- The terminal Indicators chooser follows the active chart's current feed and instrument, so rebinding a chart with `Chart::set_feed` to a feed that supplies option chains offers the existing Options Volume Profile. ([#4684](https://github.com/userFRM/egui-charts/issues/4684))
 
 - Session volume profile studies keep their original bar anchors and full histogram width when partly outside the viewport. Profile row separators use one physical pixel at any display density. New session profiles select value-area rows individually and stop before another row would exceed the configured volume target. Migration: saved `VolProfileSession` and `VolProfileSessionHd` studies retain their earlier paired-row value-area calculation through the study template upgrade; re-add a study to adopt the new calculation.
 
