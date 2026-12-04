@@ -406,12 +406,13 @@ pub(crate) fn render_footprint_read(
     let gutter = (mapping.bar_spacing * 0.04).min(2.5);
     let mut partial_visible = false;
     let mut partial_hovered = false;
-    // Ordinary loss fragments stay hidden; only explicit prepared partial rows opt in.
+    // Streamed fragments show known quantities while their coverage remains partial.
     for (index, bar) in bars.iter().enumerate().take(end).skip(first) {
         let Some(source) = flow.bar_at(bar.time) else {
             continue;
         };
-        let partial = flow.partial_at(source.time);
+        let provisional = flow.live_partial_at(source.time);
+        let partial = flow.partial_at(source.time) || provisional;
         if !partial && !flow.complete_at(source.time) {
             continue;
         }
@@ -488,7 +489,9 @@ pub(crate) fn render_footprint_read(
             .value_area
             .filter(|_| !partial)
             .and_then(|share| shown.value_area(share));
-        let poc = (config.show_poc && !partial).then(|| shown.poc()).flatten();
+        let poc = (config.show_poc && (!partial || provisional))
+            .then(|| shown.poc())
+            .flatten();
         let pullback = (config.pullback && !partial)
             .then(|| pullback_range_read(bar, flow))
             .flatten()
@@ -582,7 +585,7 @@ pub(crate) fn render_footprint_read(
                     (row.ask, config.ask_color, config.ask_step_colors, 1),
                 ]
                 .map(|(volume, color, chosen, side)| {
-                    if poc_row {
+                    if poc_row && !provisional {
                         config.text_color
                     } else if row.bid + row.ask == 0.0 && row.unknown > 0.0 {
                         step_color(config.neutral_color, 0, text_background)
@@ -677,6 +680,7 @@ pub(crate) fn render_footprint_read(
                             .then_some((rect, config.neutral_color.gamma_multiply(0.12))),
                         Some((fill, color.gamma_multiply(0.5))),
                         None,
+                        None,
                     ];
                     if steps && (ladder || *mode == FootprintMode::Volume) {
                         fills[1] = Some((fill, shades[side]));
@@ -684,6 +688,30 @@ pub(crate) fn render_footprint_read(
                         let (bid, ask) = fill.split_left_right_at_x(fill.center().x);
                         fills[1] = Some((bid, shades[0]));
                         fills[2] = Some((ask, shades[1]));
+                    } else if config.color_by == FootprintColor::SideVolume {
+                        if ladder {
+                            fills[1] = Some((
+                                fill,
+                                [config.bid_color, config.ask_color][side].gamma_multiply(0.5),
+                            ));
+                        } else {
+                            let total = row.volume();
+                            let share = |volume| {
+                                if total > 0.0 {
+                                    (volume / total) as f32
+                                } else {
+                                    0.0
+                                }
+                            };
+                            let sell_end = fill.left() + fill.width() * share(row.bid);
+                            let buy_start =
+                                fill.left() + fill.width() * share(row.bid + row.unknown);
+                            let (sell, rest) = fill.split_left_right_at_x(sell_end);
+                            let (unknown, buy) = rest.split_left_right_at_x(buy_start);
+                            fills[1] = Some((sell, config.bid_color.gamma_multiply(0.5)));
+                            fills[2] = Some((unknown, config.neutral_color.gamma_multiply(0.5)));
+                            fills[3] = Some((buy, config.ask_color.gamma_multiply(0.5)));
+                        }
                     } else if matches!(
                         config.color_by,
                         FootprintColor::LargerSide | FootprintColor::Side
@@ -739,7 +767,23 @@ pub(crate) fn render_footprint_read(
                             StrokeKind::Inside,
                         );
                     }
-                    if !steps && poc_row && rect.width() >= 12.0 && rect.height() >= 4.0 {
+                    if provisional && poc_row && rect.width() >= 12.0 && rect.height() >= 4.0 {
+                        for [from, to] in [
+                            [rect.left_top(), rect.right_top()],
+                            [rect.right_top(), rect.right_bottom()],
+                            [rect.right_bottom(), rect.left_bottom()],
+                            [rect.left_bottom(), rect.left_top()],
+                        ] {
+                            draw_dashed_line(
+                                &painter,
+                                from,
+                                to,
+                                Stroke::new(1.0, config.text_color),
+                                2.0,
+                                2.0,
+                            );
+                        }
+                    } else if !steps && poc_row && rect.width() >= 12.0 && rect.height() >= 4.0 {
                         painter.rect_stroke(
                             rect,
                             0,
@@ -860,7 +904,7 @@ pub(crate) fn render_footprint_read(
                     color,
                 );
             }
-            if config.info_box && !partial && text[column][0].is_some() {
+            if config.info_box && (!partial || provisional) && text[column][0].is_some() {
                 render_info_box(&painter, mapping, flow, &shown, group, block, config);
             }
         }
@@ -974,7 +1018,7 @@ pub(crate) fn render_footprint_read(
                 pointer,
             ).show(|ui| {
                 ui.label(l10n::text(ui.ctx(), "Partial data"));
-                ui.label(l10n::text(ui.ctx(), "Marked bars contain recorded executions only. Missing executions are not reconstructed; profiles, statistics, studies and replay exclude these bars."));
+                ui.label(l10n::text(ui.ctx(), "Partial bars show known executions only. The forming bar has live side totals and a dashed provisional POC; Session Volume Profile includes it with a partial note. History replaces live partial rows. Sealed partial records remain excluded from profiles, statistics, studies and replay."));
             });
         }
     }
@@ -1570,7 +1614,8 @@ fn cell_color(
         FootprintColor::Fixed
         | FootprintColor::VolumeSteps
         | FootprintColor::LargerSide
-        | FootprintColor::Side => config.neutral_color,
+        | FootprintColor::Side
+        | FootprintColor::SideVolume => config.neutral_color,
         FootprintColor::DeltaOpacity if row.delta() == 0.0 => config.neutral_color,
         FootprintColor::DeltaOpacity => {
             let side = if row.delta() > 0.0 {
@@ -1764,19 +1809,26 @@ pub(crate) fn render_footprint_statistics_rows_read(
             (ask, bid) = (0.0, 0.0);
             cumulative_start = Some(flow.clock().bar_open(bar.time));
         }
-        let Some(row) = row.filter(|row| flow.complete_at(row.time)) else {
+        let Some(row) =
+            row.filter(|row| flow.complete_at(row.time) || flow.live_partial_at(row.time))
+        else {
             continue;
         };
-        // Sides summed over the run, so a run balanced up to rounding reads 0 as a bar does.
-        ask += row.ask;
-        bid += row.bid;
+        // A provisional bar shows its known values; cumulative runs count complete bars only.
+        let complete = flow.complete_at(row.time);
+        if complete {
+            // Sides summed over the run, so a run balanced up to rounding reads 0 as a bar does.
+            ask += row.ask;
+            bid += row.bid;
+        }
         let volume = row.volume();
         let first_volume = last_volume.is_none();
         let previous = last_volume
             .replace((row.time, volume))
             .filter(|(time, _)| !flow.span_has_gap(*time, Some(row.time)))
             .map(|(_, volume)| volume);
-        let cumulative_known = cumulative_start.is_none_or(|start| flow.complete_at(start))
+        let cumulative_known = complete
+            && cumulative_start.is_none_or(|start| flow.complete_at(start))
             && !flow.span_has_gap(
                 cumulative_start.unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
                 Some(row.time),
@@ -4459,7 +4511,8 @@ mod tests {
             ..Default::default()
         };
         for (filled, expected) in [
-            (false, vec!["CVD", "5", "n/a"]),
+            // The stream joins at 10:02:10: its known bar shows, its cumulative total does not.
+            (false, vec!["CVD", "5", "n/a", "n/a"]),
             (true, vec!["CVD", "5", "14", "25", "38"]),
         ] {
             if filled {
@@ -5535,6 +5588,104 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The optional preset splits literal known sides and preserves the old equal-half style.
+    #[test]
+    fn sell_buy_profile_preset_paints_proportional_sides_and_unknowns() {
+        let mut params = ChartTypeParams::default();
+        params.apply_sell_buy_profile();
+        assert_eq!(params.footprint_modes, [FootprintMode::BidAsk]);
+        assert_eq!(params.footprint_colors, [None; 4]);
+        let legacy: ChartTypeParams = serde_json::from_str(r#"{"footprint_modes":["BidAsk"],"footprint_color_by":"Side","footprint_profile":true}"#).unwrap();
+        assert_eq!(legacy.footprint_color_by, FootprintColor::Side);
+        assert_eq!(
+            serde_json::from_str::<ChartTypeParams>(&serde_json::to_string(&legacy).unwrap())
+                .unwrap(),
+            legacy
+        );
+        assert_eq!(
+            ChartTypeParams::default().footprint_color_by,
+            FootprintColor::VolumeSteps
+        );
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            let mut config = FootprintConfig::from_chart_params(
+                &params,
+                [
+                    Color32::GREEN,
+                    Color32::RED,
+                    theme.chart.axis_text,
+                    Color32::GRAY,
+                ],
+                1,
+            );
+            config.font_size = [12.0, 12.0];
+            config.abbreviate = false;
+            let time = "2026-01-05T10:00:00Z".parse().unwrap();
+            let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
+            for (price, size, side) in [
+                (100.0, 2.0, Some(OrderSide::Sell)),
+                (100.0, 3.0, None),
+                (100.0, 5.0, Some(OrderSide::Buy)),
+                (101.0, 20.0, Some(OrderSide::Buy)),
+            ] {
+                flow.push(&Tick::new(time, price, size, side)).unwrap();
+            }
+            let bars = [Bar::new(time, 100.0, 101.0, 100.0, 101.0, 30.0)];
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 400.0));
+            let map = ChartMapping::new(
+                rect,
+                120.0,
+                0,
+                0,
+                0.0,
+                PriceMap::new(
+                    PriceTransform::default(),
+                    PriceRange::new(99.0, 104.0),
+                    0.0,
+                    400.0,
+                    false,
+                ),
+            );
+            let ctx = egui::Context::default();
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| render_footprint(ui.painter(), &map, &bars, &flow, &config),
+            );
+            output.textures_delta.clear();
+            let fills = quads(&output.shapes);
+            let y = map.price_to_y(100.5) + 2.0;
+            let width = |color| {
+                fills
+                    .iter()
+                    .filter(|(rect, ink)| *ink == color && rect.y_range().contains(y))
+                    .map(|(rect, _)| rect.width())
+                    .sum::<f32>()
+            };
+            let full = (120.0 * 0.92 - 0.5) * 0.5;
+            for (color, expected) in [
+                (Color32::RED.gamma_multiply(0.5), 0.2),
+                (Color32::GRAY.gamma_multiply(0.5), 0.3),
+                (Color32::GREEN.gamma_multiply(0.5), 0.5),
+            ] {
+                assert!(
+                    (width(color) / full - expected).abs() < 0.00001,
+                    "{color:?}: {} / {full}, expected {expected}",
+                    width(color)
+                );
+            }
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "2 × 5"))
+            );
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.stroke.width == 1.0 && r.rect.contains(pos2(map.idx_to_x(0), map.price_to_y(101.0))))));
         }
     }
 }
