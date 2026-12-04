@@ -877,6 +877,43 @@ fn depth_updates_keep_age_moments_and_refresh_the_open_interval() {
     sink.advance_time(time + TimeDelta::seconds(3));
     let (_, updates) = inbox.drain().updates.pop().unwrap();
     assert_eq!(updates.depth_columns[0].bid_size_seconds, [10.0]);
+
+    // An unobserved future update must not replace a valid preview waiting for drain.
+    inbox.sample_depth(sink.id, Some(DepthHistoryConfig::default()));
+    sink.push_depth_snapshot(9, book(0, 10.0));
+    sink.push_depth_delta(10, &book(200, 20.0));
+    sink.push_depth_delta(11, &book(86_400_000, 100.0));
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    let preview = updates.depth_preview.unwrap().unwrap();
+    assert_eq!(preview.bids, [(100, 20.0)]);
+    assert_eq!(preview.bid_size_seconds, [2.0]);
+
+    // Preserve a filtered preview before a skipped aggregate event discards the order queue.
+    let config = DepthHistoryConfig {
+        orders: Some(crate::data::OrderFilter::default()),
+        ..Default::default()
+    };
+    inbox.sample_depth(sink.id, Some(config));
+    sink.push_order_snapshot(
+        12,
+        time,
+        vec![RestingOrder::new(1, crate::model::OrderSide::Buy, 100.0, 10.0)],
+    );
+    sink.push_order_event(
+        13,
+        time + TimeDelta::milliseconds(200),
+        OrderEvent::Modify {
+            id: 1,
+            price: None,
+            size: Some(20.0),
+            keep_priority: true,
+        },
+    );
+    sink.push_depth_delta(14, &book(86_400_000, 100.0));
+    let (_, updates) = inbox.drain().updates.pop().unwrap();
+    let preview = updates.depth_preview.unwrap().unwrap();
+    assert_eq!(preview.bids, [(100, 20.0)]);
+    assert_eq!(preview.bid_size_seconds, [2.0]);
 }
 
 #[test]

@@ -405,8 +405,6 @@ impl Sink {
     /// size pushed for it holds. A crossed book is kept as pushed.
     pub fn push_depth_snapshot(&self, sequence: u64, book: OrderBook) {
         self.update(|live| {
-            live.orders = None;
-            live.orders_changed = true;
             live.depth(book.ts, None, |depth| depth.snapshot(sequence, book));
         });
     }
@@ -425,8 +423,6 @@ impl Sink {
     /// [`Datafeed::request_depth_snapshot`]: crate::data::Datafeed::request_depth_snapshot
     pub fn push_depth_delta(&self, sequence: u64, changes: &OrderBook) {
         self.update(|live| {
-            live.orders = None;
-            live.orders_changed = true;
             let levels = [&changes.bids[..], &changes.asks[..]];
             live.depth(changes.ts, Some(levels), |depth| {
                 depth.delta(sequence, changes)
@@ -1062,6 +1058,8 @@ impl Live {
         if (Utc::now().checked_add_signed(self.offset + TimeDelta::minutes(1)))
             .is_none_or(|limit| ts > limit)
         {
+            // Preserve the last observed interval before the skipped event changes its book.
+            self.depth_preview();
             return false;
         }
         // The orders a filtered history samples, summed and the largest at each price, as they
@@ -1165,6 +1163,8 @@ impl Live {
         apply: impl FnOnce(&mut Book) -> Result<(), Lost>,
     ) {
         self.sample_book(ts);
+        self.orders = None;
+        self.orders_changed = true;
         let result = apply(&mut self.book);
         self.depth_result(ts, result, Touched::Levels(levels));
     }
