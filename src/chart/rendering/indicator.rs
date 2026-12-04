@@ -8,6 +8,7 @@ use crate::scales::PriceMap;
 use crate::studies::{
     CrossDirection, Indicator, IndicatorLineStyle, PlotStyle, PlotType, ShapeSide,
 };
+use crate::theme::ThemeExt;
 use crate::tokens::DESIGN_TOKENS;
 use egui::{Color32, Pos2, Stroke};
 
@@ -544,13 +545,45 @@ impl IndicatorRenderer {
         }
         if layer == PlotLayer::Foreground {
             // Levels lie over every profile they cross.
-            for level in indicator.profile_levels(visible) {
+            for level in indicator.profile_levels(visible.clone()) {
                 crate::painting::volume_profile::paint_level(
                     &painter,
                     &level,
                     crate::chart::rendering::volume_profile::level_span(&level, coords),
                     &|price| price_scale.price_to_y(price),
                 );
+            }
+            let mut placed: Vec<egui::Rect> = Vec::new();
+            for (level, caption) in indicator.profile_level_labels(visible) {
+                let span = crate::chart::rendering::volume_profile::level_span(&level, coords);
+                let y = price_scale.price_to_y(level.price);
+                if !y.is_finite() {
+                    continue;
+                }
+                let color = if level.color == Color32::PLACEHOLDER.to_srgba_unmultiplied() {
+                    painter.ctx().active_theme().chart.axis_text
+                } else {
+                    let [r, g, b, a] = level.color;
+                    Color32::from_rgba_unmultiplied(r, g, b, a)
+                };
+                let galley = painter.layout_no_wrap(
+                    crate::localization::text(painter.ctx(), caption),
+                    egui::FontId::proportional(11.0),
+                    color,
+                );
+                let right = span.end.min(context.rect.right()) - 3.0;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(right - galley.size().x, y - galley.size().y - 2.0),
+                    galley.size(),
+                );
+                if rect.left() < span.start.max(context.rect.left())
+                    || !context.rect.contains_rect(rect)
+                    || placed.iter().any(|other| other.intersects(rect))
+                {
+                    continue;
+                }
+                placed.push(rect);
+                painter.galley(rect.min, galley, color);
             }
             paint_fills(
                 &painter,
@@ -2575,7 +2608,7 @@ mod tests {
     #[test]
     fn neutral_pattern_marks_sit_on_the_low_with_their_label_below() {
         use crate::studies::{
-            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, PatternTrend,
+            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, InputValue, PatternTrend,
         };
 
         for (name, ohlc, abbr) in [
@@ -2610,7 +2643,12 @@ mod tests {
                 let study: Box<dyn Indicator> = if name == "All Candlestick Patterns" {
                     Box::new(CandlestickPatterns::new(PatternTrend::NoDetection))
                 } else {
-                    IndicatorFactory::new().create(name).unwrap()
+                    let mut study = IndicatorFactory::new().create(name).unwrap();
+                    // This short fixture measures candle-edge geometry before ATR(30) is ready.
+                    study
+                        .set_input("atr_ready", InputValue::Toggle(false))
+                        .unwrap();
+                    study
                 };
                 let mut study = ConfiguredStudy::new(study);
                 study.calculate(&bars);
@@ -2887,8 +2925,10 @@ mod tests {
                 plot.color = color;
             }
             settings.plots[2].width = 2.0;
-            // Without the path through the anchors, only the boundaries are drawn and measured.
-            settings.plots[3].visible = false;
+            // Exercise the boundary independently of its target and price line.
+            for style in &mut settings.plots[3..] {
+                style.visible = false;
+            }
             study.apply_settings(&[], settings.clone()).unwrap();
             study.calculate(&bars);
             let paint = |study: &dyn Indicator| {

@@ -50,7 +50,9 @@ impl LineSize {
 /// Support and resistance lines drawn automatically through swing pivots of the last 5000
 /// bars with prices, each up to its breakout.
 ///
-/// Lines join consecutive lows (support) or consecutive highs (resistance) of a swing sequence.
+/// New studies try every pair of lows (support) or highs (resistance) in each swing sequence.
+/// All pivot pairs can be turned off to join only consecutive same-side pivots, which studies
+/// saved without this input retain.
 /// Small swings join pivots with 5 bars on each side and a swing above 2 times the 14-bar
 /// average true range at the swing's first pivot; large swings 25 bars and 5 times. Line size
 /// chooses Small, Large or Both. A line's base runs between its pivots, and its touch band
@@ -60,8 +62,8 @@ impl LineSize {
 /// second pivot. With Both, a small line whose base lies within the base and touch band of a
 /// large line of its kind is dropped too. Of two remaining lines of one kind that run within a
 /// touch band of each other for more than 30% of the shorter base, the one with more touches
-/// by 3-bar pivots is kept, then the longer, then the one whose second pivot is the larger,
-/// then the steeper.
+/// by 3-bar pivots is kept, then the one with greater total drawn length, then the one whose
+/// second pivot is larger, then the steeper.
 ///
 /// A kept line runs to its breakout, the bar of the last of Bars to breakout consecutive closes
 /// beyond it, and one not broken runs on to the right, as long as that extension is at most
@@ -87,6 +89,7 @@ impl LineSize {
 pub struct AutoTrendLines {
     bars_to_breakout: usize,
     line_size: LineSize,
+    all_pivot_pairs: bool,
     show_pivots: bool,
     atr: ATR,
     drawings: Vec<Drawing>,
@@ -100,11 +103,12 @@ pub struct AutoTrendLines {
 }
 
 impl AutoTrendLines {
-    /// Construct with 3 bars to breakout, small and large lines and no pivot marks.
+    /// Construct with 3 bars to breakout, all small and large pivot pairs and no pivot marks.
     pub fn new() -> Self {
         Self {
             bars_to_breakout: 3,
             line_size: LineSize::Both,
+            all_pivot_pairs: true,
             show_pivots: false,
             atr: ATR::new(ATR_PERIOD),
             drawings: Vec::new(),
@@ -150,6 +154,29 @@ fn reach(values: &[f64], k: usize, cap: usize) -> usize {
         .take_while(|&&v| v <= values[k])
         .count();
     left.min(right)
+}
+
+/// Full pivot reaches of finite extremes, with the first equal extreme winning.
+fn pivot_reaches(values: &[f64]) -> Vec<usize> {
+    let mut reaches = vec![0; values.len()];
+    let mut stack: Vec<usize> = Vec::with_capacity(values.len());
+    for k in 0..values.len() {
+        while stack.last().is_some_and(|&p| values[p] < values[k]) {
+            stack.pop();
+        }
+        reaches[k] = stack.last().map_or(k, |&p| k - p - 1);
+        stack.push(k);
+    }
+    stack.clear();
+    for k in (0..values.len()).rev() {
+        while stack.last().is_some_and(|&p| values[p] <= values[k]) {
+            stack.pop();
+        }
+        let right = stack.last().map_or(values.len() - k - 1, |&p| p - k - 1);
+        reaches[k] = reaches[k].min(right);
+        stack.push(k);
+    }
+    reaches
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -288,6 +315,7 @@ impl Indicator for AutoTrendLines {
     crate::studies::inputs::study_inputs!(self;
         bars_to_breakout: length("Bars to breakout", 1, usize::MAX),
         line_size: choice("Line size", [LineSize::Small, LineSize::Large, LineSize::Both]),
+        all_pivot_pairs: toggle("All pivot pairs"),
         show_pivots: toggle("Show pivots")
     ; {});
 
@@ -327,6 +355,8 @@ impl Indicator for AutoTrendLines {
         idx.reverse();
         let highs: Vec<_> = idx.iter().map(|&i| data[i].high).collect();
         let neg_lows: Vec<_> = idx.iter().map(|&i| -data[i].low).collect();
+        let high_reaches = pivot_reaches(&highs);
+        let low_reaches = pivot_reaches(&neg_lows);
         let closes: Vec<_> = idx.iter().map(|&i| data[i].close).collect();
         let atr: Vec<_> = idx
             .iter()
@@ -338,64 +368,72 @@ impl Indicator for AutoTrendLines {
             let mut lines = Vec::new();
             for support in [true, false] {
                 let points: Vec<_> = pivots.iter().filter(|p| p.high != support).collect();
-                let extremes = if support { &neg_lows } else { &highs };
-                for pair in points.windows(2) {
-                    let (a, b) = (*pair[0], *pair[1]);
-                    let mut line = Line {
-                        idx: &idx,
-                        support,
-                        a,
-                        b,
-                        end: b.k,
-                        broken: false,
-                        ray: false,
-                        touches: 0,
-                        strength: reach(extremes, b.k, usize::MAX),
+                let strengths = if support { &low_reaches } else { &high_reaches };
+                for (i, &a) in points.iter().enumerate() {
+                    let ends = &points[i + 1..];
+                    let ends = if self.all_pivot_pairs {
+                        ends
+                    } else {
+                        &ends[..ends.len().min(1)]
                     };
-                    // Drop the line for a close beyond its base, or for a pivot on its base at
-                    // least as large as its second pivot.
-                    let zone = line.zone();
-                    if (a.k + 1..b.k).any(|k| {
-                        let price = if support { -neg_lows[k] } else { highs[k] };
-                        line.beyond(k, closes[k])
-                            || (zone.is_finite()
-                                && (price - line.at(k)).abs() <= zone
-                                && reach(extremes, k, line.strength) == line.strength)
-                    }) {
-                        continue;
-                    }
-                    let limit = MAX_EXTENSION * line.base();
-                    let mut run = 0;
-                    for (k, &close) in closes
-                        .iter()
-                        .enumerate()
-                        .skip(b.k + 1)
-                        .take_while(|(k, _)| idx[*k] - idx[b.k] <= limit)
-                    {
-                        run = if line.beyond(k, close) { run + 1 } else { 0 };
-                        if run == self.bars_to_breakout {
-                            line.end = k;
-                            line.broken = true;
-                            break;
+                    for &b in ends {
+                        let (a, b) = (*a, *b);
+                        let mut line = Line {
+                            idx: &idx,
+                            support,
+                            a,
+                            b,
+                            end: b.k,
+                            broken: false,
+                            ray: false,
+                            touches: 0,
+                            strength: strengths[b.k],
+                        };
+                        // Drop the line for a close beyond its base, or for a pivot on its base at
+                        // least as large as its second pivot.
+                        let zone = line.zone();
+                        if (a.k + 1..b.k).any(|k| {
+                            let price = if support { -neg_lows[k] } else { highs[k] };
+                            line.beyond(k, closes[k])
+                                || (zone.is_finite()
+                                    && (price - line.at(k)).abs() <= zone
+                                    && strengths[k] >= line.strength)
+                        }) {
+                            continue;
                         }
+                        let limit = MAX_EXTENSION * line.base();
+                        let mut run = 0;
+                        for (k, &close) in closes
+                            .iter()
+                            .enumerate()
+                            .skip(b.k + 1)
+                            .take_while(|(k, _)| idx[*k] - idx[b.k] <= limit)
+                        {
+                            run = if line.beyond(k, close) { run + 1 } else { 0 };
+                            if run == self.bars_to_breakout {
+                                line.end = k;
+                                line.broken = true;
+                                break;
+                            }
+                        }
+                        if !line.broken && idx[idx.len() - 1] - idx[b.k] <= limit {
+                            line.end = idx.len() - 1;
+                            line.ray = true;
+                        }
+                        line.touches = (a.k..=line.end)
+                            .filter(|&k| {
+                                let price = line.at(k);
+                                price.is_finite()
+                                    && strengths[k] >= TOUCH_PIVOT
+                                    && if support {
+                                        -neg_lows[k] <= price + line.zone()
+                                    } else {
+                                        highs[k] >= price - line.zone()
+                                    }
+                            })
+                            .count();
+                        lines.push(line);
                     }
-                    if !line.broken && idx[idx.len() - 1] - idx[b.k] <= limit {
-                        line.end = idx.len() - 1;
-                        line.ray = true;
-                    }
-                    line.touches = (a.k..=line.end)
-                        .filter(|&k| {
-                            let price = line.at(k);
-                            price.is_finite()
-                                && reach(extremes, k, TOUCH_PIVOT) == TOUCH_PIVOT
-                                && if support {
-                                    -neg_lows[k] <= price + line.zone()
-                                } else {
-                                    highs[k] >= price - line.zone()
-                                }
-                        })
-                        .count();
-                    lines.push(line);
                 }
             }
             // Scales run small first, so the candidates so far are the smaller lines.
@@ -553,6 +591,16 @@ mod tests {
         (90, 96.0),
         (100, 106.0),
     ];
+    const PAIRS: &[(usize, f64)] = &[
+        (0, 110.0),
+        (20, 100.0),
+        (30, 106.0),
+        (40, 102.0),
+        (50, 110.0),
+        (60, 104.0),
+        (80, 112.0),
+        (100, 112.0),
+    ];
     const A: &[(usize, f64)] = &[
         (0, 120.0),
         (10, 130.0),
@@ -668,6 +716,80 @@ mod tests {
         }
     }
 
+    /// All same-side pairs reach the ranker, including a long base with a weaker inner pivot.
+    #[test]
+    fn auto_trend_lines_rank_all_same_side_pairs() {
+        // True ranges are 2, so ATR14 is 2 and the touch half-band is 1. The lows at
+        // 40 and 60 reach 16 and 17 bars: the inner low does not reject the long base.
+        for size in 0..3 {
+            for plot in 0..2 {
+                let large = size != 0;
+                let flip = |price| if plot == 0 { price } else { 220.0 - price };
+                let turns: Vec<_> = PAIRS
+                    .iter()
+                    .map(|&(k, p)| {
+                        (
+                            if large { k * 5 } else { k },
+                            flip(if large { 200.0 + 3.0 * (p - 100.0) } else { p }),
+                        )
+                    })
+                    .collect();
+                let bars = path(&turns);
+                let mut study = AutoTrendLines::new();
+                study
+                    .set_input("line_size", InputValue::Choice(size))
+                    .unwrap();
+                study.calculate(&bars);
+                let (a, b) = if large {
+                    ((100, flip(199.0)), (300, flip(211.0)))
+                } else {
+                    ((20, flip(99.0)), (60, flip(103.0)))
+                };
+                check_lines(&study, &[(plot, a, b, true)], "all pairs", Some(plot));
+            }
+        }
+        let bars = path(PAIRS);
+        let mut gapped = bars.clone();
+        gapped.splice(41..41, (0..20).map(|_| Bar::whitespace(bars[40].time)));
+        for (k, bar) in gapped.iter_mut().enumerate() {
+            bar.time = chrono::DateTime::from_timestamp(k as i64 * 60, 0).unwrap();
+        }
+        let mut broken = bars.clone();
+        for k in 101..=103 {
+            broken.push(Bar::new(
+                chrono::DateTime::from_timestamp(k * 60, 0).unwrap(),
+                105.0,
+                106.0,
+                104.0,
+                105.0,
+                1.0,
+            ));
+        }
+        for (label, data, end, ray) in [
+            ("source slots", gapped, (80, 103.0), true),
+            ("three strict closes", broken, (103, 107.3), false),
+        ] {
+            let mut study = AutoTrendLines::new().with_pivots(true);
+            study.calculate(&data);
+            check_lines(&study, &[(0, (20, 99.0), end, ray)], label, Some(0));
+            let second = if ray { 80 } else { 60 };
+            for k in 0..data.len() {
+                let expected = if k == 20 {
+                    Some(99.0)
+                } else if k == second {
+                    Some(103.0)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    study.values().value(0, k).filter(|p| p.is_finite()),
+                    expected,
+                    "{label} mark {k}"
+                );
+            }
+        }
+    }
+
     /// Catalogue inputs select both scales, ranked overlaps and exact breakout endpoints;
     /// equality at the extension limit and the first equal extreme retain their intended side.
     #[test]
@@ -708,7 +830,7 @@ mod tests {
         let mut past_limit_lines = no_breakout.clone();
         past_limit_lines[1].3 = false;
         let rows = [
-            ("F1 default", &f1, vec![], normal(85)),
+            ("F1 adjacent", &f1, vec![], normal(85)),
             (
                 "F1 five closes",
                 &f1,
@@ -763,6 +885,7 @@ mod tests {
         ];
         for (label, bars, inputs, expected) in rows {
             let mut study = IndicatorFactory::new().create("Auto Trend Line").unwrap();
+            study.set_input("all_pivot_pairs", Toggle(false)).unwrap();
             for (id, value) in inputs {
                 study.set_input(id, value).unwrap();
             }
@@ -781,6 +904,7 @@ mod tests {
         for (id, default) in [
             ("bars_to_breakout", Length(3)),
             ("line_size", Choice(2)),
+            ("all_pivot_pairs", Toggle(true)),
             ("show_pivots", Toggle(false)),
         ] {
             let inputs = study.inputs();
@@ -788,6 +912,7 @@ mod tests {
             assert_eq!(input.value, default);
             assert_eq!(input.default, default);
         }
+        study.set_input("all_pivot_pairs", Toggle(false)).unwrap();
         study.set_input("show_pivots", Toggle(true)).unwrap();
         study.calculate(&f1);
         check_lines(study.as_ref(), &normal(85), "F1 pivots", None);
@@ -843,6 +968,86 @@ mod tests {
             assert_eq!(line.extend_right, ray);
             assert_eq!(line.chart_points[1].bar_idx, end as f32);
             assert!((line.chart_points[1].price - price).abs() < 1e-9);
+        }
+        let bars = path(PAIRS);
+        let mut revised = bars.clone();
+        revised[40].low = 100.0;
+        let mut broken = bars.clone();
+        for k in 101..=103 {
+            broken.push(Bar::new(
+                chrono::DateTime::from_timestamp(k * 60, 0).unwrap(),
+                105.0,
+                106.0,
+                104.0,
+                105.0,
+                1.0,
+            ));
+        }
+        let mut withdrawn = broken.clone();
+        withdrawn[103] = Bar::new(broken[103].time, 109.0, 110.0, 108.0, 109.0, 1.0);
+        let long = [(0, (20, 99.0), (60, 103.0), true)];
+        let early = [
+            (0, (20, 99.0), (40, 101.0), true),
+            (0, (40, 101.0), (60, 103.0), true),
+        ];
+        let corrected = [
+            (0, (20, 99.0), (40, 100.0), false),
+            (0, (40, 100.0), (60, 103.0), true),
+        ];
+        let breakout = [(0, (20, 99.0), (103, 107.3), false)];
+        let mut study = AutoTrendLines::new().with_pivots(true);
+        for (label, data, from, expected) in [
+            ("second reach 16", &bars[..77], 0, &early[..]),
+            ("second reach 17", &bars[..78], 77, &long[..]),
+            ("three touches", &bars[..], 78, &long[..]),
+            ("strong inner low", &revised[..], 40, &corrected[..]),
+            ("inner low restored", &bars[..], 40, &long[..]),
+            ("truncated", &bars[..77], 77, &early[..]),
+            ("reappended", &bars[..78], 77, &long[..]),
+            ("breakout", &broken[..], 78, &breakout[..]),
+            ("breakout withdrawn", &withdrawn[..], 103, &long[..]),
+        ] {
+            study.update(data, from);
+            check_lines(&study, expected, label, Some(0));
+            for k in 0..data.len() {
+                let mark = expected
+                    .iter()
+                    .flat_map(|&(_, a, b, _)| [a, b])
+                    .find(|&(bar, _)| bar == k)
+                    .map(|(_, price)| price);
+                // A breakout endpoint does not replace the second anchor's pivot mark.
+                let mark = if label == "breakout" {
+                    if k == 20 {
+                        Some(99.0)
+                    } else if k == 60 {
+                        Some(103.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    mark
+                };
+                assert_eq!(
+                    study.values().value(0, k).filter(|p| p.is_finite()),
+                    mark,
+                    "{label} mark {k}"
+                );
+            }
+            let mut fresh = AutoTrendLines::new().with_pivots(true);
+            fresh.calculate(data);
+            assert_eq!(
+                format!("{:?}", study.drawings()),
+                format!("{:?}", fresh.drawings()),
+                "{label}"
+            );
+            for i in 0..study.drawings().len() {
+                assert_eq!(study.drawing_plot(i), fresh.drawing_plot(i), "{label}");
+            }
+            assert_eq!(
+                format!("{:?}", study.values().to_rows()),
+                format!("{:?}", fresh.values().to_rows()),
+                "{label}"
+            );
         }
     }
 

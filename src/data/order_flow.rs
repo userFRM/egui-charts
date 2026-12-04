@@ -1262,9 +1262,26 @@ impl OrderFlowInput {
             _ => return,
         };
         let trade_based = clock.timeframe().is_some_and(|tf| tf.is_trade_based());
+        let mut retained = footprint
+            .then(|| prepared.and_then(FootprintState::prepared_snapshot))
+            .flatten();
         if footprint
             && !trade_based
-            && let Some(mut flow) = prepared.and_then(FootprintState::prepared_snapshot)
+            && let Some(own) = self
+                .state()
+                .footprint
+                .as_ref()
+                .and_then(FootprintState::prepared_snapshot)
+        {
+            if let Some(flow) = &mut retained {
+                flow.retain_frozen(&own);
+            } else {
+                retained = Some(own);
+            }
+        }
+        if footprint
+            && !trade_based
+            && let Some(mut flow) = retained
         {
             flow.live.rebuild_prepared(trades);
             flow.seal();
@@ -1406,6 +1423,13 @@ impl OrderFlowInput {
     }
 
     #[cfg(feature = "widget")]
+    pub(crate) fn freeze_footprint(&self, through: DateTime<Utc>) {
+        if let Some(flow) = &mut self.state().footprint {
+            flow.live.freeze_completed(through);
+        }
+    }
+
+    #[cfg(feature = "widget")]
     pub(crate) fn refresh_footprint_coverage(
         &self,
         trades: &super::trades::Trades,
@@ -1426,6 +1450,23 @@ impl OrderFlowInput {
                 let revision = state.revision;
                 state.changes.insert(open, revision);
             }
+        }
+    }
+
+    #[cfg(feature = "widget")]
+    pub(crate) fn discard_unpriced_footprints(
+        &self,
+        slots: &std::collections::BTreeSet<DateTime<Utc>>,
+    ) {
+        let mut state = self.state();
+        if let Some(open) = state
+            .footprint
+            .as_mut()
+            .and_then(|flow| flow.discard_unpriced(slots))
+        {
+            state.revision = state.revision.wrapping_add(1);
+            let revision = state.revision;
+            state.changes.insert(open, revision);
         }
     }
 
@@ -2363,7 +2404,7 @@ impl State {
         #[cfg(feature = "widget")]
         if flow
             .live
-            .prepared_before()
+            .replay_before()
             .is_some_and(|before| trade.ts < before)
         {
             return;

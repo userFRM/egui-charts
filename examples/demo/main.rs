@@ -155,6 +155,180 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bbw_controls_and_readouts_are_reachable() {
+        use egui_charts::scales::CustomPriceFormatter;
+        use std::sync::Arc;
+
+        fn text(shape: &egui::Shape, painted: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    painted.extend(text.galley.job.sections.iter().map(|section| {
+                        text.galley.job.text[section.byte_range.start.0..section.byte_range.end.0]
+                            .to_owned()
+                    }))
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        text(shape, painted);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let painted = |h: &DemoHarness| {
+            let mut painted = Vec::new();
+            for shape in &h.output().shapes {
+                text(&shape.shape, &mut painted);
+            }
+            painted
+        };
+        for theme in [Theme::light(), Theme::dark()] {
+            let ctx = egui::Context::default();
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx),
+                "2026-11-18T15:30:00Z".parse().unwrap(),
+                true,
+            );
+            app.theme = theme.clone();
+            *app.chart = Chart::new(BarData::new());
+            app.chart.set_data(
+                SeriesId::MAIN,
+                [2.0, 4.0, 2.0, 4.0]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, close)| {
+                        Bar::new(
+                            chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                            close,
+                            close,
+                            close,
+                            close,
+                            1.0,
+                        )
+                    })
+                    .collect(),
+            );
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .allow_missing_glyphs()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(
+                    |ui, app: &mut Box<DemoApp>| {
+                        eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                    },
+                    app,
+                );
+            egui_charts::theme::apply_to_egui(&h.ctx, &theme);
+            let ctx = h.ctx.clone();
+            h.state_mut().chart.set_theme(&ctx, &theme);
+            h.run_steps(5);
+            press(&mut h, "Indicators");
+            h.get_by_role(Role::TextInput)
+                .type_text("Bollinger BandWidth");
+            h.run_steps(5);
+            h.get_by_label("Bollinger Bands Width").click();
+            h.run_steps(5);
+            let id = h
+                .state()
+                .chart
+                .indicators()
+                .find(|(_, s)| s.name() == "BBW")
+                .unwrap()
+                .0;
+            for _ in 0..2 {
+                h.key_press(egui::Key::Escape);
+                h.run_steps(3);
+            }
+            let value = |h: &DemoHarness, input: &str| {
+                h.state()
+                    .chart
+                    .indicators()
+                    .find(|(at, _)| *at == id)
+                    .unwrap()
+                    .1
+                    .inputs()
+                    .into_iter()
+                    .find(|i| i.id == input)
+                    .unwrap()
+                    .value
+            };
+            open_settings(&mut h);
+            for label in [
+                "Period",
+                "Highest expansion lookback",
+                "Lowest contraction lookback",
+            ] {
+                h.get_by_label(label).set_value_accesskit(2.0);
+                h.run_steps(2);
+            }
+            press(&mut h, "Apply");
+            for input in ["period", "expansion", "contraction"] {
+                assert_eq!(value(&h, input), InputValue::Length(2));
+            }
+            assert!(
+                painted(&h)
+                    .iter()
+                    .flat_map(|t| t.split_whitespace())
+                    .filter(|t| *t == "133.33")
+                    .count()
+                    >= 3,
+                "{:?}",
+                painted(&h)
+            );
+            assert!(!painted(&h).iter().any(|t| t.contains("133.33%")));
+            open_settings(&mut h);
+            assert!(h.query_by_label("Original values").is_none());
+            for invalid in [0.0, 51.0] {
+                h.get_by_label("Std dev").set_value_accesskit(invalid);
+                h.run_steps(2);
+                press(&mut h, "Apply");
+                let InputValue::Number(current) = value(&h, "std_dev") else {
+                    panic!("Std dev is numeric")
+                };
+                assert!((0.001..=50.0).contains(&current));
+                open_settings(&mut h);
+            }
+            h.get_by_label("Std dev").set_value_accesskit(2.0);
+            h.run_steps(2);
+            press(&mut h, "Style");
+            if h.query_by_role_and_label(Role::SpinButton, "Precision")
+                .is_none()
+            {
+                press(&mut h, "Automatic");
+            }
+            h.get_by_role_and_label(Role::SpinButton, "Precision")
+                .set_value_accesskit(3.0);
+            h.run_steps(2);
+            press(&mut h, "Apply");
+            assert!(
+                painted(&h)
+                    .iter()
+                    .flat_map(|t| t.split_whitespace())
+                    .any(|t| t == "133.333")
+            );
+            assert!(h.state_mut().chart.set_indicator_formatter(
+                id,
+                Some(Arc::new(CustomPriceFormatter::new(|_| "host-width".into())))
+            ));
+            h.run_steps(3);
+            assert!(
+                painted(&h)
+                    .iter()
+                    .flat_map(|t| t.split_whitespace())
+                    .any(|t| t == "host-width")
+            );
+            assert!(h.state_mut().chart.set_indicator_formatter(id, None));
+            h.run_steps(3);
+            assert!(
+                painted(&h)
+                    .iter()
+                    .flat_map(|t| t.split_whitespace())
+                    .any(|t| t == "133.333")
+            );
+        }
+    }
+
     /// Indicators adds the flag and triple studies, whose legend opens their settings with the
     /// inputs and path styles of their current rules, in both themes and a narrow window: Cancel
     /// and Reset inputs drop edits, and Apply brings the inputs and the path's visibility to the
@@ -257,7 +431,7 @@ mod tests {
                             .unwrap()
                             .1
                             .settings()
-                            .plots[3]
+                            .plots[4]
                             .visible
                     };
                     let defaults: Vec<_> = edits.iter().map(|&(_, id, _)| value(&h, id)).collect();
@@ -291,8 +465,9 @@ mod tests {
                         press(&mut h, label);
                     }
                     press(&mut h, "Style");
+                    assert!(h.query_by_label("Target").is_some(), "{name}");
                     assert!(h.query_by_label("In Progress leg").is_some(), "{name}");
-                    press(&mut h, "Formation path");
+                    press(&mut h, "Price line");
                     press(&mut h, "Apply");
                     for (_, id, number) in edits {
                         assert_eq!(value(&h, id), InputValue::Number(number), "{name} {id}");
@@ -300,7 +475,7 @@ mod tests {
                     if let Some((_, id)) = toggle {
                         assert_eq!(value(&h, id), InputValue::Toggle(false), "{name} {id}");
                     }
-                    assert!(!path_shown(&h), "{name} Formation path");
+                    assert!(!path_shown(&h), "{name} Price line");
                 }
             }
         }
