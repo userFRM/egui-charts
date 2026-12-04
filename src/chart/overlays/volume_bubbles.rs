@@ -252,6 +252,42 @@ impl Bubble {
         self.at = trade.ts;
     }
 
+    /// Removes `trade`, the first execution of the group, without walking the rest; `last` is
+    /// its last execution, whose price a group without volume is drawn at. `false` when the
+    /// rest's volume-weighted price cannot be recovered and the group must be rebuilt.
+    fn remove_first(&mut self, trade: &Tick, last: &Tick) -> bool {
+        let rest = self.volume - trade.size;
+        let price = if rest > self.volume * 1e-9 {
+            (self.price * self.volume - trade.price * trade.size) / rest
+        } else if rest.abs() <= self.volume * 1e-9 {
+            last.price
+        } else {
+            f64::NAN
+        };
+        if !price.is_finite() {
+            return false;
+        }
+        self.price = price;
+        count(&mut self.trades, &mut self.volume, -trade.size, false);
+        match trade.side {
+            Some(OrderSide::Buy) => count(&mut self.buys, &mut self.buy, -trade.size, false),
+            Some(OrderSide::Sell) => count(&mut self.sells, &mut self.sell, -trade.size, false),
+            None => {}
+        }
+        true
+    }
+
+    /// The side of a burst's executions, `None` for executions without one.
+    fn side(&self) -> Option<OrderSide> {
+        if self.buys > 0 {
+            Some(OrderSide::Buy)
+        } else if self.sells > 0 {
+            Some(OrderSide::Sell)
+        } else {
+            None
+        }
+    }
+
     /// The bubble of consecutive executions: at the time of the last, at their volume-weighted
     /// price, or the last price when none has volume.
     fn of_group<'a>(trades: impl Iterator<Item = &'a Tick>) -> Self {
@@ -424,7 +460,7 @@ impl VolumeBubbles {
                 if append {
                     self.append_burst(trade);
                 } else {
-                    self.rebuild_bursts();
+                    self.insert_burst(at, trade);
                 }
             }
             return;
@@ -439,11 +475,12 @@ impl VolumeBubbles {
                     let count = self.bursts.front().map_or(0, |b| b.trades);
                     if count <= 1 {
                         self.bursts.pop_front();
-                    } else {
+                    } else if !self.bursts[0].remove_first(trade, &self.trades[count - 2]) {
                         self.bursts[0] = Bubble::of_group(self.trades.iter().take(count - 1));
                     }
                 } else {
-                    self.rebuild_bursts();
+                    let (index, start) = self.burst_before(at, self.trades.len() + 1);
+                    self.refold_bursts(index, start);
                 }
             }
         }
@@ -451,14 +488,9 @@ impl VolumeBubbles {
 
     fn append_burst(&mut self, trade: &Tick) {
         if let Some(last) = self.bursts.back_mut() {
-            let side = if last.buys > 0 {
-                Some(OrderSide::Buy)
-            } else if last.sells > 0 {
-                Some(OrderSide::Sell)
-            } else {
-                None
-            };
-            if trade.side == side && trade.ts - last.at <= TimeDelta::milliseconds(self.window) {
+            if trade.side == last.side()
+                && trade.ts - last.at <= TimeDelta::milliseconds(self.window)
+            {
                 last.add_execution(trade);
                 return;
             }
@@ -466,10 +498,40 @@ impl VolumeBubbles {
         self.bursts.push_back(Bubble::of(trade));
     }
 
-    fn rebuild_bursts(&mut self) {
-        self.bursts.clear();
-        // Corrections can arrive out of order. Ordinary appends touch only the newest group.
-        for at in 0..self.trades.len() {
+    /// The burst holding the trade before index `at`, where a trade is inserted or removed, and
+    /// the index of its first trade, among bursts that held `held` trades; the first burst for
+    /// `at` 0. Walks back from the newest burst, as late trades are mostly recent.
+    fn burst_before(&self, at: usize, held: usize) -> (usize, usize) {
+        let (mut index, mut start) = (self.bursts.len(), held);
+        while index > 0 && start >= at {
+            index -= 1;
+            start -= self.bursts[index].trades;
+        }
+        (index, start)
+    }
+
+    /// Groups a late `trade`, inserted at `at`: inside a burst of its side, between two of its
+    /// trades, it joins that burst; otherwise the bursts from the one before it are refolded.
+    fn insert_burst(&mut self, at: usize, trade: &Tick) {
+        let (index, start) = self.burst_before(at, self.trades.len() - 1);
+        if let Some(burst) = self.bursts.get_mut(index)
+            && at > 0
+            && at < start + burst.trades
+            && trade.side == burst.side()
+        {
+            let last = burst.at;
+            burst.add_execution(trade);
+            burst.at = last;
+            return;
+        }
+        self.refold_bursts(index, start);
+    }
+
+    /// Drops the bursts from `index` on and groups the trades again from `start`, the first
+    /// trade of that burst: corrections can arrive out of order, and the earlier bursts stay.
+    fn refold_bursts(&mut self, index: usize, start: usize) {
+        self.bursts.truncate(index);
+        for at in start..self.trades.len() {
             let trade = self.trades[at].clone();
             self.append_burst(&trade);
         }
@@ -1468,7 +1530,7 @@ mod tests {
         for tick in &ticks {
             bubbles.fold(tick, true);
         }
-        let values = |first| {
+        let values = |bubbles: &VolumeBubbles, first| {
             bubbles
                 .between(first, at + TimeDelta::seconds(1))
                 .map(|b| {
@@ -1483,7 +1545,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            values(at),
+            values(&bubbles, at),
             [
                 (100, 101.5, 40.0, 40.0, 0.0),
                 (150, 101.0, 5.0, 0.0, 5.0),
@@ -1491,7 +1553,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            values(at + TimeDelta::milliseconds(50))[0],
+            values(&bubbles, at + TimeDelta::milliseconds(50))[0],
             (100, 101.5, 40.0, 40.0, 0.0)
         );
         bubbles.fold(&ticks[0], false);
@@ -1507,6 +1569,25 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!((last.price, last.volume), (103.5, 40.0));
+        // A late trade between two of a burst's trades, on its side, joins it at its last time.
+        let joined = tick(420, 105.0, 20.0, Some(OrderSide::Buy));
+        bubbles.fold(&joined, true);
+        assert_eq!(values(&bubbles, at)[2], (450, 104.0, 60.0, 60.0, 0.0));
+        // Evicting the oldest trade of a burst keeps the rest of it at their weighted price.
+        for tick in &ticks[1..] {
+            bubbles.fold(tick, false);
+        }
+        assert_eq!(values(&bubbles, at), [(450, 104.5, 40.0, 40.0, 0.0)]);
+        // A late trade of the other side splits the burst it lands in.
+        bubbles.fold(&tick(430, 99.0, 10.0, Some(OrderSide::Sell)), true);
+        assert_eq!(
+            values(&bubbles, at),
+            [
+                (420, 105.0, 20.0, 20.0, 0.0),
+                (430, 99.0, 10.0, 0.0, 10.0),
+                (450, 104.0, 20.0, 20.0, 0.0)
+            ]
+        );
     }
 
     #[test]
