@@ -202,24 +202,24 @@ impl DemoSymbol {
 
     /// The catalog as `Instrument` rows for the symbol-search dialog.
     pub fn symbols() -> Vec<Instrument> {
-        Self::catalog()
-            .iter()
-            .map(|s| {
-                let kind = s.kind();
-                let mut instrument = Instrument::new(s.symbol)
-                    .with_description(s.company_name)
-                    .with_exchange(s.exchange)
-                    .with_currency("USD")
-                    .with_symbol_type(kind);
-                if s.symbol == "SAMPLE" {
-                    instrument = instrument.with_logo(SAMPLE_LOGO);
-                }
-                if kind == SymbolType::Futures {
-                    instrument = instrument.with_root("INDEXF");
-                }
-                instrument
-            })
-            .collect()
+        Self::catalog().iter().map(Self::instrument).collect()
+    }
+
+    /// The entry as an `Instrument`, with its description, exchange, currency and type.
+    pub fn instrument(&self) -> Instrument {
+        let kind = self.kind();
+        let mut instrument = Instrument::new(self.symbol)
+            .with_description(self.company_name)
+            .with_exchange(self.exchange)
+            .with_currency("USD")
+            .with_symbol_type(kind);
+        if self.symbol == "SAMPLE" {
+            instrument = instrument.with_logo(SAMPLE_LOGO);
+        }
+        if kind == SymbolType::Futures {
+            instrument = instrument.with_root("INDEXF");
+        }
+        instrument
     }
 }
 
