@@ -334,19 +334,41 @@ impl Default for AlertInputs {
 }
 
 impl AlertInputs {
-    /// Offer newly available study sources during an explicit edit. Existing identifiers keep
-    /// their original definitions, including when another chart reuses an identifier. A saved
-    /// name whose English text equals the offered name takes the offered one, so a name saved
-    /// as finished text is translated from then on.
+    /// Offer newly available sources during an explicit edit. Existing study identifiers keep
+    /// their original definitions, including when another chart reuses an identifier. When `self`
+    /// and `other` carry calendars for different symbols, `other`'s drawing and TPO sources are
+    /// skipped so another symbol's drawings or TPO levels cannot overwrite or enter this alert's
+    /// saved source list. On the same symbol, existing drawing names refresh from `other` even
+    /// when their label changed, while other saved names whose English text equals the offered
+    /// name take the offered one so names saved as finished text are translated from then on.
     pub fn add_sources_from(&mut self, other: &Self) {
+        let same_symbol = self
+            .calendar
+            .as_ref()
+            .zip(other.calendar.as_ref())
+            .is_none_or(|(saved, offered)| saved.symbol == offered.symbol);
+        self.add_sources_from_view(other, same_symbol);
+    }
+
+    /// Like [`Self::add_sources_from`], when the caller knows whether `other` was captured from
+    /// the alert's own single symbol (neither another symbol nor a watchlist).
+    pub(crate) fn add_sources_from_view(&mut self, other: &Self, same_symbol: bool) {
         for study in &other.studies {
             if !self.studies.iter().any(|saved| saved.id == study.id) {
                 self.studies.push(study.clone());
             }
         }
         for (source, name) in &other.sources {
+            if !same_symbol && source.is_symbol_local() {
+                continue;
+            }
             match self.sources.iter_mut().find(|(saved, _)| saved == source) {
-                Some((_, saved)) if *saved == *name => *saved = name.clone(),
+                Some((_, saved))
+                    if (same_symbol && matches!(source, AlertSource::Drawing(_)))
+                        || *saved == *name =>
+                {
+                    *saved = name.clone();
+                }
                 Some(_) => {}
                 None => self.sources.push((source.clone(), name.clone())),
             }
@@ -1251,6 +1273,12 @@ impl AlertRule {
 }
 
 impl AlertSource {
+    /// Whether this source belongs to one chart symbol (a drawing or TPO level) rather than any
+    /// symbol an alert may watch.
+    pub(crate) fn is_symbol_local(&self) -> bool {
+        matches!(self, Self::Drawing(_) | Self::TPOLevel(_))
+    }
+
     fn is_valid(&self) -> bool {
         match self {
             Self::Study { id, .. } | Self::StudyCondition { id, .. } | Self::Drawing(id) => {
