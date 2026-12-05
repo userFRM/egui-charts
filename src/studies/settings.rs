@@ -547,6 +547,74 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
         }));
 }
 
+thread_local! {
+    /// Set while a saved study is restored, whose saved guide and band styles stand whatever its
+    /// inputs declare.
+    static AS_SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `restore` with the guide and band styles it applies kept as passed, as a saved study
+/// restores them.
+#[cfg(feature = "studies")]
+pub(super) fn as_saved<R>(restore: impl FnOnce() -> R) -> R {
+    let outer = AS_SAVED.replace(true);
+    let result = restore();
+    AS_SAVED.set(outer);
+    result
+}
+
+/// The colours `study` declares for its guides and gradient bands, which inputs can change.
+fn declared_colours(study: &dyn Indicator) -> (Vec<Color32>, Vec<[Color32; 2]>) {
+    (
+        study.pane().levels.iter().map(|level| level.1).collect(),
+        study.gradients().iter().map(|band| band.colors).collect(),
+    )
+}
+
+/// Gives the guide and band styles of `settings` the colours an input edit changed in the
+/// declaration of `study` from `before`. A style the caller changed from `held`, the styles the
+/// study held, keeps the caller's colour; `None` means the caller kept every style. Nothing
+/// follows while a saved study is restored.
+fn follow_declared_colours(
+    settings: &mut StudySettings,
+    held: Option<&StudySettings>,
+    before: &(Vec<Color32>, Vec<[Color32; 2]>),
+    study: &dyn Indicator,
+) {
+    if AS_SAVED.get() {
+        return;
+    }
+    let (levels, bands) = declared_colours(study);
+    if levels.len() == before.0.len() {
+        for (index, (was, now)) in before.0.iter().zip(&levels).enumerate() {
+            let kept = held.is_none_or(|held| {
+                held.levels.get(index).map(|style| style.color)
+                    == settings.levels.get(index).map(|style| style.color)
+            });
+            if was != now
+                && kept
+                && let Some(style) = settings.levels.get_mut(index)
+            {
+                style.color = *now;
+            }
+        }
+    }
+    if bands.len() == before.1.len() {
+        for (index, (was, now)) in before.1.iter().zip(&bands).enumerate() {
+            let kept = held.is_none_or(|held| {
+                held.gradients.get(index).map(|style| style.colors)
+                    == settings.gradients.get(index).map(|style| style.colors)
+            });
+            if was != now
+                && kept
+                && let Some(style) = settings.gradients.get_mut(index)
+            {
+                style.colors = *now;
+            }
+        }
+    }
+}
+
 /// Fits `settings` to the plots and bands of `study` after its inputs changed them from `lines`
 /// plots named `names` and `bands` bands. Styles and tags of the plots before keep their place,
 /// and plots the inputs add start with the study's own style and tag. Plots that keep their
@@ -952,6 +1020,10 @@ impl StudySettingsSnapshot {
 /// [`apply_settings`](Indicator::apply_settings), keeps the styles of the plots that remain, and
 /// added plots start with the study's own style. `apply_settings` sets an input the study
 /// refuses as unknown again after the others, which can add it.
+///
+/// An input edit that changes the colour a study declares for a guide or gradient band, through
+/// `set_input` or `apply_settings`, recolours that guide's or band's style, unless the same
+/// `apply_settings` call restyles it. Restored templates keep their saved styles.
 ///
 /// Calculated on another interval or symbol, a study's volume profiles, zones and candles span
 /// the chart bars that share time with their bars. Each candle keeps the colour of its first
@@ -1686,7 +1758,9 @@ impl Indicator for ConfiguredStudy {
                 self.study.line_names(),
                 self.study.fills().len(),
             );
+            let declared = declared_colours(self.study.as_ref());
             self.study.set_input(id, value)?;
+            follow_declared_colours(&mut self.settings, None, &declared, self.study.as_ref());
             if self.study.value_format() != format {
                 self.formatter = None;
             }
@@ -2499,6 +2573,7 @@ impl Indicator for ConfiguredStudy {
                 _ => 2,
             });
         }
+        let declared = (!inputs.is_empty()).then(|| declared_colours(self.study.as_ref()));
         // An input can list inputs that come before it, such as slots before their count.
         while !inputs.is_empty() {
             let tried = inputs.len();
@@ -2546,6 +2621,14 @@ impl Indicator for ConfiguredStudy {
             if plot.color != edited.study.plot_style(line).color {
                 edited.study.set_color(line, plot.color);
             }
+        }
+        if let Some(declared) = &declared {
+            follow_declared_colours(
+                &mut settings,
+                Some(&self.settings),
+                declared,
+                edited.study.as_ref(),
+            );
         }
         #[cfg(feature = "studies")]
         restore_seasonality_boxes(edited.study.as_mut(), settings.seasonality_month_boxes);

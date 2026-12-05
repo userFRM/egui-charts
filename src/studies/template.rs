@@ -529,8 +529,10 @@ impl StudyTemplate {
             })
             .cloned()
             .collect();
-        crate::studies::inputs::restoring(saved, || {
-            study.apply_settings(&inputs, settings.clone())
+        super::settings::as_saved(|| {
+            crate::studies::inputs::restoring(saved, || {
+                study.apply_settings(&inputs, settings.clone())
+            })
         })?;
         // Technical Ratings shaded its columns in fixed colours before its rating colours did. A
         // study saved then keeps them where those colours differ. Its save lists its basis, or the
