@@ -464,7 +464,8 @@ impl AlertsPanel {
     }
 
     /// Offer these study outputs and drawings, as stable identifiers and names, which are
-    /// translated when shown, to the inline alert form.
+    /// translated when shown, to the inline alert form, as sources and as the two boundaries
+    /// of a channel.
     pub fn set_sources(&mut self, sources: Vec<(AlertSource, AlertSourceName)>) {
         self.sources = sources;
     }
