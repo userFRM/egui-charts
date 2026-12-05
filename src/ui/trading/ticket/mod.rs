@@ -622,6 +622,9 @@ pub(crate) struct OrderTicket {
     dom_error: Option<String>,
     /// The working order the Order tab modifies instead of placing a new one.
     pub(super) editing: Option<Order>,
+    /// Where the ticket goes once an edit ends: back to the tab it showed before, or closed
+    /// when it opened for the edit.
+    after_edit: Option<Tab>,
 }
 
 impl Default for OrderTicket {
@@ -662,6 +665,7 @@ impl Default for OrderTicket {
             cancel: None,
             dom_error: None,
             editing: None,
+            after_edit: Some(Tab::Dom),
         }
     }
 }
@@ -754,10 +758,37 @@ impl OrderTicket {
         self.open(&request);
     }
 
+    /// Opens the working `order` on the Order tab to modify it, starting from `request`: its own
+    /// request, or one with an exit the chart's order menu added.
+    pub(super) fn edit_with(&mut self, order: &Order, request: &OrderRequest) {
+        // Replacing an edit keeps where the first one came from.
+        let back = match self.editing {
+            Some(_) if self.open => self.after_edit,
+            _ => self.open.then_some(self.tab),
+        };
+        self.open(request);
+        self.editing = Some(order.clone());
+        self.after_edit = back;
+    }
+
     /// Opens the working order with its quantity, prices, time in force and brackets.
     pub(super) fn edit(&mut self, order: &Order) {
-        self.open(&order.request);
-        self.editing = Some(order.clone());
+        self.edit_with(order, &order.request);
+    }
+
+    /// Ends the edit: the ticket returns to the tab it came from, or closes when it opened for
+    /// the edit.
+    fn end_edit(&mut self) {
+        self.editing = None;
+        match self.after_edit {
+            Some(tab) => self.tab = tab,
+            None => self.open = false,
+        }
+    }
+
+    /// Whether the ticket modifies a position's exit, whose quantity belongs to the position.
+    fn edits_exit(&self) -> bool {
+        (self.editing.as_ref()).is_some_and(|order| order.request.position_bracket.is_some())
     }
 
     /// The ask for a buy and the bid for a sell, if the market quotes them.
@@ -810,9 +841,16 @@ impl OrderTicket {
                 } else {
                     0
                 },
-                tick_size: market
-                    .grid()
-                    .tick_at(self.touch(market).or(market.last).unwrap_or(f64::NAN)),
+                // An edited order keeps its tick size; the grid's may differ at today's price.
+                tick_size: match self.editing.as_ref().map(|order| order.request.order_type) {
+                    Some(OrderType::TrailingStop {
+                        distance: TrailDistance::Ticks { tick_size, .. },
+                        ..
+                    }) => tick_size,
+                    _ => market
+                        .grid()
+                        .tick_at(self.touch(market).or(market.last).unwrap_or(f64::NAN)),
+                },
             },
             TrailUnit::Percent => TrailDistance::Percent(value),
         };
@@ -835,9 +873,9 @@ impl OrderTicket {
     }
 
     /// Whether the order may carry a take profit and a stop loss: the account takes brackets
-    /// and the order is not a trailing stop.
+    /// and the order is neither a trailing stop nor a position's exit.
     fn brackets(&self, market: &Market<'_>) -> bool {
-        market.capabilities.brackets && self.kind != Kind::TrailingStop
+        market.capabilities.brackets && self.kind != Kind::TrailingStop && !self.edits_exit()
     }
 
     /// The enabled take profit or stop loss of an order entering at `entry`, snapped to the tick,
@@ -1031,7 +1069,15 @@ impl OrderTicket {
             Sizing::Risk => None,
         };
         let mut quantity = quantity
-            .map(|quantity| order_quantity(quantity, rules).map_err(reason))
+            .map(|quantity| {
+                if self.edits_exit() {
+                    // A position's exit keeps the quantity its broker gives it, on the step or
+                    // not; the ticket opens it in units and does not let the unit change.
+                    Ok(quantity)
+                } else {
+                    order_quantity(quantity, rules).map_err(reason)
+                }
+            })
             .transpose()?;
         let stop_loss = self.exit(market, self.side, entry, quantity, false)?;
         let quantity = match quantity.take() {
@@ -2277,6 +2323,25 @@ mod tests {
                 }
                 Err(message) => assert_eq!(request, Err(message.to_owned()), "{label}"),
             }
+        }
+        // A modified ticks trailing stop keeps its own tick size, though the grid's is 0.25.
+        let mut market = market(&rules);
+        market.capabilities.trailing_stop = true;
+        let half = |ticks| Ticks {
+            ticks,
+            tick_size: 0.5,
+        };
+        let order = Order::new(
+            OrderId::new("7"),
+            OrderRequest::new("ES", OrderSide::Buy, 1.0, trailing(half(10), None)),
+            crate::model::OrderStatus::Working,
+        );
+        let mut ticket = OrderTicket::default();
+        ticket.edit(&order);
+        for ticks in [10, 12] {
+            ticket.trail.1 = f64::from(ticks);
+            let request = ticket.request(&ctx, &market).unwrap();
+            assert_eq!(request.order_type, trailing(half(ticks), None));
         }
     }
 

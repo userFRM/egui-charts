@@ -51,10 +51,11 @@ impl OrderTicket {
                 .find(|order| order.id == editing.id)
                 .cloned();
             if self.editing.is_none() {
-                self.tab = Tab::Dom;
+                self.end_edit();
             }
         }
-        if !market.rules.time_in_force.contains(&self.time_in_force) {
+        // The placeholder rules before the broker answers would reset an edited order's time.
+        if market.rules_ready && !market.rules.time_in_force.contains(&self.time_in_force) {
             self.time_in_force = market.rules.time_in_force[0];
         }
         // The type tabs offer only the types the account accepts. Until the account reports
@@ -594,7 +595,7 @@ impl OrderTicket {
                 .small_button(l10n::text(ui.ctx(), "Stop editing"))
                 .clicked()
             {
-                self.editing = None;
+                self.end_edit();
                 return None;
             }
         }
@@ -667,8 +668,7 @@ impl OrderTicket {
             .flatten()
             .map(|request| match editing {
                 Some(order) => {
-                    self.editing = None;
-                    self.tab = Tab::Dom;
+                    self.end_edit();
                     Action::Confirm(Box::new(crate::chart::TradingLineAction::Modify(
                         order, request,
                     )))
@@ -1862,6 +1862,287 @@ mod tests {
             assert_eq!(frame(&mut ticket, &gone, vec![]).0, None);
             assert_eq!(ticket.editing, None);
             assert_eq!(ticket.tab, Tab::Dom);
+        }
+    }
+
+    /// Guards the account panel's and the chart's Modify actions: each opens the working order
+    /// in the ticket's modify mode, and the confirmed change reaches the broker as exactly one
+    /// modification with the time in force, trailing distance and activation, a removed level,
+    /// an added take profit, and an exit's own quantity. An order of another symbol opens once
+    /// the chart shows it, keeping its time in force before the rules arrive, and never after the
+    /// chart moved to a third symbol. A regression opens no ticket, drops or resets a field,
+    /// resizes an exit, or sends twice or without confirmation.
+    #[test]
+    fn edit_actions_open_the_ticket_and_send_one_modification() {
+        use crate::model::{
+            Account, OrderStatus, Position, PositionBracket, TakeProfitLevel, TrailDistance,
+        };
+        use crate::services::AccountEvent;
+        use crate::ui::trading::tests::Recorder;
+        use crate::ui::trading::{AccountPanelAction, Trading};
+        use crate::ui_kit::notifications::Toasts;
+        use crate::widget::Chart;
+        use std::sync::Arc;
+        type State = (Trading, Chart, bool, Option<AccountPanelAction>);
+        let request =
+            |side, quantity, order_type| OrderRequest::new("SYM", side, quantity, order_type);
+        let trailing = request(
+            OrderSide::Buy,
+            1.0,
+            OrderType::TrailingStop {
+                distance: TrailDistance::Ticks {
+                    ticks: 10,
+                    tick_size: 0.01,
+                },
+                activation: None,
+            },
+        );
+        let mut levels = request(OrderSide::Buy, 2.0, OrderType::Limit(99.0));
+        levels.take_profit_levels = vec![
+            TakeProfitLevel::new(105.0, 1.0),
+            TakeProfitLevel::new(107.0, 1.0),
+        ];
+        let mut exit = request(OrderSide::Sell, 2.5, OrderType::Stop(95.0));
+        exit.position_bracket = Some(PositionBracket::StopLoss);
+        let mut other = OrderRequest::new("OTHER", OrderSide::Buy, 1.0, OrderType::Limit(99.0));
+        other.time_in_force = TimeInForce::GoodTillCancelled;
+        let with = |request: &OrderRequest, change: fn(&mut OrderRequest)| {
+            let mut request = request.clone();
+            change(&mut request);
+            request
+        };
+        // (entry, working order, the user's change in the ticket, expected modification)
+        type Row = (
+            &'static str,
+            OrderRequest,
+            fn(&mut OrderTicket),
+            Option<OrderRequest>,
+        );
+        let rows: [Row; 6] = [
+            (
+                "panel",
+                trailing.clone(),
+                |ticket| {
+                    ticket.time_in_force = TimeInForce::GoodTillCancelled;
+                    ticket.trail.1 = 12.0;
+                    ticket.activation = (true, 101.0);
+                },
+                Some(with(&trailing, |r| {
+                    r.order_type = OrderType::TrailingStop {
+                        distance: TrailDistance::Ticks {
+                            ticks: 12,
+                            tick_size: 0.01,
+                        },
+                        activation: Some(101.0),
+                    };
+                    r.time_in_force = TimeInForce::GoodTillCancelled;
+                })),
+            ),
+            (
+                "Modify order",
+                levels.clone(),
+                |ticket| ticket.levels.clear(),
+                Some(with(&levels, |r| {
+                    r.take_profit_levels.clear();
+                    r.take_profit = Some(105.0);
+                })),
+            ),
+            (
+                "Add take profit",
+                request(OrderSide::Buy, 1.0, OrderType::Limit(95.0)),
+                |ticket| ticket.take_profit.1.value = 100.0,
+                Some(with(
+                    &request(OrderSide::Buy, 1.0, OrderType::Limit(95.0)),
+                    |r| r.take_profit = Some(100.0),
+                )),
+            ),
+            (
+                "panel",
+                exit.clone(),
+                |ticket| ticket.price = 96.0,
+                Some(with(&exit, |r| r.order_type = OrderType::Stop(96.0))),
+            ),
+            (
+                "other",
+                other.clone(),
+                |ticket| ticket.price = 98.0,
+                Some(with(&other, |r| r.order_type = OrderType::Limit(98.0))),
+            ),
+            ("third", other.clone(), |_| {}, None),
+        ];
+        for (row, (entry, working, change, expected)) in rows.into_iter().enumerate() {
+            let order = Order::new(OrderId::new("7"), working, OrderStatus::Working);
+            let mut state = vec![AccountEvent::Order(order.clone())];
+            if order.request.position_bracket.is_some() {
+                state.push(AccountEvent::Position(Position::new("SYM", 2.5, 100.0)));
+            }
+            let broker = Arc::new(Recorder {
+                brackets: true,
+                state,
+                ..Recorder::default()
+            });
+            let mut trading = Trading::default();
+            trading.set_service(broker.clone());
+            let ctx = egui::Context::default();
+            trading.poll(&ctx, &mut Toasts::new());
+            let capabilities = Capabilities {
+                market: true,
+                limit: true,
+                stop: true,
+                modify: true,
+                brackets: true,
+                trailing_stop: true,
+                take_profit_levels: true,
+                max_take_profit_levels: Some(3),
+                ..Capabilities::default()
+            };
+            let account = AccountEvent::Account(Account::new("USD", 0.0, capabilities));
+            trading.apply(&ctx, account, &mut Toasts::new());
+            trading.display.label_alignment = crate::chart::TradingLabelAlignment::Left;
+            let mut chart = crate::widget::test_frames::chart(&[90.0], &[115.0]);
+            chart.symbol = "SYM".into();
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(egui::vec2(1200.0, 900.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                // The ticket's number fields have no accessible name yet, as in its other tests.
+                .with_accessibility_check(false)
+                .build_ui_state(
+                    |ui, (trading, chart, panel, asked): &mut State| {
+                        trading.poll(ui.ctx(), &mut Toasts::new());
+                        if *panel {
+                            let symbol = chart.symbol().to_owned();
+                            if let Some(action) = trading.show_account_panel(ui, &symbol) {
+                                *asked = Some(action);
+                            }
+                            return;
+                        }
+                        trading.show_ticket(ui, chart);
+                        chart.show(ui);
+                        trading.show(ui, chart);
+                    },
+                    (trading, chart, false, None),
+                );
+            harness.run();
+            let answer = |harness: &mut egui_kittest::Harness<'_, State>, symbol: &str| {
+                let mut rules = TradingRules::new(symbol);
+                rules.time_in_force = vec![TimeInForce::Day, TimeInForce::GoodTillCancelled];
+                let (asked, reply) = broker.rules.lock().unwrap().pop().expect("rules");
+                assert_eq!(asked, symbol, "row {row}");
+                reply.send(Ok(rules));
+                harness.run();
+            };
+            answer(&mut harness, "SYM");
+            if matches!(entry, "Modify order" | "Add take profit") {
+                let point = harness
+                    .output()
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "Limit" => {
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("order label");
+                harness.hover_at(point);
+                harness.run_steps(1);
+                for pressed in [true, false] {
+                    harness.event(egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                harness.run();
+                harness
+                    .get_by_role_and_label(egui::Role::Button, entry)
+                    .click();
+            } else {
+                harness.state_mut().2 = true;
+                harness.run();
+                harness.get_by_label("Orders 1").click_accesskit();
+                harness.run();
+                harness.get_by_label("Modify order").click_accesskit();
+            }
+            harness.run();
+            harness.state_mut().2 = false;
+            harness.run();
+            if matches!(entry, "other" | "third") {
+                let (trading, _, _, asked) = harness.state();
+                assert_eq!(
+                    asked,
+                    &Some(AccountPanelAction::SelectSymbol("OTHER".into())),
+                    "row {row}"
+                );
+                assert_eq!(trading.ticket.editing, None, "row {row}");
+                if entry == "third" {
+                    harness.state_mut().1.symbol = "THIRD".into();
+                    harness.run();
+                }
+                harness.state_mut().1.symbol = "OTHER".into();
+                harness.run();
+                if entry == "other" {
+                    let ticket = &harness.state().0.ticket;
+                    assert!(!harness.state().0.rules_ready, "row {row}");
+                    assert_eq!(ticket.editing.as_ref(), Some(&order), "row {row}");
+                    assert_eq!(
+                        ticket.time_in_force,
+                        TimeInForce::GoodTillCancelled,
+                        "row {row}"
+                    );
+                    answer(&mut harness, "OTHER");
+                }
+            }
+            let Some(expected) = expected else {
+                let trading = &harness.state().0;
+                assert_eq!(trading.ticket.editing, None, "row {row}");
+                assert!(trading.account_panel.editing.is_none(), "row {row}");
+                assert!(broker.modified.lock().unwrap().is_empty(), "row {row}");
+                continue;
+            };
+            assert_eq!(
+                harness.state().0.ticket.editing.as_ref(),
+                Some(&order),
+                "row {row}"
+            );
+            if order.request.position_bracket.is_some() {
+                let quantity = harness
+                    .query_all_by_role(egui::Role::TextInput)
+                    .find(|node| node.value().as_deref() == Some("2.5"))
+                    .expect("exit quantity");
+                assert!(quantity.accesskit_node().is_disabled(), "row {row}");
+                harness.get_by_label(
+                    "A position exit keeps its quantity. Cancel it and place a new exit to \
+                     change it.",
+                );
+            }
+            change(&mut harness.state_mut().0.ticket);
+            harness.run();
+            harness
+                .query_all_by_role(egui::Role::Button)
+                .find(|node| {
+                    (node.accesskit_node().label())
+                        .is_some_and(|label| label.starts_with("Modify order "))
+                })
+                .expect("ticket's Modify order button")
+                .click_accesskit();
+            harness.run();
+            assert!(broker.modified.lock().unwrap().is_empty(), "row {row}");
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Modify order")
+                .click_accesskit();
+            for _ in 0..4 {
+                harness.run();
+            }
+            assert_eq!(
+                *broker.modified.lock().unwrap(),
+                [(OrderId::new("7"), expected)],
+                "row {row}"
+            );
+            let ticket = &harness.state().0.ticket;
+            assert!(ticket.editing.is_none() && !ticket.open, "row {row}");
         }
     }
 }

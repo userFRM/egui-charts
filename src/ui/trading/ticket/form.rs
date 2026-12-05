@@ -212,7 +212,11 @@ impl OrderTicket {
                     number(ui, "amount", &mut ticket.amount, 2);
                 } else {
                     let mut shown = quantity;
-                    let places = decimals(rules.quantity_step);
+                    let mut places = decimals(rules.quantity_step);
+                    if ticket.edits_exit() {
+                        // A position's exit may be off the step; show it as the broker gives it.
+                        places = places.max(decimals(quantity));
+                    }
                     if number(ui, "units", &mut shown, places).changed() {
                         (ticket.sizing, ticket.quantity) = (Sizing::Units, shown);
                     }
@@ -314,8 +318,18 @@ impl OrderTicket {
                 });
             });
         } else {
-            units(self, ui);
-            quantity_field(self, ui, true);
+            // A position's exit is sized by its position; it takes no exits either.
+            let exit = self.edits_exit();
+            ui.add_enabled_ui(!exit, |ui| {
+                units(self, ui);
+                quantity_field(self, ui, true);
+            });
+            if exit {
+                muted(
+                    ui,
+                    "A position exit keeps its quantity. Cancel it and place a new exit to change it.",
+                );
+            }
         }
 
         if compact {
