@@ -5448,14 +5448,8 @@ mod tests {
                 None,
                 blue,
                 vec![
-                    (
-                        palette::RED.gamma_multiply_u8(26),
-                        Some(Color32::TRANSPARENT),
-                    ),
-                    (
-                        Color32::TRANSPARENT,
-                        Some(palette::TEAL.gamma_multiply_u8(26)),
-                    ),
+                    (palette::RED.gamma_multiply_u8(26), None),
+                    (palette::TEAL.gamma_multiply_u8(26), None),
                 ],
             ),
             (

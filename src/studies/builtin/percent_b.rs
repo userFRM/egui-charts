@@ -7,11 +7,11 @@ use egui::Color32;
 
 /// Percent B (%B): where the close sits within its Bollinger Bands, 0 at the lower band and
 /// 1 at the upper band. Half-opacity dashed guides mark 1 in red, 0 in teal and 0.5 in blue.
-/// The outer band is filled, with red shading above 1 and teal shading below 0.
-/// A window whose closes are all equal has no deviation, so the ratio divides zero by zero
-/// and the bar has no value. A bar without a finite close, such as a missing value of the
-/// study it reads, has no value and is left out of every window, so each window holds the
-/// last `period` usable closes.
+/// The whole zones above 1 and below 0 are shaded red and teal at 90 % transparency, whatever
+/// the line does. A window whose closes are all equal has no deviation, so the ratio divides
+/// zero by zero and the bar has no value. A bar without a finite close, such as a missing
+/// value of the study it reads, has no value and is left out of every window, so each window
+/// holds the last `period` usable closes.
 #[derive(Clone, Debug)]
 pub struct PercentB {
     /// Period for Bollinger Bands (typically 20)
@@ -161,21 +161,23 @@ impl Indicator for PercentB {
         Color32::from_rgba_unmultiplied(self.color.r(), self.color.g(), self.color.b(), 26)
     }
 
-    /// Shade only outside the fixed outer boundaries, at a tenth of full opacity.
+    /// The whole zones above 1 and below 0, at a tenth of full opacity, whatever the line does.
     fn fills(&self) -> Vec<crate::studies::StudyFill> {
         use crate::studies::{FillBoundary, StudyFill};
         vec![
             StudyFill {
-                first: FillBoundary::Plot(0),
+                first: FillBoundary::Level(f64::INFINITY),
                 second: FillBoundary::Level(1.0),
                 color: palette::RED.gamma_multiply_u8(26),
-                inverted_color: Some(Color32::TRANSPARENT),
+                inverted_color: None,
             },
+            // The edge comes first, below its level, so a band saved with its teal as the colour
+            // below still draws in it.
             StudyFill {
-                first: FillBoundary::Plot(0),
+                first: FillBoundary::Level(f64::NEG_INFINITY),
                 second: FillBoundary::Level(0.0),
-                color: Color32::TRANSPARENT,
-                inverted_color: Some(palette::TEAL.gamma_multiply_u8(26)),
+                color: palette::TEAL.gamma_multiply_u8(26),
+                inverted_color: None,
             },
         ]
     }
@@ -302,6 +304,106 @@ mod tests {
             for (bar, &expected) in want.iter().enumerate() {
                 assert_eq!(full.values.value(0, bar), expected, "full bar {bar}");
                 assert_eq!(live.values.value(0, bar), expected, "live bar {bar}");
+            }
+        }
+    }
+
+    #[cfg(feature = "widget")]
+    #[test]
+    fn percent_b_shades_its_whole_outer_zones_and_restores_saved_styles() {
+        use crate::chart::rendering::{ChartMapping, IndicatorRenderer, RenderContext};
+        use crate::model::LineStyle;
+        use crate::scales::{PriceMap, PriceRange, PriceTransform};
+        use crate::studies::plots::fill_prices;
+        use crate::studies::{ConfiguredStudy, StudyTemplate};
+        use std::collections::BTreeSet;
+
+        // Saved on origin/main febd7e8b6, with the line-bounded bands and a solid middle guide.
+        const SAVED_ON_MAIN: &str = r#"{"name":"%B","inputs":[["period",{"Length":2}],["multiplier",{"Number":2.0}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.PercentB.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[121,27,35,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[4,77,65,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[21,49,128,128],"pattern":"Solid","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[4,10,26,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[{"color":[25,6,7,26],"inverted_color":[0,0,0,0],"visible":true,"independent":true},{"color":[0,0,0,0],"inverted_color":[1,16,13,26],"visible":true,"independent":true}],"gradients":[]},"visible":true,"scale":"Independent"}"#;
+
+        let bars: Vec<_> = [1.0, 2.0, 1.0, 2.0, 1.0, 2.0]
+            .into_iter()
+            .map(make_bar)
+            .collect();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 200.0));
+        let red = palette::RED.gamma_multiply_u8(26);
+        let teal = palette::TEAL.gamma_multiply_u8(26);
+
+        let mut fresh = ConfiguredStudy::new(Box::new(PercentB::new(2, 2.0)));
+        fresh.calculate(&bars);
+        let bounds = fill_prices(&fresh, 0..bars.len())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p), hi.max(p))
+            });
+        assert_eq!(bounds, (0.0, 1.0));
+        assert_eq!(fill_prices(&fresh, bars.len()..bars.len() + 6).next(), None);
+
+        for inverted in [false, true] {
+            let price = PriceMap::new(
+                PriceTransform::default(),
+                PriceRange::new(-0.5, 1.5),
+                0.0,
+                200.0,
+                inverted,
+            );
+            let coords = ChartMapping::new(rect, 40.0, 0, 0, 0.0, price);
+            for saved in [false, true] {
+                let mut study: Box<dyn Indicator> = if saved {
+                    let template: StudyTemplate = serde_json::from_str(SAVED_ON_MAIN).unwrap();
+                    let restored = template.create().unwrap();
+                    assert_eq!(restored.settings(), template.settings);
+                    assert_eq!(restored.level_stroke(2, 0.5).0, LineStyle::Solid);
+                    restored
+                } else {
+                    Box::new(ConfiguredStudy::new(Box::new(PercentB::new(2, 2.0))))
+                };
+                study.calculate(&bars);
+                let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                    IndicatorRenderer::render_study(
+                        &RenderContext::new(ui.painter(), rect),
+                        study.as_ref(),
+                        &bars,
+                        0,
+                        &price,
+                        &coords,
+                    );
+                });
+                let vertices = |target: Color32| {
+                    let (mut xs, mut ys) = (BTreeSet::new(), BTreeSet::new());
+                    for shape in &output.shapes {
+                        if let egui::Shape::Mesh(mesh) = &shape.shape {
+                            for vertex in &mesh.vertices {
+                                if vertex.color == target {
+                                    xs.insert(vertex.pos.x.round() as i32);
+                                    ys.insert(vertex.pos.y.round() as i32);
+                                }
+                            }
+                        }
+                    }
+                    (xs, ys)
+                };
+                let (red_x, red_y) = vertices(red);
+                let (teal_x, teal_y) = vertices(teal);
+                output.drop_without_applying_deltas();
+                let want_x = BTreeSet::from([0, 240]);
+                let (want_red_y, want_teal_y) = if inverted {
+                    (BTreeSet::from([150, 200]), BTreeSet::from([0, 50]))
+                } else {
+                    (BTreeSet::from([0, 50]), BTreeSet::from([150, 200]))
+                };
+                assert_eq!(red_x, want_x, "red x (inverted={inverted}, saved={saved})");
+                assert_eq!(
+                    red_y, want_red_y,
+                    "red y (inverted={inverted}, saved={saved})"
+                );
+                assert_eq!(
+                    teal_x, want_x,
+                    "teal x (inverted={inverted}, saved={saved})"
+                );
+                assert_eq!(
+                    teal_y, want_teal_y,
+                    "teal y (inverted={inverted}, saved={saved})"
+                );
             }
         }
     }
