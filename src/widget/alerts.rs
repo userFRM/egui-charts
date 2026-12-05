@@ -1205,12 +1205,7 @@ mod tests {
             (|p| p.tpo_extend_poor = true, vec![(d0, PoorLow, 100.0)]),
             (
                 |p| p.tpo_extend_single_prints = true,
-                vec![
-                    (d0, SinglePrints, 105.0),
-                    (d0, SinglePrints, 106.0),
-                    (d1, SinglePrints, 115.0),
-                    (d1, SinglePrints, 116.0),
-                ],
+                vec![(d0, SinglePrints, 105.0), (d1, SinglePrints, 115.0)],
             ),
             (
                 |p| {

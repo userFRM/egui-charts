@@ -364,8 +364,10 @@ impl Chart {
         self.percentage_formatter = formatter;
     }
 
-    /// Formats volume readouts, including volume-formatted studies. `None` restores the
-    /// built-in suffixes and instrument volume precision. Values stay in volume units.
+    /// Formats volume readouts, including studies in
+    /// [`StudyFormat::Volume`](crate::scales::StudyFormat::Volume) units; studies in compact units
+    /// keep their own format. `None` restores the built-in suffixes and instrument volume
+    /// precision. Values stay in volume units.
     pub fn set_volume_formatter(
         &mut self,
         formatter: Option<std::sync::Arc<dyn crate::scales::PriceFormatter>>,
@@ -1244,6 +1246,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A host volume formatter writes studies in volume units only: Ease of Movement keeps its
+    /// compact units, -1428.57 reading -1.43K.
+    #[cfg(feature = "studies")]
+    #[test]
+    fn host_volume_formatter_leaves_compact_studies() {
+        let mut chart = crate::widget::test_frames::chart(&[1.0], &[1.0]);
+        let id = chart.add_indicator(Box::new(crate::studies::EaseOfMovement::default()));
+        chart.set_volume_formatter(Some(std::sync::Arc::new(
+            crate::scales::CustomPriceFormatter::new(|_| "host".into()),
+        )));
+        assert_eq!(
+            chart.indicator_value_text(id, -1428.57).as_deref(),
+            Some("-1.43K")
+        );
     }
 
     /// Bars supplied at 00:00 UTC on their trading date keep that date in every display zone,
