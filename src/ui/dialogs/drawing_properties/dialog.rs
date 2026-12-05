@@ -227,7 +227,9 @@ impl DrawingPropertiesDialog {
                 .iter()
                 .zip(&original.times)
                 .map(|(point, time)| {
-                    time.and_then(|time| chart.drawing_point_at(time, point.price))
+                    // Only a slot that no longer has its time moves: bars can share a time.
+                    time.filter(|&time| chart.index_to_time(f64::from(point.bar_idx)) != Some(time))
+                        .and_then(|time| chart.drawing_point_at(time, point.price))
                         .filter(|mapped| mapped.bar_idx != point.bar_idx)
                         .unwrap_or(*point)
                 })
@@ -284,6 +286,7 @@ impl DrawingPropertiesDialog {
                 drawing.time_axis_label = old.time_axis_label;
                 drawing.elliott_degree = old.elliott_degree;
                 drawing.elliott_show_wave = old.elliott_show_wave;
+                drawing.brush_smooth = old.brush_smooth;
                 drawing.font_weight = old.font_weight;
                 drawing.italic = old.italic;
                 drawing.text_wrap = old.text_wrap;
