@@ -10,6 +10,10 @@ use crate::widget::Chart;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use egui::Ui;
 
+/// Distance from bar 0 beyond which no chart maps a bar index to a time; matches
+/// `drawings::validation` when a chart has no bars yet.
+const UNMAPPABLE_BAR_INDEX: f32 = 1e30;
+
 /// Editable coordinate fields. Times are UTC and retain subsecond precision.
 #[derive(Clone, Debug, Default)]
 pub struct CoordinatePoint {
@@ -156,6 +160,18 @@ impl CoordinatesState {
                     let index = index()?;
                     let mut fresh = ChartPoint::new(index, price);
                     fresh.time_anchor = chart.drawing_point_time(&fresh).map(|t| (t, index));
+                    let maps = if chart.time_at_index(0).is_some() {
+                        fresh.time_anchor.is_some()
+                    } else {
+                        index.abs() < UNMAPPABLE_BAR_INDEX
+                    };
+                    let untouched_unmapped = point.source.is_none()
+                        && point.original.is_some_and(|(original, old_time)| {
+                            old_time.is_none() && original.bar_idx == index
+                        });
+                    if !maps && !untouched_unmapped {
+                        return Err("Drawing anchors must map to a time");
+                    }
                     return Ok(fresh);
                 }
                 let date = NaiveDate::parse_from_str(&point.date, "%Y-%m-%d")
@@ -305,6 +321,87 @@ mod tests {
             assert_eq!(
                 state.resolve(&chart).unwrap(),
                 vec![ChartPoint::new(3.0, 120.0), ChartPoint::new(8.0, 90.0)]
+            );
+        }
+    }
+
+    /// Bar index edits outside the chart's mappable time range (or past the universal bound on
+    /// an empty chart) are refused, while untouched already-unmapped host anchors remain allowed.
+    #[test]
+    fn bar_index_edits_refuse_unmappable_indices_while_preserving_untouched_unmapped_anchors() {
+        use crate::widget::test_frames::chart;
+
+        // Daily chart: 1_700_000_000 days overflows DateTime<Utc>.
+        let daily = chart(&[10.0], &[20.0]);
+        let mut line = Drawing::new(1, DrawingToolType::TrendLine);
+        line.chart_points = vec![ChartPoint::new(0.0, 10.0), ChartPoint::new(1.0, 15.0)];
+        let mut state = CoordinatesState::from_drawing(&line, &daily);
+        state.points[1].bar_index = "1700000000".into();
+        assert_eq!(
+            state.resolve(&daily),
+            Err("Drawing anchors must map to a time")
+        );
+
+        // Programmatic unmappable draft on a daily chart is also refused.
+        let mut fresh = CoordinatePoint::default();
+        fresh.price = "15".into();
+        fresh.bar_index = "1700000000".into();
+        assert_eq!(
+            CoordinatesState {
+                points: vec![fresh],
+            }
+            .resolve(&daily),
+            Err("Drawing anchors must map to a time")
+        );
+
+        // Empty chart: finite indices below 1e30 stay valid; 1e30 and -1e30 are refused.
+        let empty = Chart::new(BarData::from_bars(Vec::new()));
+        let mut state = CoordinatesState::from_drawing(&line, &empty);
+        for unmappable in ["1e30", "-1e30"] {
+            state.points[1].bar_index = unmappable.into();
+            assert_eq!(
+                state.resolve(&empty),
+                Err("Drawing anchors must map to a time"),
+                "{unmappable}"
+            );
+        }
+
+        // Untouched already-unmapped host anchors allow editing peer anchors or their own price,
+        // while moving them to another unmappable index is refused and moving them onto the chart
+        // succeeds.
+        for (target_chart, unmapped, other_unmapped) in
+            [(&daily, 1e20_f32, "2e20"), (&empty, 1e30_f32, "2e30")]
+        {
+            let mut host = Drawing::new(2, DrawingToolType::TrendLine);
+            host.chart_points = vec![ChartPoint::new(0.0, 10.0), ChartPoint::new(unmapped, 15.0)];
+
+            let mut peer_edit = CoordinatesState::from_drawing(&host, target_chart);
+            peer_edit.points[0].price = "12".into();
+            let resolved = peer_edit.resolve(target_chart).unwrap();
+            assert_eq!(resolved[0].price, 12.0);
+            assert_eq!(resolved[1], ChartPoint::new(unmapped, 15.0));
+            assert!(resolved[1].time_anchor.is_none());
+
+            let mut price_edit = CoordinatesState::from_drawing(&host, target_chart);
+            price_edit.points[1].price = "16".into();
+            let resolved = price_edit.resolve(target_chart).unwrap();
+            assert_eq!(resolved[1], ChartPoint::new(unmapped, 16.0));
+            assert!(resolved[1].time_anchor.is_none());
+
+            let mut still_unmapped = CoordinatesState::from_drawing(&host, target_chart);
+            still_unmapped.points[1].bar_index = other_unmapped.into();
+            assert_eq!(
+                still_unmapped.resolve(target_chart),
+                Err("Drawing anchors must map to a time")
+            );
+
+            let mut repaired = CoordinatesState::from_drawing(&host, target_chart);
+            repaired.points[1].bar_index = "2.5".into();
+            let resolved = repaired.resolve(target_chart).unwrap();
+            assert_eq!(resolved[1].bar_idx, 2.5);
+            assert_eq!(
+                resolved[1].time_anchor.is_some(),
+                target_chart.time_at_index(0).is_some()
             );
         }
     }

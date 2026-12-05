@@ -17945,6 +17945,17 @@ mod tests {
             draw_sized(ctx, app, SIZE, vec![]);
         }
 
+        /// Clicks the dialog button labelled `button`.
+        pub fn click(ctx: &egui::Context, app: &mut DemoApp, button: &str) {
+            let nodes = draw_sized(ctx, app, SIZE, vec![]);
+            let bounds = control(&nodes, button).1.bounds().unwrap();
+            let at = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ui_click(ctx, SIZE, at, |ui| app.show_dialogs(ui.ctx()));
+        }
+
         /// Finishes the dialog with Ok, Cancel, Escape or by closing it from outside.
         pub fn finish(ctx: &egui::Context, app: &mut DemoApp, how: &str) {
             match how {
@@ -17964,15 +17975,7 @@ mod tests {
                     }
                 }
                 "Close" => app.drawing_props.close(),
-                button => {
-                    let nodes = draw_sized(ctx, app, SIZE, vec![]);
-                    let bounds = control(&nodes, button).1.bounds().unwrap();
-                    let at = egui::pos2(
-                        ((bounds.x0 + bounds.x1) / 2.0) as f32,
-                        ((bounds.y0 + bounds.y1) / 2.0) as f32,
-                    );
-                    ui_click(ctx, SIZE, at, |ui| app.show_dialogs(ui.ctx()));
-                }
+                button => click(ctx, app, button),
             }
             draw_sized(ctx, app, SIZE, vec![]);
             assert!(!app.drawing_props.is_open, "{how}");
@@ -17985,7 +17988,7 @@ mod tests {
     #[test]
     fn drawing_bar_coordinates_preview_cancel_and_commit_through_demo() {
         use chrono::{TimeZone, Utc};
-        use coordinate_tab::{finish, open, type_into};
+        use coordinate_tab::{click, finish, open, type_into};
         use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType as Tool};
 
         let ctx = egui::Context::default();
@@ -18097,11 +18100,24 @@ mod tests {
             ("Price", "111", 3.0),
             ("Bar index", "2.25", 2.25),
             ("Bar index", "NaN", 1.0),
+            ("Bar index", "1e20", 1.0),
         ] {
             type_into(&ctx, &mut app, label, 1, text);
             assert_eq!(anchors(&app)[1].0, bar, "{label} {text}");
         }
-        assert!(app.drawing_props.error.is_some());
+        assert_eq!(anchors(&app), before);
+        assert_eq!(
+            app.drawing_props.error.as_deref(),
+            Some("Drawing anchors must map to a time")
+        );
+        click(&ctx, &mut app, "Ok");
+        draw_sized(&ctx, &mut app, coordinate_tab::SIZE, vec![]);
+        assert!(app.drawing_props.is_open);
+        assert_eq!(
+            app.drawing_props.error.as_deref(),
+            Some("Drawing anchors must map to a time")
+        );
+        assert_eq!(anchors(&app), before);
         finish(&ctx, &mut app, "Cancel");
         assert_eq!(anchors(&app), before);
         // A draft filled in by code: a changed index alone moves the anchor, a changed time
