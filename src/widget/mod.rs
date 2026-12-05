@@ -170,7 +170,7 @@ pub use layout::{SymbolDrawing, SymbolDrawings};
 pub(crate) mod sync;
 mod time_scale;
 use feed::FeedLink;
-pub use sync::VisibleTimeRange;
+pub use sync::{VisibleRangeMargin, VisibleTimeRange};
 #[cfg(feature = "drawings")]
 pub(crate) mod tool_interaction;
 
