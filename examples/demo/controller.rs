@@ -138,6 +138,10 @@ const ORDER_TIERS: OrderSizeTiers = OrderSizeTiers::new(100.0, 250.0);
 /// The largest watchlist file the demo reads, far more than the 1,000 entries a list keeps.
 const MAX_WATCHLIST_BYTES: u64 = 1024 * 1024;
 
+/// What the web demo shows when the browser does not allow fullscreen.
+#[cfg(target_arch = "wasm32")]
+const FULLSCREEN_REFUSED: &str = "The browser did not allow fullscreen.";
+
 /// A chosen watchlist file's name and bytes, `None` when the choice was cancelled, or why the
 /// file could not be read.
 type WatchlistFile = Result<Option<(String, Vec<u8>)>, String>;
@@ -483,6 +487,9 @@ pub struct DemoApp {
     quotes: Arc<feeds::DemoQuotes>,
     // The watchlist file the user is choosing, until it is read.
     watchlist_import: Option<std::sync::mpsc::Receiver<WatchlistFile>>,
+    /// Reports a browser fullscreen request that the browser turned down after it was made.
+    #[cfg(target_arch = "wasm32")]
+    fullscreen_refusal: Option<std::sync::mpsc::Receiver<()>>,
     /// Whether the wide watchlist window is open.
     watchlist_wide: bool,
     // Symbol search is open for the watchlist's add button: the pick joins the list.
@@ -933,6 +940,8 @@ impl DemoApp {
             ),
             quotes,
             watchlist_import: None,
+            #[cfg(target_arch = "wasm32")]
+            fullscreen_refusal: None,
             watchlist_wide: false,
             watchlist_search: false,
             time_and_sales: TimeAndSalesPanel::default(),
@@ -2235,6 +2244,8 @@ impl eframe::App for DemoApp {
         // Drive replay before laying out the chart so its window is current.
         self.poll_recording(&ctx);
         self.poll_watchlist_file();
+        #[cfg(target_arch = "wasm32")]
+        self.poll_fullscreen_refusal();
         self.advance_replay();
         if self.replay.is_none() || self.live.loading() {
             let now = chrono::Utc::now();
@@ -2837,8 +2848,14 @@ impl DemoApp {
                 ctx.request_repaint();
             }
             TopToolbarAction::ToggleFullscreen => {
-                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                // The web backend ignores the viewport command and reports no fullscreen state.
+                #[cfg(target_arch = "wasm32")]
+                self.toggle_browser_fullscreen(ctx);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                }
             }
             TopToolbarAction::Undo | TopToolbarAction::Redo => {}
             TopToolbarAction::AddIndicator(name) => {
@@ -3916,6 +3933,71 @@ impl DemoApp {
                 self.notify("Watchlist selection failed")
             }
         }
+    }
+
+    /// Shows the page in the browser's fullscreen mode, or leaves it when the page is shown that
+    /// way. The state is read from the browser on every call: Escape and the browser's own
+    /// controls leave fullscreen without telling the app. A request the browser does not allow
+    /// shows a warning, at once or from [`Self::poll_fullscreen_refusal`] when it is turned down
+    /// later.
+    #[cfg(target_arch = "wasm32")]
+    fn toggle_browser_fullscreen(&mut self, ctx: &egui::Context) {
+        use wasm_bindgen::{JsCast, JsValue};
+        use web_sys::js_sys;
+        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+            return;
+        };
+        if document.fullscreen_element().is_some() {
+            document.exit_fullscreen();
+            return;
+        }
+        // web-sys drops the promise that reports a refusal, so call the method itself.
+        let promise = document
+            .document_element()
+            .filter(|_| document.fullscreen_enabled())
+            .and_then(|root| {
+                js_sys::Reflect::get(&root, &JsValue::from_str("requestFullscreen"))
+                    .ok()?
+                    .dyn_into::<js_sys::Function>()
+                    .ok()?
+                    .call0(&root)
+                    .ok()?
+                    .dyn_into::<js_sys::Promise>()
+                    .ok()
+            });
+        let Some(promise) = promise else {
+            self.toasts.warning(FULLSCREEN_REFUSED);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.fullscreen_refusal = Some(rx);
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let refused = wasm_bindgen_futures::JsFuture::from(promise).await.is_err();
+            // A repeated request can fail after an earlier one already made the page fullscreen.
+            if refused
+                && web_sys::window()
+                    .and_then(|window| window.document())
+                    .is_some_and(|document| document.fullscreen_element().is_none())
+            {
+                let _ = tx.send(());
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Warns when the browser turned down the last fullscreen request.
+    #[cfg(target_arch = "wasm32")]
+    fn poll_fullscreen_refusal(&mut self) {
+        let Some(rx) = &self.fullscreen_refusal else {
+            return;
+        };
+        match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(()) => self.toasts.warning(FULLSCREEN_REFUSED),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.fullscreen_refusal = None;
     }
 
     /// The card of the chat author the user asked for; Message opens a direct chat with them.
