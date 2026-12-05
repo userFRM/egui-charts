@@ -390,6 +390,7 @@ impl FloatingSelectionToolbar {
                         c.color
                             && if d.tool_type.has_shared_level_color() {
                                 d.color != rgba
+                                    || d.theme_shade
                                     || d.pitchfork
                                         .iter()
                                         .flat_map(|config| &config.levels)

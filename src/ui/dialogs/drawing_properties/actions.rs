@@ -1368,6 +1368,7 @@ mod tests {
                         d.border_color = Some([0, 0, 255, 255]);
                     }
                     if let Some(config) = &mut d.pitchfork {
+                        d.theme_shade = false;
                         for level in &mut config.levels {
                             level.color[..3].copy_from_slice(&[0, 0, 255]);
                         }
