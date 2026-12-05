@@ -30,7 +30,7 @@
 //! | D | Doji | neutral | a doji that is neither a dragonfly nor a gravestone doji |
 //! | DS | Doji Star | bearish | `b` in an uptrend; `p1` long white; `b` a doji body gapping above `p1`'s body |
 //! | DS | Doji Star | bullish | `b` in a downtrend; `p1` long black; `b` a doji body gapping below `p1`'s body |
-//! | DTG | Downside Tasuki Gap | bearish | `b` in a downtrend; `p2` long black; `p1` small black, its body gapping below `p2`'s; `b` white, opening inside `p1`'s body and closing inside the gap |
+//! | DTG | Downside Tasuki Gap | bearish | `b` in a downtrend; `p2` long black; `p1` small black, its body gapping below `p2`'s; `b` white, from any open, closing inside the gap between the two bodies or on either edge |
 //! | DD | Dragonfly Doji | bullish | in a downtrend: a doji body with an upper shadow no longer than the body |
 //! | BE | Engulfing | bearish | `b` long black in an uptrend; `p1` small white; `b`'s body covers `p1`'s, extending past at least one end |
 //! | BE | Engulfing | bullish | `b` long white in a downtrend; `p1` small black; `b`'s body covers `p1`'s, extending past at least one end |
@@ -67,7 +67,7 @@
 //! | 3S | Tri-Star | bullish | three dojis, `p2` in a downtrend, `p1`'s body gapping below both neighbours' bodies |
 //! | TB | Tweezer Bottom | bullish | `p1` long black in a downtrend; `b` white with a low equal to `p1`'s, not a doji body unless it has both shadows |
 //! | TT | Tweezer Top | bearish | `p1` long white in an uptrend; `b` black with a high equal to `p1`'s, not a doji body unless it has both shadows |
-//! | UTG | Upside Tasuki Gap | bullish | `b` in an uptrend; `p2` long white; `p1` small white, its body gapping above `p2`'s; `b` black, opening inside `p1`'s body and closing inside the gap |
+//! | UTG | Upside Tasuki Gap | bullish | `b` in an uptrend; `p2` long white; `p1` small white, its body gapping above `p2`'s; `b` black, from any open, closing inside the gap between the two bodies or on either edge |
 //!
 //! # Outputs
 //!
@@ -1100,10 +1100,7 @@ mod tests {
         ("Downside Tasuki Gap - Bearish", 1, "DTG",
             &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 99.75)],
             &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.5, 98.75, 100.25)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (98.75, 99.75, 98.5, 99.75)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.75, 100.0, 99.5, 99.875)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 99.0, 99.5)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 99.0, 100.0)]]),
+              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (100.0, 100.25, 99.5, 99.75)]]),
         ("Dragonfly Doji - Bullish", 0, "DD",
             &[(100.0, 100.0625, 96.0, 100.0625)], &[&[(100.0, 100.5, 96.0, 100.0625)]]),
         ("Engulfing - Bearish", 1, "BE",
@@ -1197,10 +1194,7 @@ mod tests {
         ("Upside Tasuki Gap - Bullish", 0, "UTG",
             &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 104.0, 104.25)],
             &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 103.5, 103.75)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (105.5, 105.75, 104.0, 104.25)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 104.0)]]),
+              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.0, 104.5, 103.75, 104.25)]]),
     ];
 
     const LABEL_CASES: [(&str, &str); 10] = [
@@ -1934,8 +1928,35 @@ mod tests {
         }
     }
 
+    /// Formations a rule accepts besides its row in `CASES`, each with near misses: Tasuki
+    /// third candles closing on either gap edge or opening outside the second body.
+    #[rustfmt::skip]
+    const MORE_HITS: [Case; 8] = [
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (98.75, 100.0, 98.5, 99.75)], &[]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 98.75, 99.5)],
+            &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 98.75, 99.375)]]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 100.0)],
+            &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 100.0625)]]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.75, 100.0, 99.5, 99.875)], &[]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (105.5, 105.75, 104.0, 104.25)], &[]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5)],
+            &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5625)]]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 104.0)],
+            &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 103.9375)]]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)], &[]),
+    ];
+
     /// Each pattern's own study, after bars of body 1 that set the body average and without
     /// a trend filter, marks its abbreviation on its own line and rejects each near miss.
+    /// `MORE_HITS` adds further formations each rule accepts.
     #[test]
     fn patterns_match_their_definitions() {
         let flat = walk((0..14).map(|i| 100.0 + f64::from(i % 2)));
@@ -1946,7 +1967,7 @@ mod tests {
         // marked after either history.
         let falling = walk((90..150).rev().map(f64::from));
         let rising = walk((40..100).map(f64::from));
-        for (label, line, abbr, hit, miss) in CASES {
+        for (label, line, abbr, hit, miss) in CASES.into_iter().chain(MORE_HITS) {
             let index = PATTERNS
                 .iter()
                 .position(|pattern| pattern.label == label)
