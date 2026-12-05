@@ -84,10 +84,16 @@ impl Kind {
 ///
 /// When the bar of the subscribed time interval that contains the first fill closes, the trade
 /// is in the body of that bar if its volume-weighted price lies between the bar's open and close,
-/// both included, and in a wick otherwise. Zones of the kinds not kept are then removed. Zones
-/// in a bar the service did not see open, the first one after tracking starts or the interval
-/// changes, or under a trade-based interval, stay. A trade that first becomes large after its
-/// first fill's bar has closed also keeps its zone: that bar is no longer held for classification.
+/// both included, and in a wick otherwise. A later trade in a new bar triggers this classification,
+/// removing zones of the unselected kinds.
+/// With both zone switches off, all zones awaiting classification are removed, including those
+/// in an incomplete first bar or first detected after their initial bar closed. Markers stay.
+/// With either switch on, zones in a bar the service did not see open, the first one after
+/// tracking starts or the interval changes, stay. A trade that first becomes large after its
+/// first fill's bar has closed also keeps its zone when either switch is on: that bar is no longer
+/// held for classification. Without a time-based interval there are no bars to classify by: a
+/// zone is created only when either zone switch is on, and with both off the first trade after a
+/// change to such an interval removes the zones still awaiting their bar.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -265,9 +271,7 @@ impl BigTrades {
     ) {
         // shortcut: history has no observation clock, add a feed-time policy before rejecting jumps.
         let open = (self.clock.as_ref()).map(|clock| self.placement.open(clock, fill.ts));
-        if let (Some(open), Some(bar)) = (open, &self.bar)
-            && open > bar.open_time
-        {
+        if open.is_none_or(|open| self.bar.as_ref().is_some_and(|bar| open > bar.open_time)) {
             self.classify(rule, out);
         }
 
@@ -397,17 +401,19 @@ impl BigTrades {
             Some(number) => number,
             None => {
                 self.next += 1;
-                self.zones.push(Zone {
-                    number: self.next,
-                    side: trade.side,
-                    price: trade.price,
-                    from: trade.first_time,
-                    to: None,
-                    low,
-                    high,
-                    // Without bars there is nothing to classify by.
-                    classified: self.clock.is_none(),
-                });
+                if self.clock.is_some() || rule.body_zones || rule.wick_zones {
+                    self.zones.push(Zone {
+                        number: self.next,
+                        side: trade.side,
+                        price: trade.price,
+                        from: trade.first_time,
+                        to: None,
+                        low,
+                        high,
+                        // Without bars there is nothing to classify by.
+                        classified: self.clock.is_none(),
+                    });
+                }
                 *trade.number.insert(self.next)
             }
         };
@@ -440,12 +446,10 @@ impl BigTrades {
         }
     }
 
-    /// Classifies the zones of the forming bar, which closed, removing those not kept.
+    /// Classifies the zones of the forming bar, which closed, removing those not kept. Without
+    /// bars, zones still awaiting a bar of an earlier interval count as in a bar not seen open.
     fn classify(&mut self, rule: &BigTradeRule, out: &mut Vec<SignalEvent>) {
-        let (Some(bar), Some(clock)) = (&self.bar, &self.clock) else {
-            return;
-        };
-        let (bottom, top) = (bar.open.min(bar.close), bar.open.max(bar.close));
+        let bar = self.bar.as_ref().zip(self.clock.as_ref());
         self.zones.retain_mut(|zone| {
             if zone.classified {
                 return true;
@@ -453,14 +457,18 @@ impl BigTrades {
             zone.classified = true;
             // shortcut: late threshold crossings have no saved first bar,
             // retain bars if classification is needed.
-            let body = (bottom..=top).contains(&zone.price);
-            if !bar.whole
-                || self.placement.open(clock, zone.from) < bar.open_time
-                || if body {
-                    rule.body_zones
-                } else {
-                    rule.wick_zones
-                }
+            if (rule.body_zones || rule.wick_zones)
+                && bar.is_none_or(|(bar, clock)| {
+                    let body =
+                        (bar.open.min(bar.close)..=bar.open.max(bar.close)).contains(&zone.price);
+                    !bar.whole
+                        || self.placement.open(clock, zone.from) < bar.open_time
+                        || if body {
+                            rule.body_zones
+                        } else {
+                            rule.wick_zones
+                        }
+                })
             {
                 return zone.to.is_none();
             }
@@ -508,10 +516,304 @@ fn zone_id(number: u64) -> SignalId {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::super::tests::{Host, fill, marker, zone};
     use super::*;
     use crate::data::MarketEvent;
+    use crate::data::inbox::Inbox;
     use crate::model::{Instrument, Timeframe};
+    use crate::services::events::Listener;
+    use crate::services::{OrderFlowDetectors, Signals};
+
+    #[test]
+    fn completed_big_trade_zones_obey_the_zone_switches() {
+        use OrderSide::{Buy, Sell};
+
+        let ticks = Timeframe::Ticks(std::num::NonZeroU64::new(100).unwrap());
+        struct Row {
+            name: &'static str,
+            timeframe: Option<Timeframe>,
+            /// The fill before which another chart moves the symbol to the tick interval.
+            ticks_from: Option<usize>,
+            fills: Vec<Tick>,
+            first_report: usize,
+            marker: SignalEvent,
+            zone: SignalEvent,
+            ended: Option<i64>,
+            continues: bool,
+            keep: [bool; 4],
+        }
+        let rows = [
+            Row {
+                name: "incomplete, open",
+                timeframe: Some(Timeframe::Min1),
+                ticks_from: None,
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(60, 100.0, 1.0, Buy, None),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: false,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "incomplete, already ended",
+                timeframe: Some(Timeframe::Min1),
+                ticks_from: None,
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(20, 99.0, 1.0, Buy, None),
+                    fill(60, 99.0, 1.0, Buy, None),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: Some(20),
+                continues: false,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "late threshold crossing",
+                timeframe: Some(Timeframe::Min1),
+                ticks_from: None,
+                fills: vec![
+                    fill(-1, 100.0, 1.0, Buy, None),
+                    fill(0, 100.0, 1.0, Buy, None),
+                    fill(10, 100.0, 4.0, Buy, Some(7)),
+                    fill(60, 100.0, 6.0, Buy, Some(7)),
+                    fill(120, 100.0, 1.0, Buy, Some(7)),
+                ],
+                first_report: 3,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: true,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "whole body",
+                timeframe: Some(Timeframe::Min1),
+                ticks_from: None,
+                fills: vec![
+                    fill(-1, 100.0, 1.0, Buy, None),
+                    fill(0, 100.0, 1.0, Buy, None),
+                    fill(10, 100.5, 10.0, Buy, Some(7)),
+                    fill(50, 101.0, 1.0, Buy, None),
+                    fill(60, 101.0, 1.0, Buy, None),
+                ],
+                first_report: 2,
+                marker: marker(1, 10, 100.5, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 100.375, 100.625),
+                ended: None,
+                continues: false,
+                keep: [false, true, false, true],
+            },
+            Row {
+                name: "whole wick",
+                timeframe: Some(Timeframe::Min1),
+                ticks_from: None,
+                fills: vec![
+                    fill(-1, 100.0, 1.0, Buy, None),
+                    fill(0, 100.0, 1.0, Buy, None),
+                    fill(10, 103.0, 10.0, Sell, Some(7)),
+                    fill(50, 101.0, 1.0, Buy, None),
+                    fill(60, 101.0, 1.0, Buy, None),
+                ],
+                first_report: 2,
+                marker: marker(1, 10, 103.0, Direction::Down, "10 aggressive"),
+                zone: zone(1, 10, None, 102.875, 103.125),
+                ended: None,
+                continues: false,
+                keep: [false, false, true, true],
+            },
+            Row {
+                name: "trade-based interval",
+                timeframe: Some(ticks),
+                ticks_from: None,
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(60, 100.0, 1.0, Buy, Some(7)),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: true,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "no subscription",
+                timeframe: None,
+                ticks_from: None,
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(60, 100.0, 1.0, Buy, Some(7)),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: true,
+                keep: [false, true, true, true],
+            },
+            Row {
+                name: "changed to a trade-based interval",
+                timeframe: Some(Timeframe::Min1),
+                ticks_from: Some(1),
+                fills: vec![
+                    fill(10, 100.0, 10.0, Buy, Some(7)),
+                    fill(20, 100.0, 1.0, Buy, Some(7)),
+                ],
+                first_report: 0,
+                marker: marker(1, 10, 100.0, Direction::Up, "10 aggressive"),
+                zone: zone(1, 10, None, 99.875, 100.125),
+                ended: None,
+                continues: true,
+                keep: [false, true, true, true],
+            },
+        ];
+        for row in rows {
+            for (i, (body, wick)) in [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .enumerate()
+            {
+                let detectors = OrderFlowDetectors::new();
+                detectors
+                    .track(
+                        &Instrument::new("ES")
+                            .with_tick_size(0.25)
+                            .with_volume_decimals(0),
+                    )
+                    .unwrap();
+                let mut settings = detectors.settings();
+                settings.big_trades.enabled = true;
+                settings.big_trades.rule.threshold = Threshold::Fixed(10.0);
+                settings.big_trades.rule.body_zones = body;
+                settings.big_trades.rule.wick_zones = wick;
+                detectors.set_settings(settings);
+                let inbox = Arc::new(Inbox::default());
+                let (_listener, events) = Listener::new::<SignalEvent>(&inbox, 1);
+                if let Some(timeframe) = row.timeframe {
+                    detectors.subscribe("ES", timeframe, events);
+                }
+                let push = |trade: Tick| {
+                    detectors.push("ES", trade.ts, &MarketEvent::Trade(trade));
+                    inbox
+                        .drain()
+                        .answers
+                        .into_iter()
+                        .map(|(_, event)| *event.downcast::<SignalEvent>().unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let has_bars = row
+                    .timeframe
+                    .is_some_and(|timeframe| !timeframe.is_trade_based());
+                let mut latest_marker = row.marker.clone();
+                let mut latest_zone = row.zone.clone();
+                for (at, fill) in row.fills.iter().enumerate() {
+                    if row.ticks_from == Some(at) {
+                        let (_other, events) = Listener::new(&Arc::new(Inbox::default()), 1);
+                        detectors.subscribe("ES", ticks, events);
+                    }
+                    let mut expected = Vec::new();
+                    if at == row.first_report {
+                        expected.push(latest_marker.clone());
+                        if has_bars || row.keep[i] {
+                            expected.push(latest_zone.clone());
+                        }
+                    } else if row
+                        .ended
+                        .is_some_and(|second| fill.ts.timestamp() == second)
+                    {
+                        latest_zone = zone(1, 10, row.ended, 99.875, 100.125);
+                        expected.push(latest_zone.clone());
+                    }
+                    if at == row.fills.len() - 1 {
+                        if has_bars && !row.keep[i] {
+                            expected.push(SignalEvent::Remove(SignalId("big-trade-zone-1".into())));
+                        }
+                        if row.continues {
+                            latest_marker = marker(1, 10, 100.0, Direction::Up, "11 aggressive");
+                            expected.push(latest_marker.clone());
+                            if row.keep[i] {
+                                expected.push(latest_zone.clone());
+                            }
+                        }
+                    }
+                    if row.timeframe.is_none() {
+                        expected.clear();
+                    }
+                    assert_eq!(
+                        push(fill.clone()),
+                        expected,
+                        "{}: body={body}, wick={wick}, fill={at}",
+                        row.name
+                    );
+                }
+                if row.continues {
+                    latest_marker = marker(1, 10, 100.0, Direction::Up, "12 aggressive");
+                    let mut expected = vec![latest_marker.clone()];
+                    if row.keep[i] {
+                        expected.push(latest_zone.clone());
+                    }
+                    if row.timeframe.is_none() {
+                        expected.clear();
+                    }
+                    assert_eq!(
+                        push(fill(121, 100.0, 1.0, Buy, Some(7))),
+                        expected,
+                        "{}: body={body}, wick={wick}, later fill",
+                        row.name
+                    );
+                }
+                let inbox = Arc::new(Inbox::default());
+                let (_listener, events) = Listener::new::<SignalEvent>(&inbox, 1);
+                detectors.subscribe("ES", row.timeframe.unwrap_or(ticks), events);
+                let retained: Vec<_> = inbox
+                    .drain()
+                    .answers
+                    .into_iter()
+                    .map(|(_, event)| *event.downcast::<SignalEvent>().unwrap())
+                    .collect();
+                let mut expected = vec![latest_marker];
+                if row.keep[i] {
+                    expected.push(latest_zone);
+                }
+                assert_eq!(
+                    retained, expected,
+                    "{}: body={body}, wick={wick}, retained signals",
+                    row.name
+                );
+                if !has_bars && row.keep[i] {
+                    let mut settings = detectors.settings();
+                    settings.big_trades.rule.body_zones = false;
+                    settings.big_trades.rule.wick_zones = false;
+                    detectors.set_settings(settings);
+                    let trade = fill(122, 100.0, 1.0, Buy, Some(7));
+                    detectors.push("ES", trade.ts, &MarketEvent::Trade(trade));
+                    let updates: Vec<_> = inbox
+                        .drain()
+                        .answers
+                        .into_iter()
+                        .map(|(_, event)| *event.downcast::<SignalEvent>().unwrap())
+                        .collect();
+                    assert_eq!(
+                        updates,
+                        vec![
+                            marker(1, 10, 100.0, Direction::Up, "13 aggressive"),
+                            row.zone.clone(),
+                        ],
+                        "{}: later settings keep classified zones",
+                        row.name
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn big_trades_reach_the_threshold_by_kind() {
