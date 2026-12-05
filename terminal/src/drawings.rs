@@ -278,6 +278,10 @@ impl Terminal {
         let drawings = &manager.drawings;
         toolbar.state.lock_all = !drawings.is_empty() && drawings.iter().all(|d| d.locked);
         toolbar.state.hide_drawings = !drawings.is_empty() && drawings.iter().all(|d| !d.visible);
+        // The switch reflects the chart's own group switches, not only the toggle,
+        // so a layout that restores a hidden chart state keeps the switch honest.
+        toolbar.state.hide_indicators =
+            chart.indicators_hidden() || chart.editable_indicators_hidden();
         let bg = ui.style().visuals.panel_fill;
         let mut action = DrawingToolbarAction::None;
         egui::Panel::left("drawing_toolbar")
