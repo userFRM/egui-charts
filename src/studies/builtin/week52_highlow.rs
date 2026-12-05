@@ -1,6 +1,6 @@
-use crate::model::Bar;
+use crate::model::{Bar, LineStyle};
 use crate::studies::palette;
-use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
+use crate::studies::{Indicator, IndicatorValue, IndicatorValues, PlotStyle, PlotType};
 use chrono::Duration;
 use egui::Color32;
 use std::collections::VecDeque;
@@ -34,6 +34,8 @@ impl Source {
 const HIGH_SOURCES: [Source; 2] = [Source::Close, Source::High];
 /// Low source choices in saved order.
 const LOW_SOURCES: [Source; 2] = [Source::Close, Source::Low];
+/// Colour of both 52-week levels, `#5D606B`.
+const LEVEL_GREY: Color32 = Color32::from_rgb(93, 96, 107);
 
 /// Close position in the high-low range over the inclusive last 364 days.
 ///
@@ -142,14 +144,20 @@ impl Indicator for Week52HighLow {
     }
 }
 
-/// Highest chosen high price and lowest chosen low price, closes by default, over the inclusive
-/// last 364 days, drawn on the price pane. Older saves retain the bars' highs and lows.
-/// Bars before 52 weeks of history have no value, regardless of the bar interval.
+/// The current 52-week high and low as two horizontal levels across the chart: the highest
+/// chosen high price and the lowest chosen low price, closes by default, over the inclusive
+/// last 364 days up to the latest bar with usable prices. Every bar holds those two levels, and
+/// a new extreme moves them on every bar. Older saves retain the bars' highs and lows and their
+/// own plot styles. Before 52 weeks of history, regardless of the bar interval, no bar has a value.
 #[derive(Clone, Debug)]
 pub struct Week52HighLowLevels {
     high_source: Source,
     low_source: Source,
     values: IndicatorValues,
+    /// Each bar's own window extremes, from which the current pair is read.
+    rolling: IndicatorValues,
+    /// The pair every bar of `values` holds, if any.
+    current: Option<[f64; 2]>,
     state: State,
     colors: Vec<Color32>,
     visible: bool,
@@ -162,8 +170,10 @@ impl Week52HighLowLevels {
             high_source: Source::Close,
             low_source: Source::Close,
             values: IndicatorValues::new(),
+            rolling: IndicatorValues::new(),
+            current: None,
             state: State::default(),
-            colors: vec![palette::BLUE, palette::PINK],
+            colors: vec![LEVEL_GREY; 2],
             visible: true,
         }
     }
@@ -186,7 +196,7 @@ impl Indicator for Week52HighLowLevels {
     }
 
     fn desc(&self) -> &str {
-        "52-Week High/Low - Chosen price extremes within the last 364 days"
+        "52-Week High/Low - Current chosen price extremes of the last 364 days"
     }
 
     fn calculate(&mut self, data: &[Bar]) {
@@ -194,14 +204,30 @@ impl Indicator for Week52HighLowLevels {
     }
     fn update(&mut self, data: &[Bar], from: usize) {
         let sources = [self.high_source, self.low_source];
+        let usable = |bar: &Bar| sources.iter().all(|source| source.price(bar).is_finite());
         self.state.run(
             data,
             from,
-            &mut self.values,
+            &mut self.rolling,
             sources,
-            |bar| sources.iter().all(|source| source.price(bar).is_finite()),
+            usable,
             |_, high, low| IndicatorValue::Multiple(vec![high, low]),
         );
+        // The window of the latest bar with usable prices sets both levels on every bar.
+        let current = data
+            .iter()
+            .rposition(usable)
+            .and_then(|at| Some([self.rolling.value(0, at)?, self.rolling.value(1, at)?]));
+        let bits = |pair: Option<[f64; 2]>| pair.map(|pair| pair.map(f64::to_bits));
+        if bits(current) != bits(self.current) {
+            self.current = current;
+            self.values.clear();
+        }
+        self.values.truncate(data.len());
+        while self.values.len() < data.len() {
+            self.values
+                .push_lines(self.current.as_ref().map_or(&[][..], |pair| &pair[..]));
+        }
     }
     fn is_incremental(&self) -> bool {
         true
@@ -218,6 +244,16 @@ impl Indicator for Week52HighLowLevels {
     fn set_colors(&mut self, colors: Vec<Color32>) {
         for (kept, color) in self.colors.iter_mut().zip(colors) {
             *kept = color;
+        }
+    }
+
+    fn plot_style(&self, line: usize) -> PlotStyle {
+        PlotStyle {
+            color: self.colors.get(line).copied().unwrap_or(LEVEL_GREY),
+            width: 2.0,
+            pattern: LineStyle::Dotted,
+            plot_type: PlotType::Line,
+            visible: true,
         }
     }
 
@@ -326,12 +362,20 @@ mod tests {
     use crate::studies::{InputValue, StudyTemplate};
     use chrono::{DateTime, Utc};
 
-    /// Close defaults and independent high/low inputs retain the inclusive calendar window.
+    /// Every bar holds the current window extremes of the chosen sources, drawn as dotted grey
+    /// levels; a new extreme moves the whole level and trailing whitespace keeps it.
     #[test]
-    fn sources_choose_closes_or_extremes() {
-        let new = StudyTemplate::from_study(&Week52HighLowLevels::default())
-            .create()
-            .unwrap();
+    fn levels_span_the_chart_at_the_current_extremes() {
+        let template = StudyTemplate::from_study(&Week52HighLowLevels::default());
+        let level = PlotStyle {
+            color: Color32::from_rgb(93, 96, 107),
+            width: 2.0,
+            pattern: LineStyle::Dotted,
+            plot_type: PlotType::Line,
+            visible: true,
+        };
+        assert_eq!(template.settings.plots, vec![level; 2]);
+        let new = template.create().unwrap();
         for id in ["high_source", "low_source"] {
             assert_eq!(
                 new.inputs().iter().find(|i| i.id == id).map(|i| &i.value),
@@ -339,19 +383,27 @@ mod tests {
             );
         }
         let start: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
-        let bars = [
-            (0, 10.0, 20.0, 5.0, 12.0),
-            (364, 11.0, 15.0, 8.0, 14.0),
-            (365, 13.0, 16.0, 9.0, 13.0),
-        ]
-        .map(|(day, open, high, low, close)| {
+        let bar = |(day, open, high, low, close)| {
             Bar::new(start + Duration::days(day), open, high, low, close, 1.0)
-        });
-        for (high, low, expected) in [
-            (0, 0, [[14.0, 12.0], [14.0, 13.0]]),
-            (1, 1, [[20.0, 5.0], [16.0, 8.0]]),
-            (1, 0, [[20.0, 12.0], [16.0, 13.0]]),
+        };
+        let assert_pair = |study: &Week52HighLowLevels, len: usize, pair: [f64; 2]| {
+            assert_eq!(study.values().len(), len);
+            for at in 0..len {
+                for (line, value) in pair.into_iter().enumerate() {
+                    assert_eq!(study.values().value(line, at), Some(value), "bar {at}");
+                }
+            }
+        };
+        for (high, low, calculated, appended) in [
+            (0, 0, [14.0, 13.0], [14.0, 13.0]),
+            (1, 1, [16.0, 8.0], [30.0, 8.0]),
+            (1, 0, [16.0, 13.0], [30.0, 13.0]),
         ] {
+            let mut bars = vec![
+                bar((0, 10.0, 20.0, 5.0, 12.0)),
+                bar((364, 11.0, 15.0, 8.0, 14.0)),
+                bar((365, 13.0, 16.0, 9.0, 13.0)),
+            ];
             let mut study = Week52HighLowLevels::default();
             study
                 .set_input("high_source", InputValue::Choice(high))
@@ -360,12 +412,13 @@ mod tests {
                 .set_input("low_source", InputValue::Choice(low))
                 .unwrap();
             study.calculate(&bars);
-            assert_eq!(study.values().value(0, 0), None);
-            for (at, pair) in expected.into_iter().enumerate() {
-                for (line, value) in pair.into_iter().enumerate() {
-                    assert_eq!(study.values().value(line, at + 1), Some(value));
-                }
-            }
+            assert_pair(&study, 3, calculated);
+            bars.push(bar((366, 13.0, 30.0, 9.0, 13.0)));
+            study.update(&bars, 3);
+            assert_pair(&study, 4, appended);
+            bars.push(Bar::whitespace(start + Duration::days(367)));
+            study.update(&bars, 4);
+            assert_pair(&study, 5, appended);
         }
     }
 }
