@@ -136,17 +136,24 @@ impl DrawingProps {
         }
     }
 
-    /// Exact saved or picked RGB at the current opacity when it encodes the paint colour.
+    /// Exact saved or picked RGB at the current opacity when it encodes the paint colour, or a
+    /// pitchfork's shared colour from its tool settings, which its Inputs tab edits directly.
     pub(super) fn color_rgba(&self) -> [u8; 4] {
         self.tool_settings
             .as_ref()
             .map(|template| &template.settings)
-            .filter(|settings| self.paints(settings.color))
+            .filter(|settings| {
+                settings.tool_type.has_shared_level_color() || self.paints(settings.color)
+            })
             .map_or_else(
                 || self.color.to_srgba_unmultiplied(),
                 |settings| {
-                    let [r, g, b, _] = settings.color;
-                    [r, g, b, self.color.a()]
+                    if settings.tool_type.has_shared_level_color() {
+                        settings.color
+                    } else {
+                        let [r, g, b, _] = settings.color;
+                        [r, g, b, self.color.a()]
+                    }
                 },
             )
     }
@@ -171,7 +178,8 @@ impl DrawingProps {
     /// edited, and only edited values change the drawings: text only those that show text, tool
     /// inputs and a fork's Style choice only drawings of the same tool, coordinates only `id`.
     /// A loaded `template` first gives every selected drawing of its tool that accepts user
-    /// edits all of its values.
+    /// edits all of its values. A fork's colour edit, from its Inputs tab or the Color row,
+    /// recolours every level of each selected fork.
     /// Errors leave all live drawings unchanged.
     pub fn apply_to_chart(&self, id: DrawingId, chart: &mut Chart) -> Result<(), &'static str> {
         let edits = self.edited_drawings(id, chart)?;
@@ -276,7 +284,32 @@ impl DrawingProps {
                 Color32::from_rgba_unmultiplied(r, g, b, a)
             })
         });
-        let [r, g, b, a] = self.color_rgba();
+        // The Inputs tab of a fork edits its colour in the tool settings; the Style tab shows
+        // no colour for forks, so a difference there is that pick.
+        let fork_color = self
+            .tool_settings
+            .as_ref()
+            .map(|template| template.settings.color)
+            .filter(|&color| target.tool_type.has_shared_level_color() && color != target.color);
+        let [r, g, b, a] = if target.tool_type.has_shared_level_color() {
+            // Keep `self.color` separate from `fork_color` so a fork's Inputs pick does not
+            // recolour non-fork drawings in the selection, while a direct edit of `props.color`
+            // still reaches every selected drawing.
+            if self.paints(target.color) {
+                let [r, g, b, _] = target.color;
+                [r, g, b, self.color.a()]
+            } else {
+                self.color.to_srgba_unmultiplied()
+            }
+        } else {
+            self.color_rgba()
+        };
+        let pitchfork_base = fork_color.map(|[r, g, b, a]| {
+            let mut base = target.clone();
+            base.recolor_fork(Some([r, g, b]), (a != target.color[3]).then_some(a));
+            base
+        });
+        let pitchfork_target = pitchfork_base.as_ref().unwrap_or(&target);
         // Only a recorded Color-row pick propagates text colour through the whole selection.
         let text_pick = self
             .tool_settings
@@ -352,6 +385,13 @@ impl DrawingProps {
                 )
             {
                 drawing.text_color.as_mut().unwrap_or(&mut drawing.color)[3] = picked[3];
+            }
+            // A colour edit reaches every line and band of a fork: the Inputs pick of an opened
+            // fork, or the Color row opened on another selected drawing.
+            if drawing.tool_type.has_shared_level_color() {
+                let [r, g, b, a] = fork_color.unwrap_or([r, g, b, a]);
+                let hue = (hue_edited || fork_color.is_some()).then_some([r, g, b]);
+                drawing.recolor_fork(hue, (a != target.color[3]).then_some(a));
             }
             if self.line_width != target.stroke_width {
                 drawing.stroke_width = self.line_width;
@@ -482,8 +522,16 @@ impl DrawingProps {
                         })+
                     };
                 }
+                if settings.pitchfork != pitchfork_target.pitchfork {
+                    drawing.pitchfork = settings.pitchfork.as_ref().map(|edited| {
+                        merged(
+                            &super::tabs::pitchfork_shown(&drawing),
+                            &super::tabs::pitchfork_shown(pitchfork_target),
+                            edited,
+                        )
+                    });
+                }
                 edited_config!(
-                    pitchfork => super::tabs::pitchfork_shown,
                     gann => |d: &Drawing| d.gann_config().clone(),
                     ghost_feed => |d: &Drawing| d.ghost_feed.unwrap_or_default(),
                     bars_pattern => |d: &Drawing| d.bars_pattern.unwrap_or_default(),
@@ -1263,7 +1311,7 @@ mod tests {
     #[test]
     fn selection_edits_change_only_the_edited_values() {
         use crate::drawings::{
-            DrawingToolType::{PriceLabel, Sticker},
+            DrawingToolType::{Pitchfork, PriceLabel, Sticker},
             FontWeight,
         };
         let mut alpha = Drawing::new(1, DrawingToolType::TextLabel);
@@ -1284,10 +1332,12 @@ mod tests {
         // save holds it.
         let mut label = Drawing::new(5, DrawingToolType::PriceLabel);
         label.border_color = Some(label.color);
-        let drawings = vec![alpha, beta, line, sticker, label];
+        let mut fork = Drawing::new(6, Pitchfork);
+        fork.pitchfork.as_mut().unwrap().levels[3].color[3] = 128;
+        let drawings = vec![alpha, beta, line, sticker, label, fork];
         let mut chart = Chart::new(crate::model::BarData::new());
         chart.drawings_mut().drawings = drawings.clone();
-        chart.drawings_mut().select_drawings([1, 2, 3, 4, 5]);
+        chart.drawings_mut().select_drawings([1, 2, 3, 4, 5, 6]);
         let opened = DrawingProps::from_drawing(&drawings[0], &chart);
         // Each case: the edit made in the dialog, then what it changes on each drawing.
         type Case = (&'static str, fn(&mut DrawingProps), fn(&mut Drawing));
@@ -1300,7 +1350,14 @@ mod tests {
                     let [r, g, b, _] = props.color_rgba();
                     props.color = Color32::from_rgba_unmultiplied(r, g, b, 84);
                 },
-                |d| d.color[3] = 84,
+                |d| {
+                    d.color[3] = 84;
+                    if let Some(config) = &mut d.pitchfork {
+                        for level in &mut config.levels {
+                            level.color[3] = 84;
+                        }
+                    }
+                },
             ),
             (
                 "colour",
@@ -1310,13 +1367,18 @@ mod tests {
                     if d.tool_type == PriceLabel {
                         d.border_color = Some([0, 0, 255, 255]);
                     }
+                    if let Some(config) = &mut d.pitchfork {
+                        for level in &mut config.levels {
+                            level.color[..3].copy_from_slice(&[0, 0, 255]);
+                        }
+                    }
                 },
             ),
             (
                 "text",
                 |props| props.label = "Gamma".into(),
                 |d| {
-                    if !matches!(d.tool_type, Sticker | PriceLabel) {
+                    if !matches!(d.tool_type, Sticker | PriceLabel | Pitchfork) {
                         d.text = Some("Gamma".into());
                     }
                 },
@@ -1325,7 +1387,7 @@ mod tests {
                 "text cleared",
                 |props| props.label.clear(),
                 |d| {
-                    if !matches!(d.tool_type, Sticker | PriceLabel) {
+                    if !matches!(d.tool_type, Sticker | PriceLabel | Pitchfork) {
                         d.text = None;
                     }
                 },

@@ -106,7 +106,7 @@ impl InputsTab {
             | Tool::SchiffPitchfork
             | Tool::ModifiedSchiffPitchfork
             | Tool::InsidePitchfork
-            | Tool::Pitchfan => pitchfork(ui, drawing, grid_pickers(pickers, 0)),
+            | Tool::Pitchfan => pitchfork(ui, drawing, pickers),
             Tool::ProjectionTool => projection(ui, drawing, grid_pickers(pickers, 0)),
             Tool::GannBox | Tool::GannSquare | Tool::GannFixed | Tool::GannFan => {
                 gann(ui, drawing, pickers, coordinates)
@@ -1278,19 +1278,33 @@ fn level_grid<T>(
     new_level: T,
     row: impl Fn(&mut T) -> LevelRow<'_>,
 ) {
+    level_grid_rows(ui, item, levels, pickers, new_level, true, row);
+}
+
+fn level_grid_rows<T>(
+    ui: &mut Ui,
+    item: &str,
+    levels: &mut Vec<T>,
+    pickers: &mut Vec<ColorPickerState>,
+    new_level: T,
+    show_all_color: bool,
+    row: impl Fn(&mut T) -> LevelRow<'_>,
+) {
     ui.push_id(item, |ui| {
         pickers.resize_with(levels.len() + 1, ColorPickerState::default);
-        ui.horizontal(|ui| {
-            ui.label(l10n::text(ui.ctx(), "One colour for all levels"));
-            let mut color = levels
-                .first_mut()
-                .map_or([128, 128, 128, 255], |l| *row(l).color);
-            if level_color(ui, &mut color, &mut pickers[0]) {
-                for level in levels.iter_mut() {
-                    *row(level).color = color;
+        if show_all_color {
+            ui.horizontal(|ui| {
+                ui.label(l10n::text(ui.ctx(), "One colour for all levels"));
+                let mut color = levels
+                    .first_mut()
+                    .map_or([128, 128, 128, 255], |l| *row(l).color);
+                if level_color(ui, &mut color, &mut pickers[0]) {
+                    for level in levels.iter_mut() {
+                        *row(level).color = color;
+                    }
                 }
-            }
-        });
+            });
+        }
         let mut remove = None;
         for (i, level) in levels.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
@@ -1635,19 +1649,47 @@ pub(crate) fn pitchfork_shown(drawing: &Drawing) -> PitchforkConfig {
     })
 }
 
-fn pitchfork(ui: &mut Ui, drawing: &mut Drawing, pickers: &mut Vec<ColorPickerState>) {
-    let mut config = pitchfork_shown(drawing);
-    let original = config.clone();
+fn pitchfork(ui: &mut Ui, drawing: &mut Drawing, pickers: &mut Vec<Vec<ColorPickerState>>) {
     ui.strong(l10n::text(ui.ctx(), "Pitchfork levels"));
     ui.label(l10n::text(
         ui.ctx(),
         "Multiples of the median-to-tine distance",
     ));
-    level_grid(
+    if drawing.tool_type.has_shared_level_color() {
+        // One pick recolours every level, leg and band; each level keeps its own well below.
+        ui.horizontal(|ui| {
+            let label = ui.label(l10n::text(ui.ctx(), "Color"));
+            let picker = grid_pickers(pickers, 1);
+            picker.resize_with(1, ColorPickerState::default);
+            picker[0].sel_color = drawing.color32();
+            let picked = ui
+                .push_id(label.id, |ui| {
+                    ui.label_inputs_by(label.id, |ui| {
+                        ColorPicker::new(&mut picker[0], ui.scope_id().with("fork_color"))
+                            .show_unmultiplied(ui, drawing.color)
+                            .inner
+                    })
+                })
+                .inner;
+            if let Some([r, g, b, a]) = picked {
+                // A palette swatch keeps the fork's opacity; the custom editor sets it.
+                let a = keep_opacity(
+                    egui::Color32::from_rgba_unmultiplied(r, g, b, a),
+                    drawing.color32(),
+                    picker[0].custom_mode,
+                )
+                .a();
+                drawing.recolor_fork(Some([r, g, b]), (a != drawing.color[3]).then_some(a));
+            }
+        });
+    }
+    let mut config = pitchfork_shown(drawing);
+    let original = config.clone();
+    level_grid_rows(
         ui,
         "Level",
         &mut config.levels,
-        pickers,
+        grid_pickers(pickers, 0),
         PitchforkLevel {
             value: 2.0,
             visible: true,
@@ -1655,6 +1697,7 @@ fn pitchfork(ui: &mut Ui, drawing: &mut Drawing, pickers: &mut Vec<ColorPickerSt
             line_style: LineStyle::Solid,
             width: Some(drawing.stroke_width),
         },
+        !drawing.tool_type.has_shared_level_color(),
         |level| LevelRow {
             visible: &mut level.visible,
             value: &mut level.value,
@@ -2615,6 +2658,180 @@ mod tests {
                 h.run();
             }
             assert!(smooth(&h), "confirm {confirm}");
+        }
+    }
+
+    /// A fork's shared Color row recolours every line, leg and band with live preview, template
+    /// persistence, Cancel and one undo step, reaches other selected forks and leaves non-forks
+    /// alone; the pitchfan keeps per-level colours only.
+    #[test]
+    fn fork_colour_recolours_every_line_with_preview_cancel_and_commit() {
+        use crate::drawings::DrawingTemplate;
+        use egui::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let build = |chart: Chart, dialog: DrawingPropertiesDialog| {
+            Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_accessibility_check(false)
+                .allow_missing_glyphs()
+                .build_ui_state(
+                    |ui, (chart, dialog): &mut (Chart, DrawingPropertiesDialog)| {
+                        dialog.show_and_apply(ui.ctx(), chart);
+                    },
+                    (chart, dialog),
+                )
+        };
+        let click_first =
+            |h: &mut Harness<'_, (Chart, DrawingPropertiesDialog)>, role: Role, label: &str| {
+                h.get_all_by_role_and_label(role, label)
+                    .next()
+                    .unwrap_or_else(|| panic!("missing {role:?} {label:?}"))
+                    .scroll_to_me();
+                h.run();
+                h.get_all_by_role_and_label(role, label)
+                    .next()
+                    .unwrap_or_else(|| panic!("missing {role:?} {label:?}"))
+                    .click();
+                h.run();
+            };
+
+        for tool in [
+            Tool::Pitchfork,
+            Tool::SchiffPitchfork,
+            Tool::ModifiedSchiffPitchfork,
+            Tool::InsidePitchfork,
+            Tool::Pitchfan,
+        ] {
+            let mut chart = crate::widget::test_frames::chart(&[80.0], &[200.0]);
+            let mut drawing = Drawing::new(7, tool);
+            drawing.color = [1, 2, 3, 255];
+            drawing.completed = true;
+            drawing.chart_points = vec![
+                ChartPoint::new(10.0, 100.0),
+                ChartPoint::new(20.0, 150.0),
+                ChartPoint::new(40.0, 120.0),
+            ];
+            chart.drawings_mut().drawings.push(drawing);
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            dialog.active_tab = PropertiesTab::Inputs;
+            let mut h = build(chart, dialog);
+            h.run();
+            assert_eq!(
+                h.query_all_by_role_and_label(Role::ColorWell, "#010203")
+                    .next()
+                    .is_some(),
+                tool != Tool::Pitchfan,
+                "{tool:?}"
+            );
+            assert_eq!(
+                h.query_by_label("One colour for all levels").is_none(),
+                tool != Tool::Pitchfan,
+                "{tool:?}: avoid duplicating the shared colour row"
+            );
+        }
+
+        let mut configured = PitchforkConfig::default();
+        configured.levels[3].color[3] = 128;
+        let picked = [128, 25, 34, 255];
+        for original in [Some(configured.clone()), None] {
+            let expected_pitchfork = original.clone().map(|mut config| {
+                for level in &mut config.levels {
+                    level.color[..3].copy_from_slice(&picked[..3]);
+                }
+                config
+            });
+            for confirm in [false, true] {
+                let mut chart = crate::widget::test_frames::chart(&[80.0], &[200.0]);
+                let mut drawing = Drawing::new(7, Tool::Pitchfork);
+                drawing.color = [1, 2, 3, 255];
+                drawing.pitchfork = original.clone();
+                drawing.completed = true;
+                drawing.chart_points = vec![
+                    ChartPoint::new(10.0, 100.0),
+                    ChartPoint::new(20.0, 150.0),
+                    ChartPoint::new(40.0, 120.0),
+                ];
+                let mut peer_fork = Drawing::new(8, Tool::InsidePitchfork);
+                peer_fork.pitchfork = Some(PitchforkConfig::legacy());
+                peer_fork.completed = true;
+                peer_fork.chart_points = vec![
+                    ChartPoint::new(5.0, 90.0),
+                    ChartPoint::new(15.0, 140.0),
+                    ChartPoint::new(25.0, 110.0),
+                ];
+                let peer_fork_original = (peer_fork.color, peer_fork.pitchfork.clone());
+                let mut peer_line = Drawing::new(9, Tool::TrendLine);
+                peer_line.color = [41, 98, 255, 255];
+                peer_line.completed = true;
+                peer_line.chart_points =
+                    vec![ChartPoint::new(5.0, 95.0), ChartPoint::new(25.0, 130.0)];
+                chart.drawings_mut().drawings = vec![drawing, peer_fork, peer_line];
+                chart.drawings_mut().select_drawings([7, 8, 9]);
+                let mut dialog = DrawingPropertiesDialog::new();
+                dialog.open_for_chart(&chart, DrawingId(7));
+                dialog.active_tab = PropertiesTab::Inputs;
+                let mut h = build(chart, dialog);
+                h.run();
+                assert_eq!(h.state().0.drawings().drawings[0].color, [1, 2, 3, 255]);
+                assert_eq!(h.state().0.drawings().drawings[0].pitchfork, original);
+
+                click_first(&mut h, Role::ColorWell, "#010203");
+                click_first(&mut h, Role::ColorWell, "#801922");
+                // A second frame must keep the picked colour instead of reverting from props.color.
+                h.run();
+
+                let check_applied = |h: &Harness<'_, (Chart, DrawingPropertiesDialog)>| {
+                    let drawings = &h.state().0.drawings().drawings;
+                    assert_eq!(drawings[0].color, picked);
+                    assert_eq!(drawings[0].pitchfork, expected_pitchfork);
+                    assert_eq!(drawings[1].color, picked);
+                    let peer_levels: Vec<_> = drawings[1]
+                        .pitchfork
+                        .as_ref()
+                        .unwrap()
+                        .levels
+                        .iter()
+                        .map(|level| level.color)
+                        .collect();
+                    assert_eq!(peer_levels, vec![picked; 4]);
+                    assert_eq!(drawings[2].color, [41, 98, 255, 255]);
+                };
+                check_applied(&h);
+                assert!(!h.state().0.can_undo());
+
+                let template = DrawingTemplate::from_drawing(&h.state().0.drawings().drawings[0]);
+                let template: DrawingTemplate =
+                    serde_json::from_str(&serde_json::to_string(&template).unwrap()).unwrap();
+                let mut fresh = Drawing::new(10, Tool::Pitchfork);
+                template.apply_to(&mut fresh).unwrap();
+                assert_eq!(fresh.color, picked);
+                assert_eq!(fresh.pitchfork, expected_pitchfork);
+
+                if confirm {
+                    click_first(&mut h, Role::Button, "Template");
+                    click_first(&mut h, Role::Button, "Save as default for this tool");
+                    let fresh_default = h.state().0.drawings().new_drawing(11, Tool::Pitchfork);
+                    assert_eq!(fresh_default.color, picked);
+                    assert_eq!(fresh_default.pitchfork, expected_pitchfork);
+
+                    click_first(&mut h, Role::Button, "Ok");
+                    check_applied(&h);
+                    assert!(h.state_mut().0.undo());
+                    assert!(!h.state().0.can_undo());
+                } else {
+                    h.state_mut().1.close();
+                    h.run();
+                }
+                let drawings = &h.state().0.drawings().drawings;
+                assert_eq!(drawings[0].color, [1, 2, 3, 255]);
+                assert_eq!(drawings[0].pitchfork, original);
+                assert_eq!(
+                    (drawings[1].color, drawings[1].pitchfork.clone()),
+                    peer_fork_original
+                );
+                assert_eq!(drawings[2].color, [41, 98, 255, 255]);
+            }
         }
     }
 

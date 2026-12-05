@@ -287,12 +287,14 @@ impl FloatingSelectionToolbar {
         let controls = style_controls(chart.drawings(), drawing);
         self.set_object_visible(drawing.visible);
         // Without a colour slot, the fill is the first slot.
-        let colour = drawing.supports_color() && controls.color;
+        let colour = (drawing.supports_color() || drawing.tool_type.has_shared_level_color())
+            && controls.color;
         let fill_slot = usize::from(colour);
         self.set_colors(if colour {
             vec![ColorSlot {
-                // A flag mark and a pin paint their marker in it. Text always paints its text in
-                // the slot's colour; a note or callout does until its text has its own colour.
+                // A flag mark and a pin paint their marker in it, and a pitchfork paints every
+                // line and band in it. Text always paints its text in the slot's colour; a note or
+                // callout does until its text has its own colour.
                 label: match drawing.tool_type {
                     DrawingToolType::FlagNote | DrawingToolType::AnchoredNote => "Color",
                     DrawingToolType::TextLabel | DrawingToolType::AnchoredText => "Text color",
@@ -301,6 +303,7 @@ impl FloatingSelectionToolbar {
                     {
                         "Text color"
                     }
+                    _ if drawing.tool_type.has_shared_level_color() => "Color",
                     _ => "Line color",
                 },
                 color: drawing
@@ -382,16 +385,29 @@ impl FloatingSelectionToolbar {
                         c.fill && d.tool_type.supports_fill() && d.fill_color != Some(rgba)
                     } else {
                         c.color
-                            && d.supports_color()
-                            && d.text_color_override().map_or(d.color != rgba, |text| {
-                                text != rgba || d.color[..3] != rgba[..3]
-                            })
+                            && if d.tool_type.has_shared_level_color() {
+                                d.color != rgba
+                                    || d.pitchfork
+                                        .iter()
+                                        .flat_map(|config| &config.levels)
+                                        .any(|level| level.color[..3] != rgba[..3])
+                            } else {
+                                d.supports_color()
+                                    && d.text_color_override().map_or(d.color != rgba, |text| {
+                                        text != rgba || d.color[..3] != rgba[..3]
+                                    })
+                            }
                     }
                 });
                 let edit = |d: &mut Drawing| {
                     let rgba = rgba(d);
                     if fill {
                         d.fill_color = Some(rgba)
+                    } else if d.tool_type.has_shared_level_color() {
+                        d.recolor_fork(
+                            Some([rgba[0], rgba[1], rgba[2]]),
+                            (rgba[3] != d.color[3]).then_some(rgba[3]),
+                        )
                     } else {
                         d.recolor(rgba)
                     }
@@ -1055,7 +1071,8 @@ mod tests {
     /// The colour of a text annotation is its text's where it paints the text; a note's own
     /// white text, a pin's text and a table's cells do not take it. A label on a line does not
     /// make the line's colour a text colour, although the colour paints both. A sticker, a ghost
-    /// feed and a pitchfork keep their own colours, and a post card's first slot is its fill.
+    /// feed and a pitchfan keep their own colours, the four pitchforks offer a Color slot for
+    /// every line and band, and a post card's first slot is its fill.
     /// An emoji drawn from the colour emoji font keeps its colours. Width and style are offered
     /// apart, each where the tool draws it.
     #[test]
@@ -1139,7 +1156,26 @@ mod tests {
                 Some("Line color"),
                 (false, false, false),
             ),
-            (Tool::Pitchfork, None, None, (true, false, false)),
+            (Tool::Pitchfork, None, Some("Color"), (true, false, false)),
+            (
+                Tool::SchiffPitchfork,
+                None,
+                Some("Color"),
+                (true, false, false),
+            ),
+            (
+                Tool::ModifiedSchiffPitchfork,
+                None,
+                Some("Color"),
+                (true, false, false),
+            ),
+            (
+                Tool::InsidePitchfork,
+                None,
+                Some("Color"),
+                (true, false, false),
+            ),
+            (Tool::Pitchfan, None, None, (true, false, false)),
             (Tool::Tweet, None, Some("Fill color"), (false, true, false)),
             (Tool::Sticker, None, None, (false, false, false)),
             (Tool::GhostFeed, None, None, (false, false, false)),
@@ -1200,7 +1236,8 @@ mod tests {
 
     /// The first colour slot edits what it names. A price label's border follows its colour;
     /// a post card's first slot fills the card, leaving its unused colour alone. Text with a
-    /// colour of its own takes the pick there.
+    /// colour of its own takes the pick there, and a pitchfork's Color slot recolours every level
+    /// while keeping each level's opacity.
     #[test]
     fn first_colour_slot_edits_what_it_names() {
         use crate::drawings::{Drawing, DrawingToolType};
@@ -1210,6 +1247,7 @@ mod tests {
             (DrawingToolType::PriceLabel, false, false),
             (DrawingToolType::Tweet, true, false),
             (DrawingToolType::TextLabel, true, false),
+            (DrawingToolType::Pitchfork, true, false),
             (DrawingToolType::PriceLabel, true, true),
         ] {
             let swatch = MAIN_COLORS[3];
@@ -1223,6 +1261,9 @@ mod tests {
             }
             if tool == DrawingToolType::TextLabel {
                 label.text_color = Some([242, 54, 69, 255]);
+            }
+            if tool == DrawingToolType::Pitchfork {
+                label.pitchfork.as_mut().unwrap().levels[3].color[3] = 128;
             }
             label.user_edit_enabled = user_edit;
             let original = label.color;
@@ -1277,6 +1318,20 @@ mod tests {
                     (label.color, label.text_box_colors(&ctx).text),
                     ([green[0], green[1], green[2], original[3]], swatch)
                 );
+            } else if tool == DrawingToolType::Pitchfork {
+                assert_eq!(label.color, green);
+                let levels: Vec<_> = label
+                    .pitchfork
+                    .as_ref()
+                    .unwrap()
+                    .levels
+                    .iter()
+                    .map(|l| l.color)
+                    .collect();
+                let expected: Vec<_> = (0..10)
+                    .map(|i| [green[0], green[1], green[2], if i == 3 { 128 } else { 255 }])
+                    .collect();
+                assert_eq!(levels, expected);
             } else {
                 assert_eq!((label.color, label.border_color), (green, Some(green)));
             }

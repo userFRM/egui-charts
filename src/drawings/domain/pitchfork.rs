@@ -103,3 +103,28 @@ impl PitchforkConfig {
         }
     }
 }
+
+#[cfg(feature = "ui")]
+impl super::Drawing {
+    /// Give a fork one colour, as its shared colour control does. `hue` sets the red, green and
+    /// blue and `opacity` the alpha of the drawing colour and of every level, shown or hidden,
+    /// and with the levels the construction legs and the bands between them; a part left `None`
+    /// keeps each colour's own. A fork saved without levels is painted in the drawing colour
+    /// alone, so only that changes and it still saves without levels. Level values, visibility,
+    /// widths and patterns and the band opacity stay.
+    pub(crate) fn recolor_fork(&mut self, hue: Option<[u8; 3]>, opacity: Option<u8>) {
+        let levels = self
+            .pitchfork
+            .iter_mut()
+            .flat_map(|config| &mut config.levels)
+            .map(|level| &mut level.color);
+        for color in std::iter::once(&mut self.color).chain(levels) {
+            if let Some(hue) = hue {
+                color[..3].copy_from_slice(&hue);
+            }
+            if let Some(opacity) = opacity {
+                color[3] = opacity;
+            }
+        }
+    }
+}
