@@ -6518,8 +6518,7 @@ mod tests {
                 }
                 poll(&mut evaluator, one[at].time);
             }
-            let result = fired.lock().unwrap().clone();
-            result
+            fired.lock().unwrap().clone()
         };
 
         // 1. Literal origin/main Alert JSON strings keep repeating in AlertEvaluator.
