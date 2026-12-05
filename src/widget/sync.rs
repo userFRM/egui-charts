@@ -456,10 +456,11 @@ impl Chart {
         if width <= 0.0 || from >= last + 1.0 {
             return false;
         }
-        let (left, right) = (from.min(last - 0.5), last + 0.5);
+        let left = scale.position(from).min(last - 0.5);
+        let right = last + 0.5;
         // The bars share the width less a pixel margin; one as wide as the plot leaves them 1 px.
-        let far = right + bars + (right - left) * pixels / (width - pixels).max(1.0);
-        scale.fit_logical_range(left, far, f64::INFINITY);
+        let spacing = (width - pixels).max(1.0) / (right - left + bars).max(1.0);
+        scale.set_bar_spacing(spacing as f32);
         // A clamped spacing keeps the newest bar and the margin at the right edge.
         match margin {
             VisibleRangeMargin::Configured => scale.scroll_to_realtime(),
@@ -924,6 +925,10 @@ mod tests {
         let none: Options = |_| {};
         let bars: Options = |options| options.right_offset = 5.0;
         let pixels: Options = |options| options.right_offset_pixels = Some(160.0);
+        let wide_pixels: Options = |options| {
+            options.min_bar_spacing = 0.01;
+            options.right_offset_pixels = Some(1000.0);
+        };
         let capped: Options = |options| {
             options.right_offset = 5.0;
             options.max_bar_spacing = 20.0;
@@ -932,10 +937,17 @@ mod tests {
             options.right_offset = 5.0;
             options.fix_right_edge = true;
         };
-        let rows: [Row; 14] = [
+        let rows: [Row; 15] = [
             // A margin of 5 bars, of 160 pixels or of a fifth of the plot, and none.
             (bars, [79.5, 99.0], Configured, Some((32.0, 5.0))),
             (pixels, [79.5, 99.0], Configured, Some((32.0, 5.0))),
+            // A pixel margin wider than the plot leaves 1 px for the bars before spacing bounds.
+            (
+                wide_pixels,
+                [79.5, 99.0],
+                Configured,
+                Some((0.05, 20_000.0)),
+            ),
             (none, [79.5, 99.0], PlotShare(0.2), Some((32.0, 5.0))),
             (none, [79.5, 99.0], PlotShare(0.0), Some((40.0, 0.0))),
             // `to` is not read, after the newest bar or before `from`.
@@ -973,6 +985,68 @@ mod tests {
                 (f64::from(offset) - expected_offset).abs() < 1e-3,
                 "row {row}: {offset}"
             );
+        }
+    }
+
+    /// Numeric horizontal scales measure both the fitted span and the right margin in spacing
+    /// units, so `from` lands on the leftmost plot pixel and the requested bar or pixel margin
+    /// follows the newest key's slot even when edge steps differ from the unit gap.
+    #[test]
+    fn margined_ranges_fit_numeric_horizontal_scales() {
+        use super::VisibleRangeMargin::{Configured, PlotShare};
+        use crate::config::TimeScaleOptions;
+        use crate::scales::{PriceHorizontalScale, key_time, time_key};
+        use std::sync::Arc;
+        type Options = fn(&mut TimeScaleOptions);
+        enum MarginCheck {
+            Bars(f64),
+            Pixels(f64),
+        }
+        let keys = [100.0, 110.0, 140.0];
+        let none: Options = |_| {};
+        let bars: Options = |options| options.right_offset = 5.0;
+        let pixels: Options = |options| options.right_offset_pixels = Some(160.0);
+        let rows: [(Options, VisibleRangeMargin, MarginCheck); 4] = [
+            (bars, Configured, MarginCheck::Bars(5.0)),
+            (pixels, Configured, MarginCheck::Pixels(160.0)),
+            (none, PlotShare(0.2), MarginCheck::Pixels(160.0)),
+            (none, PlotShare(0.0), MarginCheck::Bars(0.0)),
+        ];
+        for (row, (set_options, margin, expected_margin)) in rows.into_iter().enumerate() {
+            let bars = keys
+                .iter()
+                .map(|&key| Bar::from_value(key_time(key).unwrap(), 10.0))
+                .collect();
+            let mut chart = Chart::new(BarData::from_bars(bars));
+            chart.set_horizontal_scale(Some(Arc::new(PriceHorizontalScale::new(1))));
+            chart.state.time_scale_mut().set_width(801.0);
+            let mut options = chart.chart_options().clone();
+            set_options(&mut options.time_scale);
+            chart.set_chart_options(options);
+            let range = VisibleTimeRange::new(key_time(100.0).unwrap(), key_time(140.0).unwrap());
+            assert!(
+                chart.set_visible_time_range_with(range, margin),
+                "row {row}"
+            );
+            let from = time_key(chart.visible_time_range().unwrap().from);
+            assert!(
+                (from - 100.0).abs() < 1e-2,
+                "row {row}: expected from 100.0, got {from}"
+            );
+            let (spacing, offset) = chart.get_time_scale_state();
+            match expected_margin {
+                MarginCheck::Bars(expected) => assert!(
+                    (f64::from(offset) - expected).abs() < 1e-3,
+                    "row {row}: expected offset {expected} bars, got {offset}"
+                ),
+                MarginCheck::Pixels(expected) => {
+                    let actual = f64::from(offset) * f64::from(spacing);
+                    assert!(
+                        (actual - expected).abs() < 1e-2,
+                        "row {row}: expected margin {expected} px, got {actual}"
+                    );
+                }
+            }
         }
     }
 }
