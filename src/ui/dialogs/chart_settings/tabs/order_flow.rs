@@ -314,21 +314,170 @@ impl SettingsDialog {
                 });
                 self.draw_setting_row_with_controls(ui, "Minimum size", theme, |ui, dialog| {
                     let filter = &mut dialog.settings.order_flow.volume_bubbles.min_size_filter;
-                    let mut size = filter.unwrap_or(0.0);
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut size)
+                    let mut automatic = filter.is_none();
+                    if checkbox(
+                        ui,
+                        &mut automatic,
+                        RichText::new(l10n::text(ui.ctx(), "Automatic"))
+                            .size(theme.text.title)
+                            .color(theme.ui.text),
+                    )
+                    .changed()
+                    {
+                        *filter = if automatic { None } else { Some(0.0) };
+                    }
+                    if let Some(size) = filter {
+                        ui.add(
+                            egui::DragValue::new(size)
                                 .speed(0.1)
                                 .custom_formatter(|value, _| value.to_string())
                                 .clamp_existing_to_range(false)
                                 .range(0.0..=f64::MAX),
-                        )
-                        .changed()
-                    {
-                        *filter = (size > 0.0).then_some(size);
+                        );
                     }
                 });
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::theme::Theme;
+    use crate::ui::dialogs::chart_settings::SettingsDialog;
+    use crate::ui::top_toolbar::components::settings_menu::{SettingsAction, SettingsTab};
+    use crate::widget::settings::ChartSettingsState;
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    /// What happens to the Minimum size row before Ok.
+    enum Edit {
+        Keep,
+        ToggleAutomatic,
+        Type(&'static str),
+        Set(f64),
+    }
+
+    /// Automatic and an explicit minimum, zero included, stay separate through the row, Ok,
+    /// saving and reopening, and saves without the field stay automatic.
+    #[test]
+    fn bubble_minimum_choices_apply_and_reopen() {
+        // The saved field: `None` leaves it out, `Some(None)` saves null.
+        let cases = [
+            (Some(Some(5.0)), Edit::Type("0"), Some(0.0)),
+            (Some(None), Edit::ToggleAutomatic, Some(0.0)),
+            (Some(Some(0.0)), Edit::ToggleAutomatic, None),
+            (Some(Some(12.5)), Edit::ToggleAutomatic, None),
+            (None, Edit::Keep, None),
+            (Some(None), Edit::Keep, None),
+            (Some(Some(0.0)), Edit::Keep, Some(0.0)),
+            (Some(Some(12.5)), Edit::Keep, Some(12.5)),
+            (Some(Some(0.0)), Edit::Set(0.00000001), Some(0.00000001)),
+            (
+                Some(Some(f64::MIN_POSITIVE)),
+                Edit::Keep,
+                Some(f64::MIN_POSITIVE),
+            ),
+            (Some(Some(f64::MAX)), Edit::Keep, Some(f64::MAX)),
+        ];
+        for theme in [Theme::light(), Theme::dark()] {
+            for (case, (saved, edit, expected)) in cases.iter().enumerate() {
+                let mut json = serde_json::to_value(ChartSettingsState::default()).unwrap();
+                json["order_flow"]["show_volume_bubbles"] = true.into();
+                let bubbles = json["order_flow"]["volume_bubbles"]
+                    .as_object_mut()
+                    .unwrap();
+                match saved {
+                    None => bubbles.remove("min_size_filter"),
+                    Some(value) => bubbles.insert("min_size_filter".into(), (*value).into()),
+                };
+                let mut dialog = SettingsDialog::new();
+                dialog.open(serde_json::from_value(json).unwrap());
+                dialog.active_tab = SettingsTab::OrderFlow;
+                dialog.order_flow_layers = [false, false, false, true];
+                let setup = theme.clone();
+                let shown = theme.clone();
+                let mut harness = Harness::builder()
+                    .with_context_setup(move |ctx| {
+                        egui_extras::install_image_loaders(ctx);
+                        crate::theme::apply_to_egui(ctx, &setup);
+                    })
+                    .with_size(egui::Vec2::new(1440.0, 900.0))
+                    .build_ui_state(
+                        move |ui, (dialog, actions): &mut (SettingsDialog, Vec<SettingsAction>)| {
+                            let action = dialog.show(ui.ctx(), &shown);
+                            if !matches!(action, SettingsAction::None) {
+                                actions.push(action);
+                            }
+                        },
+                        (dialog, Vec::new()),
+                    );
+                harness.run();
+                let mut want = harness.state().0.settings().order_flow.clone();
+                want.volume_bubbles.min_size_filter = *expected;
+                match edit {
+                    Edit::Keep => {}
+                    Edit::ToggleAutomatic => harness
+                        .get_by_role_and_label(Role::CheckBox, "Automatic")
+                        .click(),
+                    Edit::Type(text) => {
+                        harness
+                            .get_by_role_and_label(Role::SpinButton, "Minimum size")
+                            .click();
+                        harness.run();
+                        harness.event(egui::Event::Text((*text).into()));
+                        harness.key_press(egui::Key::Enter);
+                    }
+                    Edit::Set(value) => harness
+                        .get_by_role_and_label(Role::SpinButton, "Minimum size")
+                        .set_value_accesskit(*value),
+                }
+                harness.run();
+                harness.get_by_label("Ok").click();
+                harness.run();
+                let Some(SettingsAction::Apply(applied)) = harness.state().1.last() else {
+                    panic!("case {case}: Ok applies the settings");
+                };
+                assert_eq!(
+                    applied.order_flow, want,
+                    "case {case}: only the minimum changes"
+                );
+                let json = serde_json::to_value(&**applied).unwrap();
+                assert_eq!(
+                    json["order_flow"]["volume_bubbles"]["min_size_filter"],
+                    serde_json::Value::from(*expected),
+                    "case {case}"
+                );
+                let reloaded: ChartSettingsState = serde_json::from_value(json).unwrap();
+                let (dialog, actions) = harness.state_mut();
+                dialog.open(reloaded);
+                dialog.active_tab = SettingsTab::OrderFlow;
+                actions.clear();
+                harness.run();
+                let automatic = harness
+                    .get_by_role_and_label(Role::CheckBox, "Automatic")
+                    .accesskit_node()
+                    .toggled();
+                let minimum = harness
+                    .query_by_role_and_label(Role::SpinButton, "Minimum size")
+                    .and_then(|node| node.accesskit_node().numeric_value());
+                assert_eq!(
+                    automatic,
+                    Some(Toggled::from(expected.is_none())),
+                    "case {case}"
+                );
+                assert_eq!(minimum, *expected, "case {case}");
+                harness.get_by_label("Ok").click();
+                harness.run();
+                let Some(SettingsAction::Apply(again)) = harness.state().1.last() else {
+                    panic!("case {case}: Ok applies the reopened settings");
+                };
+                assert_eq!(
+                    again.order_flow, want,
+                    "case {case}: reopening keeps the choice"
+                );
+            }
         }
     }
 }
