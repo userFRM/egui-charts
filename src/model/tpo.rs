@@ -8,7 +8,8 @@
 //! - **POC** (Point of Control) -- price with the most TPOs.
 //! - **Value Area** -- price range containing the configured share of TPO activity.
 //! - **Initial Balance** -- range established during the configured opening period.
-//! - **Single Prints** -- levels touched during only one TPO period.
+//! - **Single Prints** -- interior rows touched during only one TPO period;
+//!   older saves may include extremes.
 //!
 //! Use [`to_tpo_profiles`] to transform OHLCV bars into per-session
 //! [`TPOProfile`]s.
@@ -91,7 +92,8 @@ pub struct TPOProfile {
     pub closing_price: f64,
     /// Volume of the profile's bars: the sum of the volumes that are positive and finite.
     pub total_volume: f64,
-    /// Single prints: the prices of the rows with exactly one TPO, in ascending order
+    /// Single prints: interior rows with exactly one TPO, in ascending order.
+    /// Older saved settings can retain the extreme rows too.
     pub single_prints: Vec<f64>,
     /// Poor highs (multiple TPOs at high)
     pub has_poor_high: bool,
@@ -181,8 +183,14 @@ pub struct TPOConfig {
     /// Extend the lowest and the highest row of each run of single prints of completed
     /// profiles, each as for `extend_poc`. Needs `show_single_prints`.
     pub extend_single_prints: bool,
-    /// Show single prints
+    /// Show interior single prints, including extremes only for older saved settings.
     pub show_single_prints: bool,
+    /// Include extreme rows among count-one single prints. False for new profiles.
+    /// Older saved charts and studies retain true to preserve their appearance.
+    pub include_extreme_single_prints: bool,
+    /// Combine disjoint custom-session parts on one layer for profile edits and grouping.
+    /// True for new profiles; older saves retain false until a new merge or split.
+    pub join_disjoint_custom_sessions: bool,
     /// Show the session statistics table below the profile, with the rows of `statistics_rows`.
     pub show_statistics: bool,
     /// Rows of the statistics table; see [`TPOStatisticsRows`].
@@ -280,6 +288,8 @@ impl Default for TPOConfig {
             extend_value_area_low: false,
             extend_single_prints: false,
             show_single_prints: false,
+            include_extreme_single_prints: false,
+            join_disjoint_custom_sessions: true,
             show_statistics: false,
             statistics_rows: TPOStatisticsRows::default(),
             show_opening_range: true,
@@ -795,6 +805,29 @@ impl TPOConfig {
         interval.is_none_or(|interval| interval.duration_ms() <= self.period_length().duration_ms())
     }
 
+    /// Resolve disjoint custom hours to one effective overlap layer on the supplied source.
+    /// Keeps the saved overlap policy on the original configuration.
+    pub(crate) fn resolve_custom_overlap(
+        &mut self,
+        bars: &[Bar],
+        interval: Option<crate::model::Timeframe>,
+    ) {
+        if !self.join_disjoint_custom_sessions
+            || !matches!(&self.session,
+            ProfileSession::Custom(custom) if custom.overlap == crate::model::SessionOverlap::InBoth
+                && custom.sessions.len() > 1)
+        {
+            return;
+        }
+        let parts = self.custom_parts(bars, 0..bars.len(), interval);
+        if shared_profile_bars(parts.iter().map(|part| &part.bars)) {
+            // Later cache units must keep the ownership established on the full source.
+            self.join_disjoint_custom_sessions = false;
+        } else if let ProfileSession::Custom(custom) = &mut self.session {
+            custom.overlap = crate::model::SessionOverlap::OwnProfile;
+        }
+    }
+
     /// The parts of `bars[range]` that custom hours profile, with their periods on the period
     /// grid ([`CustomProfileSessions`](crate::model::CustomProfileSessions)); none for other
     /// hours.
@@ -1177,6 +1210,23 @@ pub(crate) fn session_starts(
         .collect()
 }
 
+/// Whether any two nonempty profile bar ranges share a source bar.
+pub(crate) fn shared_profile_bars<'a>(ranges: impl IntoIterator<Item = &'a Range<usize>>) -> bool {
+    let mut ranges: Vec<_> = ranges
+        .into_iter()
+        .filter(|range| !range.is_empty())
+        .collect();
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut end = 0;
+    for range in ranges {
+        if range.start < end {
+            return true;
+        }
+        end = end.max(range.end);
+    }
+    false
+}
+
 /// One profile's source bars before composites, with its period origin and overlap layer.
 #[derive(Clone, Debug)]
 pub(crate) struct ProfilePart {
@@ -1198,6 +1248,16 @@ pub(crate) fn profile_parts(
     config: &TPOConfig,
     interval: Option<crate::model::Timeframe>,
 ) -> Vec<ProfilePart> {
+    let resolved = (config.join_disjoint_custom_sessions
+        && matches!(&config.session,
+        ProfileSession::Custom(custom) if custom.overlap == crate::model::SessionOverlap::InBoth
+            && custom.sessions.len() > 1))
+    .then(|| {
+        let mut resolved = config.clone();
+        resolved.resolve_custom_overlap(bars, interval);
+        resolved
+    });
+    let config = resolved.as_ref().unwrap_or(config);
     let whole = |bars| ProfilePart {
         bars,
         opens: true,
@@ -1314,6 +1374,8 @@ pub(crate) fn profile_parts(
 ///
 /// let mut config = TPOConfig::default();
 /// config.tick_size = 0.25;
+/// config.include_extreme_single_prints = false;
+/// config.join_disjoint_custom_sessions = true;
 /// let bars: Vec<Bar> = Vec::new();
 /// let profiles = to_tpo_profiles(&bars, &config, &BarClock::new(Timeframe::Min30));
 /// assert!(profiles.is_empty());
@@ -1643,11 +1705,14 @@ fn calculate_profile_stats(profile: &mut TPOProfile, config: &TPOConfig) {
     profile.value_area_low = key_to_price(va_low_key, profile.tick_size);
     profile.value_area_high = key_to_price(va_high_key, profile.tick_size);
 
-    // Find single prints (price levels with only 1 TPO)
+    // Only occupied interior row keys qualify, unless a saved profile keeps its extremes.
     profile.single_prints = profile
         .price_tpo_count
         .iter()
-        .filter(|(_, count)| **count == 1)
+        .filter(|(key, count)| {
+            **count == 1
+                && (config.include_extreme_single_prints || (min_key < **key && **key < max_key))
+        })
         .map(|(&key, _)| key_to_price(key, profile.tick_size))
         .collect();
     profile.single_prints.sort_by(f64::total_cmp);
@@ -1893,7 +1958,7 @@ mod tests {
                 ),
                 (101.0, 101.0, 102.0)
             );
-            assert_eq!(profile.single_prints, [100.0, 103.0, 104.0]);
+            assert_eq!(profile.single_prints, [103.0]);
             #[cfg(feature = "widget")]
             assert_eq!(
                 profile.extensions(&config),
@@ -1901,11 +1966,94 @@ mod tests {
                     (TPOLevel::PointOfControl, 101.0),
                     (TPOLevel::ValueAreaHigh, 102.0),
                     (TPOLevel::ValueAreaLow, 101.0),
-                    (TPOLevel::SinglePrints, 100.0),
                     (TPOLevel::SinglePrints, 103.0),
-                    (TPOLevel::SinglePrints, 104.0),
                 ]
             );
+        }
+    }
+
+    /// Occupied row keys, rather than raw high/low prices, define the interior.
+    #[test]
+    fn single_prints_exclude_extreme_rows() {
+        let start = DateTime::UNIX_EPOCH;
+        for ((ranges, row, tick, expected, extensions), old_prices) in [
+            (
+                vec![(98.0, 102.0), (99.0, 101.0)],
+                1.0,
+                None,
+                vec![],
+                vec![],
+            ),
+            (
+                vec![(98.0, 105.0), (101.0, 107.0), (104.0, 108.0)],
+                1.0,
+                None,
+                vec![99.0, 100.0],
+                vec![99.0, 100.0],
+            ),
+            (
+                vec![(98.0, 102.0)],
+                1.0,
+                None,
+                vec![99.0, 100.0, 101.0],
+                vec![99.0, 101.0],
+            ),
+            (vec![(100.0, 100.0)], 1.0, None, vec![], vec![]),
+            (vec![(100.0, 101.0)], 1.0, None, vec![], vec![]),
+            (
+                vec![(100.0, 106.0), (100.0, 102.0)],
+                2.5,
+                Some(0.25),
+                vec![102.5],
+                vec![102.5],
+            ),
+            (
+                vec![(-0.03125, 0.03125)],
+                0.015625,
+                None,
+                vec![-0.015625, 0.0, 0.015625],
+                vec![-0.015625, 0.015625],
+            ),
+        ]
+        .into_iter()
+        .zip([
+            vec![98.0, 102.0],
+            vec![98.0, 99.0, 100.0, 108.0],
+            vec![98.0, 99.0, 100.0, 101.0, 102.0],
+            vec![100.0],
+            vec![100.0, 101.0],
+            vec![102.5, 105.0],
+            vec![-0.03125, -0.015625, 0.0, 0.015625, 0.03125],
+        ]) {
+            let bars: Vec<_> = ranges
+                .iter()
+                .enumerate()
+                .map(|(i, &(low, high))| bar_at(start, i as i64 * 30, low, high, low, high))
+                .collect();
+            let config = TPOConfig {
+                tick_size: row,
+                instrument_tick: tick,
+                show_single_prints: true,
+                extend_single_prints: true,
+                ..Default::default()
+            };
+            let profile = to_tpo_profiles(&bars, &config, &Timeframe::Min30.into()).remove(0);
+            assert_eq!(profile.single_prints, expected, "{ranges:?}");
+            let mut legacy = config.clone();
+            legacy.include_extreme_single_prints = true;
+            let old = to_tpo_profiles(&bars, &legacy, &Timeframe::Min30.into()).remove(0);
+            assert_eq!(old.single_prints, old_prices);
+            #[cfg(feature = "widget")]
+            assert_eq!(
+                profile
+                    .extensions(&config)
+                    .into_iter()
+                    .filter_map(|(level, price)| (level == TPOLevel::SinglePrints).then_some(price))
+                    .collect::<Vec<_>>(),
+                extensions
+            );
+            #[cfg(not(feature = "widget"))]
+            let _ = extensions;
         }
     }
 
@@ -2047,7 +2195,7 @@ mod tests {
             (first.poc_price, first.value_area_low, first.value_area_high),
             (101.0, 101.0, 103.0)
         );
-        assert_eq!(first.single_prints, [99.0, 104.0]);
+        assert!(first.single_prints.is_empty());
         assert_eq!(
             (first.initial_balance_low, first.initial_balance_high),
             (100.0, 103.0)
@@ -2118,7 +2266,7 @@ mod tests {
             ),
             (101.0, 101.0, 103.0)
         );
-        assert_eq!(monthly[0].single_prints, [99.0, 104.0, 105.0]);
+        assert_eq!(monthly[0].single_prints, [104.0]);
     }
 
     #[test]
@@ -2462,6 +2610,110 @@ mod tests {
             let expected: Vec<_> = expected.iter().map(|&(m, l)| (m, l.to_owned())).collect();
             assert_eq!(profiles, expected, "{case}");
         }
+        // Four bars, two independent two-period windows. Each period spans three rows.
+        use crate::model::{CustomProfileSession, CustomProfileSessions, SessionOverlap};
+        let start = Utc.with_ymd_and_hms(2024, 3, 5, 0, 0, 0).unwrap();
+        let bars: Vec<_> = [480, 510, 600, 630]
+            .into_iter()
+            .map(|m| bar_at(start, m, 100.0, 102.0, 100.0, 102.0))
+            .collect();
+        for (windows, shared) in [
+            (vec![(8, 0, 9, 0), (10, 0, 11, 0)], false),
+            (vec![(8, 0, 10, 0), (10, 0, 11, 0)], false),
+            (vec![(10, 0, 11, 0), (8, 0, 9, 0)], false),
+            (vec![(8, 0, 9, 0), (8, 30, 11, 0)], true),
+            (vec![(8, 0, 9, 0), (10, 0, 11, 0), (10, 30, 11, 0)], true),
+        ] {
+            for overlap in [SessionOverlap::OwnProfile, SessionOverlap::InBoth] {
+                let mut custom = CustomProfileSessions::new(
+                    windows
+                        .iter()
+                        .map(|&(h, m, e, n)| CustomProfileSession::new(at(h, m), at(e, n))),
+                );
+                custom.overlap = overlap;
+                let config = TPOConfig {
+                    session: ProfileSession::Custom(custom),
+                    tick_size: 1.0,
+                    show_volume_profile: true,
+                    ..Default::default()
+                };
+                let plain = to_tpo_profiles(&bars, &config, &Timeframe::Min30.into());
+                if shared {
+                    if overlap == SessionOverlap::InBoth {
+                        let expected = if windows.len() == 2 {
+                            vec![2.0, 3.0]
+                        } else {
+                            vec![2.0, 2.0, 1.0]
+                        };
+                        assert_eq!(
+                            plain.iter().map(|p| p.total_volume).collect::<Vec<_>>(),
+                            expected
+                        );
+                    }
+                    continue;
+                }
+                assert_eq!(
+                    plain.iter().map(|p| p.total_volume).collect::<Vec<_>>(),
+                    [2.0, 2.0]
+                );
+                for profile in &plain {
+                    assert_eq!(
+                        [100.0, 101.0, 102.0].map(|p| profile.tpo_count_at(p)),
+                        [2, 2, 2]
+                    );
+                    let mut letters: Vec<_> = profile
+                        .letters
+                        .iter()
+                        .map(|l| (l.period_idx, l.price as i64, l.letter))
+                        .collect();
+                    letters.sort_unstable();
+                    assert_eq!(letters.iter().map(|l| l.2).collect::<String>(), "AAABBB");
+                }
+                let mut merged = config.clone();
+                merged.composites = vec![bars[0].time..=bars[2].time];
+                let profiles = to_tpo_profiles(&bars, &merged, &Timeframe::Min30.into());
+                assert_eq!(profiles.len(), 1, "{overlap:?} {windows:?}");
+                assert_eq!(profiles[0].total_volume, 4.0);
+                assert_eq!(
+                    [100.0, 101.0, 102.0].map(|p| profiles[0].tpo_count_at(p)),
+                    [4, 4, 4]
+                );
+                assert_eq!(
+                    (
+                        profiles[0].initial_balance_low,
+                        profiles[0].initial_balance_high
+                    ),
+                    (100.0, 102.0)
+                );
+                merged.splits = vec![bars[3].time];
+                let split = to_tpo_profiles(&bars, &merged, &Timeframe::Min30.into());
+                assert_eq!(
+                    split.iter().map(|p| p.total_volume).collect::<Vec<_>>(),
+                    [3.0, 1.0]
+                );
+                assert!(
+                    split[1]
+                        .letters
+                        .iter()
+                        .all(|l| l.letter == 'B' && l.ts == bars[3].time)
+                );
+                let mut weekly = config;
+                weekly.profile_period = TPOProfilePeriod::Week;
+                let grouped = to_tpo_profiles(&bars, &weekly, &Timeframe::Min30.into());
+                assert_eq!(grouped.len(), 1, "weekly {overlap:?}");
+                assert_eq!(grouped[0].total_volume, 4.0);
+                weekly.join_disjoint_custom_sessions = false;
+                let old = to_tpo_profiles(&bars, &weekly, &Timeframe::Min30.into());
+                assert_eq!(
+                    old.iter().map(|p| p.total_volume).collect::<Vec<_>>(),
+                    if overlap == SessionOverlap::InBoth {
+                        vec![2.0, 2.0]
+                    } else {
+                        vec![4.0]
+                    }
+                );
+            }
+        }
     }
 
     #[test]
@@ -2608,7 +2860,7 @@ mod tests {
                 "tied value area expansion",
                 vec![(100.0, 104.0), (102.0, 102.0), (102.0, 102.0)],
                 (102.0, 101.0, 103.0),
-                vec![100.0, 101.0, 103.0, 104.0],
+                vec![101.0, 103.0],
             ),
         ];
         let start = Utc.with_ymd_and_hms(2024, 1, 2, 14, 30, 0).unwrap();

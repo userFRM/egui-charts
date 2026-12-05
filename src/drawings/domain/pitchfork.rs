@@ -103,3 +103,142 @@ impl PitchforkConfig {
         }
     }
 }
+
+#[cfg(feature = "ui")]
+impl super::Drawing {
+    /// Give a fork one colour, as its shared colour control does. `hue` sets the red, green and
+    /// blue and `opacity` the alpha of the drawing colour and of every level, shown or hidden,
+    /// and with the levels the construction legs and the bands between them; a part left `None`
+    /// keeps each colour's own. Picking a hue turns [`Self::theme_shade`] off so every level and
+    /// band paints in the exact chosen RGB rather than shading only levels whose default colour
+    /// matched that hue. A fork saved without levels is painted in the drawing colour alone, so
+    /// only that changes and it still saves without levels. Level values, visibility, widths and
+    /// patterns and the band opacity stay.
+    pub(crate) fn recolor_fork(&mut self, hue: Option<[u8; 3]>, opacity: Option<u8>) {
+        if hue.is_some() {
+            self.theme_shade = false;
+        }
+        let levels = self
+            .pitchfork
+            .iter_mut()
+            .flat_map(|config| &mut config.levels)
+            .map(|level| &mut level.color);
+        for color in std::iter::once(&mut self.color).chain(levels) {
+            if let Some(hue) = hue {
+                color[..3].copy_from_slice(&hue);
+            }
+            if let Some(opacity) = opacity {
+                color[3] = opacity;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ui"))]
+mod tests {
+    use super::super::{ChartPoint, Drawing, DrawingToolType};
+    use crate::drawings::rendering::ChartView;
+    use crate::theme::Theme;
+    use egui::{Color32, Pos2, Rect, Shape};
+
+    /// A recoloured pitchfork paints every visible level line, construction leg and band in the
+    /// exact chosen RGB on both light and dark themes rather than shading only levels whose
+    /// default colour matched that hue.
+    #[test]
+    fn recolor_fork_paints_exact_chosen_rgb_on_light_and_dark_themes() {
+        fn collect(shape: &Shape, out: &mut Vec<Shape>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => out.push(shape.clone()),
+            }
+        }
+        let pane = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for (label, theme, hue, show_1_5) in [
+            ("light teal", Theme::light(), [8, 153, 129], false),
+            ("light red", Theme::light(), [242, 54, 69], false),
+            ("dark purple", Theme::dark(), [156, 39, 176], true),
+        ] {
+            let mut fork = Drawing::new(1, DrawingToolType::Pitchfork);
+            fork.chart_points = [(100.0, 300.0), (200.0, 220.0), (280.0, 340.0)]
+                .map(|(bar, price)| ChartPoint::new(bar, price))
+                .to_vec();
+            fork.update_screen_coords(|x| x, |p| p as f32);
+            if show_1_5 {
+                let level = fork
+                    .pitchfork
+                    .as_mut()
+                    .unwrap()
+                    .levels
+                    .iter_mut()
+                    .find(|level| level.value == 1.5)
+                    .unwrap();
+                level.visible = true;
+            }
+            let band_alpha = fork.pitchfork.as_ref().unwrap().background_opacity;
+            fork.recolor_fork(Some(hue), None);
+
+            let ctx = egui::Context::default();
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(pane),
+                    ..Default::default()
+                },
+                |ui| {
+                    fork.render_with_selection(
+                        ui.painter(),
+                        pane,
+                        &ChartView {
+                            price_formatter: None,
+                            thousands_sep: None,
+                            time_formatter: None,
+                            bar_seconds: 0,
+                            instrument: None,
+                            bars: &[],
+                            revision: 0,
+                            bar_to_x: &|x| x,
+                            bar_spacing: 1.0,
+                            price_to_y: &|p| p as f32,
+                            y_to_price: &f64::from,
+                            time_axis: true,
+                            executions: None,
+                            timeframe: None,
+                            finer: &[],
+                        },
+                        false,
+                    );
+                },
+            );
+            let mut shapes = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut shapes);
+            }
+            output.drop_without_applying_deltas();
+
+            let want_line = Color32::from_rgb(hue[0], hue[1], hue[2]);
+            let want_band = Color32::from_rgba_unmultiplied(hue[0], hue[1], hue[2], band_alpha);
+            let (mut lines, mut bands) = (0usize, 0usize);
+            for shape in &shapes {
+                match shape {
+                    Shape::LineSegment { stroke, .. } => {
+                        lines += 1;
+                        assert_eq!(
+                            stroke.color, want_line,
+                            "{label}: line stroke should match chosen RGB"
+                        );
+                    }
+                    Shape::Path(path) if path.fill != Color32::TRANSPARENT => {
+                        bands += 1;
+                        assert_eq!(
+                            path.fill, want_band,
+                            "{label}: band fill should match chosen RGB"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert!(lines > 0, "{label}: expected painted fork lines");
+            assert!(bands > 0, "{label}: expected painted fork bands");
+        }
+    }
+}

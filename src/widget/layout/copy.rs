@@ -467,6 +467,7 @@ fn apply_to_other_chart(
             tpo_extend_single_prints: source.tpo_extend_single_prints,
             tpo_initial_balance_extensions: source.tpo_initial_balance_extensions,
             tpo_single_prints: source.tpo_single_prints,
+            tpo_include_extreme_single_prints: source.tpo_include_extreme_single_prints,
             tpo_midpoint: source.tpo_midpoint,
             tpo_letters: source.tpo_letters,
             tpo_blocks: source.tpo_blocks,
@@ -517,6 +518,7 @@ fn apply_to_other_chart(
             tpo_value_area: own.tpo_value_area,
             tpo_split_sessions: own.tpo_split_sessions,
             tpo_session: own.tpo_session,
+            tpo_join_disjoint_custom_sessions: own.tpo_join_disjoint_custom_sessions,
             tpo_profile_period: own.tpo_profile_period,
             tpo_profile_periods: own.tpo_profile_periods,
             tpo_composites: own.tpo_composites,
@@ -1256,6 +1258,7 @@ mod tests {
         params.tpo_poor_low = true;
         params.tpo_split_sessions = true;
         params.tpo_session = ProfileSession::Regular;
+        params.tpo_join_disjoint_custom_sessions = false;
         params.tpo_split_periods = true;
         params.tpo_period_minutes = 15;
         params.tpo_profile_period = crate::model::TPOProfilePeriod::Week;
@@ -1324,6 +1327,7 @@ mod tests {
         params.tpo_extend_single_prints = true;
         params.tpo_initial_balance_extensions = true;
         params.tpo_single_prints = true;
+        params.tpo_include_extreme_single_prints = true;
         params.tpo_midpoint = true;
         params.tpo_letters = false;
         params.tpo_statistics = true;
@@ -1478,6 +1482,8 @@ mod tests {
             "the other TPO display switches follow the source, including the legacy poor flag"
         );
         assert_eq!(params.tpo_outside_value_area_opacity, 80);
+        assert!(params.tpo_include_extreme_single_prints);
+        assert!(!params.tpo_join_disjoint_custom_sessions);
         assert_eq!(
             (
                 &profile.session,
