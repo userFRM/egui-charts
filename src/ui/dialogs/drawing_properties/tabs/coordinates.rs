@@ -343,9 +343,11 @@ mod tests {
         );
 
         // Programmatic unmappable draft on a daily chart is also refused.
-        let mut fresh = CoordinatePoint::default();
-        fresh.price = "15".into();
-        fresh.bar_index = "1700000000".into();
+        let fresh = CoordinatePoint {
+            price: "15".into(),
+            bar_index: "1700000000".into(),
+            ..Default::default()
+        };
         assert_eq!(
             CoordinatesState {
                 points: vec![fresh],
