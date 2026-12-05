@@ -96,8 +96,8 @@ impl Script {
     }
 
     /// Whether the script places orders, so that it is a strategy rather than a study: whether it
-    /// calls `entry`, `exit_order`, `exit_relative` or `cancel` and defines no function of that
-    /// name. A study built from such a script ignores its orders.
+    /// calls `entry`, `exit_order`, `exit_relative`, `exit_trailing` or `cancel` and defines no
+    /// function of that name. A study built from such a script ignores its orders.
     pub fn places_orders(&self) -> bool {
         self.compiled.orders
     }
