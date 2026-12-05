@@ -356,6 +356,8 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         mfi_auto_range: false,
         tsi_unit_range: false,
         seasonality_month_boxes: false,
+        bbtrend_symbol_precision: study.name() == "BBTrend"
+            && study.value_format() == crate::scales::StudyFormat::Price,
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -545,6 +547,9 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             inverted_color: fill.inverted_color,
             ..FillStyle::new(fill.color)
         }));
+    if study.name() == "BBTrend" && study.value_format() == crate::scales::StudyFormat::Price {
+        settings.bbtrend_symbol_precision = true;
+    }
 }
 
 /// Fits `settings` to the plots and bands of `study` after its inputs changed them from `lines`
@@ -759,6 +764,9 @@ pub struct StudySettings {
     /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) seasonality_month_boxes: bool,
+    /// BBTrend automatic precision follows the symbol; absent in saves made before that default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) bbtrend_symbol_precision: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -812,6 +820,7 @@ impl Default for StudySettings {
             mfi_auto_range: false,
             tsi_unit_range: false,
             seasonality_month_boxes: false,
+            bbtrend_symbol_precision: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -6109,6 +6118,9 @@ mod tests {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
             let older = saved.create().unwrap();
             let mut expected = saved.settings.clone();
+            if saved.name == "BBTrend" {
+                expected.bbtrend_symbol_precision = true;
+            }
             match saved.name.as_str() {
                 "BBTrend" | "Bull Bear Power" => expected.levels.push(hidden(
                     ConfiguredStudy::new(factory.create(&saved.name).unwrap())
