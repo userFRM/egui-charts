@@ -492,11 +492,11 @@ impl PaperAccount {
     }
 
     /// Routes `symbol`, such as a continuous future, to `contract`: orders placed or modified on
-    /// `symbol` and its [`rules`](Broker::rules) go to `contract`, so positions, history and
-    /// expiry are the contract's. Change it at each roll: positions and orders on the earlier
-    /// contract stay there. `None` or an empty `contract` removes the route. Routes are not
-    /// chained. Prices and quotes are not routed: feed the contract's own, since a continuous
-    /// series may be adjusted.
+    /// `symbol` go to `contract`, so positions, history and expiry are the contract's, and
+    /// [`rules`](Broker::rules) answers `symbol` with `contract`'s rules and leverage. Change it
+    /// at each roll: positions and orders on the earlier contract stay there. `None` or an empty
+    /// `contract` removes the route. Routes are not chained. Prices and quotes are not routed:
+    /// feed the contract's own, since a continuous series may be adjusted.
     pub fn set_continuous(&self, symbol: &str, contract: Option<&str>) {
         let mut state = self.lock();
         match contract.filter(|contract| !contract.is_empty()) {
@@ -1929,13 +1929,14 @@ impl Broker for PaperAccount {
 
     fn rules(&self, symbol: &str, reply: Reply<TradingRules>) {
         let state = self.lock();
-        let symbol = state.route(symbol);
-        let mut rules = state.rules.get(symbol).cloned().unwrap_or_else(|| {
+        let contract = state.route(symbol);
+        let mut rules = state.rules.get(contract).cloned().unwrap_or_else(|| {
             let mut rules = TradingRules::new(symbol);
             rules.time_in_force = TIMES_IN_FORCE.to_vec();
             rules
         });
-        rules.leverage = Some(state.terms_of(symbol).1);
+        rules.symbol = symbol.to_owned();
+        rules.leverage = Some(state.terms_of(contract).1);
         drop(state);
         reply.send(Ok(rules));
     }
@@ -2314,8 +2315,9 @@ mod tests {
         assert_eq!(rules_of(&paper, "FUT").leverage, Some(20.0));
     }
 
-    /// Orders and rule requests on a continuous symbol go to the contract it names; a roll leaves
-    /// earlier positions on their contract.
+    /// Orders on a continuous symbol go to the contract it names, and its rules return the
+    /// contract's terms under the requested symbol; a roll leaves earlier positions on their
+    /// contract.
     #[test]
     fn orders_on_a_continuous_symbol_go_to_its_current_contract() {
         let paper = PaperAccount::new("USD", 100_000.0);
@@ -2324,10 +2326,30 @@ mod tests {
             rules.point_value = 50.0;
             assert!(paper.set_rules(rules));
         }
+        paper.set_symbol_type("FUTZ", Some(SymbolType::Futures));
+        paper.set_settings(PaperAccountSettings {
+            leverage_by_class: vec![(SymbolType::Futures, 20.0)],
+            ..PaperAccountSettings::default()
+        });
         paper.set_continuous("FUT1!", Some("FUTZ"));
         paper.set_price("FUTZ", 100.0);
         let rules = rules_of(&paper, "FUT1!");
-        assert_eq!((rules.symbol.as_str(), rules.point_value), ("FUTZ", 50.0));
+        assert_eq!(
+            (rules.symbol.as_str(), rules.point_value, rules.leverage),
+            ("FUT1!", 50.0, Some(20.0))
+        );
+        // A routed contract without explicit rules still keeps the requested symbol and class leverage.
+        paper.set_symbol_type("RAWZ", Some(SymbolType::Futures));
+        paper.set_continuous("RAW1!", Some("RAWZ"));
+        let raw_rules = rules_of(&paper, "RAW1!");
+        assert_eq!(
+            (
+                raw_rules.symbol.as_str(),
+                raw_rules.point_value,
+                raw_rules.leverage
+            ),
+            ("RAW1!", 1.0, Some(20.0))
+        );
         let market = OrderRequest::new("FUT1!", OrderSide::Buy, 1.0, OrderType::Market);
         place(&paper, market.clone()).unwrap();
         let mut limit = OrderRequest::new("FUT1!", OrderSide::Buy, 1.0, OrderType::Limit(90.0));
@@ -2359,6 +2381,15 @@ mod tests {
 
         paper.set_continuous("FUT1!", Some("FUTH"));
         paper.set_price("FUTH", 101.0);
+        let rolled_rules = rules_of(&paper, "FUT1!");
+        assert_eq!(
+            (
+                rolled_rules.symbol.as_str(),
+                rolled_rules.point_value,
+                rolled_rules.leverage
+            ),
+            ("FUT1!", 50.0, Some(1.0))
+        );
         place(&paper, market.clone()).unwrap();
         let state = paper.lock();
         let held = |symbol: &str| {
@@ -2371,6 +2402,75 @@ mod tests {
         assert_eq!(
             place(&paper, market),
             Err(FeedError::SymbolNotFound("FUT1!".into()))
+        );
+    }
+
+    /// `Trading` accepts a continuous symbol's rules from `PaperAccount` without an invalid-rules
+    /// error and places an instant order onto the routed contract.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn trading_accepts_continuous_symbol_rules_and_opens_routed_position() {
+        use crate::ui::trading::Trading;
+        use crate::ui_kit::notifications::{ToastKind, Toasts};
+
+        let paper = Arc::new(PaperAccount::new("USD", 100_000.0));
+        let mut rules = TradingRules::new("FUTZ");
+        rules.point_value = 50.0;
+        rules.quantity_step = 0.5;
+        rules.min_quantity = 0.5;
+        assert!(paper.set_rules(rules));
+        paper.set_symbol_type("FUTZ", Some(SymbolType::Futures));
+        paper.set_settings(PaperAccountSettings {
+            leverage_by_class: vec![(SymbolType::Futures, 20.0)],
+            ..PaperAccountSettings::default()
+        });
+        paper.set_continuous("FUT1!", Some("FUTZ"));
+        paper.set_price("FUTZ", 100.0);
+
+        let ctx = egui::Context::default();
+        let mut trading = Trading::default();
+        trading.set_service(paper.clone());
+        trading.display.instant_orders = true;
+        trading.quantity = 0.5;
+        let mut toasts = Toasts::new();
+        trading.poll(&ctx, &mut toasts);
+
+        trading.open_ticket(OrderRequest::new(
+            "FUT1!",
+            OrderSide::Buy,
+            0.5,
+            OrderType::Market,
+        ));
+        trading.poll(&ctx, &mut toasts);
+        let errors: Vec<_> = toasts
+            .toasts()
+            .iter()
+            .filter(|toast| toast.kind == ToastKind::Error)
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert!(errors.is_empty(), "unexpected error toasts: {errors:?}");
+
+        trading.trade("FUT1!".into(), OrderSide::Buy);
+        trading.poll(&ctx, &mut toasts);
+        let errors: Vec<_> = toasts
+            .toasts()
+            .iter()
+            .filter(|toast| toast.kind == ToastKind::Error)
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert!(errors.is_empty(), "unexpected error toasts: {errors:?}");
+
+        let state = paper.lock();
+        assert_eq!(state.positions.keys().collect::<Vec<_>>(), ["FUTZ"]);
+        let position = &state.positions["FUTZ"];
+        assert_eq!(
+            (
+                position.quantity,
+                position.average_price,
+                position.leverage,
+                position.margin
+            ),
+            (0.5, 100.0, Some(20.0), Some(125.0))
         );
     }
 
