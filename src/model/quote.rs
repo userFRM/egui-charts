@@ -112,18 +112,40 @@ impl Tick {
 
     /// The aggressor side the quote implies: a buy above the midpoint of [`bid`](Self::bid)
     /// and [`ask`](Self::ask), including at or beyond the ask, and a sell below it. `None` at
-    /// the midpoint, and when the quote cannot classify: a side missing or not finite, or a
-    /// crossed quote whose bid is above its ask. A locked quote, bid equal to ask, classifies
-    /// prices away from it. The supplied [`side`](Self::side) is not consulted.
+    /// the midpoint, and when the quote cannot classify: a non-finite trade price, a missing
+    /// or non-finite quote side, or a crossed quote whose bid is above its ask. A locked quote,
+    /// bid equal to ask, classifies prices away from it. The supplied [`side`](Self::side) is
+    /// not consulted.
     pub fn quote_side(&self) -> Option<OrderSide> {
+        if !self.price.is_finite() {
+            return None;
+        }
         let (bid, ask) = (self.bid?, self.ask?);
         let spread = ask - bid;
         if !spread.is_finite() || spread < 0.0 {
             return None;
         }
+        if bid == ask {
+            return if self.price > ask {
+                Some(OrderSide::Buy)
+            } else if self.price < bid {
+                Some(OrderSide::Sell)
+            } else {
+                None
+            };
+        }
+        if self.price >= ask {
+            return Some(OrderSide::Buy);
+        }
+        if self.price <= bid {
+            return Some(OrderSide::Sell);
+        }
         let lean = (self.price - bid) - (ask - self.price);
-        // Within a billionth of the spread is the midpoint, so 1.2 ties between 1.1 and 1.3.
-        if !lean.is_finite() || lean.abs() <= spread * 1e-9 {
+        // Decimal inputs round by ULPs of the quote magnitude rather than the spread, so tie
+        // midpoints within four ULPs of `max(|bid|, |ask|)` (covering e.g. 1.2 between 1.1 and
+        // 1.3 as well as narrow spreads like 70_000.002 between 70_000.001 and 70_000.003).
+        let tolerance = 4.0 * f64::EPSILON * bid.abs().max(ask.abs());
+        if lean.abs() <= tolerance {
             return None;
         }
         Some(if lean > 0.0 {
@@ -572,15 +594,29 @@ mod tests {
     #[test]
     fn quote_side_classifies_by_usable_quotes() {
         use OrderSide::{Buy, Sell};
-        let (inf, nan) = (f64::INFINITY, f64::NAN);
+        let (eps, inf, nan) = (f64::EPSILON, f64::INFINITY, f64::NAN);
         for (bid, ask, price, expected) in [
             (Some(100.0), Some(102.0), 101.7, Some(Buy)),
             (Some(100.0), Some(102.0), 100.3, Some(Sell)),
             (Some(100.0), Some(102.0), 101.0, None),
             (Some(100.0), Some(102.0), 103.0, Some(Buy)),
             (Some(100.0), Some(102.0), 99.0, Some(Sell)),
-            // The decimal midpoint, which (1.1 + 1.3) / 2 puts above 1.2.
+            // Decimal midpoints on wide and tight spreads tie despite binary rounding.
             (Some(1.1), Some(1.3), 1.2, None),
+            (Some(1.00000001), Some(1.00000003), 1.00000002, None),
+            (Some(70_000.001), Some(70_000.003), 70_000.002, None),
+            (Some(700_000.05), Some(700_000.07), 700_000.06, None),
+            // Off-midpoint prints on tight spreads still classify.
+            (Some(70_000.001), Some(70_000.004), 70_000.003, Some(Buy)),
+            // Finite extremes beyond the quote and 1-ULP spreads at bid or ask.
+            (Some(100.0), Some(102.0), f64::MAX, Some(Buy)),
+            (Some(100.0), Some(102.0), -f64::MAX, Some(Sell)),
+            (Some(1.0), Some(1.0 + eps), 1.0 + eps, Some(Buy)),
+            (Some(1.0), Some(1.0 + eps), 1.0, Some(Sell)),
+            // Non-finite trade price or missing/non-finite quote side.
+            (Some(100.0), Some(102.0), nan, None),
+            (Some(100.0), Some(102.0), inf, None),
+            (Some(100.0), Some(102.0), -inf, None),
             (None, Some(102.0), 101.7, None),
             (Some(100.0), Some(nan), 101.7, None),
             (Some(100.0), Some(inf), 101.7, None),
@@ -590,6 +626,7 @@ mod tests {
             // Locked.
             (Some(100.0), Some(100.0), 100.0, None),
             (Some(100.0), Some(100.0), 100.5, Some(Buy)),
+            (Some(100.0), Some(100.0), 99.5, Some(Sell)),
             (Some(-2.0), Some(-1.0), -1.2, Some(Buy)),
         ] {
             // The supplied side, a sell, never decides.
