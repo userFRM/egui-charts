@@ -59,8 +59,8 @@ impl Chart {
     /// pane, any other visible study (RSI, MACD) in a pane below it with its
     /// x-axis aligned to the main pane; [`Chart::get_rendered_indicator_panes`]
     /// returns their layout. A chart built with a feed first asks it for what it needs and
-    /// applies what it sent. Studies are then brought up to date: an incremental study at once,
-    /// and at most one study per frame in full, the one that has waited longest.
+    /// applies what it sent. Footprint readers and incremental studies are then brought up to
+    /// date at once, and at most one other study per frame in full, the one that waited longest.
     ///
     /// On price-based types the time scale and reported indices count elements, one OHLC bar
     /// per brick, line, column or range bar. Each carries the last contributing bar's time.
@@ -1218,8 +1218,11 @@ impl Chart {
                     && self.chart_type == ChartType::SessionVolumeProfile
             });
         // A missing join does not invalidate complete profile rows before it.
-        let first_profile_bar =
-            session_flow.and_then(|flow| flow.complete_bars(..).next().map(|bar| bar.time));
+        let first_profile_bar = session_flow.and_then(|flow| {
+            flow.bars(..)
+                .find(|bar| flow.complete_at(bar.time) || flow.live_partial_at(bar.time))
+                .map(|bar| bar.time)
+        });
         #[cfg(feature = "studies")]
         let execution_profiles = session_flow
             .zip(first_profile_bar)
@@ -1237,7 +1240,7 @@ impl Chart {
                 let mapping = self.get_chart_mapping().with_rect(price_rect);
                 let bars = &self.state.data().bars;
                 let mut profiles =
-                    crate::studies::trade_profiles_with_rows_read(flow, &ranges, settings.rows);
+                    crate::studies::trade_profiles_with_live(flow, &ranges, settings.rows, true);
                 profiles.retain(|profile| {
                     let first = bars.partition_point(|b| b.time < profile.range.start);
                     let end = bars.partition_point(|b| b.time < profile.range.end);
@@ -1433,7 +1436,11 @@ impl Chart {
             // The summary below the lowest ladder bar is drawn whole or not at all; bars left to
             // candles keep the range candles fit.
             let room = |flow: FootprintView<'_>, config: &FootprintConfig| {
-                if flow.complete_bars(..).next().is_some() && drawn_as_cells(config) {
+                if flow
+                    .bars(..)
+                    .any(|bar| flow.complete_at(bar.time) || flow.live_partial_at(bar.time))
+                    && drawn_as_cells(config)
+                {
                     crate::chart::overlays::summary_room(config)
                 } else {
                     0.0
@@ -2091,7 +2098,11 @@ impl Chart {
                     first_profile_bar
                 } else {
                     flow.bars(..)
-                        .find(|bar| flow.complete_at(bar.time) || flow.partial_at(bar.time))
+                        .find(|bar| {
+                            flow.complete_at(bar.time)
+                                || flow.partial_at(bar.time)
+                                || flow.live_partial_at(bar.time)
+                        })
                         .map(|bar| bar.time)
                 };
                 let candles = first.map_or(visible_data.len(), |first| {
@@ -2614,7 +2625,9 @@ impl Chart {
                     let has_cells = |bar: &crate::model::Bar| {
                         flow.bar_at(bar.time).is_some_and(|source| {
                             flow.complete_at(source.time)
-                                || (!session_profiles && flow.partial_at(source.time))
+                                || (!session_profiles
+                                    && (flow.partial_at(source.time)
+                                        || flow.live_partial_at(source.time)))
                         })
                     };
                     let mut first = start_idx + candles;

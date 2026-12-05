@@ -83,6 +83,37 @@ side shaded in four strengths by where its volume falls in that side's range. Th
 dominates under the imbalance settings gets a strip along its outer edge, and two dotted lines mark the value area.
 `text_color` defaults to white, so set the theme's text colour on a light chart.
 
+### Sell x buy profile appearance
+
+In footprint display settings, **Sell x buy profile** applies one sell x buy numeric
+column over a horizontal histogram. Each row's width follows its total volume; the sell,
+neutral unknown and buy segments follow their quantities in that order. Theme side colours
+use half opacity and the POC has a thin outline. Hosts can apply the same appearance with
+[`ChartTypeParams::apply_sell_buy_profile`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/struct.ChartTypeParams.html#method.apply_sell_buy_profile)
+and then [`Chart::set_chart_type_params`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.set_chart_type_params).
+Grouping, font and statistics choices stay as configured.
+
+This preset is optional. The existing ladder default, equal-half **Side colours**, custom
+palettes and saved styles restore exactly as before. **Side proportions** is also available
+as a separate colouring choice. No study template upgrade or saved-layout migration is needed.
+
+### Live partial quantities
+
+A stream attached mid-minute displays its known footprint quantities on the next frame.
+Dashed edges and **Partial data** mark missing coverage; its POC is a dashed provisional
+outline. Side totals and delta describe received executions only. Known rows stay partial
+until trustworthy history certifies them, including when the minute closes. Session Volume
+Profile includes these known contributions and keeps its **Partial executions** note.
+Complete prepared pages can also replace provisional raw rows before a frozen boundary.
+History replaces the provisional rows using the exclusive execution cutoff, so executions
+in both history and the stream count once. No missing quantity is estimated.
+Only the bar holding the stream's first execution is provisional: a bar that later loses
+executions to a dropped tape or a reconnect keeps the existing missing-coverage handling.
+
+Cumulative totals across missing coverage remain unavailable. Complete-only study readers,
+annotations and replay keep their coverage contract. Explicitly marked sealed partial pages
+keep their separate display-only contract below.
+
 ### Prepared history
 
 The built-in time-based footprint chart can request already aggregated history through
@@ -166,7 +197,7 @@ exclusive execution cutoff when each page is accepted. Of the shared page's bars
 unfinished boundary is copied into mutable rows; subsequent live trades use the existing accumulator.
 The owner must remain unchanged, and reading it must not allocate or perform I/O.
 Complete-only statistics and annotations use the same complete bars, including valid history
-before a missing join. Only the cell painter additionally displays explicitly partial rows.
+before a missing join. The cell painter also displays explicitly partial rows; live partial quantities follow the contract above.
 [`Footprint::bars()`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/data/struct.Footprint.html#method.bars)
 keeps its existing owned
 store API. Fixed range and anchored volume profile drawings also read these shared rows through
@@ -178,6 +209,14 @@ A selected span that starts before the held executions or crosses missing histor
 bars or the chart bars instead, so it keeps the volume of every bar. Hosts constructing a `ChartView`
 from an owned footprint pass `executions: Some((&footprint).into())`. Replay and independent
 trade-driven studies still require individual executions.
+
+Completed time-based footprint bars retain their known executions independently of the raw
+tape, under the chart's existing 5,000-bar and 50,000-row budget. Tape eviction freezes the
+completed prefix; history overlap replays only executions after that boundary. Session totals
+do not fall when tape rows expire. Missing coverage stays missing, and loss inside the current
+bar still marks that bar incomplete. Explicit reload, feed replacement and replay reset discard
+the prefix so corrected history can replace it. Study inputs retain their existing aggregate
+budgets. These data changes add no saved setting or template upgrade.
 
 ## Liquidity
 

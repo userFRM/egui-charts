@@ -1,4 +1,4 @@
-//! Scales and lines tab - price scale and line visibility settings.
+//! Scales and lines and Alerts tabs of the series settings dialog.
 
 use super::SymbolTab;
 use crate::chart::series::SeriesSettings;
@@ -65,15 +65,31 @@ impl ScalesTab {
                 .labelled_by(label.id);
             ui.end_row();
         });
+    }
 
-        ui.space_xl();
-        ui.separator();
-        ui.space_xl();
+    fn scale_mode_label(mode: PriceScaleMode) -> &'static str {
+        match mode {
+            PriceScaleMode::Normal => "Regular",
+            PriceScaleMode::Logarithmic => "Logarithmic",
+            PriceScaleMode::Percentage => "Percentage",
+            PriceScaleMode::IndexedTo100 => "Indexed to 100",
+        }
+    }
+}
+
+/// Alerts tab renderer: how the series draws its alert levels.
+#[derive(Debug)]
+pub struct AlertsTab;
+
+impl AlertsTab {
+    /// Show the alerts tab content
+    pub fn show(ui: &mut Ui, settings: &mut SeriesSettings) {
+        ui.space_md();
 
         ui.label(l10n::text(ui.ctx(), "Alert levels"));
         ui.space_sm();
 
-        FormGrid::new("scales_alerts_grid").show(ui, |ui| {
+        FormGrid::new("series_alerts_grid").show(ui, |ui| {
             let label = ui.label(l10n::text(ui.ctx(), "Show alerts"));
             ui.checkbox(&mut settings.alerts.visible, "")
                 .labelled_by(label.id);
@@ -98,14 +114,5 @@ impl ScalesTab {
             }
             ui.end_row();
         });
-    }
-
-    fn scale_mode_label(mode: PriceScaleMode) -> &'static str {
-        match mode {
-            PriceScaleMode::Normal => "Regular",
-            PriceScaleMode::Logarithmic => "Logarithmic",
-            PriceScaleMode::Percentage => "Percentage",
-            PriceScaleMode::IndexedTo100 => "Indexed to 100",
-        }
     }
 }

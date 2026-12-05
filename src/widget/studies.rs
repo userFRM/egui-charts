@@ -514,7 +514,8 @@ impl Chart {
 
     /// The chart's studies with their ids, in the order they were added. Their values reflect the
     /// bars as of the last [`show`](Self::show), or of the call to
-    /// [`add_indicator`](Self::add_indicator). A study that is not updated incrementally can lag
+    /// [`add_indicator`](Self::add_indicator). Footprint readers reflect every drained update.
+    /// Other studies that are not updated incrementally can lag
     /// the bars by its wait between full recomputes, at least 0.25 s; after the bars changed from
     /// the first one on, as when `set_data` loads other bars or older bars are loaded in front, it
     /// has no values until it is recomputed. After a bar limit or
@@ -563,7 +564,8 @@ impl Chart {
     }
 
     /// Updates every study with a pending change, as of `now` in seconds. An incremental study
-    /// whose change starts at its last bar or later is updated at once. Any other change
+    /// whose change starts at its last bar or later is updated at once. Footprint readers also
+    /// update at once, including history joins and corrections. Any other change
     /// recomputes the study in full, for at most one study per call: of the studies whose change
     /// starts at the first bar or whose `next_refresh` has passed, the one whose `next_refresh`
     /// is earliest. Its next full recompute then waits, from the end of this one,
@@ -986,9 +988,14 @@ pub(super) fn refresh_values(
             continue;
         };
         let len = studies[at].values().len();
-        let incremental = running(studies[at].as_ref())
+        // Footprint readers must paint every drained fill, including history joins.
+        let immediate = studies[at]
+            .order_flow_inputs()
+            .iter()
+            .any(crate::data::OrderFlowInput::is_footprint)
+            || running(studies[at].as_ref())
             || studies[at].is_incremental() && len > 0 && from + 1 >= len && bars.len() >= len;
-        if !incremental {
+        if !immediate {
             if recomputed {
                 continue;
             }
@@ -1009,10 +1016,14 @@ pub(super) fn refresh_values(
                         && !running(studies[at].as_ref())
                         && pending(pending_from, stale, at).is_some_and(|from| {
                             let len = studies[at].values().len();
-                            !(studies[at].is_incremental()
-                                && len > 0
-                                && from + 1 >= len
-                                && bars.len() >= len)
+                            !(studies[at]
+                                .order_flow_inputs()
+                                .iter()
+                                .any(crate::data::OrderFlowInput::is_footprint)
+                                || (studies[at].is_incremental()
+                                    && len > 0
+                                    && from + 1 >= len
+                                    && bars.len() >= len))
                                 && (pending_from[at] == Some(0) || now >= next_refresh[at])
                         })
                 })
@@ -1037,7 +1048,7 @@ pub(super) fn refresh_values(
         super::studies::update(studies, ids, at, bars, from, sources);
         pending_from[at] = running(studies[at].as_ref()).then_some(bars.len());
         stale[at] = false;
-        if !incremental {
+        if !immediate {
             recomputed = true;
             let cost = started.elapsed().as_secs_f64();
             next_refresh[at] = now + cost + REFRESH_INTERVAL.max(4.0 * cost);

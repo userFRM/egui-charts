@@ -2,8 +2,8 @@
 //! feed for, how the answers are applied and how failed requests are retried.
 
 use super::{
-    FeedLink, InitialTrades, LatestPage, MIN_SCROLL_BACK_PAGE, Request, SCROLL_BACK_MARGIN,
-    TRADE_CAPACITY, lock, resolve, retry_delay,
+    FOOTPRINT_BARS, FOOTPRINT_ROWS, FeedLink, InitialTrades, LatestPage, MIN_SCROLL_BACK_PAGE,
+    Request, SCROLL_BACK_MARGIN, TRADE_CAPACITY, lock, resolve, retry_delay,
 };
 use crate::data::inbox::Answer;
 use crate::data::merge::{Origin, same_values};
@@ -60,7 +60,7 @@ impl Chart {
                 && link
                     .footprint
                     .as_ref()
-                    .is_none_or(|flow| flow.live.prepared_before().is_none())
+                    .is_none_or(|flow| flow.live.replay_before().is_none())
         }) {
             link.footprint = if executions {
                 link.footprint(None, history)
@@ -390,6 +390,14 @@ impl Chart {
             feed.repeated_ticks += updates.repeated_ticks;
             feed.rejected_bars += updates.rejected;
             feed.rejected_depth += updates.rejected_depth;
+            if !link.trades.from_start
+                && let Some(first) = updates.trades.iter().next()
+                && let Some(flow) = &mut link.footprint
+                && flow.view().first_time().is_none()
+                && flow.live.prepared_before().is_none()
+            {
+                flow.live.stream_received_from(first.ts);
+            }
             let tick_size = link.footprint_tick_size();
             let bubbles = &mut link.bubbles;
             let footprint = &mut link.footprint;
@@ -441,16 +449,22 @@ impl Chart {
                 }
             };
             link.trades.append(updates.trades, fold);
-            // Trades dropped for capacity, here or before they reached this store, leave the footprint.
-            if let (Some(flow), Some(lost)) = (&mut link.footprint, link.trades.lost_until())
+            // Retain completed aggregates independently before dropping a mutable raw fragment.
+            if let Some(lost) = link.trades.lost_until()
                 && (evicted || Some(lost) != lost_before)
             {
-                flow.live.drop_through(lost, link.trades.iter());
+                if let Some(flow) = &mut link.footprint {
+                    flow.freeze_completed(lost, FOOTPRINT_BARS, FOOTPRINT_ROWS);
+                    flow.live.drop_through(lost, link.trades.iter());
+                }
+                for (input, _) in inputs {
+                    input.freeze_footprint(lost);
+                }
             }
             // Trades before the oldest held one may never have arrived, and a streamed trade
             // stamped before held ones joins its bar in time order.
             if let Some(flow) = &mut link.footprint
-                && flow.live.prepared_before().is_some()
+                && flow.live.replay_before().is_some()
             {
                 if unplaced {
                     flow.live.rebuild_prepared(&link.trades);
@@ -461,10 +475,15 @@ impl Chart {
                 link.footprint = link
                     .footprint(None, &self.state.data().bars)
                     .map(crate::data::FootprintState::new);
-            } else if let (Some(first), Some(flow)) =
-                (link.unconfirmed_start(), &mut link.footprint)
-            {
-                flow.live.received_from(first);
+            } else if let Some(first) = link.unconfirmed_start() {
+                let streamed = link.streamed_first();
+                if let Some(flow) = &mut link.footprint {
+                    if streamed {
+                        flow.live.stream_received_from(first);
+                    } else {
+                        flow.live.received_from(first);
+                    }
+                }
             }
             if link
                 .footprint
@@ -618,7 +637,7 @@ impl Chart {
             && !link.reload_pending
             && !clock.timeframe().is_some_and(|tf| tf.is_trade_based());
         link.reload_pending = false;
-        let mut retain_prepared = resumed
+        let mut retain_footprint = resumed
             && link.clock == clock
             && link.extended_hours == self.extended_hours
             && link.overnight_hours == self.overnight_hours
@@ -626,7 +645,7 @@ impl Chart {
             && link
                 .footprint
                 .as_ref()
-                .is_some_and(|flow| flow.live.prepared_before().is_some());
+                .is_some_and(|flow| flow.live.replay_before().is_some());
         let mut retain_trades = (resumed || link.clock != clock)
             && link.extended_hours == self.extended_hours
             && link.overnight_hours == self.overnight_hours
@@ -639,7 +658,7 @@ impl Chart {
                 retain_trades &= symbol == self.symbol;
                 if retain_trades {
                     if reset {
-                        retain_prepared = false;
+                        retain_footprint = false;
                         link.trades = Trades::new(TRADE_CAPACITY);
                     }
                     link.trades.append(pending, &mut |_, _| ());
@@ -650,7 +669,7 @@ impl Chart {
             link.feed.unsubscribe(id);
         }
         let resume = resumed && retain_trades;
-        retain_prepared &= resume;
+        retain_footprint &= resume;
         // The feed-wide answer does not depend on the symbol or interval.
         let feed_wide = |request: &Request| matches!(request, Request::Capabilities);
         link.pending.retain(|(_, request, _)| feed_wide(request));
@@ -679,13 +698,13 @@ impl Chart {
         link.conversion = self.conversion.clone();
         for study in self.studies.indicators() {
             for input in study.order_flow_inputs() {
-                if !retain_prepared || !input.is_footprint() {
+                if !retain_footprint || !input.is_footprint() {
                     input.clear();
                 }
             }
         }
         link.study_inputs
-            .retain(|(input, _)| retain_prepared && input.is_footprint());
+            .retain(|(input, _)| retain_footprint && input.is_footprint());
         link.footprint_input = None;
         link.time = None;
         link.pushed_from = None;
@@ -790,7 +809,7 @@ impl Chart {
         link.instrument = Some(instrument);
         self.readout_revision = crate::model::next_revision();
         if link.footprint.as_ref().is_some_and(|flow| {
-            flow.live.prepared_before().is_some()
+            flow.live.replay_before().is_some()
                 && Some(flow.live.tick_size()) != link.instrument.as_ref().and_then(|i| i.tick_size)
         }) {
             link.footprint = link
@@ -1088,11 +1107,13 @@ impl Chart {
         if let Some(flow) = link
             .footprint
             .as_mut()
-            .filter(|flow| flow.live.prepared_before().is_some())
+            .filter(|flow| flow.live.replay_before().is_some())
         {
             if rejected == 0
                 && let Some((from, end, oldest, live)) = coverage
             {
+                // Frozen gaps need prepared rows or reload: the tape can only certify its suffix.
+                let from = from.max(flow.live.replay_before().unwrap_or(from));
                 // Prepend admits older trades and the latest reconnect; it discards other overlaps.
                 flow.live
                     .cover_missing(from, end.min(oldest.unwrap_or(end)));
@@ -1101,7 +1122,7 @@ impl Chart {
                         .cover_missing(from.max(retained), end.min(live.unwrap_or(end)));
                 }
             }
-            if tail_changed {
+            if tail_changed || (changed && flow.live.prepared_before().is_none()) {
                 flow.live.rebuild_prepared(&link.trades);
             } else {
                 flow.live.refresh_prepared_gap(&link.trades);
