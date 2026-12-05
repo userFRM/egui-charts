@@ -7,7 +7,7 @@ use egui::{Context, Ui, Vec2};
 
 use super::actions::SeriesSettingsAction;
 use super::config::SeriesSettingsConfig;
-use super::tabs::{CanvasTab, ScalesTab, SeriesSettingsTab, StatusLineTab, SymbolTab};
+use super::tabs::{AlertsTab, CanvasTab, ScalesTab, SeriesSettingsTab, StatusLineTab, SymbolTab};
 use crate::theme::ThemeExt;
 use crate::tokens::DESIGN_TOKENS;
 use crate::ui_kit::dialog::DialogFooter;
@@ -117,9 +117,11 @@ impl SeriesSettingsDialog {
                         .id_salt("series_tabs")
                         .show(ui, |ui| {
                             ui.space_sm();
-                            for tab in
-                                [SeriesSettingsTab::Symbol, SeriesSettingsTab::ScalesAndLines]
-                            {
+                            for tab in [
+                                SeriesSettingsTab::Symbol,
+                                SeriesSettingsTab::ScalesAndLines,
+                                SeriesSettingsTab::Alerts,
+                            ] {
                                 if SidebarTab::new(tab.label(), *active_tab_mut == tab)
                                     .icon(tab.icon())
                                     .show(ui)
@@ -139,6 +141,7 @@ impl SeriesSettingsDialog {
                                 SeriesSettingsTab::StatusLine => StatusLineTab::show(ui, settings),
                                 SeriesSettingsTab::ScalesAndLines => ScalesTab::show(ui, settings),
                                 SeriesSettingsTab::Canvas => CanvasTab::show(ui, settings),
+                                SeriesSettingsTab::Alerts => AlertsTab::show(ui, settings),
                             }
                         });
                 },
@@ -1428,7 +1431,7 @@ mod tests {
                             )),
                             _ => None,
                         });
-                        let inactive = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if matches!(text.galley.text(), "Trading" | "Alerts" | "Events" | "Coming soon")));
+                        let inactive = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if matches!(text.galley.text(), "Trading" | "Events" | "Coming soon")));
                         output.drop_without_applying_deltas();
                         assert!(!inactive, "placeholder settings must not be offered");
                         if frame > 0 {
@@ -1444,9 +1447,9 @@ mod tests {
         }
     }
 
-    /// The Alert colour swatch shows the chart-wide colour until the series has its own. Ticking
-    /// Custom makes the shown colour the series' own; unticking it or Reset to defaults returns
-    /// the series to the chart-wide colour.
+    /// On the Alerts tab, the Alert colour swatch shows the chart-wide colour until the series has
+    /// its own. Ticking Custom makes the shown colour the series' own; unticking it or Reset to
+    /// defaults returns the series to the chart-wide colour.
     #[test]
     fn alert_colour_swatch_shows_the_colour_that_applies() {
         use egui::Color32;
@@ -1462,7 +1465,6 @@ mod tests {
             };
             let mut dialog = SeriesSettingsDialog::new();
             dialog.open(SeriesId::MAIN, settings);
-            dialog.active_tab = SeriesSettingsTab::ScalesAndLines;
             let mut h = Harness::builder()
                 .allow_missing_glyphs()
                 .with_context_setup(move |ctx| {
@@ -1482,6 +1484,20 @@ mod tests {
                 )
             };
             h.run();
+            h.get_by_role_and_label(Role::Tab, "Scales and lines")
+                .click();
+            h.run();
+            assert!(
+                h.query_by_role_and_label(Role::CheckBox, "Show alerts")
+                    .is_none()
+            );
+            assert!(
+                h.query_by_role_and_label(Role::CheckBox, "Custom")
+                    .is_none()
+            );
+            h.get_by_role_and_label(Role::Tab, "Alerts").click();
+            h.run();
+            assert_eq!(h.state().active_tab, SeriesSettingsTab::Alerts);
             assert!(filled(&h, blue) && !filled(&h, orange));
             assert_eq!(h.state().settings.alerts.color, None);
             h.get_by_role_and_label(Role::CheckBox, "Custom").click();
