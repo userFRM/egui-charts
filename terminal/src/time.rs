@@ -19,7 +19,9 @@ use egui_charts::ui::timeframe_toolbar::{
 use egui_charts::ui::top_toolbar::{ChartTypePreferences, TimeframePreferences, TopToolbarAction};
 use egui_charts::ui_kit::dialog::DialogFooter;
 use egui_charts::ui_kit::modal::Modal;
-use egui_charts::widget::{SeriesId, ShortcutRequest, VisibleTimeRange};
+use egui_charts::widget::{
+    MismatchDirection, SeriesId, ShortcutRequest, VisibleRangeMargin, VisibleTimeRange,
+};
 
 /// The zones the time zone menu offers, when the build can resolve them.
 const ZONES: [&str; 2] = ["UTC", "America/New_York"];
@@ -208,16 +210,29 @@ impl Terminal {
         }
     }
 
-    /// Fits the bars of the lookback `range` to the plot, and the synchronised charts to the
-    /// resulting time span.
+    /// Fits the bars of the lookback `range` to the plot, keeping the chart's right margin after
+    /// the newest bar, and the synchronised charts to the resulting time span.
     fn fit_date_range(&mut self, range: DateRange) {
         let chart = self.chart_mut();
-        let visible = visible_bars_for_range(range, chart.bars(SeriesId::MAIN));
-        let width = chart.get_rendered_price_rect().width();
-        // Include the latest slot in the scale's exclusive data range.
-        let spacing = (width - 1.0).max(1.0) / (visible.max(1) as f32 + 0.5);
-        chart.disable_tracking_mode();
-        chart.apply_synced_time_scale(spacing, 0.5);
+        let bars = chart.bars(SeriesId::MAIN);
+        let Some(newest) = bars.last().map(|bar| bar.time) else {
+            return;
+        };
+        let oldest = bars[bars.len() - visible_bars_for_range(range, bars).max(1)].time;
+        // From the left side of the first displayed slot in range, or the newest when none formed.
+        let Some(from) = chart
+            .time_index_at(oldest, MismatchDirection::NearestRight)
+            .or_else(|| chart.time_index_at(oldest, MismatchDirection::NearestLeft))
+            .and_then(|index| chart.index_to_time(index as f64 - 0.5))
+        else {
+            return;
+        };
+        if !chart.set_visible_time_range_with(
+            VisibleTimeRange::new(from, newest),
+            VisibleRangeMargin::Configured,
+        ) {
+            return;
+        }
         if self.layout.sync.sync_date_range
             && let Some(span) = self.chart().visible_time_range()
         {
@@ -721,7 +736,8 @@ mod tests {
         }
     }
 
-    /// A date range fits the bars of its lookback to the plot at either window size.
+    /// A date range fits the bars of its lookback to the plot at either window size, followed by
+    /// the chart's right margin.
     #[test]
     fn ranges_fit_displayed_history_in_both_window_sizes() {
         // The last of the 500 hourly bars opens at 23:00 on 1 January 2026. A day back, at 23:00
@@ -761,9 +777,20 @@ mod tests {
                     shown_start.abs_diff(start) <= 1,
                     "{range:?} {shown_start} {shown_end} {start} {end}"
                 );
-                let expected =
-                    (chart.get_rendered_price_rect().width() - 1.0) / ((end - start) as f32 + 0.5);
-                assert!((chart.get_time_scale_state().0 - expected).abs() < 0.001);
+                // The bars and the right margin of the time scale options share the plot.
+                let margin = chart.chart_options().time_scale.right_offset;
+                let expected = (chart.get_rendered_price_rect().width() - 1.0)
+                    / ((end - start) as f32 + margin);
+                let (spacing, offset) = chart.get_time_scale_state();
+                assert!(
+                    (spacing - expected).abs() < 0.001,
+                    "{range:?} {spacing} {expected}"
+                );
+                assert!(
+                    (offset - margin).abs() < 0.001,
+                    "{range:?} {offset} {margin}"
+                );
+                assert!(!chart.is_tracking_mode_active(), "{range:?}");
             }
             terminal.charts.push(
                 egui_charts::ChartBuilder::new()
