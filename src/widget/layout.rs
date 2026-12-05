@@ -5756,29 +5756,178 @@ mod tests {
         }
     }
 
-    /// An Alt click toggles a grid tile without leaving a dot; a drag, a single chart,
-    /// tabs and a plain Demonstration click keep their marks. Without drawing support no row
-    /// leaves a mark.
+    /// An Alt click on the main or another expanded pane's plot toggles a grid tile while keeping
+    /// selection and leaving no dot; a drag, a single chart, tabs, a plain Demonstration click,
+    /// collapsed headers, box-zoom mode, and legend or pane action controls do not toggle. Without
+    /// drawing support no row leaves a mark.
     #[test]
     fn alt_click_toggles_a_tile_and_alt_drag_marks() {
+        use crate::chart::selection::ChartElementId;
         use crate::config::CrosshairStyle;
+        use crate::widget::{SeriesId, SeriesOptions};
         use egui::Modifiers;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Target {
+            Main,
+            LowerSplit,
+            LowerMaximized,
+            LowerCollapsed,
+            LowerLegendHideButton,
+            LowerPaneMaximizeButton,
+            LowerZoomMode,
+        }
         let mut failures = Vec::new();
-        for (mode, maximized, slot, drag, demonstration, expected, dot) in [
+        for (mode, maximized, slot, drag, demonstration, target, expected, dot) in [
             (
                 ChartLayoutMode::Four,
                 false,
                 1,
                 false,
                 false,
+                Target::Main,
                 Some(1),
-                false,
+                Some(false),
             ),
-            (ChartLayoutMode::Four, true, 1, false, false, None, false),
-            (ChartLayoutMode::Four, false, 2, true, false, None, true),
-            (ChartLayoutMode::Single, false, 0, false, false, None, true),
-            (ChartLayoutMode::Tabs, false, 0, false, false, None, true),
-            (ChartLayoutMode::Four, false, 3, false, true, None, true),
+            (
+                ChartLayoutMode::Four,
+                true,
+                1,
+                false,
+                false,
+                Target::Main,
+                None,
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                2,
+                true,
+                false,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Single,
+                false,
+                0,
+                false,
+                false,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Tabs,
+                false,
+                0,
+                false,
+                false,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                3,
+                false,
+                true,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerSplit,
+                Some(1),
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                true,
+                1,
+                false,
+                false,
+                Target::LowerSplit,
+                None,
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerMaximized,
+                Some(1),
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                true,
+                1,
+                false,
+                false,
+                Target::LowerMaximized,
+                None,
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                true,
+                false,
+                Target::LowerSplit,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerCollapsed,
+                None,
+                None,
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerLegendHideButton,
+                None,
+                None,
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerPaneMaximizeButton,
+                None,
+                None,
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerZoomMode,
+                None,
+                Some(false),
+            ),
         ] {
             let ctx = egui::Context::default();
             let mut layout = ChartLayout {
@@ -5789,6 +5938,37 @@ mod tests {
             if demonstration {
                 charts[slot].chart_options.crosshair.style = CrosshairStyle::Demonstration;
             }
+            let lower = if target != Target::Main {
+                let pane = charts[slot].add_pane();
+                let bars = charts[slot].bars(SeriesId::MAIN).to_vec();
+                let series = charts[slot].add_series(SeriesOptions {
+                    name: if target == Target::LowerLegendHideButton {
+                        "S".repeat(200)
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                });
+                charts[slot].set_data(series, bars);
+                assert!(charts[slot].move_series_to_pane(series, pane));
+                match target {
+                    Target::LowerMaximized => charts[slot].pane_layout.maximized = Some(pane),
+                    Target::LowerCollapsed => {
+                        let entry = charts[slot]
+                            .pane_layout
+                            .panes
+                            .iter_mut()
+                            .find(|entry| entry.id == pane)
+                            .unwrap();
+                        entry.collapsed = Some(true);
+                    }
+                    Target::LowerZoomMode => charts[slot].zoom_mode_active = true,
+                    _ => {}
+                }
+                Some((pane, series))
+            } else {
+                None
+            };
             let modifiers = if demonstration {
                 Modifiers::NONE
             } else {
@@ -5824,7 +6004,59 @@ mod tests {
                     frame(&mut layout, &mut charts, vec![]);
                 }
             }
-            let p = charts[slot].get_rendered_price_rect().center();
+            let kept_selection = matches!(target, Target::LowerSplit | Target::LowerMaximized)
+                && !drag
+                && !demonstration;
+            if kept_selection {
+                charts[slot]
+                    .selection
+                    .select(ChartElementId::Series(SeriesId::MAIN), None);
+            }
+            let price_rect = charts[slot].get_rendered_price_rect();
+            let p = match (target, lower) {
+                (Target::Main, _) => price_rect.center(),
+                (Target::LowerLegendHideButton, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    pos2(price_rect.right() - 110.0, rect.top() + 12.0)
+                }
+                (Target::LowerPaneMaximizeButton, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    pos2(price_rect.right() - 12.0, rect.top() + 12.0)
+                }
+                (Target::LowerCollapsed, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    pos2(price_rect.left() + 12.0, rect.center().y)
+                }
+                (_, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    Rect::from_x_y_ranges(price_rect.x_range(), rect.y_range()).center()
+                }
+                (_, None) => unreachable!(),
+            };
             let end = if drag { p + vec2(40.0, 0.0) } else { p };
             let button = |pos, pressed| Event::PointerButton {
                 pos,
@@ -5841,7 +6073,7 @@ mod tests {
             let shapes = frame(&mut layout, &mut charts, vec![]);
             frame(&mut layout, &mut charts, vec![]);
             let row = format!(
-                "{mode:?}, maximized={maximized}, drag={drag}, demonstration={demonstration}"
+                "{mode:?}, maximized={maximized}, drag={drag}, demonstration={demonstration}, target={target:?}"
             );
             if (layout.maximized(), layout.active()) != (expected, slot) {
                 failures.push(format!(
@@ -5851,12 +6083,53 @@ mod tests {
                 ));
                 continue;
             }
-            assert_eq!(
-                shapes.iter().any(|shape| matches!(&shape.shape,
-                egui::Shape::Circle(c) if c.radius == 5.0 && c.center == p)),
-                dot && cfg!(feature = "drawings"),
-                "{row}: mark"
-            );
+            if kept_selection {
+                assert_eq!(
+                    charts[slot].selected_element(),
+                    Some(ChartElementId::Series(SeriesId::MAIN)),
+                    "{row}: selection"
+                );
+                assert_eq!(
+                    charts[slot].pane_layout.maximized,
+                    (target == Target::LowerMaximized).then_some(lower.unwrap().0),
+                    "{row}: pane maximized state"
+                );
+            } else if target == Target::Main
+                && mode == ChartLayoutMode::Four
+                && !drag
+                && !demonstration
+            {
+                assert_eq!(charts[slot].selected_element(), None, "{row}: selection");
+            }
+            if target == Target::LowerLegendHideButton {
+                assert!(
+                    !charts[slot].is_series_visible(lower.unwrap().1),
+                    "{row}: hide legend control"
+                );
+            } else if target == Target::LowerPaneMaximizeButton {
+                assert_eq!(
+                    charts[slot].pane_layout.maximized,
+                    lower.map(|(pane, _)| pane),
+                    "{row}: pane maximize"
+                );
+            } else if target == Target::LowerCollapsed {
+                let collapsed = charts[slot]
+                    .pane_layout
+                    .panes
+                    .iter()
+                    .find(|entry| entry.id == lower.unwrap().0)
+                    .unwrap()
+                    .collapsed;
+                assert_eq!(collapsed, Some(false), "{row}: expand collapsed pane");
+            }
+            if let Some(dot) = dot {
+                assert_eq!(
+                    shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Circle(c) if c.radius == 5.0 && c.center == p)),
+                    dot && cfg!(feature = "drawings"),
+                    "{row}: mark"
+                );
+            }
             if expected.is_some() {
                 assert!(
                     charts[slot].get_rendered_price_rect().width() > tile.width() * 1.8,

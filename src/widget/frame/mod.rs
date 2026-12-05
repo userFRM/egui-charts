@@ -788,7 +788,10 @@ impl Chart {
                 marking && ui.input(|input| input.pointer.primary_down()),
             );
             // The layout changes this chart's rect, so its Alt click must leave no mark there.
-            if self.layout_alt_click.is_some() && self.cursor_modes.alt_clicked(&mark_response) {
+            if self.layout_alt_click.is_some()
+                && mark_response.clicked_by(egui::PointerButton::Primary)
+                && self.cursor_modes.alt_clicked(&mark_response)
+            {
                 self.layout_alt_click = Some(true);
                 self.cursor_modes.move_pointer(None);
             }
@@ -4879,6 +4882,7 @@ impl Chart {
         // The pane layout reads it to maximize or restore the price pane.
         self.price_plot_double_click = response.double_clicked()
             && !drawing_gesture
+            && !marking
             && !eraser_mode
             && self.host_events.target.is_none()
             && response
