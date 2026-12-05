@@ -2,7 +2,8 @@
 //!
 //! Lists the loaded bars with their volume and the visible study plots, aligned by chart time.
 //! Prices read as the status line and the data window write them, in the chart's price format,
-//! while Export CSV writes plain numbers as [`Chart::export_csv`] does.
+//! while Export CSV writes the shown columns, with the table's time and price choices, as plain
+//! numbers, as [`Chart::export_csv`] does.
 //! It follows the chart it is shown with, including its replay cutoff, and loads nothing: only
 //! bars already loaded appear. The host opens it from
 //! [`ContextMenuAction::OpenDataTable`](crate::ui::context_menu::ContextMenuAction::OpenDataTable)
@@ -13,12 +14,14 @@ use crate::localization as l10n;
 use crate::model::Timeframe;
 use crate::ui_kit::buttons::Button;
 use crate::ui_kit::dialog::{DialogFrame, dialog_header, is_top_dialog};
-use crate::widget::{Chart, ColumnId, DataTable, SeriesId};
+use crate::widget::{
+    Chart, ColumnId, DataColumn, DataExportOptions, DataTable, DataValues, SeriesId,
+};
 use chrono::{DateTime, Utc};
 use egui::{Align2, Context, FontId, Rect, ScrollArea, Sense, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
 
-/// Width of the time column in logical points.
+/// Width of a time column in logical points.
 const TIME_WIDTH: f32 = 210.0;
 /// Width of every other column in logical points.
 const COLUMN_WIDTH: f32 = 96.0;
@@ -32,8 +35,9 @@ pub enum DataTableAction {
     None,
     /// The dialog was closed.
     Close,
-    /// CSV text of the displayed columns with plain numbers, as
-    /// [`Chart::export_csv`](crate::widget::Chart::export_csv) writes them, for the host to save.
+    /// CSV text of the shown columns, with the table's time and price choices, as plain numbers,
+    /// as [`Chart::export_csv`](crate::widget::Chart::export_csv) writes them, for the host to
+    /// save.
     Export(String),
     /// Open symbol search. An empty query requests the current symbol selected for replacement.
     /// Apply the chosen symbol to the chart passed to `show`, retaining its study ids.
@@ -56,10 +60,11 @@ struct Source {
         Vec<Option<crate::model::SeriesDisplayFormat>>,
         Vec<usize>,
     ),
+    options: DataExportOptions,
 }
 
 impl Source {
-    fn of(chart: &Chart) -> Self {
+    fn of(chart: &Chart, options: DataExportOptions) -> Self {
         Self {
             revision: chart.data_table_revision(),
             series: chart.data_table_series(),
@@ -69,6 +74,7 @@ impl Source {
             replay: chart.replay_time(),
             timezone: chart.chart_options().time_scale.timezone.clone(),
             format: chart.data_table_format(),
+            options,
         }
     }
 }
@@ -82,6 +88,8 @@ pub struct DataTableDialog {
     fixed_symbol: bool,
     /// The columns turned off on each chart, identified across study removal and restores.
     hidden: HashMap<u64, BTreeSet<ColumnId>>,
+    /// The time and price columns asked for on each chart, with displayed values.
+    options: HashMap<u64, DataExportOptions>,
     /// The table with the row of the longest cell of each column.
     cached: Option<(Source, DataTable, Vec<usize>)>,
     column_ids: Vec<ColumnId>,
@@ -101,6 +109,7 @@ impl DataTableDialog {
             window_id: None,
             fixed_symbol: false,
             hidden: HashMap::new(),
+            options: HashMap::new(),
             cached: None,
             column_ids: Vec::new(),
         }
@@ -136,17 +145,21 @@ impl DataTableDialog {
         if !self.is_open {
             return DataTableAction::None;
         }
-        let source = Source::of(chart);
+        let identity = chart.data_table_identity();
+        let options = self
+            .options
+            .entry(identity)
+            .or_insert_with(|| DataExportOptions {
+                values: DataValues::Displayed,
+                ..Default::default()
+            });
+        let source = Source::of(chart, options.clone());
         if self
             .cached
             .as_ref()
             .is_none_or(|(cached, ..)| *cached != source)
         {
-            let (mut table, columns) =
-                chart.data_table_with_columns(&crate::widget::DataExportOptions {
-                    values: crate::widget::DataValues::Displayed,
-                    ..Default::default()
-                });
+            let (mut table, columns) = chart.data_table_with_columns(&source.options);
             self.column_ids = columns;
             table.rows.reverse();
             // shortcut: counts characters, which monospace digits share; measure every cell if
@@ -160,8 +173,8 @@ impl DataTableDialog {
                 .collect();
             self.cached = Some((source, table, longest));
         }
-        let (_, table, longest) = self.cached.as_ref().expect("table was just built");
-        let hidden = self.hidden.entry(chart.data_table_identity()).or_default();
+        let (built, table, longest) = self.cached.as_ref().expect("table was just built");
+        let hidden = self.hidden.entry(identity).or_default();
         let mut action = DataTableAction::None;
         let mut open = true;
         let mut layer = None;
@@ -200,7 +213,14 @@ impl DataTableDialog {
                     }
                 }
             });
-            let contents = Self::contents(ui, chart, table, longest, hidden, &self.column_ids);
+            let contents = Self::contents(
+                ui,
+                chart,
+                (table, &built.options),
+                longest,
+                (hidden, options),
+                &self.column_ids,
+            );
             if contents != DataTableAction::None {
                 action = contents;
             }
@@ -230,22 +250,40 @@ impl DataTableDialog {
         action
     }
 
+    /// The menu, buttons and rows of `table`, built from `built`. The menu edits the columns
+    /// turned off on the chart and the `options` its next table is built from.
     fn contents(
         ui: &mut Ui,
         chart: &Chart,
-        table: &DataTable,
+        (table, built): (&DataTable, &DataExportOptions),
         longest: &[usize],
-        hidden: &mut BTreeSet<ColumnId>,
+        (hidden, options): (&mut BTreeSet<ColumnId>, &mut DataExportOptions),
         columns: &[ColumnId],
     ) -> DataTableAction {
         let mut action = DataTableAction::None;
+        let is_time = |column: usize| {
+            matches!(
+                table.columns[column],
+                DataColumn::Time | DataColumn::DisplayTime
+            )
+        };
         let shown: Vec<usize> = (0..table.headers.len())
             .filter(|&column| !hidden.contains(&columns[column]))
             .collect();
         ui.horizontal_wrapped(|ui| {
             ui.menu_button(l10n::text(ui.ctx(), "Columns"), |ui| {
-                // The time column keys the rows, so it stays.
-                for (header, column) in table.headers.iter().zip(columns).skip(1) {
+                ui.checkbox(
+                    &mut options.include_time,
+                    l10n::text(ui.ctx(), "Source time"),
+                );
+                ui.checkbox(
+                    &mut options.include_display_time,
+                    l10n::text(ui.ctx(), "Display time"),
+                );
+                for (index, (header, column)) in table.headers.iter().zip(columns).enumerate() {
+                    if is_time(index) {
+                        continue;
+                    }
                     let mut visible = !hidden.contains(column);
                     if ui.checkbox(&mut visible, header).changed() {
                         if visible {
@@ -260,8 +298,12 @@ impl DataTableDialog {
                 ui.ctx().copy_text(table.tsv(&shown));
             }
             if Button::new("Export CSV").show(ui).clicked() {
-                // The file keeps plain numbers, as `Chart::export_csv` writes them.
-                let mut plain = chart.data_table();
+                // The file keeps plain numbers, as `Chart::export_csv` writes them, of the same
+                // columns in the same order as the shown table.
+                let mut plain = chart.data_table_with(&DataExportOptions {
+                    values: DataValues::Plain,
+                    ..built.clone()
+                });
                 plain.rows.reverse();
                 if let Ok(csv) = plain.csv(&shown) {
                     action = DataTableAction::Export(csv);
@@ -292,7 +334,7 @@ impl DataTableDialog {
                     .rows
                     .get(longest[column])
                     .map_or("", |row| row[column].as_str());
-                let least = if column == 0 {
+                let least = if is_time(column) {
                     TIME_WIDTH
                 } else {
                     COLUMN_WIDTH
@@ -301,6 +343,8 @@ impl DataTableDialog {
             })
             .collect();
         let total = widths.iter().sum::<f32>();
+        // Time columns come first.
+        let times = shown.iter().take_while(|&&column| is_time(column)).count();
         ScrollArea::horizontal()
             .id_salt("chart_data_table_columns")
             .show(ui, |ui| {
@@ -309,6 +353,7 @@ impl DataTableDialog {
                     &widths,
                     total,
                     true,
+                    times,
                     shown.iter().map(|&c| table.headers[c].as_str()),
                 );
                 ScrollArea::vertical()
@@ -322,6 +367,7 @@ impl DataTableDialog {
                                 &widths,
                                 total,
                                 false,
+                                times,
                                 shown.iter().map(|&c| row[c].as_str()),
                             );
                         }
@@ -330,12 +376,13 @@ impl DataTableDialog {
         action
     }
 
-    /// One row of cells, an en dash for each missing value.
+    /// One row of cells, an en dash for each missing value; the first `times` are times.
     fn paint_row<'a>(
         ui: &mut Ui,
         widths: &[f32],
         total: f32,
         header: bool,
+        times: usize,
         cells: impl Iterator<Item = &'a str>,
     ) {
         let (rect, _) = ui.allocate_exact_size(vec2(total, ROW_HEIGHT), Sense::hover());
@@ -350,7 +397,7 @@ impl DataTableDialog {
                 (false, false) => (cell, color),
             };
             // Times read left to right; numbers align on the right.
-            let (pos, align) = if index == 0 {
+            let (pos, align) = if index < times {
                 (egui::pos2(x + 4.0, rect.center().y), Align2::LEFT_CENTER)
             } else {
                 (

@@ -628,7 +628,13 @@ impl ExportDialog {
                     ui.label(l10n::text(ui.ctx(), "Include"));
                     ui.vertical(|ui| {
                         changed |= ui
-                            .checkbox(&mut data.include_time, l10n::text(ui.ctx(), "Time"))
+                            .checkbox(&mut data.include_time, l10n::text(ui.ctx(), "Source time"))
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut data.include_display_time,
+                                l10n::text(ui.ctx(), "Display time"),
+                            )
                             .changed();
                         changed |= ui
                             .checkbox(
@@ -704,7 +710,7 @@ impl ExportDialog {
             ui.label(
                 RichText::new(l10n::text(
                     ui.ctx(),
-                    "Exports the loaded bars and the chosen study values in the chart time zone.",
+                    "Exports the loaded bars and the chosen study values. Source time is in UTC, display time in the chart time zone.",
                 ))
                 .size(theme.text.small)
                 .color(theme.ui.text_secondary),
@@ -1054,14 +1060,24 @@ mod tests {
             .set_layout_size(Some(egui::vec2(1900.0, 1000.0)));
         h.run_steps(2);
         click(&mut h, "CSV");
-        for label in ["Hidden studies", "Main series", "As displayed"] {
+        for label in [
+            "Hidden studies",
+            "Main series",
+            "As displayed",
+            "Source time",
+            "Display time",
+        ] {
             click(&mut h, label);
         }
         h.key_press(Key::Enter);
         h.run_steps(2);
         let config = h.state().1.as_ref().unwrap();
         assert_eq!(config.scope, ExportScope::Chart);
-        assert!(config.data.include_time && !config.data.include_main_series);
+        assert!(
+            !config.data.include_time
+                && config.data.include_display_time
+                && !config.data.include_main_series
+        );
         assert!(config.data.include_hidden_studies && !config.data.include_values_past_last_bar);
         assert_eq!(config.data.values, crate::widget::DataValues::Displayed);
         assert_eq!(h.state().0.config.scope, ExportScope::Layout);
