@@ -831,6 +831,7 @@ impl Chart {
             && !self.zoom_mode_active
             && !navigation_interaction
             && !realtime_interaction
+            && !tpo_strip_interaction
             && mark_response.clicked_by(egui::PointerButton::Primary)
             && mark_response
                 .interact_pointer_pos()
