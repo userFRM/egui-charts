@@ -33,6 +33,13 @@ pub(crate) enum OrderCall {
         profit: f64,
         loss: f64,
     },
+    Trailing {
+        id: String,
+        side: OrderSide,
+        loss: Option<f64>,
+        activation: f64,
+        offset: f64,
+    },
     Cancel {
         id: String,
     },
