@@ -4010,7 +4010,8 @@ impl DemoApp {
         self.fullscreen_refusal = None;
     }
 
-    /// The card of the chat author the user asked for; Message opens a direct chat with them.
+    /// The card of the chat author or notification target the user asked for; Message opens a
+    /// direct chat with them.
     fn show_profile(&mut self, ctx: &egui::Context) {
         let Some(id) = self.profile_open.clone() else {
             return;
