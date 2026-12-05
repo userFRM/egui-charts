@@ -1720,8 +1720,12 @@ mod tests {
             );
         }
         let ctx = egui::Context::default();
-        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
-        app.live.set_paused(true);
+        // The showcase needs a session with valued daily bars for the published forecast.
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2024-02-05T16:00:00Z".parse().unwrap(),
+            true,
+        );
         frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
         click(&mut app, &ctx, "Menu");
         click(&mut app, &ctx, "Readout");
@@ -1767,6 +1771,8 @@ mod tests {
             );
         }
         assert!(app.open_panel == Some(super::super::SidePanel::TimeAndSales));
+        app.annotation_editor = false;
+        app.execute_search_command(&ctx, "samples");
         let refused = [
             (
                 "TOKENA",
@@ -1801,6 +1807,7 @@ mod tests {
         }
         app.chart.set_main_series_visible(true);
         app.execute_search_command(&ctx, "targets");
+        super::super::tests::settle(&mut app, &ctx);
         let output = frame(&mut app, &ctx, vec![]);
         for name in ["High ", "Average ", "Low "] {
             assert!(
@@ -1833,7 +1840,7 @@ mod tests {
         let origin = egui::pos2(mapping.idx_to_x(index), mapping.price.price_to_y(bar.close));
         assert_eq!(output.shapes.iter().filter(|shape| matches!(&shape.shape,
             egui::Shape::Circle(circle) if circle.radius == 3.0
-                && circle.center.distance(origin) < 0.5 && circle.fill == app.theme.ui.text_secondary)).count(), 1);
+                && circle.center.distance(origin) < 0.5 && circle.fill == egui::Color32::from_rgb(41, 98, 255))).count(), 1);
         output.drop_without_applying_deltas();
         let horizon = app.chart.price_targets().unwrap().horizon;
         let horizon = horizon.and_hms_opt(0, 0, 0).unwrap().and_utc();
@@ -1867,6 +1874,7 @@ mod tests {
         app.switch_symbol("SAMPLE");
         frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
         app.execute_search_command(&ctx, "targets");
+        super::super::tests::settle(&mut app, &ctx);
         let output = frame(&mut app, &ctx, vec![]);
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "No analyst price targets for this symbol")));

@@ -318,7 +318,21 @@ struct CachedProfiles {
     units: Rc<ProfileUnits>,
 }
 
+/// Source ownership depends on timestamps, not live prices or volume.
+struct CachedCustomOverlap {
+    revision: u64,
+    len: usize,
+    first_time: Option<chrono::DateTime<chrono::Utc>>,
+    last_time: Option<chrono::DateTime<chrono::Utc>>,
+    session: crate::model::ProfileSession,
+    regular_hours: Option<BarClock>,
+    period_minutes: u32,
+    interval: Option<crate::model::Timeframe>,
+    shared: bool,
+}
+
 thread_local! {
+    static CUSTOM_OVERLAP_CACHE: RefCell<Vec<CachedCustomOverlap>> = const { RefCell::new(Vec::new()) };
     static GRID_CACHE: RefCell<SpanCache<f64, u64>> = const { RefCell::new(SpanCache::new(8)) };
     static PROFILE_CACHE: RefCell<Vec<CachedProfile>> = const { RefCell::new(Vec::new()) };
     static PROFILES_CACHE: RefCell<Vec<CachedProfiles>> = const { RefCell::new(Vec::new()) };
@@ -339,6 +353,8 @@ fn same_profiles(old: &TPOConfig, new: &TPOConfig) -> bool {
         && old.profile_periods == new.profile_periods
         && old.composites == new.composites
         && old.splits == new.splits
+        && old.include_extreme_single_prints == new.include_extreme_single_prints
+        && old.join_disjoint_custom_sessions == new.join_disjoint_custom_sessions
         && old.instrument_tick.map(f64::to_bits) == new.instrument_tick.map(f64::to_bits)
 }
 
@@ -796,7 +812,14 @@ pub fn render_live_tpo(
     {
         return;
     }
-    let Some(config) = row_config(base_config, instrument_tick, &full_data[..visible.end]) else {
+    let Some(config) = row_config(
+        base_config,
+        instrument_tick,
+        &full_data[..visible.end],
+        full_data,
+        revision,
+        clock,
+    ) else {
         return;
     };
     let sessions = clock.sessions();
@@ -863,7 +886,14 @@ pub(crate) fn open_levels(
     {
         return Vec::new();
     }
-    let Some(config) = row_config(base_config, instrument_tick, &full_data[..visible.end]) else {
+    let Some(config) = row_config(
+        base_config,
+        instrument_tick,
+        &full_data[..visible.end],
+        full_data,
+        revision,
+        clock,
+    ) else {
         return Vec::new();
     };
     let sessions = clock.sessions();
@@ -926,7 +956,14 @@ pub(crate) fn visit_profiles(
         return;
     }
 
-    let Some(config) = row_config(base_config, instrument_tick, &full_data[..visible.end]) else {
+    let Some(config) = row_config(
+        base_config,
+        instrument_tick,
+        &full_data[..visible.end],
+        full_data,
+        revision,
+        clock,
+    ) else {
         return;
     };
 
@@ -1008,13 +1045,69 @@ pub(crate) fn latest_level_tags(
 fn row_config(
     base_config: &TPOConfig,
     instrument_tick: Option<f64>,
-    bars: &[Bar],
+    sizing_bars: &[Bar],
+    source_bars: &[Bar],
+    revision: u64,
+    clock: &BarClock,
 ) -> Option<TPOConfig> {
     let mut config = base_config.clone();
     config.instrument_tick = instrument_tick;
     if config.tick_size <= 0.0 || !config.tick_size.is_finite() {
-        config.tick_size =
-            crate::model::tpo::auto_row_height(bars, instrument_tick, config.auto_rows_nearest)?;
+        config.tick_size = crate::model::tpo::auto_row_height(
+            sizing_bars,
+            instrument_tick,
+            config.auto_rows_nearest,
+        )?;
+    }
+    if config.join_disjoint_custom_sessions
+        && matches!(&config.session,
+        crate::model::ProfileSession::Custom(custom)
+            if custom.overlap == crate::model::SessionOverlap::InBoth && custom.sessions.len() > 1)
+    {
+        let first_time = source_bars.first().map(|bar| bar.time);
+        let last_time = source_bars.last().map(|bar| bar.time);
+        let interval = clock.timeframe();
+        let shared = CUSTOM_OVERLAP_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(at) = cache.iter().position(|entry| {
+                entry.revision == revision
+                    && entry.len == source_bars.len()
+                    && entry.first_time == first_time
+                    && entry.last_time == last_time
+                    && entry.session == config.session
+                    && entry.regular_hours == config.regular_hours
+                    && entry.period_minutes == config.period_minutes
+                    && entry.interval == interval
+            }) {
+                let entry = cache.remove(at);
+                let shared = entry.shared;
+                cache.push(entry);
+                return shared;
+            }
+            let parts = config.custom_parts(source_bars, 0..source_bars.len(), interval);
+            let shared =
+                crate::model::tpo::shared_profile_bars(parts.iter().map(|part| &part.bars));
+            if cache.len() == 8 {
+                cache.remove(0);
+            }
+            cache.push(CachedCustomOverlap {
+                revision,
+                len: source_bars.len(),
+                first_time,
+                last_time,
+                session: config.session.clone(),
+                regular_hours: config.regular_hours.clone(),
+                period_minutes: config.period_minutes,
+                interval,
+                shared,
+            });
+            shared
+        });
+        if shared {
+            config.join_disjoint_custom_sessions = false;
+        } else if let crate::model::ProfileSession::Custom(custom) = &mut config.session {
+            custom.overlap = crate::model::SessionOverlap::OwnProfile;
+        }
     }
     Some(config)
 }
@@ -1190,7 +1283,14 @@ pub(crate) fn profile_at(
     if !mapping.rect.contains(pos) || visible.is_empty() || visible.end > full_data.len() {
         return None;
     }
-    let config = row_config(base_config, instrument_tick, &full_data[..visible.end])?;
+    let config = row_config(
+        base_config,
+        instrument_tick,
+        &full_data[..visible.end],
+        full_data,
+        revision,
+        clock,
+    )?;
     let sessions = clock.sessions();
     let bars = whole_sessions(full_data, visible, &sessions, &config, clock.timeframe());
     let units = cached_profiles(
@@ -1440,7 +1540,11 @@ fn draw_session_profile(
                 continue;
             }
             let is_poc = config.show_poc && (price - profile.poc_price).abs() < tick_size * 0.5;
-            let single_print = config.show_single_prints && row.len() == 1;
+            let single_print = config.show_single_prints
+                && profile
+                    .single_prints
+                    .binary_search_by(|p| p.total_cmp(&price))
+                    .is_ok();
             let dimmed = !is_poc && dims_outside_value_area && !profile.is_in_value_area(price);
             let row_tone = if is_poc {
                 Some(poc_color)
@@ -1477,7 +1581,7 @@ fn draw_session_profile(
                     let cell = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
                     // An opaque cell hides the highlight behind it, so a single print takes the colour
                     // itself: a tint barely shows on a cell dimmed toward a light background. The POC
-                    // row keeps its colour, as every row of a one-period profile is a single print.
+                    // row keeps its colour when older settings also classify it as a single print.
                     let color = if single_print && !is_poc {
                         render_config.single_print_color.to_opaque()
                     } else {
@@ -3039,6 +3143,94 @@ mod tests {
                 .collect();
             assert_eq!(lines, expected, "{switches}, start {start}");
         }
+        let clock = BarClock::new(Timeframe::Min30);
+        let mut bars = three_overlapping_periods();
+        bars.push(Bar::new(
+            bars[0].time + Duration::days(1),
+            110.0,
+            110.0,
+            110.0,
+            110.0,
+            1.0,
+        ));
+        let config = TPOConfig {
+            tick_size: 1.0,
+            show_single_prints: true,
+            extend_single_prints: true,
+            ..Default::default()
+        };
+        for (revision, low) in [(1, 110.0), (2, 100.0), (3, 99.0)] {
+            bars.last_mut().unwrap().low = low;
+            #[cfg(feature = "drawings")]
+            {
+                let expected = match revision {
+                    1 => vec![99.0, 100.0],
+                    2 => vec![99.0],
+                    _ => vec![],
+                };
+                let offered = |config: &TPOConfig| {
+                    open_levels(&bars, 0..bars.len(), revision, (config, Some(1.0)), &clock)
+                        .into_iter()
+                        .filter_map(|(_, level, price, _)| {
+                            (level == crate::model::TPOLevel::SinglePrints).then_some(price)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(offered(&config), expected);
+                let legacy = TPOConfig {
+                    include_extreme_single_prints: true,
+                    ..config.clone()
+                };
+                assert!(offered(&legacy).contains(&98.0));
+                assert_eq!(offered(&config), expected);
+            }
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput::default());
+            render_live_tpo(
+                &ctx.layer_painter(egui::LayerId::background()),
+                rect,
+                &bars,
+                0..bars.len(),
+                revision,
+                &map,
+                &config,
+                Some(1.0),
+                &clock,
+                |i, _| i as f32 * 80.0,
+                0.0,
+                Color32::GREEN,
+                Color32::RED,
+            );
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+            let lines: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::LineSegment { points, stroke }
+                        if stroke.width == DESIGN_TOKENS.stroke.light
+                            && points[0].y == points[1].y
+                            && points[1].x - points[0].x > 12.0 =>
+                    {
+                        Some((points[0].y, points[1].x))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    (
+                        map.price_to_y(99.0),
+                        if low <= 99.0 { 240.0 } else { 400.0 }
+                    ),
+                    (
+                        map.price_to_y(100.0),
+                        if low <= 100.0 { 240.0 } else { 400.0 }
+                    ),
+                ]
+            );
+        }
     }
 
     /// Guards #4265: with automatic rows, every level offered for an alert is a row the chart
@@ -3953,6 +4145,7 @@ mod tests {
             tick_size: 1.0,
             instrument_tick: Some(0.25),
             show_single_prints: true,
+            include_extreme_single_prints: true,
             ..model.clone()
         };
         let bar = Bar::new(
@@ -4701,6 +4894,234 @@ mod tests {
             );
             assert_eq!(counts, expected, "{overlap:?} second start {second_start}");
         }
+        let start = chrono::DateTime::UNIX_EPOCH;
+        let clock = BarClock::new(Timeframe::Min30);
+        let mut custom = CustomProfileSessions::new([
+            CustomProfileSession::new(at(8), at(9)),
+            CustomProfileSession::new(chrono::NaiveTime::from_hms_opt(8, 30, 0).unwrap(), at(11)),
+        ]);
+        custom.overlap = SessionOverlap::InBoth;
+        let mut config = TPOConfig {
+            session: ProfileSession::Custom(custom),
+            profile_period: TPOProfilePeriod::Week,
+            ..Default::default()
+        };
+        for (revision, minutes, counts) in [
+            (1, vec![480, 600, 630], vec![3]),
+            (2, vec![480, 510, 600, 630], vec![2, 3]),
+        ] {
+            let bars: Vec<_> = minutes
+                .into_iter()
+                .map(|m| Bar::from_value(start + Duration::minutes(m), 100.0))
+                .collect();
+            for _ in 0..2 {
+                let resolved = row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+                for visible in [0..bars.len(), bars.len() - 1..bars.len()] {
+                    let span = whole_sessions(
+                        &bars,
+                        visible,
+                        &clock.sessions(),
+                        &resolved,
+                        clock.timeframe(),
+                    );
+                    let cached = cached_profiles(
+                        &bars[span.clone()],
+                        revision,
+                        span.start,
+                        &resolved,
+                        &clock,
+                        &clock.sessions(),
+                    );
+                    let mut drawn = Vec::new();
+                    place_profiles(
+                        &cached,
+                        &bars,
+                        Rect::from_x_y_ranges(-1.0..=1000.0, 0.0..=1000.0),
+                        &resolved,
+                        &clock.sessions(),
+                        |i| i as f32 * 10.0,
+                        |profile, _, _, _, _| drawn.push(profile.tpo_count_at(100.0)),
+                    );
+                    assert_eq!(drawn, counts, "revision {revision}");
+                }
+            }
+            // Only the compatibility choice changes, without a source revision.
+            config.join_disjoint_custom_sessions = false;
+            let legacy = row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+            assert_eq!(to_tpo_profiles(&bars, &legacy, &clock).len(), 2);
+            config.join_disjoint_custom_sessions = true;
+        }
+        // A shared bar on an earlier day prevents narrower cache units from joining layers.
+        let bars: Vec<_> = [480, 510, 1920, 2040, 2070]
+            .into_iter()
+            .map(|m| Bar::from_value(start + Duration::minutes(m), 100.0))
+            .collect();
+        config.profile_period = TPOProfilePeriod::Session;
+        config.composites = vec![bars[2].time..=bars[3].time];
+        for _ in 0..2 {
+            let resolved = row_config(&config, None, &bars, &bars, 7, &clock).unwrap();
+            let span = whole_sessions(&bars, 4..5, &clock.sessions(), &resolved, clock.timeframe());
+            assert_eq!(span, 2..5);
+            let cached = cached_profiles(
+                &bars[span.clone()],
+                7,
+                span.start,
+                &resolved,
+                &clock,
+                &clock.sessions(),
+            );
+            let mut counts = Vec::new();
+            place_profiles(
+                &cached,
+                &bars,
+                Rect::from_x_y_ranges(-1.0..=1000.0, 0.0..=1000.0),
+                &resolved,
+                &clock.sessions(),
+                |i| i as f32 * 10.0,
+                |profile, _, _, _, _| counts.push(profile.tpo_count_at(100.0)),
+            );
+            assert_eq!(counts, [1, 2]);
+        }
+
+        // Live values change profiles, but not the custom windows' source ownership.
+        CUSTOM_OVERLAP_CACHE.with_borrow_mut(|cache| cache.clear());
+        let mut custom = CustomProfileSessions::new([
+            CustomProfileSession::new(at(8), at(9)),
+            CustomProfileSession::new(at(10), at(11)),
+        ]);
+        custom.overlap = SessionOverlap::InBoth;
+        let config = TPOConfig {
+            session: ProfileSession::Custom(custom),
+            tick_size: 1.0,
+            show_volume_profile: true,
+            ..Default::default()
+        };
+        let mut bars: Vec<_> = [480, 510, 600, 630]
+            .into_iter()
+            .map(|m| {
+                Bar::new(
+                    start + Duration::minutes(m),
+                    100.0,
+                    100.0,
+                    100.0,
+                    100.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let revision = crate::model::next_revision();
+        for volume in [1.0, 2.0, 3.0, 4.0] {
+            bars.last_mut().unwrap().volume = volume;
+            let resolved = row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+            assert!(matches!(&resolved.session,
+                ProfileSession::Custom(custom) if custom.overlap == SessionOverlap::OwnProfile));
+            let cached = cached_profiles(&bars, revision, 0, &resolved, &clock, &clock.sessions());
+            let mut volumes = Vec::new();
+            place_profiles(
+                &cached,
+                &bars,
+                Rect::from_x_y_ranges(-1.0..=1000.0, 0.0..=1000.0),
+                &resolved,
+                &clock.sessions(),
+                |i| i as f32 * 10.0,
+                |profile, _, _, _, _| {
+                    volumes.push((profile.total_volume, profile.volume_at(100.0)));
+                },
+            );
+            assert_eq!(volumes, [(2.0, 2.0), (1.0 + volume, 1.0 + volume)]);
+            assert_eq!(
+                CUSTOM_OVERLAP_CACHE.with_borrow(|cache| cache.len()),
+                1,
+                "volume-only ticks reuse source ownership"
+            );
+        }
+
+        for change in [
+            "append",
+            "first time",
+            "last time",
+            "revision",
+            "hours",
+            "period",
+            "interval",
+            "regular hours",
+        ] {
+            CUSTOM_OVERLAP_CACHE.with_borrow_mut(|cache| cache.clear());
+            row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+            let mut bars = bars.clone();
+            let mut config = config.clone();
+            let mut revision = revision;
+            let mut clock = clock.clone();
+            match change {
+                "append" => bars.push(bars.last().unwrap().clone()),
+                "first time" => bars[0].time += Duration::nanoseconds(1),
+                "last time" => bars[3].time += Duration::nanoseconds(1),
+                "revision" => {
+                    bars[1].time = start + Duration::minutes(600);
+                    revision += 1;
+                }
+                "hours" => {
+                    let ProfileSession::Custom(custom) = &mut config.session else {
+                        unreachable!()
+                    };
+                    custom.sessions[1].start = at(8);
+                }
+                "period" => config.period_minutes = 60,
+                "interval" => clock = BarClock::new(Timeframe::Min1),
+                "regular hours" => config.regular_hours = Some(clock.clone()),
+                _ => unreachable!(),
+            }
+            let resolved = row_config(&config, None, &bars, &bars, revision, &clock).unwrap();
+            assert_eq!(
+                CUSTOM_OVERLAP_CACHE.with_borrow(|cache| cache.len()),
+                2,
+                "ownership invalidation: {change}"
+            );
+            assert_eq!(
+                resolved.join_disjoint_custom_sessions,
+                change != "hours",
+                "ownership after {change}"
+            );
+        }
+
+        // A chart's live ticks keep ownership; an interior timestamp correction rebuilds it.
+        let end = chrono::DateTime::UNIX_EPOCH + Duration::days(70) + Duration::minutes(630);
+        let mut bars: Vec<_> = (0..300)
+            .map(|i| {
+                Bar::new(
+                    end - Duration::minutes(299 - i),
+                    100.0,
+                    102.0,
+                    99.0,
+                    101.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let mut chart = crate::widget::Chart::new(crate::model::BarData::from_bars(bars.clone()));
+        chart.set_timeframe(Timeframe::Min1);
+        chart.set_chart_type(crate::model::ChartType::TimePriceOpportunity);
+        let mut params = chart.chart_type_params().clone();
+        params.tpo_session = config.session.clone();
+        params.tpo_period_minutes = 30;
+        params.tpo_volume_profile = true;
+        chart.set_chart_type_params(params);
+        chart.set_visible_bars(200);
+        let ctx = egui::Context::default();
+        CUSTOM_OVERLAP_CACHE.with_borrow_mut(|cache| cache.clear());
+        let entries = || CUSTOM_OVERLAP_CACHE.with_borrow(|cache| cache.len());
+        crate::widget::test_frames::shapes(&ctx, &mut chart, 0.0, vec![]);
+        assert_eq!(entries(), 1);
+        for volume in [2.0, 3.0, 4.0] {
+            bars.last_mut().unwrap().volume = volume;
+            chart.update(crate::widget::SeriesId::MAIN, bars[299].clone());
+            crate::widget::test_frames::shapes(&ctx, &mut chart, volume, vec![]);
+            assert_eq!(entries(), 1, "volume tick {volume}");
+        }
+        bars[150].time += Duration::seconds(30);
+        chart.set_data(crate::widget::SeriesId::MAIN, bars);
+        crate::widget::test_frames::shapes(&ctx, &mut chart, 5.0, vec![]);
+        assert_eq!(entries(), 2, "interior timestamp correction");
     }
 
     #[test]
@@ -4929,115 +5350,125 @@ mod tests {
 
     #[test]
     fn single_print_highlights_show_on_blocks() {
-        let model = TPOConfig {
-            tick_size: 1.0,
-            ..Default::default()
-        };
-        let profile = to_tpo_profiles(
-            &three_overlapping_periods(),
-            &model,
-            &Timeframe::Min30.into(),
-        )
-        .remove(0);
-        assert_eq!(profile.single_prints, vec![98.0, 99.0, 100.0, 108.0]);
-        let render_config = TpoRenderConfig::default();
         let rect = Rect::from_x_y_ranges(0.0..=400.0, 0.0..=400.0);
-        // 16 px a point: rows of 16 px, below the 24 px up to which a block fills its row.
-        let coords = PriceMap::new(
-            crate::scales::PriceTransform::default(),
-            crate::scales::PriceRange::new(90.0, 115.0),
-            rect.min.y,
-            rect.max.y,
-            false,
-        );
-        let fills = |theme: &crate::theme::Theme,
-                     profile: &TPOProfile,
-                     display_mode,
-                     show_single_prints| {
-            let ctx = egui::Context::default();
-            let _theme = crate::theme::ThemeScope::new(&ctx, theme);
-            ctx.begin_pass(egui::RawInput::default());
-            let painter = ctx.layer_painter(egui::LayerId::background());
-            let config = TPOConfig {
-                display_mode,
-                show_single_prints,
-                ..model.clone()
+        for legacy in [false, true] {
+            let model = TPOConfig {
+                tick_size: 1.0,
+                include_extreme_single_prints: legacy,
+                ..Default::default()
             };
-            draw_session_profile(
-                &painter,
-                rect,
-                &coords,
-                profile,
-                &config,
-                &render_config,
-                10.0,
-                20.0,
-                f32::INFINITY,
-                LABEL_ROOM_PX,
-                Color32::GREEN,
-                Color32::RED,
+            let profile = to_tpo_profiles(
+                &three_overlapping_periods(),
+                &model,
+                &Timeframe::Min30.into(),
+            )
+            .remove(0);
+            let one_period = to_tpo_profiles(
+                &three_overlapping_periods()[..1],
+                &model,
+                &Timeframe::Min30.into(),
+            )
+            .remove(0);
+            assert_eq!(
+                one_period.single_prints.contains(&one_period.poc_price),
+                legacy
             );
-            let mut output = ctx.end_pass();
-            output.textures_delta.clear();
-            output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    Shape::Rect(r) => Some((r.rect, r.fill)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        // The colour a point shows: the last opaque fill there and those painted over it, on the
-        // chart background.
-        let shown = |fills: &[(Rect, Color32)], p: Pos2, bg: Color32| {
-            fills
-                .iter()
-                .filter(|(r, _)| r.contains(p))
-                .fold(bg, |under, (_, fill)| under.blend(*fill))
-        };
-        // Each single print's cell is one 16 px column of one 16 px row.
-        let half_cells = 4 * 16 * 16 / 2;
-        let one_period = to_tpo_profiles(
-            &three_overlapping_periods()[..1],
-            &model,
-            &Timeframe::Min30.into(),
-        )
-        .remove(0);
-        assert!(one_period.single_prints.contains(&one_period.poc_price));
-        let poc = Pos2::new(14.0, coords.price_to_y(one_period.poc_price));
-        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
-            let bg = theme.chart.bg;
-            for display_mode in [TPODisplayMode::Blocks, TPODisplayMode::Both] {
-                let on = fills(&theme, &profile, display_mode, true);
-                let off = fills(&theme, &profile, display_mode, false);
-                let mut changed = 0;
-                for p in (0..400)
-                    .flat_map(|y| (0..120).map(move |x| Pos2::new(x as f32 + 0.5, y as f32 + 0.5)))
-                {
-                    let (marked, plain) = (shown(&on, p, bg), shown(&off, p, bg));
-                    if marked != plain {
-                        changed += 1;
-                        let difference = delta_e76(marked, plain);
-                        assert!(
-                            difference >= 5.0,
-                            "{display_mode:?} on {bg:?} at {p:?}: {plain:?} to {marked:?} is only \
-                             {difference:.1} dE76"
+            for inverted in [false, true] {
+                let coords = PriceMap::new(
+                    crate::scales::PriceTransform::default(),
+                    crate::scales::PriceRange::new(90.0, 115.0),
+                    rect.min.y,
+                    rect.max.y,
+                    inverted,
+                );
+                let fills = |theme: &crate::theme::Theme,
+                             profile: &TPOProfile,
+                             display_mode,
+                             show_single_prints| {
+                    let ctx = egui::Context::default();
+                    let _theme = crate::theme::ThemeScope::new(&ctx, theme);
+                    ctx.begin_pass(egui::RawInput::default());
+                    let config = TPOConfig {
+                        display_mode,
+                        show_single_prints,
+                        ..model.clone()
+                    };
+                    draw_session_profile(
+                        &ctx.layer_painter(egui::LayerId::background()),
+                        rect,
+                        &coords,
+                        profile,
+                        &config,
+                        &TpoRenderConfig::default(),
+                        10.0,
+                        20.0,
+                        f32::INFINITY,
+                        LABEL_ROOM_PX,
+                        Color32::GREEN,
+                        Color32::RED,
+                    );
+                    let mut output = ctx.end_pass();
+                    output.textures_delta.clear();
+                    output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Rect(r) => Some((r.rect, r.fill)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let shown = |fills: &[(Rect, Color32)], p: Pos2, bg: Color32| {
+                    fills
+                        .iter()
+                        .filter(|(r, _)| r.contains(p))
+                        .fold(bg, |under, (_, fill)| under.blend(*fill))
+                };
+                for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+                    let bg = theme.chart.bg;
+                    for mode in [TPODisplayMode::Blocks, TPODisplayMode::Both] {
+                        let on = fills(&theme, &profile, mode, true);
+                        let off = fills(&theme, &profile, mode, false);
+                        for price in [98.0, 99.0, 100.0, 108.0] {
+                            let p = Pos2::new(14.0, coords.price_to_y(price));
+                            assert_eq!(
+                                shown(&on, p, bg) != shown(&off, p, bg),
+                                legacy || (99.0..=100.0).contains(&price),
+                                "{mode:?}, inverted {inverted}, legacy {legacy}, price {price}"
+                            );
+                        }
+                        let mut changed = 0;
+                        for p in (0..400).flat_map(|y| {
+                            (0..120).map(move |x| Pos2::new(x as f32 + 0.5, y as f32 + 0.5))
+                        }) {
+                            let (marked, plain) = (shown(&on, p, bg), shown(&off, p, bg));
+                            if marked != plain {
+                                changed += 1;
+                                assert!(
+                                    delta_e76(marked, plain) >= 5.0,
+                                    "{mode:?} on {bg:?} at {p:?}"
+                                );
+                            }
+                        }
+                        let half_cells = if legacy { 4 } else { 2 } * 16 * 16 / 2;
+                        assert!(changed >= half_cells, "{mode:?}: {changed} changed pixels");
+                        // POC colouring keeps precedence when a saved extreme is also the POC.
+                        let poc = Pos2::new(14.0, coords.price_to_y(one_period.poc_price));
+                        assert_eq!(
+                            shown(&fills(&theme, &one_period, mode, true), poc, bg),
+                            shown(&fills(&theme, &one_period, mode, false), poc, bg)
                         );
                     }
                 }
-                assert!(
-                    changed >= half_cells,
-                    "{display_mode:?}: 4 single prints changed {changed} px, expected {half_cells}"
-                );
-
-                // One period makes the POC row a single print too; it must still show the POC.
-                assert_eq!(
-                    shown(&fills(&theme, &one_period, display_mode, true), poc, bg),
-                    shown(&fills(&theme, &one_period, display_mode, false), poc, bg),
-                    "{display_mode:?} on {bg:?}: the POC row of a one-period profile"
-                );
             }
+            assert_eq!(
+                profile.single_prints,
+                if legacy {
+                    vec![98.0, 99.0, 100.0, 108.0]
+                } else {
+                    vec![99.0, 100.0]
+                }
+            );
         }
     }
 
@@ -5053,7 +5484,7 @@ mod tests {
                 0.25,
                 [(110.0, 110.75), (110.0, 110.5)],
                 (109.0, 112.0),
-                &["110.75"],
+                &[],
             ),
             // Rows of ten 0.25 ticks from multiples of 2.5: A spans rows 100, 102.5 and 105,
             // B only row 100.
@@ -5062,7 +5493,7 @@ mod tests {
                 2.5,
                 [(100.0, 105.0), (100.0, 102.0)],
                 (95.0, 110.0),
-                &["102.50", "105.00"],
+                &["102.50"],
             ),
             // Rows of one 1/64 tick: only A reaches 110.03125.
             (
@@ -5070,7 +5501,7 @@ mod tests {
                 0.015625,
                 [(110.0, 110.03125), (110.0, 110.015625)],
                 (109.9, 110.1),
-                &["110.031250"],
+                &[],
             ),
         ];
         let rect = Rect::from_x_y_ranges(0.0..=400.0, 0.0..=400.0);
