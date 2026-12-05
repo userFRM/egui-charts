@@ -1405,11 +1405,10 @@ impl Chart {
             .zip(&self.study_autoscale)
             .enumerate()
             .filter(|(idx, (study, autoscale))| {
+                let group_hidden = self.indicators_hidden
+                    || (self.editable_indicators_hidden && study.user_edit_enabled());
                 (study_indices.contains(idx)
-                    || (study.plots_on_price()
-                        && !study.is_overlay()
-                        && !self.indicators_hidden
-                        && !(self.editable_indicators_hidden && study.user_edit_enabled())))
+                    || (study.plots_on_price() && !study.is_overlay() && !group_hidden))
                     && !self.config.scale_price_chart_only
                     && **autoscale
                     && !study.is_volume()

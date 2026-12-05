@@ -498,9 +498,9 @@ impl Chart {
 
     /// Whether the study's own visibility and its group's visibility allow it to be shown.
     pub(super) fn shows_study(&self, study: &dyn Indicator) -> bool {
-        !self.indicators_hidden
-            && !(self.editable_indicators_hidden && study.user_edit_enabled())
-            && study.is_visible()
+        let group_hidden = self.indicators_hidden
+            || (self.editable_indicators_hidden && study.user_edit_enabled());
+        !group_hidden && study.is_visible()
     }
 
     /// Whether an existing study permits user edits. Unknown ids return false.
