@@ -54,12 +54,14 @@ enum Accumulation {
 const EXTRAS: [&str; 3] = ["Orders", "Obs. chg", "Traded"];
 
 /// Where the ladder stands between frames.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Ladder {
     /// A tick of the middle row, until the ladder has a price to centre on.
     centre: Option<i64>,
-    /// Keeps the ladder where the user scrolled it instead of re-centring on the market.
+    /// Keeps the ladder where the user scrolled it instead of re-centring on the market. New
+    /// ladders start locked; a saved ladder without the field restores unlocked, as before.
+    #[serde(default)]
     locked: bool,
     /// Scrolled distance short of a whole row.
     #[serde(skip)]
@@ -94,6 +96,30 @@ pub(super) struct Ladder {
     /// trades with that stamp arrived after it, as executions often share a stamp. `None`, as in
     /// panels saved before it was kept, leaves out every trade with that stamp.
     reset_seen: Option<usize>,
+}
+
+impl Default for Ladder {
+    /// A new ladder is locked: its rows stay where they are as the market moves until Center,
+    /// Shift+Alt+C or unlocking returns it to the market.
+    fn default() -> Self {
+        Self {
+            centre: None,
+            locked: true,
+            scroll: 0.0,
+            details: false,
+            sizes: Default::default(),
+            changes: Default::default(),
+            observed: false,
+            selected: None,
+            level_menu: None,
+            columns: [false; 3],
+            profile: Profile::default(),
+            accumulation: Accumulation::default(),
+            ticks_per_row: 0,
+            reset_after: None,
+            reset_seen: None,
+        }
+    }
 }
 
 /// The volume traded in each of `rows` rows of `step` ticks, from the row `top` down. Sell
@@ -1196,43 +1222,55 @@ impl Ladder {
                             color,
                         );
                         let menu_id = id.with("menu");
-                        egui::Popup::menu(&tag_response).id(menu_id).show(|ui| {
-                            if group.len() > 1 {
-                                ui.label(l10n::text(ui.ctx(), "Choose an order to drag, edit or cancel"));
-                                for &(order, at, limit) in group {
-                                    let label = format!(
-                                        "{} {} @ {} · {}",
-                                        format_size(order.request.quantity - order.filled),
-                                        l10n::text(ui.ctx(), tag_of(order, limit)),
-                                        numbers.price(at),
-                                        order.id.0,
-                                    );
-                                    if ui
-                                        .selectable_label(order.id == working.id, label)
-                                        .clicked()
-                                    {
-                                        self.selected = Some(order.id.clone());
+                        // A lone order opens on a click; several, or an account that cannot modify
+                        // orders, keep the menu.
+                        let menu = group.len() > 1 || !market.capabilities.modify;
+                        if menu {
+                            egui::Popup::menu(&tag_response).id(menu_id).show(|ui| {
+                                if group.len() > 1 {
+                                    ui.label(l10n::text(ui.ctx(), "Choose an order to drag, edit or cancel"));
+                                    for &(order, at, limit) in group {
+                                        let label = format!(
+                                            "{} {} @ {} · {}",
+                                            format_size(order.request.quantity - order.filled),
+                                            l10n::text(ui.ctx(), tag_of(order, limit)),
+                                            numbers.price(at),
+                                            order.id.0,
+                                        );
+                                        if ui
+                                            .selectable_label(order.id == working.id, label)
+                                            .clicked()
+                                        {
+                                            self.selected = Some(order.id.clone());
+                                        }
                                     }
+                                    ui.separator();
                                 }
-                                ui.separator();
-                            }
-                            if ui.add_enabled(market.capabilities.modify, egui::Button::new(l10n::text(ui.ctx(), "Edit order")))
-                                .on_disabled_hover_text(l10n::text(ui.ctx(), "The account does not support modifying orders"))
-                                .clicked() {
-                                action = Some(Action::Edit(working.clone()));
-                            }
-                            if ui.button(l10n::text(ui.ctx(), "Cancel order")).clicked() {
-                                action = Some(Action::Confirm(Box::new(TradingLineAction::Cancel(working.clone()))));
-                            }
-                        });
-                        let hint = if market.capabilities.modify {
+                                if ui.add_enabled(market.capabilities.modify, egui::Button::new(l10n::text(ui.ctx(), "Edit order")))
+                                    .on_disabled_hover_text(l10n::text(ui.ctx(), "The account does not support modifying orders"))
+                                    .clicked() {
+                                    action = Some(Action::Edit(working.clone()));
+                                }
+                                if ui.button(l10n::text(ui.ctx(), "Cancel order")).clicked() {
+                                    action = Some(Action::Confirm(Box::new(TradingLineAction::Cancel(working.clone()))));
+                                }
+                            });
+                        }
+                        let hint = if !menu {
+                            "{0} {1} @ {2} {label} · {3}. Drag to move, click to edit, right-click to cancel."
+                        } else if market.capabilities.modify {
                             "{0} {1} @ {2} {label} · {3}. Drag to move, double-click to edit, right-click to cancel. {4} order(s) here; click for the menu"
                         } else {
                             "{0} {1} @ {2} {label} · {3}. The account does not support modifying orders; right-click to cancel. {4} order(s) here; click for the menu"
                         };
                         let tag_response = tag_response.on_hover_text(l10n::format_text(ui.ctx(), hint, &[("0", side.label().to_string()), ("1", numbers.quantity(working.request.quantity - working.filled, quantity_decimals)), ("2", numbers.price(at)), ("label", label.to_string()), ("3", working.id.0.to_string()), ("4", format!("{}", group.len()))]));
                         // A recent tab click can count a tag's double click as three clicks.
-                        if tag_response.double_clicked() || tag_response.triple_clicked() {
+                        let edit = if menu {
+                            tag_response.double_clicked() || tag_response.triple_clicked()
+                        } else {
+                            tag_response.clicked()
+                        };
+                        if edit {
                             egui::Popup::close_id(ui.ctx(), menu_id);
                             if market.capabilities.modify {
                                 action = Some(Action::Edit(working.clone()));
@@ -2469,10 +2507,12 @@ mod tests {
         ladder.reset_after = Some(at(3));
         assert_eq!(minutes(&ladder, 4, None), Vec::<i64>::new());
         assert_eq!(minutes(&ladder, 6, Some(at(1))), [4, 5]);
-        // A reset saved before it counted the trades at its stamp still leaves them all out.
-        let saved = r#"{"centre":null,"locked":false,"columns":[false,false,false],"profile":"Total","accumulation":"Manual","ticks_per_row":0,"reset_after":"2026-01-05T14:03:00Z"}"#;
+        // A reset saved before it counted the trades at its stamp still leaves them all out, and
+        // one saved without its lock restores unlocked.
+        let saved = r#"{"centre":null,"columns":[false,false,false],"profile":"Total","accumulation":"Manual","ticks_per_row":0,"reset_after":"2026-01-05T14:03:00Z"}"#;
         let saved: Ladder = serde_json::from_str(saved).unwrap();
         assert_eq!(minutes(&saved, 6, None), [4, 5]);
+        assert!(!saved.locked);
     }
 
     /// A Reset counts the executions that arrive after it with the timestamp of the last one before
@@ -2607,10 +2647,16 @@ mod tests {
                     ("cancel", false),
                     ("modify", true),
                     ("cancel", true),
+                    ("edit", true),
+                    ("double-click", true),
                 ] {
                     let ctx = egui::Context::default();
                     crate::theme::apply_to_egui(&ctx, &theme);
-                    let mut ladder = Ladder::default();
+                    // An unlocked ladder follows the market.
+                    let mut ladder = Ladder {
+                        locked: false,
+                        ..Default::default()
+                    };
                     let rules = TradingRules::new("ES");
                     let mut request =
                         OrderRequest::new("ES", OrderSide::Buy, 2.0, OrderType::Limit(99.5));
@@ -2749,6 +2795,40 @@ mod tests {
                         frame(vec![click(choice, true)], 100.0);
                         frame(vec![click(choice, false)], 100.0);
                         frame(vec![], 100.0);
+                        if gesture == "edit" {
+                            frame(vec![egui::Event::PointerMoved(start)], 100.0);
+                            frame(vec![click(start, true)], 100.0);
+                            frame(vec![click(start, false)], 100.0);
+                            let (_, menu) = frame(vec![], 100.0);
+                            let edit = menu["Edit order"];
+                            frame(vec![egui::Event::PointerMoved(edit)], 100.0);
+                            frame(vec![click(edit, true)], 100.0);
+                            assert_eq!(
+                                frame(vec![click(edit, false)], 100.0).0,
+                                Some(Action::Edit(working[1].clone())),
+                                "edit the chosen order at {width}"
+                            );
+                            continue;
+                        }
+                        if gesture == "double-click" {
+                            // Right after the choice a double click counts as three clicks, later as
+                            // two; both edit the chosen order.
+                            for wait in [0, 20] {
+                                for _ in 0..wait {
+                                    frame(vec![], 100.0);
+                                }
+                                frame(vec![egui::Event::PointerMoved(start)], 100.0);
+                                for pressed in [true, false, true] {
+                                    frame(vec![click(start, pressed)], 100.0);
+                                }
+                                assert_eq!(
+                                    frame(vec![click(start, false)], 100.0).0,
+                                    Some(Action::Edit(working[1].clone())),
+                                    "double-click {wait} frames after the choice at {width}"
+                                );
+                            }
+                            continue;
+                        }
                     }
                     let end = if gesture == "modify" {
                         pos2(start.x, labels["99.00"].y)
@@ -3498,18 +3578,19 @@ mod tests {
         }
     }
 
-    /// Center keeps the lock and neither steals another area's shortcut nor typed text.
+    /// A new ladder keeps its rows while the market moves; Center keeps the lock and neither steals
+    /// another area's shortcut nor typed text.
     #[test]
     fn ticket_ladder_centres_on_the_market_and_keeps_its_lock() {
         use crate::model::{Capabilities, TradingRules};
         let rules = TradingRules::new("ES");
-        let market = Market {
+        let market = |at: f64| Market {
             symbol: "ES",
             formatter: None,
             pip_value: None,
-            last: Some(100.0),
-            bid: Some(99.75),
-            ask: Some(100.25),
+            last: Some(at),
+            bid: Some(at - 0.25),
+            ask: Some(at + 0.25),
             tick: 0.25,
             tick_tiers: &[],
             decimals: 2,
@@ -3535,14 +3616,11 @@ mod tests {
             timezone: crate::scales::TimezoneMode::Utc,
         };
         for (over_ladder, focus_text, expected) in
-            [(true, false, 400), (false, false, 398), (true, true, 398)]
+            [(true, false, 800), (false, false, 398), (true, true, 398)]
         {
             let ctx = egui::Context::default();
-            let mut ladder = Ladder {
-                locked: true,
-                ..Default::default()
-            };
-            let frame = |ladder: &mut Ladder, focus_text, events| {
+            let mut ladder = Ladder::default();
+            let frame = |ladder: &mut Ladder, market: &Market<'_>, focus_text, events| {
                 ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
@@ -3572,7 +3650,7 @@ mod tests {
                                 ladder.draw(
                                     ui,
                                     "ES",
-                                    &market,
+                                    market,
                                     Some((&mut 1.0, &mut TimeInForce::Day)),
                                 );
                             },
@@ -3581,9 +3659,10 @@ mod tests {
                 )
                 .drop_without_applying_deltas();
             };
-            frame(&mut ladder, false, vec![]);
+            frame(&mut ladder, &market(100.0), false, vec![]);
             frame(
                 &mut ladder,
+                &market(100.0),
                 false,
                 vec![
                     egui::Event::PointerMoved(pos2(400.0, 300.0)),
@@ -3597,9 +3676,15 @@ mod tests {
                 ],
             );
             for _ in 0..60 {
-                frame(&mut ladder, false, vec![]);
+                frame(&mut ladder, &market(100.0), false, vec![]);
             }
             assert_eq!(ladder.centre, Some(398));
+            frame(&mut ladder, &market(200.0), false, vec![]);
+            assert_eq!(
+                ladder.centre,
+                Some(398),
+                "a new ladder keeps its rows as the market moves"
+            );
             let pointer = if over_ladder {
                 pos2(400.0, 300.0)
             } else {
@@ -3607,11 +3692,13 @@ mod tests {
             };
             frame(
                 &mut ladder,
+                &market(200.0),
                 focus_text,
                 vec![egui::Event::PointerMoved(pointer)],
             );
             frame(
                 &mut ladder,
+                &market(200.0),
                 false,
                 vec![egui::Event::Key {
                     key: egui::Key::C,
