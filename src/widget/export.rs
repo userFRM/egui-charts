@@ -1159,6 +1159,7 @@ impl Chart {
         chart.pending_box_sizes = self.pending_box_sizes;
         chart.main_series_visible = self.main_series_visible;
         chart.indicators_hidden = self.indicators_hidden;
+        chart.editable_indicators_hidden = self.editable_indicators_hidden;
         chart.main_series_present = self.main_series_present;
         chart.main_series_scale = self.main_series_scale;
         chart.main_series_style = self.main_series_style.clone();

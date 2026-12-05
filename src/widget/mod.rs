@@ -249,6 +249,9 @@ pub struct Chart {
     pub(crate) main_series_visible: bool,
     /// Whether every study is hidden as a group; see [`Self::set_indicators_hidden`].
     indicators_hidden: bool,
+    /// Whether the studies whose user edits are on are hidden as a group; see
+    /// [`Self::set_editable_indicators_hidden`].
+    editable_indicators_hidden: bool,
     main_series_present: bool,
     main_series_scale: crate::model::SeriesScale,
     price_series: Vec<series::PriceSeries>,
