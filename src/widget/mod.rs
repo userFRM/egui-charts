@@ -58,7 +58,7 @@ use egui::{Pos2, Rect, Vec2};
 #[cfg(feature = "ui")]
 pub(crate) use export::ColumnId;
 pub use export::{
-    ChartImage, DataColumn, DataExportOptions, DataTable, DataValues, ExportError,
+    ChartImage, DataColumn, DataExportOptions, DataTable, DataTimeFormat, DataValues, ExportError,
     ImageExportOptions, PixelDensity,
 };
 pub use feed::checkpoint::{
