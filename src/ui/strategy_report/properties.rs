@@ -196,23 +196,29 @@ pub(super) fn show(
             settings.pyramiding = limit;
         }
         ui.end_row();
-        let (mut kind, mut amount) = match settings.commission {
-            Commission::Fraction(v) => (0, v),
+        let (mut kind, shown) = match settings.commission {
+            // Bound the percentage display without changing untouched saved fractions.
+            Commission::Fraction(v) => (0, (v * 100.0).min(f64::MAX)),
             Commission::PerUnit(v) => (1, v),
             Commission::PerOrder(v) => (2, v),
         };
+        let before = (kind, shown);
         choice(
             ui,
             "Commission model",
             &mut kind,
-            &["Fraction", "Per unit", "Per order"],
+            &["Percent of value", "Per unit", "Per order"],
         );
+        let mut amount = shown;
         number(ui, "Commission", &mut amount, 0.0);
-        settings.commission = match kind {
-            0 => Commission::Fraction(amount),
-            1 => Commission::PerUnit(amount),
-            _ => Commission::PerOrder(amount),
-        };
+        // Avoid rounding an untouched fraction through a percent round trip.
+        if (kind, amount) != before {
+            settings.commission = match kind {
+                0 => Commission::Fraction(amount / 100.0),
+                1 => Commission::PerUnit(amount),
+                _ => Commission::PerOrder(amount),
+            };
+        }
         let mut kind = usize::from(!matches!(settings.slippage, Slippage::Fraction(_)));
         choice(
             ui,

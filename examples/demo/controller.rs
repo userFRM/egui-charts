@@ -16210,7 +16210,7 @@ mod tests {
         assert!(config.show_legend_volume);
         assert!(!config.compact_legend);
         assert!(!config.show_indicator_backdrop);
-        assert_eq!(config.indicator_backdrop_opacity, 0.6);
+        assert_eq!(config.indicator_backdrop_opacity, 0.5);
     }
 
     /// The demo exposes the Columns close switch and the own-colour rows of Range, Renko and Line
