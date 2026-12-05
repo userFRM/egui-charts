@@ -178,22 +178,22 @@ pub(super) const PATTERNS: [Pattern; 44] = [
     pattern(
         "Abandoned Baby - Bearish",
         "AB",
-        "In an uptrend, a doji gaps above a long white candle, then a black candle gaps below the doji.",
+        "In an uptrend, a doji gaps above a white candle, then a black candle gaps below the doji.",
         Bearish,
         3,
         |c| {
-            matches!(c, [p2, p1, b] if p2.up && p2.white() && p2.long() && p1.doji_body()
+            matches!(c, [p2, p1, b] if p2.up && p2.white() && p1.doji_body()
             && p2.high < p1.low && b.black() && p1.low > b.high)
         },
     ),
     pattern(
         "Abandoned Baby - Bullish",
         "AB",
-        "In a downtrend, a doji gaps below a long black candle, then a white candle gaps above the doji.",
+        "In a downtrend, a doji gaps below a black candle, then a white candle gaps above the doji.",
         Bullish,
         3,
         |c| {
-            matches!(c, [p2, p1, b] if p2.down && p2.black() && p2.long() && p1.doji_body()
+            matches!(c, [p2, p1, b] if p2.down && p2.black() && p1.doji_body()
             && p2.low > p1.high && b.white() && p1.high < b.low)
         },
     ),
