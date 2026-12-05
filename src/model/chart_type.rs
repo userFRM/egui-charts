@@ -2016,6 +2016,18 @@ mod tests {
             older_expected.styles.high_low.labels_visible = false;
             let placeholder = [egui::Color32::PLACEHOLDER; 2];
             [
+                older_expected.styles.bars.up_color,
+                older_expected.styles.bars.down_color,
+            ] = placeholder;
+            [
+                older_expected.styles.renko.up_color,
+                older_expected.styles.renko.down_color,
+            ] = placeholder;
+            [
+                older_expected.styles.line_break.up_color,
+                older_expected.styles.line_break.down_color,
+            ] = placeholder;
+            [
                 older_expected.styles.kagi.up_color,
                 older_expected.styles.kagi.down_color,
             ] = placeholder;

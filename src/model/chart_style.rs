@@ -296,7 +296,7 @@ impl Default for HlcAreaStyle {
     }
 }
 
-/// The Bars chart's OHLC ticks.
+/// The Bars chart's OHLC ticks and colours.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -309,6 +309,16 @@ pub struct BarsStyle {
     /// Colour each bar by its close against the previous close instead of its open: rising when
     /// the close is at or above the last close before it.
     pub color_by_previous_close: bool,
+    /// Colour of rising bars of the chart's main series. [`Color32::PLACEHOLDER`] draws them in
+    /// the chart's rising candle body colour, as documents saved before this colour read. An
+    /// added series draws in its `SeriesOptions::up_color` instead.
+    #[serde(default = "candle_body_color")]
+    pub up_color: Color32,
+    /// Colour of falling bars of the chart's main series. [`Color32::PLACEHOLDER`] draws them in
+    /// the chart's falling candle body colour, as documents saved before this colour read. An
+    /// added series draws in its `SeriesOptions::down_color` instead.
+    #[serde(default = "candle_body_color")]
+    pub down_color: Color32,
 }
 
 impl Default for BarsStyle {
@@ -317,6 +327,19 @@ impl Default for BarsStyle {
             open_visible: true,
             thin_bars: true,
             color_by_previous_close: false,
+            up_color: DESIGN_TOKENS.semantic.extended.bullish,
+            down_color: DESIGN_TOKENS.semantic.extended.bearish,
+        }
+    }
+}
+
+impl BarsStyle {
+    /// How a Bars chart drew before it had colours of its own: in the candle body colours.
+    fn saved_without_colors() -> Self {
+        Self {
+            up_color: Color32::PLACEHOLDER,
+            down_color: Color32::PLACEHOLDER,
+            ..Self::default()
         }
     }
 }
@@ -721,12 +744,21 @@ impl PointFigureStyle {
     }
 }
 
-/// The Line Break chart's line borders. A colour left `None` draws the border in its line's
-/// colour at full opacity, as a chart that has not set it.
+/// The Line Break chart's line colours and borders. A border colour left `None` draws the border
+/// in its line's colour (`up_color` or `down_color`, or the candle body colour for
+/// [`Color32::PLACEHOLDER`]) at full opacity, as a chart that has not set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct LineBreakStyle {
+    /// Colour of rising lines. [`Color32::PLACEHOLDER`] draws them in the chart's rising candle
+    /// body colour, as documents saved before this colour read.
+    #[serde(default = "candle_body_color")]
+    pub up_color: Color32,
+    /// Colour of falling lines. [`Color32::PLACEHOLDER`] draws them in the chart's falling candle
+    /// body colour, as documents saved before this colour read.
+    #[serde(default = "candle_body_color")]
+    pub down_color: Color32,
     /// Outline each line.
     pub border_visible: bool,
     /// Border of rising lines.
@@ -738,6 +770,8 @@ pub struct LineBreakStyle {
 impl Default for LineBreakStyle {
     fn default() -> Self {
         Self {
+            up_color: DESIGN_TOKENS.semantic.extended.bullish,
+            down_color: DESIGN_TOKENS.semantic.extended.bearish,
             border_visible: true,
             border_up: None,
             border_down: None,
@@ -745,12 +779,32 @@ impl Default for LineBreakStyle {
     }
 }
 
-/// The Renko chart's brick borders and wicks. Colours left `None` draw as a chart that has not
-/// set them: the border in its brick's colour at full opacity and the wick in the brick's colour.
+impl LineBreakStyle {
+    /// How a Line Break chart drew before it had colours of its own: in the candle body colours.
+    fn saved_without_colors() -> Self {
+        Self {
+            up_color: Color32::PLACEHOLDER,
+            down_color: Color32::PLACEHOLDER,
+            ..Self::default()
+        }
+    }
+}
+
+/// The Renko chart's brick colours, borders and wicks. Colours left `None` draw as a chart that
+/// has not set them: the border in its brick's colour (`up_color` or `down_color`, or the candle
+/// body colour for [`Color32::PLACEHOLDER`]) at full opacity and the wick in the brick's colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct RenkoStyle {
+    /// Colour of rising bricks. [`Color32::PLACEHOLDER`] draws them in the chart's rising candle
+    /// body colour, as documents saved before this colour read.
+    #[serde(default = "candle_body_color")]
+    pub up_color: Color32,
+    /// Colour of falling bricks. [`Color32::PLACEHOLDER`] draws them in the chart's falling
+    /// candle body colour, as documents saved before this colour read.
+    #[serde(default = "candle_body_color")]
+    pub down_color: Color32,
     /// Outline each brick.
     pub border_visible: bool,
     /// Border of rising bricks.
@@ -768,11 +822,24 @@ pub struct RenkoStyle {
 impl Default for RenkoStyle {
     fn default() -> Self {
         Self {
+            up_color: DESIGN_TOKENS.semantic.extended.bullish,
+            down_color: DESIGN_TOKENS.semantic.extended.bearish,
             border_visible: true,
             border_up: None,
             border_down: None,
             wick_up: None,
             wick_down: None,
+        }
+    }
+}
+
+impl RenkoStyle {
+    /// How a Renko chart drew before it had colours of its own: in the candle body colours.
+    fn saved_without_colors() -> Self {
+        Self {
+            up_color: Color32::PLACEHOLDER,
+            down_color: Color32::PLACEHOLDER,
+            ..Self::default()
         }
     }
 }
@@ -863,9 +930,9 @@ impl RangeStyle {
 ///
 /// ```
 /// use egui_charts::model::{
-///     CandlesStyle, ChartTypeStyles, ColumnsStyle, HeikinStyle, HighLowStyle, HlcAreaStyle,
-///     HollowStyle, KagiStyle, LineBreakStyle, PointFigureStyle, PriceSource, RangeStyle,
-///     RenkoStyle, VolumeCandlesStyle,
+///     BarsStyle, CandlesStyle, ChartTypeStyles, ColumnsStyle, HeikinStyle, HighLowStyle,
+///     HlcAreaStyle, HollowStyle, KagiStyle, LineBreakStyle, PointFigureStyle, PriceSource,
+///     RangeStyle, RenkoStyle, VolumeCandlesStyle,
 /// };
 ///
 /// let mut styles = ChartTypeStyles::default();
@@ -901,10 +968,15 @@ impl RangeStyle {
 /// styles.range = range;
 /// let mut renko = RenkoStyle::default();
 /// renko.border_visible = false;
+/// renko.up_color = egui::Color32::BLUE;
 /// styles.renko = renko;
 /// let mut line_break = LineBreakStyle::default();
 /// line_break.border_visible = false;
+/// line_break.down_color = egui::Color32::RED;
 /// styles.line_break = line_break;
+/// let mut bars = BarsStyle::default();
+/// bars.up_color = egui::Color32::BLUE;
+/// styles.bars = bars;
 /// let mut columns = ColumnsStyle::default();
 /// columns.up_color = egui::Color32::BLUE;
 /// columns.color_by_previous_close = false;
@@ -971,7 +1043,9 @@ pub struct ChartTypeStyles {
     /// alone on the scale, as they were drawn.
     #[serde(default = "HeikinStyle::saved_without_style")]
     pub heikin: HeikinStyle,
-    /// Bars chart.
+    /// Bars chart. Documents saved before its colours draw in the candle body colours, as they
+    /// were drawn.
+    #[serde(default = "BarsStyle::saved_without_colors")]
     pub bars: BarsStyle,
     /// Columns chart. Documents saved before its colours draw in the candle body colours, as
     /// they were drawn.
@@ -981,9 +1055,13 @@ pub struct ChartTypeStyles {
     /// were drawn.
     #[serde(default = "HighLowStyle::saved_without_style")]
     pub high_low: HighLowStyle,
-    /// Renko chart.
+    /// Renko chart. Documents saved before its colours draw in the candle body colours, as they
+    /// were drawn.
+    #[serde(default = "RenkoStyle::saved_without_colors")]
     pub renko: RenkoStyle,
-    /// Line Break chart.
+    /// Line Break chart. Documents saved before its colours draw in the candle body colours, as
+    /// they were drawn.
+    #[serde(default = "LineBreakStyle::saved_without_colors")]
     pub line_break: LineBreakStyle,
     /// Kagi chart. Documents saved before its colours draw in the candle body colours, as they
     /// were drawn.
@@ -1114,8 +1192,11 @@ impl ChartTypeStyles {
             volume_candles: VolumeCandlesStyle::saved_without_style(),
             heikin: HeikinStyle::saved_without_style(),
             baseline: BaselineStyle::saved_flat(),
+            bars: BarsStyle::saved_without_colors(),
             columns: ColumnsStyle::saved_without_colors(),
             high_low: HighLowStyle::saved_without_style(),
+            renko: RenkoStyle::saved_without_colors(),
+            line_break: LineBreakStyle::saved_without_colors(),
             kagi: KagiStyle::saved_without_colors(),
             point_figure: PointFigureStyle::saved_without_style(),
             range: RangeStyle::saved_without_style(),
