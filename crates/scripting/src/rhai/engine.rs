@@ -674,6 +674,45 @@ pub(crate) const HELPERS: &[Helper] = &[
         },
     },
     Helper {
+        name: "exit_trailing",
+        group: Group::Orders,
+        signature: "exit_trailing(id, side, activation, offset)",
+        summary: "Closes the position on side with a stop offset behind its best price, once the \
+                  price has moved activation in its favour from the average entry price.",
+        register: |engine, name| {
+            engine.register_fn(
+                name,
+                |context: NativeCallContext,
+                 id: ImmutableString,
+                 side: ImmutableString,
+                 activation: Dynamic,
+                 offset: Dynamic| {
+                    trailing(&context, &id, &side, &activation, &offset, None)
+                },
+            );
+        },
+    },
+    Helper {
+        name: "exit_trailing",
+        group: Group::Orders,
+        signature: "exit_trailing(id, side, activation, offset, loss)",
+        summary: "A trailing exit with a fixed stop at loss distance from the average entry \
+                  price too; the stop the price reaches first closes the position.",
+        register: |engine, name| {
+            engine.register_fn(
+                name,
+                |context: NativeCallContext,
+                 id: ImmutableString,
+                 side: ImmutableString,
+                 activation: Dynamic,
+                 offset: Dynamic,
+                 loss: Dynamic| {
+                    trailing(&context, &id, &side, &activation, &offset, Some(&loss))
+                },
+            );
+        },
+    },
+    Helper {
         name: "cancel",
         group: Group::Orders,
         signature: "cancel(id)",
@@ -1326,6 +1365,46 @@ fn exit(context: &NativeCallContext, id: &str, options: Map) -> Result<()> {
             qty,
             profit,
             loss,
+        },
+    );
+    Ok(())
+}
+
+/// Place a trailing exit on the strategy context. A distance outside the bounds of
+/// `StrategyContext::exit_trailing` is an error; a missing one places nothing, as a missing price
+/// does.
+fn trailing(
+    context: &NativeCallContext,
+    id: &str,
+    side: &str,
+    activation: &Dynamic,
+    offset: &Dynamic,
+    loss: Option<&Dynamic>,
+) -> Result<()> {
+    let side = order_side(context, side)?;
+    let distance = |name: &str, value: &Dynamic, zero: bool| -> Result<f64> {
+        let value = number(context, name, value)?;
+        if value.is_nan() || (value.is_finite() && (value > 0.0 || (zero && value == 0.0))) {
+            return Ok(value);
+        }
+        let bound = if zero { "of 0 or more" } else { "above 0" };
+        Err(refused(
+            context,
+            format!("{name} takes a distance {bound}; got {value}"),
+        ))
+    };
+    let activation = distance("activation", activation, true)?;
+    let offset = distance("offset", offset, false)?;
+    let loss = loss.map(|loss| distance("loss", loss, false)).transpose()?;
+    let id = id.to_owned();
+    order(
+        context,
+        OrderCall::Trailing {
+            id,
+            side,
+            loss,
+            activation,
+            offset,
         },
     );
     Ok(())

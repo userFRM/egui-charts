@@ -5,13 +5,14 @@ use crate::model::{Level1Quote, OrderBook, OrderBookLevel, OrderSide, Tick, Trad
 use chrono::{DateTime, Utc};
 use std::io::{self, Cursor, Read, Write};
 
-const MAGIC: &[u8; 8] = b"EGCFLOW2";
+const MAGIC: &[u8; 8] = b"EGCFLOW3";
 const MAX_RECORD: usize = 16 * 1024 * 1024;
 
 /// Writes a compact binary recording: a version header, then length-framed events with fixed
-/// little-endian numbers, optional-id flags and UTF-8 symbols. Version 2 retains resting order
-/// participant and placement metadata. No runtime or filesystem policy
-/// is imposed; a host can use a buffered file on native targets or bytes in a browser.
+/// little-endian numbers, optional-id flags and UTF-8 symbols. Version 3 also retains the bid
+/// and ask each trade printed against; version 2 added resting order participant and placement
+/// metadata. No runtime or filesystem policy is imposed; a host can use a buffered file on
+/// native targets or bytes in a browser.
 #[derive(Debug)]
 pub struct RecordingWriter<W: Write> {
     writer: W,
@@ -147,27 +148,26 @@ impl<W: Write> RecordingWriter<W> {
     }
 }
 
-/// Reads version 1 or 2 binary events, including order placement and participant metadata in
-/// version 2. Limits allocation to 16 MiB per record, rejects unknown
-/// versions, malformed values and truncated records, and distinguishes clean EOF from truncation.
+/// Reads version 1, 2 or 3 binary events: version 2 adds order placement and participant
+/// metadata and version 3 the bid and ask of each trade. Limits allocation to 16 MiB per record,
+/// rejects unknown versions, malformed values and truncated records, and distinguishes clean EOF
+/// from truncation.
 #[derive(Debug)]
 pub struct RecordingReader<R: Read> {
     reader: R,
-    order_metadata: bool,
+    version: u8,
 }
 impl<R: Read> RecordingReader<R> {
     /// Reads and validates the recording header.
     pub fn new(mut reader: R) -> io::Result<Self> {
         let header = read::<8>(&mut reader)?;
-        let order_metadata = match &header {
-            b"EGCFLOW1" => false,
-            MAGIC => true,
+        let version = match &header {
+            b"EGCFLOW1" => 1,
+            b"EGCFLOW2" => 2,
+            MAGIC => 3,
             _ => return Err(invalid()),
         };
-        Ok(Self {
-            reader,
-            order_metadata,
-        })
+        Ok(Self { reader, version })
     }
 
     /// Reads the next event, or `None` only at a complete record boundary.
@@ -195,8 +195,9 @@ impl<R: Read> RecordingReader<R> {
         let symbol = String::from_utf8(symbol).map_err(|_| invalid())?;
         let time = get_time(&mut reader)?;
         let sequence = get_u64(&mut reader)?;
+        let (order_metadata, quotes) = (self.version >= 2, self.version >= 3);
         let event = match get_byte(&mut reader)? {
-            0 => MarketEvent::Trade(get_tick(&mut reader)?),
+            0 => MarketEvent::Trade(get_tick(&mut reader, quotes)?),
             1 => MarketEvent::Quote(Level1Quote {
                 ts: time,
                 symbol: symbol.clone(),
@@ -226,14 +227,14 @@ impl<R: Read> RecordingReader<R> {
                     return Err(invalid());
                 }
                 let orders = (0..count)
-                    .map(|_| get_order(&mut reader, self.order_metadata))
+                    .map(|_| get_order(&mut reader, order_metadata))
                     .collect::<io::Result<Vec<_>>>()?;
                 MarketEvent::OrderSnapshot { sequence, orders }
             }
             5 => {
                 let sequence = get_u64(&mut reader)?;
                 let event = match get_byte(&mut reader)? {
-                    0 => OrderEvent::Add(get_order(&mut reader, self.order_metadata)?),
+                    0 => OrderEvent::Add(get_order(&mut reader, order_metadata)?),
                     1 => OrderEvent::Modify {
                         id: get_u64(&mut reader)?,
                         price: get_optional(&mut reader, get_f64)?,
@@ -246,7 +247,7 @@ impl<R: Read> RecordingReader<R> {
                     3 => OrderEvent::Execute {
                         id: get_u64(&mut reader)?,
                         size: get_f64(&mut reader)?,
-                        trade: get_optional(&mut reader, get_tick)?,
+                        trade: get_optional(&mut reader, |r| get_tick(r, quotes))?,
                     },
                     _ => return Err(invalid()),
                 };
@@ -329,8 +330,12 @@ fn put_tick(bytes: &mut Vec<u8>, trade: &Tick) {
         }
     }
     bytes.extend_from_slice(&trade.conditions.bits().to_le_bytes());
+    bytes.push(u8::from(trade.bid.is_some()) | (u8::from(trade.ask.is_some()) << 1));
+    for value in [trade.bid, trade.ask].into_iter().flatten() {
+        put_f64(bytes, value);
+    }
 }
-fn get_tick(reader: &mut impl Read) -> io::Result<Tick> {
+fn get_tick(reader: &mut impl Read, quotes: bool) -> io::Result<Tick> {
     let time = get_time(reader)?;
     let price = get_f64(reader)?;
     let size = get_f64(reader)?;
@@ -345,6 +350,18 @@ fn get_tick(reader: &mut impl Read) -> io::Result<Tick> {
     trade.aggressor_order_id = get_optional(reader, get_u64)?;
     trade.resting_order_id = get_optional(reader, get_u64)?;
     trade.conditions = TradeConditions::from_bits(u16::from_le_bytes(read(reader)?));
+    if quotes {
+        let flags = get_byte(reader)?;
+        if flags > 0b11 {
+            return Err(invalid());
+        }
+        if flags & 1 != 0 {
+            trade.bid = Some(get_f64(reader)?);
+        }
+        if flags & 2 != 0 {
+            trade.ask = Some(get_f64(reader)?);
+        }
+    }
     Ok(trade)
 }
 fn put_order(bytes: &mut Vec<u8>, order: &RestingOrder) {
@@ -409,7 +426,11 @@ mod tests {
             .with_id(7)
             .with_aggressor_order_id(8)
             .with_resting_order_id(9)
-            .with_conditions(TradeConditions::AUCTION);
+            .with_conditions(TradeConditions::AUCTION)
+            .with_bid_ask(100.0, 101.5);
+        // An unusable one-sided quote is kept as the feed sent it.
+        let mut raw = Tick::new(time, 101.25, 3.0, None);
+        raw.ask = Some(f64::INFINITY);
         let book = OrderBook {
             ts: time,
             symbol: "A".into(),
@@ -425,6 +446,7 @@ mod tests {
             .with_placed(time - chrono::TimeDelta::seconds(30));
         let events = vec![
             MarketEvent::Trade(trade.clone()),
+            MarketEvent::Trade(raw),
             MarketEvent::Quote(Level1Quote {
                 ts: time,
                 symbol: "A".into(),
@@ -487,7 +509,8 @@ mod tests {
                 );
             }
         }
-        // Version 1 ended each resting order after its size, without metadata flags.
+        // Version 1 ended each resting order after its size, without metadata flags, and
+        // version 2 each trade after its conditions, without a quote.
         let legacy_event = ReplayEvent::new(
             "A",
             time,
@@ -505,10 +528,25 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x59, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x40,
         ];
-        assert_eq!(
-            RecordingReader::new(legacy).unwrap().read().unwrap(),
-            Some(legacy_event)
+        let version_2: &[u8] = &[
+            0x45, 0x47, 0x43, 0x46, 0x4c, 0x4f, 0x57, 0x32, 0x3a, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x41, 0x00, 0xf1, 0x53, 0x65, 0x00, 0x00, 0x00, 0x00, 0x7b, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf1, 0x53, 0x65, 0x00, 0x00,
+            0x00, 0x00, 0x7b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x59, 0x40,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let version_2_event = ReplayEvent::new(
+            "A",
+            time,
+            0,
+            MarketEvent::Trade(Tick::new(time, 100.0, 2.0, None)),
         );
+        for (bytes, event) in [(legacy, legacy_event), (version_2, version_2_event)] {
+            assert_eq!(
+                RecordingReader::new(bytes).unwrap().read().unwrap(),
+                Some(event)
+            );
+        }
 
         struct FailedStorage;
         impl Write for FailedStorage {
@@ -531,7 +569,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::StorageFull
         );
-        assert!(RecordingReader::new(b"EGCFLOW3".as_slice()).is_err());
+        assert!(RecordingReader::new(b"EGCFLOW4".as_slice()).is_err());
         let mut oversized = MAGIC.to_vec();
         oversized.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(

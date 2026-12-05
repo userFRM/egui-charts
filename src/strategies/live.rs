@@ -1030,6 +1030,18 @@ mod tests {
                 "{{order_id}} {{side}} {{ticker}} {{close}}",
                 ["Long Buy SYM 101", "  SYM 101", "Flat Sell SYM 103"],
             ),
+            (
+                "{{strategy.order.id}} {{strategy.order.action}} {{strategy.order.contracts}} \
+                 {{strategy.order.price}} {{strategy.order.comment}}|\
+                 {{strategy.order.alert_message}}|{{strategy.position_size}} \
+                 {{strategy.prev_market_position}} {{strategy.prev_market_position_size}} \
+                 {{strategy.market_position}} {{strategy.market_position_size}}",
+                [
+                    "Long buy 2 101 Breakout|Long {{ticker}}|2 flat 0 long 2",
+                    "    |Stop to break-even|    ",
+                    "Flat sell 2 103 Flat||0 long 2 flat 0",
+                ],
+            ),
         ] {
             let mut alert = Alert::new("SYM", AlertCondition::StrategyFills("run-1".into()));
             alert.message = template.into();
@@ -1224,6 +1236,17 @@ mod tests {
                     "short 1 to flat 0",
                     "flat 0 to long 9.990009",
                     "  to  ",
+                ],
+            ),
+            (
+                "{{strategy.order.action}} {{strategy.order.contracts}} {{strategy.order.price}} \
+                 {{strategy.position_size}}",
+                [
+                    "buy 1 100.12 1",
+                    "sell 2 100.98 -1",
+                    "buy 1 99.02 0",
+                    "buy 9.990009 100.1 9.990009",
+                    "   ",
                 ],
             ),
         ] {

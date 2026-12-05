@@ -236,6 +236,13 @@ impl StudyTemplate {
         {
             inputs.push(("source".to_owned(), InputValue::Source(source)));
         }
+        // Raw studies do not list the wrapper's hidden close-only switch.
+        if !study.has_settings()
+            && super::settings::offers_closes_only_raw(study)
+            && !inputs.iter().any(|(id, _)| id == "closes_only")
+        {
+            inputs.push(("closes_only".to_owned(), InputValue::Toggle(true)));
+        }
         Self {
             name: study.registered_name().into(),
             inputs,
@@ -357,6 +364,10 @@ impl StudyTemplate {
                     !factory.is_host(&self.name)
                         && (study.source().is_some()
                             || declared.iter().any(|input| input.id == *id))
+                } else if id == "closes_only" {
+                    // Built-in close-only mode is supplied by the configuration wrapper.
+                    !factory.is_host(&self.name)
+                        && super::settings::offers_closes_only_raw(study.as_ref())
                 } else {
                     declared.iter().any(|input| input.id == *id)
                 }
@@ -779,18 +790,28 @@ impl StudyTemplate {
                     }
                 }
             }
-            // Every TPO profile drew its midpoint before it had a setting, and shaded its volume
-            // rows by the TPO value area before the volume profile had settings.
-            "Time Price Opportunity" if !has("midpoint") || !has("volume_tpo_value_area") => {
-                if !has("midpoint") {
-                    template
-                        .inputs
-                        .push(("midpoint".to_owned(), InputValue::Toggle(true)));
-                }
-                if !has("volume_tpo_value_area") {
-                    template
-                        .inputs
-                        .push(("volume_tpo_value_area".to_owned(), InputValue::Toggle(true)));
+            // Older profiles keep their midpoint, volume shading, extreme single prints and layers.
+            "Time Price Opportunity"
+                if [
+                    "midpoint",
+                    "volume_tpo_value_area",
+                    "include_extreme_single_prints",
+                    "join_disjoint_custom_sessions",
+                ]
+                .iter()
+                .any(|id| !has(id)) =>
+            {
+                for (id, value) in [
+                    ("midpoint", true),
+                    ("volume_tpo_value_area", true),
+                    ("include_extreme_single_prints", true),
+                    ("join_disjoint_custom_sessions", false),
+                ] {
+                    if !has(id) && declares(id) {
+                        template
+                            .inputs
+                            .push((id.to_owned(), InputValue::Toggle(value)));
+                    }
                 }
             }
             // Missed pivots were swings before they could follow a period.
@@ -799,11 +820,20 @@ impl StudyTemplate {
                     .inputs
                     .push(("period".to_owned(), InputValue::Choice(0)));
             }
-            // Higher-interval candles drew their saved interval before one could follow the chart's.
-            "Higher Interval Candles" if !has("auto_interval") => {
-                template
-                    .inputs
-                    .push(("auto_interval".to_owned(), InputValue::Toggle(false)));
+            // Higher-interval candles drew their saved interval before one could follow the
+            // chart's, and chose one day before the manual interval opened at one month.
+            "Higher Interval Candles" if !has("auto_interval") || !has("interval") => {
+                if !has("auto_interval") {
+                    template
+                        .inputs
+                        .push(("auto_interval".to_owned(), InputValue::Toggle(false)));
+                }
+                if !has("interval") {
+                    // One day in the interval list of a study restored at one month.
+                    template
+                        .inputs
+                        .push(("interval".to_owned(), InputValue::Choice(14)));
+                }
             }
             // A majority rule drew the signed direction before it could report the percentage, and
             // no guide before it opened with one at 50; hidden, the guide leaves the pane as saved.
@@ -1825,6 +1855,13 @@ impl StudyTemplate {
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
             changed = true;
         }
+        // Klinger Oscillators saved before the Method input weighed volume by the volume force.
+        if study == "Klinger" && declares("volume_method") && !has("volume_method") {
+            template
+                .inputs
+                .push(("volume_method".to_owned(), InputValue::Choice(1)));
+            changed = true;
+        }
         // Older period lists skipped units without a count.
         if study == "Performance" && declares("bare_periods") && !has("bare_periods") {
             template
@@ -1852,6 +1889,14 @@ impl StudyTemplate {
             template
                 .inputs
                 .push((input.id.clone(), input.value.clone()));
+            changed = true;
+        }
+        // Built-in studies that now show a longer Interval only at its closes repeated the last
+        // closed value before this hidden switch existed.
+        if builtin_source && super::settings::CLOSES_ONLY.contains(&study) && !has("closes_only") {
+            template
+                .inputs
+                .push(("closes_only".to_owned(), InputValue::Toggle(false)));
             changed = true;
         }
         // Restore the preset before explicit sources so saved symbols win over its side effects.
@@ -2530,6 +2575,8 @@ mod tests {
             extend_value_area_low: false,
             extend_single_prints: false,
             show_single_prints: false,
+            include_extreme_single_prints: true,
+            join_disjoint_custom_sessions: false,
             show_statistics: false,
             statistics_rows: crate::model::TPOStatisticsRows::default(),
             show_opening_range: true,
@@ -3654,6 +3701,20 @@ mod tests {
                 vec![("period", Length(20)), ("smoothing", Choice(0))],
             ),
             (
+                "Klinger",
+                vec![
+                    ("short_period", Length(34)),
+                    ("long_period", Length(55)),
+                    ("signal_period", Length(13)),
+                ],
+                vec![("volume_method", Choice(1))],
+            ),
+            (
+                "Klinger",
+                vec![("volume_method", Choice(0))],
+                vec![("volume_method", Choice(0))],
+            ),
+            (
                 "%B",
                 vec![("multiplier", Number(0.0))],
                 vec![("multiplier", Number(0.001))],
@@ -3967,7 +4028,7 @@ mod tests {
             (
                 "Higher Interval Candles",
                 vec![("auto_interval", Toggle(true))],
-                vec![("auto_interval", Toggle(true))],
+                vec![("auto_interval", Toggle(true)), ("interval", Choice(14))],
             ),
             // Saved before the bars per year could be set, when every volatility used 252.
             (
@@ -4368,6 +4429,11 @@ mod tests {
                     ("smoothing", Length(5000)),
                     ("signal_period", Length(5000)),
                 ],
+            ),
+            // Saved on origin/main febd7e8b6 before Klinger's Method input existed.
+            (
+                r#"{"name":"Klinger","inputs":[["short_period",{"Length":34}],["long_period",{"Length":55}],["signal_period",{"Length":13}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.KlingerOscillator.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[67,160,71,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+                vec![("volume_method", Choice(1))],
             ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
@@ -6407,5 +6473,292 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Literal `origin/main` templates, layouts and alerts for studies that now show a longer
+    /// Interval only at its closes keep repeating the last closed value, including alerts built
+    /// from `Chart::alert_inputs` on a restored study and drawing panes saved without the flag,
+    /// while a newly added study evaluates close-only in both the chart and `AlertEvaluator`.
+    #[cfg(all(feature = "alert-engine", feature = "ui"))]
+    #[test]
+    fn saved_longer_interval_templates_layouts_and_alerts_keep_repeating() {
+        use crate::config::DrawingToolType;
+        use crate::data::{
+            Datafeed, HistoryPage, HistoryRequest, Reply, Subscription, SubscriptionId,
+        };
+        use crate::drawings::{ChartPoint, Drawing};
+        use crate::model::{
+            Alert, AlertComparison, AlertCondition, AlertFrequency, AlertSource, BarData,
+        };
+        use crate::services::{AlertEngine, AlertEvaluator, AlertEvent};
+        use crate::studies::KAMA;
+        use crate::widget::Chart;
+        use std::sync::{Arc, Mutex};
+
+        const LEGACY_KAMA_TEMPLATE: &str = r#"{"name":"KAMA","inputs":[["period",{"Length":1}],["fast_period",{"Length":2}],["slow_period",{"Length":30}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":"Min5"}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.KAMA.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        const LEGACY_CROSSING_ALERT: &str = r#"{"symbol":"SYM","timeframe":"Min1","source":{"Study":{"id":"1","output":0}},"condition":{"CrossingUp":22.0},"frequency":"OncePerBarClose","inputs":{"timezone":"UTC","calendar":null,"sources":[],"extended_hours":false,"overnight_hours":false,"dividend_adjusted":false,"conversion":null,"count":1000,"start":null,"visible":null,"logarithmic":false,"studies":[{"id":1,"name":"KAMA","inputs":[["period",{"Length":1}],["fast_period",{"Length":2}],["slow_period",{"Length":30}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":"Min5"}],["wait_for_close",{"Toggle":true}]]}]}}"#;
+        const LEGACY_PRICE_CROSS_ALERT: &str = r#"{"symbol":"SYM","timeframe":"Min1","source":"Price","condition":{"Compare":{"other":{"Study":{"id":"1","output":0}},"comparison":"CrossingUp"}},"frequency":"OncePerBarClose","inputs":{"timezone":"UTC","calendar":null,"sources":[],"extended_hours":false,"overnight_hours":false,"dividend_adjusted":false,"conversion":null,"count":1000,"start":null,"visible":null,"logarithmic":false,"studies":[{"id":1,"name":"KAMA","inputs":[["period",{"Length":1}],["fast_period",{"Length":2}],["slow_period",{"Length":30}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":"Min5"}],["wait_for_close",{"Toggle":true}]]}]}}"#;
+
+        let start: chrono::DateTime<Utc> = "2026-02-02T09:00:00Z".parse().unwrap();
+        let make_bar = |interval: Timeframe, at: usize, close: f64| {
+            let time = start + interval.duration() * i32::try_from(at).unwrap();
+            Bar::new(time, close, close, close, close, 1.0)
+        };
+        let five: Vec<_> = [10.0, 20.0, 30.0, 40.0]
+            .into_iter()
+            .enumerate()
+            .map(|(at, close)| make_bar(Timeframe::Min5, at, close))
+            .collect();
+        // Close moves from 19 on bar 10 (09:10) to 21 on bar 11 (09:11), crossing repeating KAMA 20.
+        let one: Vec<_> = (0..16)
+            .map(|at| make_bar(Timeframe::Min1, at, if at <= 10 { 19.0 } else { 21.0 }))
+            .collect();
+
+        struct MultiFeed {
+            one: Vec<Bar>,
+            five: Vec<Bar>,
+            subs: Mutex<Vec<Subscription>>,
+        }
+        impl Datafeed for MultiFeed {
+            fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+                let bars = if request.timeframe == Timeframe::Min5 {
+                    self.five.clone()
+                } else {
+                    self.one.clone()
+                };
+                reply.send(Ok(HistoryPage::new(bars, true)));
+            }
+            fn subscribe(&self, subscription: Subscription) {
+                self.subs.lock().unwrap().push(subscription);
+            }
+            fn unsubscribe(&self, _: SubscriptionId) {}
+        }
+
+        let ctx = egui::Context::default();
+        let run_evaluator = |alerts: Vec<Alert>| -> Vec<(String, chrono::DateTime<Utc>, String)> {
+            let feed = Arc::new(MultiFeed {
+                one: one[..11].to_vec(),
+                five: five[..3].to_vec(),
+                subs: Mutex::new(Vec::new()),
+            });
+            let mut evaluator = AlertEvaluator::new(feed.clone());
+            let fired = Arc::new(Mutex::new(Vec::new()));
+            let sink = fired.clone();
+            let engine = AlertEngine::new()
+                .with_alerts(alerts)
+                .on_trigger(move |alert, event| {
+                    if let AlertEvent::TriggeredForSymbol { time, message, .. } = event {
+                        sink.lock()
+                            .unwrap()
+                            .push((alert.name.clone(), *time, message.clone()));
+                    }
+                });
+            let factory = IndicatorFactory::new();
+            let poll = |evaluator: &mut AlertEvaluator, now: chrono::DateTime<Utc>| {
+                let errors = evaluator.poll(&engine, &factory, &[], &ctx, now);
+                assert!(errors.is_empty(), "{errors:?}");
+            };
+            // Load history, subscribe and seed baseline on closed bar 9 (09:09).
+            for _ in 0..4 {
+                poll(&mut evaluator, one[10].time);
+            }
+            // Stream bars 11..=15 so bars 10..=14 close one by one.
+            for at in 11..16 {
+                {
+                    let subs = feed.subs.lock().unwrap();
+                    if at == 15 {
+                        for sub in subs.iter().filter(|sub| sub.timeframe == Timeframe::Min5) {
+                            sub.sink.push_bar(five[3].clone());
+                        }
+                    }
+                    for sub in subs.iter().filter(|sub| sub.timeframe == Timeframe::Min1) {
+                        sub.sink.push_bar(one[at].clone());
+                    }
+                }
+                poll(&mut evaluator, one[at].time);
+            }
+            fired.lock().unwrap().clone()
+        };
+
+        // 1. Literal origin/main Alert JSON strings keep repeating in AlertEvaluator.
+        let mut legacy_cross: Alert = serde_json::from_str(LEGACY_CROSSING_ALERT).unwrap();
+        legacy_cross.name = "legacy_cross".into();
+        legacy_cross.message = "{{time}}".into();
+        let mut legacy_price: Alert = serde_json::from_str(LEGACY_PRICE_CROSS_ALERT).unwrap();
+        legacy_price.name = "legacy_price".into();
+        legacy_price.message = "{{time}}".into();
+        let legacy_fired = run_evaluator(vec![legacy_cross, legacy_price]);
+        assert_eq!(
+            legacy_fired,
+            vec![
+                (
+                    "legacy_price".into(),
+                    one[12].time,
+                    one[11].time.to_rfc3339()
+                ),
+                (
+                    "legacy_cross".into(),
+                    one[15].time,
+                    one[14].time.to_rfc3339()
+                ),
+            ],
+            "legacy alerts fire on bar 11 close (09:12) and bar 14 close (09:15)"
+        );
+
+        // 2. Literal origin/main StudyTemplate JSON restores repeating on a Chart, agrees with
+        // AlertEvaluator when alerts are created via Chart::alert_inputs, and keeps its drawing
+        // pane match on layout restore.
+        let legacy_template: StudyTemplate = serde_json::from_str(LEGACY_KAMA_TEMPLATE).unwrap();
+        let build_chart = |study: Box<dyn Indicator>| {
+            let mut chart = Chart::new(BarData::from_bars(one.clone()));
+            chart.set_symbol("SYM");
+            chart.set_timeframe(Timeframe::Min1);
+            let id = chart.add_indicator(study);
+            let request = chart.study_data_requests().remove(0);
+            chart.set_study_data(request, five.clone(), None);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    chart.show(ui);
+                },
+            );
+            output.textures_delta.clear();
+            (chart, id)
+        };
+        let make_alerts = |chart: &Chart, id: usize, prefix: &str| {
+            let inputs = chart.alert_inputs();
+            let source = AlertSource::Study {
+                id: id.to_string(),
+                output: 0,
+            };
+            let mut cross = Alert::new("SYM", AlertCondition::CrossingUp(22.0));
+            cross.name = format!("{prefix}_cross");
+            cross.timeframe = Some(Timeframe::Min1);
+            cross.source = source.clone();
+            cross.frequency = AlertFrequency::OncePerBarClose;
+            cross.message = "{{time}}".into();
+            cross.inputs = Some(Box::new(inputs.clone()));
+            let mut price = Alert::new(
+                "SYM",
+                AlertCondition::Compare {
+                    other: source,
+                    comparison: AlertComparison::CrossingUp,
+                },
+            );
+            price.name = format!("{prefix}_price");
+            price.timeframe = Some(Timeframe::Min1);
+            price.source = AlertSource::Price;
+            price.frequency = AlertFrequency::OncePerBarClose;
+            price.message = "{{time}}".into();
+            price.inputs = Some(Box::new(inputs));
+            vec![cross, price]
+        };
+
+        let (old_chart, old_id) = build_chart(legacy_template.create().unwrap());
+        let old_source = AlertSource::Study {
+            id: old_id.0.to_string(),
+            output: 0,
+        };
+        assert_eq!(old_chart.alert_value(&old_source, 11), Some(20.0));
+        assert_eq!(old_chart.alert_value(&old_source, 13), Some(20.0));
+        assert_eq!(
+            old_chart
+                .alert_value(&old_source, 14)
+                .map(|v| (v * 1e9).round()),
+            Some((220.0_f64 / 9.0 * 1e9).round())
+        );
+        let old_chart_fired = run_evaluator(make_alerts(&old_chart, old_id.0, "restored"));
+        assert_eq!(
+            old_chart_fired,
+            vec![
+                (
+                    "restored_price".into(),
+                    one[12].time,
+                    one[11].time.to_rfc3339()
+                ),
+                (
+                    "restored_cross".into(),
+                    one[15].time,
+                    one[14].time.to_rfc3339()
+                ),
+            ],
+            "alert_inputs on restored repeating study agrees with Chart::alert_value"
+        );
+
+        // 3. A newly added KAMA(1) alert evaluates close-only in both Chart and AlertEvaluator.
+        let mut fresh_study = ConfiguredStudy::new(Box::new(KAMA::new(1)));
+        fresh_study.set_timeframe(Timeframe::Min1);
+        fresh_study
+            .set_input(
+                "calculation_timeframe",
+                InputValue::Timeframe(Some(Timeframe::Min5)),
+            )
+            .unwrap();
+        let (new_chart, new_id) = build_chart(Box::new(fresh_study));
+        let new_source = AlertSource::Study {
+            id: new_id.0.to_string(),
+            output: 0,
+        };
+        assert_eq!(new_chart.alert_value(&new_source, 11), None);
+        assert_eq!(new_chart.alert_value(&new_source, 13), None);
+        assert_eq!(
+            new_chart
+                .alert_value(&new_source, 14)
+                .map(|v| (v * 1e9).round()),
+            Some((220.0_f64 / 9.0 * 1e9).round())
+        );
+        assert_eq!(old_chart.study_caption(0), new_chart.study_caption(0));
+        assert!(!new_chart.study_caption(0).contains("closes"));
+        let new_chart_fired = run_evaluator(make_alerts(&new_chart, new_id.0, "fresh"));
+        assert!(
+            new_chart_fired.is_empty(),
+            "fresh close-only KAMA alert must not fire across gaps: {new_chart_fired:?}"
+        );
+
+        // 4. An origin/main layout with a drawing on a non-overlay KAMA pane restores both the
+        // repeating study and the drawing's pane ownership when the stored pane omits the flag.
+        let mut pane_study = legacy_template.create().unwrap();
+        pane_study.set_overlay(false);
+        let mut pane_chart = Chart::new(BarData::from_bars(one.clone()));
+        let pane_id = pane_chart.add_indicator(pane_study);
+        let mut line = Drawing::new(42, DrawingToolType::HorizontalLine);
+        line.chart_points.push(ChartPoint::new(1.0, 20.0));
+        line.completed = true;
+        line.pane = Some(pane_id.0);
+        pane_chart.drawings_mut().drawings.push(line);
+        let mut snapshot = pane_chart.snapshot().unwrap();
+        let mut legacy_pane_template = legacy_template.clone();
+        legacy_pane_template.scale = Some(StudyScale::Independent);
+        snapshot.studies[0].study = legacy_pane_template;
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        fn strip_closes_only(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items
+                        .retain(|item| item.get(0).and_then(|k| k.as_str()) != Some("closes_only"));
+                    for item in items {
+                        strip_closes_only(item);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for item in map.values_mut() {
+                        strip_closes_only(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        strip_closes_only(&mut json);
+        let snapshot = serde_json::from_value(json).unwrap();
+        let mut restored = Chart::new(BarData::from_bars(one.clone()));
+        restored.restore(&snapshot).unwrap();
+        let restored_id = restored.restored_series_id(pane_id.0).unwrap();
+        assert_eq!(restored.drawings().drawings[0].pane, Some(restored_id.0));
     }
 }
