@@ -2929,7 +2929,8 @@ impl DemoApp {
                     )
                     .color,
             });
-        self.drawing_toolbar.state.hide_indicators = self.chart.indicators_hidden();
+        self.drawing_toolbar.state.hide_indicators =
+            self.chart.indicators_hidden() || self.chart.editable_indicators_hidden();
         self.drawing_toolbar.state.hide_drawings = self.chart.drawings().is_hidden();
         // Show readout also sets the readout, so the cursor menu switch reads it from the chart.
         self.drawing_toolbar.state.values_tooltip_on_long_press =
@@ -3023,6 +3024,15 @@ impl DemoApp {
         });
     }
 
+    /// The toolbar's study group: hiding leaves studies whose user edits are off shown;
+    /// showing also lifts a hide of every study.
+    fn set_toolbar_indicators_hidden(&mut self, hidden: bool) {
+        self.chart.set_editable_indicators_hidden(hidden);
+        if !hidden {
+            self.chart.set_indicators_hidden(false);
+        }
+    }
+
     fn handle_drawing_toolbar_edit(&mut self, action: DrawingToolbarAction) {
         // Variants that touch the indicator registry (not the drawing manager)
         // or surface a notice are handled first, before the `dm` borrow.
@@ -3062,16 +3072,14 @@ impl DemoApp {
                 return;
             }
             DrawingToolbarAction::HideAllIndicators => {
-                self.chart
-                    .set_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
+                self.set_toolbar_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
                 return;
             }
             DrawingToolbarAction::HideAll => {
                 self.chart
                     .drawings_mut()
                     .set_hidden(self.drawing_toolbar.state.hide_drawings);
-                self.chart
-                    .set_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
+                self.set_toolbar_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
                 return;
             }
             DrawingToolbarAction::RemoveDrawings {
@@ -6437,6 +6445,354 @@ mod tests {
                         }))
             })
             .unwrap_or_else(|| panic!("missing control: {label}"))
+    }
+
+    /// Profile gestures reach both owners and record edits and compatibility as one action.
+    #[test]
+    fn tpo_disjoint_sessions_can_merge_split_and_undo() {
+        use chrono::{Duration, NaiveTime};
+        use eframe::App;
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_charts::model::{
+            ChartTypeParams, CustomProfileSession, CustomProfileSessions, LogicalRange,
+            ProfileSession, SessionOverlap, to_tpo_profiles,
+        };
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let start = "2024-03-05T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let bars: Vec<_> = [480, 510, 600, 630]
+            .into_iter()
+            .map(|minute| {
+                Bar::new(
+                    start + Duration::minutes(minute),
+                    100.0,
+                    102.0,
+                    100.0,
+                    102.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let at = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        for owner in [None, Some("Time Price Opportunity")] {
+            for overlap in [SessionOverlap::OwnProfile, SessionOverlap::InBoth] {
+                for theme in [Theme::light(), Theme::dark()] {
+                    // An older composite maps its selected block back to the joined group.
+                    for (legacy, grouped, shared, arrives) in [
+                        (false, false, false, false),
+                        (true, false, false, false),
+                        (true, true, false, false),
+                        (false, false, true, false),
+                        (false, false, true, true),
+                    ] {
+                        if grouped && overlap == SessionOverlap::OwnProfile {
+                            continue;
+                        }
+                        let ctx = egui::Context::default();
+                        let mut app = DemoApp::new_at(
+                            &eframe::CreationContext::_new_kittest(ctx.clone()),
+                            start,
+                            true,
+                        );
+                        app.switch_timeframe(Timeframe::Min30);
+                        settle(&mut app, &ctx);
+                        let symbol = app.chart.symbol().to_owned();
+                        let extended_hours = app.chart.extended_hours();
+                        let initial = bars
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !arrives || *i != 1)
+                            .map(|(_, bar)| bar.clone())
+                            .collect();
+                        *app.chart = Chart::new(BarData::from_bars(initial));
+                        app.theme = theme.clone();
+                        app.chart.set_theme(&ctx, &app.theme);
+                        app.chart.set_symbol(&symbol);
+                        app.chart.set_timeframe(Timeframe::Min30);
+                        app.chart.set_extended_hours(extended_hours);
+                        let mut instrument = egui_charts::model::Instrument::new(symbol);
+                        instrument.tick_size = Some(1.0);
+                        app.chart.set_instrument(Some(instrument));
+                        app.timeframe_toolbar
+                            .state
+                            .set_display_timezone(&app.chart.display_timezone());
+                        let mut params: ChartTypeParams = serde_json::from_value(serde_json::json!({
+                            "tpo_include_extreme_single_prints":legacy,"tpo_join_disjoint_custom_sessions":!legacy
+                        })).unwrap();
+                        let mut custom = CustomProfileSessions::new([
+                            CustomProfileSession::new(at(8, 0), at(9, 0)),
+                            CustomProfileSession::new(
+                                if shared { at(8, 30) } else { at(10, 0) },
+                                at(11, 0),
+                            ),
+                        ]);
+                        custom.overlap = overlap;
+                        params.tpo_session = ProfileSession::Custom(custom);
+                        params.tpo_row_ticks = 1;
+                        params.tpo_letters = true;
+                        params.tpo_split_periods = true;
+                        if grouped {
+                            params.tpo_composites = vec![bars[0].time..=bars[2].time];
+                        }
+                        let study_id = owner.map(|name| {
+                            let mut study = IndicatorFactory::new().create(name).unwrap();
+                            for (id, value) in [
+                                ("hours", InputValue::Choice(2)),
+                                ("custom_sessions", InputValue::Choice(1)),
+                                ("session_start", InputValue::TimeOfDay(at(8, 0))),
+                                ("session_end", InputValue::TimeOfDay(at(9, 0))),
+                                (
+                                    "session_2_start",
+                                    InputValue::TimeOfDay(if shared {
+                                        at(8, 30)
+                                    } else {
+                                        at(10, 0)
+                                    }),
+                                ),
+                                ("session_2_end", InputValue::TimeOfDay(at(11, 0))),
+                                (
+                                    "session_overlap",
+                                    InputValue::Choice(usize::from(
+                                        overlap == SessionOverlap::InBoth,
+                                    )),
+                                ),
+                                ("row_ticks", InputValue::Length(1)),
+                                ("split_periods", InputValue::Toggle(true)),
+                            ] {
+                                study.set_input(id, value).unwrap();
+                            }
+                            if grouped {
+                                study
+                                    .set_input(
+                                        "composites",
+                                        InputValue::Text(
+                                            "2024-03-05T08:00:00Z/2024-03-05T10:00:00Z".to_owned(),
+                                        ),
+                                    )
+                                    .unwrap();
+                            }
+                            for (id, value) in [
+                                ("include_extreme_single_prints", legacy),
+                                ("join_disjoint_custom_sessions", !legacy),
+                            ] {
+                                study.set_input(id, InputValue::Toggle(value)).unwrap();
+                            }
+                            app.chart.add_indicator(study)
+                        });
+                        if owner.is_none() {
+                            app.chart.set_chart_type(ChartType::TimePriceOpportunity);
+                            app.chart.set_chart_type_params(params);
+                        }
+                        let frame = |app: &mut DemoApp, events| {
+                            ui_frame(&ctx, egui::vec2(1440.0, 900.0), events, |ui| {
+                                app.ui(ui, &mut eframe::Frame::_new_kittest())
+                            })
+                        };
+                        for _ in 0..3 {
+                            frame(&mut app, vec![]);
+                        }
+                        app.chart
+                            .set_visible_logical_range(LogicalRange::new(-0.5, 8.0));
+                        frame(&mut app, vec![]);
+                        let config = |app: &DemoApp| {
+                            let mut config = study_id.map_or_else(
+                                || app.chart.chart_type_params().tpo_config(None),
+                                |id| {
+                                    app.chart
+                                        .indicators()
+                                        .find(|(other, _)| *other == id)
+                                        .unwrap()
+                                        .1
+                                        .tpo()
+                                        .unwrap()
+                                        .clone()
+                                },
+                            );
+                            config.tick_size = 1.0;
+                            config
+                        };
+                        let volumes = |app: &DemoApp| {
+                            to_tpo_profiles(
+                                app.chart.bars(SeriesId::MAIN),
+                                &config(app),
+                                &app.chart.bar_clock(),
+                            )
+                            .iter()
+                            .map(|p| {
+                                assert_eq!(p.tpo_count_at(101.0) as f64, p.total_volume);
+                                p.total_volume
+                            })
+                            .collect::<Vec<_>>()
+                        };
+                        let press = |app: &mut DemoApp, pos, button| {
+                            frame(app, vec![Event::PointerMoved(pos)]);
+                            for pressed in [true, false] {
+                                frame(
+                                    app,
+                                    vec![Event::PointerButton {
+                                        pos,
+                                        button,
+                                        pressed,
+                                        modifiers: Modifiers::NONE,
+                                    }],
+                                );
+                            }
+                        };
+                        let open = |app: &mut DemoApp, bar: f64| {
+                            for pressed in [true, false] {
+                                frame(
+                                    app,
+                                    vec![Event::Key {
+                                        key: egui::Key::Escape,
+                                        physical_key: None,
+                                        pressed,
+                                        repeat: false,
+                                        modifiers: Modifiers::NONE,
+                                    }],
+                                );
+                            }
+                            let texts = frame(app, vec![]);
+                            let map = app.chart.get_chart_mapping();
+                            let letter = if bar == 3.0 {
+                                "B"
+                            } else if shared && bar != 0.0 {
+                                "D"
+                            } else {
+                                "A"
+                            };
+                            let point = texts
+                                .iter()
+                                .filter(|(text, rect)| {
+                                    text == letter && map.rect.contains(rect.center())
+                                })
+                                .map(|(_, rect)| rect.center())
+                                .min_by(|a, b| {
+                                    (if bar == 0.0 {
+                                        a.x.total_cmp(&b.x)
+                                    } else {
+                                        b.x.total_cmp(&a.x)
+                                    })
+                                    .then_with(|| {
+                                        (a.y - map.price_to_y(101.0))
+                                            .abs()
+                                            .total_cmp(&(b.y - map.price_to_y(101.0)).abs())
+                                    })
+                                })
+                                .unwrap_or_else(|| panic!("no {letter}: {texts:?}"));
+                            press(app, point, PointerButton::Secondary);
+                            frame(app, vec![])
+                        };
+                        let choose = |app: &mut DemoApp, label: &str| {
+                            let texts = frame(app, vec![]);
+                            let row = texts
+                                .iter()
+                                .rev()
+                                .find(|(text, _)| text == label)
+                                .unwrap_or_else(|| panic!("no {label}: {texts:?}"))
+                                .1;
+                            press(app, row.center(), PointerButton::Primary);
+                            frame(app, vec![]);
+                        };
+                        assert!(!app.chart.can_undo());
+                        let before = config(&app);
+                        open(&mut app, 0.0);
+                        choose(&mut app, "Split profile at selected period");
+                        assert_eq!(config(&app), before);
+                        assert!(!app.chart.can_undo());
+                        if arrives {
+                            if overlap == SessionOverlap::InBoth {
+                                open(&mut app, 1.0);
+                                app.chart.set_data(SeriesId::MAIN, bars.clone());
+                                choose(&mut app, "Merge with previous profile");
+                                assert_eq!(config(&app), before);
+                                assert!(!app.chart.can_undo());
+                            }
+                            continue;
+                        }
+                        if shared && overlap == SessionOverlap::InBoth {
+                            // Sharing stays authoritative even when its bar is outside the viewport.
+                            for range in [LogicalRange::new(-0.5, 8.0), LogicalRange::new(1.5, 8.0)]
+                            {
+                                app.chart.set_visible_logical_range(range);
+                                open(&mut app, 2.0);
+                                choose(&mut app, "Merge with previous profile");
+                                assert_eq!(config(&app), before);
+                                assert!(!app.chart.can_undo());
+                            }
+                            continue;
+                        }
+                        if shared {
+                            continue;
+                        }
+                        if !grouped {
+                            open(&mut app, 2.0);
+                            choose(&mut app, "Merge with previous profile");
+                            assert_eq!(
+                                volumes(&app),
+                                [4.0],
+                                "{owner:?} {overlap:?} legacy {legacy}"
+                            );
+                            assert!(app.chart.undo());
+                            assert_eq!(volumes(&app), [2.0, 2.0]);
+                            assert_eq!(config(&app), before);
+                            assert!(!app.chart.can_undo());
+                            assert!(app.chart.redo());
+                            assert_eq!(volumes(&app), [4.0]);
+                        }
+                        open(&mut app, 3.0);
+                        choose(&mut app, "Split profile at selected period");
+                        assert_eq!(volumes(&app), [3.0, 1.0]);
+                        assert!(app.chart.undo());
+                        assert_eq!(
+                            volumes(&app),
+                            if grouped { vec![2.0, 2.0] } else { vec![4.0] }
+                        );
+                        if grouped {
+                            assert_eq!(config(&app), before);
+                            assert!(!app.chart.can_undo());
+                        }
+                        assert!(app.chart.redo());
+                        assert_eq!(volumes(&app), [3.0, 1.0]);
+                        open(&mut app, 0.0);
+                        choose(&mut app, "Reset merges and splits");
+                        assert_eq!(volumes(&app), vec![2.0, 2.0]);
+                        let reset = config(&app);
+                        assert!(app.chart.undo());
+                        assert_eq!(volumes(&app), [3.0, 1.0]);
+                        assert!(app.chart.redo());
+                        assert_eq!(config(&app), reset);
+                        // Splitting a plain second window keeps the original period letter and origin.
+                        if !grouped {
+                            let plain = config(&app);
+                            open(&mut app, 3.0);
+                            choose(&mut app, "Split profile at selected period");
+                            assert_eq!(volumes(&app), [2.0, 1.0, 1.0]);
+                            let profiles = to_tpo_profiles(
+                                app.chart.bars(SeriesId::MAIN),
+                                &config(&app),
+                                &app.chart.bar_clock(),
+                            );
+                            assert_eq!(
+                                profiles.iter().map(|p| p.session_date).collect::<Vec<_>>(),
+                                [bars[0].time, bars[2].time, bars[3].time]
+                            );
+                            assert!(
+                                profiles[2]
+                                    .letters
+                                    .iter()
+                                    .all(|letter| letter.letter == 'B')
+                            );
+                            assert!(app.chart.undo());
+                            assert_eq!(volumes(&app), [2.0, 2.0]);
+                            assert_eq!(config(&app), plain);
+                            assert!(app.chart.redo());
+                            assert_eq!(volumes(&app), [2.0, 1.0, 1.0]);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The demo's series settings reach the TPO chart type's statistics rows, hours, Letters and Blocks,
@@ -9872,7 +10228,8 @@ mod tests {
         assert!((one.y - y0).abs() < 2.0 || (three.y - y0).abs() < 2.0);
     }
 
-    /// The toolbar's real flyout toggles studies in both directions, including after undo.
+    /// The toolbar's real flyout toggles editable studies in both directions, including after
+    /// undo, and leaves locked studies shown.
     #[test]
     fn hide_indicator_menu_restores_studies_and_follows_undo() {
         let is_visible = |chart: &Chart, id| {
@@ -9892,6 +10249,10 @@ mod tests {
         let id = app
             .chart
             .add_indicator(Box::new(egui_charts::studies::SMA::new(7)));
+        let locked = app
+            .chart
+            .add_indicator(Box::new(egui_charts::studies::SMA::new(9)));
+        assert!(app.chart.set_indicator_user_edit_enabled(locked, false));
         let size = egui::vec2(1440.0, 900.0);
         let choose = |app: &mut DemoApp, label: &str| {
             app.drawing_toolbar.state.expanded_category = Some("Hide".into());
@@ -9923,12 +10284,14 @@ mod tests {
             let visible = !is_visible(&app.chart, id);
             choose(&mut app, label);
             assert_eq!(is_visible(&app.chart, id), visible, "{label}");
+            assert!(is_visible(&app.chart, locked), "{label}");
         }
         app.handle_top_toolbar(&ctx, TopToolbarAction::Undo);
         ui_frame(&ctx, size, vec![], |ui| {
             app.show_drawing_toolbar(ui, app.theme.chart.bg)
         });
         assert!(app.drawing_toolbar.state.hide_indicators);
+        assert!(!is_visible(&app.chart, id) && is_visible(&app.chart, locked));
         choose(&mut app, "Hide indicators");
         assert!(is_visible(&app.chart, id));
         app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
@@ -9955,6 +10318,17 @@ mod tests {
         let restored = app.chart.indicators().next().unwrap().0;
         choose(&mut app, "Hide indicators");
         assert!(!is_visible(&app.chart, restored));
+        let restored_locked = app
+            .chart
+            .indicators()
+            .find(|(_, study)| !study.user_edit_enabled())
+            .unwrap()
+            .0;
+        assert!(is_visible(&app.chart, restored_locked));
+        app.chart.set_indicators_hidden(true);
+        assert!(!is_visible(&app.chart, restored_locked));
+        choose(&mut app, "Hide indicators");
+        assert!(is_visible(&app.chart, restored) && is_visible(&app.chart, restored_locked));
     }
 
     /// The cursor menu switches show the chart's readout, which Show readout also sets, and its

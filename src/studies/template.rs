@@ -790,18 +790,28 @@ impl StudyTemplate {
                     }
                 }
             }
-            // Every TPO profile drew its midpoint before it had a setting, and shaded its volume
-            // rows by the TPO value area before the volume profile had settings.
-            "Time Price Opportunity" if !has("midpoint") || !has("volume_tpo_value_area") => {
-                if !has("midpoint") {
-                    template
-                        .inputs
-                        .push(("midpoint".to_owned(), InputValue::Toggle(true)));
-                }
-                if !has("volume_tpo_value_area") {
-                    template
-                        .inputs
-                        .push(("volume_tpo_value_area".to_owned(), InputValue::Toggle(true)));
+            // Older profiles keep their midpoint, volume shading, extreme single prints and layers.
+            "Time Price Opportunity"
+                if [
+                    "midpoint",
+                    "volume_tpo_value_area",
+                    "include_extreme_single_prints",
+                    "join_disjoint_custom_sessions",
+                ]
+                .iter()
+                .any(|id| !has(id)) =>
+            {
+                for (id, value) in [
+                    ("midpoint", true),
+                    ("volume_tpo_value_area", true),
+                    ("include_extreme_single_prints", true),
+                    ("join_disjoint_custom_sessions", false),
+                ] {
+                    if !has(id) && declares(id) {
+                        template
+                            .inputs
+                            .push((id.to_owned(), InputValue::Toggle(value)));
+                    }
                 }
             }
             // Missed pivots were swings before they could follow a period.
@@ -2544,6 +2554,8 @@ mod tests {
             extend_value_area_low: false,
             extend_single_prints: false,
             show_single_prints: false,
+            include_extreme_single_prints: true,
+            join_disjoint_custom_sessions: false,
             show_statistics: false,
             statistics_rows: crate::model::TPOStatisticsRows::default(),
             show_opening_range: true,
