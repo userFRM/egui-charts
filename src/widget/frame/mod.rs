@@ -628,6 +628,33 @@ impl Chart {
                     Pos2::new(layout.price_rect.right(), bottom),
                 )
             });
+        // The TPO statistics strip takes the foot of the price pane, above the time axis.
+        let pane_height = layout.price_rect.height();
+        let tpo_strip = statistics_rect
+            .is_none()
+            .then(|| self.tpo_statistics_strip_height(pane_height, footprint.is_some()))
+            .flatten()
+            .map(|height| {
+                let foot = layout
+                    .price_rect
+                    .with_min_y(layout.price_rect.bottom() - height);
+                let id = response.id.with("tpo_statistics_strip");
+                let edge = self.tpo_statistics_strip_handle(ui, id, foot, pane_height);
+                // A drag this frame moved the edge.
+                let height = self
+                    .tpo_statistics_strip_height(pane_height, footprint.is_some())
+                    .unwrap_or(height);
+                layout.price_rect.max.y -= height;
+                if self.shows_volume() {
+                    layout.volume_rect =
+                        super::volume::overlay_rect(layout.price_rect, &self.config);
+                }
+                (foot.with_min_y(layout.price_rect.bottom()), edge)
+            });
+        // The strip's edge owns its whole gesture, also once the drag has moved the edge.
+        let tpo_strip_interaction = tpo_strip.as_ref().is_some_and(|(_, edge)| {
+            edge.is_pointer_button_down_on() || edge.drag_stopped() || edge.clicked()
+        });
         let chart_rect = layout.price_rect;
 
         self.handle_secondary_axes(ui, rect, chart_rect);
@@ -776,7 +803,8 @@ impl Chart {
                 && self.drawings.curr_drawing.is_none()
                 && !self.zoom_mode_active
                 && !navigation_interaction
-                && !realtime_interaction,
+                && !realtime_interaction
+                && !tpo_strip_interaction,
         );
         // Before the empty-chart return below, so that a trail keeps fading on every frame.
         #[cfg(feature = "drawings")]
@@ -863,6 +891,7 @@ impl Chart {
                 || eraser_mode
                 || navigation_interaction
                 || realtime_interaction
+                || tpo_strip_interaction
                 || (axis_interaction && !price_button_interaction)
                 || self.menu_open
                 || egui::Popup::is_any_open(ui.ctx())
@@ -888,7 +917,11 @@ impl Chart {
             response.flags.remove(readout_flags);
             shown.flags.remove(readout_flags);
         }
-        if navigation_interaction || realtime_interaction || axis_interaction {
+        if navigation_interaction
+            || realtime_interaction
+            || tpo_strip_interaction
+            || axis_interaction
+        {
             response = ui.interact(
                 Rect::NOTHING,
                 response.id.with("navigation_input"),
@@ -3980,6 +4013,15 @@ impl Chart {
             self.readout_index = crosshair_x
                 .and_then(|x| coords.local_idx_at_x(x, visible_data.len()))
                 .map(|index| start_idx + index);
+            if let Some((strip, edge)) = &tpo_strip {
+                self.paint_tpo_statistics_strip(
+                    &painter,
+                    *strip,
+                    price_rect,
+                    start_idx..end_idx,
+                    edge,
+                );
+            }
             let selected = self.readout_index.unwrap_or_else(|| {
                 // The last bar with a value, before any whitespace bars at the end.
                 let shown = self.state.shown();

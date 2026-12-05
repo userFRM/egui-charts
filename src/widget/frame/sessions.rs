@@ -453,6 +453,135 @@ impl Chart {
             .and_then(|instrument| instrument.tick_size);
         self.tpo_division(&self.chart_type_params.tpo_config(tick))
     }
+
+    /// Height of the TPO chart type's statistics strip in a price pane `pane_height` points tall,
+    /// or `None` while it is not shown (`footprint`: a host footprint replaces the series).
+    pub(super) fn tpo_statistics_strip_height(
+        &self,
+        pane_height: f32,
+        footprint: bool,
+    ) -> Option<f32> {
+        let params = &self.chart_type_params;
+        if self.chart_type != crate::model::ChartType::TimePriceOpportunity
+            || !params.tpo_statistics
+            || !params.tpo_statistics_pane
+            || footprint
+            || !self.main_series_visible
+            || self.state.data().is_empty()
+        {
+            return None;
+        }
+        let height = tpo_strip_height(params.tpo_statistics_pane_height, pane_height);
+        (pane_height - height >= TPO_STRIP_MIN_HEIGHT).then_some(height)
+    }
+
+    /// The drag band on the strip's top edge: a drag moves the edge within the strip's limits and a
+    /// double click restores the default height. Hover only while panes are not resizable.
+    pub(super) fn tpo_statistics_strip_handle(
+        &mut self,
+        ui: &egui::Ui,
+        id: egui::Id,
+        strip: egui::Rect,
+        pane_height: f32,
+    ) -> egui::Response {
+        let band =
+            egui::Rect::from_x_y_ranges(strip.x_range(), strip.top() - 3.0..=strip.top() + 3.0);
+        if !self.pane_options.resizable {
+            return ui.interact(band, id, egui::Sense::hover());
+        }
+        let response = ui
+            .interact(band, id, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        // The height follows the whole drag from the press, so movement past a limit is kept.
+        if response.drag_started() {
+            ui.data_mut(|data| data.insert_temp(id, strip.height()));
+        }
+        if response.dragged()
+            && let Some((start, total)) = ui
+                .data(|data| data.get_temp::<f32>(id))
+                .zip(response.total_drag_delta())
+        {
+            self.chart_type_params.tpo_statistics_pane_height =
+                tpo_strip_height(start - total.y, pane_height);
+            ui.ctx().request_repaint();
+        }
+        if response.double_clicked() && !self.pane_collapse_click(ui.ctx()) {
+            self.chart_type_params.tpo_statistics_pane_height =
+                crate::model::ChartTypeParams::default().tpo_statistics_pane_height;
+            ui.ctx().request_repaint();
+        }
+        response
+    }
+
+    /// Paint the TPO statistics strip `strip` below the plot `plot` for the shown bars `visible`,
+    /// reading the profile of the crosshair bar, with the edge line in its hover colour while
+    /// `edge` is hovered or dragged.
+    pub(super) fn paint_tpo_statistics_strip(
+        &self,
+        painter: &egui::Painter,
+        strip: egui::Rect,
+        plot: egui::Rect,
+        visible: std::ops::Range<usize>,
+        edge: &egui::Response,
+    ) {
+        use crate::theme::ThemeExt;
+        let tick = self
+            .instrument()
+            .and_then(|instrument| instrument.tick_size);
+        let config = self.chart_type_params.tpo_config(tick);
+        let source = self.tpo_bars(&config);
+        let mapping = self.get_chart_mapping().with_rect(plot);
+        // The profile that opened before the next bar does: on a coarser chart a bar holds
+        // sessions that open after the bar's own time, and a bar between sessions reads the one
+        // before it.
+        let shown = self.state.shown();
+        let before = self
+            .readout_index
+            .and_then(|index| shown.get(index + 1))
+            .map(|bar| bar.time);
+        crate::chart::rendering::candles::tpo::render_statistics_strip(
+            painter,
+            strip,
+            source.bars,
+            source.visible(visible),
+            self.tpo_revision(),
+            (&source.config, tick),
+            &source.clock,
+            (plot, |i| mapping.index_to_x(source.chart_position(i))),
+            before,
+            |time| self.format_time(time),
+        );
+        let options = self.pane_options;
+        let color = if options.resizable && (edge.hovered() || edge.dragged()) {
+            options
+                .separator_hover_color
+                .unwrap_or(painter.ctx().global_style().visuals.selection.bg_fill)
+        } else {
+            options
+                .separator_color
+                .unwrap_or(painter.ctx().active_theme().chart.grid_line)
+        };
+        let line = egui::Rect::from_min_max(
+            strip.left_top(),
+            egui::pos2(strip.right(), strip.top() + 1.0),
+        );
+        painter.rect_filled(line, 0.0, color);
+    }
+}
+
+/// Smallest height of the TPO statistics strip, and of the plot it leaves, in points.
+const TPO_STRIP_MIN_HEIGHT: f32 = 24.0;
+
+/// The TPO statistics strip's drawn height for a `saved` height in a price pane `pane_height`
+/// points tall: between the smallest height and half the pane, the default when not finite.
+fn tpo_strip_height(saved: f32, pane_height: f32) -> f32 {
+    let saved = Some(saved)
+        .filter(|height| height.is_finite())
+        .unwrap_or(crate::model::ChartTypeParams::default().tpo_statistics_pane_height);
+    saved.clamp(
+        TPO_STRIP_MIN_HEIGHT,
+        (pane_height * 0.5).max(TPO_STRIP_MIN_HEIGHT),
+    )
 }
 
 /// The sessions of `clock` that the bars `shown` of `bars` belong to, each from the open of its
@@ -797,6 +926,182 @@ mod tests {
         }
     }
 
+    /// The bars of `tpo_level_tags_mark_only_the_latest_profile`, with the statistics in the
+    /// strip below the plot: five half-hour bars leave each session too narrow for its table.
+    #[cfg(feature = "studies")]
+    fn tpo_strip_chart() -> crate::widget::Chart {
+        use crate::model::{Bar, BarData, ChartType, Instrument, Timeframe};
+        let start: chrono::DateTime<chrono::Utc> = "2024-01-02T14:30:00Z".parse().unwrap();
+        let bars = [
+            (0, 100.25, 101.0, 100.0, 100.75),
+            (30, 100.25, 101.0, 100.0, 100.75),
+            (1440, 110.5, 112.0, 110.0, 111.0),
+            (1470, 111.0, 112.0, 110.0, 111.5),
+            (1500, 111.0, 111.0, 111.0, 111.0),
+        ]
+        .into_iter()
+        .map(|(m, o, h, l, c)| Bar::new(start + chrono::Duration::minutes(m), o, h, l, c, 1.0))
+        .collect();
+        let mut chart = crate::widget::Chart::new(BarData::from_bars(bars));
+        chart.set_timeframe(Timeframe::Min30);
+        chart.set_instrument(Some(Instrument::new("ES").with_tick_size(0.25)));
+        chart.set_chart_type(ChartType::TimePriceOpportunity);
+        let saved = serde_json::json!({
+            "tpo_row_ticks": 4, "tpo_statistics": true, "tpo_statistics_pane": true
+        });
+        chart.set_chart_type_params(serde_json::from_value(saved).unwrap());
+        chart.config_mut().show_volume = false;
+        chart
+    }
+
+    /// The strip below the plot shows the newest profile in view (day two, POC 111), and the
+    /// profile of the crosshair bar while the pointer is over the plot or the strip (day one,
+    /// POC 100), in the theme's colours.
+    #[cfg(feature = "studies")]
+    #[test]
+    fn tpo_statistics_strip_follows_the_crosshair_below_narrow_sessions() {
+        let day = |text: &str| text.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let (one, two) = (day("2024-01-02T14:30:00Z"), day("2024-01-03T14:30:00Z"));
+        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+            let mut chart = tpo_strip_chart();
+            let ctx = egui::Context::default();
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let painted = shapes(&ctx, &mut chart, 0.0, vec![]);
+            let plot = chart.get_rendered_price_rect();
+            let strip = Rect::from_min_max(
+                plot.left_bottom(),
+                Pos2::new(plot.right(), plot.bottom() + 64.0),
+            );
+            assert!(painted.iter().any(|shape| matches!(shape, Shape::Rect(r)
+                if r.fill == theme.chart.bg
+                    && (r.rect.min - strip.min).length() < 0.5
+                    && (r.rect.max - strip.max).length() < 0.5)));
+            let texts = |painted: &[Shape]| -> Vec<(String, egui::Color32)> {
+                painted
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        Shape::Text(t) if strip.contains(t.pos) => {
+                            Some((t.galley.text().to_owned(), t.fallback_color))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let has = |texts: &[(String, egui::Color32)], text: &str| {
+                texts.iter().any(|(painted, _)| painted == text)
+            };
+            let newest = texts(&painted);
+            assert!(has(&newest, &chart.format_time(two)), "{newest:?}");
+            assert!(
+                has(&newest, "111.00") && !has(&newest, "100.00"),
+                "{newest:?}"
+            );
+            assert!(
+                newest
+                    .iter()
+                    .any(|(text, color)| text == "POC" && *color == theme.chart.axis_text)
+            );
+            let x = chart.time_to_x(one).unwrap();
+            for (frame, y) in [(1.0, plot.center().y), (2.0, strip.center().y)] {
+                let moved = vec![Event::PointerMoved(Pos2::new(x, y))];
+                let hovered = texts(&shapes(&ctx, &mut chart, frame, moved));
+                assert!(has(&hovered, &chart.format_time(one)), "{hovered:?}");
+                assert!(
+                    has(&hovered, "100.00") && !has(&hovered, "111.00"),
+                    "{hovered:?}"
+                );
+            }
+        }
+    }
+
+    /// Dragging the strip's top edge sets the saved height within half the price pane, a saved
+    /// height restores the same plot, a double click restores 64 points, and a host lock on pane
+    /// sizes keeps the edge still.
+    #[cfg(feature = "studies")]
+    #[test]
+    fn tpo_statistics_strip_resizes_from_its_top_edge_and_restores_its_height() {
+        use egui::{Modifiers, PointerButton};
+        let height = |chart: &crate::widget::Chart| {
+            serde_json::to_value(chart.chart_type_params()).unwrap()["tpo_statistics_pane_height"]
+                .as_f64()
+        };
+        let press = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        let mut time = 0.0;
+        let mut run =
+            |ctx: &egui::Context, chart: &mut crate::widget::Chart, events: Vec<Event>| {
+                time += 0.1;
+                shapes(ctx, chart, time, events);
+            };
+        let drag = |run: &mut dyn FnMut(&egui::Context, &mut crate::widget::Chart, Vec<Event>),
+                    ctx: &egui::Context,
+                    chart: &mut crate::widget::Chart,
+                    from: Pos2,
+                    up: f32| {
+            let to = from - egui::vec2(0.0, up);
+            for events in [
+                vec![Event::PointerMoved(from)],
+                vec![press(from, true)],
+                vec![Event::PointerMoved(to)],
+                vec![press(to, false)],
+                vec![],
+            ] {
+                run(ctx, chart, events);
+            }
+        };
+        let ctx = egui::Context::default();
+        let mut chart = tpo_strip_chart();
+        run(&ctx, &mut chart, vec![]);
+        let plot0 = chart.get_rendered_price_rect();
+        let pane = plot0.height() + 64.0;
+        let edge = Pos2::new(plot0.center().x, plot0.bottom());
+
+        drag(&mut run, &ctx, &mut chart, edge, 30.0);
+        assert_eq!(height(&chart), Some(94.0));
+        let bottom = chart.get_rendered_price_rect().bottom();
+        assert!((bottom - (plot0.bottom() - 30.0)).abs() < 0.5, "{bottom}");
+
+        drag(
+            &mut run,
+            &ctx,
+            &mut chart,
+            edge - egui::vec2(0.0, 30.0),
+            400.0,
+        );
+        let dragged = height(&chart).unwrap();
+        assert!(
+            (dragged - f64::from(pane) / 2.0).abs() < 0.01,
+            "{dragged} of {pane}"
+        );
+
+        let saved = serde_json::to_value(chart.chart_type_params()).unwrap();
+        let mut restored = tpo_strip_chart();
+        restored.set_chart_type_params(serde_json::from_value(saved).unwrap());
+        shapes(&egui::Context::default(), &mut restored, 0.0, vec![]);
+        let (left, right) = (
+            restored.get_rendered_price_rect().bottom(),
+            chart.get_rendered_price_rect().bottom(),
+        );
+        assert!((left - right).abs() < 0.5, "{left} {right}");
+
+        let edge = Pos2::new(edge.x, right);
+        run(&ctx, &mut chart, vec![Event::PointerMoved(edge)]);
+        for pressed in [true, false, true, false] {
+            run(&ctx, &mut chart, vec![press(edge, pressed)]);
+        }
+        run(&ctx, &mut chart, vec![]);
+        assert_eq!(height(&chart), Some(64.0));
+
+        chart.pane_options_mut().resizable = false;
+        let edge = Pos2::new(edge.x, plot0.bottom());
+        drag(&mut run, &ctx, &mut chart, edge, 30.0);
+        assert_eq!(height(&chart), Some(64.0));
+    }
+
     #[cfg(feature = "studies")]
     #[test]
     fn tpo_study_draws_the_table_of_its_statistics_input() {
@@ -818,8 +1123,11 @@ mod tests {
             ("value_area_high", "value_area_low", "value_area_pair"),
             ("tpos_above", "tpos_below", "tpo_pair"),
         ];
-        // Painted count of each row's label; `POC` is also a level caption.
-        let paint = |study: bool, statistics: bool, flipped: Option<(&str, bool)>| {
+        // Painted count of each row's label; `POC` is also a level caption. The chart type's
+        // `pane` draws the table in the strip below the plot only.
+        let paint = |(study, pane): (bool, bool),
+                     statistics: bool,
+                     flipped: Option<(&str, bool)>| {
             // One session wide enough to leave the table room before the plot's edge.
             let bars = (0..40)
                 .map(|i| {
@@ -841,12 +1149,18 @@ mod tests {
             } else {
                 chart.set_chart_type(ChartType::TimePriceOpportunity);
                 let mut saved = serde_json::json!({"tpo_statistics": statistics});
+                if pane {
+                    saved["tpo_statistics_pane"] = true.into();
+                }
                 if let Some((name, show)) = flipped {
                     saved["tpo_statistics_rows"] = serde_json::json!({ name: show });
                 }
                 chart.set_chart_type_params(serde_json::from_value(saved).unwrap());
             }
             let painted = shapes(&egui::Context::default(), &mut chart, 0.0, vec![]);
+            let plot = chart.get_rendered_price_rect();
+            assert!(painted.iter().all(|s| !pane
+                || !matches!(s, Shape::Text(t) if t.galley.text() == "Rotation" && t.pos.y < plot.bottom())));
             rows.iter()
                 .map(|(_, label, _)| {
                     painted
@@ -856,7 +1170,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        for study in [false, true] {
+        for study in [(false, false), (false, true), (true, false)] {
             let rotation = rows
                 .iter()
                 .position(|(name, ..)| *name == "rotation_factor");
@@ -878,7 +1192,7 @@ mod tests {
                     None if *shown => expected[index(name)] -= 1,
                     None => expected[index(name)] += 1,
                 }
-                assert_eq!(counts, expected, "{name}, study {study}");
+                assert_eq!(counts, expected, "{name}, study and pane {study:?}");
             }
         }
     }

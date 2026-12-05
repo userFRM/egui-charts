@@ -1368,12 +1368,22 @@ pub struct ChartTypeParams {
     /// painted while the levels and overlays still are. With letters on and blocks off, letters
     /// are painted alone in their period colours, and as blocks where they do not fit.
     pub tpo_blocks: bool,
-    /// TPO: draw the session statistics table below each profile.
+    /// TPO: draw the session statistics table below each profile, or in the strip of
+    /// `tpo_statistics_pane`.
     pub tpo_statistics: bool,
     /// TPO: rows of the statistics table, as in
     /// [`TPOConfig::statistics_rows`](super::TPOConfig::statistics_rows). Settings saved without
     /// this field keep the six rows the table always had.
     pub tpo_statistics_rows: super::TPOStatisticsRows,
+    /// TPO: show the statistics table in a strip at the foot of the price pane instead of below
+    /// each profile, while `tpo_statistics` is on. The strip spans the plot and shows the
+    /// profile under the crosshair, else the newest profile in view, with the rows of
+    /// `tpo_statistics_rows`. Off by default and in settings saved without it.
+    pub tpo_statistics_pane: bool,
+    /// TPO: height of the statistics strip in points, 64 by default and in settings saved
+    /// without it. Dragging the strip's top edge sets it. The chart draws the strip between 24
+    /// points and half the price pane, and draws 64 for a value that is not finite.
+    pub tpo_statistics_pane_height: f32,
     /// TPO: colour blocks along `tpo_block_colors`; off uses `tpo_block_color`. On by default.
     pub tpo_colored_blocks: bool,
     /// TPO: the four colours of [`TPOConfig::period_colors`](super::TPOConfig::period_colors).
@@ -1534,6 +1544,8 @@ impl Default for ChartTypeParams {
             tpo_blocks: true,
             tpo_statistics: false,
             tpo_statistics_rows: super::TPOStatisticsRows::default(),
+            tpo_statistics_pane: false,
+            tpo_statistics_pane_height: 64.0,
             tpo_colored_blocks: true,
             tpo_block_colors: [
                 egui::Color32::from_rgb(214, 56, 100),
@@ -1615,7 +1627,8 @@ impl ChartTypeParams {
             split_periods: self.tpo_split_periods,
             show_single_prints: self.tpo_single_prints,
             show_midpoint: self.tpo_midpoint,
-            show_statistics: self.tpo_statistics,
+            // The strip below the plot shows the table instead.
+            show_statistics: self.tpo_statistics && !self.tpo_statistics_pane,
             statistics_rows: self.tpo_statistics_rows,
             color_mode: if self.tpo_colored_blocks {
                 super::TPOColorMode::ByPeriod
