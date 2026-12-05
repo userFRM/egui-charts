@@ -19,7 +19,7 @@ use egui_charts::ui::timeframe_toolbar::{
 use egui_charts::ui::top_toolbar::{ChartTypePreferences, TimeframePreferences, TopToolbarAction};
 use egui_charts::ui_kit::dialog::DialogFooter;
 use egui_charts::ui_kit::modal::Modal;
-use egui_charts::widget::{SeriesId, ShortcutRequest, VisibleTimeRange};
+use egui_charts::widget::{SeriesId, ShortcutRequest, VisibleRangeMargin, VisibleTimeRange};
 
 /// The zones the time zone menu offers, when the build can resolve them.
 const ZONES: [&str; 2] = ["UTC", "America/New_York"];
@@ -208,17 +208,30 @@ impl Terminal {
         }
     }
 
-    /// Fits the bars of the lookback `range` to the plot, and the synchronised charts to the
-    /// resulting time span.
+    /// Fits the bars of the lookback `range` and the configured right margin to the plot, and
+    /// the synchronised charts to the resulting time span.
     fn fit_date_range(&mut self, range: DateRange) {
         let chart = self.chart_mut();
-        let visible = visible_bars_for_range(range, chart.bars(SeriesId::MAIN));
-        let width = chart.get_rendered_price_rect().width();
-        // Include the latest slot in the scale's exclusive data range.
-        let spacing = (width - 1.0).max(1.0) / (visible.max(1) as f32 + 0.5);
-        chart.disable_tracking_mode();
-        chart.apply_synced_time_scale(spacing, 0.5);
-        if self.layout.sync.sync_date_range
+        let bars = chart.bars(SeriesId::MAIN);
+        let oldest = bars.len() - visible_bars_for_range(range, bars);
+        let Some((oldest, newest)) = bars.get(oldest).zip(bars.last()) else {
+            return;
+        };
+        let (oldest, newest) = (oldest.time, newest.time);
+        // A price-based chart's newest element can open before the lookback; show it then.
+        let element = chart.time_at_index(chart.state().time_scale().base_idx());
+        let start = element.map_or(oldest, |time| time.min(oldest));
+        // The left side of the slot, the first of those sharing its time.
+        let Some(from) = chart
+            .time_to_index(start)
+            .and_then(|index| chart.index_to_time(index - 0.5))
+        else {
+            return;
+        };
+        if chart.set_visible_time_range_with(
+            VisibleTimeRange::new(from, newest),
+            VisibleRangeMargin::Configured,
+        ) && self.layout.sync.sync_date_range
             && let Some(span) = self.chart().visible_time_range()
         {
             self.apply_span(span);
@@ -502,6 +515,7 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, vec2};
     use egui_charts::data::Datafeed;
+    use egui_charts::widget::MismatchDirection;
     use std::sync::Arc;
 
     fn terminal(symbol: &str, timeframe: Timeframe) -> Terminal {
@@ -761,8 +775,9 @@ mod tests {
                     shown_start.abs_diff(start) <= 1,
                     "{range:?} {shown_start} {shown_end} {start} {end}"
                 );
-                let expected =
-                    (chart.get_rendered_price_rect().width() - 1.0) / ((end - start) as f32 + 0.5);
+                let margin = chart.chart_options().time_scale.right_offset;
+                let expected = (chart.get_rendered_price_rect().width() - 1.0)
+                    / ((end - start) as f32 + margin);
                 assert!((chart.get_time_scale_state().0 - expected).abs() < 0.001);
             }
             terminal.charts.push(
@@ -810,6 +825,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A date range ends at the newest bar followed by the configured right margin, in bars or
+    /// pixels, with the oldest slot of its lookback starting at the left edge.
+    #[test]
+    fn date_ranges_keep_the_configured_right_margin() {
+        for (pixels, sync) in [(None, false), (None, true), (Some(120.0), false)] {
+            let mut terminal = terminal("AAPL", Timeframe::Hour1);
+            let mut options = terminal.chart().chart_options().clone();
+            options.time_scale.min_bar_spacing = 0.01;
+            options.time_scale.right_offset = 8.0;
+            options.time_scale.right_offset_pixels = pixels;
+            terminal.chart_mut().set_chart_options(options);
+            terminal.layout.sync.sync_date_range = sync;
+            terminal.top_toolbar.chart_grid_selector.sync = terminal.layout.sync.clone();
+            frame(&mut terminal, SIZE, vec![]);
+            for (range, bars) in [(DateRange::Day1, Some(25)), (DateRange::All, None)] {
+                terminal.run(Action::BottomBar(TimeframeToolbarAction::DateRangeChanged(
+                    range,
+                )));
+                frame(&mut terminal, SIZE, vec![]);
+                let chart = terminal.chart();
+                let end = chart.bars(SeriesId::MAIN).len();
+                let start = bars.map_or(0, |bars| end - bars);
+                let (spacing, offset) = chart.get_time_scale_state();
+                let margin = pixels.map_or(8.0, |pixels| pixels / spacing);
+                assert!(
+                    (offset - margin).abs() < 0.01,
+                    "{range:?} {pixels:?} {sync}: {offset} bars, {margin} expected"
+                );
+                let left = chart
+                    .x_to_index(chart.get_rendered_price_rect().left())
+                    .unwrap();
+                assert!(
+                    (left - (start as f64 - 0.5)).abs() < 0.01,
+                    "{range:?} {pixels:?} {sync}: left edge at {left}"
+                );
+            }
+        }
+    }
+
+    /// A price-based chart whose newest element opened before the lookback starts, as after a
+    /// flat spell on Renko, shows the elements of its time and the margin.
+    #[test]
+    fn date_ranges_after_the_newest_element_show_it() {
+        let mut terminal = terminal("AAPL", Timeframe::Hour1);
+        let start = Utc.with_ymd_and_hms(2025, 12, 1, 0, 0, 0).unwrap();
+        // The price rises for 100 hours, then holds for more than the day shown.
+        let bars: Vec<_> = (0..200)
+            .map(|i| {
+                let price = 100.0 + 3.0 * f64::from(i.min(100));
+                let time = start + Duration::hours(i.into());
+                Bar::new(time, price, price, price, price, 1.0)
+            })
+            .collect();
+        terminal.chart_mut().set_chart_type(ChartType::Renko);
+        assert!(terminal.chart_mut().set_data(SeriesId::MAIN, bars));
+        frame(&mut terminal, SIZE, vec![]);
+        terminal.run(Action::BottomBar(TimeframeToolbarAction::DateRangeChanged(
+            DateRange::Day1,
+        )));
+        frame(&mut terminal, SIZE, vec![]);
+        let chart = terminal.chart();
+        // One hour of the rise draws several bricks, all opening at its time.
+        let last = chart.state().time_scale().base_idx();
+        let first = chart
+            .time_index_at(chart.time_at_index(last).unwrap(), MismatchDirection::Exact)
+            .unwrap();
+        assert!(first < last);
+        let left = chart
+            .x_to_index(chart.get_rendered_price_rect().left())
+            .unwrap();
+        assert!((left - (first as f64 - 0.5)).abs() < 0.01, "{left} {first}");
+        let margin = chart.chart_options().time_scale.right_offset;
+        assert!((chart.get_time_scale_state().1 - margin).abs() < 0.01);
     }
 
     /// A range interval shows range bars sized in the instrument's ticks. The test feed gives no
