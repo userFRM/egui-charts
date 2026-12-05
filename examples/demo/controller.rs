@@ -115,7 +115,9 @@ use egui_charts::ui::widget_bar::{RightBarIcon, WidgetBar, WidgetBarAction};
 use egui_charts::ui_kit::EmptyState;
 use egui_charts::ui_kit::notifications::{NotificationPanel, Toasts};
 use egui_charts::widget::settings::ChartSettingsState;
-use egui_charts::widget::{ChartLayoutMode, LayoutCopy, SeriesId};
+use egui_charts::widget::{
+    ChartLayoutMode, LayoutCopy, SeriesId, VisibleRangeMargin, VisibleTimeRange,
+};
 use live::LiveFeed;
 use std::sync::Arc;
 
@@ -4143,14 +4145,27 @@ impl DemoApp {
         }
     }
 
-    /// Fits the lookback to the plot and sends its span to the linked charts.
+    /// Fits the lookback to the plot, keeping the chart's right margin after the newest bar,
+    /// and sends its span to the linked charts.
     fn fit_date_range(&mut self, range: DateRange) {
-        let visible = visible_bars_for_range(range, self.chart.bars(SeriesId::MAIN));
-        let width = self.chart.get_rendered_price_rect().width();
-        // Include the latest slot in the scale's exclusive data range.
-        let spacing = (width - 1.0).max(1.0) / (visible.max(1) as f32 + 0.5);
+        let bars = self.chart.bars(SeriesId::MAIN);
+        let Some(newest) = bars.last().map(|bar| bar.time) else {
+            return;
+        };
+        let oldest = bars[bars.len() - visible_bars_for_range(range, bars).max(1)].time;
+        // From the left side of the oldest bar's slot, so that bar shows whole.
+        let Some(from) = self
+            .chart
+            .time_to_index(oldest)
+            .and_then(|index| self.chart.index_to_time(index - 0.5))
+        else {
+            return;
+        };
         self.chart.disable_tracking_mode();
-        self.chart.apply_synced_time_scale(spacing, 0.5);
+        self.chart.set_visible_time_range_with(
+            VisibleTimeRange::new(from, newest),
+            VisibleRangeMargin::Configured,
+        );
         if (self.layout.sync.sync_date_range || self.layout.sync.sync_time_axis)
             && let Some(range) = self.chart.visible_time_range()
         {
@@ -19302,12 +19317,14 @@ mod tests {
                         let (shown_start, shown_end) = app.chart.state().visible_range();
                         assert_eq!(shown_end, end, "{range:?}");
                         assert!(shown_start.abs_diff(start) <= 1, "{range:?}");
-                        let expected = (app.chart.get_rendered_price_rect().width() - 1.0)
-                            / ((end - start) as f32 + 0.5);
-                        assert!(
-                            (app.chart.get_time_scale_state().0 - expected).abs() < 0.001,
-                            "{range:?}"
-                        );
+                        // The bars share the plot less the configured margin, which follows them.
+                        let margin = app.chart.chart_options().time_scale.right_offset_pixels;
+                        let margin = margin.unwrap();
+                        let expected = (app.chart.get_rendered_price_rect().width() - 1.0 - margin)
+                            / (end - start) as f32;
+                        let (spacing, offset) = app.chart.get_time_scale_state();
+                        assert!((spacing - expected).abs() < 0.001, "{range:?}");
+                        assert!((offset * spacing - margin).abs() < 0.01, "{range:?}");
                     }
                     if !replay {
                         app.switch_timeframe(Timeframe::Hour1);
@@ -19372,8 +19389,9 @@ mod tests {
             assert_eq!(app.chart.timeframe(), Some(Timeframe::Month1));
             let count = app.chart.bars(SeriesId::MAIN).len();
             assert!(count > 0);
-            let expected =
-                (app.chart.get_rendered_price_rect().width() - 1.0) / (count as f32 + 0.5);
+            let margin = app.chart.chart_options().time_scale.right_offset_pixels;
+            let expected = (app.chart.get_rendered_price_rect().width() - 1.0 - margin.unwrap())
+                / count as f32;
             assert!(
                 (app.chart.get_time_scale_state().0 - expected).abs() < 0.001,
                 "{prior:?}"
@@ -19408,7 +19426,8 @@ mod tests {
         let (start, end) = app.chart.state().visible_range();
         assert!(start <= 1);
         assert_eq!(end, 2);
-        let expected = (app.chart.get_rendered_price_rect().width() - 1.0) / 2.5;
+        let margin = app.chart.chart_options().time_scale.right_offset_pixels;
+        let expected = (app.chart.get_rendered_price_rect().width() - 1.0 - margin.unwrap()) / 2.0;
         assert!((app.chart.get_time_scale_state().0 - expected).abs() < 0.001);
         assert!(
             !app.toasts
