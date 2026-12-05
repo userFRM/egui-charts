@@ -1446,7 +1446,7 @@ impl ChartLayout {
     }
 
     /// The chart slot shown alone in place of the preset, by Alt+Enter, an Alt (Option) plot
-    /// click in a grid with drawing support, or [`Self::set_maximized`]; `None` while the preset shows.
+    /// click in a grid, or [`Self::set_maximized`]; `None` while the preset shows.
     pub fn maximized(&self) -> Option<usize> {
         self.maximized
     }
@@ -2112,8 +2112,8 @@ impl ChartLayout {
     /// With more than one chart, Tab and Shift+Tab activate and focus the next and previous chart
     /// in slot order, skipping detached ones and wrapping at the ends; while a chart is maximized,
     /// that chart is shown maximized instead. Alt+Enter in a grid shows the active chart alone and
-    /// restores the preset. With drawing support, an Alt (Option) click without movement on a
-    /// grid chart's plot does the same for that chart, while an Alt drag still marks it.
+    /// restores the preset. An Alt (Option) click without movement on a grid chart's plot does
+    /// the same for that chart; with drawing support an Alt drag still marks it.
     /// These keys stay with the layout even when the host drains
     /// [`Chart::take_shortcut_requests`] first; with one chart they reach the host.
     /// Its header and corner menu offer independent symbol and interval groups; the corner menu
@@ -5757,9 +5757,9 @@ mod tests {
     }
 
     /// An Alt click toggles a grid tile without leaving a dot; a drag, a single chart,
-    /// tabs and a plain Demonstration click keep their marks.
+    /// tabs and a plain Demonstration click keep their marks. Without drawing support no row
+    /// leaves a mark.
     #[test]
-    #[cfg(feature = "drawings")]
     fn alt_click_toggles_a_tile_and_alt_drag_marks() {
         use crate::config::CrosshairStyle;
         use egui::Modifiers;
@@ -5854,7 +5854,7 @@ mod tests {
             assert_eq!(
                 shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Circle(c) if c.radius == 5.0 && c.center == p)),
-                dot,
+                dot && cfg!(feature = "drawings"),
                 "{row}: mark"
             );
             if expected.is_some() {

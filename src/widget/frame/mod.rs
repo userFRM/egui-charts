@@ -729,8 +729,7 @@ impl Chart {
             self.zoom_mode_active = false;
         }
         #[cfg(not(feature = "drawings"))]
-        let (is_drawing_interaction, drawing_gesture, edit_interaction, marking) =
-            (false, false, false, false);
+        let (is_drawing_interaction, drawing_gesture, edit_interaction) = (false, false, false);
         #[cfg(feature = "drawings")]
         if self.drawings.selection_area().is_some_and(|area| {
             area.pane
@@ -758,7 +757,6 @@ impl Chart {
         );
         // A mark owns its gesture, so a drag paints rather than pans or moves a drawing. A press
         // on another pane reaches that pane's plot, which time navigation reads below as well.
-        #[cfg(feature = "drawings")]
         let mark_response =
             shared_plot.map_or_else(|| response.clone(), |plot| response.union(plot.clone()));
         #[cfg(feature = "drawings")]
@@ -794,6 +792,22 @@ impl Chart {
                 self.layout_alt_click = Some(true);
                 self.cursor_modes.move_pointer(None);
             }
+        }
+        // Without drawing support nothing marks the plot, but an Alt (Option) click on a grid
+        // chart's plot still maximizes or restores it and, like a mark, keeps the selection.
+        #[cfg(not(feature = "drawings"))]
+        let marking = self.layout_alt_click.is_some()
+            && !self.zoom_mode_active
+            && !navigation_interaction
+            && !realtime_interaction
+            && mark_response.clicked_by(egui::PointerButton::Primary)
+            && mark_response
+                .interact_pointer_pos()
+                .is_some_and(|pos| hover_rect.contains(pos))
+            && ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command);
+        #[cfg(not(feature = "drawings"))]
+        if marking {
+            self.layout_alt_click = Some(true);
         }
         // The gestures that own the pointer wherever they began.
         #[cfg(feature = "drawings")]
