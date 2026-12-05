@@ -180,13 +180,47 @@ impl SettingsDialog {
                         );
                     }
                     let label_width = Self::label_width(ui, theme);
+                    let mut bar_colors = if bars {
+                        let style = &self
+                            .settings
+                            .chart_type_params
+                            .as_ref()
+                            .expect("bars controls above ensure chart_type_params")
+                            .styles
+                            .bars;
+                        let shown = [
+                            crate::model::or_candle(
+                                style.up_color,
+                                self.settings.candle_colors.body_up,
+                            ),
+                            crate::model::or_candle(
+                                style.down_color,
+                                self.settings.candle_colors.body_down,
+                            ),
+                        ];
+                        if !self.color_picker_states.body_up.is_open {
+                            self.color_picker_states.body_up.sel_color = shown[0];
+                        }
+                        if !self.color_picker_states.body_down.is_open {
+                            self.color_picker_states.body_down.sel_color = shown[1];
+                        }
+                        shown
+                    } else {
+                        [Color32::TRANSPARENT; 2]
+                    };
+                    let mut bar_picked = [false; 2];
                     let colors = &mut self.settings.candle_colors;
                     let pickers = &mut self.color_picker_states;
+                    let [bar_up, bar_down] = &mut bar_colors;
                     for (label, shown, [up, down], [up_picker, down_picker], [up_id, down_id]) in [
                         (
                             if bars { "Up and down colors" } else { "Body" },
                             &mut colors.show_body,
-                            [&mut colors.body_up, &mut colors.body_down],
+                            if bars {
+                                [bar_up, bar_down]
+                            } else {
+                                [&mut colors.body_up, &mut colors.body_down]
+                            },
                             [&mut pickers.body_up, &mut pickers.body_down],
                             ["body_up", "body_down"],
                         ),
@@ -232,10 +266,14 @@ impl SettingsDialog {
                                 DESIGN_TOKENS.sizing.settings_dialog.button_height;
                             ui.add_enabled_ui(!candles || *shown, |ui| {
                                 ui.label_inputs_by(checkbox.id, |ui| {
-                                    for (color, picker, id) in
+                                    for (side, (color, picker, id)) in
                                         [(up, up_picker, up_id), (down, down_picker, down_id)]
+                                            .into_iter()
+                                            .enumerate()
                                     {
-                                        pick_color(ui, picker, id, color);
+                                        if pick_color(ui, picker, id, color) && bars {
+                                            bar_picked[side] = true;
+                                        }
                                     }
                                 });
                             });
@@ -243,18 +281,19 @@ impl SettingsDialog {
                         ui.add_space(theme.spacing.sm);
                     }
                     if bars {
-                        styled_checkbox(
-                            ui,
-                            &mut self
-                                .settings
-                                .chart_type_params
-                                .get_or_insert_with(Default::default)
-                                .styles
-                                .bars
-                                .thin_bars,
-                            "Thin bars",
-                            theme.ui.text,
-                        );
+                        let style = &mut self
+                            .settings
+                            .chart_type_params
+                            .get_or_insert_with(Default::default)
+                            .styles
+                            .bars;
+                        if bar_picked[0] {
+                            style.up_color = bar_colors[0];
+                        }
+                        if bar_picked[1] {
+                            style.down_color = bar_colors[1];
+                        }
+                        styled_checkbox(ui, &mut style.thin_bars, "Thin bars", theme.ui.text);
                     }
 
                     ui.add_space(ui.active_theme().spacing.xxl);
@@ -1733,8 +1772,13 @@ mod tests {
                     let ctx = Context::default();
                     crate::theme::apply_to_egui(&ctx, &theme);
                     let mut chart = chart_of(ChartType::Bars, &bars);
+                    let mut base = BarsStyle::default();
+                    (base.up_color, base.down_color) = (up, down);
+                    let mut initial = chart.chart_type_params().clone();
+                    initial.styles.bars = base.clone();
+                    chart.set_chart_type_params(initial);
                     edit(&ctx, &mut chart, &theme, &[label], accept);
-                    let mut expected = BarsStyle::default();
+                    let mut expected = base.clone();
                     if accept {
                         change(&mut expected);
                     }
@@ -1781,7 +1825,7 @@ mod tests {
                         )
                         .unwrap();
                         assert!(chart.undo());
-                        assert_eq!(chart.chart_type_params().styles.bars, BarsStyle::default());
+                        assert_eq!(chart.chart_type_params().styles.bars, base);
                         assert!(chart.redo());
                         chart.restore(&saved).unwrap();
                         assert_eq!(chart.chart_type_params().styles.bars, expected);
@@ -2349,7 +2393,12 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
-            let (up, down) = (chart.config().bullish_color, chart.config().bearish_color);
+            let styles = &chart.chart_type_params().styles;
+            let (up, down) = if kind == ChartType::Renko {
+                (styles.renko.up_color, styles.renko.down_color)
+            } else {
+                (styles.line_break.up_color, styles.line_break.down_color)
+            };
             let expected = |top| [vec![Some(top); rising], vec![Some(down); falling]].concat();
             assert_eq!(borders(&mut chart, 0.0), expected(up), "{kind:?} unset");
 
@@ -2380,7 +2429,7 @@ mod tests {
                 .unwrap()
                 .click();
             harness.run();
-            // The rising Body well comes first, then the Border well that Custom up enabled.
+            // The rising colour well comes first, then the Border well that Custom up enabled.
             let [r, g, b, _] = up.to_srgba_unmultiplied();
             harness
                 .get_all_by_role_and_label(Role::ColorWell, &format!("#{r:02X}{g:02X}{b:02X}"))
@@ -2405,10 +2454,10 @@ mod tests {
         }
     }
 
-    /// Choosing a palette colour for an HLC area fill, a column colour, a Baseline fill at the
-    /// base or a TPO volume value area colour keeps its opacity, which has no control of its own,
-    /// and leaves the other colours alone; the TPO line's theme default is picked over opaque.
-    /// Expected: white at the seeded alpha, or opaque white.
+    /// Choosing a palette colour for an HLC area fill, a column colour, a Bars colour, a Baseline
+    /// fill at the base or a TPO volume value area colour keeps its opacity, which has no control
+    /// of its own, and leaves the candle and other colours alone; the TPO line's theme default is
+    /// picked over opaque. Expected: white at the seeded alpha, or opaque white.
     #[test]
     fn palette_colour_keeps_the_fill_and_column_opacity() {
         use crate::model::{ChartTypeParams, HlcAreaStyle, LinePlotStyle};
@@ -2425,7 +2474,7 @@ mod tests {
             fn(&ChartTypeParams) -> Color32,
             [u8; 4],
         );
-        let rows: [Row; 5] = [
+        let rows: [Row; 6] = [
             (
                 ChartType::HlcArea,
                 |params| {
@@ -2456,6 +2505,17 @@ mod tests {
                 "#003264",
                 |params| params.styles.columns.up_color,
                 [255, 255, 255, 128],
+            ),
+            (
+                ChartType::Bars,
+                |params| {
+                    let styles = &mut params.styles;
+                    styles.bars.up_color = Color32::from_rgb(0, 50, 100);
+                    styles.bars.down_color = Color32::from_rgb(100, 50, 0);
+                },
+                "#003264",
+                |params| params.styles.bars.up_color,
+                [255, 255, 255, 255],
             ),
             (
                 ChartType::Baseline,
@@ -2542,6 +2602,11 @@ mod tests {
             assert_eq!(
                 read(params).to_srgba_unmultiplied(),
                 expected,
+                "{chart_type:?}"
+            );
+            assert_eq!(
+                accepted.candle_colors,
+                ChartSettingsState::default().candle_colors,
                 "{chart_type:?}"
             );
         }
