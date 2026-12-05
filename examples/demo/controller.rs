@@ -116,7 +116,7 @@ use egui_charts::ui_kit::EmptyState;
 use egui_charts::ui_kit::notifications::{NotificationPanel, Toasts};
 use egui_charts::widget::settings::ChartSettingsState;
 use egui_charts::widget::{
-    ChartLayoutMode, LayoutCopy, SeriesId, VisibleRangeMargin, VisibleTimeRange,
+    ChartLayoutMode, LayoutCopy, MismatchDirection, SeriesId, VisibleRangeMargin, VisibleTimeRange,
 };
 use live::LiveFeed;
 use std::sync::Arc;
@@ -4243,19 +4243,25 @@ impl DemoApp {
             return;
         };
         let oldest = bars[bars.len() - visible_bars_for_range(range, bars).max(1)].time;
-        // From the left side of the oldest bar's slot, so that bar shows whole.
+        // From the left side of the first displayed slot in range, or the newest when none formed.
         let Some(from) = self
             .chart
-            .time_to_index(oldest)
-            .and_then(|index| self.chart.index_to_time(index - 0.5))
+            .time_index_at(oldest, MismatchDirection::NearestRight)
+            .or_else(|| {
+                self.chart
+                    .time_index_at(oldest, MismatchDirection::NearestLeft)
+            })
+            .and_then(|index| self.chart.index_to_time(index as f64 - 0.5))
         else {
             return;
         };
-        self.chart.disable_tracking_mode();
-        self.chart.set_visible_time_range_with(
+        if !self.chart.set_visible_time_range_with(
             VisibleTimeRange::new(from, newest),
             VisibleRangeMargin::Configured,
-        );
+        ) {
+            return;
+        }
+        self.chart.disable_tracking_mode();
         if (self.layout.sync.sync_date_range || self.layout.sync.sync_time_axis)
             && let Some(range) = self.chart.visible_time_range()
         {
@@ -19916,6 +19922,105 @@ mod tests {
                 .iter()
                 .any(|toast| toast.message.contains("has no interval"))
         );
+    }
+
+    #[test]
+    fn date_range_preset_fits_renko_bricks_with_margin() {
+        use owndata::feed::tests::{Server, pages, profile, until};
+        let base = 1_794_268_800_i64;
+        let cases: [(&str, [f64; 12], usize, usize); 2] = [
+            // Bricks form on days 1..=3, then price stays flat across the 5-day lookback.
+            (
+                "no brick in lookback",
+                [
+                    100.0, 110.0, 120.0, 130.0, 130.0, 130.0, 130.0, 130.0, 130.0, 130.0, 130.0,
+                    130.0,
+                ],
+                3,
+                2,
+            ),
+            // Day-5 cutoff (day 6) falls between brick 2 (day 3) and brick 3 (day 8).
+            (
+                "cutoff between bricks",
+                [
+                    100.0, 110.0, 120.0, 130.0, 130.0, 130.0, 130.0, 130.0, 140.0, 150.0, 160.0,
+                    160.0,
+                ],
+                6,
+                3,
+            ),
+        ];
+        for (name, closes, expected_bricks, expected_first) in cases {
+            let ctx = egui::Context::default();
+            let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            let body: Vec<String> = closes
+                .iter()
+                .enumerate()
+                .map(|(day, close)| {
+                    let t = base + day as i64 * 86_400;
+                    format!(
+                        r#"{{"t":{t},"o":{close},"h":{close},"l":{close},"c":{close},"v":100}}"#
+                    )
+                })
+                .collect();
+            let server = Server::start(pages(vec![format!("[{}]", body.join(",")), "[]".into()]));
+            let mut own = profile(&server.origin);
+            own.intervals
+                .retain(|interval| interval.chart == Timeframe::Day1);
+            app.connect_own_data(own, owndata::Secrets::new());
+            until(&ctx, &mut app.chart, name, |chart| {
+                chart
+                    .feed_state(SeriesId::MAIN)
+                    .is_some_and(|feed| feed.history_complete)
+            });
+            settle(&mut app, &ctx);
+            app.handle_top_toolbar(&ctx, TopToolbarAction::ChartStyleSelected(ChartType::Renko));
+            let mut settings = ChartSettingsState::from_chart(&app.chart);
+            let params = settings.chart_type_params.as_mut().unwrap();
+            params.renko_size_method = BoxSizeMethod::Fixed;
+            params.renko_brick_size = 10.0;
+            app.apply_chart_settings(settings);
+            settle(&mut app, &ctx);
+            assert_eq!(app.chart.state().shown().len(), expected_bricks, "{name}");
+
+            app.chart.apply_synced_time_scale(6.1, -20.0);
+            settle(&mut app, &ctx);
+            app.handle_timeframe_toolbar(TimeframeToolbarAction::DateRangeChanged(DateRange::Day5));
+            settle(&mut app, &ctx);
+
+            let width = app.chart.get_rendered_price_rect().width();
+            let margin = app
+                .chart
+                .chart_options()
+                .time_scale
+                .right_offset_pixels
+                .unwrap();
+            assert!((margin - 60.95).abs() < 1e-3, "{name}: margin {margin}");
+            let count = (expected_bricks - expected_first) as f32;
+            let expected_spacing = (width - 1.0 - margin) / count;
+            let (spacing, offset) = app.chart.get_time_scale_state();
+            assert!(
+                (spacing - expected_spacing).abs() < 0.01,
+                "{name}: spacing {spacing} != {expected_spacing}"
+            );
+            assert!(
+                (offset * spacing - margin).abs() < 0.01,
+                "{name}: right margin {} != {margin}",
+                offset * spacing
+            );
+            let left = app.chart.visible_logical_range().unwrap().left;
+            assert!(
+                (left - expected_first as f32).abs() < 1e-3,
+                "{name}: left {left} != {expected_first}"
+            );
+            let from = app.chart.visible_time_range().unwrap().from;
+            let from_index = app.chart.time_to_index(from).unwrap();
+            assert!(
+                (from_index - (expected_first as f64 - 0.5)).abs() < 1e-3,
+                "{name}: from_index {from_index} != {}",
+                expected_first as f64 - 0.5
+            );
+        }
     }
 
     #[test]
