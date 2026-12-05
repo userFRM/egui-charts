@@ -10,9 +10,15 @@ All notable changes to this project are documented in this file. The format is b
 
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
 
+- The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
+
 ### Fixed
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
+
+- Footprints show known live quantities from a mid-minute stream immediately, with a partial marker, live side totals and a dashed provisional POC. Session Volume Profile includes these known contributions with its partial note. Certified history replaces provisional rows without counting executions twice.
+
+- Completed time-based footprint aggregates and session totals survive raw tape eviction within their own bar and row budgets. History overlaps replay only the mutable suffix; incomplete coverage stays marked, and reload and replay reset replace the retained prefix.
 
 ### Changed
 

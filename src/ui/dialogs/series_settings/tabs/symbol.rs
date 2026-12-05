@@ -244,9 +244,20 @@ impl SymbolTab {
                     );
                 }
                 ChartType::Renko => {
-                    Self::candle_colors_section(ui, settings);
-                    let body = [settings.bullish_color, settings.bearish_color];
-                    let style = &mut settings.chart_type_params.styles.renko;
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.renko;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising brick colour", &mut style.up_color),
+                            ("Falling brick colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
+                    let body = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
                     Self::switch(ui, "Borders", &mut style.border_visible);
                     Self::custom_colors_row(
                         ui,
@@ -262,9 +273,20 @@ impl SymbolTab {
                     );
                 }
                 ChartType::LineBreak => {
-                    Self::candle_colors_section(ui, settings);
-                    let body = [settings.bullish_color, settings.bearish_color];
-                    let style = &mut settings.chart_type_params.styles.line_break;
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.line_break;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising line colour", &mut style.up_color),
+                            ("Falling line colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
+                    let body = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
                     Self::switch(ui, "Borders", &mut style.border_visible);
                     Self::custom_colors_row(
                         ui,
@@ -311,6 +333,18 @@ impl SymbolTab {
                         }
                     });
                     ui.end_row();
+                }
+                ChartType::Bars => {
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.bars;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising bar colour", &mut style.up_color),
+                            ("Falling bar colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
                 }
                 _ => Self::candle_colors_section(ui, settings),
             }
@@ -397,6 +431,14 @@ impl SymbolTab {
     fn footprint(ui: &mut Ui, params: &mut ChartTypeParams, [up, down]: [Color32; 2]) {
         ui.strong(l10n::text(ui.ctx(), "Footprint"));
         Self::section(ui, "Display", true, |ui| {
+            ui.label(l10n::text(ui.ctx(), "Appearance"));
+            if ui
+                .button(l10n::text(ui.ctx(), "Sell x buy profile"))
+                .clicked()
+            {
+                params.apply_sell_buy_profile();
+            }
+            ui.end_row();
             let label = ui.label(l10n::text(ui.ctx(), "Columns"));
             let mut count = params.footprint_modes.len().clamp(1, 4);
             if ui
@@ -445,6 +487,7 @@ impl SymbolTab {
                         FootprintColor::DeltaOpacity,
                         FootprintColor::LargerSide,
                         FootprintColor::Side,
+                        FootprintColor::SideVolume,
                     ],
                     |color| {
                         match color {
@@ -456,6 +499,7 @@ impl SymbolTab {
                             FootprintColor::DeltaOpacity => "Delta opacity",
                             FootprintColor::LargerSide => "Larger side",
                             FootprintColor::Side => "Side colours",
+                            FootprintColor::SideVolume => "Side proportions",
                         }
                         .to_owned()
                     },

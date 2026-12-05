@@ -188,7 +188,7 @@ impl FeedLink {
         if let Some(flow) = self
             .footprint
             .as_mut()
-            .filter(|flow| flow.live.prepared_before().is_some())
+            .filter(|flow| flow.live.replay_before().is_some() && flow.live.clock() == &self.clock)
         {
             flow.live.rebuild_prepared(&self.trades);
         } else if self.footprint.is_some() {
@@ -442,7 +442,11 @@ impl FeedLink {
             }
         });
         if let Some(first) = first {
-            flow.received_from(first);
+            if self.streamed_first() {
+                flow.stream_received_from(first);
+            } else {
+                flow.received_from(first);
+            }
         }
         if let Some(cutoff) = before.filter(|_| trade_based) {
             // A cutoff can fall inside a sink allocation. Rebuild from every streamed execution:
@@ -512,6 +516,13 @@ impl FeedLink {
                 .next()
                 .is_some_and(|live| std::ptr::eq(live, oldest));
         (!paged).then_some(oldest.ts)
+    }
+
+    /// Whether the oldest held execution is the live stream's first, not a history page's.
+    fn streamed_first(&self) -> bool {
+        (self.trades.iter().next())
+            .zip(self.trades.live().next())
+            .is_some_and(|(oldest, live)| std::ptr::eq(oldest, live))
     }
 
     fn bubbles(&self, config: VolumeBubblesConfig) -> VolumeBubbles {

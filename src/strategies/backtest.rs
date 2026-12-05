@@ -89,7 +89,8 @@ pub struct BacktestSettings {
     pub pyramiding: usize,
     /// Fee paid on each fill and allocated to trades by quantity.
     pub commission: Commission,
-    /// Adverse market and stop execution adjustment.
+    /// Adverse market and stop execution adjustment, zero ticks of
+    /// [`price_increment`](Self::price_increment) by default.
     pub slippage: Slippage,
     /// Fallback leverage when a side has no explicit funding fraction. Values below one use one.
     /// Existing leveraged runs without a side override retain whole-position liquidation at
@@ -157,7 +158,7 @@ impl Default for BacktestSettings {
             order_size: OrderSize::Fixed(1.0),
             pyramiding: 1,
             commission: Commission::Fraction(0.0),
-            slippage: Slippage::Fraction(0.0),
+            slippage: Slippage::Increments(0),
             leverage: 1.0,
             long_funding: None,
             short_funding: None,
