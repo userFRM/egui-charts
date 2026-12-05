@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{ChartType, Direction, OrderSide, SignalShape},
-    strategies::{Commission, OrderSize, Slippage, StrategyContext},
+    strategies::{Commission, OrderSize, Slippage, StrategyContext, StrategyProperties},
 };
 use egui::{Role, Vec2};
 use egui_kittest::{
@@ -935,6 +935,90 @@ fn selecting_a_strategy_applies_its_declared_order_size() {
         assert_eq!(tester.strategy(), "A host strategy");
         assert_eq!(tester.settings().order_size, size);
     }
+}
+
+#[test]
+fn selecting_a_strategy_applies_its_declared_properties() {
+    struct Declares(StrategyProperties);
+    impl Strategy for Declares {
+        fn default_properties(&self) -> StrategyProperties {
+            self.0.clone()
+        }
+        fn on_bar(&mut self, _: &mut StrategyContext<'_>) {}
+    }
+
+    let properties = StrategyProperties {
+        initial_capital: Some(50_000.0),
+        currency: Some("EUR".into()),
+        order_size: Some(OrderSize::EquityFraction(0.1)),
+        pyramiding: Some(2),
+        commission: Some(Commission::Fraction(0.0005)),
+        slippage: Some(Slippage::Increments(3)),
+        long_funding: Some(0.25),
+        short_funding: Some(f64::NAN),
+    };
+    let declared_settings = BacktestSettings {
+        initial_capital: 50_000.0,
+        currency: Some("EUR".into()),
+        order_size: OrderSize::EquityFraction(0.1),
+        pyramiding: 2,
+        commission: Commission::Fraction(0.0005),
+        slippage: Slippage::Increments(3),
+        long_funding: Some(0.25),
+        short_funding: None,
+        ..Default::default()
+    };
+
+    let mut factory = StrategyFactory::new();
+    factory.register("A declaring strategy", move || {
+        Box::new(Declares(properties.clone()))
+    });
+
+    // Declarations apply on the first selection, and a refused field does not drop the valid ones.
+    let mut tester = StrategyTester::new(factory);
+    assert_eq!(tester.strategy(), "A declaring strategy");
+    assert_eq!(tester.settings(), &declared_settings);
+
+    // Manual edits: change one declared property and one undeclared setting.
+    let mut edited = tester.settings().clone();
+    edited.commission = Commission::PerOrder(2.0);
+    edited.risk_free_rate = 0.03;
+    tester.set_settings(edited.clone()).unwrap();
+
+    // Selecting a strategy declaring nothing reverts untouched declared values and keeps edits.
+    let kept_edits = BacktestSettings {
+        initial_capital: 1_000_000.0,
+        currency: None,
+        order_size: OrderSize::Fixed(1.0),
+        pyramiding: 1,
+        commission: Commission::PerOrder(2.0),
+        slippage: BacktestSettings::default().slippage,
+        long_funding: None,
+        short_funding: None,
+        risk_free_rate: 0.03,
+        ..Default::default()
+    };
+    tester.select_strategy("Consecutive Up/Down").unwrap();
+    assert_eq!(tester.settings(), &kept_edits);
+
+    // Undo restores the declared record with the settings, so selecting again still reverts them.
+    assert!(tester.undo_settings());
+    assert_eq!(tester.settings(), &edited);
+    tester.select_strategy("Consecutive Up/Down").unwrap();
+    assert_eq!(tester.settings(), &kept_edits);
+
+    // Re-selecting applies the whole declaration over manual edits as one undo step.
+    let undo_steps = tester.undo_settings.len();
+    tester.select_strategy("A declaring strategy").unwrap();
+    assert_eq!(tester.undo_settings.len(), undo_steps + 1);
+    assert!(tester.redo_settings.is_empty());
+    let reapplied = BacktestSettings {
+        risk_free_rate: 0.03,
+        ..declared_settings
+    };
+    assert_eq!(tester.settings(), &reapplied);
+    assert!(tester.undo_settings());
+    assert_eq!(tester.settings(), &kept_edits);
 }
 
 #[test]
