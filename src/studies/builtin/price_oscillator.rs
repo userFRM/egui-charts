@@ -83,6 +83,10 @@ impl Mean {
 /// bar 25, the PPO alone on bars 25 to 32, and from bar 33, the mean of the PPO on bars 25 to
 /// 33 being the first signal, the PPO, the signal and the histogram, under either formula. A
 /// bar with a non-finite close has no value and is skipped by the averages.
+///
+/// The histogram is teal above zero and red below, with lighter tints where it falls above zero
+/// or rises below it. Each of the four states has its own colour in the Style tab; a flat or
+/// first column counts as falling.
 #[derive(Clone, Debug)]
 pub struct PriceOscillator {
     /// Short EMA period (typically 12)
@@ -97,7 +101,7 @@ pub struct PriceOscillator {
     signal_average: OscillatorAverage,
     values: IndicatorValues,
     stepper: Stepper<[Mean; 3]>,
-    /// Colors: [PPO line, Signal line, Histogram]
+    /// Line, signal, then the histogram's four state colours.
     colors: Vec<Color32>,
     visible: bool,
 }
@@ -137,7 +141,9 @@ impl PriceOscillator {
         self
     }
 
-    /// Set plot colors in the order returned by [`Indicator::line_names`].
+    /// Set the line, signal and histogram colours in the order of [`Indicator::colors`]: three to
+    /// five colours paint every histogram column in the third, six give its four states in the
+    /// order rising and falling above zero, falling and rising below it.
     pub fn with_colors(mut self, colors: Vec<Color32>) -> Self {
         self.set_colors(colors);
         self
@@ -194,6 +200,14 @@ impl Indicator for PriceOscillator {
             return None;
         }
         super::macd::histogram_color(&self.values, bar, &self.colors[2..])
+    }
+
+    fn plot_variants(&self, line: usize) -> Vec<crate::studies::PlotVariant> {
+        super::macd::histogram_variants(line, &self.colors[3..])
+    }
+
+    fn plot_variant(&self, line: usize, bar: usize) -> Option<usize> {
+        super::macd::histogram_variant(&self.values, line, bar)
     }
 
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
