@@ -1376,8 +1376,9 @@ impl State {
 /// Indefinable one; formations of equal standing are both drawn. Formations in progress take no
 /// part, and studies with `original_calculation` on draw every formation. Alerts
 /// report New pattern when its last pivot becomes known, Pattern failed and Target reached
-/// when their outcomes are known; an Indefinable outcome raises neither. Display filters do
-/// not change these conditions or the breakout outputs.
+/// when their outcomes are known, and Pattern breakout when a close confirms a formation either
+/// way; an Indefinable outcome raises neither Pattern failed nor Target reached. Display filters
+/// do not change these conditions or the breakout outputs.
 /// The final leg of a flag or pennant in progress uses line 5, In Progress leg,
 /// grey and dotted by default, and emits no confirmation or outcome events.
 ///
@@ -2096,9 +2097,10 @@ impl Indicator for ChartPatterns {
             .collect()
     }
 
-    // Breakouts alert on the Bullish and Bearish outputs.
+    // Breakouts also alert on the Bullish and Bearish outputs, one per side. Pattern breakout comes
+    // last so alerts saved with the earlier conditions keep their index.
     fn alert_conditions(&self) -> Vec<String> {
-        ["New pattern", "Pattern failed", "Target reached"]
+        ["New pattern", "Pattern failed", "Target reached", "Pattern breakout"]
             .map(str::to_owned)
             .into()
     }
@@ -2109,6 +2111,7 @@ impl Indicator for ChartPatterns {
             0 => Some(events.found),
             1 => Some(events.failed),
             2 => Some(events.reached),
+            3 => Some(events.marks != [0, 0]),
             _ => None,
         }
     }
@@ -2677,7 +2680,7 @@ mod tests {
             };
             assert_eq!(
                 study.alert_conditions(),
-                ["New pattern", "Pattern failed", "Target reached"]
+                ["New pattern", "Pattern failed", "Target reached", "Pattern breakout"]
             );
             for bar in 0..bars.len() {
                 assert_eq!(
@@ -2695,8 +2698,13 @@ mod tests {
                     Some(status == Reached && Some(bar) == resolved),
                     "{label}: target on {bar}"
                 );
+                assert_eq!(
+                    study.alert_condition(3, bar),
+                    Some(Some(bar) == confirmed),
+                    "{label}: breakout on {bar}"
+                );
             }
-            assert_eq!(study.alert_condition(3, 0), None);
+            assert_eq!(study.alert_condition(4, 0), None);
             assert_eq!(study.alert_condition(0, bars.len()), None);
             let formation = &formations[0];
             assert_eq!(
