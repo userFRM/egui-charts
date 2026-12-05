@@ -970,7 +970,10 @@ impl Chart {
     ///
     /// Copies candlestick colors (bullish/bearish fill, border, wick) from the given
     /// [`SeriesSettings`] into the chart's [`ChartConfig`], and its scale mode and inversion into
-    /// the main price scale. Its price source becomes the own source of its chart type when that
+    /// the main price scale. Bars, Renko, Line Break, Kagi, Point and Figure, Range and Columns
+    /// draw in their own colours in `chart_type_params`, so these candle colours do not recolour
+    /// them, except styles saved before those colours, whose `Color32::PLACEHOLDER` draws the
+    /// candle body colours. Its price source becomes the own source of its chart type when that
     /// is a Line, Step line, Line with markers, Area or Baseline chart drawing another price;
     /// other chart types ignore it, and [`ChartConfig::price_source`] is left as it is.
     /// Settings of a Heikin-Ashi, hollow candles or volume candles chart keep their
@@ -1032,7 +1035,9 @@ impl Chart {
     /// Pass the result to `SeriesSettingsDialog::open`, then apply its accepted settings with
     /// [`Self::apply_series_settings`]. The active chart type selects the dialog's controls and
     /// where the candle colors are read from and written to; applying keeps the chart's type.
-    /// Its price source is the one the active chart type draws. Its `chart_alert_color` is the
+    /// Its `bullish_color` and `bearish_color` are the candle colours, also on chart types with
+    /// colours of their own. Its price source is the one the active chart type draws. Its
+    /// `chart_alert_color` is the
     /// default alert colour; set it to the host's chart-wide alert colour before opening the dialog.
     pub fn series_settings(&self) -> SeriesSettings {
         let mut settings = SeriesSettings {
