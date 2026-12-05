@@ -18,7 +18,9 @@
 //! The rows of later studies come from these definitions, in the same arithmetic:
 //!
 //! - Bill Williams for the Accelerator Oscillator and the Alligator; Chande for the Aroon Oscillator;
-//!   Bollinger for BBTrend; Chaikin for the Chaikin Oscillator; Elder for Bull Bear Power; Martin 1989
+//!   Bollinger for BBTrend; Chaikin for the Chaikin Oscillator; Klinger's oscillator of signed
+//!   volume, the short minus the long EMA of each bar's volume taken positive when its typical
+//!   price is unchanged or higher; Elder for Bull Bear Power; Martin 1989
 //!   for the Ulcer Index; the simple average of the bar range for the Average Daily Range; up and down
 //!   bars against their open for the Advance/Decline Ratio of bars; the detrended price oscillator of
 //!   the conventional definition, aligned and centred.
@@ -61,7 +63,7 @@
 //! documents (EMA and MACD seed each exponential average with the mean of its first values, PPO and the Percentage Volume Oscillator
 //! seed their EMAs with the mean of the first values and their signal with the mean of the first
 //! values of the oscillator, Force Index, Elder Ray, Bull Bear Power, TRIX and the Mass Index seed their EMAs with the mean of
-//! their first values, the Envelopes EMA and the Chaikin volatility and Chaikin Oscillator EMAs seed with their first input, an
+//! their first values, the Klinger Oscillator counts the first bar's volume as falling and seeds its EMAs with the mean of their first values, the Envelopes EMA and the Chaikin volatility and Chaikin Oscillator EMAs seed with their first input, an
 //! Accumulation/Distribution bar with a high equal to its low adds nothing, a Balance of Power bar with a high equal
 //! to its low has no value and its average skips it, the Price Momentum Oscillator's smoothings
 //! and signal seed with the mean of their first inputs, the Relative Volatility Index and SMI Ergodic EMAs seed with
@@ -105,7 +107,7 @@ use crate::studies::{
 };
 use crate::studies::{
     AcceleratorOscillator, AdvanceDeclineRatioBars, AroonOscillator, AverageDailyRange, BBTrend,
-    BullBearPower, ChaikinOscillator, DetrendedPriceOscillator, KnowSureThing,
+    BullBearPower, ChaikinOscillator, DetrendedPriceOscillator, KlingerOscillator, KnowSureThing,
     RankCorrelationIndex, RelativeVigorIndex, StochasticRSI, UlcerIndex,
 };
 use crate::studies::{
@@ -771,6 +773,7 @@ fn staple_studies_match_published_definitions() {
         ("ADR(14)", Box::new(AverageDailyRange::default())),
         ("BBTrend(20,50,2)", Box::new(BBTrend::default())),
         ("ChaikinOsc(3,10)", Box::new(ChaikinOscillator::default())),
+        ("KVO(34,55,13)", Box::new(KlingerOscillator::default())),
         ("BBP(13)", Box::new(BullBearPower::default())),
         (
             "ADRatioBars(9)",
