@@ -1,10 +1,18 @@
 //! The values and sources an alert can test on a chart.
 
+use super::PaneId;
 use crate::Chart;
+use crate::chart::rendering::{LevelPane, paint_alert_levels};
 use crate::chart::series::SeriesId;
-use crate::model::{AlertSource, AlertSourceName, ChartType, TPOLevelSource};
+use crate::model::{Alert, AlertSource};
+#[cfg(feature = "drawings")]
+use crate::model::{AlertSourceName, ChartType, TPOLevelSource};
+#[cfg(feature = "drawings")]
 use crate::scales::PriceScaleMode;
+use egui::{Color32, Ui};
 
+#[cfg(feature = "drawings")]
+#[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
 impl Chart {
     /// Lend loaded live bars to the alert evaluator. A paused chart, or one in candle or market
     /// replay, cannot take over an alert's live subscription, and loading history keeps its
@@ -412,7 +420,125 @@ impl Chart {
     }
 }
 
-#[cfg(all(test, feature = "studies"))]
+impl Chart {
+    /// Draws `alerts` as [`render_alert_levels`](crate::chart::render_alert_levels) does, each
+    /// threshold in the pane that shows its source and on that pane's scale as drawn this frame:
+    /// the price in the main series' pane, the volume in the pane of the volume study, the overlay
+    /// band included, and a study output in the study's pane. Volume and study labels use the
+    /// study's value format, `format` the price ones. A threshold whose source is hidden, in a
+    /// collapsed pane or on a chart type that hides volume is not drawn; drawing levels and other
+    /// sources are not drawn either. Call it after [`Self::show`] in the same `Ui`, once for each
+    /// chart; in a layout, call it from the renderer given to
+    /// [`ChartLayout::show_with`](crate::widget::ChartLayout::show_with), so every chart, detached
+    /// ones included, draws its levels. Submit a returned alert through the host's alerts service,
+    /// once per frame.
+    pub fn show_alert_levels<'a>(
+        &self,
+        ui: &mut Ui,
+        alerts: impl IntoIterator<Item = &'a Alert>,
+        color: Color32,
+        labels: bool,
+        active_only: bool,
+        format: impl Fn(f64) -> String,
+    ) -> Option<Alert> {
+        paint_alert_levels(
+            ui,
+            |source| self.alert_level_pane(source),
+            alerts,
+            color,
+            labels,
+            active_only,
+            format,
+        )
+    }
+
+    /// The pane that paints `source` and its scale, as last drawn; `None` when no visible pane
+    /// paints it, for a source without a threshold on a scale, or before the first frame.
+    pub(crate) fn alert_level_pane(&self, source: &AlertSource) -> Option<LevelPane<'_>> {
+        match source {
+            AlertSource::Price => {
+                let mapping = self.get_chart_mapping();
+                mapping.rect.is_positive().then(|| {
+                    let pane = mapping.rect;
+                    LevelPane {
+                        mapping,
+                        pane,
+                        study: None,
+                    }
+                })
+            }
+            AlertSource::Volume => self.study_ids.iter().enumerate().find_map(|(idx, &sid)| {
+                let study = self.rendered_studies().indicators().get(idx)?.as_ref();
+                if !study.is_volume() {
+                    return None;
+                }
+                self.study_alert_level_pane(sid, study)
+            }),
+            AlertSource::Study { id, .. } => {
+                let (idx, &sid) = self
+                    .study_ids
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sid)| sid.0.to_string() == *id)?;
+                let study = self.rendered_studies().indicators().get(idx)?.as_ref();
+                self.study_alert_level_pane(sid, study)
+            }
+            AlertSource::StudyCondition { .. }
+            | AlertSource::Drawing(_)
+            | AlertSource::Footprint(_)
+            | AlertSource::TPOLevel(_) => None,
+        }
+    }
+
+    fn study_alert_level_pane<'a>(
+        &self,
+        sid: SeriesId,
+        study: &'a dyn crate::studies::Indicator,
+    ) -> Option<LevelPane<'a>> {
+        if !self.is_series_visible(sid) || (study.is_volume() && !self.chart_type.supports_volume())
+        {
+            return None;
+        }
+        let pane_id = self.series_pane(sid)?;
+        if let Some(entry) = self.last_rendered_indicator_panes.iter().find(|entry| {
+            self.study_ids.get(entry.indicator_idx) == Some(&sid)
+                && self.pane_layout.panes.iter().any(|pane| {
+                    pane.id == pane_id
+                        && pane.rect.is_positive()
+                        && (pane.rect.min - entry.panel_rect.min).abs().max_elem() <= 0.5
+                        && (pane.rect.max - entry.panel_rect.max).abs().max_elem() <= 0.5
+                })
+        }) {
+            return (entry.chart_rect.is_positive() && entry.chart_rect.height() > 24.0).then(
+                || LevelPane {
+                    mapping: entry.mapping.clone(),
+                    pane: entry.chart_rect,
+                    study: Some(study),
+                },
+            );
+        }
+        if pane_id == PaneId::MAIN && self.main_series_pane() == PaneId::MAIN {
+            if study.is_volume()
+                && !matches!(study.scale(), crate::studies::StudyScale::Shared(_))
+                && !self.shows_volume()
+            {
+                return None;
+            }
+            let coords = self.get_chart_mapping();
+            if !coords.rect.is_positive() {
+                return None;
+            }
+            return Some(LevelPane {
+                mapping: self.pane_study_mapping(PaneId::MAIN, study, &coords),
+                pane: coords.rect,
+                study: Some(study),
+            });
+        }
+        None
+    }
+}
+
+#[cfg(all(test, feature = "studies", feature = "drawings"))]
 mod tests {
     use super::*;
     use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
@@ -1707,5 +1833,339 @@ mod tests {
         assert_eq!(chart.bars(SeriesId::MAIN).len(), 2);
         chart.set_market_replay(None);
         assert_eq!(lent(&mut chart), Some(3), "after the exit");
+    }
+
+    fn alert_level_fixture() -> (Chart, SeriesId) {
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        let bars = (0..100)
+            .map(|i| {
+                let t = Utc
+                    .timestamp_opt(1_700_000_000 + i as i64 * 86_400, 0)
+                    .unwrap();
+                let volume = if i % 2 == 0 { 1_000_000.0 } else { 2_000_000.0 };
+                Bar::new(t, 95.0, 110.0, 90.0, 105.0, volume)
+            })
+            .collect();
+        let mut chart = Chart::new(BarData::from_bars(bars));
+        chart.config_mut().show_volume = true;
+        let study = CustomIndicator::new("Index", |bars| {
+            (0..bars.len())
+                .map(|i| IndicatorValue::Single(i as f64))
+                .collect()
+        })
+        .with_overlay(false);
+        let sid = chart.add_indicator(Box::new(study));
+        chart.sync_panes();
+        (chart, sid)
+    }
+
+    fn run_alert_frame(
+        ctx: &egui::Context,
+        chart: &mut Chart,
+        alert: &Alert,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::Shape>, Option<Alert>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(800.0, 600.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut changed = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                chart.show(ui);
+                changed = chart.show_alert_levels(ui, [alert], Color32::GOLD, true, false, |p| {
+                    format!("{p:.1} P")
+                });
+            });
+        });
+        fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, out)),
+                shape => out.push(shape),
+            }
+        }
+        let mut shapes = Vec::new();
+        for clipped in std::mem::take(&mut output.shapes) {
+            flatten(clipped.shape, &mut shapes);
+        }
+        output.drop_without_applying_deltas();
+        (shapes, changed)
+    }
+
+    fn gold_markers(shapes: &[egui::Shape]) -> Vec<egui::Pos2> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Circle(circle)
+                    if circle.radius == 6.0 && circle.fill == Color32::GOLD =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn alert_levels_draw_in_the_pane_of_their_source() {
+        use crate::model::{AlertCondition, AlertId};
+        enum Case {
+            Price,
+            VolumeBand,
+            StudyPane,
+            VolumePane,
+            HiddenStudy,
+            CollapsedStudy,
+            UnknownStudy,
+            HiddenVolume,
+        }
+        for (name, case) in [
+            ("price", Case::Price),
+            ("volume band", Case::VolumeBand),
+            ("study pane", Case::StudyPane),
+            ("volume pane", Case::VolumePane),
+            ("hidden", Case::HiddenStudy),
+            ("collapsed", Case::CollapsedStudy),
+            ("unknown", Case::UnknownStudy),
+            ("no volume", Case::HiddenVolume),
+        ] {
+            let ctx = egui::Context::default();
+            let (mut chart, sid) = alert_level_fixture();
+            let dummy = Alert::new("SYM", AlertCondition::Above(100.0));
+            for i in 0..3 {
+                run_alert_frame(&ctx, &mut chart, &dummy, i as f64 * 0.05, vec![]);
+            }
+            let vol_id = chart
+                .indicators()
+                .find(|(_, study)| study.is_volume())
+                .expect("volume study")
+                .0;
+            let study_entry = chart
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+                .expect("study pane")
+                .clone();
+            let study_mid = (study_entry.y_min + study_entry.y_max) / 2.0;
+
+            let mut alert = match case {
+                Case::Price => Alert::new("SYM", AlertCondition::Above(100.0)),
+                Case::VolumeBand | Case::VolumePane | Case::HiddenVolume => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(1_500_000.0));
+                    a.source = AlertSource::Volume;
+                    a
+                }
+                Case::StudyPane | Case::HiddenStudy | Case::CollapsedStudy => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(study_mid));
+                    a.source = AlertSource::Study {
+                        id: sid.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::UnknownStudy => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(1.0));
+                    a.source = AlertSource::Study {
+                        id: "999".into(),
+                        output: 0,
+                    };
+                    a
+                }
+            };
+            alert.id = Some(AlertId("saved".into()));
+
+            match case {
+                Case::VolumePane => {
+                    let pane = chart.add_pane();
+                    assert!(chart.move_series_to_pane(vol_id, pane));
+                }
+                Case::HiddenStudy => {
+                    assert!(chart.set_series_visible(sid, false));
+                }
+                Case::CollapsedStudy => {
+                    let pane_id = chart.series_pane(sid).expect("study pane id");
+                    chart
+                        .pane_layout
+                        .panes
+                        .iter_mut()
+                        .find(|pane| pane.id == pane_id)
+                        .expect("study pane entry")
+                        .collapsed = Some(true);
+                }
+                Case::HiddenVolume => {
+                    assert!(chart.set_series_visible(vol_id, false));
+                }
+                _ => {}
+            }
+
+            let mut shapes = Vec::new();
+            for i in 3..6 {
+                shapes = run_alert_frame(&ctx, &mut chart, &alert, i as f64 * 0.05, vec![]).0;
+            }
+            let markers = gold_markers(&shapes);
+            let labels: Vec<_> = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            let price_mapping = chart.get_chart_mapping();
+            let price_rect = price_mapping.rect;
+
+            match case {
+                Case::Price => {
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want =
+                        egui::pos2(price_rect.right() - 12.0, price_mapping.price_to_y(100.0));
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(
+                        labels.iter().any(|text| text == "Alert  100.0 P"),
+                        "{name}: {labels:?}"
+                    );
+                }
+                Case::VolumeBand => {
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    // Range [0, 2_000_000]: 1_500_000 sits at 75% up the volume band.
+                    let baseline = price_rect.bottom() - 12.0;
+                    let band = 0.12 * (baseline - price_rect.top());
+                    let want = egui::pos2(price_rect.right() - 12.0, baseline - 0.75 * band);
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(
+                        labels.iter().any(|text| text == "Alert  1.50M"),
+                        "{name}: {labels:?}"
+                    );
+                }
+                Case::StudyPane => {
+                    let entry = chart
+                        .get_rendered_indicator_panes()
+                        .iter()
+                        .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+                        .expect("study pane");
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want = egui::pos2(
+                        entry.chart_rect.right() - 12.0,
+                        entry.mapping.price_to_y(study_mid),
+                    );
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(entry.chart_rect.contains(markers[0]), "{name}");
+                    assert!(!price_rect.contains(markers[0]), "{name}");
+                    let expected_label = format!("Alert  {study_mid:.2}");
+                    assert!(
+                        labels.contains(&expected_label),
+                        "{name}: missing {expected_label} in {labels:?}"
+                    );
+                }
+                Case::VolumePane => {
+                    let entry = chart
+                        .get_rendered_indicator_panes()
+                        .iter()
+                        .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&vol_id))
+                        .expect("volume pane");
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want = egui::pos2(
+                        entry.chart_rect.right() - 12.0,
+                        entry.mapping.price_to_y(1_500_000.0),
+                    );
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(entry.chart_rect.contains(markers[0]), "{name}");
+                    assert!(!price_rect.contains(markers[0]), "{name}");
+                    assert!(
+                        labels.iter().any(|text| text == "Alert  1.50M"),
+                        "{name}: {labels:?}"
+                    );
+                }
+                Case::HiddenStudy
+                | Case::CollapsedStudy
+                | Case::UnknownStudy
+                | Case::HiddenVolume => {
+                    assert!(markers.is_empty(), "{name}: {markers:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_study_level_drag_writes_the_pane_value_once() {
+        use crate::model::{AlertCondition, AlertId};
+        let ctx = egui::Context::default();
+        let (mut chart, sid) = alert_level_fixture();
+        let dummy = Alert::new("SYM", AlertCondition::Above(100.0));
+        for i in 0..3 {
+            run_alert_frame(&ctx, &mut chart, &dummy, i as f64 * 0.05, vec![]);
+        }
+        let entry = chart
+            .get_rendered_indicator_panes()
+            .iter()
+            .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+            .expect("study pane")
+            .clone();
+        let start_val = (entry.y_min + entry.y_max) / 2.0;
+        let mut alert = Alert::new("SYM", AlertCondition::Above(start_val));
+        alert.id = Some(AlertId("drag".into()));
+        alert.source = AlertSource::Study {
+            id: sid.0.to_string(),
+            output: 0,
+        };
+        alert.extend_line = false;
+
+        let (shapes, _) = run_alert_frame(&ctx, &mut chart, &alert, 0.2, vec![]);
+        let markers = gold_markers(&shapes);
+        assert_eq!(markers.len(), 1, "{markers:?}");
+        let start = markers[0];
+        let end = start + egui::vec2(0.0, 20.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [
+            vec![egui::Event::PointerMoved(start)],
+            vec![button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![button(end, false)],
+            vec![],
+        ];
+        let mut saved = Vec::new();
+        for (step, events) in steps.into_iter().enumerate() {
+            if let (_, Some(updated)) =
+                run_alert_frame(&ctx, &mut chart, &alert, 0.25 + step as f64 * 0.05, events)
+            {
+                saved.push(updated);
+            }
+        }
+        assert_eq!(saved.len(), 1, "drag must save once: {saved:?}");
+        let AlertCondition::Above(moved) = saved[0].condition else {
+            panic!("expected Above condition, got {:?}", saved[0].condition);
+        };
+        let expected = entry.mapping.y_to_price(end.y);
+        assert!(
+            (moved - expected).abs() < 1e-9,
+            "got {moved}, expected {expected}"
+        );
+        assert!(moved < start_val, "dragging down must lower the level");
     }
 }

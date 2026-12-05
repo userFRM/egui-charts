@@ -6,6 +6,17 @@ use egui::{Color32, FontId, Rect, Sense, Stroke, Ui, pos2, vec2};
 use crate::chart::coords::ChartMapping;
 use crate::model::{Alert, AlertCondition, AlertSource, AlertStatus};
 
+/// Where the levels of one alert source are drawn.
+pub(crate) struct LevelPane<'a> {
+    /// Converts the source's values to y and back; its rect is the extent of that scale, the
+    /// volume band for an overlaid volume.
+    pub(crate) mapping: ChartMapping,
+    /// The plot rect of the pane: clip, hit areas, marker x and the line across the chart.
+    pub(crate) pane: Rect,
+    /// The study that paints the source; it formats volume and study labels.
+    pub(crate) study: Option<&'a dyn crate::studies::Indicator>,
+}
+
 /// Draw threshold markers and optional pane-wide lines, returning a replacement after a drag
 /// or a marker menu change. Submit it through the same service as panel edits so storage and undo
 /// retain the display choices. A fired marker blinks for a minute unless its blinking option is
@@ -13,11 +24,38 @@ use crate::model::{Alert, AlertCondition, AlertSource, AlertStatus};
 /// Supply only alerts for this pane, resolving symbol or watchlist membership in the host.
 /// With `active_only` unset, triggered, disabled and expired alerts are drawn dimmed.
 /// Call after drawing the chart, then submit the result through the host's alerts service.
-/// Non-price sources require the host to resolve their own pane and coordinates.
+/// Draws price thresholds only; [`Chart::show_alert_levels`](crate::Chart::show_alert_levels) also
+/// draws volume and study thresholds in their panes.
 /// `format` supplies the instrument's precision and currency for labels.
 pub fn render_alert_levels<'a>(
     ui: &mut Ui,
     mapping: &ChartMapping,
+    alerts: impl IntoIterator<Item = &'a Alert>,
+    color: Color32,
+    labels: bool,
+    active_only: bool,
+    format: impl Fn(f64) -> String,
+) -> Option<Alert> {
+    paint_alert_levels(
+        ui,
+        |source| {
+            (*source == AlertSource::Price).then(|| LevelPane {
+                mapping: mapping.clone(),
+                pane: mapping.rect,
+                study: None,
+            })
+        },
+        alerts,
+        color,
+        labels,
+        active_only,
+        format,
+    )
+}
+
+pub(crate) fn paint_alert_levels<'s, 'a>(
+    ui: &mut Ui,
+    pane_of: impl Fn(&AlertSource) -> Option<LevelPane<'s>>,
     alerts: impl IntoIterator<Item = &'a Alert>,
     color: Color32,
     labels: bool,
@@ -54,7 +92,6 @@ pub fn render_alert_levels<'a>(
     let dragged = ui.ctx().dragged_id();
     let started = ui.ctx().drag_started_id();
     let stopped = ui.ctx().drag_stopped_id();
-    let painter = ui.painter().with_clip_rect(mapping.rect);
     let now = Utc::now();
     for alert in alerts
         .into_iter()
@@ -74,9 +111,10 @@ pub fn render_alert_levels<'a>(
                 .map(|r| (&r.source, &r.condition)),
         );
         for (index, (source, condition)) in rules.enumerate() {
-            if *source != AlertSource::Price {
+            let Some(at) = pane_of(source) else {
                 continue;
-            }
+            };
+            let painter = ui.painter().with_clip_rect(at.pane);
             let levels = match condition {
                 AlertCondition::EnteringChannel { lower, upper }
                 | AlertCondition::ExitingChannel { lower, upper }
@@ -101,18 +139,21 @@ pub fn render_alert_levels<'a>(
                     }
                     data.get_temp::<f64>(key).unwrap_or(level)
                 });
-                let y = mapping.price_to_y(staged);
-                if !y.is_finite() || !mapping.is_y_visible(y) {
+                let y = at.mapping.price_to_y(staged);
+                if !y.is_finite() || !at.mapping.is_y_visible(y) {
                     continue;
                 }
-                let marker_x = mapping.rect.right() - 12.0;
+                let marker_x = at.pane.right() - 12.0;
                 let unnamed = alert
                     .name
                     .is_empty()
                     .then(|| crate::localization::text(ui.ctx(), "Alert"));
                 let caption = |value| {
                     let name = unnamed.as_deref().unwrap_or(&alert.name);
-                    format!("{name}  {}", format(value))
+                    let formatted = at
+                        .study
+                        .map_or_else(|| format(value), |study| study.format_value(value));
+                    format!("{name}  {formatted}")
                 };
                 let mut galley = labels.then(|| {
                     painter.layout_no_wrap(
@@ -124,7 +165,7 @@ pub fn render_alert_levels<'a>(
                 let label_bounds = |y, size: egui::Vec2| {
                     Rect::from_min_size(
                         pos2(
-                            (marker_x - size.x - 16.0).max(mapping.rect.left()),
+                            (marker_x - size.x - 16.0).max(at.pane.left()),
                             y - size.y - 4.0,
                         ),
                         size + vec2(8.0, 2.0),
@@ -132,11 +173,11 @@ pub fn render_alert_levels<'a>(
                 };
                 let mut hit = Rect::from_min_max(
                     pos2(marker_x - 12.0, y - 9.0),
-                    pos2(mapping.rect.right(), y + 9.0),
+                    pos2(at.pane.right(), y + 9.0),
                 )
-                .intersect(mapping.rect);
+                .intersect(at.pane);
                 if let Some(galley) = &galley {
-                    hit = hit.union(label_bounds(y, galley.size()).intersect(mapping.rect));
+                    hit = hit.union(label_bounds(y, galley.size()).intersect(at.pane));
                 }
                 // A widget sensing both only starts dragging past the click distance, so they split.
                 // The click widgets go on top, or the drag widgets would hide them from hit tests.
@@ -144,10 +185,10 @@ pub fn render_alert_levels<'a>(
                 let mut menu = ui.interact(hit, key.with("menu"), Sense::click());
                 if alert.extend_line {
                     let line = Rect::from_min_max(
-                        pos2(mapping.rect.left(), y - 6.0),
-                        pos2(mapping.rect.right(), y + 6.0),
+                        pos2(at.pane.left(), y - 6.0),
+                        pos2(at.pane.right(), y + 6.0),
                     )
-                    .intersect(mapping.rect);
+                    .intersect(at.pane);
                     response |= ui.interact(line, key.with("line"), Sense::drag());
                     menu |= ui.interact(line, key.with("line_menu"), Sense::click());
                 }
@@ -187,9 +228,9 @@ pub fn render_alert_levels<'a>(
                     value = if moved == 0.0 {
                         level
                     } else {
-                        mapping.y_to_price(
-                            (mapping.price_to_y(level) + moved)
-                                .clamp(mapping.rect.top(), mapping.rect.bottom()),
+                        at.mapping.y_to_price(
+                            (at.mapping.price_to_y(level) + moved)
+                                .clamp(at.mapping.rect.top(), at.mapping.rect.bottom()),
                         )
                     };
                     if value.is_finite() {
@@ -230,9 +271,9 @@ pub fn render_alert_levels<'a>(
                         }
                     }
                 }
-                let y = mapping.price_to_y(value);
+                let y = at.mapping.price_to_y(value);
                 if alert.extend_line {
-                    painter.hline(mapping.rect.x_range(), y, Stroke::new(1.0, color));
+                    painter.hline(at.pane.x_range(), y, Stroke::new(1.0, color));
                 }
                 let blinking = blinks(alert, now);
                 let marker_color = if blinking {

@@ -73,8 +73,6 @@ use std::collections::BTreeMap;
 use pan_zoom::state;
 
 mod accessibility;
-#[cfg(feature = "drawings")]
-#[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
 mod alerts;
 #[cfg(feature = "drawings")]
 #[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
