@@ -7,7 +7,7 @@ use egui::{Context, Ui, Vec2};
 
 use super::actions::SeriesSettingsAction;
 use super::config::SeriesSettingsConfig;
-use super::tabs::{CanvasTab, ScalesTab, SeriesSettingsTab, StatusLineTab, SymbolTab};
+use super::tabs::{AlertsTab, CanvasTab, ScalesTab, SeriesSettingsTab, StatusLineTab, SymbolTab};
 use crate::theme::ThemeExt;
 use crate::tokens::DESIGN_TOKENS;
 use crate::ui_kit::dialog::DialogFooter;
@@ -117,9 +117,11 @@ impl SeriesSettingsDialog {
                         .id_salt("series_tabs")
                         .show(ui, |ui| {
                             ui.space_sm();
-                            for tab in
-                                [SeriesSettingsTab::Symbol, SeriesSettingsTab::ScalesAndLines]
-                            {
+                            for tab in [
+                                SeriesSettingsTab::Symbol,
+                                SeriesSettingsTab::ScalesAndLines,
+                                SeriesSettingsTab::Alerts,
+                            ] {
                                 if SidebarTab::new(tab.label(), *active_tab_mut == tab)
                                     .icon(tab.icon())
                                     .show(ui)
@@ -139,6 +141,7 @@ impl SeriesSettingsDialog {
                                 SeriesSettingsTab::StatusLine => StatusLineTab::show(ui, settings),
                                 SeriesSettingsTab::ScalesAndLines => ScalesTab::show(ui, settings),
                                 SeriesSettingsTab::Canvas => CanvasTab::show(ui, settings),
+                                SeriesSettingsTab::Alerts => AlertsTab::show(ui, settings),
                             }
                         });
                 },
@@ -524,8 +527,9 @@ mod tests {
         chart
     }
 
-    /// The colours of the strokes `chart` paints in its plot, without repeats.
-    fn painted_strokes(chart: &mut crate::Chart) -> Vec<egui::Color32> {
+    /// The colours of the strokes and filled rectangles `chart` paints in its plot, without
+    /// repeats.
+    fn painted_colours(chart: &mut crate::Chart) -> Vec<egui::Color32> {
         use crate::widget::test_frames::{frame, shapes};
         let ctx = Context::default();
         frame(&ctx, chart, 0.0, vec![]);
@@ -533,21 +537,26 @@ mod tests {
         let plot = chart.get_rendered_price_rect();
         let mut colors = Vec::new();
         for shape in painted {
-            if let egui::Shape::LineSegment { points, stroke } = shape
-                && plot.contains(points[0])
-                && !colors.contains(&stroke.color)
-            {
-                colors.push(stroke.color);
+            let color = match shape {
+                egui::Shape::LineSegment { points, stroke } if plot.contains(points[0]) => {
+                    stroke.color
+                }
+                egui::Shape::Rect(rect) if plot.contains(rect.rect.center()) => rect.fill,
+                _ => continue,
+            };
+            if !colors.contains(&color) {
+                colors.push(color);
             }
         }
         colors
     }
 
-    /// Kagi lines, Point and Figure columns and Range bars take their own colours and leave the
-    /// candle colours alone, also when their type is chosen again. A layout or template saved
-    /// before they had colours draws them in its candle body colours, as it was drawn.
+    /// Bars, Renko, Line Break, Kagi, Point and Figure and Range take their own colours and leave
+    /// the candle colours alone, also when their type is chosen again. A layout or template saved
+    /// before they had colours, with a former entry, without the entry or without chart type
+    /// styles, draws them in its candle body colours, as it was drawn.
     #[test]
-    fn series_settings_colours_reach_kagi_point_and_figure_and_range_bars() {
+    fn series_settings_colours_reach_chart_types_with_own_colours() {
         let candles = [
             egui::Color32::from_rgb(8, 153, 129),
             egui::Color32::from_rgb(242, 54, 69),
@@ -560,11 +569,36 @@ mod tests {
             egui::Color32::from_rgb(1, 100, 2),
             egui::Color32::from_rgb(101, 2, 3),
         ];
-        // The thin Kagi line takes the falling colour, the X column the rising one.
-        for (kind, side) in [
-            (ChartType::Kagi, 1),
-            (ChartType::PointAndFigure, 0),
-            (ChartType::Range, 0),
+        // The thin Kagi line takes the falling colour; every other type's elements rise.
+        for (kind, side, key, former) in [
+            (
+                ChartType::Kagi,
+                1,
+                "kagi",
+                Some(r#"{"thick_width":2.5,"thin_width":1.5}"#),
+            ),
+            (ChartType::PointAndFigure, 0, "point_figure", None),
+            (ChartType::Range, 0, "range", None),
+            (
+                ChartType::Bars,
+                0,
+                "bars",
+                Some(r#"{"open_visible":true,"thin_bars":true,"color_by_previous_close":false}"#),
+            ),
+            (
+                ChartType::Renko,
+                0,
+                "renko",
+                Some(
+                    r#"{"border_visible":true,"border_up":null,"border_down":null,"wick_up":null,"wick_down":null}"#,
+                ),
+            ),
+            (
+                ChartType::LineBreak,
+                0,
+                "line_break",
+                Some(r#"{"border_visible":true,"border_up":null,"border_down":null}"#),
+            ),
         ] {
             let mut chart = price_based_chart(kind, candles);
             let mut settings = chart.series_settings();
@@ -572,53 +606,64 @@ mod tests {
             [styles.kagi.up_color, styles.kagi.down_color] = own;
             [styles.point_figure.up_color, styles.point_figure.down_color] = own;
             [styles.range.up_color, styles.range.down_color] = own;
+            [styles.bars.up_color, styles.bars.down_color] = own;
+            [styles.renko.up_color, styles.renko.down_color] = own;
+            [styles.line_break.up_color, styles.line_break.down_color] = own;
             chart.apply_series_settings(&settings);
-            assert!(painted_strokes(&mut chart).contains(&own[side]), "{kind:?}");
+            assert!(painted_colours(&mut chart).contains(&own[side]), "{kind:?}");
             chart.set_chart_type(ChartType::Candles);
             let config = chart.config();
             assert_eq!([config.bullish_color, config.bearish_color], candles);
             let (bodies, _) = painted_candles(&mut chart, &own);
             assert!(bodies.is_empty(), "{kind:?}: {bodies:?}");
             chart.set_chart_type(kind);
-            assert!(painted_strokes(&mut chart).contains(&own[side]), "{kind:?}");
+            assert!(painted_colours(&mut chart).contains(&own[side]), "{kind:?}");
 
             if kind == ChartType::Range {
                 continue;
             }
 
-            // The Kagi entry as saved before its colours, and no Point and Figure entry.
-            let former: serde_json::Value =
-                serde_json::from_str(r#"{"thick_width":2.5,"thin_width":1.5}"#).unwrap();
-            for template in [false, true] {
-                let saved_chart = price_based_chart(kind, saved);
-                let mut restored = price_based_chart(kind, candles);
-                if template {
-                    let state =
-                        crate::widget::settings::ChartSettingsState::from_chart(&saved_chart);
-                    let mut json = serde_json::to_value(state).unwrap();
-                    let styles = &mut json["chart_type_params"]["styles"];
-                    styles["kagi"] = former.clone();
-                    styles.as_object_mut().unwrap().remove("point_figure");
-                    let state: crate::widget::settings::ChartSettingsState =
-                        serde_json::from_value(json).unwrap();
-                    state.apply_to_chart(&mut restored).unwrap();
-                } else {
-                    let snapshot = saved_chart.snapshot().unwrap();
-                    let mut json = serde_json::to_value(snapshot).unwrap();
-                    for params in ["/chart_type_params", "/settings/chart_type_params"] {
-                        let styles = &mut json.pointer_mut(params).unwrap()["styles"];
-                        styles["kagi"] = former.clone();
-                        styles.as_object_mut().unwrap().remove("point_figure");
-                    }
-                    let snapshot: crate::widget::ChartSnapshot =
-                        serde_json::from_value(json).unwrap();
-                    restored.restore(&snapshot).unwrap();
+            let former = former.map(|raw| serde_json::from_str::<serde_json::Value>(raw).unwrap());
+            for variant in ["former_entry", "no_entry", "no_styles"] {
+                if variant == "former_entry" && former.is_none() {
+                    continue;
                 }
-                let strokes = painted_strokes(&mut restored);
-                assert!(
-                    strokes.contains(&saved[side]),
-                    "{kind:?} {template}: {strokes:?}"
-                );
+                let strip = |params: &mut serde_json::Value| match variant {
+                    "former_entry" => params["styles"][key] = former.clone().unwrap(),
+                    "no_entry" => {
+                        params["styles"].as_object_mut().unwrap().remove(key);
+                    }
+                    _ => {
+                        params.as_object_mut().unwrap().remove("styles");
+                    }
+                };
+                for template in [false, true] {
+                    let saved_chart = price_based_chart(kind, saved);
+                    let mut restored = price_based_chart(kind, candles);
+                    if template {
+                        let state =
+                            crate::widget::settings::ChartSettingsState::from_chart(&saved_chart);
+                        let mut json = serde_json::to_value(state).unwrap();
+                        strip(&mut json["chart_type_params"]);
+                        let state: crate::widget::settings::ChartSettingsState =
+                            serde_json::from_value(json).unwrap();
+                        state.apply_to_chart(&mut restored).unwrap();
+                    } else {
+                        let snapshot = saved_chart.snapshot().unwrap();
+                        let mut json = serde_json::to_value(snapshot).unwrap();
+                        for pointer in ["/chart_type_params", "/settings/chart_type_params"] {
+                            strip(json.pointer_mut(pointer).unwrap());
+                        }
+                        let snapshot: crate::widget::ChartSnapshot =
+                            serde_json::from_value(json).unwrap();
+                        restored.restore(&snapshot).unwrap();
+                    }
+                    let painted = painted_colours(&mut restored);
+                    assert!(
+                        painted.contains(&saved[side]),
+                        "{kind:?} {variant} template={template}: {painted:?}"
+                    );
+                }
             }
         }
     }
@@ -683,7 +728,7 @@ mod tests {
             fills(&mut chart, &known).is_empty(),
             "new charts draw thin OHLC bars"
         );
-        let strokes = painted_strokes(&mut chart);
+        let strokes = painted_colours(&mut chart);
         assert!(strokes.contains(&crate::model::RangeStyle::default().up_color));
         assert!(strokes.contains(&forming_down));
 
@@ -812,91 +857,160 @@ mod tests {
         }
     }
 
-    /// The Symbol tab of a Range chart edits the rising and falling colours of the bar in
-    /// progress and completed bars in the draft. Ok applies each colour and leaves candles alone.
+    /// The Symbol tab of Range, Bars, Renko and Line Break charts edits each type's own colours in
+    /// the draft. Ok applies each colour, paints with it and leaves the candle colours alone.
     #[test]
-    fn range_bar_colours_apply_on_ok_and_leave_the_candles() {
+    fn own_colour_wells_apply_on_ok_and_leave_the_candles() {
+        use crate::model::ChartTypeStyles;
         use egui::Color32;
         use egui::accesskit::Role;
         use egui_kittest::{Harness, kittest::Queryable};
         let picked = Color32::from_rgb(49, 27, 146);
-        // Colour wells are found by their seeded colour.
-        let seeded = [
+        let range_seeded = vec![
             Color32::from_rgb(10, 20, 30),
             Color32::from_rgb(40, 50, 60),
             Color32::from_rgb(70, 80, 90),
             Color32::from_rgb(100, 110, 120),
         ];
-        for (index, well) in ["#0A141E", "#28323C", "#46505A", "#646E78"]
-            .into_iter()
-            .enumerate()
-        {
-            let mut expected = seeded;
-            expected[index] = picked;
-            let mut chart = price_based_chart(ChartType::Range, [Color32::GREEN, Color32::RED]);
-            let mut params = chart.chart_type_params().clone();
-            let style = &mut params.styles.range;
-            [
-                style.up_color,
-                style.down_color,
-                style.forming_up,
-                style.forming_down,
-            ] = seeded;
-            chart.set_chart_type_params(params);
-            let mut dialog = SeriesSettingsDialog::new();
-            dialog.open(SeriesId::MAIN, chart.series_settings());
-            let mut harness = Harness::builder()
-                .with_context_setup(|ctx| {
-                    egui_extras::install_image_loaders(ctx);
-                    crate::theme::apply_to_egui(ctx, &crate::theme::Theme::dark());
-                })
-                .with_size(Vec2::new(1440.0, 900.0))
-                .build_ui_state(
-                    |ui, (dialog, chart): &mut (SeriesSettingsDialog, crate::Chart)| {
-                        if let SeriesSettingsAction::Apply(_, settings) = dialog.show(ui.ctx()) {
-                            chart.apply_series_settings(&settings);
-                        }
-                    },
-                    (dialog, chart),
+        let pair_seeded = vec![Color32::from_rgb(10, 20, 30), Color32::from_rgb(40, 50, 60)];
+        type Row = (
+            ChartType,
+            Vec<Color32>,
+            &'static [&'static str],
+            fn(&ChartTypeStyles) -> Vec<Color32>,
+            fn(&mut ChartTypeStyles, &[Color32]),
+            &'static [usize],
+        );
+        let rows: [Row; 4] = [
+            (
+                ChartType::Range,
+                range_seeded,
+                &["#0A141E", "#28323C", "#46505A", "#646E78"],
+                |styles| {
+                    let style = &styles.range;
+                    vec![
+                        style.up_color,
+                        style.down_color,
+                        style.forming_up,
+                        style.forming_down,
+                    ]
+                },
+                |styles, values| {
+                    let style = &mut styles.range;
+                    [
+                        style.up_color,
+                        style.down_color,
+                        style.forming_up,
+                        style.forming_down,
+                    ] = [values[0], values[1], values[2], values[3]];
+                },
+                &[0, 3],
+            ),
+            (
+                ChartType::Bars,
+                pair_seeded.clone(),
+                &["#0A141E", "#28323C"],
+                |styles| vec![styles.bars.up_color, styles.bars.down_color],
+                |styles, values| {
+                    [styles.bars.up_color, styles.bars.down_color] = [values[0], values[1]];
+                },
+                &[0],
+            ),
+            (
+                ChartType::Renko,
+                pair_seeded.clone(),
+                &["#0A141E", "#28323C"],
+                |styles| vec![styles.renko.up_color, styles.renko.down_color],
+                |styles, values| {
+                    [styles.renko.up_color, styles.renko.down_color] = [values[0], values[1]];
+                },
+                &[0],
+            ),
+            (
+                ChartType::LineBreak,
+                pair_seeded,
+                &["#0A141E", "#28323C"],
+                |styles| vec![styles.line_break.up_color, styles.line_break.down_color],
+                |styles, values| {
+                    [styles.line_break.up_color, styles.line_break.down_color] =
+                        [values[0], values[1]];
+                },
+                &[0],
+            ),
+        ];
+        for (kind, seeded, wells, read, write, painted_indices) in rows {
+            for (index, &well) in wells.iter().enumerate() {
+                let mut expected = seeded.clone();
+                expected[index] = picked;
+                let mut chart = price_based_chart(kind, [Color32::GREEN, Color32::RED]);
+                let mut params = chart.chart_type_params().clone();
+                write(&mut params.styles, &seeded);
+                chart.set_chart_type_params(params);
+                let mut dialog = SeriesSettingsDialog::new();
+                dialog.open(SeriesId::MAIN, chart.series_settings());
+                let mut harness = Harness::builder()
+                    .with_context_setup(|ctx| {
+                        egui_extras::install_image_loaders(ctx);
+                        crate::theme::apply_to_egui(ctx, &crate::theme::Theme::dark());
+                    })
+                    .with_size(Vec2::new(1440.0, 900.0))
+                    .build_ui_state(
+                        |ui, (dialog, chart): &mut (SeriesSettingsDialog, crate::Chart)| {
+                            if let SeriesSettingsAction::Apply(_, settings) = dialog.show(ui.ctx())
+                            {
+                                chart.apply_series_settings(&settings);
+                            }
+                        },
+                        (dialog, chart),
+                    );
+                harness.run();
+                if kind == ChartType::Bars {
+                    assert!(harness.query_by_label("Border").is_none());
+                    assert!(harness.query_by_label("Wick").is_none());
+                }
+                // Renko and Line Break Border/Wick wells repeat the rising hex; the own well comes first.
+                harness
+                    .get_all_by_role_and_label(Role::ColorWell, well)
+                    .next()
+                    .unwrap_or_else(|| panic!("{kind:?}: seeded well {well} not found"))
+                    .scroll_to_me();
+                harness.run();
+                harness
+                    .get_all_by_role_and_label(Role::ColorWell, well)
+                    .next()
+                    .unwrap()
+                    .click();
+                harness.run();
+                harness
+                    .get_by_role_and_label(Role::ColorWell, "#311B92")
+                    .click();
+                harness.run();
+                assert_eq!(
+                    read(&harness.state().1.chart_type_params().styles),
+                    seeded,
+                    "{kind:?} {well}: draft only"
                 );
-            harness.run();
-            harness
-                .get_by_role_and_label(Role::ColorWell, well)
-                .scroll_to_me();
-            harness.run();
-            harness.get_by_role_and_label(Role::ColorWell, well).click();
-            harness.run();
-            harness
-                .get_by_role_and_label(Role::ColorWell, "#311B92")
-                .click();
-            harness.run();
-            let forming = |chart: &crate::Chart| {
-                let style = &chart.chart_type_params().styles.range;
-                [
-                    style.up_color,
-                    style.down_color,
-                    style.forming_up,
-                    style.forming_down,
-                ]
-            };
-            assert_eq!(forming(&harness.state().1), seeded, "{well}: draft only");
-            harness.get_by_label("Ok").click();
-            harness.run();
-            let chart = &mut harness.state_mut().1;
-            assert_eq!(forming(chart), expected, "{well}");
-            assert_eq!(
-                [chart.config().bullish_color, chart.config().bearish_color],
-                [Color32::GREEN, Color32::RED]
-            );
-            let strokes = painted_strokes(chart);
-            assert!(
-                strokes.contains(&expected[0]),
-                "{well}: completed rising bars"
-            );
-            assert!(
-                strokes.contains(&expected[3]),
-                "{well}: forming falling bar"
-            );
+                harness.get_by_label("Ok").click();
+                harness.run();
+                let chart = &mut harness.state_mut().1;
+                assert_eq!(
+                    read(&chart.chart_type_params().styles),
+                    expected,
+                    "{kind:?} {well}"
+                );
+                assert_eq!(
+                    [chart.config().bullish_color, chart.config().bearish_color],
+                    [Color32::GREEN, Color32::RED],
+                    "{kind:?} {well}: candles unchanged"
+                );
+                let painted = painted_colours(chart);
+                for &painted_index in painted_indices {
+                    assert!(
+                        painted.contains(&expected[painted_index]),
+                        "{kind:?} {well}: painted {painted_index}"
+                    );
+                }
+            }
         }
     }
 
@@ -983,7 +1097,10 @@ mod tests {
         styles.range.phantom_bars = true;
         [styles.range.forming_up, styles.range.forming_down] =
             [color(20), color(21)].map(Option::unwrap);
+        [styles.bars.up_color, styles.bars.down_color] = [color(28), color(29)].map(Option::unwrap);
         styles.renko = crate::model::RenkoStyle {
+            up_color: color(24).unwrap(),
+            down_color: color(25).unwrap(),
             border_visible: false,
             border_up: color(14),
             border_down: color(15),
@@ -991,6 +1108,8 @@ mod tests {
             wick_down: color(17),
         };
         styles.line_break = crate::model::LineBreakStyle {
+            up_color: color(26).unwrap(),
+            down_color: color(27).unwrap(),
             border_visible: false,
             border_up: color(18),
             border_down: color(19),
@@ -1428,7 +1547,7 @@ mod tests {
                             )),
                             _ => None,
                         });
-                        let inactive = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if matches!(text.galley.text(), "Trading" | "Alerts" | "Events" | "Coming soon")));
+                        let inactive = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if matches!(text.galley.text(), "Trading" | "Events" | "Coming soon")));
                         output.drop_without_applying_deltas();
                         assert!(!inactive, "placeholder settings must not be offered");
                         if frame > 0 {
@@ -1444,9 +1563,9 @@ mod tests {
         }
     }
 
-    /// The Alert colour swatch shows the chart-wide colour until the series has its own. Ticking
-    /// Custom makes the shown colour the series' own; unticking it or Reset to defaults returns
-    /// the series to the chart-wide colour.
+    /// On the Alerts tab, the Alert colour swatch shows the chart-wide colour until the series has
+    /// its own. Ticking Custom makes the shown colour the series' own; unticking it or Reset to
+    /// defaults returns the series to the chart-wide colour.
     #[test]
     fn alert_colour_swatch_shows_the_colour_that_applies() {
         use egui::Color32;
@@ -1462,7 +1581,6 @@ mod tests {
             };
             let mut dialog = SeriesSettingsDialog::new();
             dialog.open(SeriesId::MAIN, settings);
-            dialog.active_tab = SeriesSettingsTab::ScalesAndLines;
             let mut h = Harness::builder()
                 .allow_missing_glyphs()
                 .with_context_setup(move |ctx| {
@@ -1482,6 +1600,20 @@ mod tests {
                 )
             };
             h.run();
+            h.get_by_role_and_label(Role::Tab, "Scales and lines")
+                .click();
+            h.run();
+            assert!(
+                h.query_by_role_and_label(Role::CheckBox, "Show alerts")
+                    .is_none()
+            );
+            assert!(
+                h.query_by_role_and_label(Role::CheckBox, "Custom")
+                    .is_none()
+            );
+            h.get_by_role_and_label(Role::Tab, "Alerts").click();
+            h.run();
+            assert_eq!(h.state().active_tab, SeriesSettingsTab::Alerts);
             assert!(filled(&h, blue) && !filled(&h, orange));
             assert_eq!(h.state().settings.alerts.color, None);
             h.get_by_role_and_label(Role::CheckBox, "Custom").click();

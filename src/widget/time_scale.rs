@@ -20,6 +20,8 @@ pub(super) struct ScrollAnimation {
 pub(super) enum PendingRange {
     Logical(LogicalRange),
     Time(super::VisibleTimeRange),
+    /// A range from a start to the newest bar, followed by a margin.
+    Newest(DateTime<Utc>, super::VisibleRangeMargin),
     /// A range from another chart, with the interval and slots of its source.
     Synced(
         super::VisibleTimeRange,
@@ -223,6 +225,7 @@ impl Chart {
         let fitted = match range {
             PendingRange::Logical(range) => self.fit_visible_logical_range(range),
             PendingRange::Time(range) => self.fit_time_range(range, f64::INFINITY),
+            PendingRange::Newest(from, margin) => self.fit_newest_range(from, margin),
             PendingRange::Synced(range, source) => self.apply_synced_time_range_from(range, source),
             PendingRange::Content => self.fit_loaded_content(),
         };
@@ -968,7 +971,9 @@ mod tests {
     /// reruns at a narrower plot. A bar merged in between keeps the range on its bars: a newer
     /// bar leaves bars 40 to 59 and days 40 to 60 in view, an older one moves the bars to 41 to
     /// 60, and a bar limit of 100, keeping 88 of 101 bars, to 27 to 46. A range at the live edge
-    /// stays as set when a bar is appended, although a shown view would follow it.
+    /// stays as set when a bar is appended, although a shown view would follow it. A range to the
+    /// newest bar with the margin ends at the newer bar 100: from bar 40 to the end of its slot
+    /// and 2.5 bars after it, 63 slots, so the logical range is 40.5 to 102.5.
     #[test]
     fn ranges_set_before_the_first_frame_are_shown() {
         use crate::widget::VisibleTimeRange;
@@ -992,7 +997,7 @@ mod tests {
             bar.time += Duration::days(days);
             chart.update(SeriesId::MAIN, bar)
         }
-        let rows: [Row; 12] = [
+        let rows: [Row; 13] = [
             (
                 "logical",
                 |chart| chart.set_visible_logical_range(LogicalRange::new(40.0, 59.0)),
@@ -1054,6 +1059,20 @@ mod tests {
                 "time, newer bar merged",
                 |chart| chart.set_visible_time_range(days(chart)) && merge(chart, 100),
                 shows_days,
+            ),
+            (
+                "time to the newest bar with the margin, newer bar merged",
+                |chart| {
+                    let first = chart.bars(SeriesId::MAIN)[0].time;
+                    chart.set_visible_time_range_with(
+                        VisibleTimeRange::new(
+                            first + Duration::days(40),
+                            first + Duration::days(99),
+                        ),
+                        crate::widget::VisibleRangeMargin::Configured,
+                    ) && merge(chart, 100)
+                },
+                |chart, what| assert_range(chart, 40.5, 102.5, what),
             ),
             (
                 "synced, newer bar merged",
