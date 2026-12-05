@@ -533,13 +533,12 @@ impl Chart {
         let config = self.chart_type_params.tpo_config(tick);
         let source = self.tpo_bars(&config);
         let mapping = self.get_chart_mapping().with_rect(plot);
-        // The profile that opened before the next bar does: on a coarser chart a bar holds
-        // sessions that open after the bar's own time, and a bar between sessions reads the one
-        // before it.
-        let shown = self.state.shown();
+        // The profile that opened before the next chart bar's TPO window starts: on a coarser
+        // chart with period history, a bar can hold sessions opening on the preceding UTC evening
+        // or after the bar's own time, and a bar between sessions reads the one before it.
         let before = self
             .readout_index
-            .and_then(|index| shown.get(index + 1))
+            .and_then(|index| source.bars.get(source.visible(0..index + 1).end))
             .map(|bar| bar.time);
         crate::chart::rendering::candles::tpo::render_statistics_strip(
             painter,
@@ -1013,6 +1012,104 @@ mod tests {
                     "{hovered:?}"
                 );
             }
+        }
+    }
+
+    /// A daily TPO chart built from intraday period history for an overnight session starts each
+    /// trading day's profile on the preceding UTC evening, so hovering Monday's daily bar reads
+    /// Monday's profile rather than Tuesday's evening-opening profile.
+    #[cfg(feature = "studies")]
+    #[test]
+    fn tpo_statistics_strip_selects_the_hovered_daily_overnight_session() {
+        use crate::model::{
+            Bar, BarData, ChartType, Instrument, Session, SessionWindow, Timeframe,
+        };
+        use chrono::{NaiveTime, Weekday};
+
+        let at = |text: &str| text.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let time = |hour| NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+        let week = [
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+            Weekday::Fri,
+        ];
+        let (monday, tuesday) = (at("2026-03-02T00:00:00Z"), at("2026-03-03T00:00:00Z"));
+        let daily = vec![
+            Bar::new(monday, 100.25, 101.0, 100.0, 100.75, 2.0),
+            Bar::new(tuesday, 110.5, 112.0, 110.0, 111.5, 3.0),
+        ];
+        let mut chart = crate::widget::Chart::new(BarData::from_bars(daily));
+        chart.set_timeframe(Timeframe::Day1);
+        chart.set_instrument(Some(
+            Instrument::new("ES")
+                .with_tick_size(0.25)
+                .with_session(Session::new([SessionWindow::new(week, time(18), time(17))])),
+        ));
+        chart.set_chart_type(ChartType::TimePriceOpportunity);
+        chart.set_chart_type_params(
+            serde_json::from_value(serde_json::json!({
+                "tpo_row_ticks": 4,
+                "tpo_statistics": true,
+                "tpo_statistics_pane": true,
+            }))
+            .unwrap(),
+        );
+        chart.config_mut().show_volume = false;
+
+        let request = chart.study_data_requests().pop().unwrap();
+        assert_eq!(request.timeframe, Some(Timeframe::Min30));
+        let (mon_open, tue_open) = (at("2026-03-01T18:00:00Z"), at("2026-03-02T18:00:00Z"));
+        let history = vec![
+            Bar::new(mon_open, 100.25, 101.0, 100.0, 100.75, 1.0),
+            Bar::new(
+                at("2026-03-01T18:30:00Z"),
+                100.25,
+                101.0,
+                100.0,
+                100.75,
+                1.0,
+            ),
+            Bar::new(tue_open, 110.5, 112.0, 110.0, 111.0, 1.0),
+            Bar::new(at("2026-03-02T18:30:00Z"), 111.0, 112.0, 110.0, 111.5, 1.0),
+            Bar::new(at("2026-03-02T19:00:00Z"), 111.0, 111.0, 111.0, 111.0, 1.0),
+        ];
+        chart.set_study_data(request, history, None);
+
+        let ctx = egui::Context::default();
+        chart.set_visible_logical_range(crate::model::LogicalRange::new(-1.0, 3.0));
+        shapes(&ctx, &mut chart, 0.0, vec![]);
+        let plot = chart.get_rendered_price_rect();
+        let strip = Rect::from_min_max(
+            plot.left_bottom(),
+            Pos2::new(plot.right(), plot.bottom() + 64.0),
+        );
+        let strip_texts = |painted: &[Shape]| -> Vec<String> {
+            painted
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::Text(t) if strip.contains(t.pos) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        for (frame, day, open, shown, hidden) in [
+            (1.0, monday, mon_open, "100.00", "111.00"),
+            (2.0, tuesday, tue_open, "111.00", "100.00"),
+        ] {
+            let x = chart.time_to_x(day).unwrap();
+            let moved = vec![Event::PointerMoved(Pos2::new(x, plot.center().y))];
+            let texts = strip_texts(&shapes(&ctx, &mut chart, frame, moved));
+            assert!(
+                texts.iter().any(|text| text == &chart.format_time(open)),
+                "hovering {day}: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|text| text == shown) && !texts.iter().any(|text| text == hidden),
+                "hovering {day}: {texts:?}"
+            );
         }
     }
 
