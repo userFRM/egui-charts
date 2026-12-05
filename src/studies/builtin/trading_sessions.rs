@@ -15,12 +15,13 @@
 //! highlight. Like any session highlight it needs intraday bars: on intervals of a day or
 //! longer the study has no value.
 //!
-//! Each session can be drawn as a box from its high to its low, labelled below it with its name,
-//! range (in ticks of the symbol's tick size, or high minus low without one) and average price
-//! (the mean of its closes), and crossed by lines at its open and close, dashed by default, and at
-//! its average price, dotted by default. An overnight session is one session across midnight, and
-//! one lasting the whole day ends at its start time. Bars with a price that is not finite do not
-//! count.
+//! Each session can be drawn as a box from its high to its low, tinted in the session colour,
+//! labelled below it with its name, range (in ticks of the symbol's tick size, or high minus low
+//! without one) and average price (the mean of its closes), and crossed by lines at its open and
+//! close, dashed by default, with the band between them tinted again while both show, and at its
+//! average price, dotted by default. Lines and labels take the session colour at full opacity. An
+//! overnight session is one session across midnight, and one lasting the whole day ends at its
+//! start time. Bars with a price that is not finite do not count.
 //!
 //! # Example
 //! ```
@@ -78,6 +79,9 @@ pub struct TradingSessions {
     open_lines: bool,
     close_lines: bool,
     average_lines: bool,
+    /// Whether the study keeps the look of studies saved before boxes were tints: edged boxes and
+    /// no band between the open and the close.
+    legacy_style: bool,
     /// Patterns of the session open, close and average lines.
     open_style: LineStyle,
     close_style: LineStyle,
@@ -172,6 +176,7 @@ impl TradingSessions {
             open_lines: false,
             close_lines: false,
             average_lines: false,
+            legacy_style: false,
             open_style: LineStyle::Dashed,
             close_style: LineStyle::Dashed,
             average_style: LineStyle::Dotted,
@@ -215,8 +220,8 @@ impl TradingSessions {
         self
     }
 
-    /// Whether each session is drawn as a box from its high to its low over its bars. On by
-    /// default.
+    /// Whether each session is drawn as a box from its high to its low over its bars, tinted in
+    /// the session colour. On by default.
     pub fn with_boxes(mut self, boxes: bool) -> Self {
         self.boxes = boxes;
         self
@@ -233,7 +238,8 @@ impl TradingSessions {
     }
 
     /// Which lines cross each session: at its open, its close and its average price, dashed,
-    /// dashed and dotted unless their style inputs choose another pattern. Off by default.
+    /// dashed and dotted unless their style inputs choose another pattern, with the band between
+    /// the open and the close tinted while both show. Off by default.
     pub fn with_lines(mut self, opens: bool, closes: bool, averages: bool) -> Self {
         self.open_lines = opens;
         self.close_lines = closes;
@@ -256,6 +262,12 @@ impl TradingSessions {
             std::cmp::Ordering::Greater => second >= start || second < end,
             std::cmp::Ordering::Equal => true,
         }
+    }
+
+    /// Whether the band between each session's open and close is tinted: on new studies, while
+    /// both lines show.
+    fn bands(&self) -> bool {
+        !self.legacy_style && self.open_lines && self.close_lines
     }
 
     /// The sessions of `slot` in `data` from bar `first` on, each day's from its start time,
@@ -332,6 +344,16 @@ impl TradingSessions {
                 top: session.high,
                 bottom: session.low,
                 plot,
+            });
+        }
+        // Under the lines, and emitted without height too: `update_sessions` counts the zones of
+        // every session alike.
+        if self.bands() {
+            self.study_zones.push(StudyZone {
+                bars: session.bars.clone(),
+                top: session.open.max(session.close),
+                bottom: session.open.min(session.close),
+                plot: 15 + session.slot,
             });
         }
         if self.open_lines {
@@ -436,6 +458,7 @@ impl TradingSessions {
         self.labels.truncate(kept);
         let per_session = [
             self.boxes,
+            self.bands(),
             self.open_lines,
             self.close_lines,
             self.average_lines,
@@ -505,11 +528,12 @@ impl Indicator for TradingSessions {
     /// (UTC without one). A start or end set as a count of minutes after midnight and a zone set
     /// as text, as studies saved them before, are accepted too. The toggles after them apply to
     /// every session; its average price is the mean of its closes. The line styles, in the Style
-    /// tab, set the pattern of every session's open, close and average lines.
+    /// tab, set the pattern of every session's open, close and average lines. Studies saved before
+    /// boxes were tints restore with the hidden `legacy_style` input on: edged boxes and no band.
     fn inputs(&self) -> Vec<crate::studies::StudyInput> {
         use crate::studies::{InputKind, InputValue, StudyInput};
         let defaults = Self::default();
-        let mut inputs = Vec::with_capacity(25);
+        let mut inputs = Vec::with_capacity(26);
         for (slot, (lower, upper)) in SLOTS.into_iter().enumerate() {
             let input = |field: &str, label: String, value, default, kind| {
                 StudyInput::new(format!("{field} [{slot}]"), label, value, kind)
@@ -635,6 +659,17 @@ impl Indicator for TradingSessions {
                     .in_style_tab(),
             );
         }
+        // Studies saved before boxes were tints keep their look; never shown.
+        inputs.push(
+            StudyInput::new(
+                "legacy_style",
+                "Earlier session style",
+                InputValue::Toggle(self.legacy_style),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("boxes", Vec::new()),
+        );
         inputs
     }
 
@@ -672,6 +707,7 @@ impl Indicator for TradingSessions {
             "open_lines" => Some(&mut self.open_lines),
             "close_lines" => Some(&mut self.close_lines),
             "average_lines" => Some(&mut self.average_lines),
+            "legacy_style" => Some(&mut self.legacy_style),
             _ => None,
         };
         if let (Some(option), InputValue::Toggle(on)) = (option, &value) {
@@ -718,14 +754,25 @@ impl Indicator for TradingSessions {
         "Trading Sessions - Background highlight of the Tokyo, London and New York sessions"
     }
 
-    /// Session boxes use plots 3 to 5, average lines 6 to 8, open lines 9 to 11 and close lines 12
-    /// to 14, past the three outputs and in their colours at full opacity: the highlight's tint
-    /// would leave a box edge at 15% and its fill near 2%.
+    /// Session boxes use plots 3 to 5, average lines 6 to 8, open lines 9 to 11, close lines 12 to
+    /// 14 and the bands between the open and the close 15 to 17, past the three outputs. Boxes and
+    /// bands are tints, the session colour as it is without edges; lines are in that colour at
+    /// full opacity, as the labels are. Studies saved before boxes were tints edge their boxes in
+    /// the opaque colour over a fill at 15% of it.
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
-        if (3..15).contains(&line) {
+        if (3..18).contains(&line) {
+            let color = self.colors[line % 3];
+            let tint = matches!(line / 3, 1 | 5) && !self.legacy_style;
             return crate::studies::PlotStyle {
-                color: self.colors[line % 3].to_opaque(),
-                width: if (6..9).contains(&line) { 2.0 } else { 1.0 },
+                color: if tint { color } else { color.to_opaque() },
+                // `paint_zones` fills the zones of a plot without width, without edges.
+                width: if tint {
+                    0.0
+                } else if line / 3 == 2 {
+                    2.0
+                } else {
+                    1.0
+                },
                 pattern: match line / 3 {
                     2 => self.average_style,
                     3 => self.open_style,
@@ -1028,10 +1075,13 @@ mod tests {
         (15, 12, 9.0, 10.0, 8.0, 9.5),
     ];
 
+    /// Open and close lines tint the band between them; studies saved before keep edged boxes and
+    /// no band.
     #[test]
     fn a_session_draws_its_box_labels_and_lines_each_with_its_own_toggle() {
         let average = 32.5 / 3.0;
         let square = (1..4, 13.0, 8.5, 3);
+        let band = (1..4, 10.0, 9.0, 15);
         let open = (1..4, 10.0, 10.0, 9);
         let close = (1..4, 9.0, 9.0, 12);
         let mean = (1..4, average, average, 6);
@@ -1039,6 +1089,12 @@ mod tests {
             study("Test", 9, 12)
                 .with_labels(true, true, true)
                 .with_lines(true, true, true)
+        };
+        let legacy = |mut sessions: TradingSessions| {
+            sessions
+                .set_input("legacy_style", crate::studies::InputValue::Toggle(true))
+                .unwrap();
+            sessions
         };
         let mut tick = all();
         let instrument = crate::model::Instrument::new("X").with_tick_size(0.001);
@@ -1058,7 +1114,13 @@ mod tests {
             .set_input("boxes", crate::studies::InputValue::Toggle(false))
             .unwrap();
         let all_text = "Test\nRange: 4.50\nAvg: 10.83";
-        let all_zones = vec![square.clone(), open.clone(), close.clone(), mean.clone()];
+        let all_zones = vec![
+            square.clone(),
+            band.clone(),
+            open.clone(),
+            close.clone(),
+            mean.clone(),
+        ];
         let rows: Vec<Case> = vec![
             (
                 "defaults",
@@ -1070,7 +1132,7 @@ mod tests {
             (
                 "no box",
                 Box::new(all().with_boxes(false)),
-                vec![open.clone(), close.clone(), mean.clone()],
+                vec![band.clone(), open.clone(), close.clone(), mean.clone()],
                 Some(all_text),
             ),
             (
@@ -1126,6 +1188,12 @@ mod tests {
                 Box::new(set),
                 all_zones.clone(),
                 Some("Test\nRange: 4.500\nAvg: 10.833"),
+            ),
+            (
+                "earlier save",
+                Box::new(legacy(all())),
+                vec![square.clone(), open.clone(), close.clone(), mean.clone()],
+                Some(all_text),
             ),
         ];
         let data = bars(DAY);
@@ -1204,7 +1272,7 @@ mod tests {
             assert_eq!(patterns(&sessions), [expected; 2], "{id}");
         }
         let widths = [3, 6, 9, 12].map(|line| sessions.plot_style(line).width);
-        assert_eq!(widths, [1.0, 2.0, 1.0, 1.0]);
+        assert_eq!(widths, [0.0, 2.0, 1.0, 1.0]);
         let color = sessions.colors()[0].to_opaque();
         assert_eq!(sessions.plot_style(12).color, color);
     }
