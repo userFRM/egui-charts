@@ -16200,9 +16200,10 @@ mod tests {
         assert_eq!(config.indicator_backdrop_opacity, 0.6);
     }
 
-    /// The demo exposes the Columns close switch and Range's colours, Thin bars and Phantom bars.
+    /// The demo exposes the Columns close switch and the own-colour rows of Range, Renko and Line
+    /// Break.
     #[test]
-    fn chart_settings_columns_and_range_rows_reach_the_demo_chart() {
+    fn chart_settings_columns_range_renko_and_line_break_rows_reach_the_demo_chart() {
         let ctx = egui::Context::default();
         let mut app = DemoApp::new_at(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
@@ -16210,7 +16211,12 @@ mod tests {
             true,
         );
         let size = egui::vec2(1440.0, 900.0);
-        for kind in [ChartType::Columns, ChartType::Range] {
+        for kind in [
+            ChartType::Columns,
+            ChartType::Range,
+            ChartType::Renko,
+            ChartType::LineBreak,
+        ] {
             app.state.chart_type = kind;
             app.chart.set_chart_type(kind);
             app.open_chart_settings_dialog();
@@ -16221,26 +16227,45 @@ mod tests {
             for _ in 0..5 {
                 labels = show(&mut app, vec![]);
             }
-            if kind == ChartType::Range {
-                for label in [
-                    "Rising bar colour",
-                    "Falling bar colour",
-                    "Thin bars",
-                    "Phantom bars",
-                ] {
-                    assert!(
-                        labels.iter().any(|(text, _)| text == label),
-                        "{label} is offered"
-                    );
+            match kind {
+                ChartType::Range => {
+                    for label in [
+                        "Rising bar colour",
+                        "Falling bar colour",
+                        "Thin bars",
+                        "Phantom bars",
+                    ] {
+                        assert!(
+                            labels.iter().any(|(text, _)| text == label),
+                            "{label} is offered"
+                        );
+                    }
                 }
-            } else {
-                let switch = labels
-                    .iter()
-                    .find(|(text, _)| text == "Color bars based on previous close")
-                    .expect("the Columns close switch is offered")
-                    .1
-                    .center();
-                ui_click(&ctx, size, switch, |ui| app.show_dialogs(ui.ctx()));
+                ChartType::Renko => {
+                    for label in ["Rising brick colour", "Falling brick colour"] {
+                        assert!(
+                            labels.iter().any(|(text, _)| text == label),
+                            "{label} is offered"
+                        );
+                    }
+                }
+                ChartType::LineBreak => {
+                    for label in ["Rising line colour", "Falling line colour"] {
+                        assert!(
+                            labels.iter().any(|(text, _)| text == label),
+                            "{label} is offered"
+                        );
+                    }
+                }
+                _ => {
+                    let switch = labels
+                        .iter()
+                        .find(|(text, _)| text == "Color bars based on previous close")
+                        .expect("the Columns close switch is offered")
+                        .1
+                        .center();
+                    ui_click(&ctx, size, switch, |ui| app.show_dialogs(ui.ctx()));
+                }
             }
             let ok = show(&mut app, vec![])
                 .into_iter()
