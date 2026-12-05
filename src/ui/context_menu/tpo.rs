@@ -80,8 +80,17 @@ impl TpoMenu {
                         Some((TpoOwner::Study(id), hit(config)?))
                     })?
             };
-        if matches!(&config.session, crate::model::ProfileSession::Custom(custom)
-            if custom.overlap == crate::model::SessionOverlap::InBoth && custom.sessions.len() > 1)
+        let source = chart.tpo_bars(&config);
+        let bars = source.bars;
+        let multi_shared = matches!(&config.session, crate::model::ProfileSession::Custom(custom)
+            if custom.overlap == crate::model::SessionOverlap::InBoth && custom.sessions.len() > 1);
+        if multi_shared
+            && crate::model::tpo::shared_profile_bars(
+                config
+                    .custom_parts(bars, 0..bars.len(), clock.timeframe())
+                    .iter()
+                    .map(|part| &part.bars),
+            )
         {
             return Some(Self {
                 owner,
@@ -94,8 +103,11 @@ impl TpoMenu {
                 split: None,
             });
         }
-        let source = chart.tpo_bars(&config);
-        let bars = source.bars;
+        let mut planning = config.clone();
+        planning.join_disjoint_custom_sessions = true;
+        planning.resolve_custom_overlap(bars, clock.timeframe());
+        let opened = config;
+        let config = &planning;
         let composite = |time| config.composites.iter().position(|r| r.contains(&time));
         let sessions = clock.sessions();
         // Use the renderer's parts, including hours excluded by the study's session choice.
@@ -110,19 +122,20 @@ impl TpoMenu {
                                 && bars[i].low.is_finite()
                                 && bars[i].high >= bars[i].low
                         })
-                        .map(|i| (i, part.opens, part.date))
+                        .map(|i| (i, part.opens, part.date, part.bars))
                 })
                 .collect::<Vec<_>>()
         };
-        let parts = starts(&config);
+        let parts = starts(config);
         let opens: Vec<_> = parts
             .iter()
-            .filter(|(_, opens, _)| *opens)
-            .map(|&(i, _, _)| bars[i].time)
+            .filter(|(_, opens, _, _)| *opens)
+            .map(|&(i, _, _, _)| bars[i].time)
             .collect();
         let mut groups: Vec<RangeInclusive<DateTime<Utc>>> = Vec::new();
         let mut group_period = None;
-        for &(i, _, date) in &parts {
+        let mut part_groups = Vec::new();
+        for &(i, _, date, _) in &parts {
             let time = bars[i].time;
             let period = date.map_or_else(
                 || config.period_key(&sessions, time),
@@ -152,8 +165,16 @@ impl TpoMenu {
                     group_period = period;
                 }
             }
+            part_groups.push(groups.len() - 1);
         }
-        let at = groups.iter().position(|r| *r.start() == open)?;
+        let selected = period.unwrap_or(open);
+        let selected_bar = bars.partition_point(|bar| bar.time < selected);
+        let at = parts
+            .iter()
+            .position(|(_, _, _, range)| range.contains(&selected_bar))
+            .map(|part| part_groups[part])
+            .or_else(|| groups.iter().position(|r| *r.start() == open))?;
+        let open = *groups[at].start();
         let range = |i: usize| {
             let group = &groups[i];
             composite(*group.start())
@@ -177,11 +198,11 @@ impl TpoMenu {
                 let range = composites.remove(i);
                 let split_config = TPOConfig {
                     splits: splits.clone(),
-                    ..config.clone()
+                    ..planning.clone()
                 };
                 let previous = starts(&split_config)
                     .into_iter()
-                    .map(|(j, _, _)| bars[j].time)
+                    .map(|(j, _, _, _)| bars[j].time)
                     .rfind(|t| *t < time && range.contains(t))
                     .unwrap();
                 let mut parts = Vec::new();
@@ -200,7 +221,7 @@ impl TpoMenu {
             next: (at + 1 < groups.len()).then(|| merge(at, at + 1)),
             split,
             owner,
-            config,
+            config: opened,
             params,
             clock,
             symbol: chart.symbol().to_owned(),
@@ -274,6 +295,32 @@ impl TpoMenu {
             }
             _ => {}
         }
+        let edit = matches!(
+            action,
+            ContextMenuAction::MergeTpoPrevious
+                | ContextMenuAction::MergeTpoNext
+                | ContextMenuAction::SplitTpoProfile
+        );
+        if edit
+            && matches!(&self.config.session, crate::model::ProfileSession::Custom(custom)
+            if custom.overlap == crate::model::SessionOverlap::InBoth && custom.sessions.len() > 1)
+        {
+            let source = chart.tpo_bars(&self.config);
+            if crate::model::tpo::shared_profile_bars(
+                source
+                    .config
+                    .custom_parts(source.bars, 0..source.bars.len(), source.clock.timeframe())
+                    .iter()
+                    .map(|part| &part.bars),
+            ) {
+                return;
+            }
+        }
+        let adopt_joining = edit
+            && matches!(
+                &self.config.session,
+                crate::model::ProfileSession::Custom(_)
+            );
         let mut composites = self.config.composites.clone();
         let mut splits = self.config.splits.clone();
         match action {
@@ -311,6 +358,9 @@ impl TpoMenu {
                 let mut params = self.params.clone();
                 params.tpo_composites = composites;
                 params.tpo_splits = splits;
+                if adopt_joining {
+                    params.tpo_join_disjoint_custom_sessions = true;
+                }
                 chart.apply_chart_type_params(params);
             }
             TpoOwner::Study(id) => {
@@ -337,8 +387,19 @@ impl TpoMenu {
                             choice("profile_period").zip(length("profile_periods")),
                         )
                     });
-                    let edits =
-                        TimePriceOpportunity::profile_edit_inputs(made_for, &composites, &splits);
+                    let mut edits =
+                        TimePriceOpportunity::profile_edit_inputs(made_for, &composites, &splits)
+                            .to_vec();
+                    if adopt_joining
+                        && inputs
+                            .iter()
+                            .any(|input| input.id == "join_disjoint_custom_sessions")
+                    {
+                        edits.push((
+                            "join_disjoint_custom_sessions".to_owned(),
+                            crate::studies::InputValue::Toggle(true),
+                        ));
+                    }
                     let _ = study.apply_settings(&edits, settings);
                 }
             }

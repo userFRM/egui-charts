@@ -326,6 +326,10 @@ pub struct Chart {
     /// Changes when what the data table calculates from changes, unlike the steps of the chart's
     /// own refresh, whose results the table does not read.
     readout_revision: u64,
+    /// Changes when a period history changes before its last bar. TPO source caches combine it
+    /// with the chart's own history revision, so live ticks that only revise the last bars keep
+    /// them.
+    tpo_history_revision: u64,
     /// Tells this chart from every other, also of another run: the data table keys its column
     /// choices by it, and the snapshots and drawings documents the chart writes name it.
     #[cfg(feature = "drawings")]
