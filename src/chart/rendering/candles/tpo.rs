@@ -1993,61 +1993,7 @@ fn draw_statistics(
     shown: &TPOStatisticsRows,
 ) {
     let chart = painter.ctx().active_theme().chart;
-    let decimals = crate::scales::decimals(profile.instrument_tick);
-    let price = |value: f64| format!("{value:.decimals$}");
-    let (below, above) = profile.tpo_counts_around_poc();
-    let rotation = match profile.rotation_factor() {
-        0 => "0".to_owned(),
-        rotation => format!("{rotation:+}"),
-    };
-    let balance = profile.initial_balance_range();
-    let values: [Option<String>; 14] = [
-        Some(price(profile.profile_high - profile.profile_low)),
-        Some(price(profile.poc_price)),
-        Some(price(profile.value_area_high)),
-        Some(price(profile.value_area_low)),
-        Some(price(profile.value_area_high - profile.value_area_low)),
-        balance.map(|_| price(profile.initial_balance_high)),
-        balance.map(|_| price(profile.initial_balance_low)),
-        balance.map(price),
-        Some(above.to_string()),
-        Some(below.to_string()),
-        Some(profile.price_tpo_count.values().sum::<usize>().to_string()),
-        // shortcut: the total prints in the default volume format; pass the instrument's volume
-        // decimals to draw_statistics if a host needs fractional totals.
-        Some(crate::scales::StudyFormat::Volume.format(profile.total_volume, None)),
-        Some(rotation),
-        profile
-            .range_extension()
-            .map(|(below, above)| format!("{} / {}", price(below), price(above))),
-    ];
-    // Both halves of a pair on share one row, as the table drew before each had a switch.
-    let pairs = [
-        (shown.value_area_high && shown.value_area_low).then(|| {
-            let (low, high) = (profile.value_area_low, profile.value_area_high);
-            ("VAL / VAH", format!("{} / {}", price(low), price(high)))
-        }),
-        (shown.tpos_above && shown.tpos_below)
-            .then(|| ("TPO below / above", format!("{below} / {above}"))),
-    ];
-    let mut shown = *shown;
-    let rows =
-        shown
-            .switches()
-            .into_iter()
-            .zip(values)
-            .filter_map(|((id, label, shown), value)| {
-                let pair = match id {
-                    "value_area_high" | "value_area_low" => &pairs[0],
-                    "tpos_above" | "tpos_below" => &pairs[1],
-                    _ => &None,
-                };
-                match pair {
-                    Some(_) if matches!(id, "value_area_low" | "tpos_below") => None,
-                    Some((label, value)) => Some((*label, value.clone())),
-                    None => Some((label, value.filter(|_| *shown)?)),
-                }
-            });
+    let rows = statistics_rows(profile, shown);
 
     let font = FontId::proportional(typography::XS);
     let galleys: Vec<_> = rows
@@ -2093,6 +2039,188 @@ fn draw_statistics(
         let value_x = inner.right() - value.size().x;
         painter.galley(Pos2::new(inner.left(), y), label, chart.axis_text);
         painter.galley(Pos2::new(value_x, y), value, chart.axis_text);
+    }
+}
+
+/// The rows of `profile`'s statistics table that `shown` selects, as label and value in table
+/// order. Both halves of a pair on share one row; a row without a value is left out.
+fn statistics_rows(profile: &TPOProfile, shown: &TPOStatisticsRows) -> Vec<(&'static str, String)> {
+    let decimals = crate::scales::decimals(profile.instrument_tick);
+    let price = |value: f64| format!("{value:.decimals$}");
+    let (below, above) = profile.tpo_counts_around_poc();
+    let rotation = match profile.rotation_factor() {
+        0 => "0".to_owned(),
+        rotation => format!("{rotation:+}"),
+    };
+    let balance = profile.initial_balance_range();
+    let values: [Option<String>; 14] = [
+        Some(price(profile.profile_high - profile.profile_low)),
+        Some(price(profile.poc_price)),
+        Some(price(profile.value_area_high)),
+        Some(price(profile.value_area_low)),
+        Some(price(profile.value_area_high - profile.value_area_low)),
+        balance.map(|_| price(profile.initial_balance_high)),
+        balance.map(|_| price(profile.initial_balance_low)),
+        balance.map(price),
+        Some(above.to_string()),
+        Some(below.to_string()),
+        Some(profile.price_tpo_count.values().sum::<usize>().to_string()),
+        // shortcut: the total prints in the default volume format; pass the instrument's volume
+        // decimals to draw_statistics if a host needs fractional totals.
+        Some(crate::scales::StudyFormat::Volume.format(profile.total_volume, None)),
+        Some(rotation),
+        profile
+            .range_extension()
+            .map(|(below, above)| format!("{} / {}", price(below), price(above))),
+    ];
+    // Both halves of a pair on share one row, as the table drew before each had a switch.
+    let pairs = [
+        (shown.value_area_high && shown.value_area_low).then(|| {
+            let (low, high) = (profile.value_area_low, profile.value_area_high);
+            ("VAL / VAH", format!("{} / {}", price(low), price(high)))
+        }),
+        (shown.tpos_above && shown.tpos_below)
+            .then(|| ("TPO below / above", format!("{below} / {above}"))),
+    ];
+    let mut shown = *shown;
+    shown
+        .switches()
+        .into_iter()
+        .zip(values)
+        .filter_map(|((id, label, shown), value)| {
+            let pair = match id {
+                "value_area_high" | "value_area_low" => &pairs[0],
+                "tpos_above" | "tpos_below" => &pairs[1],
+                _ => &None,
+            };
+            match pair {
+                Some(_) if matches!(id, "value_area_low" | "tpos_below") => None,
+                Some((label, value)) => Some((*label, value.clone())),
+                None => Some((label, value.filter(|_| *shown)?)),
+            }
+        })
+        .collect()
+}
+
+/// Paint into `strip`, below the plot `placement.0`, the statistics of one profile placed in
+/// view: the latest that opened before `before`, else the newest. `title` names the profile
+/// from its first bar time. Rows and pairs follow `config.0.statistics_rows` as the table below
+/// a profile does, whatever `show_statistics` says. The title and the rows fill the strip's
+/// columns top to bottom, then left to right; a column that would cross the strip's right edge
+/// is left out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_statistics_strip(
+    painter: &Painter,
+    strip: Rect,
+    full_data: &[Bar],
+    visible: Range<usize>,
+    revision: u64,
+    config: (&TPOConfig, Option<f64>),
+    clock: &BarClock,
+    (plot, idx_to_coord): (Rect, impl Fn(usize) -> f32),
+    before: Option<chrono::DateTime<chrono::Utc>>,
+    title: impl FnOnce(chrono::DateTime<chrono::Utc>) -> String,
+) {
+    let chart = painter.ctx().active_theme().chart;
+    let painter = painter.with_clip_rect(strip);
+    painter.rect_filled(strip, 0, chart.bg);
+
+    let before = before.unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let (mut newest, mut opened) = (None, None);
+    visit_profiles(
+        full_data,
+        visible.clone(),
+        revision,
+        config,
+        clock,
+        (plot, &idx_to_coord),
+        |profile, _, anchor, _, _, _| {
+            if anchor < plot.right() {
+                let date = Some(profile.session_date);
+                newest = newest.max(date);
+                if profile.session_date < before {
+                    opened = opened.max(date);
+                }
+            }
+        },
+    );
+    let Some(chosen) = opened.or(newest) else {
+        return;
+    };
+
+    let mut cells = None;
+    visit_profiles(
+        full_data,
+        visible,
+        revision,
+        config,
+        clock,
+        (plot, &idx_to_coord),
+        |profile, config, anchor, _, _, _| {
+            if cells.is_none() && anchor < plot.right() && profile.session_date == chosen {
+                cells = Some(statistics_rows(profile, &config.statistics_rows));
+            }
+        },
+    );
+    let Some(rows) = cells else {
+        return;
+    };
+
+    // The title takes the first cell, then one cell a row.
+    let font = FontId::proportional(typography::XS);
+    let layout = |text: String| painter.layout_no_wrap(text, font.clone(), chart.axis_text);
+    let title = layout(title(chosen));
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|(label, value)| (layout(l10n::text(painter.ctx(), label)), layout(value)))
+        .collect();
+    let line = rows
+        .iter()
+        .map(|(label, value)| label.size().y.max(value.size().y))
+        .fold(title.size().y, f32::max);
+    let (padding, gap, spacing) = (Vec2::new(8.0, 4.0), 12.0, 24.0);
+    let per_column = (((strip.height() - padding.y * 2.0) / line).floor() as usize).max(1);
+    let inner = strip.shrink2(padding);
+    let mut left = inner.left();
+    let mut rows = rows.into_iter();
+    let mut title = Some(title);
+    loop {
+        let column_title = title.take();
+        let column: Vec<_> = rows
+            .by_ref()
+            .take(per_column - usize::from(column_title.is_some()))
+            .collect();
+        if column_title.is_none() && column.is_empty() {
+            break;
+        }
+        let (labels, values) = column
+            .iter()
+            .fold((0.0_f32, 0.0_f32), |(l, v), (label, value)| {
+                (l.max(label.size().x), v.max(value.size().x))
+            });
+        let mut width = if column.is_empty() {
+            0.0
+        } else {
+            labels + gap + values
+        };
+        if let Some(title) = &column_title {
+            width = width.max(title.size().x);
+        }
+        if left + width > inner.right() {
+            break;
+        }
+        let mut y = inner.top();
+        if let Some(title) = column_title {
+            painter.galley(Pos2::new(left, y), title, chart.axis_text);
+            y += line;
+        }
+        for (label, value) in column {
+            painter.galley(Pos2::new(left, y), label, chart.axis_text);
+            let value_x = left + width - value.size().x;
+            painter.galley(Pos2::new(value_x, y), value, chart.axis_text);
+            y += line;
+        }
+        left += width + spacing;
     }
 }
 
