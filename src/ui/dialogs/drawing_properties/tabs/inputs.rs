@@ -69,6 +69,7 @@ impl InputsTab {
         coordinates: &mut CoordinatesState,
         tick_size: Option<f64>,
         vwap_estimated: Option<(usize, usize)>,
+        fork_color_pick: &mut Option<([u8; 3], Option<u8>)>,
     ) {
         ui.space_md();
         match drawing.tool_type {
@@ -106,7 +107,7 @@ impl InputsTab {
             | Tool::SchiffPitchfork
             | Tool::ModifiedSchiffPitchfork
             | Tool::InsidePitchfork
-            | Tool::Pitchfan => pitchfork(ui, drawing, pickers),
+            | Tool::Pitchfan => pitchfork(ui, drawing, pickers, fork_color_pick),
             Tool::ProjectionTool => projection(ui, drawing, grid_pickers(pickers, 0)),
             Tool::GannBox | Tool::GannSquare | Tool::GannFixed | Tool::GannFan => {
                 gann(ui, drawing, pickers, coordinates)
@@ -1649,7 +1650,12 @@ pub(crate) fn pitchfork_shown(drawing: &Drawing) -> PitchforkConfig {
     })
 }
 
-fn pitchfork(ui: &mut Ui, drawing: &mut Drawing, pickers: &mut Vec<Vec<ColorPickerState>>) {
+fn pitchfork(
+    ui: &mut Ui,
+    drawing: &mut Drawing,
+    pickers: &mut Vec<Vec<ColorPickerState>>,
+    fork_color_pick: &mut Option<([u8; 3], Option<u8>)>,
+) {
     ui.strong(l10n::text(ui.ctx(), "Pitchfork levels"));
     ui.label(l10n::text(
         ui.ctx(),
@@ -1662,6 +1668,7 @@ fn pitchfork(ui: &mut Ui, drawing: &mut Drawing, pickers: &mut Vec<Vec<ColorPick
             let picker = grid_pickers(pickers, 1);
             picker.resize_with(1, ColorPickerState::default);
             picker[0].sel_color = drawing.color32();
+            let custom = picker[0].custom_mode;
             let picked = ui
                 .push_id(label.id, |ui| {
                     ui.label_inputs_by(label.id, |ui| {
@@ -1676,10 +1683,13 @@ fn pitchfork(ui: &mut Ui, drawing: &mut Drawing, pickers: &mut Vec<Vec<ColorPick
                 let a = keep_opacity(
                     egui::Color32::from_rgba_unmultiplied(r, g, b, a),
                     drawing.color32(),
-                    picker[0].custom_mode,
+                    custom || picker[0].custom_mode,
                 )
                 .a();
-                drawing.recolor_fork(Some([r, g, b]), (a != drawing.color[3]).then_some(a));
+                let opacity = (a != drawing.color[3]).then_some(a);
+                drawing.recolor_fork(Some([r, g, b]), opacity);
+                let shared_opacity = opacity.or(fork_color_pick.and_then(|(_, opacity)| opacity));
+                *fork_color_pick = Some(([r, g, b], shared_opacity));
             }
         });
     }
@@ -2182,6 +2192,7 @@ mod tests {
                         &mut Default::default(),
                         None,
                         None,
+                        &mut None,
                     );
                 },
                 Drawing::new(7, Tool::Table),
@@ -2832,6 +2843,221 @@ mod tests {
                 );
                 assert_eq!(drawings[2].color, [41, 98, 255, 255]);
             }
+        }
+
+        // Picking the opened fork's initial colour (#F23645) still recolours the opened fork,
+        // cross-variant peers, same-variant peers whose median differed and legacy peers (keeping
+        // `pitchfork: None`), while Reset to defaults clears that pick.
+        let red = [242, 54, 69, 255];
+        let mut chart = crate::widget::test_frames::chart(&[80.0], &[200.0]);
+        let mut opened_red = Drawing::new(7, Tool::Pitchfork);
+        opened_red.pitchfork.as_mut().unwrap().levels[3].color[3] = 128;
+        opened_red.completed = true;
+        opened_red.chart_points = vec![
+            ChartPoint::new(10.0, 100.0),
+            ChartPoint::new(20.0, 150.0),
+            ChartPoint::new(40.0, 120.0),
+        ];
+        let mut inside_peer = Drawing::new(8, Tool::InsidePitchfork);
+        inside_peer.pitchfork = Some(PitchforkConfig::legacy());
+        inside_peer.completed = true;
+        inside_peer.chart_points = vec![
+            ChartPoint::new(5.0, 90.0),
+            ChartPoint::new(15.0, 140.0),
+            ChartPoint::new(25.0, 110.0),
+        ];
+        let inside_peer_original = (inside_peer.color, inside_peer.pitchfork.clone());
+        let mut legacy_peer = Drawing::new(9, Tool::Pitchfork);
+        legacy_peer.pitchfork = None;
+        legacy_peer.color = [41, 98, 255, 255];
+        legacy_peer.completed = true;
+        legacy_peer.chart_points = vec![
+            ChartPoint::new(8.0, 95.0),
+            ChartPoint::new(18.0, 145.0),
+            ChartPoint::new(28.0, 115.0),
+        ];
+        let mut same_peer = Drawing::new(10, Tool::Pitchfork);
+        same_peer.color = [0, 128, 0, 255];
+        same_peer.pitchfork.as_mut().unwrap().levels[0].color = [0, 128, 0, 255];
+        same_peer.completed = true;
+        same_peer.chart_points = vec![
+            ChartPoint::new(6.0, 92.0),
+            ChartPoint::new(16.0, 142.0),
+            ChartPoint::new(26.0, 112.0),
+        ];
+        chart.drawings_mut().drawings = vec![opened_red, inside_peer, legacy_peer, same_peer];
+        chart.drawings_mut().select_drawings([7, 8, 9, 10]);
+        let mut dialog = DrawingPropertiesDialog::new();
+        dialog.open_for_chart(&chart, DrawingId(7));
+        dialog.active_tab = PropertiesTab::Inputs;
+        let mut h = build(chart, dialog);
+        h.run();
+
+        click_first(&mut h, Role::ColorWell, "#F23645");
+        let red_wells: Vec<_> = h
+            .get_all_by_role_and_label(Role::ColorWell, "#F23645")
+            .collect();
+        assert!(
+            red_wells.len() >= 3,
+            "shared well, median level well and palette swatch should all appear"
+        );
+        red_wells.last().unwrap().click();
+        h.run();
+        h.run();
+
+        let drawings = &h.state().0.drawings().drawings;
+        assert_eq!(drawings[0].color, red);
+        let expected_opened_levels: Vec<_> = (0..10)
+            .map(|i| [red[0], red[1], red[2], if i == 3 { 128 } else { 255 }])
+            .collect();
+        let opened_levels: Vec<_> = drawings[0]
+            .pitchfork
+            .as_ref()
+            .unwrap()
+            .levels
+            .iter()
+            .map(|level| level.color)
+            .collect();
+        assert_eq!(opened_levels, expected_opened_levels);
+        assert_eq!(drawings[1].color, red);
+        let inside_levels: Vec<_> = drawings[1]
+            .pitchfork
+            .as_ref()
+            .unwrap()
+            .levels
+            .iter()
+            .map(|level| level.color)
+            .collect();
+        assert_eq!(inside_levels, vec![red; 4]);
+        assert_eq!(drawings[2].color, red);
+        assert_eq!(
+            drawings[2].pitchfork, None,
+            "legacy peer keeps pitchfork: None"
+        );
+        assert_eq!(drawings[3].color, red);
+        let same_levels: Vec<_> = drawings[3]
+            .pitchfork
+            .as_ref()
+            .unwrap()
+            .levels
+            .iter()
+            .map(|level| level.color)
+            .collect();
+        assert_eq!(same_levels, vec![red; 10]);
+
+        // Reset to defaults clears the recorded shared colour pick so peers restore cleanly.
+        click_first(&mut h, Role::Button, "Template");
+        click_first(&mut h, Role::Button, "Reset to defaults");
+        h.run();
+        let drawings = &h.state().0.drawings().drawings;
+        assert_eq!(
+            (drawings[1].color, drawings[1].pitchfork.clone()),
+            inside_peer_original
+        );
+        assert_eq!(drawings[0].pitchfork, Some(PitchforkConfig::default()));
+
+        // Dragging custom opacity away from target.color[3] and back to target.color[3] applies
+        // the edited opacity identically across opened, cross-variant and legacy peers.
+        {
+            use crate::ui_kit::color_picker::tests::{click, drag_alpha, open_custom_editor};
+            use egui::{Color32, Pos2, Rect, Shape};
+            let mut chart = crate::widget::test_frames::chart(&[80.0], &[200.0]);
+            let mut opened = Drawing::new(7, Tool::Pitchfork);
+            opened.pitchfork.as_mut().unwrap().levels[3].color[3] = 128;
+            opened.completed = true;
+            opened.chart_points = vec![
+                ChartPoint::new(10.0, 100.0),
+                ChartPoint::new(20.0, 150.0),
+                ChartPoint::new(40.0, 120.0),
+            ];
+            let mut peer_inside = Drawing::new(8, Tool::InsidePitchfork);
+            peer_inside.pitchfork.as_mut().unwrap().levels[3].color[3] = 128;
+            peer_inside.completed = true;
+            peer_inside.chart_points = vec![
+                ChartPoint::new(5.0, 90.0),
+                ChartPoint::new(15.0, 140.0),
+                ChartPoint::new(25.0, 110.0),
+            ];
+            let mut peer_legacy = Drawing::new(9, Tool::Pitchfork);
+            peer_legacy.pitchfork = None;
+            peer_legacy.color = [41, 98, 255, 255];
+            peer_legacy.completed = true;
+            peer_legacy.chart_points = vec![
+                ChartPoint::new(8.0, 95.0),
+                ChartPoint::new(18.0, 145.0),
+                ChartPoint::new(28.0, 115.0),
+            ];
+            chart.drawings_mut().drawings = vec![opened, peer_inside, peer_legacy];
+            chart.drawings_mut().select_drawings([7, 8, 9]);
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            dialog.active_tab = PropertiesTab::Inputs;
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            fn collect(shape: &Shape, out: &mut Vec<Shape>) {
+                match shape {
+                    Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                    _ => out.push(shape.clone()),
+                }
+            }
+            let mut frame = |events| {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        dialog.show_and_apply(ui.ctx(), &mut chart);
+                    },
+                );
+                let mut shapes = Vec::new();
+                for clipped in &output.shapes {
+                    collect(&clipped.shape, &mut shapes);
+                }
+                output.drop_without_applying_deltas();
+                shapes
+            };
+            let paint = Color32::from_rgb(242, 54, 69);
+            frame(vec![]);
+            let shapes = frame(vec![]);
+            let well = shapes
+                .iter()
+                .find_map(|s| match s {
+                    Shape::Rect(r) if r.fill == paint => Some(r.rect.center()),
+                    _ => None,
+                })
+                .expect("shared red colour well");
+            frame(click(well));
+            let shapes = open_custom_editor(&mut frame, paint);
+            drag_alpha(&mut frame, &shapes, &[200, 128, 255]);
+            frame(vec![]);
+
+            let drawings = &chart.drawings().drawings;
+            assert_eq!(drawings[0].color, red);
+            let levels_0: Vec<_> = drawings[0]
+                .pitchfork
+                .as_ref()
+                .unwrap()
+                .levels
+                .iter()
+                .map(|l| l.color)
+                .collect();
+            let levels_1: Vec<_> = drawings[1]
+                .pitchfork
+                .as_ref()
+                .unwrap()
+                .levels
+                .iter()
+                .map(|l| l.color)
+                .collect();
+            assert_eq!(levels_0, vec![red; 10]);
+            assert_eq!(levels_1, vec![red; 10]);
+            assert_eq!(drawings[2].color, red);
+            assert_eq!(drawings[2].pitchfork, None);
         }
     }
 

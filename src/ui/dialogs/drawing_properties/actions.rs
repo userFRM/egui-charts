@@ -38,6 +38,12 @@ pub struct DrawingProps {
     /// to every selected drawing, as a Color pick does on other tools. Properties assembled by
     /// hand leave it `None`.
     pub color_row_text_pick: Option<[u8; 4]>,
+    /// The shared level colour last picked under Color in the Inputs tab of a pitchfork: RGB and
+    /// any custom opacity set by the control (`None` when each level kept its own opacity).
+    /// Applying recolours every selected fork with it, including when it equals the opened fork's
+    /// initial colour; loading a template or Reset to defaults clears it. Properties assembled by
+    /// hand leave it `None`.
+    pub fork_color_pick: Option<([u8; 3], Option<u8>)>,
     /// Line width (1-10)
     pub line_width: f32,
     /// Line style
@@ -69,6 +75,7 @@ impl Default for DrawingProps {
             save_as_default: false,
             color: crate::theme::Theme::default().ui.accent,
             color_row_text_pick: None,
+            fork_color_pick: None,
             line_width: 1.0,
             line_style: LineStyle::Solid,
             fill_color: None,
@@ -284,13 +291,12 @@ impl DrawingProps {
                 Color32::from_rgba_unmultiplied(r, g, b, a)
             })
         });
-        // The Inputs tab of a fork edits its colour in the tool settings; the Style tab shows
-        // no colour for forks, so a difference there is that pick.
+        // The Inputs tab of a fork records its shared colour pick explicitly so picking the
+        // opened fork's initial colour or returning custom opacity to it still reaches every
+        // selected fork.
         let fork_color = self
-            .tool_settings
-            .as_ref()
-            .map(|template| template.settings.color)
-            .filter(|&color| target.tool_type.has_shared_level_color() && color != target.color);
+            .fork_color_pick
+            .filter(|_| target.tool_type.has_shared_level_color());
         let [r, g, b, a] = if target.tool_type.has_shared_level_color() {
             // Keep `self.color` separate from `fork_color` so a fork's Inputs pick does not
             // recolour non-fork drawings in the selection, while a direct edit of `props.color`
@@ -304,9 +310,9 @@ impl DrawingProps {
         } else {
             self.color_rgba()
         };
-        let pitchfork_base = fork_color.map(|[r, g, b, a]| {
+        let pitchfork_base = fork_color.map(|(hue, opacity)| {
             let mut base = target.clone();
-            base.recolor_fork(Some([r, g, b]), (a != target.color[3]).then_some(a));
+            base.recolor_fork(Some(hue), opacity);
             base
         });
         let pitchfork_target = pitchfork_base.as_ref().unwrap_or(&target);
@@ -389,9 +395,14 @@ impl DrawingProps {
             // A colour edit reaches every line and band of a fork: the Inputs pick of an opened
             // fork, or the Color row opened on another selected drawing.
             if drawing.tool_type.has_shared_level_color() {
-                let [r, g, b, a] = fork_color.unwrap_or([r, g, b, a]);
-                let hue = (hue_edited || fork_color.is_some()).then_some([r, g, b]);
-                drawing.recolor_fork(hue, (a != target.color[3]).then_some(a));
+                let (hue, opacity) = match fork_color {
+                    Some((hue, opacity)) => (Some(hue), opacity),
+                    None => (
+                        hue_edited.then_some([r, g, b]),
+                        (a != target.color[3]).then_some(a),
+                    ),
+                };
+                drawing.recolor_fork(hue, opacity);
             }
             if self.line_width != target.stroke_width {
                 drawing.stroke_width = self.line_width;
