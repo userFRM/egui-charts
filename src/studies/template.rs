@@ -469,12 +469,13 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 26] = [
+        const NARROWED: [(&str, &str, InputValue); 27] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
             ("MFI", "period", Length(1)),
+            ("Mass Index", "sum_period", Length(1)),
             ("RCI", "smoothing_deviation", Number(0.0)),
             ("SuperTrend", "multiplier", Number(0.0)),
             ("Woodies CCI", "turbo_length", Length(1)),
@@ -1879,6 +1880,28 @@ impl StudyTemplate {
                 .push((input.id.clone(), input.value.clone()));
             changed = true;
         }
+        // Technical Ratings guided at 0.5 and -0.5 alone before it opened with solid guides at
+        // 1 and -1. A study saved then keeps the guides it drew, as saved or, saved without
+        // levels, as declared, and adds the outer two hidden.
+        if study == "Technical Ratings"
+            && declares("table_buy_color")
+            && matches!(template.settings.levels.len(), 0 | 2)
+        {
+            let (levels, fill, color) = super::settings::declared_levels(&TechnicalRatings::new());
+            if template.settings.levels.is_empty() {
+                template.settings.levels = levels[..2].to_vec();
+                template.settings.fill_between_levels = fill;
+                template.settings.level_fill_color = color;
+            }
+            template
+                .settings
+                .levels
+                .extend(levels[2..].iter().map(|level| crate::studies::LevelStyle {
+                    visible: false,
+                    ..*level
+                }));
+            changed = true;
+        }
         // Built-in studies that now show a longer Interval only at its closes repeated the last
         // closed value before this hidden switch existed.
         if builtin_source && super::settings::CLOSES_ONLY.contains(&study) && !has("closes_only") {
@@ -1896,6 +1919,24 @@ impl StudyTemplate {
         {
             let exchange = template.inputs.remove(at);
             template.inputs.insert(0, exchange);
+            changed = true;
+        }
+        // Omitted sums retain the opening length used when these studies were saved.
+        if builtin_source
+            && study == "Mass Index"
+            && declares("ema_period")
+            && declares("sum_period")
+            && !has("sum_period")
+        {
+            template
+                .inputs
+                .push(("sum_period".to_owned(), InputValue::Length(25)));
+            changed = true;
+        }
+        // Earlier Automatic readings used two decimals, including saves that omitted precision.
+        if builtin_source && study == "BBTrend" && !template.settings.bbtrend_symbol_precision {
+            template.settings.precision.get_or_insert(2);
+            template.settings.bbtrend_symbol_precision = true;
             changed = true;
         }
         changed.then_some(template)
@@ -4937,7 +4978,9 @@ mod tests {
     /// Stochastic RSI and a Connors RSI saved before their guides, a Stochastic saved before its
     /// guides had styles, a Donchian channel saved before its band, a Moving Average Channel saved
     /// before its band had a style and a band saved with its boundary plots hidden before it
-    /// could be drawn without them. Studies whose default colours changed keep the saved ones. Older per-bar studies keep
+    /// could be drawn without them. A Technical Ratings saved with its guides at 0.5 and -0.5, or
+    /// without guides, keeps them and adds those at 1 and -1 hidden. Studies whose default colours
+    /// changed keep the saved ones. Older per-bar studies keep
     /// the colours and widths they drew before every state had its own style control. Renamed
     /// input labels retain the ids, values and styles of the saved studies. Booker Reversal and
     /// Ziv Ghost Pivots saved before their marks changed keep their colours and crosses, and
@@ -5486,6 +5529,36 @@ mod tests {
         plots[0].visible = false;
         plots[1].visible = false;
         assert_eq!(restored.settings().plots, plots);
+        // Its guides at 0.5 and -0.5 restore as saved, edited or not, or as drawn when saved
+        // without levels, and those at 1 and -1 are added hidden, also when saved again.
+        let outer = |color| crate::studies::LevelStyle {
+            value: None,
+            color,
+            pattern: crate::model::LineStyle::Solid,
+            width: 1.0,
+            visible: false,
+            price_line: false,
+        };
+        let outer = [
+            outer(Color32::from_rgba_unmultiplied(91, 156, 246, 128)),
+            outer(Color32::from_rgba_unmultiplied(239, 154, 154, 128)),
+        ];
+        let mut edited = saved.clone();
+        edited.settings.levels[0].value = Some(0.6);
+        edited.settings.levels[1].visible = false;
+        let mut bare = saved.clone();
+        bare.settings.levels.clear();
+        for (template, guides) in [
+            (&saved, &saved.settings.levels),
+            (&edited, &edited.settings.levels),
+            (&bare, &saved.settings.levels),
+        ] {
+            let first = template.create().unwrap();
+            let again = StudyTemplate::from_study(first.as_ref()).create().unwrap();
+            for study in [first, again] {
+                assert_eq!(study.settings().levels, [&guides[..], &outer[..]].concat());
+            }
+        }
         assert!(restored.data_requests().is_empty());
         let inputs = restored.inputs();
         let value = |id: &str| inputs.iter().find(|i| i.id == id).unwrap().value.clone();
