@@ -17966,6 +17966,386 @@ mod tests {
         );
     }
 
+    /// The demo's Coordinates tab and the drawing properties steps the coordinate tests share.
+    mod coordinate_tab {
+        use super::super::DemoApp;
+        use super::{control, draw_sized, ui_click};
+        use egui::accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, TreeId};
+
+        pub const SIZE: egui::Vec2 = egui::vec2(1440.0, 2600.0);
+
+        /// The Coordinates tab of drawing `id`, tall enough to show every anchor.
+        pub fn open(ctx: &egui::Context, app: &mut DemoApp, id: usize) {
+            app.open_drawing_props_for(id);
+            app.drawing_props.config.height = 2400.0;
+            app.drawing_props.active_tab = egui_charts::ui::dialogs::PropertiesTab::Coordinates;
+            for _ in 0..3 {
+                draw_sized(ctx, app, SIZE, vec![]);
+            }
+        }
+
+        /// The text fields labelled `label`, top to bottom.
+        pub fn fields(ctx: &egui::Context, app: &mut DemoApp, label: &str) -> Vec<(NodeId, Node)> {
+            let nodes = draw_sized(ctx, app, SIZE, vec![]);
+            let mut found: Vec<_> = (nodes.iter())
+                .filter(|(_, node)| {
+                    node.role() == Role::TextInput
+                        && node.labelled_by().iter().any(|id| {
+                            (nodes.iter()).any(|(other, label_node)| {
+                                other == id
+                                    && label_node.label().or(label_node.value()) == Some(label)
+                            })
+                        })
+                })
+                .cloned()
+                .collect();
+            found.sort_by(|a, b| {
+                a.1.bounds()
+                    .unwrap()
+                    .y0
+                    .total_cmp(&b.1.bounds().unwrap().y0)
+            });
+            found
+        }
+
+        /// Types `value` into the `index`th field labelled `label` and previews it.
+        pub fn type_into(
+            ctx: &egui::Context,
+            app: &mut DemoApp,
+            label: &str,
+            index: usize,
+            value: &str,
+        ) {
+            let target_node = fields(ctx, app, label)[index].0;
+            let request = egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data: Some(ActionData::Value(value.into())),
+            });
+            draw_sized(ctx, app, SIZE, vec![request]);
+            draw_sized(ctx, app, SIZE, vec![]);
+        }
+
+        /// Clicks the dialog button labelled `button`.
+        pub fn click(ctx: &egui::Context, app: &mut DemoApp, button: &str) {
+            let nodes = draw_sized(ctx, app, SIZE, vec![]);
+            let bounds = control(&nodes, button).1.bounds().unwrap();
+            let at = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ui_click(ctx, SIZE, at, |ui| app.show_dialogs(ui.ctx()));
+        }
+
+        /// Finishes the dialog with Ok, Cancel, Escape or by closing it from outside.
+        pub fn finish(ctx: &egui::Context, app: &mut DemoApp, how: &str) {
+            match how {
+                "Escape" => {
+                    let key = |pressed| egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    // A focused field takes the first Escape.
+                    for _ in 0..2 {
+                        if app.drawing_props.is_open {
+                            draw_sized(ctx, app, SIZE, vec![key(true), key(false)]);
+                        }
+                    }
+                }
+                "Close" => app.drawing_props.close(),
+                button => click(ctx, app, button),
+            }
+            draw_sized(ctx, app, SIZE, vec![]);
+            assert!(!app.drawing_props.is_open, "{how}");
+        }
+    }
+
+    /// Every anchor of a dated drawing takes a fractional bar index: typing one previews the
+    /// drawing there without history, Cancel restores it and Ok keeps it as one undo step. The
+    /// bar index or UTC time typed last places the anchor.
+    #[test]
+    fn drawing_bar_coordinates_preview_cancel_and_commit_through_demo() {
+        use chrono::{TimeZone, Utc};
+        use coordinate_tab::{click, finish, open, type_into};
+        use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType as Tool};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        // No interval: whitespace slots step by the 60 s spacing of the outer bars.
+        *app.chart = Chart::new(BarData::from_bars(
+            [0, 60, 180, 240, 300, 360]
+                .map(|s| {
+                    Bar::new(
+                        Utc.timestamp_opt(s, 0).unwrap(),
+                        100.0,
+                        120.0,
+                        90.0,
+                        110.0,
+                        1.0,
+                    )
+                })
+                .to_vec(),
+        ));
+        // Index 1.5 is halfway from 60 to 180 s, 2.25 a quarter from 180 to 240 s, and -0.5
+        // and 5.5 half a 60 s step before the first bar and after the last.
+        let typed = [
+            ("-0.5", -0.5_f32, -30),
+            ("1.5", 1.5, 120),
+            ("2.25", 2.25, 195),
+            ("5.5", 5.5, 390),
+        ];
+        let anchors = |app: &DemoApp| -> Vec<(f32, f64, Option<i64>)> {
+            let points = &app.chart.drawings().drawings[0].chart_points;
+            (points.iter())
+                .map(|p| {
+                    (
+                        p.bar_idx,
+                        p.price,
+                        app.chart.drawing_point_time(p).map(|t| t.timestamp()),
+                    )
+                })
+                .collect()
+        };
+        for (tool, count) in [
+            (Tool::Curve, 3),
+            (Tool::DoubleCurve, 4),
+            (Tool::GannBox, 2),
+            (Tool::InsidePitchfork, 3),
+            (Tool::AnchoredVolumeProfile, 1),
+            (Tool::FixedRangeVolumeProfile, 2),
+        ] {
+            app.chart.drawings_mut().drawings.clear();
+            let mut drawing = Drawing::new(7, tool);
+            drawing.completed = true;
+            drawing.chart_points = (0..count)
+                .map(|i| ChartPoint::new(i as f32, 100.0 + i as f64))
+                .collect();
+            app.chart.drawings_mut().drawings.push(drawing);
+            let before = anchors(&app);
+            let mut expected: Vec<_> = typed[..count]
+                .iter()
+                .map(|&(_, bar, time)| (bar, Some(time)))
+                .collect();
+            expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for how in ["Cancel", "Ok"] {
+                open(&ctx, &mut app, 7);
+                let bars = coordinate_tab::fields(&ctx, &mut app, "Bar index");
+                assert_eq!(bars.len(), count, "{tool:?}: a bar index for every anchor");
+                for (index, (text, ..)) in typed[..count].iter().enumerate() {
+                    type_into(&ctx, &mut app, "Bar index", index, text);
+                }
+                let mut moved: Vec<_> = anchors(&app)
+                    .into_iter()
+                    .map(|(bar, _, time)| (bar, time))
+                    .collect();
+                moved.sort_by(|a, b| a.0.total_cmp(&b.0));
+                assert_eq!(moved, expected, "{tool:?}: preview");
+                assert!(
+                    !app.chart.can_undo(),
+                    "{tool:?}: a preview records no history"
+                );
+                finish(&ctx, &mut app, how);
+                if how == "Cancel" {
+                    assert_eq!(anchors(&app), before, "{tool:?}: Cancel");
+                }
+            }
+            let mut kept: Vec<_> = anchors(&app)
+                .into_iter()
+                .map(|(bar, _, time)| (bar, time))
+                .collect();
+            kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(kept, expected, "{tool:?}: Ok");
+            assert!(
+                app.chart.undo() && !app.chart.can_undo(),
+                "{tool:?}: one undo step"
+            );
+            assert_eq!(anchors(&app), before, "{tool:?}: undo");
+        }
+
+        // A trend line from bar 0 to bar 1 (60 s): the index or time typed last wins, and an
+        // invalid index refuses the draft.
+        app.chart.drawings_mut().drawings.clear();
+        let mut line = Drawing::new(7, Tool::TrendLine);
+        line.completed = true;
+        line.chart_points = vec![ChartPoint::new(0.0, 100.0), ChartPoint::new(1.0, 110.0)];
+        app.chart.drawings_mut().drawings.push(line);
+        let before = anchors(&app);
+        open(&ctx, &mut app, 7);
+        for (label, text, bar) in [
+            ("Bar index", "1.5", 1.5),
+            ("Time (UTC)", "00:04", 3.0),
+            ("Price", "111", 3.0),
+            ("Bar index", "2.25", 2.25),
+            ("Bar index", "NaN", 1.0),
+            ("Bar index", "1e20", 1.0),
+        ] {
+            type_into(&ctx, &mut app, label, 1, text);
+            assert_eq!(anchors(&app)[1].0, bar, "{label} {text}");
+        }
+        assert_eq!(anchors(&app), before);
+        assert_eq!(
+            app.drawing_props.error.as_deref(),
+            Some("Drawing anchors must map to a time")
+        );
+        click(&ctx, &mut app, "Ok");
+        draw_sized(&ctx, &mut app, coordinate_tab::SIZE, vec![]);
+        assert!(app.drawing_props.is_open);
+        assert_eq!(
+            app.drawing_props.error.as_deref(),
+            Some("Drawing anchors must map to a time")
+        );
+        assert_eq!(anchors(&app), before);
+        finish(&ctx, &mut app, "Cancel");
+        assert_eq!(anchors(&app), before);
+        // A draft filled in by code: a changed index alone moves the anchor, a changed time
+        // wins over it, and an index written differently keeps the anchor.
+        for (bar_index, time, bar) in [
+            ("2.5", "00:01:00", 2.5),
+            ("2.5", "00:04", 3.0),
+            ("1.000", "00:01:00", 1.0),
+        ] {
+            open(&ctx, &mut app, 7);
+            let point = &mut app.drawing_props.coordinates.points[1];
+            point.bar_index = bar_index.into();
+            point.time = time.into();
+            finish(&ctx, &mut app, "Ok");
+            assert_eq!(anchors(&app)[1].0, bar, "{bar_index} {time}");
+            app.chart.undo();
+        }
+        assert_eq!(anchors(&app), before);
+    }
+
+    /// A curve's coordinate groups list its two clicked ends before its bend controls, and each
+    /// group edits its own anchor; the saved order, which the renderer reads, is unchanged.
+    #[test]
+    fn curve_coordinate_groups_show_endpoints_first_through_demo() {
+        use coordinate_tab::{fields, finish, open, type_into};
+        use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType as Tool};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        for (tool, stored, shown, edited) in [
+            (
+                Tool::Curve,
+                vec![(0.0, 100.0), (1.0, 130.0), (3.0, 120.0)],
+                vec!["100", "120", "130"],
+                2,
+            ),
+            (
+                Tool::DoubleCurve,
+                vec![(0.0, 100.0), (1.0, 130.0), (2.0, 90.0), (3.0, 120.0)],
+                vec!["100", "120", "130", "90"],
+                3,
+            ),
+            // Other tools keep their anchors' order.
+            (
+                Tool::Pitchfork,
+                vec![(0.0, 100.0), (1.0, 130.0), (3.0, 120.0)],
+                vec!["100", "130", "120"],
+                1,
+            ),
+        ] {
+            app.chart.drawings_mut().drawings.clear();
+            let mut drawing = Drawing::new(7, tool);
+            drawing.completed = true;
+            drawing.chart_points = stored
+                .iter()
+                .map(|&(bar, price)| ChartPoint::new(bar, price))
+                .collect();
+            app.chart.drawings_mut().drawings.push(drawing);
+            let points = |app: &DemoApp| -> Vec<(f32, f64)> {
+                (app.chart.drawings().drawings[0].chart_points.iter())
+                    .map(|p| (p.bar_idx, p.price))
+                    .collect()
+            };
+            open(&ctx, &mut app, 7);
+            let prices: Vec<_> = (fields(&ctx, &mut app, "Price").iter())
+                .map(|(_, node)| node.value().unwrap().to_owned())
+                .collect();
+            assert_eq!(prices, shown, "{tool:?}");
+            type_into(&ctx, &mut app, "Price", 1, "125");
+            finish(&ctx, &mut app, "Ok");
+            let mut expected = stored.clone();
+            expected[edited].1 = 125.0;
+            assert_eq!(points(&app), expected, "{tool:?}: Point 2");
+            assert!(app.chart.undo());
+            assert_eq!(points(&app), stored, "{tool:?}: undo");
+        }
+    }
+
+    /// Price-based elements can share a time. A price edit to an anchor on the third of three
+    /// Renko bricks dated 60 s keeps it on that brick through its preview, Cancel, Escape,
+    /// closing, and Ok then undo, and a typed index stays where it was typed.
+    #[test]
+    fn drawing_coordinate_preview_keeps_repeated_time_rank() {
+        use chrono::{TimeZone, Utc};
+        use coordinate_tab::{finish, open, type_into};
+        use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType as Tool};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        // Closes of 100 and 103 with one-point bricks: bricks closing at 101, 102 and 103, all
+        // dated by the second bar.
+        *app.chart = Chart::new(BarData::from_bars(
+            [(0, 100.0), (60, 103.0)]
+                .map(|(s, close)| {
+                    Bar::new(
+                        Utc.timestamp_opt(s, 0).unwrap(),
+                        close,
+                        close,
+                        close,
+                        close,
+                        1.0,
+                    )
+                })
+                .to_vec(),
+        ));
+        app.chart.set_chart_type(ChartType::Renko);
+        ui_frame(&ctx, egui::vec2(800.0, 600.0), vec![], |ui| {
+            app.chart.show(ui);
+        });
+        let minute = Utc.timestamp_opt(60, 0).single();
+        assert_eq!(
+            (0..4)
+                .map(|i| app.chart.time_at_index(i))
+                .collect::<Vec<_>>(),
+            [minute, minute, minute, None]
+        );
+        let mut line = Drawing::new(7, Tool::TrendLine);
+        line.completed = true;
+        line.chart_points = vec![ChartPoint::new(1.0, 101.5), ChartPoint::new(2.0, 102.5)];
+        app.chart.drawings_mut().drawings.push(line);
+        let second = |app: &DemoApp| {
+            let point = app.chart.drawings().drawings[0].chart_points[1];
+            (
+                point.bar_idx,
+                point.price,
+                app.chart.drawing_point_time(&point),
+            )
+        };
+        for how in ["Cancel", "Escape", "Close", "Ok"] {
+            open(&ctx, &mut app, 7);
+            type_into(&ctx, &mut app, "Price", 1, "102.75");
+            assert_eq!(second(&app), (2.0, 102.75, minute), "{how}: preview");
+            finish(&ctx, &mut app, how);
+            assert_eq!(app.chart.can_undo(), how == "Ok", "{how}");
+            app.chart.undo();
+            assert_eq!(second(&app), (2.0, 102.5, minute), "{how}");
+        }
+        open(&ctx, &mut app, 7);
+        type_into(&ctx, &mut app, "Bar index", 1, "1.25");
+        finish(&ctx, &mut app, "Ok");
+        assert_eq!(second(&app), (1.25, 102.5, minute));
+    }
+
     /// The demo's drawing dialog offers line ends for curves, double curves and brushes, and
     /// smoothing for highlighters; what is picked there lands on the drawing.
     #[test]
@@ -20724,9 +21104,20 @@ mod tests {
         assert!(!painted(&mut app, &ctx, blue));
         app.handle_chart_context(ContextMenuAction::OpenSeriesSettings);
         assert!(app.series_settings.is_open);
-        app.series_settings.active_tab = SeriesSettingsTab::ScalesAndLines;
         let mut texts = Vec::new();
         for _ in 0..3 {
+            texts = ui_frame(&ctx, SIZE, vec![], |ui| app.show_dialogs(ui.ctx()));
+        }
+        let tab = texts
+            .iter()
+            .find(|(text, _)| text == "Alerts")
+            .expect("the Alerts tab")
+            .1
+            .center();
+        ui_click(&ctx, SIZE, tab, |ui| app.show_dialogs(ui.ctx()));
+        assert_eq!(app.series_settings.active_tab, SeriesSettingsTab::Alerts);
+        // Past the double-click window of the tab click.
+        for _ in 0..20 {
             texts = ui_frame(&ctx, SIZE, vec![], |ui| app.show_dialogs(ui.ctx()));
         }
         let at = texts
