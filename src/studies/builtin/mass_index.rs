@@ -337,13 +337,18 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .retain(|input| input[0] != "sum_period");
+            // Restored like the saved study, so only the sum period tells the panes apart.
+            let summed = |sum| {
+                let mut template = omitted.clone();
+                template
+                    .inputs
+                    .push(("sum_period".into(), InputValue::Length(sum)));
+                template.create().unwrap()
+            };
             for (study, matches) in [
                 (omitted.create().unwrap(), true),
-                (
-                    Box::new(MassIndex::new().with_periods(9, 25)) as Box<dyn Indicator>,
-                    true,
-                ),
-                (Box::new(MassIndex::new()), false),
+                (summed(25), true),
+                (summed(10), false),
             ] {
                 let mut target = chart();
                 let id = target.add_indicator(study);
