@@ -5403,7 +5403,7 @@ mod tests {
         let factory = IndicatorFactory::new();
         let (gray, faint) = (palette::MUTED, palette::MUTED.gamma_multiply_u8(128));
         let blue = Color32::from_rgba_unmultiplied(41, 98, 255, 26);
-        let (dashed, solid) = (LineStyle::Dashed, LineStyle::Solid);
+        let dashed = LineStyle::Dashed;
         let rows: [Row; 11] = [
             (
                 "Aroon Oscillator",
@@ -5440,7 +5440,7 @@ mod tests {
                         0.5,
                         palette::BLUE.gamma_multiply_u8(128),
                         "Middle Band",
-                        solid,
+                        dashed,
                     ),
                 ],
                 true,

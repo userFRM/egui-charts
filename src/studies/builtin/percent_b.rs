@@ -6,8 +6,8 @@ use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
 use egui::Color32;
 
 /// Percent B (%B): where the close sits within its Bollinger Bands, 0 at the lower band and
-/// 1 at the upper band. Half-opacity guides mark 1 in dashed red, 0 in dashed teal and 0.5 in
-/// solid blue. The outer band is filled, with red shading above 1 and teal shading below 0.
+/// 1 at the upper band. Half-opacity dashed guides mark 1 in red, 0 in teal and 0.5 in blue.
+/// The outer band is filled, with red shading above 1 and teal shading below 0.
 /// A window whose closes are all equal has no deviation, so the ratio divides zero by zero
 /// and the bar has no value. A bar without a finite close, such as a missing value of the
 /// study it reads, has no value and is left out of every window, so each window holds the
@@ -159,15 +159,6 @@ impl Indicator for PercentB {
 
     fn level_fill_color(&self) -> Color32 {
         Color32::from_rgba_unmultiplied(self.color.r(), self.color.g(), self.color.b(), 26)
-    }
-
-    /// The middle band is solid, the outer guides dashed.
-    fn level_style(&self, value: f64) -> crate::model::LineStyle {
-        if value == 0.5 {
-            crate::model::LineStyle::Solid
-        } else {
-            crate::model::LineStyle::Dashed
-        }
     }
 
     /// Shade only outside the fixed outer boundaries, at a tenth of full opacity.
