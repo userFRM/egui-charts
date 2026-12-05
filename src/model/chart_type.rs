@@ -2028,6 +2028,22 @@ mod tests {
                 older_expected.styles.line_break.down_color,
             ] = placeholder;
             [
+                older_expected.styles.line_break.forming_up,
+                older_expected.styles.line_break.forming_down,
+            ] = placeholder;
+            [
+                older_expected.styles.line_break.forming_border_up,
+                older_expected.styles.line_break.forming_border_down,
+            ] = placeholder;
+            [
+                older_expected.styles.candles.forming_up,
+                older_expected.styles.candles.forming_down,
+            ] = placeholder;
+            [
+                older_expected.styles.candles.forming_border_up,
+                older_expected.styles.candles.forming_border_down,
+            ] = placeholder;
+            [
                 older_expected.styles.kagi.up_color,
                 older_expected.styles.kagi.down_color,
             ] = placeholder;

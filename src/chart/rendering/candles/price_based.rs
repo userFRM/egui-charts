@@ -872,8 +872,13 @@ mod tests {
     /// 101 reaches neither 104 nor 100: the bar from 102 is in progress, rising or falling, and
     /// takes the forming colour of its direction, bold or thin, while it is in view. Bricks of
     /// 1 from 100 to 102 take the border and wick colours set for rising bricks, a translucent
-    /// border as set. Shown Line Break borders take the colour set for rising lines, or else the
-    /// rising line colour at full opacity.
+    /// border as set. Shown Line Break borders on closes 100, 101, 102 and 102 take the colour
+    /// set for rising lines, or else the rising line colour at full opacity. On closes 100, 101,
+    /// 102 and 103 the fourth rising line made by the newest bar takes the forming fill and
+    /// border colours and gives the last value that fill; moving minute 3 back to 101.5 withdraws
+    /// the line and its forming colours; returning to 103 and appending 103 confirms it in
+    /// completed colours; appending 99 draws the falling reversal line in falling forming colours;
+    /// a style saved without forming colours draws the unconfirmed line completed.
     #[test]
     fn range_and_renko_styles_reach_the_painter() {
         use crate::model::{BarData, PriceLineSource};
@@ -1207,7 +1212,7 @@ mod tests {
             let (painted, chart) = paint(
                 ChartType::LineBreak,
                 params,
-                bars(0, &[100.0, 101.0, 102.0], None),
+                bars(0, &[100.0, 101.0, 102.0, 102.0], None),
             );
             let plot = chart.get_rendered_price_rect();
             let expected = own.unwrap_or(chart.chart_type_params().styles.line_break.up_color);
@@ -1221,6 +1226,164 @@ mod tests {
                 .count();
             assert_eq!(borders, count, "line break borders {visible}, {own:?}");
         }
+
+        // Unconfirmed Line Break line: forming, withdrawn, confirmed, falling reversal and legacy.
+        let (fu, fd) = (Color32::from_rgb(7, 8, 9), Color32::from_rgb(10, 11, 12));
+        let (bu, bd) = (Color32::from_rgb(13, 14, 15), Color32::from_rgb(16, 17, 18));
+        let line_colors = |chart: &mut Chart, ctx: &egui::Context, time: f64| {
+            frame(ctx, chart, time, vec![]);
+            frame(ctx, chart, time + 0.1, vec![]);
+            let painted = shapes(ctx, chart, time + 0.2, vec![]);
+            let map = chart.get_chart_mapping();
+            let plot = chart.get_rendered_price_rect();
+            let (mut fills, mut borders) = (Vec::new(), Vec::new());
+            for i in 0..chart.state.shown().len() {
+                let x = map.idx_to_x(i);
+                fills.push(painted.iter().find_map(|shape| match shape {
+                    Shape::Rect(r)
+                        if r.fill != Color32::TRANSPARENT
+                            && (r.rect.center().x - x).abs() < 0.5
+                            && plot.contains(r.rect.center()) =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                }));
+                borders.push(painted.iter().find_map(|shape| match shape {
+                    Shape::Rect(r)
+                        if r.stroke.width > 0.0
+                            && (r.rect.center().x - x).abs() < 0.5
+                            && plot.contains(r.rect.center()) =>
+                    {
+                        Some(r.stroke.color)
+                    }
+                    _ => None,
+                }));
+            }
+            (painted, fills, borders)
+        };
+        let mut params = ChartTypeParams::default();
+        let lb = &mut params.styles.line_break;
+        lb.border_visible = true;
+        lb.border_up = None;
+        lb.border_down = None;
+        [
+            lb.forming_up,
+            lb.forming_down,
+            lb.forming_border_up,
+            lb.forming_border_down,
+        ] = [fu, fd, bu, bd];
+        let mut chart = Chart::new(BarData::from_bars(bars(
+            0,
+            &[100.0, 101.0, 102.0, 103.0],
+            None,
+        )));
+        chart.set_chart_type_params(params);
+        chart.set_chart_type(ChartType::LineBreak);
+        chart
+            .series_style_mut(crate::widget::SeriesId::MAIN)
+            .unwrap()
+            .price_line_visible = false;
+        let u = chart.chart_type_params().styles.line_break.up_color;
+        let ctx = egui::Context::default();
+        let check_last = |chart: &Chart, expected: Color32, step: &str| {
+            for source in [PriceLineSource::LastBar, PriceLineSource::LastVisible] {
+                assert_eq!(
+                    chart
+                        .series_last_value(crate::widget::SeriesId::MAIN, source)
+                        .unwrap()
+                        .color,
+                    expected,
+                    "line break {step} {source:?}"
+                );
+            }
+        };
+
+        // S1: four rising lines, newest made by minute 3 and in progress.
+        let (_, fills, borders) = line_colors(&mut chart, &ctx, 0.0);
+        assert_eq!(fills, [Some(u), Some(u), Some(u), Some(fu)], "S1 fills");
+        assert_eq!(borders, [Some(u), Some(u), Some(u), Some(bu)], "S1 borders");
+        check_last(&chart, fu, "S1");
+
+        // S2: minute 3 moves back to 101.5 and withdraws its line and forming colours.
+        chart.update(
+            crate::widget::SeriesId::MAIN,
+            bars(3, &[101.5], None).pop().unwrap(),
+        );
+        let (painted, fills, borders) = line_colors(&mut chart, &ctx, 1.0);
+        assert_eq!(fills, [Some(u), Some(u), Some(u)], "S2 fills");
+        assert_eq!(borders, [Some(u), Some(u), Some(u)], "S2 borders");
+        assert!(
+            !painted.iter().any(|shape| match shape {
+                Shape::Rect(r) => [fu, fd, bu, bd].contains(&r.fill)
+                    || [fu, fd, bu, bd].contains(&r.stroke.color),
+                _ => false,
+            }),
+            "S2 leaves no forming colour painted"
+        );
+        check_last(&chart, u, "S2");
+
+        // S3: minute 3 returns to 103 (forming again), then minute 4 at 103 confirms it.
+        chart.update(
+            crate::widget::SeriesId::MAIN,
+            bars(3, &[103.0], None).pop().unwrap(),
+        );
+        let (_, fills, borders) = line_colors(&mut chart, &ctx, 2.0);
+        assert_eq!(fills, [Some(u), Some(u), Some(u), Some(fu)], "S3a fills");
+        assert_eq!(
+            borders,
+            [Some(u), Some(u), Some(u), Some(bu)],
+            "S3a borders"
+        );
+        check_last(&chart, fu, "S3a");
+        chart.update(
+            crate::widget::SeriesId::MAIN,
+            bars(4, &[103.0], None).pop().unwrap(),
+        );
+        let (_, fills, borders) = line_colors(&mut chart, &ctx, 3.0);
+        assert_eq!(fills, [Some(u), Some(u), Some(u), Some(u)], "S3b fills");
+        assert_eq!(borders, [Some(u), Some(u), Some(u), Some(u)], "S3b borders");
+        check_last(&chart, u, "S3b");
+
+        // S4: minute 5 at 99 breaks below the three-line low (100), forming a falling line.
+        chart.update(
+            crate::widget::SeriesId::MAIN,
+            bars(5, &[99.0], None).pop().unwrap(),
+        );
+        let (_, fills, borders) = line_colors(&mut chart, &ctx, 4.0);
+        assert_eq!(
+            fills,
+            [Some(u), Some(u), Some(u), Some(u), Some(fd)],
+            "S4 fills"
+        );
+        assert_eq!(
+            borders,
+            [Some(u), Some(u), Some(u), Some(u), Some(bd)],
+            "S4 borders"
+        );
+        check_last(&chart, fd, "S4");
+
+        // Legacy: a Line Break style saved without forming colours draws the newest line completed.
+        let mut legacy = ChartTypeParams::default();
+        legacy.styles.line_break =
+            serde_json::from_str(r#"{"border_visible":true,"border_up":null,"border_down":null}"#)
+                .unwrap();
+        let mut legacy_chart = Chart::new(BarData::from_bars(bars(
+            0,
+            &[100.0, 101.0, 102.0, 103.0],
+            None,
+        )));
+        legacy_chart.set_chart_type_params(legacy);
+        legacy_chart.set_chart_type(ChartType::LineBreak);
+        legacy_chart
+            .series_style_mut(crate::widget::SeriesId::MAIN)
+            .unwrap()
+            .price_line_visible = false;
+        let legacy_ctx = egui::Context::default();
+        let (_, fills, borders) = line_colors(&mut legacy_chart, &legacy_ctx, 0.0);
+        assert_eq!(fills, [Some(u); 4], "legacy fills");
+        assert_eq!(borders, [Some(u); 4], "legacy borders");
+        check_last(&legacy_chart, u, "legacy");
     }
 
     #[test]

@@ -280,6 +280,76 @@ impl SettingsDialog {
                         });
                         ui.add_space(theme.spacing.sm);
                     }
+                    if kind == crate::model::ChartType::Candles {
+                        let style = self.settings.chart_type_params.as_ref().map_or_else(
+                            crate::model::CandlesStyle::default,
+                            |params| params.styles.candles,
+                        );
+                        let colors = self.settings.candle_colors.clone();
+                        for (row, label, enabled, values, completed) in [
+                            (
+                                0,
+                                "Forming candle",
+                                colors.show_body,
+                                [style.forming_up, style.forming_down],
+                                [colors.body_up, colors.body_down],
+                            ),
+                            (
+                                1,
+                                "Forming border",
+                                colors.show_border,
+                                [style.forming_border_up, style.forming_border_down],
+                                [colors.border_up, colors.border_down],
+                            ),
+                        ] {
+                            ui.horizontal(|ui| {
+                                let label = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(label_width, CANDLE_ROW_HEIGHT),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(label_width);
+                                            ui.label(
+                                                RichText::new(l10n::text(ui.ctx(), label))
+                                                    .size(theme.text.title)
+                                                    .color(theme.ui.text),
+                                            )
+                                        },
+                                    )
+                                    .inner;
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.spacing_mut().interact_size.y =
+                                    DESIGN_TOKENS.sizing.settings_dialog.button_height;
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.label_inputs_by(label.id, |ui| {
+                                        for (side, (value, completed)) in
+                                            values.into_iter().zip(completed).enumerate()
+                                        {
+                                            let mut shown =
+                                                crate::model::or_candle(value, completed);
+                                            if crate::ui::dialogs::series_settings::SymbolTab::color_picker(
+                                                ui, &mut shown,
+                                            ) {
+                                                let target = &mut self
+                                                    .settings
+                                                    .chart_type_params
+                                                    .get_or_insert_with(Default::default)
+                                                    .styles
+                                                    .candles;
+                                                match (row, side) {
+                                                    (0, 0) => target.forming_up = shown,
+                                                    (0, _) => target.forming_down = shown,
+                                                    (_, 0) => target.forming_border_up = shown,
+                                                    _ => target.forming_border_down = shown,
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(theme.spacing.sm);
+                        }
+                    }
                     if bars {
                         let style = &mut self
                             .settings
@@ -2354,7 +2424,7 @@ mod tests {
     /// Renko bricks and Line Break lines without border colours of their own are outlined in the
     /// rising and falling body colours at full opacity, and the Border row starts from them, so a
     /// palette colour picked after ticking Custom up is stored and painted opaque. Flat bars
-    /// closing at 100, 102 and 99 build Renko bricks of 1 from 100 up to 102 and from 101 down
+    /// closing at 100, 102, 99 and 99 build Renko bricks of 1 from 100 up to 102 and from 101 down
     /// to 99, two rising and two falling, and the Line Break lines 100 to 100, 100 to 102 and
     /// 100 to 99, two rising and one falling. Expected: the opaque default body colours #089981
     /// and #F23645, then opaque black on the rising elements.
@@ -2365,7 +2435,7 @@ mod tests {
         use egui_kittest::{Harness, kittest::Queryable};
 
         for (kind, rising, falling) in [(ChartType::Renko, 2, 2), (ChartType::LineBreak, 2, 1)] {
-            let bars = [100.0, 102.0, 99.0]
+            let bars = [100.0, 102.0, 99.0, 99.0]
                 .into_iter()
                 .enumerate()
                 .map(|(i, close)| {
@@ -2457,10 +2527,11 @@ mod tests {
         }
     }
 
-    /// Choosing a palette colour for an HLC area fill, a column colour, a Bars colour, a Baseline
-    /// fill at the base or a TPO volume value area colour keeps its opacity, which has no control
-    /// of its own, and leaves the candle and other colours alone; the TPO line's theme default is
-    /// picked over opaque. Expected: white at the seeded alpha, or opaque white.
+    /// Choosing a palette colour for an HLC area fill, a column colour, a Bars colour, a forming
+    /// candle colour, a Baseline fill at the base or a TPO volume value area colour keeps its
+    /// opacity, which has no control of its own, and leaves the candle and other colours alone;
+    /// the TPO line's theme default is picked over opaque. Expected: white at the seeded alpha,
+    /// or opaque white.
     #[test]
     fn palette_colour_keeps_the_fill_and_column_opacity() {
         use crate::model::{ChartTypeParams, HlcAreaStyle, LinePlotStyle};
@@ -2477,7 +2548,7 @@ mod tests {
             fn(&ChartTypeParams) -> Color32,
             [u8; 4],
         );
-        let rows: [Row; 6] = [
+        let rows: [Row; 7] = [
             (
                 ChartType::HlcArea,
                 |params| {
@@ -2558,6 +2629,16 @@ mod tests {
                 |params| params.tpo_volume.value_area_color.unwrap_or_default(),
                 [255, 255, 255, 128],
             ),
+            (
+                ChartType::Candles,
+                |params| {
+                    params.styles.candles.forming_up =
+                        Color32::from_rgba_unmultiplied(0, 60, 120, 128);
+                },
+                "#003C78",
+                |params| params.styles.candles.forming_up,
+                [255, 255, 255, 128],
+            ),
         ];
         for (chart_type, seed, well, read, expected) in rows {
             let mut params = ChartTypeParams::default();
@@ -2612,6 +2693,21 @@ mod tests {
                 ChartSettingsState::default().candle_colors,
                 "{chart_type:?}"
             );
+            if chart_type == ChartType::Candles {
+                let mut chart = Chart::new(BarData::new());
+                chart.set_chart_type(ChartType::Candles);
+                accepted.apply_to_chart(&mut chart).unwrap();
+                assert_eq!(
+                    chart
+                        .chart_type_params()
+                        .styles
+                        .candles
+                        .forming_up
+                        .to_srgba_unmultiplied(),
+                    expected,
+                    "Candles forming_up applied to chart"
+                );
+            }
         }
     }
 

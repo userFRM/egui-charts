@@ -288,11 +288,25 @@ impl SymbolTab {
                         crate::model::or_candle(style.down_color, candles[1]),
                     ];
                     Self::switch(ui, "Borders", &mut style.border_visible);
+                    let default_borders = body.map(crate::chart::rendering::candles::brick_border);
                     Self::custom_colors_row(
                         ui,
                         "Border",
                         [&mut style.border_up, &mut style.border_down],
-                        body.map(crate::chart::rendering::candles::brick_border),
+                        default_borders,
+                    );
+                    let completed_border = [
+                        style.border_up.unwrap_or(default_borders[0]),
+                        style.border_down.unwrap_or(default_borders[1]),
+                    ];
+                    Self::forming_rows(
+                        ui,
+                        "Forming line",
+                        [
+                            [&mut style.forming_up, &mut style.forming_down],
+                            [&mut style.forming_border_up, &mut style.forming_border_down],
+                        ],
+                        [body, completed_border],
                     );
                 }
                 ChartType::Range => {
@@ -344,6 +358,24 @@ impl SymbolTab {
                             ("Falling bar colour", &mut style.down_color),
                         ],
                         candles,
+                    );
+                }
+                ChartType::Candles => {
+                    Self::candle_colors_section(ui, settings);
+                    let fill = [settings.bullish_color, settings.bearish_color];
+                    let border = [
+                        settings.bullish_border_color.unwrap_or(fill[0]),
+                        settings.bearish_border_color.unwrap_or(fill[1]),
+                    ];
+                    let style = &mut settings.chart_type_params.styles.candles;
+                    Self::forming_rows(
+                        ui,
+                        "Forming candle",
+                        [
+                            [&mut style.forming_up, &mut style.forming_down],
+                            [&mut style.forming_border_up, &mut style.forming_border_down],
+                        ],
+                        [fill, border],
                     );
                 }
                 _ => Self::candle_colors_section(ui, settings),
@@ -1870,7 +1902,34 @@ impl SymbolTab {
         }
     }
 
-    pub(super) fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
+    /// The forming element's body row, labelled `label`, and its border row, each well showing
+    /// the completed colour it draws in while the style holds `Color32::PLACEHOLDER`; a pick
+    /// stores the colour.
+    fn forming_rows(
+        ui: &mut Ui,
+        label: &str,
+        [fill, border]: [[&mut Color32; 2]; 2],
+        [completed_fill, completed_border]: [[Color32; 2]; 2],
+    ) {
+        for (label, colors, completed) in [
+            (label, fill, completed_fill),
+            ("Forming border", border, completed_border),
+        ] {
+            ui.label(l10n::text(ui.ctx(), label));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (color, completed) in colors.into_iter().zip(completed) {
+                    let mut shown = crate::model::or_candle(*color, completed);
+                    if Self::color_picker(ui, &mut shown) {
+                        *color = shown;
+                    }
+                }
+            });
+            ui.end_row();
+        }
+    }
+
+    pub(crate) fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
         let id = ui.next_auto_id();
         let mut state = ui
             .data(|data| data.get_temp::<ColorPickerState>(id))

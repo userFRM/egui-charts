@@ -105,6 +105,7 @@ pub(super) fn render_line_break(
     bullish_color: Color32,
     bearish_color: Color32,
     x_of: impl Fn(usize) -> f32,
+    forming: bool,
 ) {
     let coords = *price_scale;
     if lines.is_empty() {
@@ -115,20 +116,36 @@ pub(super) fn render_line_break(
     for (i, line) in lines.iter().enumerate() {
         let x = x_of(i);
 
-        let color = if line.is_bullish() {
+        let completed = if line.is_bullish() {
             bullish_color
         } else {
             bearish_color
         };
-        let rect = calc_line_break_rect(x, line.open, line.close, &coords, actual_width);
-        let own = if line.is_bullish() {
-            style.border_up
+        let (own, forming_fill, forming_border) = if line.is_bullish() {
+            (style.border_up, style.forming_up, style.forming_border_up)
         } else {
-            style.border_down
+            (
+                style.border_down,
+                style.forming_down,
+                style.forming_border_down,
+            )
         };
-        let border = style
-            .border_visible
-            .then(|| own.unwrap_or_else(|| brick_border(color)));
+        // The line the bar in progress made is the last one shown while it is in view.
+        let in_progress = forming && i + 1 == lines.len();
+        let color = if in_progress {
+            crate::model::or_candle(forming_fill, completed)
+        } else {
+            completed
+        };
+        let rect = calc_line_break_rect(x, line.open, line.close, &coords, actual_width);
+        let border = style.border_visible.then(|| {
+            let completed = own.unwrap_or_else(|| brick_border(completed));
+            if in_progress {
+                crate::model::or_candle(forming_border, completed)
+            } else {
+                completed
+            }
+        });
         draw_brick(painter, rect, color, border, 1.0);
     }
 }

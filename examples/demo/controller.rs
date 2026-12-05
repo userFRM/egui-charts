@@ -16206,8 +16206,8 @@ mod tests {
         assert_eq!(config.indicator_backdrop_opacity, 0.5);
     }
 
-    /// The demo exposes the Columns close switch and the own-colour rows of Range, Renko and Line
-    /// Break.
+    /// The demo exposes the Columns close switch, the own-colour rows of Range, Renko and Line
+    /// Break, and the forming colours of candles and Line Break.
     #[test]
     fn chart_settings_columns_range_renko_and_line_break_rows_reach_the_demo_chart() {
         let ctx = egui::Context::default();
@@ -16217,11 +16217,29 @@ mod tests {
             true,
         );
         let size = egui::vec2(1440.0, 900.0);
+        let wheel = |app: &mut DemoApp, dy: f32| {
+            ui_frame(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(900.0, 450.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        source: egui::MouseWheelSource::Wheel,
+                        phase: egui::TouchPhase::Move,
+                        delta: egui::vec2(0.0, dy),
+                        modifiers: Default::default(),
+                    },
+                ],
+                |ui| app.show_dialogs(ui.ctx()),
+            )
+        };
         for kind in [
             ChartType::Columns,
             ChartType::Range,
             ChartType::Renko,
             ChartType::LineBreak,
+            ChartType::Candles,
         ] {
             app.state.chart_type = kind;
             app.chart.set_chart_type(kind);
@@ -16233,7 +16251,25 @@ mod tests {
             for _ in 0..5 {
                 labels = show(&mut app, vec![]);
             }
+            let require =
+                |app: &mut DemoApp, labels: &mut Vec<(String, egui::Rect)>, want: &str| {
+                    if labels.iter().any(|(text, _)| text == want) {
+                        return;
+                    }
+                    for _ in 0..6 {
+                        *labels = wheel(app, -100.0);
+                        if labels.iter().any(|(text, _)| text == want) {
+                            return;
+                        }
+                    }
+                    panic!("{kind:?}: {want} is offered");
+                };
             match kind {
+                ChartType::Candles => {
+                    for label in ["Forming candle", "Forming border"] {
+                        require(&mut app, &mut labels, label);
+                    }
+                }
                 ChartType::Range => {
                     for label in [
                         "Rising bar colour",
@@ -16241,26 +16277,22 @@ mod tests {
                         "Thin bars",
                         "Phantom bars",
                     ] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 ChartType::Renko => {
                     for label in ["Rising brick colour", "Falling brick colour"] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 ChartType::LineBreak => {
-                    for label in ["Rising line colour", "Falling line colour"] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                    for label in [
+                        "Rising line colour",
+                        "Falling line colour",
+                        "Forming line",
+                        "Forming border",
+                    ] {
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 _ => {
@@ -16273,6 +16305,7 @@ mod tests {
                     ui_click(&ctx, size, switch, |ui| app.show_dialogs(ui.ctx()));
                 }
             }
+            wheel(&mut app, 600.0);
             let ok = show(&mut app, vec![])
                 .into_iter()
                 .find(|(text, _)| text == "Ok")
