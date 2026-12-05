@@ -299,8 +299,8 @@ pub(super) fn declared_levels<S: Indicator + ?Sized>(
 }
 
 /// Built-in studies, by name, that show a longer calculation interval only at its closes while
-/// they wait for them ([`StudySettings::closes_only`]).
-const CLOSES_ONLY: [&str; 17] = [
+/// they wait for them.
+pub(crate) const CLOSES_ONLY: [&str; 17] = [
     "CHOP",
     "KAMA",
     "BBTrend",
@@ -319,6 +319,22 @@ const CLOSES_ONLY: [&str; 17] = [
     "MA Cross",
     "SMA/EMA Cross",
 ];
+
+/// Whether a raw (unwrapped) study takes the hidden close-only switch once wrapped in
+/// [`ConfiguredStudy`].
+#[cfg(feature = "studies")]
+pub(crate) fn offers_closes_only_raw(study: &dyn Indicator) -> bool {
+    CLOSES_ONLY.contains(&study.name())
+        && study.draws_on_other_bars()
+        && !study.needs_order_flow()
+        && study.data_requests().is_empty()
+        && !study.inputs().iter().any(|input| {
+            matches!(
+                input.kind,
+                super::InputKind::Timeframe | super::InputKind::AutoTimeframe(_)
+            )
+        })
+}
 
 /// The presentation a study declares, as the defaults of its settings.
 pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettings {
@@ -340,7 +356,6 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         mfi_auto_range: false,
         tsi_unit_range: false,
         seasonality_month_boxes: false,
-        closes_only: CLOSES_ONLY.contains(&study.name()),
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -742,12 +757,6 @@ pub struct StudySettings {
     /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) seasonality_month_boxes: bool,
-    /// Show the values of a longer calculation interval only on the chart bar where each of its
-    /// bars closes while the study waits for interval close, leaving the chart bars between
-    /// without a value. Off in settings saved before it, which repeat the latest closed value on
-    /// every chart bar; on for a new study whose usual form has gaps between those closes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) closes_only: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -801,7 +810,6 @@ impl Default for StudySettings {
             mfi_auto_range: false,
             tsi_unit_range: false,
             seasonality_month_boxes: false,
-            closes_only: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -847,6 +855,7 @@ pub struct StudySettingsSnapshot {
     calculation_symbol: String,
     calculation_timeframe: Option<Timeframe>,
     wait_for_close: bool,
+    closes_only: bool,
     offset: i32,
 }
 
@@ -864,6 +873,7 @@ impl PartialEq for StudySettingsSnapshot {
             && self.calculation_symbol == other.calculation_symbol
             && self.calculation_timeframe == other.calculation_timeframe
             && self.wait_for_close == other.wait_for_close
+            && self.closes_only == other.closes_only
             && self.offset == other.offset
     }
 }
@@ -891,6 +901,7 @@ impl StudySettingsSnapshot {
             calculation_symbol: String::new(),
             calculation_timeframe: None,
             wait_for_close: true,
+            closes_only: false,
             offset: 0,
         }
     }
@@ -974,6 +985,9 @@ pub struct ConfiguredStudy {
     calculation_symbol: String,
     calculation_timeframe: Option<Timeframe>,
     wait_for_close: bool,
+    /// Show a longer calculation interval's values only on the chart bars where its bars close
+    /// while waiting for interval close.
+    closes_only: bool,
     offset: i32,
     clock: crate::model::BarClock,
     aligned: Option<IndicatorValues>,
@@ -1087,6 +1101,7 @@ impl ConfiguredStudy {
             calculation_symbol: self.calculation_symbol.clone(),
             calculation_timeframe: self.calculation_timeframe,
             wait_for_close: self.wait_for_close,
+            closes_only: self.closes_only,
             offset: self.offset,
             clock: self.clock.clone(),
             aligned: self.aligned.clone(),
@@ -1147,6 +1162,14 @@ impl ConfiguredStudy {
         let builtin_source = study
             .concrete::<Self>()
             .and_then(|study| study.builtin_source);
+        let closes_only = study
+            .inputs()
+            .into_iter()
+            .find_map(|input| match (input.id.as_str(), input.value) {
+                ("closes_only", InputValue::Toggle(value)) => Some(value),
+                _ => None,
+            })
+            .unwrap_or_else(|| CLOSES_ONLY.contains(&study.name()));
         Self {
             study,
             registered,
@@ -1164,6 +1187,7 @@ impl ConfiguredStudy {
             calculation_symbol: String::new(),
             calculation_timeframe: None,
             wait_for_close: true,
+            closes_only,
             offset: 0,
             clock: crate::model::BarClock::new(Timeframe::Min1),
             aligned: None,
@@ -1227,6 +1251,11 @@ impl ConfiguredStudy {
     /// histories of its own that it reads as closed ([`Indicator::offers_wait_for_close`]).
     fn offers_wait(&self) -> bool {
         self.runs_on_other_bars() || self.study.offers_wait_for_close()
+    }
+
+    /// Whether the study takes the hidden close-only switch for a longer calculation interval.
+    fn offers_closes_only(&self) -> bool {
+        self.runs_on_other_bars() && CLOSES_ONLY.contains(&self.study.name())
     }
 
     /// Whether the study reads one source, or only the chart symbol's bars on an interval it
@@ -1345,11 +1374,12 @@ impl ConfiguredStudy {
 /// `CustomIndicator::with_inputs`. Keep in step with the inputs listed there, with the
 /// calculation inputs after `plot_offset`, which restores of studies that cannot follow another
 /// symbol or interval drop.
-pub(crate) const CHART_INPUT_IDS: [&str; 4] = [
+pub(crate) const CHART_INPUT_IDS: [&str; 5] = [
     "plot_offset",
     "calculation_symbol",
     "calculation_timeframe",
     "wait_for_close",
+    "closes_only",
 ];
 
 /// Restore only the built-in mode, including explicitly nested presentation wrappers.
@@ -1506,6 +1536,18 @@ impl Indicator for ConfiguredStudy {
                 .with_default(InputValue::Toggle(true)),
             );
         }
+        if self.offers_closes_only() {
+            inputs.push(
+                StudyInput::new(
+                    "closes_only",
+                    "Interval closes only",
+                    InputValue::Toggle(self.closes_only),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(true))
+                .shown_when("wait_for_close", Vec::new()),
+            );
+        }
         for input in &mut inputs {
             if let Some((_, value)) = self.input_defaults.iter().find(|(id, _)| *id == input.id)
                 && input.accepts(value)
@@ -1538,6 +1580,7 @@ impl Indicator for ConfiguredStudy {
             "calculation_symbol" => self.runs_on_other_symbol(&self.study.inputs()),
             "calculation_timeframe" => self.runs_on_other_bars(),
             "wait_for_close" => self.offers_wait(),
+            "closes_only" => self.offers_closes_only(),
             _ => false,
         } {
             let schema = self
@@ -1552,7 +1595,7 @@ impl Indicator for ConfiguredStudy {
             if matches!(self.source(), Some(super::StudySource::Study { .. }))
                 && !matches!(&value, InputValue::Symbol(s) if s.is_empty())
                 && value != InputValue::Timeframe(None)
-                && id != "wait_for_close"
+                && !matches!(id, "wait_for_close" | "closes_only")
             {
                 return Err(super::StudyError::InvalidInput {
                     id: id.into(),
@@ -1560,15 +1603,20 @@ impl Indicator for ConfiguredStudy {
                         .into(),
                 });
             }
-            match value {
-                InputValue::Symbol(value) => self.calculation_symbol = value,
-                InputValue::Timeframe(value) => self.calculation_timeframe = value,
-                InputValue::Toggle(value) => self.wait_for_close = value,
+            match (id, value) {
+                ("calculation_symbol", InputValue::Symbol(value)) => {
+                    self.calculation_symbol = value;
+                }
+                ("calculation_timeframe", InputValue::Timeframe(value)) => {
+                    self.calculation_timeframe = value;
+                }
+                ("wait_for_close", InputValue::Toggle(value)) => self.wait_for_close = value,
+                ("closes_only", InputValue::Toggle(value)) => self.closes_only = value,
                 _ => unreachable!(),
             }
             // The study missed the chart's interval, clock and bars in view while it ran on
             // other bars.
-            if id != "wait_for_close"
+            if !matches!(id, "wait_for_close" | "closes_only")
                 && self.calculation_symbol.is_empty()
                 && self.calculation_timeframe.is_none()
             {
@@ -1786,7 +1834,7 @@ impl Indicator for ConfiguredStudy {
         // A study showing a longer interval at its closes leaves the chart bars between them
         // without a value. Seed `confirmed` with any interval bar already closed by `data[0]`'s
         // open so warm-up history and evicted bars do not emit a false point on `data[0]`.
-        let closes_only = self.settings.closes_only && self.wait_for_close && longer;
+        let closes_only = self.closes_only && self.wait_for_close && longer;
         let mut confirmed = data.first().filter(|_| closes_only).and_then(|bar| {
             source.closed_on(&self.clock, true, self.clock.bar_open(bar.time), true)
         });
@@ -2310,6 +2358,7 @@ impl Indicator for ConfiguredStudy {
         snapshot.calculation_symbol = self.calculation_symbol.clone();
         snapshot.calculation_timeframe = self.calculation_timeframe;
         snapshot.wait_for_close = self.wait_for_close;
+        snapshot.closes_only = self.closes_only;
         snapshot.offset = self.offset;
         snapshot
     }
@@ -2363,6 +2412,7 @@ impl Indicator for ConfiguredStudy {
         self.calculation_symbol = snapshot.calculation_symbol.clone();
         self.calculation_timeframe = snapshot.calculation_timeframe;
         self.wait_for_close = snapshot.wait_for_close;
+        self.closes_only = snapshot.closes_only;
         self.offset = snapshot.offset;
         self.aligned = None;
         self.kept = None;
@@ -2441,7 +2491,7 @@ impl Indicator for ConfiguredStudy {
             let offers_offset = edited.offers_offset();
             let offers_symbol = edited.runs_on_other_symbol(&edited.study.inputs());
             inputs.sort_by_key(|(id, value)| match (id.as_str(), value) {
-                ("wait_for_close", _) => 0,
+                ("wait_for_close" | "closes_only", _) => 0,
                 ("calculation_symbol", _) if !offers_symbol => 3,
                 ("calculation_symbol" | "calculation_timeframe", _) => 1,
                 ("plot_offset", InputValue::Integer(0)) if offers_offset => 1,
@@ -2528,6 +2578,7 @@ impl Indicator for ConfiguredStudy {
         self.calculation_symbol = edited.calculation_symbol;
         self.calculation_timeframe = edited.calculation_timeframe;
         self.wait_for_close = edited.wait_for_close;
+        self.closes_only = edited.closes_only;
         self.offset = edited.offset;
         self.aligned = None;
         self.kept = None;
@@ -4291,17 +4342,23 @@ mod tests {
             )
             .unwrap();
         let json = serde_json::to_value(StudyTemplate::from_study(&study)).unwrap();
-        assert_eq!(json["settings"]["closes_only"], true);
-        let mut older_json = json.clone();
-        older_json["settings"]
-            .as_object_mut()
-            .unwrap()
-            .remove("closes_only");
+        let inputs = study.inputs();
+        let flag = inputs
+            .iter()
+            .find(|input| input.id == "closes_only")
+            .unwrap();
+        assert_eq!(flag.value, InputValue::Toggle(true));
+        assert!(!flag.is_shown(&inputs));
+        assert!(json["inputs"].as_array().unwrap().iter().any(|pair| {
+            pair.get(0).and_then(serde_json::Value::as_str) == Some("closes_only")
+                && pair.get(1) == Some(&serde_json::json!({"Toggle": true}))
+        }));
         let mut saved = serde_json::from_value::<StudyTemplate>(json)
             .unwrap()
             .create()
             .unwrap();
-        let mut older = serde_json::from_value::<StudyTemplate>(older_json)
+        // Literal origin/main save without the hidden closes_only switch keeps repeating.
+        let mut older = serde_json::from_str::<StudyTemplate>(r#"{"name":"KAMA","inputs":[["period",{"Length":1}],["fast_period",{"Length":2}],["slow_period",{"Length":30}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":"Min5"}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.KAMA.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#)
             .unwrap()
             .create()
             .unwrap();
@@ -4464,16 +4521,26 @@ mod tests {
                     InputValue::Timeframe(Some(Timeframe::Min5)),
                 )
                 .unwrap();
+            let inputs = study.inputs();
+            let flag = inputs.iter().find(|input| input.id == "closes_only");
+            assert_eq!(flag.is_some(), closes_only, "{name}");
+            if let Some(flag) = flag {
+                assert_eq!(flag.value, InputValue::Toggle(true), "{name}");
+                assert!(!flag.is_shown(&inputs), "{name}");
+            }
             let mut json = serde_json::to_value(StudyTemplate::from_study(&study)).unwrap();
+            let saved_inputs = json["inputs"].as_array_mut().unwrap();
             assert_eq!(
-                json["settings"].get("closes_only").is_some(),
+                saved_inputs
+                    .iter()
+                    .any(|pair| pair.get(0).and_then(serde_json::Value::as_str)
+                        == Some("closes_only")),
                 closes_only,
                 "{name}"
             );
-            json["settings"]
-                .as_object_mut()
-                .unwrap()
-                .remove("closes_only");
+            saved_inputs.retain(|pair| {
+                pair.get(0).and_then(serde_json::Value::as_str) != Some("closes_only")
+            });
             let mut older = serde_json::from_value::<StudyTemplate>(json)
                 .unwrap()
                 .create()
