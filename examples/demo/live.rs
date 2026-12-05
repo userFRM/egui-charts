@@ -1668,9 +1668,14 @@ impl Simulation {
 
         if self.initializing.is_none()
             && let Some(sub) = &self.subscription
-            && let Some(shown) = self.shown_trade(&trade, sub.extended_hours)
+            && let Some(mut shown) = self.shown_trade(&trade, sub.extended_hours)
         {
             let price = (shown.price / self.tick_size).round() as i64;
+            // The book before this trade holds the quote it printed against.
+            if let Some(market) = &self.market {
+                let quote = market.quote(trade.ts);
+                shown = shown.with_bid_ask(quote.bid, quote.ask);
+            }
             if self.capture.needs_checkpoint(trade.ts)
                 && let Some(market) = &self.market
             {
@@ -2634,6 +2639,17 @@ mod tests {
                     | egui_charts::data::MarketEvent::OrderSnapshot { .. }
             ));
             assert!(events[0].time > now, "expired chunks must be removed");
+            let trades: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.event {
+                    egui_charts::data::MarketEvent::Trade(trade) => Some(trade),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !trades.is_empty() && trades.iter().all(|t| t.bid.is_some() && t.ask.is_some()),
+                "{symbol} records the quote each trade printed against"
+            );
             assert!(events.last().unwrap().time - events[0].time <= TimeDelta::minutes(5));
             let mut encoded = egui_charts::data::RecordingWriter::new(Vec::new()).unwrap();
             for event in &events {
