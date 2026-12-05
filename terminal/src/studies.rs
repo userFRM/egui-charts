@@ -214,18 +214,11 @@ impl Terminal {
                 DrawingToolbarAction::RemoveAllIndicators | DrawingToolbarAction::RemoveAllStudies,
             ) => self.user_action(Self::remove_all_studies),
             Action::DrawingToolbar(DrawingToolbarAction::HideAllIndicators) => {
-                // The toolbar belongs to the drawings group, so the toggle follows the chart:
-                // hide while any study shows, show once none does.
-                let hide = self
-                    .chart()
-                    .indicators()
-                    .any(|(_, study)| study.is_visible());
-                let ids: Vec<SeriesId> = self.chart().indicators().map(|(id, _)| id).collect();
-                self.user_action(|terminal| {
-                    for id in ids {
-                        terminal.chart_mut().set_indicator_visible(id, !hide);
-                    }
-                });
+                // Hide only studies whose user edits are on, preserving per-study visibility and
+                // leaving locked studies shown; showing also lifts a hide of every study.
+                let hide = !(self.chart().indicators_hidden()
+                    || self.chart().editable_indicators_hidden());
+                self.user_action(|terminal| terminal.set_toolbar_indicators_hidden(hide));
             }
             Action::WidgetBar(WidgetBarAction::Clicked(RightBarIcon::Help)) => {
                 self.studies.shortcuts.toggle();
@@ -257,6 +250,15 @@ impl Terminal {
             action => return Some(action),
         }
         None
+    }
+
+    /// The toolbar's study group: hiding leaves studies whose user edits are off shown;
+    /// showing also lifts a hide of every study.
+    fn set_toolbar_indicators_hidden(&mut self, hidden: bool) {
+        self.chart_mut().set_editable_indicators_hidden(hidden);
+        if !hidden {
+            self.chart_mut().set_indicators_hidden(false);
+        }
     }
 
     pub(super) fn studies_settings(&mut self, settings: &mut UserSettings, direction: Direction) {
@@ -2148,7 +2150,8 @@ mod tests {
         );
     }
 
-    /// Guards that hiding all studies follows what the chart shows: it hides, then shows again.
+    /// Guards that hiding all studies follows what the chart shows: it hides, then shows again,
+    /// without altering each study's own visibility.
     #[test]
     fn hide_all_indicators_alternates() {
         let mut terminal = terminal();
@@ -2161,7 +2164,10 @@ mod tests {
             terminal
                 .chart()
                 .indicators()
-                .map(|(_, study)| study.is_visible())
+                .map(|(id, study)| {
+                    assert!(study.is_visible());
+                    terminal.chart().is_series_visible(id)
+                })
                 .collect::<Vec<_>>()
         };
         for shown in [false, true] {
@@ -2171,6 +2177,230 @@ mod tests {
             let visible = visible(&terminal);
             assert!(visible.len() >= 2 && visible.iter().all(|v| *v == shown));
         }
+    }
+
+    #[test]
+    fn hide_indicators_keeps_non_editable_studies_visibility_and_layouts() {
+        use egui::accesskit::{Role, Toggled};
+        use egui_charts::ui::top_toolbar::LayoutAction;
+        use egui_charts::widget::ChartLayoutMode;
+
+        let size = egui::vec2(1440.0, 1400.0);
+        let storage = Arc::new(MemoryStorage::default());
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol("AAPL")
+            .with_storage(storage.clone());
+        for _ in 0..4 {
+            frame(&mut terminal, size, vec![]);
+        }
+
+        let editable = terminal.chart_mut().add_indicator(Box::new(SMA::new(7)));
+        let hidden_own = terminal.chart_mut().add_indicator(Box::new(SMA::new(11)));
+        assert!(
+            terminal
+                .chart_mut()
+                .set_indicator_visible(hidden_own, false)
+        );
+        let locked = terminal.chart_mut().add_indicator(Box::new(SMA::new(9)));
+        assert!(
+            terminal
+                .chart_mut()
+                .set_indicator_user_edit_enabled(locked, false)
+        );
+
+        let before_snapshot = terminal
+            .chart()
+            .snapshot_with(terminal.studies.indicators.factory())
+            .unwrap();
+
+        let own_visible = |terminal: &Terminal, id| {
+            terminal
+                .chart()
+                .indicators()
+                .find(|(candidate, _)| *candidate == id)
+                .unwrap()
+                .1
+                .is_visible()
+        };
+
+        let open_hide_menu = |terminal: &mut Terminal| -> (Pos2, bool) {
+            let button = (0..4)
+                .find_map(|_| frame(terminal, size, vec![]).text_at("Hide objects"))
+                .expect("Hide objects button");
+            let step = |terminal: &mut Terminal, events: Vec<Event>| -> Option<(Pos2, bool)> {
+                let ctx = terminal.ctx();
+                ctx.enable_accesskit();
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                        time: Some(ctx.input(|i| i.time) + 0.1),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = terminal.show(ui);
+                    },
+                );
+                let found = output
+                    .platform_output
+                    .accesskit_update
+                    .iter()
+                    .flat_map(|update| &update.nodes)
+                    .find(|(_, node)| {
+                        node.role() == Role::MenuItem && node.label() == Some("Hide indicators")
+                    })
+                    .map(|(_, node)| {
+                        let bounds = node.bounds().unwrap();
+                        let centre = Pos2::new(
+                            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                        );
+                        (centre, node.toggled() == Some(Toggled::True))
+                    });
+                output.drop_without_applying_deltas();
+                found
+            };
+            step(terminal, vec![Event::PointerMoved(button)]);
+            step(
+                terminal,
+                vec![Event::PointerButton {
+                    pos: button,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            step(
+                terminal,
+                vec![Event::PointerButton {
+                    pos: button,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+            .or_else(|| step(terminal, vec![]))
+            .expect("Hide indicators menu item")
+        };
+
+        let hide_indicators_checked = |terminal: &mut Terminal| -> bool {
+            let (_, checked) = open_hide_menu(terminal);
+            frame(
+                terminal,
+                size,
+                vec![test_support::key(egui::Key::Escape, egui::Modifiers::NONE)],
+            );
+            checked
+        };
+
+        assert!(terminal.chart().is_series_visible(editable));
+        assert!(!terminal.chart().is_series_visible(hidden_own));
+        assert!(terminal.chart().is_series_visible(locked));
+        assert!(!hide_indicators_checked(&mut terminal));
+
+        // Hide via the toolbar: editable study hides, non-editable stays shown, own visibility stays.
+        let (point, _) = open_hide_menu(&mut terminal);
+        click(&mut terminal, size, point);
+        assert!(!terminal.chart().is_series_visible(editable));
+        assert!(!terminal.chart().is_series_visible(hidden_own));
+        assert!(terminal.chart().is_series_visible(locked));
+        assert!(own_visible(&terminal, editable));
+        assert!(!own_visible(&terminal, hidden_own));
+        assert!(own_visible(&terminal, locked));
+        assert!(hide_indicators_checked(&mut terminal));
+
+        // Toolbar hide is transient and does not change study visibility in snapshots or saved layouts.
+        let hidden_snapshot = terminal
+            .chart()
+            .snapshot_with(terminal.studies.indicators.factory())
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&hidden_snapshot).unwrap()["studies"],
+            serde_json::to_value(&before_snapshot).unwrap()["studies"]
+        );
+        terminal.run(Action::TopToolbar(TopToolbarAction::Save));
+        for _ in 0..4 {
+            frame(&mut terminal, size, vec![]);
+        }
+        assert!(terminal.flush_storage());
+
+        // Show again: editable returns, individually hidden study stays hidden.
+        let (point, checked) = open_hide_menu(&mut terminal);
+        assert!(checked);
+        click(&mut terminal, size, point);
+        assert!(terminal.chart().is_series_visible(editable));
+        assert!(!terminal.chart().is_series_visible(hidden_own));
+        assert!(terminal.chart().is_series_visible(locked));
+        assert!(!hide_indicators_checked(&mut terminal));
+
+        // Undo / Redo restores the group hide state and menu check in one step.
+        terminal.run(Action::TopToolbar(TopToolbarAction::Undo));
+        assert!(!terminal.chart().is_series_visible(editable));
+        assert!(!terminal.chart().is_series_visible(hidden_own));
+        assert!(terminal.chart().is_series_visible(locked));
+        assert!(hide_indicators_checked(&mut terminal));
+
+        terminal.run(Action::TopToolbar(TopToolbarAction::Redo));
+        assert!(terminal.chart().is_series_visible(editable));
+        assert!(!terminal.chart().is_series_visible(hidden_own));
+        assert!(terminal.chart().is_series_visible(locked));
+        assert!(!hide_indicators_checked(&mut terminal));
+
+        // Chart::set_indicators_hidden syncs the toolbar check and showing clears both flags.
+        terminal.chart_mut().set_indicators_hidden(true);
+        assert!(!terminal.chart().is_series_visible(locked));
+        let (point, checked) = open_hide_menu(&mut terminal);
+        assert!(checked);
+        click(&mut terminal, size, point);
+        assert!(!terminal.chart().indicators_hidden());
+        assert!(!terminal.chart().editable_indicators_hidden());
+        assert!(terminal.chart().is_series_visible(editable));
+        assert!(!terminal.chart().is_series_visible(hidden_own));
+        assert!(terminal.chart().is_series_visible(locked));
+
+        // Switching slots syncs the toolbar check from the active chart.
+        terminal.run(Action::Layout(LayoutAction::SelectGrid(
+            ChartLayoutMode::TwoHorizontal,
+        )));
+        terminal.activate_slot(1);
+        terminal.chart_mut().set_editable_indicators_hidden(true);
+        assert!(hide_indicators_checked(&mut terminal));
+        terminal.activate_slot(0);
+        assert!(!hide_indicators_checked(&mut terminal));
+
+        // Reopening the layout saved while toolbar-hidden keeps original study visibilities.
+        terminal.run(Action::Layout(LayoutAction::Open("Unnamed".into())));
+        for _ in 0..4 {
+            frame(&mut terminal, size, vec![]);
+        }
+        let find_sma = |terminal: &Terminal, period: usize| {
+            let prefix = period.to_string();
+            terminal
+                .chart()
+                .indicators()
+                .find(|(id, study)| {
+                    study.name() == "SMA"
+                        && terminal
+                            .chart()
+                            .indicator_inputs(*id)
+                            .is_some_and(|inputs| {
+                                inputs == prefix || inputs.starts_with(&format!("{prefix} "))
+                            })
+                })
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        let restored_editable = find_sma(&terminal, 7);
+        let restored_hidden = find_sma(&terminal, 11);
+        let restored_locked = find_sma(&terminal, 9);
+        assert!(terminal.chart().is_series_visible(restored_editable));
+        assert!(!terminal.chart().is_series_visible(restored_hidden));
+        assert!(terminal.chart().is_series_visible(restored_locked));
+        assert!(
+            !terminal
+                .chart()
+                .indicator_user_edit_enabled(restored_locked)
+        );
     }
 
     /// Adding a volume study, applying its settings, and loading a template use the library's
