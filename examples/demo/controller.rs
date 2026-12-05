@@ -2912,7 +2912,8 @@ impl DemoApp {
                     )
                     .color,
             });
-        self.drawing_toolbar.state.hide_indicators = self.chart.indicators_hidden();
+        self.drawing_toolbar.state.hide_indicators =
+            self.chart.indicators_hidden() || self.chart.editable_indicators_hidden();
         self.drawing_toolbar.state.hide_drawings = self.chart.drawings().is_hidden();
         // Show readout also sets the readout, so the cursor menu switch reads it from the chart.
         self.drawing_toolbar.state.values_tooltip_on_long_press =
@@ -3006,6 +3007,15 @@ impl DemoApp {
         });
     }
 
+    /// The toolbar's study group: hiding leaves studies whose user edits are off shown;
+    /// showing also lifts a hide of every study.
+    fn set_toolbar_indicators_hidden(&mut self, hidden: bool) {
+        self.chart.set_editable_indicators_hidden(hidden);
+        if !hidden {
+            self.chart.set_indicators_hidden(false);
+        }
+    }
+
     fn handle_drawing_toolbar_edit(&mut self, action: DrawingToolbarAction) {
         // Variants that touch the indicator registry (not the drawing manager)
         // or surface a notice are handled first, before the `dm` borrow.
@@ -3045,16 +3055,14 @@ impl DemoApp {
                 return;
             }
             DrawingToolbarAction::HideAllIndicators => {
-                self.chart
-                    .set_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
+                self.set_toolbar_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
                 return;
             }
             DrawingToolbarAction::HideAll => {
                 self.chart
                     .drawings_mut()
                     .set_hidden(self.drawing_toolbar.state.hide_drawings);
-                self.chart
-                    .set_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
+                self.set_toolbar_indicators_hidden(self.drawing_toolbar.state.hide_indicators);
                 return;
             }
             DrawingToolbarAction::RemoveDrawings {
@@ -9790,7 +9798,8 @@ mod tests {
         assert!((one.y - y0).abs() < 2.0 || (three.y - y0).abs() < 2.0);
     }
 
-    /// The toolbar's real flyout toggles studies in both directions, including after undo.
+    /// The toolbar's real flyout toggles editable studies in both directions, including after
+    /// undo, and leaves locked studies shown.
     #[test]
     fn hide_indicator_menu_restores_studies_and_follows_undo() {
         let is_visible = |chart: &Chart, id| {
@@ -9810,6 +9819,10 @@ mod tests {
         let id = app
             .chart
             .add_indicator(Box::new(egui_charts::studies::SMA::new(7)));
+        let locked = app
+            .chart
+            .add_indicator(Box::new(egui_charts::studies::SMA::new(9)));
+        assert!(app.chart.set_indicator_user_edit_enabled(locked, false));
         let size = egui::vec2(1440.0, 900.0);
         let choose = |app: &mut DemoApp, label: &str| {
             app.drawing_toolbar.state.expanded_category = Some("Hide".into());
@@ -9841,12 +9854,14 @@ mod tests {
             let visible = !is_visible(&app.chart, id);
             choose(&mut app, label);
             assert_eq!(is_visible(&app.chart, id), visible, "{label}");
+            assert!(is_visible(&app.chart, locked), "{label}");
         }
         app.handle_top_toolbar(&ctx, TopToolbarAction::Undo);
         ui_frame(&ctx, size, vec![], |ui| {
             app.show_drawing_toolbar(ui, app.theme.chart.bg)
         });
         assert!(app.drawing_toolbar.state.hide_indicators);
+        assert!(!is_visible(&app.chart, id) && is_visible(&app.chart, locked));
         choose(&mut app, "Hide indicators");
         assert!(is_visible(&app.chart, id));
         app.ensure_chart_slots(egui_charts::widget::ChartLayoutMode::TwoHorizontal);
@@ -9873,6 +9888,17 @@ mod tests {
         let restored = app.chart.indicators().next().unwrap().0;
         choose(&mut app, "Hide indicators");
         assert!(!is_visible(&app.chart, restored));
+        let restored_locked = app
+            .chart
+            .indicators()
+            .find(|(_, study)| !study.user_edit_enabled())
+            .unwrap()
+            .0;
+        assert!(is_visible(&app.chart, restored_locked));
+        app.chart.set_indicators_hidden(true);
+        assert!(!is_visible(&app.chart, restored_locked));
+        choose(&mut app, "Hide indicators");
+        assert!(is_visible(&app.chart, restored) && is_visible(&app.chart, restored_locked));
     }
 
     /// The cursor menu switches show the chart's readout, which Show readout also sets, and its

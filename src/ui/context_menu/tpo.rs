@@ -73,7 +73,7 @@ impl TpoMenu {
                     .into_iter()
                     .rev()
                     .find_map(|(id, study)| {
-                        if !study.is_visible() || !chart.indicator_user_edit_enabled(id) {
+                        if !chart.is_series_visible(id) || !chart.indicator_user_edit_enabled(id) {
                             return None;
                         }
                         let config = study.tpo()?;

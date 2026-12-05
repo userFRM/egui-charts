@@ -145,6 +145,7 @@ impl Chart {
             price_target_colors: None,
             main_series_visible: true,
             indicators_hidden: false,
+            editable_indicators_hidden: false,
             main_series_present: true,
             main_series_scale: Default::default(),
             price_series: Vec::new(),

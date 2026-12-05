@@ -947,7 +947,11 @@ impl Chart {
             .study_ids
             .iter()
             .enumerate()
-            .filter(|(_, id)| !self.indicators_hidden && self.series_pane(**id) == Some(main_pane))
+            .filter(|(_, id)| {
+                !self.indicators_hidden
+                    && !self.hides_editable_study(**id)
+                    && self.series_pane(**id) == Some(main_pane)
+            })
             .map(|(idx, _)| idx)
             .collect();
 
@@ -1402,7 +1406,10 @@ impl Chart {
             .enumerate()
             .filter(|(idx, (study, autoscale))| {
                 (study_indices.contains(idx)
-                    || (study.plots_on_price() && !study.is_overlay() && !self.indicators_hidden))
+                    || (study.plots_on_price()
+                        && !study.is_overlay()
+                        && !self.indicators_hidden
+                        && !(self.editable_indicators_hidden && study.user_edit_enabled())))
                     && !self.config.scale_price_chart_only
                     && **autoscale
                     && !study.is_volume()
@@ -2275,7 +2282,9 @@ impl Chart {
             .iter()
             .copied()
             .filter(|id| {
-                !rendered.contains(id) && (*id != super::SeriesId::MAIN || self.main_series_visible)
+                !rendered.contains(id)
+                    && !self.hides_editable_study(*id)
+                    && (*id != super::SeriesId::MAIN || self.main_series_visible)
             })
             .collect();
         let last_bar = self.state.shown().len().saturating_sub(1);
