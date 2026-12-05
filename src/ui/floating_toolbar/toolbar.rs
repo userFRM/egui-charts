@@ -287,12 +287,14 @@ impl FloatingSelectionToolbar {
         let controls = style_controls(chart.drawings(), drawing);
         self.set_object_visible(drawing.visible);
         // Without a colour slot, the fill is the first slot.
-        let colour = drawing.supports_color() && controls.color;
+        let colour = (drawing.supports_color() || drawing.tool_type.has_shared_level_color())
+            && controls.color;
         let fill_slot = usize::from(colour);
         self.set_colors(if colour {
             vec![ColorSlot {
-                // A flag mark and a pin paint their marker in it. Text always paints its text in
-                // the slot's colour; a note or callout does until its text has its own colour.
+                // A flag mark and a pin paint their marker in it, and a pitchfork paints every
+                // line and band in it. Text always paints its text in the slot's colour; a note or
+                // callout does until its text has its own colour.
                 label: match drawing.tool_type {
                     DrawingToolType::FlagNote | DrawingToolType::AnchoredNote => "Color",
                     DrawingToolType::TextLabel | DrawingToolType::AnchoredText => "Text color",
@@ -301,6 +303,7 @@ impl FloatingSelectionToolbar {
                     {
                         "Text color"
                     }
+                    _ if drawing.tool_type.has_shared_level_color() => "Color",
                     _ => "Line color",
                 },
                 color: drawing
@@ -345,8 +348,11 @@ impl FloatingSelectionToolbar {
             self.menu.open_on(ui.ctx(), chart, self.position, id);
             self.menu.close();
         }
-        let multiple = chart.drawings().selected_ids().nth(1).is_some();
-        let action = self.show_with_shortcuts(ui, chart.shortcuts(), multiple)?;
+        // A pitchfork's slot shows drawing.color, which can already match a pick that still
+        // recolours its other levels.
+        let emit_same_color = chart.drawings().selected_ids().nth(1).is_some()
+            || drawing.tool_type.has_shared_level_color();
+        let action = self.show_with_shortcuts(ui, chart.shortcuts(), emit_same_color)?;
         // Only editable selected drawings whose property changes take its edit.
         let targets =
             |chart: &Chart, changes: &dyn Fn(&Drawing, StyleControls) -> bool| -> Vec<usize> {
@@ -382,16 +388,30 @@ impl FloatingSelectionToolbar {
                         c.fill && d.tool_type.supports_fill() && d.fill_color != Some(rgba)
                     } else {
                         c.color
-                            && d.supports_color()
-                            && d.text_color_override().map_or(d.color != rgba, |text| {
-                                text != rgba || d.color[..3] != rgba[..3]
-                            })
+                            && if d.tool_type.has_shared_level_color() {
+                                d.color != rgba
+                                    || d.theme_shade
+                                    || d.pitchfork
+                                        .iter()
+                                        .flat_map(|config| &config.levels)
+                                        .any(|level| level.color[..3] != rgba[..3])
+                            } else {
+                                d.supports_color()
+                                    && d.text_color_override().map_or(d.color != rgba, |text| {
+                                        text != rgba || d.color[..3] != rgba[..3]
+                                    })
+                            }
                     }
                 });
                 let edit = |d: &mut Drawing| {
                     let rgba = rgba(d);
                     if fill {
                         d.fill_color = Some(rgba)
+                    } else if d.tool_type.has_shared_level_color() {
+                        d.recolor_fork(
+                            Some([rgba[0], rgba[1], rgba[2]]),
+                            (rgba[3] != d.color[3]).then_some(rgba[3]),
+                        )
                     } else {
                         d.recolor(rgba)
                     }
@@ -496,7 +516,7 @@ impl FloatingSelectionToolbar {
         &mut self,
         ui: &mut Ui,
         shortcuts: &crate::widget::ShortcutMap,
-        multiple: bool,
+        emit_same_color: bool,
     ) -> Option<FloatingToolbarAction> {
         if !self.visible {
             return None;
@@ -571,8 +591,8 @@ impl FloatingSelectionToolbar {
                                                         slot.color,
                                                         custom || picker.custom_mode,
                                                     );
-                                                    // The followed colour can already be the pick while others differ.
-                                                    if color != slot.color || multiple {
+                                                    // The followed colour can already be the pick while others or fork levels differ.
+                                                    if color != slot.color || emit_same_color {
                                                         slot.color = color;
                                                         action = Some(
                                                             FloatingToolbarAction::ChangeColor(
@@ -1055,7 +1075,8 @@ mod tests {
     /// The colour of a text annotation is its text's where it paints the text; a note's own
     /// white text, a pin's text and a table's cells do not take it. A label on a line does not
     /// make the line's colour a text colour, although the colour paints both. A sticker, a ghost
-    /// feed and a pitchfork keep their own colours, and a post card's first slot is its fill.
+    /// feed and a pitchfan keep their own colours, the four pitchforks offer a Color slot for
+    /// every line and band, and a post card's first slot is its fill.
     /// An emoji drawn from the colour emoji font keeps its colours. Width and style are offered
     /// apart, each where the tool draws it.
     #[test]
@@ -1139,7 +1160,26 @@ mod tests {
                 Some("Line color"),
                 (false, false, false),
             ),
-            (Tool::Pitchfork, None, None, (true, false, false)),
+            (Tool::Pitchfork, None, Some("Color"), (true, false, false)),
+            (
+                Tool::SchiffPitchfork,
+                None,
+                Some("Color"),
+                (true, false, false),
+            ),
+            (
+                Tool::ModifiedSchiffPitchfork,
+                None,
+                Some("Color"),
+                (true, false, false),
+            ),
+            (
+                Tool::InsidePitchfork,
+                None,
+                Some("Color"),
+                (true, false, false),
+            ),
+            (Tool::Pitchfan, None, None, (true, false, false)),
             (Tool::Tweet, None, Some("Fill color"), (false, true, false)),
             (Tool::Sticker, None, None, (false, false, false)),
             (Tool::GhostFeed, None, None, (false, false, false)),
@@ -1200,19 +1240,21 @@ mod tests {
 
     /// The first colour slot edits what it names. A price label's border follows its colour;
     /// a post card's first slot fills the card, leaving its unused colour alone. Text with a
-    /// colour of its own takes the pick there.
+    /// colour of its own takes the pick there, and a pitchfork's Color slot recolours every level
+    /// while keeping each level's opacity.
     #[test]
     fn first_colour_slot_edits_what_it_names() {
         use crate::drawings::{Drawing, DrawingToolType};
         use crate::ui_kit::color_picker::{MAIN_COLORS, tests::click};
-        for (tool, user_edit, all_locked) in [
-            (DrawingToolType::PriceLabel, true, false),
-            (DrawingToolType::PriceLabel, false, false),
-            (DrawingToolType::Tweet, true, false),
-            (DrawingToolType::TextLabel, true, false),
-            (DrawingToolType::PriceLabel, true, true),
+        for (tool, swatch, user_edit, all_locked) in [
+            (DrawingToolType::PriceLabel, MAIN_COLORS[3], true, false),
+            (DrawingToolType::PriceLabel, MAIN_COLORS[3], false, false),
+            (DrawingToolType::Tweet, MAIN_COLORS[3], true, false),
+            (DrawingToolType::TextLabel, MAIN_COLORS[3], true, false),
+            (DrawingToolType::Pitchfork, MAIN_COLORS[3], true, false),
+            (DrawingToolType::Pitchfork, MAIN_COLORS[0], true, false),
+            (DrawingToolType::PriceLabel, MAIN_COLORS[3], true, true),
         ] {
-            let swatch = MAIN_COLORS[3];
             let ctx = egui::Context::default();
             ctx.global_style_mut(|style| style.animation_time = 0.0);
             let mut chart = Chart::new(crate::model::BarData::new());
@@ -1224,6 +1266,9 @@ mod tests {
             if tool == DrawingToolType::TextLabel {
                 label.text_color = Some([242, 54, 69, 255]);
             }
+            if tool == DrawingToolType::Pitchfork {
+                label.pitchfork.as_mut().unwrap().levels[3].color[3] = 128;
+            }
             label.user_edit_enabled = user_edit;
             let original = label.color;
             label.completed = true;
@@ -1233,7 +1278,7 @@ mod tests {
             let editable = user_edit && !all_locked;
             chart.drawings_mut().select(7);
             let mut toolbar = FloatingSelectionToolbar::new();
-            let mut frame = |toolbar: &mut FloatingSelectionToolbar, events| {
+            let frame = |toolbar: &mut FloatingSelectionToolbar, chart: &mut Chart, events| {
                 let output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
@@ -1244,25 +1289,31 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        toolbar.show_and_apply(ui, &mut chart);
+                        toolbar.show_and_apply(ui, chart);
                     },
                 );
-                let well = output.shapes.iter().find_map(|s| match &s.shape {
+                let well = output.shapes.iter().rev().find_map(|s| match &s.shape {
                     egui::Shape::Rect(r) if r.fill == swatch => Some(r.rect.center()),
                     _ => None,
                 });
                 output.drop_without_applying_deltas();
                 well
             };
-            frame(&mut toolbar, vec![]);
+            frame(&mut toolbar, &mut chart, vec![]);
             toolbar.pickers[0].is_open = true;
-            frame(&mut toolbar, vec![]);
-            let pos = frame(&mut toolbar, vec![]);
+            frame(&mut toolbar, &mut chart, vec![]);
+            let pos = frame(&mut toolbar, &mut chart, vec![]);
             if editable {
                 assert!(pos.is_some(), "the palette shows the swatch");
+                if tool == DrawingToolType::Pitchfork && swatch == MAIN_COLORS[0] {
+                    assert!(
+                        pos.unwrap().y > toolbar.last_rect.bottom(),
+                        "clicked swatch must be in the popup, not the toolbar button"
+                    );
+                }
             }
             if let Some(pos) = pos {
-                frame(&mut toolbar, click(pos));
+                frame(&mut toolbar, &mut chart, click(pos));
             }
             let label = &chart.drawings().drawings[0];
             let green = if editable {
@@ -1277,6 +1328,34 @@ mod tests {
                     (label.color, label.text_box_colors(&ctx).text),
                     ([green[0], green[1], green[2], original[3]], swatch)
                 );
+            } else if tool == DrawingToolType::Pitchfork {
+                assert_eq!(label.color, green);
+                let levels: Vec<_> = label
+                    .pitchfork
+                    .as_ref()
+                    .unwrap()
+                    .levels
+                    .iter()
+                    .map(|l| l.color)
+                    .collect();
+                let expected: Vec<_> = (0..10)
+                    .map(|i| [green[0], green[1], green[2], if i == 3 { 128 } else { 255 }])
+                    .collect();
+                assert_eq!(levels, expected);
+                if swatch == MAIN_COLORS[0] {
+                    // A second identical pick on an already-uniform fork adds no second undo entry.
+                    toolbar.pickers[0].is_open = true;
+                    frame(&mut toolbar, &mut chart, vec![]);
+                    let pos = frame(&mut toolbar, &mut chart, vec![])
+                        .expect("the palette shows the swatch");
+                    assert!(pos.y > toolbar.last_rect.bottom());
+                    frame(&mut toolbar, &mut chart, click(pos));
+                    assert!(chart.undo(), "first pick recorded one undo entry");
+                    assert!(
+                        !chart.can_undo(),
+                        "second identical pick added no undo entry"
+                    );
+                }
             } else {
                 assert_eq!((label.color, label.border_color), (green, Some(green)));
             }

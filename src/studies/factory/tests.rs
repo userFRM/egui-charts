@@ -1244,15 +1244,55 @@ fn catalogue_choices_read_in_words_and_restore() {
     );
 }
 
-/// Vortex keeps distinct four-decimal readings unless a study precision overrides them.
+/// Vortex keeps distinct four-decimal readings and Ease of Movement compact units, two
+/// decimals below a thousand and K, M and B from it, unless a study precision overrides them;
+/// instrument volume decimals do not reach Ease of Movement.
 #[test]
 fn catalogue_studies_read_in_their_usual_units() {
+    type Row = (
+        &'static str,
+        Option<u8>,
+        Option<usize>,
+        &'static [(f64, &'static str)],
+    );
+    const EOM: &[(f64, &str)] = &[
+        (0.53, "0.53"),
+        (523.456, "523.46"),
+        (-1428.57, "-1.43K"),
+        (999.996, "1.00K"),
+        (2_500_000.0, "2.50M"),
+    ];
+    let rows: [Row; 5] = [
+        ("Vortex", None, None, &[(1.0473, "1.0473")]),
+        ("Vortex", None, Some(2), &[(1.0473, "1.05")]),
+        ("EoM", None, None, EOM),
+        ("EoM", Some(8), None, EOM),
+        (
+            "EoM",
+            Some(8),
+            Some(3),
+            &[
+                (0.53, "0.530"),
+                (523.456, "523.456"),
+                (-1428.57, "-1.429K"),
+                (999.996, "999.996"),
+                (2_500_000.0, "2.500M"),
+            ],
+        ),
+    ];
     let factory = IndicatorFactory::new();
-    for (precision, expected) in [(None, "1.0473"), (Some(2), "1.05")] {
-        let mut study = ConfiguredStudy::new(factory.create("Vortex").unwrap());
+    for (name, volume_decimals, precision, values) in rows {
+        let mut study = ConfiguredStudy::new(factory.create(name).unwrap());
+        let mut instrument = crate::model::Instrument::new("COIN");
+        instrument.volume_decimals = volume_decimals;
+        study.set_instrument(Some(&instrument));
         let mut settings = study.settings();
         settings.precision = precision;
         study.apply_settings(&[], settings).unwrap();
-        assert_eq!(study.format_value(1.0473), expected);
+        for &(value, expected) in values {
+            let context = format!("{name}, {volume_decimals:?}, {precision:?}, {value}");
+            assert_eq!(study.format_value(value), expected, "{context}");
+            assert_eq!(study.format_plot_value(0, value), expected, "{context}");
+        }
     }
 }

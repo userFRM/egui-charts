@@ -782,9 +782,7 @@ again. A run that passes a limit keeps none of its bars: the study keeps its pre
 colours and drawings, and the legend and `Script::last_error` say which limit stopped it and where.
 It runs again when its inputs change or its bars change from the first one on. Whether a run close
 to a limit finishes depends on the machine and its load. A script with long logic on every bar
-costs time on every bar: on 100,000 bars a restated built-in study takes several hundred
-milliseconds to recompute, off the UI thread, and a script that calls it with `study` a tenth of
-that.
+costs time on every bar, as [Performance](#performance) shows.
 
 `Limits` may gain fields, so a host starts from the defaults and sets the limits it changes:
 
@@ -828,3 +826,29 @@ and the WebAssembly module on the web. A host that runs scripts it does not trus
 the process or worker they run in.
 
 A script has no `import`, no `eval`, no clock and no output: it reaches nothing outside itself.
+
+## Performance
+
+A study a script reads with `study` is computed natively over the whole series, and
+`benches/scripting.rs` holds a script whose work is the built-in studies it reads to a full
+calculation of 100,000 bars in under 100 ms and one new bar in under 0.1 ms:
+`cargo bench --bench scripting` prints the times below and fails when such a script misses either.
+A script that reads a study or one line of a study meets both, in about 50 ms and 60 µs. One that
+reads a study whose source is another study calculates in full in 70 ms but takes 1.8 ms for one
+new bar, as on every update that study rebuilds all the bars it reads, with the source as their
+price. In a release build on an Intel Core i7-10700KF, the fastest of 9 full calculations and the
+median of 501 updates by one new bar:
+
+| Study | Full calculation | One new bar |
+| --- | ---: | ---: |
+| RSI read with `study` | 50.1 ms | 63.6 µs |
+| BB Lower read with `study` | 54.7 ms | 57.6 µs |
+| RSI of an EMA read with `study` | 69.8 ms | 1,815.8 µs |
+| Native RSI | 1.52 ms | 0.1 µs |
+| Native Bollinger bands | 8.39 ms | 0.1 µs |
+| RSI restated in a script | 834.9 ms | 15.7 µs |
+
+Most of the time of a script that reads a study is the script running its lines once a bar, not the
+study. A study restated in a script's own lines, as the Relative strength example restates RSI,
+runs all of them on every bar: it recalculates in full in several hundred milliseconds, off the UI
+thread, and still takes under 0.1 ms for one new bar. Times depend on the machine and its load.
