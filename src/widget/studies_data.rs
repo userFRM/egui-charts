@@ -843,6 +843,7 @@ impl Chart {
         // Cached TPO views may be revisited after their history changes while hidden.
         if changes.0.iter().any(|(_, hard)| *hard) {
             self.readout_revision = crate::model::next_revision();
+            self.tpo_history_revision = crate::model::next_revision();
         }
         for (at, study) in self.studies.indicators().iter().enumerate() {
             let mut read = None::<bool>;

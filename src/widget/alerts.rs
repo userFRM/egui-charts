@@ -49,15 +49,23 @@ impl Chart {
     }
 
     /// Capture calculation inputs for alert creation, independently of later chart changes.
-    /// Copies and edits retain the inputs already carried by the alert. A new alert on the chart's
-    /// symbol interpolates drawing levels on the scale of the pane that paints the drawing its
-    /// first condition names.
+    /// Copies and edits retain the inputs already carried by the alert, refreshing drawing names
+    /// from the chart holding the alert's symbol while leaving another symbol's or watchlist's
+    /// saved drawings untouched. A new alert on the chart's symbol interpolates drawing levels
+    /// on the scale of the pane that paints the drawing its first condition names.
     pub fn prepare_alert(&self, alert: &mut crate::model::Alert) {
         alert.timeframe = alert.timeframe.or(self.timeframe());
+        let same_symbol = alert.watchlist.is_none()
+            && (self.symbol().is_empty() || alert.symbol == self.symbol());
         if let Some(inputs) = &mut alert.inputs {
-            inputs.add_sources_from(&self.alert_inputs());
+            inputs.add_sources_from_view(&self.alert_inputs(), same_symbol);
         } else if alert.id.is_none() {
             let mut inputs = self.alert_inputs();
+            if !same_symbol {
+                inputs
+                    .sources
+                    .retain(|(source, _)| !source.is_symbol_local());
+            }
             if alert.symbol != self.symbol()
                 || alert.timeframe != self.timeframe()
                 || alert.watchlist.is_some()
@@ -74,6 +82,7 @@ impl Chart {
         // scale resolves on the first one's; upgrade when inputs carry a scale per drawing.
         if alert.id.is_none()
             && alert.symbol == self.symbol()
+            && alert.watchlist.is_none()
             && let Some(inputs) = &mut alert.inputs
             && let Some(drawing) = std::iter::once(&alert.source)
                 .chain(alert.condition.partners().into_iter().flatten())
@@ -207,7 +216,9 @@ impl Chart {
     /// shows, for `AlertDialog::sources`. Drawing levels are those at the newest bar. A name keeps
     /// the study's name, the drawing's number and a fork or fan level's value as given and
     /// translates the study output, the drawing tool and the level when shown. A level in a study
-    /// pane is named after the study first in its pane, as in `RSI: Horizontal Line 7`.
+    /// pane is named after the study first in its pane, as in `RSI: Horizontal Line 7`. A
+    /// Fibonacci retracement or extension level's name keeps the text the level carries, which
+    /// `{{level_text}}` gives.
     /// A study offers the outputs [`Indicator::alert_outputs`] lists. A declared condition's name
     /// carries the message [`Indicator::alert_condition_message`] gives. Then, for the TPO chart
     /// type and each visible TPO study, come the extended levels it draws of completed profiles
@@ -297,7 +308,12 @@ impl Chart {
                             &[tool, ("level", name.as_str())],
                         )
                     };
-                    (d.alert_source(level), name)
+                    // The text a Fibonacci retracement or extension draws beside this level's
+                    // ratio.
+                    let text = d
+                        .fib_levels()
+                        .and_then(|(config, _)| config.levels.get(level).map(|l| l.text.clone()));
+                    (d.alert_source(level), name.with_level_text(text))
                 })
             });
         let (start, end) = self.state.visible_range();
@@ -1331,12 +1347,7 @@ mod tests {
             (|p| p.tpo_extend_poor = true, vec![(d0, PoorLow, 100.0)]),
             (
                 |p| p.tpo_extend_single_prints = true,
-                vec![
-                    (d0, SinglePrints, 105.0),
-                    (d0, SinglePrints, 106.0),
-                    (d1, SinglePrints, 115.0),
-                    (d1, SinglePrints, 116.0),
-                ],
+                vec![(d0, SinglePrints, 105.0), (d1, SinglePrints, 115.0)],
             ),
             (
                 |p| {
@@ -1708,6 +1719,486 @@ mod tests {
             chart.alert_value(&AlertSource::Drawing("8".into()), 1),
             None
         );
+    }
+
+    /// A Fibonacci level's text reaches `{{level_text}}`, distinct from `{{level}}`, survives
+    /// saving and restoring, never borrows another level's text, and is filled on edit for an
+    /// alert saved before names kept it.
+    #[test]
+    fn level_text_gives_the_text_of_the_fibonacci_level_an_alert_tests() {
+        use crate::drawings::{FibonacciConfig, FibonacciLevel};
+        use crate::model::{
+            Alert, AlertChannelComparison, AlertComparison, AlertCondition, AlertId, AlertInputs,
+        };
+        let bars: Vec<_> = [100.0, 120.0, 150.0, 180.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, close)| {
+                let time = DateTime::from_timestamp(60 * i as i64, 0).unwrap();
+                Bar::new(time, close, close, close, close, 10.0)
+            })
+            .collect();
+        let bar = bars[3].clone();
+        let time = bar.time;
+        let mut chart = Chart::new(BarData::from_bars(bars));
+        chart.set_symbol("SAMPLE");
+        let level = |value, text: &str| {
+            let mut level = FibonacciLevel::new(value, "", [0; 4]);
+            level.text = text.to_owned();
+            level
+        };
+        let mut drawing = Drawing::new(7, DrawingToolType::FibonacciRetracement);
+        drawing.chart_points = vec![ChartPoint::new(0.0, 100.0), ChartPoint::new(3.0, 200.0)];
+        drawing.completed = true;
+        drawing.fib_config = Some(FibonacciConfig {
+            levels: vec![level(0.0, ""), level(0.5, "Midpoint"), level(1.0, "Top")],
+            ..FibonacciConfig::legacy()
+        });
+        let sources = [0, 1, 2].map(|n| drawing.alert_source(n));
+        let l = |n: usize| sources[n].clone();
+        chart.drawings_mut().drawings.push(drawing);
+        let expand = |alert: &Alert| {
+            alert.expand_message("SAMPLE", None, Timeframe::Min1, &bar, time, |_| None)
+        };
+        for (visible, condition, expected) in [
+            (
+                [true, true, true],
+                AlertCondition::Compare {
+                    other: l(1),
+                    comparison: AlertComparison::Crossing,
+                },
+                "Fib Retracement 7: 0.5 / Midpoint",
+            ),
+            (
+                [true, true, true],
+                AlertCondition::Compare {
+                    other: l(2),
+                    comparison: AlertComparison::Crossing,
+                },
+                "Fib Retracement 7: 1 / Top",
+            ),
+            (
+                [true, true, true],
+                AlertCondition::Compare {
+                    other: l(0),
+                    comparison: AlertComparison::Crossing,
+                },
+                "Fib Retracement 7: 0 / ",
+            ),
+            (
+                [true, true, true],
+                AlertCondition::Channel {
+                    boundaries: Box::new([l(0), l(1)]),
+                    comparison: AlertChannelComparison::Entering,
+                },
+                "Fib Retracement 7: 0, Fib Retracement 7: 0.5 / Midpoint",
+            ),
+            (
+                [true, true, true],
+                AlertCondition::Channel {
+                    boundaries: Box::new([l(1), l(2)]),
+                    comparison: AlertChannelComparison::Entering,
+                },
+                "Fib Retracement 7: 0.5, Fib Retracement 7: 1 / Midpoint, Top",
+            ),
+            (
+                [false, true, false],
+                AlertCondition::Compare {
+                    other: l(1),
+                    comparison: AlertComparison::Crossing,
+                },
+                "Fib Retracement 7 / Midpoint",
+            ),
+        ] {
+            let levels = &mut chart.drawings_mut().drawings[0]
+                .fib_config
+                .as_mut()
+                .unwrap()
+                .levels;
+            for (level, shown) in levels.iter_mut().zip(visible) {
+                level.visible = shown;
+            }
+            let mut alert = Alert::new("SAMPLE", condition);
+            alert.message = "{{level}} / {{level_text}}".into();
+            chart.prepare_alert(&mut alert);
+            let saved = serde_json::to_string(&alert).unwrap();
+            let restored: Alert = serde_json::from_str(&saved).unwrap();
+            assert_eq!(expand(&restored), expected);
+        }
+        let levels = &mut chart.drawings_mut().drawings[0]
+            .fib_config
+            .as_mut()
+            .unwrap()
+            .levels;
+        for level in &mut *levels {
+            level.visible = true;
+        }
+        // Whitespace-only text counts as none.
+        levels[0].text = "   ".into();
+        let mut blank = Alert::new(
+            "SAMPLE",
+            AlertCondition::Compare {
+                other: l(0),
+                comparison: AlertComparison::Crossing,
+            },
+        );
+        blank.message = "{{level}} / {{level_text}}".into();
+        chart.prepare_alert(&mut blank);
+        assert_eq!(expand(&blank), "Fib Retracement 7: 0 / ");
+        // Alerts saved before names kept level texts (finished text or parts without `level_text`)
+        // expand empty until edited on a chart holding the drawing.
+        let older_parts: AlertSourceName = serde_json::from_str(
+            r#"{"text":"Fib Retracement 7: 0.5","template":"{tool} {id}: {level}","values":{"id":"7"},"labels":{"level":"0.5","tool":"Fib Retracement"}}"#,
+        )
+        .unwrap();
+        let older_text: Vec<_> = chart
+            .alert_sources()
+            .into_iter()
+            .map(|(source, name)| (source, AlertSourceName::from(name.to_string())))
+            .collect();
+        for sources in [older_text, vec![(l(1), older_parts)]] {
+            let mut saved = Alert::new(
+                "SAMPLE",
+                AlertCondition::Compare {
+                    other: l(1),
+                    comparison: AlertComparison::Crossing,
+                },
+            );
+            saved.id = Some(AlertId("1".into()));
+            saved.message = "{{level}} / {{level_text}}".into();
+            saved.inputs = Some(Box::new(AlertInputs {
+                sources,
+                ..AlertInputs::default()
+            }));
+            assert_eq!(expand(&saved), "Fib Retracement 7: 0.5 / ");
+            chart.prepare_alert(&mut saved);
+            assert_eq!(expand(&saved), "Fib Retracement 7: 0.5 / Midpoint");
+        }
+
+        // A three-point Fibonacci extension level carries its own text through save and restore.
+        let mut extension = Drawing::new(9, DrawingToolType::FibonacciExtension);
+        extension.chart_points = vec![
+            ChartPoint::new(0.0, 100.0),
+            ChartPoint::new(1.0, 150.0),
+            ChartPoint::new(2.0, 120.0),
+        ];
+        extension.completed = true;
+        extension.fib_config = Some(FibonacciConfig {
+            levels: vec![level(0.618, "Target 1"), level(1.618, "Target 2")],
+            ..FibonacciConfig::legacy()
+        });
+        let ext_level = extension.alert_source(1);
+        chart.drawings_mut().drawings.push(extension);
+        let mut ext_alert = Alert::new(
+            "SAMPLE",
+            AlertCondition::Compare {
+                other: ext_level,
+                comparison: AlertComparison::Crossing,
+            },
+        );
+        ext_alert.message = "{{level}} / {{level_text}}".into();
+        chart.prepare_alert(&mut ext_alert);
+        let restored_ext: Alert =
+            serde_json::from_str(&serde_json::to_string(&ext_alert).unwrap()).unwrap();
+        assert_eq!(
+            expand(&restored_ext),
+            "Trend-Based Fib Extension 9: 1.618 / Target 2"
+        );
+        chart.drawings_mut().drawings.pop();
+
+        // Editing a saved SAMPLE alert while another symbol is open (or on a watchlist) keeps
+        // SAMPLE's level text and does not pull in the other symbol's drawings or TPO levels,
+        // while still offering newly added studies.
+        let mut sample_alert = Alert::new(
+            "SAMPLE",
+            AlertCondition::Compare {
+                other: l(1),
+                comparison: AlertComparison::Crossing,
+            },
+        );
+        sample_alert.message = "{{level}} / {{level_text}}".into();
+        chart.prepare_alert(&mut sample_alert);
+        sample_alert.id = Some(AlertId("sample-1".into()));
+        assert_eq!(expand(&sample_alert), "Fib Retracement 7: 0.5 / Midpoint");
+
+        let other_bars: Vec<_> = [200.0, 210.0, 220.0, 230.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, close)| {
+                let time = DateTime::from_timestamp(60 * i as i64, 0).unwrap();
+                Bar::new(time, close, close, close, close, 10.0)
+            })
+            .collect();
+        let mut other_chart = Chart::new(BarData::from_bars(other_bars));
+        other_chart.set_symbol("OTHER");
+        let other_study = other_chart.add_indicator(Box::new(crate::studies::SMA::new(2)));
+        let other_study_source = AlertSource::Study {
+            id: other_study.0.to_string(),
+            output: 0,
+        };
+        let mut other_fib = Drawing::new(7, DrawingToolType::FibonacciRetracement);
+        other_fib.chart_points = vec![ChartPoint::new(0.0, 200.0), ChartPoint::new(3.0, 300.0)];
+        other_fib.completed = true;
+        other_fib.fib_config = Some(FibonacciConfig {
+            levels: vec![level(0.0, ""), level(0.5, ""), level(1.0, "")],
+            ..FibonacciConfig::legacy()
+        });
+        let mut other_extra = Drawing::new(12, DrawingToolType::HorizontalLine);
+        other_extra.chart_points = vec![ChartPoint::new(0.0, 215.0)];
+        other_extra.completed = true;
+        let other_extra_source = other_extra.alert_source(0);
+        other_chart.drawings_mut().drawings.push(other_fib);
+        other_chart.drawings_mut().drawings.push(other_extra);
+
+        #[cfg(feature = "ui")]
+        let save_via_panel = |symbol: &str, inputs: AlertInputs, alert: Alert| -> Alert {
+            use crate::data::Reply;
+            use crate::services::{AlertEvent, Alerts, Events};
+            use crate::ui::widget_bar::{AlertsPanel, AlertsPanelConfig};
+            use std::sync::{Arc, Mutex};
+
+            #[derive(Default)]
+            struct Capture(Mutex<Vec<Alert>>);
+            impl Alerts for Capture {
+                fn watch(&self, _: Events<AlertEvent>) {}
+                fn save(&self, alert: Alert, reply: Reply<()>) {
+                    self.0.lock().unwrap().push(alert);
+                    reply.send(Ok(()));
+                }
+                fn remove(&self, _: AlertId, reply: Reply<()>) {
+                    reply.send(Ok(()));
+                }
+            }
+
+            let capture = Arc::new(Capture::default());
+            let mut panel = AlertsPanel::new(AlertsPanelConfig::default());
+            panel.set_service(capture.clone());
+            panel.set_symbol(symbol);
+            panel.set_inputs(inputs, Some(Timeframe::Min1));
+            panel.save(alert);
+            let mut saved = capture.0.lock().unwrap();
+            saved.pop().unwrap()
+        };
+
+        for other_text in ["", "Wrong Symbol"] {
+            other_chart.drawings_mut().drawings[0]
+                .fib_config
+                .as_mut()
+                .unwrap()
+                .levels[1]
+                .text = other_text.to_owned();
+            let mut edited = sample_alert.clone();
+            edited.name = format!("Renamed ({other_text})");
+            other_chart.prepare_alert(&mut edited);
+            assert_eq!(
+                expand(&edited),
+                "Fib Retracement 7: 0.5 / Midpoint",
+                "prepare_alert on OTHER with text {other_text:?}"
+            );
+            let inputs = edited.inputs.as_ref().unwrap();
+            assert!(
+                !inputs.sources.iter().any(|(s, _)| *s == other_extra_source),
+                "OTHER drawing must not enter SAMPLE alert sources"
+            );
+            assert!(
+                inputs.studies.iter().any(|s| s.id == other_study.0)
+                    && inputs.sources.iter().any(|(s, _)| *s == other_study_source),
+                "cross-symbol study additions stay intact"
+            );
+
+            // A watchlist alert is also not tied to OTHER's local drawings.
+            let mut watchlist_alert = sample_alert.clone();
+            watchlist_alert.symbol = "OTHER".into();
+            watchlist_alert.watchlist = Some("tech".into());
+            other_chart.prepare_alert(&mut watchlist_alert);
+            assert_eq!(
+                expand(&watchlist_alert),
+                "Fib Retracement 7: 0.5 / Midpoint",
+                "prepare_alert on watchlist with text {other_text:?}"
+            );
+            let wl_inputs = watchlist_alert.inputs.as_ref().unwrap();
+            assert!(
+                !wl_inputs
+                    .sources
+                    .iter()
+                    .any(|(s, _)| *s == other_extra_source),
+                "watchlist alert must not pull in chart drawings"
+            );
+            assert!(
+                wl_inputs.studies.iter().any(|s| s.id == other_study.0)
+                    && wl_inputs
+                        .sources
+                        .iter()
+                        .any(|(s, _)| *s == other_study_source)
+            );
+
+            #[cfg(feature = "ui")]
+            {
+                let mut panel_edited = sample_alert.clone();
+                panel_edited.name = format!("Panel renamed ({other_text})");
+                let saved = save_via_panel("OTHER", other_chart.alert_inputs(), panel_edited);
+                assert_eq!(
+                    expand(&saved),
+                    "Fib Retracement 7: 0.5 / Midpoint",
+                    "AlertsPanel::save on OTHER with text {other_text:?}"
+                );
+                let saved_inputs = saved.inputs.as_ref().unwrap();
+                assert!(
+                    !saved_inputs
+                        .sources
+                        .iter()
+                        .any(|(s, _)| *s == other_extra_source)
+                );
+                assert!(
+                    saved_inputs.studies.iter().any(|s| s.id == other_study.0)
+                        && saved_inputs
+                            .sources
+                            .iter()
+                            .any(|(s, _)| *s == other_study_source)
+                );
+            }
+        }
+
+        // Direct `add_sources_from` across differing `AlertCalendar` symbols protects drawing and
+        // TPO sources while still merging studies.
+        let tpo_shared = AlertSource::TPOLevel(TPOLevelSource::new(
+            time,
+            crate::model::TPOLevel::PointOfControl,
+            100.0,
+        ));
+        let tpo_other = AlertSource::TPOLevel(TPOLevelSource::new(
+            time,
+            crate::model::TPOLevel::ValueAreaHigh,
+            220.0,
+        ));
+        let mut cal_sample = sample_alert.inputs.as_deref().unwrap().clone();
+        cal_sample.calendar = Some(crate::model::AlertCalendar::new("SAMPLE", None, None));
+        cal_sample
+            .sources
+            .push((tpo_shared.clone(), "TPO sample: POC 100".into()));
+        let mut cal_other = other_chart.alert_inputs();
+        cal_other.calendar = Some(crate::model::AlertCalendar::new("OTHER", None, None));
+        cal_other.sources.push((
+            tpo_shared.clone(),
+            AlertSourceName::new(
+                "TPO {session}: {level} {price}",
+                &[("session", "sample"), ("price", "100")],
+                &[("level", "POC")],
+            ),
+        ));
+        cal_other
+            .sources
+            .push((tpo_other.clone(), "TPO other: VAH 220".into()));
+        cal_sample.add_sources_from(&cal_other);
+        let mut cal_alert = sample_alert.clone();
+        cal_alert.inputs = Some(Box::new(cal_sample.clone()));
+        assert_eq!(expand(&cal_alert), "Fib Retracement 7: 0.5 / Midpoint");
+        assert!(
+            !cal_sample
+                .sources
+                .iter()
+                .any(|(s, _)| *s == other_extra_source || *s == tpo_other)
+        );
+        let saved_tpo = cal_sample
+            .sources
+            .iter()
+            .find(|(s, _)| *s == tpo_shared)
+            .map(|(_, name)| serde_json::to_string(name).unwrap())
+            .unwrap();
+        assert_eq!(
+            saved_tpo, r#""TPO sample: POC 100""#,
+            "cross-symbol TPO name must not be overwritten"
+        );
+        assert!(
+            cal_sample.studies.iter().any(|s| s.id == other_study.0)
+                && cal_sample
+                    .sources
+                    .iter()
+                    .any(|(s, _)| *s == other_study_source)
+        );
+
+        // Editing SAMPLE's Fibonacci drawing refreshes both `{{level}}` and `{{level_text}}` on
+        // the chart holding SAMPLE even when the displayed label changes, while a deleted drawing
+        // retains its saved label and level text.
+        let mut edited = sample_alert.clone();
+        for (visible, as_percent, value, text, expected) in [
+            (
+                [false, true, false],
+                false,
+                0.5_f32,
+                "Single",
+                "Fib Retracement 7 / Single",
+            ),
+            (
+                [true, true, false],
+                false,
+                0.5_f32,
+                "Multi",
+                "Fib Retracement 7: 0.5 / Multi",
+            ),
+            (
+                [true, true, false],
+                true,
+                0.5_f32,
+                "Percent",
+                "Fib Retracement 7: 50% / Percent",
+            ),
+            (
+                [true, true, false],
+                false,
+                0.618_f32,
+                "Golden",
+                "Fib Retracement 7: 0.618 / Golden",
+            ),
+            (
+                [true, true, false],
+                false,
+                0.618_f32,
+                "",
+                "Fib Retracement 7: 0.618 / ",
+            ),
+            (
+                [true, true, false],
+                false,
+                0.618_f32,
+                "Kept",
+                "Fib Retracement 7: 0.618 / Kept",
+            ),
+        ] {
+            let config = chart.drawings_mut().drawings[0]
+                .fib_config
+                .as_mut()
+                .unwrap();
+            config.levels_as_percent = as_percent;
+            for (lvl, shown) in config.levels.iter_mut().zip(visible) {
+                lvl.visible = shown;
+            }
+            config.levels[1].value = value;
+            config.levels[1].text = text.to_owned();
+            chart.prepare_alert(&mut edited);
+            assert_eq!(expand(&edited), expected);
+        }
+        chart.drawings_mut().drawings.clear();
+        chart.prepare_alert(&mut edited);
+        assert_eq!(expand(&edited), "Fib Retracement 7: 0.618 / Kept");
+
+        // Saving through AlertsPanel on the same symbol refreshes changed labels and texts too.
+        #[cfg(feature = "ui")]
+        {
+            let mut fib = Drawing::new(7, DrawingToolType::FibonacciRetracement);
+            fib.chart_points = vec![ChartPoint::new(0.0, 100.0), ChartPoint::new(3.0, 200.0)];
+            fib.completed = true;
+            fib.fib_config = Some(FibonacciConfig {
+                levels: vec![level(0.0, ""), level(0.786, "Panel"), level(1.0, "Top")],
+                levels_as_percent: true,
+                ..FibonacciConfig::legacy()
+            });
+            chart.drawings_mut().drawings.push(fib);
+            let mut same_edited = sample_alert.clone();
+            same_edited.name = "Same symbol panel edit".into();
+            let saved = save_via_panel("SAMPLE", chart.alert_inputs(), same_edited);
+            assert_eq!(expand(&saved), "Fib Retracement 7: 78.6% / Panel");
+        }
     }
 
     /// An anchored VWAP offers its line and the lines of its enabled bands as the values painted

@@ -1,6 +1,6 @@
 //! Series settings tabs for the Settings dialog.
 //!
-//! Tabs: Symbol, Status line, Scales and lines, Canvas
+//! Tabs: Symbol, Status line, Scales and lines, Canvas, Alerts
 
 mod canvas;
 mod scales;
@@ -8,7 +8,7 @@ mod status_line;
 mod symbol;
 
 pub use canvas::CanvasTab;
-pub use scales::ScalesTab;
+pub use scales::{AlertsTab, ScalesTab};
 pub use status_line::StatusLineTab;
 pub use symbol::SymbolTab;
 
@@ -26,6 +26,8 @@ pub enum SeriesSettingsTab {
     ScalesAndLines,
     /// Chart background, grid and crosshair appearance.
     Canvas,
+    /// Alert level visibility, labels and colour of the series.
+    Alerts,
 }
 
 impl SeriesSettingsTab {
@@ -36,6 +38,7 @@ impl SeriesSettingsTab {
             Self::StatusLine => "Status line",
             Self::ScalesAndLines => "Scales and lines",
             Self::Canvas => "Canvas",
+            Self::Alerts => "Alerts",
         }
     }
 
@@ -46,16 +49,18 @@ impl SeriesSettingsTab {
             Self::StatusLine => &embedded_icons::SETTINGS_STATUS_LINE,
             Self::ScalesAndLines => &embedded_icons::SETTINGS_SCALES_LINES,
             Self::Canvas => &embedded_icons::SETTINGS_CANVAS,
+            Self::Alerts => &embedded_icons::ALERTS,
         }
     }
 
     /// Values in display order.
-    pub fn all() -> [Self; 4] {
+    pub fn all() -> [Self; 5] {
         [
             Self::Symbol,
             Self::StatusLine,
             Self::ScalesAndLines,
             Self::Canvas,
+            Self::Alerts,
         ]
     }
 }
