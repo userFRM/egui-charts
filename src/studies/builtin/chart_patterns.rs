@@ -2100,9 +2100,14 @@ impl Indicator for ChartPatterns {
     // Breakouts also alert on the Bullish and Bearish outputs, one per side. Pattern breakout comes
     // last so alerts saved with the earlier conditions keep their index.
     fn alert_conditions(&self) -> Vec<String> {
-        ["New pattern", "Pattern failed", "Target reached", "Pattern breakout"]
-            .map(str::to_owned)
-            .into()
+        [
+            "New pattern",
+            "Pattern failed",
+            "Target reached",
+            "Pattern breakout",
+        ]
+        .map(str::to_owned)
+        .into()
     }
 
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
@@ -2680,7 +2685,12 @@ mod tests {
             };
             assert_eq!(
                 study.alert_conditions(),
-                ["New pattern", "Pattern failed", "Target reached", "Pattern breakout"]
+                [
+                    "New pattern",
+                    "Pattern failed",
+                    "Target reached",
+                    "Pattern breakout"
+                ]
             );
             for bar in 0..bars.len() {
                 assert_eq!(
