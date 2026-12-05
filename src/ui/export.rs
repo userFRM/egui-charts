@@ -644,6 +644,12 @@ impl ExportDialog {
                             .changed();
                         changed |= ui
                             .checkbox(
+                                &mut data.include_added_series_ohlc,
+                                l10n::text(ui.ctx(), "Added series OHLC"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
                                 &mut data.include_hidden_studies,
                                 l10n::text(ui.ctx(), "Hidden studies"),
                             )
@@ -1066,6 +1072,7 @@ mod tests {
             "As displayed",
             "Source time",
             "Display time",
+            "Added series OHLC",
         ] {
             click(&mut h, label);
         }
@@ -1076,6 +1083,7 @@ mod tests {
         assert!(
             !config.data.include_time
                 && config.data.include_display_time
+                && config.data.include_added_series_ohlc
                 && !config.data.include_main_series
         );
         assert!(config.data.include_hidden_studies && !config.data.include_values_past_last_bar);

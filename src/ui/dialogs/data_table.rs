@@ -293,6 +293,11 @@ impl DataTableDialog {
                         }
                     }
                 }
+                ui.separator();
+                ui.checkbox(
+                    &mut options.include_added_series_ohlc,
+                    l10n::text(ui.ctx(), "Added series OHLC"),
+                );
             });
             if Button::new("Copy").show(ui).clicked() {
                 ui.ctx().copy_text(table.tsv(&shown));
@@ -1235,6 +1240,92 @@ mod tests {
         chart.restore(&layout).unwrap();
         shown_rows(&ctx, &mut dialog, &chart);
         assert_eq!(shown(&dialog, &chart), ["Other"]);
+    }
+
+    /// The Columns menu chooses the source and display time columns and the open, high and low
+    /// of an added line, and the shown table, Copy and Export CSV follow the same choices and
+    /// column identities: a close turned off stays off when the other prices are added.
+    #[test]
+    fn time_and_price_choices_reach_copy_and_export_alike() {
+        use egui::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let t0 = DateTime::parse_from_rfc3339("2024-01-02T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let t1 = t0 + chrono::Duration::hours(1);
+        let mut chart = Chart::new(BarData::from_bars(
+            [t0, t1]
+                .map(|time| Bar::new(time, 10.0, 10.0, 10.0, 10.0, 1.0))
+                .to_vec(),
+        ));
+        chart.set_timeframe(Timeframe::Hour1);
+        chart.chart_options.time_scale.timezone =
+            crate::scales::TimezoneMode::Timezone("+01:00".parse().unwrap());
+        let b = chart.add_series(crate::widget::SeriesOptions {
+            name: "B".into(),
+            chart_type: crate::model::ChartType::Line,
+            ..Default::default()
+        });
+        chart.set_data(
+            b,
+            vec![
+                Bar::new(t0, 9.0, 12.0, 8.0, 10.0, 1.0),
+                Bar::new(t1, 109.5, 111.125, 109.0, 110.0, 1.0),
+            ],
+        );
+        let mut dialog = DataTableDialog::new();
+        dialog.open();
+        let mut h = Harness::builder()
+            .with_size(vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (dialog, actions): &mut (DataTableDialog, Vec<DataTableAction>)| {
+                    let action = dialog.show(ui.ctx(), &chart);
+                    if action != DataTableAction::None {
+                        actions.push(action);
+                    }
+                },
+                (dialog, Vec::new()),
+            );
+        h.run();
+        let copy = |h: &mut Harness<'_, (DataTableDialog, Vec<DataTableAction>)>| {
+            egui::Popup::close_all(&h.ctx);
+            h.run();
+            h.get_by_label("Copy").click();
+            h.step();
+            let [egui::OutputCommand::CopyText(tsv)] =
+                h.output().platform_output.commands.as_slice()
+            else {
+                panic!("expected the table's clipboard output");
+            };
+            // Header and newest row.
+            tsv.lines().take(2).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(
+            copy(&mut h),
+            "time\topen\thigh\tlow\tclose\tvolume\tB\n\
+             2024-01-02T01:00:00+00:00\t10.00\t10.00\t10.00\t10.00\t1\t110.00"
+        );
+        for label in ["B", "Display time", "Added series OHLC", "Source time"] {
+            if h.query_by_role_and_label(Role::CheckBox, "Source time")
+                .is_none()
+            {
+                h.get_by_label("Columns").click();
+                h.run();
+            }
+            h.get_by_role_and_label(Role::CheckBox, label).click();
+            h.run();
+        }
+        let expected = "display time\topen\thigh\tlow\tclose\tvolume\tB: open\tB: high\tB: low\n\
+                        2024-01-02T02:00:00+01:00\t10.00\t10.00\t10.00\t10.00\t1\t109.500\t111.125\t109.000";
+        assert_eq!(copy(&mut h), expected);
+        h.get_by_label("Export CSV").click();
+        h.step();
+        let Some(DataTableAction::Export(csv)) = h.state_mut().1.pop() else {
+            panic!("expected a CSV export");
+        };
+        let csv: Vec<_> = csv.lines().take(2).collect();
+        assert_eq!(csv.join("\n"), expected.replace('\t', ","));
     }
 
     /// The dialog and Copy write prices as the data window writes them, for the main series, an

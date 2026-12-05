@@ -143,6 +143,10 @@ pub struct DataExportOptions {
     pub include_display_time: bool,
     /// List the main series' open, high, low, close and volume. Defaults to `true`.
     pub include_main_series: bool,
+    /// List the open, high, low and close of every visible added series, also of one drawn
+    /// from a single value, such as a line, an area or columns, which otherwise lists its close
+    /// alone. How the series is drawn does not change. Defaults to `false`.
+    pub include_added_series_ohlc: bool,
     /// Also list studies and study plots hidden on the chart, including studies hidden with
     /// [`Chart::set_indicators_hidden`]. Defaults to `false`.
     pub include_hidden_studies: bool,
@@ -167,6 +171,7 @@ impl Default for DataExportOptions {
             include_time: true,
             include_display_time: false,
             include_main_series: true,
+            include_added_series_ohlc: false,
             include_hidden_studies: false,
             include_values_past_last_bar: false,
             studies: None,
@@ -201,7 +206,8 @@ pub enum DataColumn {
     /// A value of a series. `plot` 0 to 3 is the open, high, low and close, and of the main
     /// series ([`SeriesId::MAIN`](super::SeriesId::MAIN)) `plot` 4 is its volume. An added series
     /// drawn from its open, high, low and close, such as candles or bars, lists plots 0 to 3; one
-    /// drawn from a single value, such as a line or an area, lists only its close, `plot` 3.
+    /// drawn from a single value, such as a line or an area, lists only its close, `plot` 3,
+    /// unless [`DataExportOptions::include_added_series_ohlc`] asks for all four.
     Series {
         /// The series.
         id: super::SeriesId,
@@ -241,8 +247,8 @@ pub struct DataTable {
     /// Column titles: time and display time as asked, open, high, low, close and volume, then,
     /// for each visible added series, its open, high, low and close titled with its legend title
     /// and the value, such as `B: open`, or its close titled as its legend shows it for a series
-    /// drawn from a single value, and one per visible study plot, of those the
-    /// [`DataExportOptions`] list.
+    /// drawn from a single value unless [`DataExportOptions::include_added_series_ohlc`] asks for
+    /// all four, and one per visible study plot, of those the [`DataExportOptions`] list.
     pub headers: Vec<String>,
     /// What each column holds, one per header.
     pub columns: Vec<DataColumn>,
@@ -425,7 +431,8 @@ impl Chart {
     }
 
     /// Exports all loaded source bars, the open, high, low and close of each visible added series
-    /// drawn from them, and the close of one drawn from a single value, and visible study plots
+    /// drawn from them, and the close of one drawn from a single value unless
+    /// [`DataExportOptions::include_added_series_ohlc`] asks for all four, and visible study plots
     /// as UTF-8 CSV. An added series fills the rows whose time matches one of its bars and
     /// leaves the others empty.
     /// Recalculates copies of the studies so streaming updates and pending refreshes are included
@@ -574,11 +581,12 @@ impl Chart {
                 name => name.to_owned(),
             };
             let place = series.iter().filter(|other| other.1 == title).count();
-            let plots: &'static [usize] = if item.options.chart_type.uses_ohlc() {
-                &[0, 1, 2, 3]
-            } else {
-                &[3]
-            };
+            let plots: &'static [usize] =
+                if options.include_added_series_ohlc || item.options.chart_type.uses_ohlc() {
+                    &[0, 1, 2, 3]
+                } else {
+                    &[3]
+                };
             let values = |bar: &crate::model::Bar| {
                 let prices = prices(bar);
                 plots.iter().map(move |&plot| prices[plot])
@@ -1605,7 +1613,8 @@ mod tests {
 
     /// An added series drawn from its open, high, low and close lists all four, titled with its
     /// legend title and the value and numbered as the main series' prices, with the decimals of
-    /// all four; one drawn from a single value keeps its close alone, still numbered as a close.
+    /// all four; one drawn from a single value keeps its close alone, still numbered as a close,
+    /// unless the options ask for all four.
     #[test]
     #[cfg(feature = "csv")]
     fn added_series_list_the_prices_their_chart_type_draws() {
@@ -1614,16 +1623,18 @@ mod tests {
             &'static str,
             ChartType,
             DataValues,
+            bool,
             &'static [&'static str],
             &'static [usize],
             [&'static [&'static str]; 2],
         );
         let ohlc: &[&str] = &["B: open", "B: high", "B: low", "B: close"];
-        let cases: [Row; 3] = [
+        let cases: [Row; 5] = [
             (
                 "candles plain",
                 ChartType::Candles,
                 DataValues::Plain,
+                false,
                 ohlc,
                 &[0, 1, 2, 3],
                 [
@@ -1635,6 +1646,7 @@ mod tests {
                 "candles raw",
                 ChartType::Candles,
                 DataValues::Raw,
+                false,
                 ohlc,
                 &[0, 1, 2, 3],
                 [&["9", "12", "8", "10"], &["109.5", "111.125", "109", "110"]],
@@ -1643,16 +1655,38 @@ mod tests {
                 "line",
                 ChartType::Line,
                 DataValues::Plain,
+                false,
                 &["B"],
                 &[3],
                 [&["10.00"], &["110.00"]],
+            ),
+            (
+                "line with OHLC",
+                ChartType::Line,
+                DataValues::Plain,
+                true,
+                ohlc,
+                &[0, 1, 2, 3],
+                [
+                    &["9.000", "12.000", "8.000", "10.000"],
+                    &["109.500", "111.125", "109.000", "110.000"],
+                ],
+            ),
+            (
+                "area raw with OHLC",
+                ChartType::Area,
+                DataValues::Raw,
+                true,
+                ohlc,
+                &[0, 1, 2, 3],
+                [&["9", "12", "8", "10"], &["109.5", "111.125", "109", "110"]],
             ),
         ];
         let t0 = DateTime::parse_from_rfc3339("2024-01-02T00:00:00Z")
             .unwrap()
             .to_utc();
         let t1 = t0 + chrono::Duration::hours(1);
-        for (case, chart_type, values, headers, plots, cells) in cases {
+        for (case, chart_type, values, include_added_series_ohlc, headers, plots, cells) in cases {
             let mut chart = Chart::new(BarData::from_bars(
                 [t0, t1]
                     .map(|time| Bar::new(time, 10.0, 10.0, 10.0, 10.0, 1.0))
@@ -1672,6 +1706,7 @@ mod tests {
             );
             let options = DataExportOptions {
                 include_main_series: false,
+                include_added_series_ohlc,
                 values,
                 ..Default::default()
             };
