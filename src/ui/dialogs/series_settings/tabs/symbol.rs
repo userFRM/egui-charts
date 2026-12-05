@@ -397,6 +397,14 @@ impl SymbolTab {
     fn footprint(ui: &mut Ui, params: &mut ChartTypeParams, [up, down]: [Color32; 2]) {
         ui.strong(l10n::text(ui.ctx(), "Footprint"));
         Self::section(ui, "Display", true, |ui| {
+            ui.label(l10n::text(ui.ctx(), "Appearance"));
+            if ui
+                .button(l10n::text(ui.ctx(), "Sell x buy profile"))
+                .clicked()
+            {
+                params.apply_sell_buy_profile();
+            }
+            ui.end_row();
             let label = ui.label(l10n::text(ui.ctx(), "Columns"));
             let mut count = params.footprint_modes.len().clamp(1, 4);
             if ui
@@ -445,6 +453,7 @@ impl SymbolTab {
                         FootprintColor::DeltaOpacity,
                         FootprintColor::LargerSide,
                         FootprintColor::Side,
+                        FootprintColor::SideVolume,
                     ],
                     |color| {
                         match color {
@@ -456,6 +465,7 @@ impl SymbolTab {
                             FootprintColor::DeltaOpacity => "Delta opacity",
                             FootprintColor::LargerSide => "Larger side",
                             FootprintColor::Side => "Side colours",
+                            FootprintColor::SideVolume => "Side proportions",
                         }
                         .to_owned()
                     },

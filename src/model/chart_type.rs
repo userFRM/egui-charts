@@ -410,6 +410,10 @@ pub enum FootprintColor {
     /// whatever was traded. A column with one cell per row fills its left half in the sell colour
     /// and its right half in the buy colour.
     Side,
+    /// Proportional sell, unknown and buy segments, in that order, at half opacity.
+    /// Combined columns include unknown volume as a neutral middle segment. With a ladder,
+    /// each side keeps its own colour. Enable the in-bar profile to scale each row's total.
+    SideVolume,
 }
 
 /// What footprint cell shades and number sizes are measured against: the shades of
@@ -1567,6 +1571,21 @@ impl Default for ChartTypeParams {
 }
 
 impl ChartTypeParams {
+    /// Apply the optional Sell x buy profile appearance: one numeric column, proportional
+    /// side segments with a neutral unknown segment, theme colours and a thin POC outline.
+    /// Row grouping, fonts and statistics keep their settings. Defaults and saved styles are
+    /// unaffected until the host or user explicitly applies this preset.
+    pub fn apply_sell_buy_profile(&mut self) {
+        self.footprint_modes = vec![FootprintMode::BidAsk];
+        self.footprint_profile = true;
+        self.footprint_color_by = FootprintColor::SideVolume;
+        self.footprint_colors = [None; 4];
+        self.footprint_poc = true;
+        self.footprint_value_area = None;
+        self.footprint_imbalance = false;
+        self.footprint_info_box = false;
+    }
+
     /// The TPO settings for an instrument with minimum price increment `tick_size`, as the TPO
     /// chart type builds its profiles with them. The chart reads the hours of `tpo_session` on a
     /// calendar of those hours, which it builds from the instrument; on another calendar the

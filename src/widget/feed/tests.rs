@@ -2214,6 +2214,7 @@ fn prepared_rows_survive_eviction_and_a_late_trade_page_without_cloning() {
             .collect::<Vec<_>>(),
         vec![
             start,
+            start + TimeDelta::minutes(3),
             start + TimeDelta::minutes(4),
             start + TimeDelta::minutes(5)
         ]
@@ -3219,13 +3220,9 @@ fn prepared_history_is_independent_of_raw_row_bar_and_tape_budgets() {
         .footprint
         .as_ref()
         .unwrap()
-        .owned()
-        .unwrap();
-    assert_eq!(
-        flow.bars().first_key_value().map(|(time, _)| *time),
-        Some(start)
-    );
-    assert_eq!(flow.bars().len(), count + 2);
+        .view();
+    assert_eq!(flow.bars(..).next().map(|bar| bar.time), Some(start));
+    assert_eq!(flow.bars(..).count(), count + 3);
     assert_eq!(flow.bar_at(start).unwrap().levels.len(), FOOTPRINT_ROWS + 1);
     assert_eq!(chart.trades(SeriesId::MAIN).count(), 2);
 }
@@ -6396,10 +6393,328 @@ fn interval_changes_before_the_trade_page_prove_no_bar_across_their_time() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// Evicted trades leave the footprint: its bars equal those summed from the held trades, delta
-/// extrema included, and the bar the eviction cut is not offered as complete.
+/// Completed aggregates outlive the raw tape and overlap is replayed only once.
+#[cfg(feature = "studies")]
 #[test]
-fn footprint_follows_trade_eviction() {
+fn completed_footprints_survive_raw_eviction_and_history_overlap() {
+    use crate::model::OrderSide::{Buy, Sell};
+    for cutoff in [30, 120] {
+        let feed = Arc::new(Script::default());
+        let mut chart = fed(&feed, Some("A"));
+        chart.set_chart_type(ChartType::VolumeFootprint);
+        chart.add_indicator(
+            crate::studies::IndicatorFactory::new()
+                .create("Vol Profile FR")
+                .unwrap(),
+        );
+        let mut frames = Frames::new();
+        frames.run(&mut chart);
+        feed.resolve()
+            .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
+        feed.page().send(page(bars(2), true));
+        frames.run(&mut chart);
+        chart.feed_link.as_mut().unwrap().trades = Trades::new(2);
+        let start = bars(1)[0].time;
+        let fill = |second, size, side, id| {
+            Tick::new(start + TimeDelta::seconds(second), 613.0, size, Some(side)).with_id(id)
+        };
+        let seed = vec![fill(1, 317116.0, Sell, 1), fill(2, 414298.0, Buy, 2)];
+        feed.trades
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(TradePage::new(seed.clone(), true)));
+        frames.time += 1.0;
+        for _ in 0..3 {
+            frames.run(&mut chart);
+        }
+        let additions = vec![fill(61, 18978.0, Sell, 3), fill(62, 23052.0, Buy, 4)];
+        for trade in &additions {
+            feed.sink().push_tick(trade.clone());
+        }
+        frames.run(&mut chart);
+        let check = |chart: &Chart| {
+            let flow = chart
+                .feed_link
+                .as_ref()
+                .unwrap()
+                .footprint
+                .as_ref()
+                .unwrap()
+                .view();
+            let row = flow.profile(start, start + TimeDelta::minutes(1));
+            assert_eq!(
+                (row.levels[&613].bid, row.levels[&613].ask),
+                (336094.0, 437350.0)
+            );
+            let readers: Vec<_> = chart
+                .indicators()
+                .filter(|(_, study)| !study.order_flow_inputs().is_empty())
+                .collect();
+            assert!(!readers.is_empty());
+            for (_, study) in readers {
+                let snapshot = study.order_flow_inputs()[0].footprint_snapshot(start);
+                let rows: Vec<_> = snapshot.bars(..).collect();
+                assert_eq!(rows.iter().map(|bar| bar.bid).sum::<f64>(), 336094.0);
+                assert_eq!(rows.iter().map(|bar| bar.ask).sum::<f64>(), 437350.0);
+            }
+        };
+        check(&chart);
+        // A history overlap cannot reconstruct the frozen prefix from the shortened tape.
+        let request = TradeRequest::new("A", 10);
+        chart
+            .feed_link
+            .as_mut()
+            .unwrap()
+            .reply(Request::Trades(request))
+            .send(Ok(TradePage::new(
+                seed.iter().chain(&additions).cloned().collect(),
+                true,
+            )));
+        frames.run(&mut chart);
+        check(&chart);
+        chart.add_indicator(
+            crate::studies::IndicatorFactory::new()
+                .create("Vol Profile FR")
+                .unwrap(),
+        );
+        frames.time += 1.0;
+        for _ in 0..3 {
+            frames.run(&mut chart);
+        }
+        check(&chart);
+        // A prepared page can overlap the frozen bar or start after it. Both own each fill once.
+        let mut link = chart.feed_link.take().unwrap();
+        let request = FootprintRequest::new("A", Timeframe::Min1, 10, 1.0);
+        let prepared = if cutoff == 30 { &seed } else { &additions };
+        chart.apply_footprints(
+            &mut link,
+            &request,
+            prepared_page(prepared, start + TimeDelta::seconds(cutoff), true),
+        );
+        chart.feed_link = Some(link);
+        check(&chart);
+    }
+}
+
+/// A mid-minute stream paints known quantities on the next frame, then history owns them once.
+/// Prepared history answering before the stream starts shows the forming minute live as well.
+#[cfg(feature = "studies")]
+#[test]
+fn forming_partial_minute_is_live_and_history_replaces_it() {
+    use crate::model::{
+        FootprintColor, FootprintMode,
+        OrderSide::{Buy, Sell},
+        ProfileRows,
+    };
+    let style = |chart: &mut Chart| {
+        let mut params = chart.chart_type_params().clone();
+        params.footprint_modes = vec![FootprintMode::BidAsk];
+        params.footprint_color_by = FootprintColor::Side;
+        params.footprint_row_atr = false;
+        params.footprint_row_ticks = 1;
+        params.footprint_abbreviate = false;
+        chart.set_chart_type_params(params);
+        let mut settings = chart.trade_profile_settings().clone();
+        settings.rows = ProfileRows::Ticks(1);
+        settings.values = true;
+        chart.set_trade_profile_settings(settings);
+        chart.set_visible_logical_range(crate::model::LogicalRange::new(1.5, 4.5));
+    };
+    let painted = |frames: &mut Frames, chart: &mut Chart| -> Vec<String> {
+        frames.time += 1.0 / 60.0;
+        (shapes(&frames.ctx, chart, frames.time, Vec::new()).iter())
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    for kind in [ChartType::VolumeFootprint, ChartType::SessionVolumeProfile] {
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, false);
+        let start = bars(5)[4].time;
+        let fill = |second, price, size, side, id| {
+            Tick::new(start + TimeDelta::seconds(second), price, size, side).with_id(id)
+        };
+        let live = vec![
+            fill(30, 104.0, 2.0, Some(Sell), 3),
+            fill(31, 104.0, 5.0, Some(Buy), 4),
+            fill(32, 105.0, 3.0, None, 5),
+        ];
+        style(&mut chart);
+        for trade in &live {
+            feed.sink().push_tick(trade.clone());
+        }
+        let texts = painted(&mut frames, &mut chart);
+        assert!(texts.iter().any(|s| s == "2 × 5"), "{kind:?}: {texts:?}");
+        assert!(
+            texts.iter().any(|s| s.contains("Partial")),
+            "{kind:?}: {texts:?}"
+        );
+        let view = chart
+            .feed_link
+            .as_ref()
+            .unwrap()
+            .footprint
+            .as_ref()
+            .unwrap()
+            .view();
+        assert!(!view.complete_at(start));
+        assert_eq!(view.bar_at(start).unwrap().volume(), 10.0);
+        let history: Vec<_> = [
+            fill(1, 104.0, 11.0, Some(Sell), 1),
+            fill(2, 104.0, 7.0, Some(Buy), 2),
+        ]
+        .into_iter()
+        .chain(live)
+        .collect();
+        feed.footprints
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(prepared_page(
+                &history,
+                start + TimeDelta::seconds(33),
+                true,
+            )));
+        feed.sink().push_tick(fill(35, 104.0, 4.0, Some(Buy), 6));
+        let texts = painted(&mut frames, &mut chart);
+        assert!(texts.iter().any(|s| s == "13 × 16"), "{kind:?}: {texts:?}");
+        let view = chart
+            .feed_link
+            .as_ref()
+            .unwrap()
+            .footprint
+            .as_ref()
+            .unwrap()
+            .view();
+        assert!(view.complete_at(start));
+        let bar = view.bar_at(start).unwrap();
+        assert_eq!((bar.bid, bar.ask, bar.unknown), (13.0, 16.0, 3.0));
+    }
+    // Prepared history answers before the stream starts, with or without trade history on demand.
+    for (kind, on_demand) in [ChartType::VolumeFootprint, ChartType::SessionVolumeProfile]
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+    {
+        let (feed, mut chart, mut frames) = prepared_chart_with_trade_policy(kind, on_demand);
+        let start = bars(5)[4].time;
+        let fill = |second, size, side, id| {
+            Tick::new(start + TimeDelta::seconds(second), 104.0, size, Some(side)).with_id(id)
+        };
+        let history = [fill(1, 11.0, Sell, 1), fill(2, 7.0, Buy, 2)];
+        style(&mut chart);
+        feed.footprints
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(prepared_page(
+                &history,
+                start + TimeDelta::seconds(20),
+                true,
+            )));
+        frames.run(&mut chart);
+        let live = [fill(30, 2.0, Sell, 3), fill(31, 5.0, Buy, 4)];
+        for trade in &live {
+            feed.sink().push_tick(trade.clone());
+        }
+        let texts = painted(&mut frames, &mut chart);
+        assert!(texts.iter().any(|s| s == "13 × 12"), "{kind:?}: {texts:?}");
+        assert!(
+            texts.iter().any(|s| s.contains("Partial")),
+            "{kind:?}: {texts:?}"
+        );
+        assert!(prepared_view(&chart).live_partial_at(start), "{kind:?}");
+        if on_demand {
+            continue;
+        }
+        let full: Vec<_> = history.into_iter().chain(live).collect();
+        (feed.trades.lock().unwrap().remove(0)).send(Ok(TradePage::new(full, false)));
+        frames.run(&mut chart);
+        let view = prepared_view(&chart);
+        assert!(view.complete_at(start), "{kind:?}");
+        let bar = view.bar_at(start).unwrap();
+        assert_eq!(
+            (bar.bid, bar.ask, bar.unknown),
+            (13.0, 12.0, 0.0),
+            "{kind:?}"
+        );
+    }
+    // A recent prepared page keeps a known partial prefix whose raw fills have expired;
+    // the older complete page then replaces that prefix, rather than adding it again.
+    let (feed, mut chart, mut frames) =
+        prepared_chart_with_trade_policy(ChartType::SessionVolumeProfile, false);
+    chart.feed_link.as_mut().unwrap().trades = Trades::new(2);
+    let start = bars(5)[4].time;
+    let fill = |second, size, side, id| {
+        Tick::new(start + TimeDelta::seconds(second), 104.0, size, side).with_id(id)
+    };
+    let partial = [fill(30, 2.0, Some(Sell), 3), fill(31, 5.0, Some(Buy), 4)];
+    for trade in &partial {
+        feed.sink().push_tick(trade.clone());
+    }
+    frames.run(&mut chart);
+    let recent = [fill(60, 3.0, None, 5), fill(61, 4.0, Some(Buy), 6)];
+    for trade in &recent {
+        feed.sink().push_tick(trade.clone());
+    }
+    frames.run(&mut chart);
+    feed.footprints
+        .lock()
+        .unwrap()
+        .remove(0)
+        .send(Ok(prepared_page(
+            &recent,
+            start + TimeDelta::seconds(62),
+            false,
+        )));
+    frames.run(&mut chart);
+    let view = chart
+        .feed_link
+        .as_ref()
+        .unwrap()
+        .footprint
+        .as_ref()
+        .unwrap()
+        .view();
+    assert_eq!(view.bar_at(start).unwrap().volume(), 7.0);
+    assert!(!view.complete_at(start));
+    let full: Vec<_> = [fill(1, 11.0, Some(Sell), 1), fill(2, 7.0, Some(Buy), 2)]
+        .into_iter()
+        .chain(partial)
+        .collect();
+    let mut request = FootprintRequest::new("A", Timeframe::Min1, 10, 1.0);
+    request.before = Some(start + TimeDelta::minutes(1));
+    chart
+        .feed_link
+        .as_mut()
+        .unwrap()
+        .reply(Request::Footprints(request))
+        .send(Ok(prepared_page(
+            &full,
+            start + TimeDelta::minutes(1),
+            true,
+        )));
+    frames.run(&mut chart);
+    let view = chart
+        .feed_link
+        .as_ref()
+        .unwrap()
+        .footprint
+        .as_ref()
+        .unwrap()
+        .view();
+    assert!(view.complete_at(start));
+    let bar = view.bar_at(start).unwrap();
+    assert_eq!((bar.bid, bar.ask, bar.unknown), (13.0, 12.0, 0.0));
+    let total = view.profile(start, start + TimeDelta::minutes(1));
+    assert_eq!((total.bid, total.ask, total.unknown), (13.0, 16.0, 3.0));
+}
+
+/// Retaining completed rows does not certify the stream's initially incomplete minute.
+#[test]
+fn footprint_retention_keeps_initial_coverage_marker() {
     use crate::model::OrderSide::{Buy, Sell};
     let feed = Arc::new(Script::default());
     let mut chart = fed(&feed, Some("A"));
@@ -6422,10 +6737,6 @@ fn footprint_follows_trade_eviction() {
         }
         frames.run(&mut chart);
     }
-    let mut summed = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
-    chart
-        .trades(SeriesId::MAIN)
-        .for_each(|t| _ = summed.push(t));
     let flow = chart
         .feed_link
         .as_ref()
@@ -6435,7 +6746,8 @@ fn footprint_follows_trade_eviction() {
         .unwrap()
         .owned()
         .unwrap();
-    assert_eq!(flow.bars(), summed.bars());
+    let first = flow.bar_at(start).unwrap();
+    assert_eq!((first.bid, first.ask), (20000.0, 40000.0));
     assert_eq!(flow.complete_from(), Some(start + TimeDelta::minutes(1)));
 }
 
@@ -10930,7 +11242,11 @@ fn volume_profile_studies_read_the_chart_executions() {
         crate::model::TimezoneId::fixed_offset(3600).unwrap(),
     );
     let factory = crate::studies::IndicatorFactory::new();
-    let id = chart.add_indicator(factory.create("Vol Profile FR").unwrap());
+    let ids = [
+        chart.add_indicator(factory.create("Vol Profile FR").unwrap()),
+        chart.add_indicator(factory.create("Vol Profile FR").unwrap()),
+    ];
+    let id = ids[0];
     let mut frames = Frames::new();
     frames.run(&mut chart);
     feed.resolve()
@@ -10966,9 +11282,57 @@ fn volume_profile_studies_read_the_chart_executions() {
     assert_eq!(profile.up(), [2.0, 0.0, 0.0]);
     assert_eq!(profile.down(), [0.0, 1.0, 0.0]);
 
-    let mut frozen = chart.export_snapshot(&frames.ctx, &Default::default());
-    sink.push_tick(Tick::new(at(81), 100.5, 11.0, None));
-    frames.run(&mut chart);
+    // Consecutive frames, including while supplemental finer history remains pending.
+    #[rustfmt::skip]
+    let fills = [
+        (10, 5.0, Some(Buy), [2.0, 1.0, 8.0], [2.0, 0.0, 5.0], [0.0, 1.0, 0.0]),
+        (20, 7.0, Some(Sell), [2.0, 1.0, 15.0], [2.0, 0.0, 5.0], [0.0, 1.0, 7.0]),
+        (30, 11.0, None, [2.0, 1.0, 26.0], [2.0, 0.0, 5.0], [0.0, 1.0, 7.0]),
+        (1000, 11.0, None, [2.0, 1.0, 37.0], [2.0, 0.0, 5.0], [0.0, 1.0, 7.0]),
+        (1010, 3.0, Some(Buy), [2.0, 1.0, 40.0], [2.0, 0.0, 8.0], [0.0, 1.0, 7.0]),
+        (1020, 5.0, Some(Sell), [2.0, 1.0, 45.0], [2.0, 0.0, 8.0], [0.0, 1.0, 12.0]),
+    ];
+    let mut frozen = None;
+    for (millis, size, side, volumes, buys, sells) in fills {
+        if millis == 1010 {
+            for id in ids {
+                chart
+                    .indicator_mut(id)
+                    .unwrap()
+                    .set_input(
+                        "source_interval",
+                        crate::studies::InputValue::Timeframe(Some(Timeframe::Sec30)),
+                    )
+                    .unwrap();
+            }
+            frames.time += 1.0;
+            frames.run(&mut chart);
+        }
+        sink.push_tick(Tick::new(
+            at(80) + TimeDelta::milliseconds(millis),
+            100.5,
+            size,
+            side,
+        ));
+        frames.run(&mut chart);
+        for id in ids {
+            let (_, study) = chart.indicators().find(|(seen, _)| *seen == id).unwrap();
+            if millis >= 1010 {
+                assert!(
+                    !study.data_requests().is_empty(),
+                    "finer history is pending"
+                );
+            }
+            let profiles = study.volume_profiles(0..2);
+            assert_eq!(profiles[0].profile.volume(), volumes, "{millis} ms, {id:?}");
+            assert_eq!(profiles[0].profile.up(), buys, "{millis} ms, {id:?}");
+            assert_eq!(profiles[0].profile.down(), sells, "{millis} ms, {id:?}");
+        }
+        if millis == 30 {
+            frozen = Some(chart.export_snapshot(&frames.ctx, &Default::default()));
+        }
+    }
+    let mut frozen = frozen.unwrap();
     let (_, live_study) = chart.indicators().find(|(seen, _)| *seen == id).unwrap();
     assert_eq!(
         live_study.order_flow_inputs()[0]
@@ -10977,12 +11341,12 @@ fn volume_profile_studies_read_the_chart_executions() {
             .values()
             .map(|bar| bar.volume())
             .sum::<f64>(),
-        17.0
+        48.0
     );
     let (_, study) = frozen.indicators().find(|(seen, _)| *seen == id).unwrap();
     assert_eq!(
         study.volume_profiles(0..2)[0].profile.volume(),
-        [2.0, 1.0, 3.0],
+        [2.0, 1.0, 26.0],
         "a deferred export query must not see later live executions"
     );
     feed.calls();
