@@ -818,8 +818,8 @@ fn derived_caption(study: &dyn Indicator) -> String {
             !pattern_filters || !matches!(input.id.as_str(), "pattern_filter" | "price_targets")
         })
         // List sizes, painted widths and minutes after midnight mean nothing alone; the study's
-        // source goes below. A profile's volume source stays out, so restored profiles keep
-        // their caption.
+        // source goes below. A profile's volume source and Klinger's volume method stay out, so
+        // restored studies keep their caption.
         .filter(|input| {
             input.is_shown(&inputs)
                 // Leave Time aggregation and the Original fork out to keep earlier captions.
@@ -834,6 +834,7 @@ fn derived_caption(study: &dyn Indicator) -> String {
                         | "width"
                         | "profile_width"
                         | "volume_source"
+                        | "volume_method"
                 )
                 && !matches!(input.kind, InputKind::Length(0, 1439))
                 && (source.is_none() || input.id != "source")
