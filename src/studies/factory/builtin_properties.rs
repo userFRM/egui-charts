@@ -159,6 +159,11 @@ fn builtins_with(l: impl Fn(usize) -> usize, x: impl Fn(f64) -> f64) -> Vec<Box<
         Box::new(ChaikinMoneyFlow::new(l(0))),
         Box::new(VolumeRateOfChange::new(l(0))),
         Box::new(KlingerOscillator::new().with_periods(l(0), l(1), l(2))),
+        Box::new(
+            KlingerOscillator::new()
+                .with_periods(l(0), l(1), l(2))
+                .with_method(KlingerMethod::VolumeForce),
+        ),
         Box::new(CVD::new()),
         Box::new(VolProfileVisible::new(l(0))),
         Box::new(VolProfileFixed::new(l(0))),
