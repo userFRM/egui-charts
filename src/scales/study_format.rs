@@ -17,6 +17,11 @@ pub enum StudyFormat {
     Percent,
     /// A fixed number of decimal places, capped at twelve.
     Fixed(usize),
+    /// Signed values with K, M and B suffixes from a thousand, and two decimals at every size
+    /// without a precision: 523.456 reads 523.46, -1428.57 reads -1.43K and 999.996 reads
+    /// 1.00K. A precision sets the decimals of both. Unlike [`Volume`](Self::Volume), the
+    /// chart's volume formatter and the instrument's volume decimals do not apply.
+    Compact,
 }
 
 impl StudyFormat {
@@ -34,7 +39,7 @@ impl StudyFormat {
             .min(if self == Self::Price { 18 } else { 12 });
         match self {
             // Without a precision, K, M and B values keep two decimals, also after rounding up.
-            Self::Volume => VolumeFormatter {
+            Self::Volume | Self::Compact => VolumeFormatter {
                 precision: decimals,
             }
             .format_with_min_unit_decimals(value, if precision.is_none() { 2 } else { 0 }),
@@ -64,6 +69,8 @@ mod tests {
             (Volume, 999_999.6, None, "1.00M"),
             (Volume, 0.0, Some(2), "0.00"),
             (Volume, 1_234.0, Some(3), "1.234K"),
+            (Compact, 523.456, None, "523.46"),
+            (Compact, -1428.57, Some(3), "-1.429K"),
             (Price, 1.23456, Some(5), "1.23456"),
             (Price, -37.625, Some(3), "-37.625"),
             (Percent, 5.125, None, "5.12%"),

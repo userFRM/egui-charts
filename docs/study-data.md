@@ -109,6 +109,14 @@ fn supply_snapshots(
 }
 ```
 
+On a chart, a study calculated on a longer Interval repeats the latest closed value on every
+chart bar, and with Wait for interval close off its newest bar reads the forming one. With
+waiting on, Choppiness Index, KAMA, BBTrend, Bollinger BandWidth, Bollinger Bands %b, Chaikin
+Money Flow, EMA, LSMA, DEMA, Elder's Force Index, Ease of Movement, Directional Movement,
+Klinger Oscillator, Mass Index, MACD, MA Cross and MA with EMA Cross instead show each value
+only on the chart bar where its interval bar closes, so the legend, data window, export and
+alerts read no value between closes. Studies saved before this behaviour keep repeating.
+
 A response replaces the prior snapshot. The chart sorts, deduplicates and validates it through
 its shared study-data path; a connected [`Datafeed`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/data/trait.Datafeed.html) loads and subscribes automatically.
 A live stream failure is available through

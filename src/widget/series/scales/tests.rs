@@ -519,16 +519,18 @@ fn last_value_queries_select_loaded_or_visible_on_the_series_scale() {
     assert_eq!((last.value, last.index), (130.0, 2.0));
 }
 
-/// Columns, hollow candles, and candles coloured by the previous close, take their direction from
-/// the close before them. The last bar opens at 13 and closes at 12.5, above the previous close of
-/// 12, so it is painted in the rising colour, and its price line, label and last value take that
-/// colour too. Columns take their own rising colour, at full opacity for the line and the label.
-/// Columns and candles compared with their open stay falling, and the bar before the first in view still
-/// counts when only the last bar is in view.
+/// Columns, hollow candles, and candles, volume candles and OHLC bars coloured by the previous
+/// close, take their direction from the close before them. The last bar opens at 13 and closes at
+/// 12.5, above the previous close of 12, so it is painted in the rising colour, and its price
+/// line, label and last value take that colour too. Columns take their own rising colour, at full
+/// opacity for the line and the label, and OHLC bars take their own rising and falling colours.
+/// Columns, candles and bars compared with their open stay falling, and the bar before the first
+/// in view still counts when only the last bar is in view.
 #[test]
 fn last_value_colour_follows_the_previous_close_rule() {
     use crate::widget::test_frames::shapes;
     let (up, down) = (Color32::from_rgb(1, 100, 2), Color32::from_rgb(101, 2, 3));
+    let (bar_up, bar_down) = (Color32::from_rgb(3, 4, 200), Color32::from_rgb(200, 4, 3));
     // The default rising column colour, rgba(8, 153, 129, 128), made opaque.
     let column_up = Color32::from_rgb(8, 153, 129);
     // Stored as (121, 27, 35, 128): unmultiply by 255 / 128 and round each channel.
@@ -548,8 +550,8 @@ fn last_value_colour_follows_the_previous_close_rule() {
         (ChartType::Candles, false, down),
         (ChartType::VolumeCandles, true, up),
         (ChartType::VolumeCandles, false, down),
-        (ChartType::Bars, true, up),
-        (ChartType::Bars, false, down),
+        (ChartType::Bars, true, bar_up),
+        (ChartType::Bars, false, bar_down),
     ] {
         for source in [PriceLineSource::LastBar, PriceLineSource::LastVisible] {
             let ctx = egui::Context::default();
@@ -563,6 +565,8 @@ fn last_value_colour_follows_the_previous_close_rule() {
             params.styles.hollow.body_down = down;
             params.styles.volume_candles.body_up = up;
             params.styles.volume_candles.body_down = down;
+            params.styles.bars.up_color = bar_up;
+            params.styles.bars.down_color = bar_down;
             params.styles.candles.color_by_previous_close = by_previous_close;
             params.styles.volume_candles.color_by_previous_close = by_previous_close;
             params.styles.bars.color_by_previous_close = by_previous_close;
@@ -582,7 +586,8 @@ fn last_value_colour_follows_the_previous_close_rule() {
             let label = painted.iter().find_map(|shape| match shape {
                 egui::Shape::Rect(r)
                     if !plot.contains(r.rect.center())
-                        && [up, down, column_up, column_down].contains(&r.fill) =>
+                        && [up, down, column_up, column_down, bar_up, bar_down]
+                            .contains(&r.fill) =>
                 {
                     Some(r.fill)
                 }
@@ -593,7 +598,8 @@ fn last_value_colour_follows_the_previous_close_rule() {
             let line = painted.iter().find_map(|shape| match shape {
                 egui::Shape::LineSegment { points, stroke }
                     if points[0].y == points[1].y
-                        && [up, down, column_up, column_down].contains(&stroke.color)
+                        && [up, down, column_up, column_down, bar_up, bar_down]
+                            .contains(&stroke.color)
                         && !points.iter().any(|point| bar_xs.contains(&Some(point.x))) =>
                 {
                     Some(stroke.color)
