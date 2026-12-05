@@ -149,9 +149,9 @@ pub struct StatusLineOptions {
     /// Retain the compact change choice through settings, templates and layouts.
     #[serde(default)]
     pub(crate) compact_legend_day_change: bool,
-    /// Whether the study rows' backdrop is shown; off keeps its opacity.
+    /// Whether the legend's backdrop is shown; off keeps its opacity.
     pub show_indicator_background: bool,
-    /// Opacity of the study rows' backdrop, from 0 to 100 percent. 50 for new settings; settings
+    /// Opacity of the legend's backdrop, from 0 to 100 percent. 50 for new settings; settings
     /// saved without this field keep 60.
     #[serde(default = "saved_backdrop_opacity")]
     pub indicator_background_opacity: u8,

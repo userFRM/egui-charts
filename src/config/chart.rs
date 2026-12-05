@@ -456,9 +456,9 @@ pub struct ChartConfig {
     /// New compact legends use the session change; older saved legends keep the bar change.
     #[serde(default)]
     pub(crate) compact_legend_day_change: bool,
-    /// Show the backdrop behind the legend's volume and study rows, in the price pane and in
-    /// study panes, at [`indicator_backdrop_opacity`](Self::indicator_backdrop_opacity). Turning
-    /// it off keeps the opacity. On by default and in configurations saved without this field.
+    /// Show the backdrop behind the legend's rows, in the price pane and in study panes, at
+    /// [`indicator_backdrop_opacity`](Self::indicator_backdrop_opacity). Turning it off keeps the
+    /// opacity. On by default and in configurations saved without this field.
     #[serde(default = "backdrop_shown")]
     pub show_indicator_backdrop: bool,
     /// Opacity of the legend's backdrop, from 0 to 1. 0.5 by default.
