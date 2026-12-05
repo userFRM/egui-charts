@@ -1449,8 +1449,11 @@ fn drawing_id(source: &AlertSource) -> Option<&str> {
     }
 }
 
-/// Seed a channel from the selected drawing, retaining an existing pair verbatim.
-fn drawing_channel(
+/// Seed a channel from the selected study output or drawing, retaining an existing channel
+/// verbatim. A study pairs with another output of the same study, else of another study; a
+/// drawing pairs its last two levels. Without a usable selection the first drawing with two
+/// levels is used, then the first two study outputs.
+fn output_channel(
     source: &AlertSource,
     condition: &AlertCondition,
     sources: &[(AlertSource, AlertSourceName)],
@@ -1458,29 +1461,42 @@ fn drawing_channel(
     if let AlertCondition::Channel { .. } = condition {
         return Some(condition.clone());
     }
-    let selected = match condition {
-        AlertCondition::Compare { other, .. } if drawing_id(other).is_some() => Some(other),
-        _ if drawing_id(source).is_some() => Some(source),
-        _ => sources
-            .iter()
-            .find(|(s, _)| {
-                drawing_id(s).is_some()
-                    && sources
-                        .iter()
-                        .filter(|(other, _)| drawing_id(other) == drawing_id(s))
-                        .count()
-                        >= 2
-            })
-            .map(|(s, _)| s),
-    }?;
-    let mut levels = sources
-        .iter()
-        .filter(|(s, _)| drawing_id(s) == drawing_id(selected))
-        .rev();
-    let b = levels.next()?.0.clone();
-    let a = levels.next()?.0.clone();
+    let output = |s: &AlertSource| matches!(s, AlertSource::Study { .. } | AlertSource::Drawing(_));
+    let offered = || sources.iter().map(|(s, _)| s);
+    let drawing_pair = |anchor: &AlertSource| {
+        let id = drawing_id(anchor)?;
+        let mut levels = offered().filter(|s| drawing_id(s) == Some(id)).rev();
+        let b = levels.next()?;
+        let a = levels.find(|s| *s != b)?;
+        Some([a.clone(), b.clone()])
+    };
+    let study_pair = |anchor: &AlertSource| {
+        let AlertSource::Study { id, .. } = anchor else {
+            return None;
+        };
+        let partners =
+            || offered().filter(|s| matches!(s, AlertSource::Study { .. }) && *s != anchor);
+        let b = partners()
+            .find(|s| matches!(s, AlertSource::Study { id: other, .. } if other == id))
+            .or_else(|| partners().next())?;
+        Some([anchor.clone(), b.clone()])
+    };
+    let anchor = match condition {
+        AlertCondition::Compare { other, .. } if output(other) => Some(other),
+        _ => Some(source).filter(|s| output(s)),
+    }
+    .filter(|anchor| offered().any(|s| s == *anchor));
+    let boundaries = anchor
+        .and_then(|anchor| drawing_pair(anchor).or_else(|| study_pair(anchor)))
+        .or_else(|| offered().find_map(drawing_pair))
+        .or_else(|| {
+            let mut studies = offered().filter(|s| matches!(s, AlertSource::Study { .. }));
+            let a = studies.next()?;
+            let b = studies.find(|s| *s != a)?;
+            Some([a.clone(), b.clone()])
+        })?;
     Some(AlertCondition::Channel {
-        boundaries: Box::new([a, b]),
+        boundaries: Box::new(boundaries),
         comparison: AlertChannelComparison::Entering,
     })
 }
@@ -1551,7 +1567,7 @@ pub(crate) fn rule_form(
     }
     // A channel keeps its bounds and a level keeps its value across operators.
     let (lower, upper) = preset::seeded_bounds(condition).unwrap_or((0.0, 1.0));
-    let channel = drawing_channel(source, condition, sources);
+    let channel = output_channel(source, condition, sources);
     let position = offer_position
         .then(|| drawing_position(source, condition, sources))
         .flatten();
@@ -1636,7 +1652,7 @@ pub(crate) fn rule_form(
             .any(|(source, _)| matches!(source, AlertSource::StudyCondition { .. }))
             .then_some((AlertCondition::Holds, "Study condition")),
     )
-    .chain(channel.map(|c| (c, "Drawing channel")))
+    .chain(channel.map(|c| (c, "Channel between outputs")))
     .chain(position.map(|c| (c, "Position entry and exit")))
     .chain(
         runs.first()
@@ -1824,14 +1840,14 @@ pub(crate) fn rule_form(
             boundaries,
             comparison,
         } => {
-            let drawings: Vec<_> = sources
+            let boundaries_offered: Vec<_> = sources
                 .iter()
-                .filter(|(s, _)| drawing_id(s).is_some())
+                .filter(|(s, _)| matches!(s, AlertSource::Study { .. } | AlertSource::Drawing(_)))
                 .cloned()
                 .collect();
-            ui.label(l10n::text(ui.ctx(), "Drawing boundaries"));
-            source_picker(ui, "boundary_a", &mut boundaries[0], &drawings);
-            source_picker(ui, "boundary_b", &mut boundaries[1], &drawings);
+            ui.label(l10n::text(ui.ctx(), "Channel boundaries"));
+            source_picker(ui, "boundary_a", &mut boundaries[0], &boundaries_offered);
+            source_picker(ui, "boundary_b", &mut boundaries[1], &boundaries_offered);
             egui::ComboBox::from_id_salt("channel_comparison")
                 .selected_text(l10n::text(ui.ctx(), comparison.to_string()))
                 .show_ui(ui, |ui| {
@@ -2340,63 +2356,210 @@ mod tests {
         }
     }
 
+    /// The channel row seeds two outputs of the selected study or drawing, and its boundary
+    /// pickers offer study plots and drawings by identity, never re-seeding a saved pair.
     #[test]
-    fn drawing_channel_keeps_selected_boundaries_through_edits() {
+    fn output_channel_keeps_selected_boundaries_through_edits() {
         use egui_kittest::{Harness, kittest::Queryable};
-        for dark in [false, true] {
-            for width in [320.0, 960.0] {
-                let drawing = |id: &str| AlertSource::Drawing(id.into());
-                let sources = vec![
-                    (drawing("a"), "Other line".into()),
-                    (drawing("a#1"), "Other boundary".into()),
-                    (drawing("b%23saved"), "Median".into()),
-                    (drawing("b%23saved#1"), "Upper".into()),
-                    (drawing("b%23saved#2"), "Lower".into()),
-                ];
-                let single = AlertCondition::Compare {
-                    other: drawing("b%23saved"),
-                    comparison: AlertComparison::Crossing,
-                };
-                let mut dialog = AlertDialog::new();
-                dialog.sources = sources;
-                dialog.edit(Alert::new("SAMPLE", single));
-                let mut h = Harness::builder()
-                    .with_size(egui::vec2(width, 900.0))
-                    .build_ui_state(
-                        |ui, dialog: &mut AlertDialog| {
-                            ui.ctx().set_visuals(if dark {
-                                egui::Visuals::dark()
-                            } else {
-                                egui::Visuals::light()
-                            });
-                            dialog.form(ui)
-                        },
-                        dialog,
-                    );
-                h.run();
-                h.get_by_label("Condition").click();
-                h.run();
-                h.get_by_label("Drawing channel").scroll_to_me();
-                h.run();
-                h.get_by_label("Drawing channel").click();
-                h.run();
-                let expected: AlertCondition = serde_json::from_value(serde_json::json!({"Channel": {
-                    "boundaries": [{"Drawing":"b%23saved#1"},{"Drawing":"b%23saved#2"}], "comparison":"Entering"
-                }})).unwrap();
-                assert_eq!(h.state().alert.condition, expected);
-                let saved = serde_json::to_string(&h.state().alert).unwrap();
-                h.state_mut().edit(serde_json::from_str(&saved).unwrap());
-                h.run();
-                assert_eq!(h.state().alert.condition, expected);
-                for label in ["First boundary", "Second boundary", "Channel condition"] {
-                    let rect = h.get_by_label(label).rect();
-                    assert!(
-                        rect.left() >= 0.0 && rect.right() <= width,
-                        "{label}: {rect:?} at {width}"
-                    );
+        let drawing = |id: &str| AlertSource::Drawing(id.into());
+        let study = |id: &str, output| AlertSource::Study {
+            id: id.into(),
+            output,
+        };
+        let channel = |a, b| AlertCondition::Channel {
+            boundaries: Box::new([a, b]),
+            comparison: AlertChannelComparison::Entering,
+        };
+        let compare = |other| AlertCondition::Compare {
+            other,
+            comparison: AlertComparison::Crossing,
+        };
+        let drawings = vec![
+            (drawing("a"), "Other line".into()),
+            (drawing("a#1"), "Other boundary".into()),
+            (drawing("b%23saved"), "Median".into()),
+            (drawing("b%23saved#1"), "Upper".into()),
+            (drawing("b%23saved#2"), "Lower".into()),
+        ];
+        let studies: Vec<(AlertSource, AlertSourceName)> = vec![
+            (
+                AlertSource::StudyCondition {
+                    id: "bands%23A".into(),
+                    condition: 0,
+                },
+                "Pattern detected".into(),
+            ),
+            (study("bands%23B", 3), "Other output".into()),
+            (study("bands%23A", 7), "Upper".into()),
+            (study("bands%23A", 2), "Middle".into()),
+            (study("bands%23A", 11), "Lower".into()),
+        ];
+        let single = vec![
+            (study("ma%231", 0), "MA".into()),
+            (study("ma%231", 0), "MA".into()),
+            (study("ma%232", 0), "MA".into()),
+        ];
+        let measured = study("measured", 5);
+        // Offered sources, measured source, starting rule and the channel it seeds.
+        let rows = [
+            (
+                drawings,
+                AlertSource::Price,
+                compare(drawing("b%23saved")),
+                Some(channel(drawing("b%23saved#1"), drawing("b%23saved#2"))),
+            ),
+            (
+                studies.clone(),
+                measured.clone(),
+                compare(study("bands%23A", 7)),
+                Some(channel(study("bands%23A", 7), study("bands%23A", 2))),
+            ),
+            (
+                studies.clone(),
+                AlertSource::Price,
+                AlertCondition::Crossing(1.0),
+                Some(channel(study("bands%23B", 3), study("bands%23A", 7))),
+            ),
+            (
+                single.clone(),
+                measured.clone(),
+                compare(study("ma%231", 0)),
+                Some(channel(study("ma%231", 0), study("ma%232", 0))),
+            ),
+            (
+                single[..2].to_vec(),
+                AlertSource::Price,
+                compare(study("ma%231", 0)),
+                None,
+            ),
+        ];
+        for (index, (sources, source, start, seeded)) in rows.into_iter().enumerate() {
+            for dark in [false, true] {
+                for width in [320.0, 960.0] {
+                    let mut dialog = AlertDialog::new();
+                    dialog.sources = sources.clone();
+                    let mut alert = Alert::new("SAMPLE", start.clone());
+                    alert.source = source.clone();
+                    dialog.edit(alert);
+                    let mut h = Harness::builder()
+                        .with_size(egui::vec2(width, 900.0))
+                        .build_ui_state(
+                            |ui, dialog: &mut AlertDialog| {
+                                ui.ctx().set_visuals(if dark {
+                                    egui::Visuals::dark()
+                                } else {
+                                    egui::Visuals::light()
+                                });
+                                dialog.form(ui)
+                            },
+                            dialog,
+                        );
+                    h.run();
+                    h.get_by_label("Condition").click();
+                    h.run();
+                    let Some(expected) = &seeded else {
+                        assert!(
+                            h.query_by_label("Channel between outputs").is_none(),
+                            "row {index}"
+                        );
+                        continue;
+                    };
+                    h.get_by_label("Channel between outputs").scroll_to_me();
+                    h.run();
+                    h.get_by_label("Channel between outputs").click();
+                    h.run();
+                    assert_eq!(&h.state().alert.condition, expected, "row {index}");
+                    assert_eq!(h.state().alert.source, source, "row {index}");
+                    let saved = serde_json::to_string(&h.state().alert).unwrap();
+                    h.state_mut().edit(serde_json::from_str(&saved).unwrap());
+                    h.run();
+                    assert_eq!(&h.state().alert.condition, expected, "row {index}");
+                    for label in ["First boundary", "Second boundary", "Channel condition"] {
+                        let rect = h.get_by_label(label).rect();
+                        assert!(
+                            rect.left() >= 0.0 && rect.right() <= width,
+                            "{label}: {rect:?} at {width} in row {index}"
+                        );
+                    }
                 }
             }
         }
+
+        // Boundaries keep their study identities and output numbers, the comparison changes
+        // alone, and a restored pair survives a changed or empty catalog.
+        let restored: Alert = serde_json::from_str(
+            r#"{"id":"kept-alert","symbol":"SAMPLE","source":{"Study":{"id":"measured","output":5}},"condition":{"Channel":{"boundaries":[{"Study":{"id":"bands%23B","output":3}},{"Study":{"id":"bands%23A","output":11}}],"comparison":"Outside"}}}"#,
+        )
+        .unwrap();
+        let mut dialog = AlertDialog::new();
+        dialog.sources = studies;
+        dialog.edit(restored);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(960.0, 900.0))
+            .build_ui_state(|ui, dialog: &mut AlertDialog| dialog.form(ui), dialog);
+        h.run();
+        let channel_of = |h: &Harness<'_, AlertDialog>| match &h.state().alert.condition {
+            AlertCondition::Channel {
+                boundaries,
+                comparison,
+            } => (boundaries.to_vec(), *comparison),
+            other => panic!("{other:?}"),
+        };
+        for (picker, option, expected) in [
+            (
+                "First boundary",
+                "Upper",
+                [study("bands%23A", 7), study("bands%23A", 11)],
+            ),
+            (
+                "Second boundary",
+                "Middle",
+                [study("bands%23A", 7), study("bands%23A", 2)],
+            ),
+            (
+                "First boundary",
+                "Other output",
+                [study("bands%23B", 3), study("bands%23A", 2)],
+            ),
+        ] {
+            h.get_by_label(picker).click();
+            h.run();
+            assert!(h.query_by_label("Pattern detected").is_none(), "{picker}");
+            h.get_by_label(option).click();
+            h.run();
+            assert_eq!(
+                channel_of(&h),
+                (expected.to_vec(), AlertChannelComparison::Outside),
+                "{picker} {option}"
+            );
+        }
+        let pair = vec![study("bands%23B", 3), study("bands%23A", 2)];
+        for comparison in [
+            AlertChannelComparison::Entering,
+            AlertChannelComparison::Exiting,
+            AlertChannelComparison::Inside,
+            AlertChannelComparison::Outside,
+        ] {
+            h.get_by_label("Channel condition").click();
+            h.run();
+            h.get_by_label(&comparison.to_string()).click();
+            h.run();
+            assert_eq!(channel_of(&h), (pair.clone(), comparison));
+            assert_eq!(h.state().alert.source, measured);
+        }
+        h.state_mut().sources.reverse();
+        h.run();
+        h.state_mut().sources.clear();
+        h.run();
+        assert_eq!(
+            channel_of(&h),
+            (pair, AlertChannelComparison::Outside),
+            "a changed catalog keeps the saved pair"
+        );
+        assert_eq!(
+            h.state().alert.id.as_ref().map(|id| id.0.as_str()),
+            Some("kept-alert")
+        );
     }
 
     /// The condition menu keeps a channel's bounds across channel operators, gives a single
