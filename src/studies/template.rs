@@ -1846,6 +1846,13 @@ impl StudyTemplate {
                 .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
             changed = true;
         }
+        // Klinger Oscillators saved before the Method input weighed volume by the volume force.
+        if study == "Klinger" && declares("volume_method") && !has("volume_method") {
+            template
+                .inputs
+                .push(("volume_method".to_owned(), InputValue::Choice(1)));
+            changed = true;
+        }
         // Older period lists skipped units without a count.
         if study == "Performance" && declares("bare_periods") && !has("bare_periods") {
             template
@@ -3673,6 +3680,20 @@ mod tests {
                 vec![("period", Length(20)), ("smoothing", Choice(0))],
             ),
             (
+                "Klinger",
+                vec![
+                    ("short_period", Length(34)),
+                    ("long_period", Length(55)),
+                    ("signal_period", Length(13)),
+                ],
+                vec![("volume_method", Choice(1))],
+            ),
+            (
+                "Klinger",
+                vec![("volume_method", Choice(0))],
+                vec![("volume_method", Choice(0))],
+            ),
+            (
                 "%B",
                 vec![("multiplier", Number(0.0))],
                 vec![("multiplier", Number(0.001))],
@@ -4387,6 +4408,11 @@ mod tests {
                     ("smoothing", Length(5000)),
                     ("signal_period", Length(5000)),
                 ],
+            ),
+            // Saved on origin/main febd7e8b6 before Klinger's Method input existed.
+            (
+                r#"{"name":"Klinger","inputs":[["short_period",{"Length":34}],["long_period",{"Length":55}],["signal_period",{"Length":13}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.KlingerOscillator.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[67,160,71,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+                vec![("volume_method", Choice(1))],
             ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
