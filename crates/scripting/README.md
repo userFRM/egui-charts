@@ -351,8 +351,8 @@ Wait for interval close does not change how those candles are read.
 ## Strategies
 
 A script that places orders is a strategy: `Script::places_orders` says whether it calls `entry`,
-`exit_order`, `exit_relative` or `cancel` without defining a function of that name, and such a
-script needs no plot. `Script::strategy` gives a `ScriptStrategy`, an
+`exit_order`, `exit_relative`, `exit_trailing` or `cancel` without defining a function of that
+name, and such a script needs no plot. `Script::strategy` gives a `ScriptStrategy`, an
 `egui_charts::strategies::Strategy` with the script's inputs, which `Backtest::run`, the strategy
 tester and live runs take like any other, and which a host registers in a `StrategyFactory` under
 the name it saves the script by:
@@ -402,13 +402,20 @@ The orders are functions, so their names stay free for a script's own variables 
   `loss`, a stop-loss price. Rhai's own `exit` ends the script.
 - `exit_relative(id, side, profit, loss)` closes the position on `side` at the distances `profit`
   and `loss` from its average entry price.
+- `exit_trailing(id, side, activation, offset)` closes the position on `side` with a stop that
+  trails `offset` behind the best price once the price has moved `activation` in its favour from
+  the average entry price, and `exit_trailing(id, side, activation, offset, loss)` adds a fixed
+  stop at the distance `loss`; the stop the price reaches first closes the position. Both fill
+  and slip as stops, as `StrategyContext::exit_trailing` does. `activation` takes 0 or more,
+  `offset` and `loss` more than 0.
 - `cancel(id)` cancels the working order `id`.
 
-An option key outside a call's list, a value that is not a number, an int or a series, and a side
-other than `"long"` and `"short"` are runtime errors at the call. The backtester's rules apply to
-what is placed: an order with the id of a working order replaces it, and one with a missing or
-infinite price or quantity is ignored, so an entry at `#{ limit: sma(close, 20) }` waits out the
-average's first bars. Orders placed before the backtest's start time are ignored.
+An option key outside a call's list, a value that is not a number, an int or a series, a side
+other than `"long"` and `"short"`, and a distance of `exit_trailing` outside its bounds or
+infinite are runtime errors at the call. The backtester's rules apply to what is placed: an order
+with the id of a working order replaces it, and one with a missing or infinite price or quantity
+is ignored, so an entry at `#{ limit: sma(close, 20) }` waits out the average's first bars.
+Orders placed before the backtest's start time are ignored.
 
 `position()`, `equity()`, `price()` and `after_fill()` read the decision: the open position,
 positive long, negative short and 0 flat, the account's equity, the close of the bar decided on or
