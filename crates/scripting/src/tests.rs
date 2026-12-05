@@ -2061,9 +2061,15 @@ fn reference_names_compile_as_listed() {
             InputValue::Length(3),
             InputKind::Length(1, 9),
         );
+        let bell = StudyInput::new(
+            "bell\u{7}",
+            "Bell",
+            InputValue::Length(2),
+            InputKind::Length(1, 9),
+        );
         let none = |bars: &[Bar]| vec![IndicatorValue::None; bars.len()];
         let study = CustomIndicator::new(host, none)
-            .with_inputs(vec![input], move |bars, _, _, _| none(bars))
+            .with_inputs(vec![input, bell], move |bars, _, _, _| none(bars))
             .unwrap()
             .with_description("a *b* _c_ `d` \\ e\nf")
             .with_overlay(false)
@@ -2303,6 +2309,7 @@ fn reference_names_compile_as_listed() {
         text(field(&items[0], "signature")),
         "\"smoothing length\" = 3"
     );
+    assert_eq!(text(field(&items[1], "signature")), "\"bell\\u0007\" = 2");
     let output = items.last().unwrap();
     assert_eq!(
         (text(field(output, "kind")), text(field(output, "name"))),
@@ -2508,6 +2515,41 @@ fn completion_follows_the_cursor() {
     let found = reference.complete("fn slope(s, n) {} slo", end);
     assert_eq!(found[0].signature, "fn slope(s, n)");
     assert!(reference.complete("zz_d", end).is_empty());
+    // A host study whose name, input id and output title need escapes in a string: the text
+    // typed is read with its escapes, and each suggestion writes the rest of its name escaped.
+    let mut factory = IndicatorFactory::new();
+    for name in ["Host \"quoted\"", "Host plain"] {
+        factory.register(name, move || {
+            // `InputKind` here names the entry kind.
+            let kind = egui_charts::studies::InputKind::Length(1, 9);
+            let length =
+                |id: &str| StudyInput::new(id, "Length", InputValue::Length(3), kind.clone());
+            let inputs = vec![length("smoothing length"), length("say \"when\"")];
+            let none = |bars: &[Bar]| vec![IndicatorValue::None; bars.len()];
+            let study = CustomIndicator::new(name, none)
+                .with_inputs(inputs, move |bars, _, _, _| none(bars))
+                .unwrap()
+                .with_line_names(vec!["Line \"one\"".into()]);
+            Box::new(study)
+        });
+    }
+    let host = Reference::new(&factory);
+    for (text, expected) in [
+        ("study(\"Host \\\"qu", &["Host \\\"quoted\\\""][..]),
+        ("study(\"Host \\", &["Host \\\"quoted\\\""]),
+        ("study(\"\\x48ost \\\"", &["\\x48ost \\\"quoted\\\""]),
+        ("study(\"Host \\q", &[]),
+        ("study(\"Host \\\"quoted\\\"\", \"sa", &["say \\\"when\\\""]),
+        (
+            "study(\"Host \\\"quoted\\\"\", output = \"Li",
+            &["Line \\\"one\\\""],
+        ),
+        ("study(\"Host plain\", sm", &[]),
+    ] {
+        let found = host.complete(text, end);
+        let names: Vec<_> = found.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, expected, "{text:?}");
+    }
 }
 
 /// The classified pieces of a text are its keywords, declarations, built-in names, numbers,
