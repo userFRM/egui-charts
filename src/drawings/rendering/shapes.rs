@@ -487,11 +487,16 @@ impl Drawing {
         samples
     }
 
-    /// Centripetal Catmull-Rom interpolation of [`Self::brush_samples`], which hold no repeats
-    /// to give a span no length; reflected endpoints give the first and last spans finite
-    /// tangents.
+    /// The path a brush or highlighter stroke is drawn, filled and selected along: straight
+    /// segments between [`Self::brush_samples`] for a brush whose
+    /// [`brush_smooth`](Self::brush_smooth) is off, otherwise their centripetal Catmull-Rom
+    /// interpolation. The samples hold no repeats to give a span no length; reflected endpoints
+    /// give the first and last spans finite tangents.
     pub(super) fn brush_points(&self, clip: Rect, ppp: f32) -> Vec<Pos2> {
         let samples = self.brush_samples();
+        if self.tool_type == DrawingToolType::Brush && !self.brush_smooth {
+            return samples;
+        }
         let mut points = Vec::new();
         for i in 0..samples.len().saturating_sub(1) {
             let (a, b) = (samples[i], samples[i + 1]);
@@ -872,6 +877,89 @@ mod tests {
                     "{tool:?} {smoothing}: {point:?}"
                 );
             }
+        }
+    }
+
+    /// A brush with Smooth off paints its samples joined by straight segments, fills the polygon
+    /// they close and is selected along those segments and inside that fill; a smooth brush keeps
+    /// the curve for all three. The smooth stroke through (100, 100), (500, 100) and (500, 500)
+    /// leaves the first sample along (400, 0) and reaches the second along (200, 200), so its first
+    /// span has the cubic controls (233.333, 100) and (433.333, 33.333) and passes (325, 75)
+    /// halfway, 25 above the straight segment. On x = 325 the smooth fill runs from that curve
+    /// down to the closing chord at y = 325, and the straight one from y = 100.
+    #[test]
+    fn brush_paints_fills_and_selects_along_its_smooth_or_straight_path() {
+        use crate::drawings::services::{hit_test, hit_test_painted};
+        use crate::painting::point_to_segment_distance;
+        for (smooth, on_path, off_path, filled) in [
+            (true, (325.0, 75.0), (325.0, 100.0), true),
+            (false, (325.0, 100.0), (325.0, 75.0), false),
+        ] {
+            let mut drawing = Drawing::new(7, DrawingToolType::Brush);
+            // The repeated sample counts once.
+            drawing.points = [
+                (100.0, 100.0),
+                (500.0, 100.0),
+                (500.0, 100.0),
+                (500.0, 500.0),
+            ]
+            .map(Pos2::from)
+            .to_vec();
+            drawing.completed = true;
+            drawing.stroke_width = 2.0;
+            drawing.fill_color = Some([0, 0, 255, 128]);
+            // The stored colour, not its shade on the default dark theme.
+            drawing.theme_shade = false;
+            drawing.brush_smooth = smooth;
+            let stroke = egui::epaint::ColorMode::Solid(drawing.stroke().color);
+            let painted = super::super::tests::paint(&drawing);
+            let path = painted
+                .iter()
+                .find_map(|shape| match shape {
+                    Shape::Path(path) if !path.closed && path.stroke.color == stroke => Some(path),
+                    _ => None,
+                })
+                .unwrap();
+            let distance = |point: (f32, f32)| {
+                path.points
+                    .windows(2)
+                    .map(|w| point_to_segment_distance(point.into(), w[0], w[1]))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            if smooth {
+                assert!(distance(on_path) <= 0.25, "{}", distance(on_path));
+            } else {
+                assert_eq!(
+                    path.points,
+                    [(100.0, 100.0), (500.0, 100.0), (500.0, 500.0)].map(Pos2::from)
+                );
+            }
+            assert!(
+                distance(off_path) > 20.0,
+                "{smooth}: {}",
+                distance(off_path)
+            );
+            let fill: Vec<_> = painted
+                .into_iter()
+                .filter(|shape| matches!(shape, Shape::Mesh(_)))
+                .map(|shape| egui::epaint::ClippedShape::new(Rect::EVERYTHING, shape))
+                .collect();
+            let probe = Pos2::new(325.0, 88.0);
+            assert_eq!(hit_test_painted(probe, &fill), filled, "{smooth}: fill");
+            assert_eq!(
+                hit_test(probe, std::slice::from_ref(&drawing), "1m"),
+                filled.then_some(7),
+                "{smooth}: inside the fill"
+            );
+            // Without a fill only the stroke selects the brush.
+            drawing.fill_color = None;
+            let drawings = std::slice::from_ref(&drawing);
+            assert_eq!(
+                hit_test(on_path.into(), drawings, "1m"),
+                Some(7),
+                "{smooth}"
+            );
+            assert_eq!(hit_test(off_path.into(), drawings, "1m"), None, "{smooth}");
         }
     }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{ChartType, Direction, OrderSide, SignalShape},
-    strategies::{Commission, OrderSize, StrategyContext},
+    strategies::{Commission, OrderSize, Slippage, StrategyContext},
 };
 use egui::{Role, Vec2};
 use egui_kittest::{
@@ -820,14 +820,30 @@ fn tick_slippage_follows_the_price_increment_until_a_size_is_typed() {
         if order == "increment first" {
             increment(&mut h);
         }
-        h.get_by_role_and_label(Role::ComboBox, "Slippage model")
-            .click();
-        h.run();
-        h.get_by_label("Ticks").click();
-        h.run();
+        // New settings open on the Ticks model at zero ticks.
+        assert_eq!(
+            h.get_by_role_and_label(Role::ComboBox, "Slippage model")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("Ticks"),
+            "{order}"
+        );
+        assert_eq!(
+            h.get_by_role_and_label(Role::SpinButton, "Slippage ticks")
+                .accesskit_node()
+                .numeric_value(),
+            Some(0.0),
+            "{order}"
+        );
         h.get_by_role_and_label(Role::SpinButton, "Slippage ticks")
             .set_value_accesskit(2.0);
         h.run();
+        assert_eq!(
+            h.state().settings().slippage,
+            Slippage::Increments(2),
+            "{order}"
+        );
         if order == "typed size" {
             h.get_by_role_and_label(Role::SpinButton, "Tick size")
                 .set_value_accesskit(0.5);
@@ -1043,6 +1059,105 @@ fn equity_order_sizes_are_shown_and_typed_in_percent() {
             h.get_by_label("Cash").click();
             h.run();
             assert_eq!(h.state().settings().order_size, OrderSize::Cash(10.0));
+        }
+    }
+}
+
+#[test]
+fn fraction_commissions_are_shown_and_typed_in_percent() {
+    for dark in [false, true] {
+        let tester = StrategyTester {
+            tab: Tab::Properties,
+            ..StrategyTester::default()
+        };
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .with_context_setup(move |ctx| {
+                ctx.set_visuals(if dark {
+                    egui::Visuals::dark()
+                } else {
+                    egui::Visuals::light()
+                });
+            })
+            .build_ui_state(
+                |ui, tester: &mut StrategyTester| {
+                    tester.show(ui, "TEST", Timeframe::Min1, &bars());
+                },
+                tester,
+            );
+        h.state_mut()
+            .select_strategy("Consecutive Up/Down")
+            .unwrap();
+        h.run();
+        let model = |h: &Harness<'_, StrategyTester>, label: &str| {
+            h.get_by_role_and_label(Role::ComboBox, label)
+                .accesskit_node()
+                .value()
+        };
+        assert_eq!(
+            model(&h, "Commission model").as_deref(),
+            Some("Percent of value")
+        );
+        h.get_by_role_and_label(Role::SpinButton, "Commission")
+            .set_value_accesskit(0.1);
+        h.run();
+        assert_eq!(h.state().settings().commission, Commission::Fraction(0.001));
+        assert_eq!(
+            h.get_by_role_and_label(Role::SpinButton, "Commission")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("0.10")
+        );
+        h.get_by_role_and_label(Role::Button, "Run").click();
+        h.run();
+        // Buy 1 at 100 pays 0.1; the reversal at 101 fills 2 for 0.202, half for this trade.
+        let fees = h.state().report().unwrap().trades[0].fees;
+        assert!((fees - 0.201).abs() < 1e-12, "{fees}");
+        h.get_by_role_and_label(Role::Tab, "Backtest settings")
+            .click();
+        h.run();
+        for (literal, commission_shown, slippage_shown) in [
+            (
+                r#"{"commission":{"Fraction":0.0005},"slippage":{"Fraction":0.001}}"#,
+                Some("0.05"),
+                Some(0.001),
+            ),
+            (r#"{"commission":{"Fraction":0.0007}}"#, Some("0.07"), None),
+            (r#"{"commission":{"Fraction":1e307}}"#, None, None),
+        ] {
+            let saved: BacktestSettings = serde_json::from_str(literal).unwrap();
+            h.state_mut().set_settings(saved.clone()).unwrap();
+            let undo_steps = h.state().undo_settings.len();
+            h.run();
+            h.run();
+            assert_eq!(h.state().settings(), &saved, "saved {literal}, dark={dark}");
+            assert_eq!(h.state().undo_settings.len(), undo_steps, "{literal}");
+            assert_eq!(
+                model(&h, "Commission model").as_deref(),
+                Some("Percent of value")
+            );
+            if let Some(shown) = commission_shown {
+                assert_eq!(
+                    h.get_by_role_and_label(Role::SpinButton, "Commission")
+                        .accesskit_node()
+                        .value()
+                        .as_deref(),
+                    Some(shown)
+                );
+            }
+            if let Some(shown) = slippage_shown {
+                assert_eq!(
+                    model(&h, "Slippage model").as_deref(),
+                    Some("Price fraction")
+                );
+                assert_eq!(
+                    h.get_by_role_and_label(Role::SpinButton, "Slippage fraction")
+                        .accesskit_node()
+                        .numeric_value(),
+                    Some(shown)
+                );
+            }
         }
     }
 }

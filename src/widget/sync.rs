@@ -25,6 +25,22 @@ impl VisibleTimeRange {
     }
 }
 
+/// Where [`Chart::set_visible_time_range_with`] ends a range, and the space it leaves after it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub enum VisibleRangeMargin {
+    /// The range's own `to` at the rightmost plot pixel, as [`Chart::set_visible_time_range`]
+    /// shows it.
+    #[default]
+    Exact,
+    /// The newest bar, followed by the right margin of the chart's time scale options, in bars
+    /// or pixels, as [`Chart::scroll_to_real_time`] leaves it.
+    Configured,
+    /// The newest bar, followed by this share of the plot width, from `0.0` up to but excluding
+    /// `1.0`: `0.2` leaves the right fifth of the plot empty.
+    PlotShare(f32),
+}
+
 /// The bar at the left edge when the interval changed, kept by
 /// [`TimeScaleOptions::keep_left_edge_on_interval_change`](crate::config::TimeScaleOptions::keep_left_edge_on_interval_change).
 /// Its open is the pending scroll time.
@@ -283,12 +299,60 @@ impl Chart {
     /// bar in view, so a view that would start after the last bar's open moves left to show
     /// that bar, or the newest bars across the plot when the range is longer than the plot at
     /// the minimum spacing. Unlike [`Self::apply_synced_time_range`], which fits a range from
-    /// another chart, it has no 50-pixel cap.
+    /// another chart, it has no 50-pixel cap. [`Self::set_visible_time_range_with`] can end the
+    /// range at the newest bar with a right margin after it.
     pub fn set_visible_time_range(&mut self, range: VisibleTimeRange) -> bool {
-        let fitted = self.fit_time_range(range, f64::INFINITY);
+        self.set_visible_time_range_with(range, VisibleRangeMargin::Exact)
+    }
+
+    /// Shows `range` as [`Self::set_visible_time_range`] does, or, with a `margin` other than
+    /// [`VisibleRangeMargin::Exact`], from `range.from` to the newest bar followed by `margin`.
+    ///
+    /// With a margin `range.to` is not read: the range ends at the end of the newest bar's slot,
+    /// `from` stays at the leftmost plot pixel and the bars share the plot width less the
+    /// margin. A `from` inside the newest bar shows that whole bar. Before the first frame the
+    /// range is fitted again once the plot has its size, ending at the newest bar then.
+    ///
+    /// The spacing limits of the time scale options still apply, keeping the newest bar and the
+    /// margin at the right edge, and a fixed right edge leaves no margin. With a margin it
+    /// returns `false` without changing the view for empty data, a `from` after the newest
+    /// bar's period, or a [`VisibleRangeMargin::PlotShare`] that is NaN or outside `0.0..1.0`.
+    ///
+    /// ```
+    /// use egui_charts::model::{Bar, BarData};
+    /// use egui_charts::widget::{Chart, SeriesId, VisibleRangeMargin, VisibleTimeRange};
+    ///
+    /// let bars = (0..10)
+    ///     .map(|i| {
+    ///         let time = chrono::DateTime::from_timestamp(1_700_000_000 + i * 60, 0).unwrap();
+    ///         Bar::new(time, 10.0, 11.0, 9.0, 10.5, 100.0)
+    ///     })
+    ///     .collect();
+    /// let mut chart = Chart::new(BarData::from_bars(bars));
+    /// let newest = chart.bars(SeriesId::MAIN)[9].time;
+    /// // The last five minutes, with a fifth of the plot empty after the newest bar.
+    /// let range = VisibleTimeRange::new(newest - chrono::Duration::minutes(5), newest);
+    /// assert!(chart.set_visible_time_range_with(range, VisibleRangeMargin::PlotShare(0.2)));
+    /// ```
+    pub fn set_visible_time_range_with(
+        &mut self,
+        range: VisibleTimeRange,
+        margin: VisibleRangeMargin,
+    ) -> bool {
+        use super::time_scale::PendingRange;
+        let (fitted, pending) = match margin {
+            VisibleRangeMargin::Exact => (
+                self.fit_time_range(range, f64::INFINITY),
+                PendingRange::Time(range),
+            ),
+            _ => (
+                self.fit_newest_range(range.from, margin),
+                PendingRange::Newest(range.from, margin),
+            ),
+        };
         if fitted {
             self.cancel_view_motion();
-            self.defer_visible_range(super::time_scale::PendingRange::Time(range));
+            self.defer_visible_range(pending);
         }
         fitted
     }
@@ -355,6 +419,53 @@ impl Chart {
             return false;
         }
         scale.fit_logical_range(from, to, default_max);
+        self.history.clear_view_restore();
+        self.tracking_mode_active = false;
+        self.kinetic_scroll = super::state::KineticScrollState::new();
+        true
+    }
+
+    /// Fits from `from` to the end of the newest bar's slot, followed by `margin`, or returns
+    /// `false` without changing the view for empty data, a plot without width, a `from` at or
+    /// after the end of the newest bar's period or a share of the plot outside `0.0..1.0`.
+    pub(super) fn fit_newest_range(
+        &mut self,
+        from: DateTime<Utc>,
+        margin: VisibleRangeMargin,
+    ) -> bool {
+        let options = &self.chart_options.time_scale;
+        let width = f64::from(self.state.time_scale().width()) - 1.0;
+        let (bars, pixels) = match margin {
+            VisibleRangeMargin::PlotShare(share) if !(0.0..1.0).contains(&share) => return false,
+            VisibleRangeMargin::Configured if !options.fix_right_edge => options
+                .right_offset_pixels
+                .map_or((f64::from(options.right_offset), 0.0), |pixels| {
+                    (0.0, f64::from(pixels))
+                }),
+            VisibleRangeMargin::PlotShare(share) if !options.fix_right_edge => {
+                (0.0, f64::from(share) * width)
+            }
+            _ => (0.0, 0.0),
+        };
+        let Some(from) = self.time_to_index(from) else {
+            return false;
+        };
+        let scale = self.state.time_scale_mut();
+        let last = scale.base_idx() as f64;
+        // The newest bar's period runs to the next slot at `last + 1`.
+        if width <= 0.0 || from >= last + 1.0 {
+            return false;
+        }
+        let left = scale.position(from).min(last - 0.5);
+        let right = last + 0.5;
+        // The bars share the width less a pixel margin; one as wide as the plot leaves them 1 px.
+        let spacing = (width - pixels).max(1.0) / (right - left + bars).max(1.0);
+        scale.set_bar_spacing(spacing as f32);
+        // A clamped spacing keeps the newest bar and the margin at the right edge.
+        match margin {
+            VisibleRangeMargin::Configured => scale.scroll_to_realtime(),
+            _ => scale.set_right_offset(pixels / f64::from(scale.bar_spacing())),
+        }
         self.history.clear_view_restore();
         self.tracking_mode_active = false;
         self.kinetic_scroll = super::state::KineticScrollState::new();
@@ -794,5 +905,148 @@ mod tests {
         assert!(chart.set_visible_time_range(zoomed));
         assert_view(&chart, zoomed, f64::from(spacing));
         assert!((chart.get_time_scale_state().1 - offset).abs() < 1e-4);
+    }
+
+    /// With a margin, a range of 100 daily bars ends at the end of the newest bar's slot,
+    /// whatever its `to`, and the margin follows it. Day 79.5 is the left side of bar 80, so the
+    /// 20 slots to the end of bar 99 and a margin of 5 bars, or of 160 of the plot's 800 pixels,
+    /// give 800 / 25 = 32 pixels per bar and a right offset of 5 bars. The exact range from day
+    /// 79.5 to the open of bar 99 spans 19.5 slots; a spacing clamped at a maximum of 20 keeps
+    /// the newest bar and the margin at the right edge; a fixed right edge leaves no margin; and
+    /// a start inside the newest bar shows that whole bar: 800 / 6 pixels.
+    #[test]
+    fn margined_ranges_end_at_the_newest_bar() {
+        use super::VisibleRangeMargin::{Configured, Exact, PlotShare};
+        use crate::config::TimeScaleOptions;
+        type Options = fn(&mut TimeScaleOptions);
+        type Row = (Options, [f64; 2], VisibleRangeMargin, Option<(f64, f64)>);
+        let day = |day: f64| time((day * 86_400.0) as i64);
+        let times: Vec<_> = (0..100).map(|i| i * 86_400).collect();
+        let none: Options = |_| {};
+        let bars: Options = |options| options.right_offset = 5.0;
+        let pixels: Options = |options| options.right_offset_pixels = Some(160.0);
+        let wide_pixels: Options = |options| {
+            options.min_bar_spacing = 0.01;
+            options.right_offset_pixels = Some(1000.0);
+        };
+        let capped: Options = |options| {
+            options.right_offset = 5.0;
+            options.max_bar_spacing = 20.0;
+        };
+        let fixed: Options = |options| {
+            options.right_offset = 5.0;
+            options.fix_right_edge = true;
+        };
+        let rows: [Row; 15] = [
+            // A margin of 5 bars, of 160 pixels or of a fifth of the plot, and none.
+            (bars, [79.5, 99.0], Configured, Some((32.0, 5.0))),
+            (pixels, [79.5, 99.0], Configured, Some((32.0, 5.0))),
+            // A pixel margin wider than the plot leaves 1 px for the bars before spacing bounds.
+            (
+                wide_pixels,
+                [79.5, 99.0],
+                Configured,
+                Some((0.05, 20_000.0)),
+            ),
+            (none, [79.5, 99.0], PlotShare(0.2), Some((32.0, 5.0))),
+            (none, [79.5, 99.0], PlotShare(0.0), Some((40.0, 0.0))),
+            // `to` is not read, after the newest bar or before `from`.
+            (bars, [79.5, 105.0], Configured, Some((32.0, 5.0))),
+            (bars, [79.5, 50.0], Configured, Some((32.0, 5.0))),
+            (bars, [79.5, 99.0], Exact, Some((800.0 / 19.5, -0.5))),
+            (capped, [79.5, 99.0], Configured, Some((20.0, 5.0))),
+            (fixed, [79.5, 99.0], Configured, Some((40.0, 0.0))),
+            (bars, [99.5, 105.0], Configured, Some((800.0 / 6.0, 5.0))),
+            // A `from` after the newest bar's period, and shares outside `0.0..1.0`.
+            (bars, [100.0, 105.0], Configured, None),
+            (none, [79.5, 99.0], PlotShare(1.0), None),
+            (none, [79.5, 99.0], PlotShare(f32::NAN), None),
+            (none, [79.5, 99.0], PlotShare(-0.1), None),
+        ];
+        for (row, (set_options, [from, to], margin, expected)) in rows.into_iter().enumerate() {
+            let mut chart = chart(&times, 801.0);
+            let mut options = chart.chart_options().clone();
+            set_options(&mut options.time_scale);
+            chart.set_chart_options(options);
+            let before = chart.get_time_scale_state();
+            let range = VisibleTimeRange::new(day(from), day(to));
+            let fitted = chart.set_visible_time_range_with(range, margin);
+            assert_eq!(fitted, expected.is_some(), "row {row}");
+            let (spacing, offset) = chart.get_time_scale_state();
+            let Some((expected_spacing, expected_offset)) = expected else {
+                assert_eq!((spacing, offset), before, "row {row}");
+                continue;
+            };
+            assert!(
+                (f64::from(spacing) - expected_spacing).abs() < 1e-3,
+                "row {row}: {spacing}"
+            );
+            assert!(
+                (f64::from(offset) - expected_offset).abs() < 1e-3,
+                "row {row}: {offset}"
+            );
+        }
+    }
+
+    /// Numeric horizontal scales measure both the fitted span and the right margin in spacing
+    /// units, so `from` lands on the leftmost plot pixel and the requested bar or pixel margin
+    /// follows the newest key's slot even when edge steps differ from the unit gap.
+    #[test]
+    fn margined_ranges_fit_numeric_horizontal_scales() {
+        use super::VisibleRangeMargin::{Configured, PlotShare};
+        use crate::config::TimeScaleOptions;
+        use crate::scales::{PriceHorizontalScale, key_time, time_key};
+        use std::sync::Arc;
+        type Options = fn(&mut TimeScaleOptions);
+        enum MarginCheck {
+            Bars(f64),
+            Pixels(f64),
+        }
+        let keys = [100.0, 110.0, 140.0];
+        let none: Options = |_| {};
+        let bars: Options = |options| options.right_offset = 5.0;
+        let pixels: Options = |options| options.right_offset_pixels = Some(160.0);
+        let rows: [(Options, VisibleRangeMargin, MarginCheck); 4] = [
+            (bars, Configured, MarginCheck::Bars(5.0)),
+            (pixels, Configured, MarginCheck::Pixels(160.0)),
+            (none, PlotShare(0.2), MarginCheck::Pixels(160.0)),
+            (none, PlotShare(0.0), MarginCheck::Bars(0.0)),
+        ];
+        for (row, (set_options, margin, expected_margin)) in rows.into_iter().enumerate() {
+            let bars = keys
+                .iter()
+                .map(|&key| Bar::from_value(key_time(key).unwrap(), 10.0))
+                .collect();
+            let mut chart = Chart::new(BarData::from_bars(bars));
+            chart.set_horizontal_scale(Some(Arc::new(PriceHorizontalScale::new(1))));
+            chart.state.time_scale_mut().set_width(801.0);
+            let mut options = chart.chart_options().clone();
+            set_options(&mut options.time_scale);
+            chart.set_chart_options(options);
+            let range = VisibleTimeRange::new(key_time(100.0).unwrap(), key_time(140.0).unwrap());
+            assert!(
+                chart.set_visible_time_range_with(range, margin),
+                "row {row}"
+            );
+            let from = time_key(chart.visible_time_range().unwrap().from);
+            assert!(
+                (from - 100.0).abs() < 1e-2,
+                "row {row}: expected from 100.0, got {from}"
+            );
+            let (spacing, offset) = chart.get_time_scale_state();
+            match expected_margin {
+                MarginCheck::Bars(expected) => assert!(
+                    (f64::from(offset) - expected).abs() < 1e-3,
+                    "row {row}: expected offset {expected} bars, got {offset}"
+                ),
+                MarginCheck::Pixels(expected) => {
+                    let actual = f64::from(offset) * f64::from(spacing);
+                    assert!(
+                        (actual - expected).abs() < 1e-2,
+                        "row {row}: expected margin {expected} px, got {actual}"
+                    );
+                }
+            }
+        }
     }
 }
