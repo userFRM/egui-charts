@@ -359,12 +359,6 @@ impl SettingsDialog {
                     let mut background =
                         self.settings.session_background.clone().unwrap_or_default();
                     let before = background.clone();
-                    styled_checkbox(
-                        ui,
-                        &mut background.show_extended_hours,
-                        "Highlight extended sessions",
-                        theme.ui.text,
-                    );
                     let fallback = |color, opacity| {
                         if color == Color32::PLACEHOLDER {
                             theme.ui.accent.linear_multiply(opacity)
@@ -372,29 +366,15 @@ impl SettingsDialog {
                             color
                         }
                     };
-                    let shared = background.extended_hours_color;
                     let label_width = Self::label_width(ui, theme);
-                    ui.add_enabled_ui(background.show_extended_hours, |ui| {
-                        for (index, label, mut color, shown) in [
-                            (
-                                0,
-                                "Pre-market",
-                                background.premarket_color.unwrap_or(shared),
-                                &mut background.shade_premarket,
-                            ),
-                            (
-                                1,
-                                "Post-market",
-                                background.postmarket_color.unwrap_or(shared),
-                                &mut background.shade_postmarket,
-                            ),
-                            (
-                                2,
-                                "Overnight",
-                                background.overnight_hours_color,
-                                &mut background.shade_overnight,
-                            ),
-                        ] {
+                    let pickers = &mut self.color_picker_states.session_background;
+                    let mut draw_row =
+                        |ui: &mut Ui,
+                         index: usize,
+                         label: &str,
+                         shown: &mut bool,
+                         color: &mut Color32| {
+                            let mut picked = false;
                             ui.horizontal(|ui| {
                                 let label = ui
                                     .allocate_ui_with_layout(
@@ -416,32 +396,79 @@ impl SettingsDialog {
                                         DESIGN_TOKENS.sizing.settings_dialog.button_height;
                                     ui.add_enabled_ui(*shown, |ui| {
                                         ui.label_inputs_by(label.id, |ui| {
-                                            let picker = &mut self
-                                                .color_picker_states
-                                                .session_background[index];
+                                            let picker = &mut pickers[index];
                                             picker.sel_color = fallback(
-                                                color,
+                                                *color,
                                                 if index == 2 { 0.16 } else { 0.08 },
                                             );
-                                            if pick_color(
+                                            picked = pick_color(
                                                 ui,
                                                 picker,
                                                 &format!("session_background_{index}"),
-                                                &mut color,
-                                            ) {
-                                                match index {
-                                                    0 => background.premarket_color = Some(color),
-                                                    1 => background.postmarket_color = Some(color),
-                                                    _ => background.overnight_hours_color = color,
-                                                }
-                                            }
+                                                color,
+                                            );
                                         });
                                     });
                                 });
                             });
                             ui.add_space(ui.active_theme().spacing.sm);
+                            picked
+                        };
+                    if self.futures_hours {
+                        let mut shown =
+                            background.show_extended_hours && background.shade_electronic_hours;
+                        let was = shown;
+                        let mut color = background.electronic_hours_color;
+                        if draw_row(ui, 3, "Electronic trading hours", &mut shown, &mut color) {
+                            background.electronic_hours_color = color;
                         }
-                    });
+                        if shown != was {
+                            if shown {
+                                background.show_extended_hours = true;
+                                background.shade_electronic_hours = true;
+                            } else {
+                                background.shade_electronic_hours = false;
+                            }
+                        }
+                    } else {
+                        styled_checkbox(
+                            ui,
+                            &mut background.show_extended_hours,
+                            "Highlight extended sessions",
+                            theme.ui.text,
+                        );
+                        let shared = background.extended_hours_color;
+                        ui.add_enabled_ui(background.show_extended_hours, |ui| {
+                            for (index, label, mut color, shown) in [
+                                (
+                                    0,
+                                    "Pre-market",
+                                    background.premarket_color.unwrap_or(shared),
+                                    &mut background.shade_premarket,
+                                ),
+                                (
+                                    1,
+                                    "Post-market",
+                                    background.postmarket_color.unwrap_or(shared),
+                                    &mut background.shade_postmarket,
+                                ),
+                                (
+                                    2,
+                                    "Overnight",
+                                    background.overnight_hours_color,
+                                    &mut background.shade_overnight,
+                                ),
+                            ] {
+                                if draw_row(ui, index, label, shown, &mut color) {
+                                    match index {
+                                        0 => background.premarket_color = Some(color),
+                                        1 => background.postmarket_color = Some(color),
+                                        _ => background.overnight_hours_color = color,
+                                    }
+                                }
+                            }
+                        });
+                    }
                     if background != before {
                         self.settings.session_background = Some(background);
                     }

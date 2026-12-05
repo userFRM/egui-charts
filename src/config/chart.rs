@@ -82,9 +82,16 @@ fn session_break_width() -> f32 {
     1.0
 }
 
-/// Older saved configurations shade the pre-market, the post-market and overnight windows.
+/// Older saved configurations shade the pre-market, the post-market, overnight windows and a
+/// futures instrument's electronic hours.
 fn shaded() -> bool {
     true
+}
+
+/// New charts shade a futures instrument's electronic trading hours in #2196F3 at 8% opacity,
+/// round(0.08 * 255) = 20; configurations saved without the field take it too.
+fn electronic_hours_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(33, 150, 243, 20)
 }
 
 /// Older saved configurations show the study rows' backdrop.
@@ -605,7 +612,8 @@ pub struct ChartConfig {
     pub session_break_width: f32,
     /// Session configuration (market hours)
     pub session_config: Option<SessionConfig>,
-    /// Shade bars identified as extended or overnight hours by the session metadata.
+    /// Shade bars identified as extended or overnight hours by the session metadata, in the
+    /// futures electronic-hours fill for futures instruments.
     pub show_extended_hours: bool,
     /// Fill of the pre-market and the post-market where they set no colour of their own.
     /// `PLACEHOLDER` uses the active theme accent at low opacity.
@@ -651,6 +659,21 @@ pub struct ChartConfig {
     /// Default: true
     #[serde(default = "shaded")]
     pub shade_overnight: bool,
+    /// Fill of a futures instrument's electronic trading hours: its extended and overnight
+    /// windows, before and after regular hours alike. Applies in place of the pre-market,
+    /// post-market and overnight fills to instruments whose
+    /// [`symbol_type`](crate::model::Instrument::symbol_type) is
+    /// [`SymbolType::Futures`](crate::model::SymbolType::Futures). `PLACEHOLDER` uses the active
+    /// theme accent at 8% opacity. Configurations saved without this field use the default.
+    /// Default: #2196F3 at 8% opacity
+    #[serde(default = "electronic_hours_color")]
+    pub electronic_hours_color: Color32,
+    /// Shade a futures instrument's electronic trading hours while
+    /// [`show_extended_hours`](Self::show_extended_hours) is on. Configurations saved without this
+    /// field shade them.
+    /// Default: true
+    #[serde(default = "shaded")]
+    pub shade_electronic_hours: bool,
     /// Whether to show the symbol watermark.
     pub show_watermark: bool,
     /// Text of the symbol watermark; `\n` starts another line. `None` shows the symbol and the
@@ -829,6 +852,8 @@ impl Default for ChartConfig {
             // #D500F9 at 8% opacity: round(0.08 * 255) = 20.
             overnight_hours_color: Color32::from_rgba_unmultiplied(213, 0, 249, 20),
             shade_overnight: true,
+            electronic_hours_color: electronic_hours_color(),
+            shade_electronic_hours: true,
             // Watermark disabled by default
             show_watermark: false,
             watermark_text: None,
@@ -982,8 +1007,19 @@ mod tests {
                 restored.show_bid_ask_lines,
                 restored.session_break_width,
                 restored.shade_premarket && restored.shade_postmarket && restored.shade_overnight,
+                restored.shade_electronic_hours,
+                restored.electronic_hours_color,
             ),
-            (None, 1.0, LineStyle::Dotted, None, 1.0, true)
+            (
+                None,
+                1.0,
+                LineStyle::Dotted,
+                None,
+                1.0,
+                true,
+                true,
+                Color32::from_rgba_unmultiplied(33, 150, 243, 20),
+            )
         );
     }
 

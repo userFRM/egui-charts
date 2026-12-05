@@ -1422,6 +1422,7 @@ mod tests {
     fn configured_sessions_reach_breaks_and_extended_shading() {
         use crate::model::{Bar, BarData, Timeframe};
         const PREMARKET: egui::Color32 = egui::Color32::from_rgba_premultiplied(40, 170, 90, 30);
+        const ELECTRONIC: egui::Color32 = egui::Color32::from_rgba_premultiplied(20, 120, 200, 30);
         let times = [
             "2024-03-08T23:00:00Z",
             "2024-03-11T07:59:00Z",
@@ -1432,19 +1433,94 @@ mod tests {
             "2024-03-11T23:59:00Z",
             "2024-03-12T00:00:00Z",
         ];
-        // `night` is the overnight switch of an instrument with overnight windows.
-        for (shade, custom, metadata, night, pre, post, defaults, expected) in [
-            (true, false, false, None, true, true, false, vec![2]),
-            (false, false, false, None, true, true, false, vec![2]),
-            (true, true, false, None, true, true, false, vec![1, 6]),
-            (true, false, true, None, true, true, false, vec![3]),
-            (true, false, true, Some(true), true, true, false, vec![1, 7]),
-            (true, false, true, None, false, true, false, vec![3]),
-            (true, false, true, None, true, false, false, vec![3]),
-            (true, false, true, None, true, true, true, vec![3]),
-            (false, false, true, None, true, true, true, vec![3]),
-            (true, false, true, Some(true), true, true, true, vec![1, 7]),
-            (true, false, true, Some(false), true, true, true, vec![1, 7]),
+        // `night` is the overnight switch of an instrument with overnight windows; `electronic`
+        // marks a futures instrument and its electronic-hours switch.
+        for (shade, custom, metadata, night, pre, post, defaults, expected, electronic) in [
+            (true, false, false, None, true, true, false, vec![2], None),
+            (false, false, false, None, true, true, false, vec![2], None),
+            (true, true, false, None, true, true, false, vec![1, 6], None),
+            (true, false, true, None, true, true, false, vec![3], None),
+            (
+                true,
+                false,
+                true,
+                Some(true),
+                true,
+                true,
+                false,
+                vec![1, 7],
+                None,
+            ),
+            (true, false, true, None, false, true, false, vec![3], None),
+            (true, false, true, None, true, false, false, vec![3], None),
+            (true, false, true, None, true, true, true, vec![3], None),
+            (false, false, true, None, true, true, true, vec![3], None),
+            (
+                true,
+                false,
+                true,
+                Some(true),
+                true,
+                true,
+                true,
+                vec![1, 7],
+                None,
+            ),
+            (
+                true,
+                false,
+                true,
+                Some(false),
+                true,
+                true,
+                true,
+                vec![1, 7],
+                None,
+            ),
+            (
+                true,
+                false,
+                true,
+                None,
+                false,
+                false,
+                false,
+                vec![3],
+                Some(true),
+            ),
+            (
+                true,
+                false,
+                true,
+                Some(false),
+                true,
+                true,
+                true,
+                vec![1, 7],
+                Some(true),
+            ),
+            (
+                true,
+                false,
+                true,
+                None,
+                true,
+                true,
+                false,
+                vec![3],
+                Some(false),
+            ),
+            (
+                false,
+                false,
+                true,
+                None,
+                true,
+                true,
+                false,
+                vec![3],
+                Some(true),
+            ),
         ] {
             let overnight = night.is_some();
             let ctx = egui::Context::default();
@@ -1455,20 +1531,15 @@ mod tests {
             let mut chart = crate::widget::Chart::new(BarData::from_bars(bars));
             chart.set_timeframe(Timeframe::Hour1);
             if metadata {
-                use crate::model::{Instrument, Session, SessionWindow, TimezoneId};
+                use crate::model::{Instrument, Session, SessionWindow, SymbolType, TimezoneId};
                 use chrono::{NaiveTime, Weekday::*};
                 let weekdays = [Mon, Tue, Wed, Thu, Fri];
                 let clock = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
                 // The instrument opens pre-market at 05:00, independent of the display zone.
-                chart.set_instrument(Some(
-                    Instrument::new("SESSION")
-                        .with_time_zone(TimezoneId::named("America/New_York").unwrap())
-                        .with_session(
-                            Session::new([SessionWindow::new(
-                                weekdays,
-                                clock(9, 30),
-                                clock(16, 0),
-                            )])
+                let mut instrument = Instrument::new("SESSION")
+                    .with_time_zone(TimezoneId::named("America/New_York").unwrap())
+                    .with_session(
+                        Session::new([SessionWindow::new(weekdays, clock(9, 30), clock(16, 0))])
                             .with_extended_windows([
                                 SessionWindow::new(weekdays, clock(5, 0), clock(9, 30)),
                                 SessionWindow::new(weekdays, clock(16, 0), clock(20, 0)),
@@ -1478,8 +1549,11 @@ mod tests {
                             } else {
                                 vec![]
                             }),
-                        ),
-                ));
+                    );
+                if electronic.is_some() {
+                    instrument = instrument.with_symbol_type(SymbolType::Futures);
+                }
+                chart.set_instrument(Some(instrument));
                 chart.chart_options.time_scale.timezone =
                     crate::scales::TimezoneMode::Timezone("Europe/Zurich".parse().unwrap());
             } else {
@@ -1499,6 +1573,7 @@ mod tests {
                     egui::Color32::from_rgba_unmultiplied(170, 90, 40, 30);
                 chart.config.premarket_color = Some(PREMARKET);
                 chart.config.postmarket_color = None;
+                chart.config.electronic_hours_color = ELECTRONIC;
             }
             let mut settings = crate::widget::settings::ChartSettingsState::from_chart(&chart);
             settings
@@ -1510,6 +1585,9 @@ mod tests {
             chart.config.shade_premarket = pre;
             chart.config.shade_postmarket = post;
             chart.config.shade_overnight = night != Some(false);
+            if let Some(electronic) = electronic {
+                chart.config.shade_electronic_hours = electronic;
+            }
             if custom {
                 chart.set_session_provider(Some(std::sync::Arc::new(
                     crate::model::DailySessionProvider::new(21, 0),
@@ -1544,7 +1622,7 @@ mod tests {
                     } else {
                         PREMARKET
                     },
-                    if shade && pre {
+                    if electronic.is_none() && shade && pre {
                         vec![(if metadata { 3 } else { 2 }, 4)]
                     } else {
                         vec![]
@@ -1556,7 +1634,7 @@ mod tests {
                     } else {
                         chart.config.extended_hours_color
                     },
-                    if shade && post {
+                    if electronic.is_none() && shade && post {
                         vec![(0, 1), (5, 7)]
                     } else {
                         vec![]
@@ -1583,7 +1661,10 @@ mod tests {
                         .intersect(map.rect)
                     })
                     .collect();
-                assert_eq!(fills, expected, "{color:?} pre={pre} post={post}");
+                assert_eq!(
+                    fills, expected,
+                    "{color:?} pre={pre} post={post} electronic={electronic:?}"
+                );
             }
             // The default is #D500F9 at round(255 * 0.08) = 20 alpha, premultiplied.
             let overnight_color = if defaults {
@@ -1598,7 +1679,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let expected: Vec<_> = if shade && night == Some(true) {
+            let expected: Vec<_> = if shade && night == Some(true) && electronic.is_none() {
                 [(1, 3), (7, 8)]
                     .into_iter()
                     .map(|(first, end)| {
@@ -1616,6 +1697,44 @@ mod tests {
                 vec![]
             };
             assert_eq!(overnight_fills, expected);
+            let electronic_color = if defaults {
+                egui::Color32::from_rgba_unmultiplied(33, 150, 243, 20)
+            } else {
+                ELECTRONIC
+            };
+            let electronic_fills: Vec<_> = painted
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::Rect(rect) if rect.fill == electronic_color => Some(rect.rect),
+                    _ => None,
+                })
+                .collect();
+            let expected_electronic: Vec<_> = match electronic {
+                Some(true) if shade => {
+                    if night.is_some() {
+                        vec![(0, 4), (5, 8)]
+                    } else {
+                        vec![(0, 1), (3, 4), (5, 7)]
+                    }
+                }
+                _ => vec![],
+            }
+            .into_iter()
+            .map(|(first, end)| {
+                Rect::from_min_max(
+                    Pos2::new(map.idx_to_x(first) - map.bar_spacing / 2.0, map.rect.top()),
+                    Pos2::new(
+                        map.idx_to_x(end - 1) + map.bar_spacing / 2.0,
+                        map.rect.bottom(),
+                    ),
+                )
+                .intersect(map.rect)
+            })
+            .collect();
+            assert_eq!(
+                electronic_fills, expected_electronic,
+                "shade={shade} night={night:?} defaults={defaults} electronic={electronic:?}"
+            );
         }
     }
 

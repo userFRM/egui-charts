@@ -193,6 +193,8 @@ impl ChartSettingsState {
                 shade_postmarket: config.shade_postmarket,
                 shade_overnight: config.shade_overnight,
                 overnight_hours_color: config.overnight_hours_color,
+                electronic_hours_color: config.electronic_hours_color,
+                shade_electronic_hours: config.shade_electronic_hours,
             }),
             order_flow: super::OrderFlowSettings {
                 show_heatmap: chart
@@ -596,6 +598,8 @@ impl ChartSettingsState {
             config.shade_postmarket = background.shade_postmarket;
             config.shade_overnight = background.shade_overnight;
             config.overnight_hours_color = background.overnight_hours_color;
+            config.electronic_hours_color = background.electronic_hours_color;
+            config.shade_electronic_hours = background.shade_electronic_hours;
         }
         chart.chart_options.time_scale.timezone = timezone;
         let scales = &self.scales_and_lines;

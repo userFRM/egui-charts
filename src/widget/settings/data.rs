@@ -10,7 +10,8 @@ use egui::Color32;
 // ============================================================================
 
 /// Backgrounds of supplied extended and overnight bars. Colours include opacity; absent phase
-/// colours use the shared extended-session colour, whose placeholder follows the theme.
+/// colours use the shared extended-session colour, whose placeholder follows the theme. Futures
+/// instruments use one electronic-hours fill instead of the phase fills.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -32,6 +33,12 @@ pub struct SessionBackgroundSettings {
     /// Overnight fill; new settings use #D500F9 at 8% opacity, and `PLACEHOLDER` follows the
     /// theme accent at 16% opacity.
     pub overnight_hours_color: Color32,
+    /// Fill of a futures instrument's electronic trading hours, before and after regular hours;
+    /// new settings use #2196F3 at 8% opacity, and `PLACEHOLDER` follows the theme accent at 8%.
+    pub electronic_hours_color: Color32,
+    /// Highlight a futures instrument's electronic trading hours while session highlighting is
+    /// enabled.
+    pub shade_electronic_hours: bool,
 }
 
 impl Default for SessionBackgroundSettings {
@@ -46,6 +53,8 @@ impl Default for SessionBackgroundSettings {
             shade_postmarket: config.shade_postmarket,
             shade_overnight: config.shade_overnight,
             overnight_hours_color: config.overnight_hours_color,
+            electronic_hours_color: config.electronic_hours_color,
+            shade_electronic_hours: config.shade_electronic_hours,
         }
     }
 }
