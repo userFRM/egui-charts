@@ -439,13 +439,15 @@ impl Chart {
         true
     }
 
-    /// Hides or shows all studies without changing each study's [`Indicator::is_visible`].
-    /// The group flag gates painting, legends, fitting, hits, selection and readouts, except
+    /// Hides or shows all studies, including those whose user edits are off, without changing
+    /// each study's [`Indicator::is_visible`]. The group flag gates painting, legends, fitting,
+    /// hits, selection and readouts, except
     /// [`CursorDataPolicy::IncludeHidden`](super::CursorDataPolicy::IncludeHidden). Panes behave
     /// as when their studies are hidden individually. New studies join the hidden group;
     /// calculation, data requests and alerts continue. Hiding deselects a selected study.
     /// Inside [`Self::user_action`] this is one undo step. The flag is kept on restore but
-    /// is not saved in a chart snapshot.
+    /// is not saved in a chart snapshot. The drawing toolbar's Hide indicators uses
+    /// [`Self::set_editable_indicators_hidden`] instead.
     pub fn set_indicators_hidden(&mut self, hidden: bool) {
         self.indicators_hidden = hidden;
         self.readout_revision = crate::model::next_revision();
@@ -464,9 +466,41 @@ impl Chart {
         self.indicators_hidden
     }
 
+    /// Hides or shows, as a group, the studies whose user edits are on, as the drawing
+    /// toolbar's Hide indicators does. Studies whose edits are off stay shown, and each study
+    /// keeps its own [`Indicator::is_visible`]. A study follows its current permission, so
+    /// one added, loaded or unlocked while this is on is hidden too. Otherwise it behaves as
+    /// [`Self::set_indicators_hidden`], which hides every study: hiding deselects a hidden
+    /// study, inside [`Self::user_action`] this is one undo step, and the flag is kept on
+    /// restore but is not saved in a chart snapshot.
+    pub fn set_editable_indicators_hidden(&mut self, hidden: bool) {
+        self.editable_indicators_hidden = hidden;
+        self.readout_revision = crate::model::next_revision();
+        if let Some(ChartElementId::Indicator(id)) = self.selection.selected_id()
+            && hidden
+            && self.indicator_user_edit_enabled(id)
+        {
+            self.selection.deselect();
+        }
+    }
+
+    /// Whether [`Self::set_editable_indicators_hidden`] hides the studies whose user edits
+    /// are on.
+    pub fn editable_indicators_hidden(&self) -> bool {
+        self.editable_indicators_hidden
+    }
+
+    /// Whether [`Self::set_editable_indicators_hidden`] hides study `id`; other ids return
+    /// false.
+    pub(super) fn hides_editable_study(&self, id: SeriesId) -> bool {
+        self.editable_indicators_hidden && self.indicator_user_edit_enabled(id)
+    }
+
     /// Whether the study's own visibility and its group's visibility allow it to be shown.
     pub(super) fn shows_study(&self, study: &dyn Indicator) -> bool {
-        !self.indicators_hidden && study.is_visible()
+        let group_hidden = self.indicators_hidden
+            || (self.editable_indicators_hidden && study.user_edit_enabled());
+        !group_hidden && study.is_visible()
     }
 
     /// Whether an existing study permits user edits. Unknown ids return false.
@@ -1132,68 +1166,123 @@ mod tests {
     use std::time::Instant;
 
     /// Group hiding covers main and study panes, keeps own settings, and is undoable (#3152).
+    /// The host's switch hides every study; the toolbar's leaves locked ones shown (#3568).
     #[test]
     fn hiding_all_studies_keeps_each_studys_own_visibility() {
         use crate::studies::{CustomIndicator, IndicatorValue};
-        use crate::widget::ChartElementId;
         use crate::widget::test_frames::{chart, frame, shapes};
-        use egui::{Color32, Shape, epaint::ColorMode};
+        use crate::widget::{ChartElementId, ImageExportOptions};
+        use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Shape, epaint::ColorMode};
         let ctx = egui::Context::default();
-        let mut chart = chart(&[10.0], &[20.0]);
-        let colors = [
-            Color32::from_rgb(1, 2, 3),
-            Color32::from_rgb(4, 5, 6),
-            Color32::from_rgb(7, 8, 9),
-        ];
-        let ids: Vec<_> = colors
-            .iter()
-            .enumerate()
-            .map(|(idx, color)| {
-                chart.add_indicator(Box::new(
-                    CustomIndicator::new(format!("Line {idx}"), |bars| {
-                        vec![IndicatorValue::Single(15.0); bars.len()]
-                    })
-                    .with_color(*color)
-                    .with_overlay(idx != 2),
-                ))
-            })
-            .collect();
-        chart.set_indicator_visible(ids[0], false);
-        let own = |chart: &Chart| {
-            chart
-                .indicators()
-                .filter(|(id, _)| ids.contains(id))
-                .map(|(_, study)| study.is_visible())
-                .collect::<Vec<_>>()
-        };
-        let painted = |chart: &mut Chart, time| {
-            let output = shapes(&ctx, chart, time, vec![]);
-            colors.map(|color| {
-                output.iter().any(|shape| match shape {
-                    Shape::Path(path) => path.stroke.color == ColorMode::Solid(color),
-                    _ => false,
+        for toolbar in [false, true] {
+            let t0 = if toolbar { 10.0 } else { 0.0 };
+            let mut chart = chart(&[10.0, 30.0], &[20.0, 40.0]);
+            let colors = [
+                Color32::from_rgb(1, 2, 3),
+                Color32::from_rgb(4, 5, 6),
+                Color32::from_rgb(7, 8, 9),
+                Color32::from_rgb(10, 11, 12),
+            ];
+            let values = [25.0, 25.0, 25.0, 100.0];
+            let ids: Vec<_> = colors
+                .iter()
+                .zip(values)
+                .enumerate()
+                .map(|(idx, (color, value))| {
+                    chart.add_indicator(Box::new(
+                        CustomIndicator::new(format!("Line {idx}"), move |bars| {
+                            vec![IndicatorValue::Single(value); bars.len()]
+                        })
+                        .with_color(*color)
+                        .with_overlay(idx != 2),
+                    ))
                 })
-            })
-        };
-        frame(&ctx, &mut chart, 0.0, vec![]);
-        assert_eq!(painted(&mut chart, 1.0), [false, true, true]);
-        chart
-            .selection
-            .select(ChartElementId::Indicator(ids[1]), None);
-        chart.user_action(|chart| chart.set_indicators_hidden(true));
-        assert_eq!(own(&chart), [false, true, true]);
-        assert_eq!(chart.selected_element(), None);
-        assert_eq!(painted(&mut chart, 2.0), [false; 3]);
-        assert!(!chart.is_series_visible(ids[1]));
-        assert!(chart.undo());
-        assert!(!chart.indicators_hidden());
-        assert_eq!(painted(&mut chart, 3.0), [false, true, true]);
-        assert!(chart.redo());
-        assert!(chart.indicators_hidden());
-        assert_eq!(painted(&mut chart, 4.0), [false; 3]);
-        chart.user_action(|chart| chart.set_indicators_hidden(false));
-        assert_eq!(own(&chart), [false, true, true]);
-        assert_eq!(painted(&mut chart, 5.0), [false, true, true]);
+                .collect();
+            chart.set_indicator_visible(ids[0], false);
+            assert!(chart.set_indicator_user_edit_enabled(ids[2], false));
+            let hide = |chart: &mut Chart, hidden: bool| {
+                if toolbar {
+                    chart.set_editable_indicators_hidden(hidden);
+                } else {
+                    chart.set_indicators_hidden(hidden);
+                }
+            };
+            let own = |chart: &Chart| {
+                chart
+                    .indicators()
+                    .filter(|(id, _)| ids.contains(id))
+                    .map(|(_, study)| study.is_visible())
+                    .collect::<Vec<_>>()
+            };
+            let painted = |chart: &mut Chart, time: f64| {
+                let output = shapes(&ctx, chart, t0 + time, vec![]);
+                colors.map(|color| {
+                    output.iter().any(|shape| match shape {
+                        Shape::Path(path) => path.stroke.color == ColorMode::Solid(color),
+                        _ => false,
+                    })
+                })
+            };
+            let click = |chart: &mut Chart, time: f64| {
+                let map = chart.get_chart_mapping();
+                let pos = Pos2::new(map.idx_to_x(90), map.price_to_y(25.0));
+                for (step, pressed) in [(0, None), (1, Some(true)), (2, Some(false)), (3, None)] {
+                    let mut events = vec![Event::PointerMoved(pos)];
+                    if let Some(pressed) = pressed {
+                        events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                    frame(&ctx, chart, t0 + time + 0.05 * step as f64, events);
+                }
+                chart.selected_element()
+            };
+            let hidden = [false, false, toolbar, false];
+            frame(&ctx, &mut chart, t0, vec![]);
+            assert_eq!(painted(&mut chart, 1.0), [false, true, true, true]);
+            let map = chart.get_chart_mapping();
+            assert!(map.rect.y_range().contains(map.price_to_y(100.0)));
+            chart
+                .selection
+                .select(ChartElementId::Indicator(ids[1]), None);
+            chart.user_action(|chart| hide(chart, true));
+            assert_eq!(own(&chart), [false, true, true, true]);
+            assert_eq!(chart.selected_element(), None);
+            assert_eq!(painted(&mut chart, 2.0), hidden);
+            assert!(!chart.is_series_visible(ids[1]));
+            assert_eq!(chart.is_series_visible(ids[2]), toolbar);
+            let map = chart.get_chart_mapping();
+            assert!(map.price_to_y(100.0) < map.rect.top());
+            assert_eq!(click(&mut chart, 3.0), None);
+            let snapshot = chart.export_snapshot(&ctx, &ImageExportOptions::default());
+            assert!(!snapshot.is_series_visible(ids[1]));
+            assert_eq!(snapshot.is_series_visible(ids[2]), toolbar);
+            assert!(chart.undo());
+            assert!(!chart.indicators_hidden() && !chart.editable_indicators_hidden());
+            assert_eq!(painted(&mut chart, 5.0), [false, true, true, true]);
+            assert!(chart.redo());
+            assert_eq!(chart.editable_indicators_hidden(), toolbar);
+            assert_eq!(chart.indicators_hidden(), !toolbar);
+            assert_eq!(painted(&mut chart, 6.0), hidden);
+            chart.user_action(|chart| hide(chart, false));
+            assert_eq!(own(&chart), [false, true, true, true]);
+            assert_eq!(painted(&mut chart, 7.0), [false, true, true, true]);
+            assert_eq!(
+                click(&mut chart, 8.0),
+                Some(ChartElementId::Indicator(ids[1]))
+            );
+            chart
+                .selection
+                .select(ChartElementId::Indicator(ids[2]), None);
+            hide(&mut chart, true);
+            assert_eq!(
+                chart.selected_element(),
+                toolbar.then_some(ChartElementId::Indicator(ids[2]))
+            );
+        }
     }
 
     /// SMA(1)(x) = x, including gaps and past values repainted as new swings arrive.
