@@ -397,7 +397,8 @@ pub struct ChartConfig {
     pub candle_width: f32,
     /// Stroke width for candlestick wicks
     pub wick_width: f32,
-    /// Stroke width for candle borders (0 = no border)
+    /// Stroke width of candle borders, drawn inside the body; 0 draws none. 1 by default;
+    /// configurations saved with 0 keep borderless candles.
     pub candle_border_width: f32,
     /// Master visibility switch for horizontal and vertical grid lines
     pub show_grid: bool,
@@ -738,8 +739,8 @@ impl Default for ChartConfig {
             candle_width: 0.6,
             // Wick - thin crisp lines
             wick_width: 1.0,
-            // Candle border width (0 = filled candles, >0 = hollow with border)
-            candle_border_width: 0.0,
+            // One point candle borders, inside the body; 0 hides them.
+            candle_border_width: 1.0,
             show_grid: true,
             show_horizontal_grid: true,
             show_vertical_grid: true,

@@ -1270,7 +1270,10 @@ mod tests {
                         let wick = painted.iter().any(|s| matches!(s, Shape::LineSegment { points, stroke }
                             if plot.contains(points[0]) && points[0].x == points[1].x && stroke.color == style.wick_up));
                         assert_eq!(body, style.show_body);
-                        assert_eq!(border, style.show_border && style.border_up != style.body_up);
+                        assert_eq!(
+                            border,
+                            style.show_border && (style.border_up != style.body_up || !style.show_body)
+                        );
                         assert_eq!(wick, style.show_wick);
                     };
                     let painted = crate::widget::test_frames::shapes(&ctx, &mut chart, 0.5, vec![]);

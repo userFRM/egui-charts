@@ -1310,6 +1310,26 @@ mod tests {
                 assert_eq!(saved.crosshair.color, Color32::PLACEHOLDER);
                 settings.apply_to_chart(&mut chart).unwrap();
                 let actual = ChartSettingsState::from_chart(&chart);
+                // New charts and Reset draw candle borders.
+                for (state, at) in [(&expected, "new chart"), (&actual, "reset")] {
+                    assert_eq!(
+                        (
+                            state.candle_colors.show_border,
+                            state.status_line.show_indicator_background,
+                            state.status_line.indicator_background_opacity,
+                        ),
+                        (true, true, 60),
+                        "{preset} {at}"
+                    );
+                }
+                assert_eq!(
+                    (
+                        chart.config().candle_border_width,
+                        chart.config().indicator_backdrop_opacity
+                    ),
+                    (1.0, 0.6),
+                    "{preset}"
+                );
                 assert_eq!(actual.conflation, expected.conflation, "{preset}");
                 let scales = &actual.scales_and_lines;
                 assert_eq!(

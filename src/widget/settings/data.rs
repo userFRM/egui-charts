@@ -61,7 +61,9 @@ pub struct CandleColorConfig {
     pub color_by_previous_close: bool,
     /// Whether candle bodies are filled.
     pub show_body: bool,
-    /// Whether candle borders are drawn.
+    /// Whether candle borders are drawn. On for new settings; settings saved without this field
+    /// keep the borderless candles they showed.
+    #[serde(default)]
     pub show_border: bool,
     /// Whether candle wicks are drawn.
     pub show_wick: bool,
@@ -86,7 +88,7 @@ impl CandleColorConfig {
         Self {
             color_by_previous_close: false,
             show_body: true,
-            show_border: false,
+            show_border: true,
             show_wick: true,
             body_up: chart.candle_up,
             body_down: chart.candle_down,
