@@ -776,7 +776,8 @@ impl StudyTemplate {
             }
             // Sessions were only highlighted before they could be boxed and named, drew solid open,
             // close and average lines before those had styles, and edged their boxes, with no band
-            // between the open and the close, before boxes were tints.
+            // between the open and the close and a separate average line switch, before boxes were
+            // tints.
             "Trading Sessions"
                 if !has("boxes")
                     || !has("open_line_style")
@@ -3946,7 +3947,8 @@ mod tests {
                 ],
             ),
             // Session lines were solid before they had styles; saved styles restore as saved.
-            // Sessions saved before boxes were tints keep their edges and no band.
+            // Sessions saved before boxes were tints keep their edges, no band and a separate
+            // average line switch.
             (
                 "Trading Sessions",
                 vec![("show [0]", Toggle(true))],
@@ -4417,7 +4419,8 @@ mod tests {
                 vec![("exchange", Choice(0))],
             ),
             // Saved on origin/main b6346e7a9 with every session line shown, before the lines had
-            // styles and before boxes were tints: they restore solid, with edged boxes.
+            // styles and before boxes were tints: they restore solid, with edged boxes and the
+            // average line on its own switch.
             (
                 r#"{"name":"Trading Sessions","inputs":[["show [0]",{"Toggle":true}],["name [0]",{"Text":"Tokyo"}],["start [0]",{"TimeOfDay":"09:00"}],["end [0]",{"TimeOfDay":"15:00"}],["zone [0]",{"TimeZone":"Asia/Tokyo"}],["show [1]",{"Toggle":true}],["name [1]",{"Text":"London"}],["start [1]",{"TimeOfDay":"08:30"}],["end [1]",{"TimeOfDay":"16:30"}],["zone [1]",{"TimeZone":"Europe/London"}],["show [2]",{"Toggle":true}],["name [2]",{"Text":"New York"}],["start [2]",{"TimeOfDay":"09:30"}],["end [2]",{"TimeOfDay":"16:00"}],["zone [2]",{"TimeZone":"America/New_York"}],["boxes",{"Toggle":true}],["name_labels",{"Toggle":true}],["range_labels",{"Toggle":false}],["average_labels",{"Toggle":false}],["open_lines",{"Toggle":true}],["close_lines",{"Toggle":true}],["average_lines",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TradingSessions.html","plots":[{"color":[6,15,38,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[38,23,0,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[1,23,19,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":0,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,1,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
                 vec![
