@@ -1832,6 +1832,18 @@ impl StudyTemplate {
                 .push(("bare_periods".to_owned(), InputValue::Toggle(false)));
             changed = true;
         }
+        // Older Seasonality cells ran from transparent to opaque at the cutoff, without a tint
+        // behind standard deviations.
+        if study == "Seasonality"
+            && builtin_source
+            && declares("original_cells")
+            && !has("original_cells")
+        {
+            template
+                .inputs
+                .push(("original_cells".to_owned(), InputValue::Toggle(true)));
+            changed = true;
+        }
         // A pane stored before the study had this input holds it whichever columns it draws.
         if study == "Technical Ratings"
             && !has("original_columns")
