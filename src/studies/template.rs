@@ -820,11 +820,20 @@ impl StudyTemplate {
                     .inputs
                     .push(("period".to_owned(), InputValue::Choice(0)));
             }
-            // Higher-interval candles drew their saved interval before one could follow the chart's.
-            "Higher Interval Candles" if !has("auto_interval") => {
-                template
-                    .inputs
-                    .push(("auto_interval".to_owned(), InputValue::Toggle(false)));
+            // Higher-interval candles drew their saved interval before one could follow the
+            // chart's, and chose one day before the manual interval opened at one month.
+            "Higher Interval Candles" if !has("auto_interval") || !has("interval") => {
+                if !has("auto_interval") {
+                    template
+                        .inputs
+                        .push(("auto_interval".to_owned(), InputValue::Toggle(false)));
+                }
+                if !has("interval") {
+                    // One day in the interval list of a study restored at one month.
+                    template
+                        .inputs
+                        .push(("interval".to_owned(), InputValue::Choice(14)));
+                }
             }
             // A majority rule drew the signed direction before it could report the percentage, and
             // no guide before it opened with one at 50; hidden, the guide leaves the pane as saved.
@@ -4007,7 +4016,7 @@ mod tests {
             (
                 "Higher Interval Candles",
                 vec![("auto_interval", Toggle(true))],
-                vec![("auto_interval", Toggle(true))],
+                vec![("auto_interval", Toggle(true)), ("interval", Choice(14))],
             ),
             // Saved before the bars per year could be set, when every volatility used 252.
             (
