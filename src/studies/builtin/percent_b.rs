@@ -1,7 +1,7 @@
-use super::clamp_param;
+use super::{clamp_param, over_finite_bars};
 use crate::model::Bar;
 use crate::studies::palette;
-use crate::studies::stepper::update_window;
+use crate::studies::stepper::{update_window, usable_behind};
 use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
 use egui::Color32;
 
@@ -9,7 +9,9 @@ use egui::Color32;
 /// 1 at the upper band. Half-opacity guides mark 1 in dashed red, 0 in dashed teal and 0.5 in
 /// solid blue. The outer band is filled, with red shading above 1 and teal shading below 0.
 /// A window whose closes are all equal has no deviation, so the ratio divides zero by zero
-/// and the bar has no value.
+/// and the bar has no value. A bar without a finite close, such as a missing value of the
+/// study it reads, has no value and is left out of every window, so each window holds the
+/// last `period` usable closes.
 #[derive(Clone, Debug)]
 pub struct PercentB {
     /// Period for Bollinger Bands (typically 20)
@@ -126,8 +128,8 @@ impl Indicator for PercentB {
             &mut values,
             data,
             from,
-            |_data, from| from.saturating_sub(self.period - 1),
-            |data| self.compute(data),
+            usable_behind(self.period - 1, |b| b.close.is_finite()),
+            |data| over_finite_bars(data, |b| b.close.is_finite(), |data| self.compute(data)),
         );
         self.values = values;
     }
@@ -281,6 +283,34 @@ mod tests {
             assert_eq!(live.values.len(), pb.values.len());
             for bar in 0..data.len() {
                 assert_eq!(live.values.value(0, bar), pb.values.value(0, bar));
+            }
+        }
+    }
+
+    /// Missing or non-finite source values are left out of every window, both in full and bar by bar.
+    #[test]
+    fn missing_source_values_leave_each_window_the_last_usable_values() {
+        for (source, want) in [
+            (
+                vec![1.0, 2.0, f64::NAN, 3.0],
+                vec![None, Some(0.75), None, Some(0.75)],
+            ),
+            (
+                vec![f64::NAN, 1.0, f64::INFINITY, 2.0],
+                vec![None, None, None, Some(0.75)],
+            ),
+            (vec![f64::NAN, f64::NAN], vec![None, None]),
+        ] {
+            let bars: Vec<_> = (0..source.len()).map(|_| make_bar(0.0)).collect();
+            let mut full = PercentB::new(2, 2.0);
+            full.update_source(&bars, 0, &source);
+            let mut live = PercentB::new(2, 2.0);
+            for bar in 0..bars.len() {
+                live.update_source(&bars[..=bar], bar, &source[..=bar]);
+            }
+            for (bar, &expected) in want.iter().enumerate() {
+                assert_eq!(full.values.value(0, bar), expected, "full bar {bar}");
+                assert_eq!(live.values.value(0, bar), expected, "live bar {bar}");
             }
         }
     }
