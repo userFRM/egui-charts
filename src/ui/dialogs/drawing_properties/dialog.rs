@@ -170,7 +170,8 @@ impl DrawingPropertiesDialog {
                             .resolve(chart)
                             .unwrap_or_default()
                             .is_empty()
-                        || self.props.template.is_some();
+                        || self.props.template.is_some()
+                        || self.props.fork_color_pick.is_some();
                     if !changed {
                         self.error = None;
                         return action;
@@ -369,6 +370,7 @@ impl DrawingPropertiesDialog {
         }
         let d = &template.settings;
         self.props.color = d.color32();
+        self.props.fork_color_pick = None;
         self.props.line_width = d.stroke_width;
         self.props.line_style = d.line_style;
         self.props.fill_color = d.fill_color32();
@@ -558,6 +560,7 @@ impl DrawingPropertiesDialog {
                             &mut self.coordinates,
                             self.props.tick_size,
                             self.vwap_estimated,
+                            &mut self.props.fork_color_pick,
                         );
                     }
                 }
