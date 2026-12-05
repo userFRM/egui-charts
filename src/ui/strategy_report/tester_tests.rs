@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{ChartType, Direction, OrderSide, SignalShape},
-    strategies::{Commission, OrderSize, StrategyContext},
+    strategies::{Commission, OrderSize, Slippage, StrategyContext},
 };
 use egui::{Role, Vec2};
 use egui_kittest::{
@@ -820,14 +820,30 @@ fn tick_slippage_follows_the_price_increment_until_a_size_is_typed() {
         if order == "increment first" {
             increment(&mut h);
         }
-        h.get_by_role_and_label(Role::ComboBox, "Slippage model")
-            .click();
-        h.run();
-        h.get_by_label("Ticks").click();
-        h.run();
+        // New settings open on the Ticks model at zero ticks.
+        assert_eq!(
+            h.get_by_role_and_label(Role::ComboBox, "Slippage model")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("Ticks"),
+            "{order}"
+        );
+        assert_eq!(
+            h.get_by_role_and_label(Role::SpinButton, "Slippage ticks")
+                .accesskit_node()
+                .numeric_value(),
+            Some(0.0),
+            "{order}"
+        );
         h.get_by_role_and_label(Role::SpinButton, "Slippage ticks")
             .set_value_accesskit(2.0);
         h.run();
+        assert_eq!(
+            h.state().settings().slippage,
+            Slippage::Increments(2),
+            "{order}"
+        );
         if order == "typed size" {
             h.get_by_role_and_label(Role::SpinButton, "Tick size")
                 .set_value_accesskit(0.5);
