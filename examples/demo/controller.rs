@@ -20727,7 +20727,7 @@ mod tests {
                 _ => None,
             })
             .expect("the order's tag on the ladder");
-        // A click on the tag opens its menu.
+        // A click on the tag of its only order opens the order editor.
         h.hover_at(tag);
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton {
@@ -20737,9 +20737,6 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             });
         }
-        h.run_steps(2);
-        h.get_by_role_and_label(Role::Button, "Edit order")
-            .click_accesskit();
         h.run_steps(2);
         h.get_by_label("More").click_accesskit();
         h.run_steps(2);
