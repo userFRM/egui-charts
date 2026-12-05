@@ -833,8 +833,8 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
     chart.config_mut().show_volume = false;
     chart.add_indicator(Box::new(crate::studies::SMA::new(1)));
     chart.add_indicator(Box::new(crate::studies::RSI::new(2)));
-    let row = chart.config().background_color.gamma_multiply(0.6);
-    assert_eq!(row.a(), 153);
+    let row = chart.config().background_color.gamma_multiply(0.5);
+    assert_eq!(row.a(), 128);
     let backed = |painted: &[Shape], label: &str| {
         let bounds = painted
             .iter()
@@ -869,8 +869,8 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
         ChartSettingsState::from_chart(&chart).status_line,
         settings.status_line
     );
-    assert_eq!(settings.status_line.indicator_background_opacity, 60);
-    assert_eq!(chart.config().indicator_backdrop_opacity, 0.6);
+    assert_eq!(settings.status_line.indicator_background_opacity, 50);
+    assert_eq!(chart.config().indicator_backdrop_opacity, 0.5);
     // Chart settings templates store this same settings type.
     let saved = serde_json::to_string(&settings).unwrap();
     assert_eq!(
@@ -899,6 +899,19 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
             .unwrap()
             .status_line
             .show_indicator_background
+    );
+    let mut saved = serde_json::to_value(&settings).unwrap();
+    saved["status_line"]
+        .as_object_mut()
+        .unwrap()
+        .remove("indicator_background_opacity");
+    assert_eq!(
+        serde_json::from_value::<ChartSettingsState>(saved)
+            .unwrap()
+            .status_line
+            .indicator_background_opacity,
+        60,
+        "settings saved without the opacity keep 60 percent"
     );
     let mut saved = serde_json::to_value(chart.config()).unwrap();
     saved

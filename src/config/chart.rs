@@ -461,7 +461,7 @@ pub struct ChartConfig {
     /// it off keeps the opacity. On by default and in configurations saved without this field.
     #[serde(default = "backdrop_shown")]
     pub show_indicator_backdrop: bool,
-    /// Opacity of the study rows' backdrop, from 0 to 1.
+    /// Opacity of the legend's backdrop, from 0 to 1. 0.5 by default.
     pub indicator_backdrop_opacity: f32,
     /// Show the host-supplied currency above the price ticks.
     pub show_currency: bool,
@@ -763,7 +763,7 @@ impl Default for ChartConfig {
             compact_legend: true,
             compact_legend_day_change: true,
             show_indicator_backdrop: true,
-            indicator_backdrop_opacity: 0.6,
+            indicator_backdrop_opacity: 0.5,
             show_currency: true,
             show_unit: true,
             currency_unit_on_hover: true,

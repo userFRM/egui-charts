@@ -151,12 +151,18 @@ pub struct StatusLineOptions {
     pub(crate) compact_legend_day_change: bool,
     /// Whether the study rows' backdrop is shown; off keeps its opacity.
     pub show_indicator_background: bool,
-    /// Opacity of the study rows' backdrop, from 0 to 100 percent.
+    /// Opacity of the study rows' backdrop, from 0 to 100 percent. 50 for new settings; settings
+    /// saved without this field keep 60.
+    #[serde(default = "saved_backdrop_opacity")]
     pub indicator_background_opacity: u8,
 }
 
 fn saved_legend_volume() -> bool {
     true
+}
+
+fn saved_backdrop_opacity() -> u8 {
+    60
 }
 
 impl Default for StatusLineOptions {
@@ -179,7 +185,7 @@ impl Default for StatusLineOptions {
             compact_legend: true,
             compact_legend_day_change: true,
             show_indicator_background: true,
-            indicator_background_opacity: 60,
+            indicator_background_opacity: 50,
         }
     }
 }

@@ -272,7 +272,7 @@ impl<'a> Legend<'a> {
             day_change: None,
             compact: true,
             session_close: None,
-            study_backdrop: 0.6,
+            study_backdrop: 0.5,
             quantity: None,
             presets: None,
             last_price: None,
@@ -2348,6 +2348,7 @@ mod layout_tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut legend = Legend::new("SAMPLE", "1m", &bar);
                 legend.extended_hours = &shaded;
+                legend.study_backdrop = 0.6;
                 legend.show(
                     ui,
                     Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)),
