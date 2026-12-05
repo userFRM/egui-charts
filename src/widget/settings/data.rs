@@ -51,7 +51,9 @@ impl Default for SessionBackgroundSettings {
 }
 
 /// Candle color configuration (body, border, wick for up/down candles) and which parts are drawn.
-/// Saved settings without a field take its default.
+/// Bars, Renko, Line Break, Kagi, Point and Figure, Range and Columns draw in their own colours
+/// from `ChartSettingsState::chart_type_params`; those saved before them draw in these body
+/// colours. Saved settings without a field take its default.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]

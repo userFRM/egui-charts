@@ -1610,13 +1610,12 @@ mod tests {
         use crate::chart::TradingLineAction;
         use crate::model::{OrderStatus, PositionBracket};
         for (gesture, modify, expiry, exit) in [
-            ("tab-double-click", true, false, false),
-            ("double-click", true, false, false),
-            ("menu", true, false, false),
-            ("double-click", false, false, false),
+            ("tab-click", true, false, false),
+            ("click", true, false, false),
+            ("click", false, false, false),
             ("menu", false, false, false),
-            ("double-click", true, true, false),
-            ("double-click", true, false, true),
+            ("click", true, true, false),
+            ("click", true, false, true),
         ] {
             let ctx = egui::Context::default();
             ctx.all_styles_mut(|style| {
@@ -1677,7 +1676,7 @@ mod tests {
             let mut ticket = OrderTicket {
                 open: true,
                 symbol: "ES".into(),
-                tab: if gesture == "tab-double-click" {
+                tab: if gesture == "tab-click" {
                     Tab::Order
                 } else {
                     Tab::Dom
@@ -1735,7 +1734,7 @@ mod tests {
             };
             frame(&mut ticket, &market, vec![]);
             let mut labels = frame(&mut ticket, &market, vec![]).1;
-            if gesture == "tab-double-click" {
+            if gesture == "tab-click" {
                 let tab = find(&labels, "DOM");
                 frame(&mut ticket, &market, vec![egui::Event::PointerMoved(tab)]);
                 frame(&mut ticket, &market, vec![click(tab, true)]);
@@ -1745,7 +1744,7 @@ mod tests {
             let tag = find(&labels, "LIMIT");
             frame(&mut ticket, &market, vec![egui::Event::PointerMoved(tag)]);
             let labels = frame(&mut ticket, &market, vec![]).1;
-            if gesture != "tab-double-click" {
+            if gesture != "tab-click" {
                 let hint = labels
                     .iter()
                     .find(|(text, _)| text.contains("right-click to cancel"))
@@ -1759,10 +1758,7 @@ mod tests {
             }
             frame(&mut ticket, &market, vec![click(tag, true)]);
             frame(&mut ticket, &market, vec![click(tag, false)]);
-            if gesture != "menu" {
-                frame(&mut ticket, &market, vec![click(tag, true)]);
-                frame(&mut ticket, &market, vec![click(tag, false)]);
-            } else {
+            if gesture == "menu" {
                 let labels = frame(&mut ticket, &market, vec![]).1;
                 let edit = find(&labels, "Edit order");
                 frame(&mut ticket, &market, vec![egui::Event::PointerMoved(edit)]);
