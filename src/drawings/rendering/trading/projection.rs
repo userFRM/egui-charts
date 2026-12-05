@@ -1,13 +1,17 @@
 //! Projection sector rendering.
 
 use crate::drawings::domain::Drawing;
-use crate::drawings::rendering::style::ellipse_arc;
+use crate::drawings::rendering::style::{ellipse_arc, ellipse_point};
 use crate::drawings::validation::MAX_PROJECTION_LEVEL;
 use crate::model::LineStyle;
 use crate::painting::dashed_line::draw_dashed_polyline;
 use crate::styles::{stroke, typography};
 use crate::tokens::DESIGN_TOKENS;
 use egui::{Align, Align2, Color32, Pos2, Rect, Shape, Stroke, Vec2};
+use std::f64::consts::FRAC_PI_2;
+
+/// Length of each wing of the forecast's arrowhead.
+const ARROW_SIZE: f32 = 12.0;
 
 impl Drawing {
     /// A circular sector with a radial gradient, independently styled level arcs and coefficients.
@@ -111,38 +115,72 @@ impl Drawing {
         }
     }
 
-    pub(super) fn draw_projection_main_line(
-        &self,
-        painter: &egui::Painter,
-        start: Pos2,
-        end: Pos2,
-        color: Color32,
-    ) {
-        painter.line_segment([start, end], Stroke::new(self.stroke_width, color));
+    /// The forecast's connector from its start anchor to its target: a quarter of the ellipse
+    /// centred straight above or below the start at the target's height, so it leaves the start
+    /// level and reaches the target straight up or down, or a straight line when both share a
+    /// price or a time. Sampled within `clip` at `ppp` physical pixels per point; `None` below
+    /// two anchors or with a non-finite one.
+    pub(crate) fn forecast_connector(&self, clip: Rect, ppp: f32) -> Option<Vec<Pos2>> {
+        let &[start, end, ..] = self.points.as_slice() else {
+            return None;
+        };
+        (start.is_finite() && end.is_finite()).then(|| {
+            ellipse_arc(
+                Pos2::new(start.x, end.y),
+                end - start,
+                [-FRAC_PI_2, 0.0],
+                clip,
+                ppp,
+            )
+        })
+    }
 
-        self.draw_projection_arrowhead(painter, start, end, color);
+    /// Paints the forecast's curved connector and an arrowhead that follows the curve over its
+    /// own length into the target.
+    pub(super) fn draw_projection_main_line(&self, painter: &egui::Painter, color: Color32) {
+        let clip = painter.clip_rect().expand(self.stroke_width + 2.0);
+        let Some(curve) = self.forecast_connector(clip, painter.pixels_per_point()) else {
+            return;
+        };
+        painter.add(Shape::line(curve, Stroke::new(self.stroke_width, color)));
+        let (start, end) = (self.points[0], self.points[1]);
+        // Aimed from the curve's point a wing's length before the target, found by halving the
+        // angle range: the distance to the target falls all along the quarter.
+        let mut from = start;
+        if start.distance(end) > ARROW_SIZE {
+            let mut angles = [-FRAC_PI_2, 0.0];
+            for _ in 0..32 {
+                let angle = (angles[0] + angles[1]) / 2.0;
+                from = ellipse_point(Pos2::new(start.x, end.y), end - start, angle);
+                if from.distance(end) < ARROW_SIZE {
+                    angles[1] = angle;
+                } else {
+                    angles[0] = angle;
+                }
+            }
+        }
+        self.draw_projection_arrowhead(painter, from, end, color);
     }
 
     fn draw_projection_arrowhead(
         &self,
         painter: &egui::Painter,
-        start: Pos2,
+        from: Pos2,
         end: Pos2,
         color: Color32,
     ) {
-        let dx = end.x - start.x;
-        let dy = end.y - start.y;
+        let dx = end.x - from.x;
+        let dy = end.y - from.y;
         let angle = dy.atan2(dx);
 
-        let arrow_size = 12.0;
         let arrow_angle = 0.4;
         let p1 = Pos2::new(
-            end.x - arrow_size * (angle - arrow_angle).cos(),
-            end.y - arrow_size * (angle - arrow_angle).sin(),
+            end.x - ARROW_SIZE * (angle - arrow_angle).cos(),
+            end.y - ARROW_SIZE * (angle - arrow_angle).sin(),
         );
         let p2 = Pos2::new(
-            end.x - arrow_size * (angle + arrow_angle).cos(),
-            end.y - arrow_size * (angle + arrow_angle).sin(),
+            end.x - ARROW_SIZE * (angle + arrow_angle).cos(),
+            end.y - ARROW_SIZE * (angle + arrow_angle).sin(),
         );
         painter.line_segment([end, p1], Stroke::new(stroke::THICK, color));
         painter.line_segment([end, p2], Stroke::new(stroke::THICK, color));

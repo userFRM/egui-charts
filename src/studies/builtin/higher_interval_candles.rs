@@ -15,7 +15,8 @@ use std::ops::Range;
 /// staying with the period it opens in, one day on the other charts below one day, one week below
 /// one week, one month below one
 /// month, three months below three months and twelve months from there on. Turning it off
-/// aggregates into the chosen interval, which must be longer than the chart's.
+/// aggregates into the chosen interval, one month on a new study, which must be longer than the
+/// chart's.
 ///
 /// The chart supplies its input interval and instrument metadata. Direct callers set them through
 /// [`Indicator::set_timeframe`] and [`Indicator::set_instrument`] before calculating, and
@@ -322,11 +323,11 @@ fn calendar_periods(bars: &[Bar], target: &BarClock) -> Option<Vec<(Range<usize>
 }
 
 impl Default for HigherIntervalCandles {
-    /// Follows the chart's interval, with one day as the interval chosen otherwise.
+    /// Follows the chart's interval, with one month as the interval chosen otherwise.
     fn default() -> Self {
         Self {
             automatic: true,
-            ..Self::new(Timeframe::Day1)
+            ..Self::new(Timeframe::Month1)
         }
     }
 }
@@ -364,7 +365,7 @@ impl Indicator for HigherIntervalCandles {
             .with_default(InputValue::Choice(
                 intervals
                     .iter()
-                    .position(|t| *t == Timeframe::Day1)
+                    .position(|t| *t == Timeframe::Month1)
                     .unwrap(),
             )),
             StudyInput::new(
@@ -537,7 +538,7 @@ impl Indicator for HigherIntervalCandles {
 mod tests {
     use super::*;
     use crate::model::{Session, SessionWindow, TimezoneId};
-    use chrono::{DateTime, NaiveTime, Utc, Weekday};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc, Weekday};
 
     /// Hand-folded daily OHLC and the recursive HA values must survive a forming-period update.
     #[test]
@@ -1035,7 +1036,8 @@ mod tests {
     }
 
     /// The default study aggregates into the interval that follows the chart's, across a missing
-    /// bar, and a corrected historical bar rebuilds its period.
+    /// bar, a corrected historical bar rebuilds its period, and a new study turned to its chosen
+    /// interval aggregates by month.
     #[test]
     fn automatic_intervals_follow_the_chart_interval() {
         let months = |count| Timeframe::Months(NonZeroU32::new(count).unwrap());
@@ -1213,16 +1215,37 @@ mod tests {
                 expected[1] = [12.0, 16.0, 11.0, 13.0];
             }
             check(study.as_ref(), &expected);
-            // The chosen interval, one day, is longer than the chart's only below one day.
+            // A new study chooses one month, "1M", when Automatic is turned off.
+            let interval = study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "interval")
+                .unwrap();
+            let InputKind::Choice(labels) = &interval.kind else {
+                panic!()
+            };
+            assert_eq!(interval.value, InputValue::Choice(16), "{source}");
+            assert_eq!(interval.default, interval.value, "{source}");
+            assert_eq!(labels[16], "1M");
             study
                 .set_input("auto_interval", InputValue::Toggle(false))
                 .unwrap();
             study.calculate(&data);
-            assert_eq!(
-                study.candles().is_empty(),
-                source.duration_ms() >= Timeframe::Day1.duration_ms(),
-                "{source}"
-            );
+            // Each bar joins the UTC month it opens in; a chart of a month or more has none.
+            let month = |time: DateTime<Utc>| {
+                NaiveDate::from_ymd_opt(time.year(), time.month(), 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+            };
+            let mut months: Vec<_> = data.iter().map(|bar| month(bar.time)).collect();
+            months.dedup();
+            if source.duration_ms() >= Timeframe::Month1.duration_ms() {
+                months.clear();
+            }
+            let opens: Vec<_> = study.candles().iter().map(|c| c.bar.time).collect();
+            assert_eq!(opens, months, "{source}");
         }
     }
 

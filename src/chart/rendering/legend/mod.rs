@@ -186,8 +186,8 @@ pub struct Legend<'a> {
     /// Close of the last bar with a value before `bar`'s trading date, which a compact legend
     /// measures its change from; without it, the change is from `previous_close`. The chart sets it.
     pub(crate) session_close: Option<f64>,
-    /// Opacity from 0 to 1 of the chart background behind the volume and study rows.
-    /// Text and controls retain opaque backing so profiles cannot interfere with them.
+    /// Opacity from 0 to 1 of the chart background behind every legend row: the title, values,
+    /// quotes, volume and studies. 0 or NaN paints none; text has no backing of its own.
     pub study_backdrop: f32,
     /// The order quantity and the host's text for it, shown under the quote buttons' spread,
     /// which the user clicks to change it.
@@ -272,7 +272,7 @@ impl<'a> Legend<'a> {
             day_change: None,
             compact: true,
             session_close: None,
-            study_backdrop: 0.6,
+            study_backdrop: 0.5,
             quantity: None,
             presets: None,
             last_price: None,
@@ -341,6 +341,12 @@ impl<'a> Legend<'a> {
             self.background.unwrap_or(&theme_background),
             self.extended_hours,
         );
+        // A NaN opacity paints no backdrop.
+        layout.backdrop = if self.study_backdrop.is_nan() {
+            0.0
+        } else {
+            self.study_backdrop.clamp(0.0, 1.0)
+        };
         #[cfg(feature = "icons")]
         let (title_start, title_end) = (layout.pos, layout.row_end);
         if self.show_title {
@@ -737,7 +743,6 @@ impl<'a> Legend<'a> {
                 action
             });
 
-        layout.backdrop = self.study_backdrop.clamp(0.0, 1.0);
         let mut study_settings = None;
         let collapsed = ui
             .ctx()
@@ -1294,12 +1299,6 @@ impl<'a> Layout<'a> {
                 self.backdrop,
             ),
         );
-        let background = (self.chart_background)(rect.center());
-        if background.gamma_multiply(self.backdrop) != background {
-            // Profiles can be opaque or contain letters; protect the full content bounds.
-            self.content_painter(rect)
-                .add(self.fill(rect.expand(2.0).intersect(self.bounds.expand(2.0)), 1.0));
-        }
         rect
     }
 
@@ -1948,58 +1947,88 @@ mod layout_tests {
     use chrono::{TimeZone, Utc};
     use egui::{Context, Event, Pos2, Rect, Shape};
 
-    /// Profiles painted first cannot bleed through volume, study text or reserved controls.
+    /// The status line backdrop's opacity reaches the title, value, volume and study rows alike,
+    /// and no field keeps a backing of its own: none at 0 percent or NaN, the half-opaque row at
+    /// 50 percent and the opaque row at 100 percent.
     #[cfg(feature = "studies")]
     #[test]
-    fn supplementary_rows_mask_profiles_over_their_content_and_controls() {
+    fn legend_backdrop_opacity_reaches_every_row_without_tiles() {
         use crate::chart::rendering::Legend;
         use crate::studies::{CustomIndicator, IndicatorValue};
-        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
-            let ctx = Context::default();
-            crate::theme::apply_to_egui(&ctx, &theme);
-            let mut study =
-                CustomIndicator::new("Profile readout", |_| vec![IndicatorValue::Single(120.0)])
-                    .with_overlay(true);
-            crate::studies::Indicator::calculate(&mut study, &[]);
-            let studies: Vec<Box<dyn crate::studies::Indicator>> = vec![Box::new(study)];
-            let bar = Bar::new(Utc.timestamp_opt(0, 0).unwrap(), 1.0, 1.0, 1.0, 1.0, 240.0);
-            let instrument = crate::model::Instrument::new("SAMPLE").with_price_decimals(2);
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let mut legend = Legend::new("SAMPLE", "1m", &bar);
-                legend.studies = &studies;
-                legend.instrument = Some(&instrument);
-                legend.show(
-                    ui,
-                    Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)),
-                );
-            });
-            output.textures_delta.clear();
-            for (at, shape) in output.shapes.iter().enumerate() {
-                if let Shape::Text(text) = &shape.shape {
-                    let bounds = Rect::from_min_size(text.pos, text.galley.size());
-                    assert!(output.shapes[..at].iter().any(|shape| matches!(&shape.shape,
-                        Shape::Rect(rect) if rect.fill == theme.chart.bg && rect.rect.contains_rect(bounds)
-                    )), "unprotected {}", text.galley.text());
-                    if text.galley.text().starts_with("Vol ")
-                        || text.galley.text() == "Profile readout"
-                        || text.galley.text() == "120.00"
-                    {
-                        assert!(output.shapes[..at].iter().any(|shape| matches!(&shape.shape,
-                            Shape::Rect(rect) if rect.fill == theme.chart.bg && rect.rect.contains_rect(bounds.expand(2.0))
-                        )), "unprotected text padding");
-                    }
-                    if text.galley.text() == "120.00" {
-                        let controls = Rect::from_min_size(
-                            Pos2::new(bounds.right() + 8.0, bounds.center().y - 10.0),
-                            egui::vec2(80.0, 20.0),
-                        );
-                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                            Shape::Rect(rect) if rect.fill == theme.chart.bg && rect.rect.contains_rect(controls)
-                        )), "unprotected study controls");
+        fn fills(shape: &Shape, bounds: Rect, found: &mut Vec<egui::Color32>) {
+            match shape {
+                Shape::Rect(rect) if rect.fill.a() > 0 && rect.rect.contains_rect(bounds) => {
+                    found.push(rect.fill);
+                }
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| fills(shape, bounds, found)),
+                _ => {}
+            }
+        }
+        // Light and dark chart backgrounds are white and black; half opacity gives 128 per channel.
+        for (theme, half) in [
+            (
+                crate::theme::Theme::light(),
+                egui::Color32::from_rgba_premultiplied(128, 128, 128, 128),
+            ),
+            (
+                crate::theme::Theme::dark(),
+                egui::Color32::from_rgba_premultiplied(0, 0, 0, 128),
+            ),
+        ] {
+            for (opacity, row) in [
+                (0.0, None),
+                (f32::NAN, None),
+                (0.5, Some(half)),
+                (1.0, Some(theme.chart.bg)),
+            ] {
+                let ctx = Context::default();
+                crate::theme::apply_to_egui(&ctx, &theme);
+                let mut study = CustomIndicator::new("Profile readout", |_| {
+                    vec![IndicatorValue::Single(120.0)]
+                })
+                .with_overlay(true);
+                crate::studies::Indicator::calculate(&mut study, &[]);
+                let studies: Vec<Box<dyn crate::studies::Indicator>> = vec![Box::new(study)];
+                let bar = Bar::new(Utc.timestamp_opt(0, 0).unwrap(), 1.0, 1.0, 1.0, 1.0, 240.0);
+                let instrument = crate::model::Instrument::new("SAMPLE").with_price_decimals(2);
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let mut legend = Legend::new("SAMPLE", "1m", &bar);
+                    legend.studies = &studies;
+                    legend.instrument = Some(&instrument);
+                    legend.study_backdrop = opacity;
+                    legend.show(
+                        ui,
+                        Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)),
+                    );
+                });
+                output.textures_delta.clear();
+                let mut texts = Vec::new();
+                for (at, shape) in output.shapes.iter().enumerate() {
+                    if let Shape::Text(text) = &shape.shape {
+                        let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                        let mut found = Vec::new();
+                        for shape in &output.shapes[..at] {
+                            fills(&shape.shape, bounds, &mut found);
+                        }
+                        let label = text.galley.text().to_owned();
+                        match row {
+                            None => assert!(found.is_empty(), "{opacity} backing under {label}"),
+                            Some(row) => assert!(
+                                !found.is_empty() && found.iter().all(|fill| *fill == row),
+                                "{opacity} backing {found:?} under {label}"
+                            ),
+                        }
+                        texts.push(label);
                     }
                 }
+                for expected in ["SAMPLE", "1.00", "Vol 240", "Profile readout", "120.00"] {
+                    assert!(
+                        texts.iter().any(|text| text.contains(expected)),
+                        "{expected} in {texts:?}"
+                    );
+                }
+                output.drop_without_applying_deltas();
             }
-            output.drop_without_applying_deltas();
         }
     }
 
@@ -2107,6 +2136,7 @@ mod layout_tests {
                             legend.statuses = &statuses;
                             legend.instrument = Some(&instrument);
                             legend.show_volume = false;
+                            legend.study_backdrop = 1.0;
                             legend.show(ui, plot);
                         },
                     )
@@ -2307,10 +2337,10 @@ mod layout_tests {
         );
     }
 
-    /// Each part of a row's backdrop takes the background as shaded beneath it, opaque and at the
-    /// study opacity, so a row crossing the edge of the extended hours shading shows no box on
-    /// either side of it. The shaded colours are worked out by hand: the background times
-    /// (255 - 40) / 255 plus the tint, then 153 / 255 for the 60% study rows.
+    /// Each part of a row's backdrop takes the background as shaded beneath it, opaque and at 60
+    /// percent, so a row crossing the edge of the extended hours shading shows no box on either
+    /// side of it. The shaded colours are worked out by hand: the background times
+    /// (255 - 40) / 255 plus the tint, then 153 / 255 at 60 percent.
     #[test]
     fn legend_rows_take_the_extended_hours_tint_beneath_them() {
         use crate::chart::rendering::Legend;
@@ -2322,7 +2352,7 @@ mod layout_tests {
                 _ => {}
             }
         }
-        for (theme, plain, plain_study, tinted, tinted_study) in [
+        for (theme, plain, plain_part, tinted, tinted_part) in [
             (
                 crate::theme::Theme::light(),
                 Color32::WHITE,
@@ -2345,28 +2375,29 @@ mod layout_tests {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(30.0, 600.0)),
                 Color32::from_rgba_premultiplied(0, 0, 40, 40),
             )];
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let mut legend = Legend::new("SAMPLE", "1m", &bar);
-                legend.extended_hours = &shaded;
-                legend.show(
-                    ui,
-                    Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)),
-                );
-            });
-            output.textures_delta.clear();
-            let mut rects = Vec::new();
-            for shape in &output.shapes {
-                unstroked(&shape.shape, &mut rects);
-            }
-            output.drop_without_applying_deltas();
-            let filled = |fill: Color32| -> Vec<Rect> {
-                rects
-                    .iter()
-                    .filter(|(_, color)| *color == fill)
-                    .map(|(rect, _)| *rect)
-                    .collect()
-            };
-            for (plain, tinted) in [(plain, tinted), (plain_study, tinted_study)] {
+            for (opacity, plain, tinted) in [(1.0, plain, tinted), (0.6, plain_part, tinted_part)] {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let mut legend = Legend::new("SAMPLE", "1m", &bar);
+                    legend.extended_hours = &shaded;
+                    legend.study_backdrop = opacity;
+                    legend.show(
+                        ui,
+                        Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)),
+                    );
+                });
+                output.textures_delta.clear();
+                let mut rects = Vec::new();
+                for shape in &output.shapes {
+                    unstroked(&shape.shape, &mut rects);
+                }
+                output.drop_without_applying_deltas();
+                let filled = |fill: Color32| -> Vec<Rect> {
+                    rects
+                        .iter()
+                        .filter(|(_, color)| *color == fill)
+                        .map(|(rect, _)| *rect)
+                        .collect()
+                };
                 let (plain, tinted) = (filled(plain), filled(tinted));
                 for rect in &plain {
                     assert!(
