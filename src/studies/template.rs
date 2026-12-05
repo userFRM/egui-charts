@@ -1060,11 +1060,14 @@ impl StudyTemplate {
             // An Elliott Wave saved before its swings could be sized by price counted bars, showed
             // the developing wave and drew no projections or impulse drawings. One saved before
             // Invert pattern found impulses in both directions and no corrections, and one saved
-            // before main waves drew its sub-waves alone.
+            // before main waves drew its sub-waves alone. One saved before the age limit lists
+            // constructions of any age, and one saved with Percent swings before percentage wave
+            // lengths compares them in price.
             "Elliott Wave"
                 if !has("swing_mode")
                     || (declares("invert") && !has("invert"))
-                    || (declares("main_waves") && !has("main_waves")) =>
+                    || (declares("main_waves") && !has("main_waves"))
+                    || (declares("keep_aged") && !has("keep_aged")) =>
             {
                 let mut added = vec![
                     ("swing_mode", InputValue::Choice(0)),
@@ -1078,6 +1081,16 @@ impl StudyTemplate {
                 }
                 if declares("main_waves") {
                     added.push(("main_waves", InputValue::Toggle(false)));
+                }
+                if declares("keep_aged") {
+                    added.push(("keep_aged", InputValue::Toggle(true)));
+                }
+                let percent = self
+                    .inputs
+                    .iter()
+                    .any(|(id, value)| id == "swing_mode" && *value == InputValue::Choice(2));
+                if declares("price_lengths") && percent {
+                    added.push(("price_lengths", InputValue::Toggle(true)));
                 }
                 for (id, value) in added {
                     if !has(id) {
@@ -4151,6 +4164,8 @@ mod tests {
                     ("invert", Toggle(false)),
                     ("legacy_impulses", Toggle(true)),
                     ("main_waves", Toggle(false)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(false)),
                 ],
             ),
             // Saved before corrections.
@@ -4174,6 +4189,8 @@ mod tests {
                     ("invert", Toggle(false)),
                     ("legacy_impulses", Toggle(true)),
                     ("main_waves", Toggle(false)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(true)),
                 ],
             ),
             // Saved before main waves, which draws its sub-waves alone.
@@ -4203,8 +4220,11 @@ mod tests {
                     ("projections", Toggle(true)),
                     ("as_drawings", Toggle(false)),
                     ("main_waves", Toggle(false)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(false)),
                 ],
             ),
+            // Saved before the age limit, and with Percent swings before percentage wave lengths.
             (
                 "Elliott Wave",
                 vec![
@@ -4232,6 +4252,39 @@ mod tests {
                     ("projections", Toggle(true)),
                     ("as_drawings", Toggle(false)),
                     ("main_waves", Toggle(true)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(false)),
+                ],
+            ),
+            (
+                "Elliott Wave",
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(2)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
+                ],
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(2)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(true)),
                 ],
             ),
             // Saved without a source while the study read the close: restored on the close.
