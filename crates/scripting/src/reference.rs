@@ -28,7 +28,8 @@ pub struct Reference {
 #[non_exhaustive]
 pub struct ReferenceEntry {
     /// The name: a keyword, input kind, series, helper, local binding, registry name, input id,
-    /// output title or declaration option.
+    /// output title or declaration option. In a completion inside a string, the name as that
+    /// string writes it.
     pub name: String,
     /// What the name is.
     pub kind: EntryKind,
@@ -290,6 +291,9 @@ impl Reference {
     /// names and inputs/outputs in their call, and unused plot/fill/display option names.
     /// Locals follow block and function scopes and precede static names, once per spelling.
     /// Empty in comments, ordinary strings, after a member dot or without a terminal word.
+    /// Inside a `"` string the text before the cursor is read with its escapes; each suggestion's
+    /// `name` is then the string's text to write, the text typed followed by the rest of the name
+    /// escaped, and input ids a call must quote are offered only inside a string.
     pub fn complete(&self, text: &str, cursor: usize) -> Vec<ReferenceEntry> {
         let mut end = cursor.min(text.len());
         while !text.is_char_boundary(end) {
@@ -304,6 +308,11 @@ impl Reference {
             return Vec::new();
         }
         let tokens: Vec<_> = pieces.iter().filter_map(|(token, ..)| *token).collect();
+        let starts: Vec<_> = pieces
+            .iter()
+            .filter(|(token, ..)| token.is_some())
+            .map(|(.., range)| range.start)
+            .collect();
         let before = &tokens[..tokens.len() - 1];
         let back = |n: usize| before.len().checked_sub(n).map(|at| before[at]);
         let call = open_call(before);
@@ -311,8 +320,17 @@ impl Reference {
             .as_ref()
             .filter(|call| call.name == "study")
             .and_then(|call| {
-                let Token::Text(name) = *tokens.get(call.open + 1)? else {
+                let Token::Text(written) = *tokens.get(call.open + 1)? else {
                     return None;
+                };
+                // The call reads a `"` string with its escapes, and a raw string as written.
+                let name = if prefix[starts[call.open + 1]..].starts_with('"') {
+                    match decoded(written)? {
+                        (name, "") => name,
+                        _ => return None,
+                    }
+                } else {
+                    written.to_owned()
                 };
                 self.entries
                     .iter()
@@ -345,7 +363,10 @@ impl Reference {
                     && call.start == before.len()
                 {
                     if call.name == "study" && call.argument > 0 && study.is_some() {
-                        return items(study, EntryKind::Input, typed);
+                        let mut inputs = items(study, EntryKind::Input, typed);
+                        // An id the call must quote is offered inside a string.
+                        inputs.retain(|item| !item.signature.starts_with('"'));
+                        return inputs;
                     }
                     let positional = match call.name {
                         "plot" | "fill" => 2,
@@ -390,22 +411,33 @@ impl Reference {
                 if prefix[range.start..].starts_with('"')
                     && typed.as_ptr() as usize - prefix.as_ptr() as usize + typed.len() == end =>
             {
-                if call.as_ref().is_some_and(|call| {
+                let Some((read, tail)) = decoded(typed) else {
+                    return Vec::new();
+                };
+                let written = &typed[..typed.len() - tail.len()];
+                let mut found = if call.as_ref().is_some_and(|call| {
                     call.name == "study" && call.argument == 0 && call.start == before.len()
                 }) {
-                    named(&[EntryKind::Study], typed)
+                    named(&[EntryKind::Study], &read)
                 } else if (back(2), back(1))
                     == (Some(Token::Word("output")), Some(Token::Symbol('=')))
                 {
-                    items(study, EntryKind::Output, typed)
+                    items(study, EntryKind::Output, &read)
                 } else if call
                     .as_ref()
                     .is_some_and(|call| call.argument > 0 && call.start == before.len())
                 {
-                    items(study, EntryKind::Input, typed)
+                    items(study, EntryKind::Input, &read)
                 } else {
                     Vec::new()
-                }
+                };
+                // The text typed stays as written; an unfinished escape keeps the names it begins.
+                found.retain_mut(|entry| {
+                    let rest = escaped(&entry.name[read.len()..]);
+                    entry.name = format!("{written}{rest}");
+                    rest.starts_with(tail)
+                });
+                found
             }
             _ => Vec::new(),
         };
@@ -669,7 +701,7 @@ fn study(factory: &IndicatorFactory, name: &str, parser: &Engine) -> Option<Refe
         if word && id != "output" && parser.compile(format!("let {id} = 0;")).is_ok() {
             id.to_owned()
         } else {
-            format!("{id:?}")
+            quoted(id)
         }
     };
     let given = |input: &StudyInput, value: &InputValue| match written(&input.kind, value) {
@@ -688,7 +720,7 @@ fn study(factory: &IndicatorFactory, name: &str, parser: &Engine) -> Option<Refe
         name,
         EntryKind::Study,
         factory.category(name).unwrap_or_default(),
-        format!("study({name:?})"),
+        format!("study({})", quoted(name)),
         summary,
     );
     let inputs = study.inputs();
@@ -713,7 +745,7 @@ fn study(factory: &IndicatorFactory, name: &str, parser: &Engine) -> Option<Refe
         if at == 0 {
             summary.push_str(" A call without output reads it.");
         }
-        let signature = format!("output = {title:?}");
+        let signature = format!("output = {}", quoted(title));
         let item = ReferenceEntry::new(title, EntryKind::Output, "", signature, summary);
         entry.items.push(item);
     }
@@ -765,14 +797,11 @@ fn written(kind: &InputKind, value: &InputValue) -> Option<String> {
         }
         (InputKind::Number(..), InputValue::Number(_)) => NA.0.to_owned(),
         (InputKind::Toggle, InputValue::Toggle(value)) => value.to_string(),
-        (InputKind::Choice(labels), InputValue::Choice(at)) => format!("{:?}", labels.get(*at)?),
+        (InputKind::Choice(labels), InputValue::Choice(at)) => quoted(labels.get(*at)?),
         (InputKind::Text, InputValue::Text(text))
-        | (InputKind::Symbol, InputValue::Symbol(text)) => format!("{text:?}"),
+        | (InputKind::Symbol, InputValue::Symbol(text)) => quoted(text),
         (InputKind::Timeframe | InputKind::AutoTimeframe(_), InputValue::Timeframe(interval)) => {
-            format!(
-                "{:?}",
-                interval.map_or_else(String::new, |interval| interval.to_string())
-            )
+            quoted(&interval.map_or_else(String::new, |interval| interval.to_string()))
         }
         (InputKind::Source, InputValue::Source(StudySource::Price(price))) => {
             let series = SeriesRef::Price(*price);
@@ -781,6 +810,82 @@ fn written(kind: &InputKind, value: &InputValue) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// `text` as the inside of a `"` string a script writes: a backslash, a quote, a line feed, a
+/// carriage return and a tab as their short escapes, any other control character as `\uXXXX`,
+/// and every other character as it is.
+fn escaped(text: &str) -> String {
+    let mut written = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => written.push_str("\\\\"),
+            '"' => written.push_str("\\\""),
+            '\n' => written.push_str("\\n"),
+            '\r' => written.push_str("\\r"),
+            '\t' => written.push_str("\\t"),
+            // Control characters all lie below U+00A0, so four digits hold each.
+            c if c.is_control() => {
+                let _ = write!(written, "\\u{:04x}", u32::from(c));
+            }
+            c => written.push(c),
+        }
+    }
+    written
+}
+
+/// `text` as a `"` string a script writes.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", escaped(text))
+}
+
+/// What `written`, the text of a `"` string up to the cursor, reads, with the escape it ends inside
+/// (empty when none); `None` where the finished string cannot read so: a malformed escape or a
+/// line feed, or a line continuation, whose skipped spaces depend on the string's column.
+fn decoded(written: &str) -> Option<(String, &str)> {
+    let mut text = String::with_capacity(written.len());
+    let mut rest = written;
+    while let Some(c) = rest.chars().next() {
+        if c != '\\' {
+            if c == '\n' {
+                return None;
+            }
+            text.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let digits = match rest[1..].chars().next() {
+            None => return Some((text, rest)),
+            Some(short @ ('\\' | '"' | 'n' | 'r' | 't')) => {
+                text.push(match short {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    c => c,
+                });
+                rest = &rest[2..];
+                continue;
+            }
+            Some('x') => 2,
+            Some('u') => 4,
+            Some('U') => 8,
+            Some(_) => return None,
+        };
+        let hex = &rest[2..];
+        let given = hex
+            .chars()
+            .take(digits)
+            .take_while(char::is_ascii_hexdigit)
+            .count();
+        if given < digits {
+            // Digits still being typed at the end of the text, else a malformed escape.
+            return (given == hex.len()).then_some((text, rest));
+        }
+        let code = u32::from_str_radix(&hex[..digits], 16).ok()?;
+        text.push(char::from_u32(code)?);
+        rest = &hex[digits..];
+    }
+    Some((text, ""))
 }
 
 /// `entries` as Markdown list items, each its signature and summary.
