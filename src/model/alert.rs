@@ -547,7 +547,10 @@ impl Alert {
     /// name that [`AlertInputs::sources`] gives the drawing or TPO level the first condition tests:
     /// the source if it is one, otherwise the level it compares with or the drawings bounding its
     /// channel, joined by `, `, for a position the level reached last (the entry until its exit),
-    /// and empty if it tests none. `value` gives the value of a source at
+    /// and empty if it tests none. `{{level_text}}` gives the text those levels carry beside their
+    /// ratio, a Fibonacci retracement or extension level's text as it was when the alert was
+    /// created or last edited on the chart holding the drawing, joined by `, ` and skipping levels
+    /// without one, empty if none has one. `value` gives the value of a source at
     /// the bar. A value that is missing or not finite becomes `NaN`, a number is written in the
     /// shortest form that reads back the same. A strategy fill alert also fills `{{order_id}}`,
     /// `{{side}}`, `{{quantity}}`, `{{position}}`, `{{market_position}}`,
@@ -607,6 +610,34 @@ impl Alert {
                 output,
             }))
         };
+        // The saved names of the drawing and TPO levels the first condition tests.
+        let levels = || -> Vec<&AlertSourceName> {
+            let tested = match (&self.source, &self.condition) {
+                (_, AlertCondition::Position { levels, progress }) => [
+                    Some(match progress {
+                        AlertPositionProgress::TargetReached => &levels[1],
+                        AlertPositionProgress::StopReached => &levels[2],
+                        _ => &levels[0],
+                    }),
+                    None,
+                    None,
+                ],
+                (AlertSource::Drawing(_) | AlertSource::TPOLevel(_), _) => {
+                    [Some(&self.source), None, None]
+                }
+                _ => self.condition.partners(),
+            };
+            let saved = self.inputs.as_ref().map_or(&[][..], |i| &i.sources);
+            tested
+                .into_iter()
+                .flatten()
+                .filter(|source| {
+                    matches!(source, AlertSource::Drawing(_) | AlertSource::TPOLevel(_))
+                })
+                .filter_map(|source| saved.iter().find(|(s, _)| s == source))
+                .map(|(_, name)| name)
+                .collect()
+        };
         let field = |name: &str| -> Option<String> {
             Some(match name {
                 "symbol" => symbol.to_owned(),
@@ -621,34 +652,16 @@ impl Alert {
                 "close" => number(Some(bar.close)),
                 "volume" => number(Some(bar.volume)),
                 "value" => number(value(&self.source)),
-                "level" => {
-                    let tested = match (&self.source, &self.condition) {
-                        (_, AlertCondition::Position { levels, progress }) => [
-                            Some(match progress {
-                                AlertPositionProgress::TargetReached => &levels[1],
-                                AlertPositionProgress::StopReached => &levels[2],
-                                _ => &levels[0],
-                            }),
-                            None,
-                            None,
-                        ],
-                        (AlertSource::Drawing(_) | AlertSource::TPOLevel(_), _) => {
-                            [Some(&self.source), None, None]
-                        }
-                        _ => self.condition.partners(),
-                    };
-                    let saved = self.inputs.as_ref().map_or(&[][..], |i| &i.sources);
-                    let labels: Vec<_> = tested
-                        .into_iter()
-                        .flatten()
-                        .filter(|source| {
-                            matches!(source, AlertSource::Drawing(_) | AlertSource::TPOLevel(_))
-                        })
-                        .filter_map(|source| saved.iter().find(|(s, _)| s == source))
-                        .map(|(_, label)| label.to_string())
-                        .collect();
-                    labels.join(", ")
-                }
+                "level" => levels()
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "level_text" => levels()
+                    .into_iter()
+                    .filter_map(AlertSourceName::level_text)
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 _ => {
                     if let Some((_, text)) = extra.iter().find(|(key, _)| *key == name) {
                         return Some(text.clone());
@@ -968,7 +981,9 @@ impl Eq for TPOLevelSource {}
 /// [`Display`](std::fmt::Display) gives, so names saved as finished text, as alerts and presets
 /// stored every name before names kept their parts, still match the chart's names. A study's
 /// declared condition also carries the message an alert on it starts with
-/// ([`default_message`](Self::default_message)), which equality ignores.
+/// ([`default_message`](Self::default_message)), which equality ignores. A Fibonacci level's name
+/// also keeps the text the level carries beside its ratio, which `{{level_text}}` reads and
+/// equality ignores.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AlertSourceName(SourceName);
@@ -989,6 +1004,10 @@ enum SourceName {
         /// and in names saved before names kept one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// The text the drawing level carries beside its ratio, as written, for `{{level_text}}`;
+        /// `None` for other sources, levels without one and names saved before names kept it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level_text: Option<String>,
     },
     /// Text translated whole.
     Text(String),
@@ -1011,6 +1030,7 @@ impl AlertSourceName {
             values: owned(values),
             labels: owned(labels),
             message: None,
+            level_text: None,
         })
     }
 
@@ -1022,6 +1042,24 @@ impl AlertSourceName {
             *kept = message.filter(|message| !message.is_empty());
         }
         self
+    }
+
+    /// This name with `text` as the text of its drawing level; a text that is empty or only
+    /// spaces counts as none. A name without parts keeps none.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn with_level_text(mut self, text: Option<String>) -> Self {
+        if let SourceName::Parts { level_text, .. } = &mut self.0 {
+            *level_text = text.filter(|text| !text.trim().is_empty());
+        }
+        self
+    }
+
+    /// The text of the drawing level this name names, as written.
+    fn level_text(&self) -> Option<&str> {
+        match &self.0 {
+            SourceName::Parts { level_text, .. } => level_text.as_deref(),
+            SourceName::Text(_) => None,
+        }
     }
 
     /// The message an alert on this source starts with, as written, placeholders included: the
