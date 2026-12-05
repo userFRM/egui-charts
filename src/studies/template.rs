@@ -469,12 +469,13 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 26] = [
+        const NARROWED: [(&str, &str, InputValue); 27] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
             ("MFI", "period", Length(1)),
+            ("Mass Index", "sum_period", Length(1)),
             ("RCI", "smoothing_deviation", Number(0.0)),
             ("SuperTrend", "multiplier", Number(0.0)),
             ("Woodies CCI", "turbo_length", Length(1)),
@@ -1929,6 +1930,24 @@ impl StudyTemplate {
         {
             let exchange = template.inputs.remove(at);
             template.inputs.insert(0, exchange);
+            changed = true;
+        }
+        // Omitted sums retain the opening length used when these studies were saved.
+        if builtin_source
+            && study == "Mass Index"
+            && declares("ema_period")
+            && declares("sum_period")
+            && !has("sum_period")
+        {
+            template
+                .inputs
+                .push(("sum_period".to_owned(), InputValue::Length(25)));
+            changed = true;
+        }
+        // Earlier Automatic readings used two decimals, including saves that omitted precision.
+        if builtin_source && study == "BBTrend" && !template.settings.bbtrend_symbol_precision {
+            template.settings.precision.get_or_insert(2);
+            template.settings.bbtrend_symbol_precision = true;
             changed = true;
         }
         changed.then_some(template)
