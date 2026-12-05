@@ -52,6 +52,15 @@ pub struct Tick {
     /// Resting order filled by this execution, when supplied by an order-level feed.
     #[serde(default)]
     pub resting_order_id: Option<u64>,
+    /// Best bid when the trade printed, as the feed reported it; `None` when the feed sends no
+    /// quote with its trades. The chart keeps the value unchecked, and
+    /// [`quote_side`](Self::quote_side) decides whether the quote can classify the trade.
+    #[serde(default)]
+    pub bid: Option<f64>,
+    /// Best ask when the trade printed, as the feed reported it; `None` when the feed sends no
+    /// quote with its trades. Kept unchecked, like [`bid`](Self::bid).
+    #[serde(default)]
+    pub ask: Option<f64>,
 }
 
 impl Tick {
@@ -66,6 +75,8 @@ impl Tick {
             conditions: TradeConditions::NONE,
             aggressor_order_id: None,
             resting_order_id: None,
+            bid: None,
+            ask: None,
         }
     }
 
@@ -91,6 +102,35 @@ impl Tick {
     pub fn with_conditions(mut self, conditions: TradeConditions) -> Self {
         self.conditions = conditions;
         self
+    }
+
+    /// Sets [`bid`](Self::bid) and [`ask`](Self::ask). A feed that quotes one side sets the field.
+    pub fn with_bid_ask(mut self, bid: f64, ask: f64) -> Self {
+        (self.bid, self.ask) = (Some(bid), Some(ask));
+        self
+    }
+
+    /// The aggressor side the quote implies: a buy above the midpoint of [`bid`](Self::bid)
+    /// and [`ask`](Self::ask), including at or beyond the ask, and a sell below it. `None` at
+    /// the midpoint, and when the quote cannot classify: a side missing or not finite, or a
+    /// crossed quote whose bid is above its ask. A locked quote, bid equal to ask, classifies
+    /// prices away from it. The supplied [`side`](Self::side) is not consulted.
+    pub fn quote_side(&self) -> Option<OrderSide> {
+        let (bid, ask) = (self.bid?, self.ask?);
+        let spread = ask - bid;
+        if !spread.is_finite() || spread < 0.0 {
+            return None;
+        }
+        let lean = (self.price - bid) - (ask - self.price);
+        // Within a billionth of the spread is the midpoint, so 1.2 ties between 1.1 and 1.3.
+        if !lean.is_finite() || lean.abs() <= spread * 1e-9 {
+            return None;
+        }
+        Some(if lean > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        })
     }
 }
 
@@ -527,5 +567,39 @@ mod tests {
         assert_eq!(level1.ask, 50010.0);
         assert_eq!(level1.bid_size, 1.5);
         assert_eq!(level1.ask_size, 2.0);
+    }
+
+    #[test]
+    fn quote_side_classifies_by_usable_quotes() {
+        use OrderSide::{Buy, Sell};
+        let (inf, nan) = (f64::INFINITY, f64::NAN);
+        for (bid, ask, price, expected) in [
+            (Some(100.0), Some(102.0), 101.7, Some(Buy)),
+            (Some(100.0), Some(102.0), 100.3, Some(Sell)),
+            (Some(100.0), Some(102.0), 101.0, None),
+            (Some(100.0), Some(102.0), 103.0, Some(Buy)),
+            (Some(100.0), Some(102.0), 99.0, Some(Sell)),
+            // The decimal midpoint, which (1.1 + 1.3) / 2 puts above 1.2.
+            (Some(1.1), Some(1.3), 1.2, None),
+            (None, Some(102.0), 101.7, None),
+            (Some(100.0), Some(nan), 101.7, None),
+            (Some(100.0), Some(inf), 101.7, None),
+            (Some(-inf), Some(102.0), 101.7, None),
+            // Crossed.
+            (Some(102.0), Some(100.0), 101.7, None),
+            // Locked.
+            (Some(100.0), Some(100.0), 100.0, None),
+            (Some(100.0), Some(100.0), 100.5, Some(Buy)),
+            (Some(-2.0), Some(-1.0), -1.2, Some(Buy)),
+        ] {
+            // The supplied side, a sell, never decides.
+            let mut trade = Tick::new(Utc::now(), price, 1.0, Some(Sell));
+            (trade.bid, trade.ask) = (bid, ask);
+            assert_eq!(
+                trade.quote_side(),
+                expected,
+                "bid {bid:?}, ask {ask:?}, price {price}"
+            );
+        }
     }
 }
