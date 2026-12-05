@@ -170,7 +170,8 @@ impl DrawingPropertiesDialog {
                             .resolve(chart)
                             .unwrap_or_default()
                             .is_empty()
-                        || self.props.template.is_some();
+                        || self.props.template.is_some()
+                        || self.props.fork_color_pick.is_some();
                     if !changed {
                         self.error = None;
                         return action;
@@ -227,7 +228,9 @@ impl DrawingPropertiesDialog {
                 .iter()
                 .zip(&original.times)
                 .map(|(point, time)| {
-                    time.and_then(|time| chart.drawing_point_at(time, point.price))
+                    // Only a slot that no longer has its time moves: bars can share a time.
+                    time.filter(|&time| chart.index_to_time(f64::from(point.bar_idx)) != Some(time))
+                        .and_then(|time| chart.drawing_point_at(time, point.price))
                         .filter(|mapped| mapped.bar_idx != point.bar_idx)
                         .unwrap_or(*point)
                 })
@@ -284,6 +287,7 @@ impl DrawingPropertiesDialog {
                 drawing.time_axis_label = old.time_axis_label;
                 drawing.elliott_degree = old.elliott_degree;
                 drawing.elliott_show_wave = old.elliott_show_wave;
+                drawing.brush_smooth = old.brush_smooth;
                 drawing.font_weight = old.font_weight;
                 drawing.italic = old.italic;
                 drawing.text_wrap = old.text_wrap;
@@ -366,6 +370,7 @@ impl DrawingPropertiesDialog {
         }
         let d = &template.settings;
         self.props.color = d.color32();
+        self.props.fork_color_pick = None;
         self.props.line_width = d.stroke_width;
         self.props.line_style = d.line_style;
         self.props.fill_color = d.fill_color32();
@@ -555,6 +560,7 @@ impl DrawingPropertiesDialog {
                             &mut self.coordinates,
                             self.props.tick_size,
                             self.vwap_estimated,
+                            &mut self.props.fork_color_pick,
                         );
                     }
                 }

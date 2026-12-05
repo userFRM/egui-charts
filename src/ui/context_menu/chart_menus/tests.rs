@@ -2175,6 +2175,9 @@ fn tpo_profile_menu_merges_splits_and_resets_sessions() {
         assert!(TpoMenu::open(&study_chart, pos).is_some());
         study_chart.set_indicators_hidden(true);
         assert!(TpoMenu::open(&study_chart, pos).is_none());
+        study_chart.set_indicators_hidden(false);
+        study_chart.set_editable_indicators_hidden(true);
+        assert!(TpoMenu::open(&study_chart, pos).is_none());
 
         // Custom hours keep only 00:30 and 01:00 of each day. Their first bar starts A,
         // independently of the midnight bar that the chart still shows.
