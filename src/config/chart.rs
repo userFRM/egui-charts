@@ -917,7 +917,7 @@ impl ChartConfig {
     /// The opacity of the legend rows' backdrop: `indicator_backdrop_opacity` while
     /// `show_indicator_backdrop` is on, else 0.
     pub(crate) fn indicator_backdrop(&self) -> f32 {
-        if self.show_indicator_backdrop {
+        if self.show_indicator_backdrop && !self.indicator_backdrop_opacity.is_nan() {
             self.indicator_backdrop_opacity
         } else {
             0.0

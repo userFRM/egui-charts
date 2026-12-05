@@ -928,6 +928,9 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
     frame(&ctx, &mut chart, 0.4, vec![]);
     let painted = shapes(&ctx, &mut chart, 0.5, vec![]);
     assert!(backed(&painted, "SMA") && backed(&painted, "RSI"));
+    chart.config_mut().indicator_backdrop_opacity = f32::NAN;
+    let painted = shapes(&ctx, &mut chart, 0.6, vec![]);
+    assert!(!backed(&painted, "SMA") && !backed(&painted, "RSI"));
 }
 
 /// Narrow charts read the close against its previous trading session, with OHLC available.
