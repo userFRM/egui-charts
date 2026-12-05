@@ -1784,9 +1784,12 @@ impl Indicator for ConfiguredStudy {
             .map(|time| source.clock.bar_open(time));
         self.aligned_bars.clear();
         // A study showing a longer interval at its closes leaves the chart bars between them
-        // without a value.
+        // without a value. Seed `confirmed` with any interval bar already closed by `data[0]`'s
+        // open so warm-up history and evicted bars do not emit a false point on `data[0]`.
         let closes_only = self.settings.closes_only && self.wait_for_close && longer;
-        let mut confirmed = None;
+        let mut confirmed = data.first().filter(|_| closes_only).and_then(|bar| {
+            source.closed_on(&self.clock, true, self.clock.bar_open(bar.time), true)
+        });
         for (at, bar) in data.iter().enumerate() {
             let held = source.bar_on(&self.clock, bar.time).is_some()
                 || forming.is_some_and(|open| source.slot_on(&self.clock, bar.time) == open);
@@ -4246,12 +4249,15 @@ mod tests {
             .enumerate()
             .map(|(at, close)| bar(Timeframe::Min5, at, close))
             .collect();
-        let run = |study: &mut dyn Indicator, len: usize, wait: bool| {
+        let run_range = |study: &mut dyn Indicator, range: std::ops::Range<usize>, wait: bool| {
             study.set_timeframe(Timeframe::Min1);
             study
                 .set_input("wait_for_close", InputValue::Toggle(wait))
                 .unwrap();
-            let chart: Vec<_> = (0..len).map(|at| bar(Timeframe::Min1, at, 1.0)).collect();
+            let chart: Vec<_> = range
+                .clone()
+                .map(|at| bar(Timeframe::Min1, at, 1.0))
+                .collect();
             let request = study.data_requests().remove(0);
             study.update_data(
                 &chart,
@@ -4259,14 +4265,14 @@ mod tests {
                 &[StudyData {
                     request,
                     // The interval bars opened before the chart's newest bar closes.
-                    bars: &five[..len.div_ceil(5)],
+                    bars: &five[..range.end.div_ceil(5)],
                     clock: BarClock::new(Timeframe::Min5),
                     instrument: None,
                     timeframe: Timeframe::Min5,
                     chart: None,
                 }],
             );
-            (0..len)
+            (0..chart.len())
                 .map(|at| {
                     assert_eq!(study.plot_value(0, at), study.values().value(0, at), "{at}");
                     // Nine decimals: the recursion rounds 2540/81 one ulp below it.
@@ -4274,6 +4280,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let run =
+            |study: &mut dyn Indicator, len: usize, wait: bool| run_range(study, 0..len, wait);
         let mut study = ConfiguredStudy::new(Box::new(KAMA::new(1)));
         study.set_timeframe(Timeframe::Min1);
         study
@@ -4336,6 +4344,34 @@ mod tests {
             run(older.as_mut(), 20, true),
             repeated(20, s2),
             "older, waiting"
+        );
+        // Warm-up bars already closed before the chart starts, or evicted before the next update,
+        // do not appear on data[0]; a bar that closes on data[0] still does.
+        let expected_after_11 = at(&[(3, s2)], 9);
+        assert_eq!(expected_after_11, closes[11..20]);
+        assert_eq!(
+            run_range(&mut study, 11..20, true),
+            expected_after_11,
+            "mid-interval chart start with warm-up bars"
+        );
+        assert_eq!(
+            run_range(&mut study, 9..20, true),
+            closes[9..20],
+            "chart starts on an interval close"
+        );
+        assert_eq!(run(&mut study, 20, true), closes, "full before eviction");
+        assert!(study.remove_oldest_bars(11));
+        let evicted: Vec<_> = (0..9)
+            .map(|at| {
+                assert_eq!(study.plot_value(0, at), study.values().value(0, at), "{at}");
+                study.plot_value(0, at).map(|value| (value * 1e9).round())
+            })
+            .collect();
+        assert_eq!(evicted, expected_after_11, "right after remove_oldest_bars");
+        assert_eq!(
+            run_range(&mut study, 11..20, true),
+            expected_after_11,
+            "update_data after remove_oldest_bars"
         );
     }
 
