@@ -199,7 +199,7 @@ impl LiveFeed {
             dividend: DemoSymbol::has_hours(symbol)
                 .then(|| (dividend_date(symbol, now), dividend_factor(symbol))),
             hours: DemoSymbol::hours(symbol),
-            roll: (symbol == CONTINUOUS_FUTURES).then(|| roll_date(now)),
+            roll: (spec.symbol == CONTINUOUS_FUTURES).then(|| roll_date(now)),
             back_adjust: false,
             settlement_as_close: true,
             subscription: None,
@@ -414,9 +414,7 @@ impl LiveFeed {
         sim.back_adjust = back_adjust;
         sim.settlement_as_close = settlement_as_close;
         for feed in &sim.streams {
-            if feed.state().subscription.is_none() {
-                feed.set_futures(back_adjust, settlement_as_close);
-            }
+            feed.set_futures(back_adjust, settlement_as_close);
         }
         changed
     }
@@ -573,6 +571,7 @@ impl LiveFeed {
             source.symbol == sim.symbol
                 && source.cents == sim.cents
                 && source.adjusted == sim.adjusted
+                && source.back_adjust == sim.back_adjust
         }) {
             feed.read_recording(events);
         } else {
@@ -4160,5 +4159,119 @@ mod tests {
         assert!(scroll_to(&mut app, "Pre-market").is_some());
         assert!(scroll_to(&mut app, "Electronic trading hours").is_none());
         app.settings_dialog.close();
+    }
+
+    /// Toggling futures choices updates subscribed streams for multi-timeframe study history,
+    /// `read_recording` matches `back_adjust`, and continuous-futures generation ignores ticker case.
+    #[test]
+    fn futures_choices_update_subscribed_streams_recordings_and_lowercase_symbol() {
+        use egui_charts::studies::{PivotPoints, PivotTimeframe};
+
+        let now: DateTime<Utc> = "2026-11-18T15:30:00Z".parse().unwrap();
+        let roll: DateTime<Utc> = "2026-11-16T23:00:00Z".parse().unwrap();
+        let ctx = egui::Context::default();
+
+        // 1. Subscribed stream + multi-timeframe study (PivotPoints requesting Day1 on an Hour1
+        // INDEXF1! chart): toggling back_adjust_futures before reload_feed must update streams[0]
+        // so the study's archive daily bars before roll_date shift by +20.0.
+        let feed = Arc::new(ready_feed(CONTINUOUS_FUTURES, now));
+        feed.set_view(SessionType::ETH, false);
+        let mut chart = ChartBuilder::new()
+            .with_feed(feed.clone())
+            .with_symbol(CONTINUOUS_FUTURES)
+            .with_timeframe(Timeframe::Hour1)
+            .with_initial_bars(200)
+            .build();
+        chart.set_extended_hours(true);
+        let study_id = chart.add_indicator(Box::new(
+            PivotPoints::new().with_timeframe(PivotTimeframe::Weekly),
+        ));
+        let pump = |feed: &LiveFeed, chart: &mut Chart| {
+            load_chart(feed, chart, &ctx);
+            for _ in 0..4 {
+                super::super::tests::finish_feed(feed);
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    chart.show(ui);
+                })
+                .drop_without_applying_deltas();
+            }
+        };
+        pump(&feed, &mut chart);
+        let first_pivot = |chart: &Chart| {
+            let bars = chart.bars(SeriesId::MAIN);
+            let (_, ind) = chart
+                .indicators()
+                .find(|(id, _)| *id == study_id)
+                .expect("PivotPoints study");
+            bars.iter()
+                .enumerate()
+                .find_map(|(i, bar)| {
+                    let value = ind.values().value(0, i)?;
+                    (bar.time < roll && value.is_finite()).then_some((bar.time, value))
+                })
+                .expect("pre-roll daily pivot")
+        };
+        let (bar_time, raw_pivot) = first_pivot(&chart);
+        // Confirm the main stream is subscribed before toggling futures choices.
+        assert!(
+            feed.state()
+                .streams
+                .iter()
+                .any(|stream| stream.state().subscription.is_some()),
+            "expected an active subscribed child stream"
+        );
+        assert!(feed.set_futures(true, true));
+        chart.reload_feed();
+        pump(&feed, &mut chart);
+        let (adj_time, adj_pivot) = first_pivot(&chart);
+        assert_eq!(adj_time, bar_time);
+        assert!(
+            (adj_pivot - (raw_pivot + 20.0)).abs() < 1e-6,
+            "pre-roll daily study pivot must shift by +20.0: raw={raw_pivot} adj={adj_pivot}"
+        );
+
+        // 2. read_recording must require source.back_adjust == sim.back_adjust.
+        let rec_feed = ready_feed(CONTINUOUS_FUTURES, now);
+        let stream = rec_feed.fork();
+        stream.state().capture.push(
+            CONTINUOUS_FUTURES,
+            now,
+            egui_charts::data::MarketEvent::OrderSnapshot {
+                sequence: 0,
+                orders: Vec::new(),
+            },
+        );
+        stream.state().capture.push(
+            CONTINUOUS_FUTURES,
+            now,
+            egui_charts::data::MarketEvent::Trade(Tick::new(now, 5_100.0, 1.0, None)),
+        );
+        {
+            let mut sim = rec_feed.state();
+            sim.back_adjust = true;
+            sim.streams.push(stream);
+        }
+        let mut events = Vec::new();
+        rec_feed.read_recording(&mut events);
+        assert!(
+            events.is_empty(),
+            "read_recording must not read a child stream with a different back_adjust basis"
+        );
+        rec_feed.state().streams[0].state().back_adjust = true;
+        rec_feed.read_recording(&mut events);
+        assert_eq!(events.len(), 2);
+
+        // 3. LiveFeed::generate must recognise CONTINUOUS_FUTURES case-insensitively.
+        let lower = LiveFeed::generate("indexf1!", now);
+        assert!(
+            lower.state().roll.is_some(),
+            "lowercase indexf1! must still carry the continuous contract roll"
+        );
+        let clock = BarClock::new(Timeframe::Day1);
+        let raw_days = lower.snapshot(Timeframe::Day1, clock.clone(), true);
+        lower.set_futures(true, true);
+        let adj_days = lower.snapshot(Timeframe::Day1, clock, true);
+        assert!(raw_days[10].time < roll);
+        assert!((adj_days[10].close - (raw_days[10].close + 20.0)).abs() < 1e-6);
     }
 }

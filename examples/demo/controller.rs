@@ -16712,6 +16712,75 @@ mod tests {
         assert!(extra_bars.len() > 1 && extra_bars[0].time < roll);
         assert_eq!(extra_bars, &b0[b0.len() - extra_bars.len()..]);
 
+        // Restoring a two-chart layout whose extra slot changes back_adjust_futures on INDEXF1!
+        // (keeping symbol, interval, session and conversion unchanged) must reload that extra
+        // chart's stream and multi-timeframe study cleanly across `settle`.
+        {
+            use egui_charts::studies::{PivotPoints, PivotTimeframe};
+
+            let first_pivot = |chart: &Chart| {
+                let bars = chart.bars(SeriesId::MAIN);
+                let (_, ind) = chart
+                    .indicators()
+                    .find(|(_, ind)| ind.name() == "Pivot Points Standard")
+                    .expect("PivotPoints study");
+                bars.iter()
+                    .enumerate()
+                    .find_map(|(i, bar)| {
+                        let value = ind.values().value(0, i)?;
+                        (bar.time < roll && value.is_finite()).then_some((bar.time, value))
+                    })
+                    .expect("pre-roll daily pivot")
+            };
+
+            app.activate_chart_slot(1);
+            app.switch_timeframe(Timeframe::Hour1);
+            app.chart.add_indicator(Box::new(
+                PivotPoints::new().with_timeframe(PivotTimeframe::Weekly),
+            ));
+            settle(&mut app, &ctx);
+            let (pivot_time, raw_pivot) = first_pivot(&app.chart);
+            let mut state = app.chart_settings_state();
+            state.back_adjust_futures = true;
+            app.apply_chart_settings(state);
+            settle(&mut app, &ctx);
+            let (adj_time, adj_pivot) = first_pivot(&app.chart);
+            assert_eq!(adj_time, pivot_time);
+            assert!((adj_pivot - (raw_pivot + 20.0)).abs() < 1e-6);
+
+            app.activate_chart_slot(0);
+            settle(&mut app, &ctx);
+            let saved_two = app.capture_layout().unwrap();
+            let tab_name = app.layout_tabs[app.layout_tab].name.clone();
+            app.storage
+                .save_layout_groups(&tab_name, &app.layout_groups())
+                .unwrap();
+
+            // Put slot 1 back to unadjusted raw prices and settle it while inactive.
+            app.activate_chart_slot(1);
+            let mut state = app.chart_settings_state();
+            state.back_adjust_futures = false;
+            app.apply_chart_settings(state);
+            settle(&mut app, &ctx);
+            assert!((first_pivot(&app.chart).1 - raw_pivot).abs() < 1e-6);
+            app.activate_chart_slot(0);
+            settle(&mut app, &ctx);
+
+            // Restore the two-chart layout: slot 1's extra chart switches back_adjust_futures on
+            // while symbol, interval, session and conversion stay unchanged.
+            assert!(app.restore_layout(tab_name, saved_two, Ok(Vec::new())));
+            settle(&mut app, &ctx);
+            let restored_extra = &app.extra_charts[0].chart;
+            assert!(ChartSettingsState::from_chart(restored_extra).back_adjust_futures);
+            let (restored_time, restored_pivot) = first_pivot(restored_extra);
+            assert_eq!(restored_time, pivot_time);
+            assert!(
+                (restored_pivot - (raw_pivot + 20.0)).abs() < 1e-6,
+                "extra chart study pivot must shift by +20.0 after restore_layout: raw={raw_pivot} restored={restored_pivot}"
+            );
+            app.ensure_chart_slots(ChartLayoutMode::Single);
+        }
+
         app.switch_symbol("INDEXFZ2026");
         settle(&mut app, &ctx);
         let dated_adj = bars(&app);

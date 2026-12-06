@@ -976,7 +976,9 @@ impl DemoApp {
                 };
                 let target = &mut self.extra_charts[index];
                 target.live.set_symbol(target.chart.symbol());
-                super::follow_futures_choices(&target.chart, &target.live);
+                if super::follow_futures_choices(&target.chart, &target.live) {
+                    target.chart.reload_feed();
+                }
                 target.chart.set_data(
                     SeriesId::MAIN,
                     target.live.snapshot(
