@@ -3070,7 +3070,7 @@ fn pattern_marks_and_boundaries_name_their_patterns_on_hover() {
         (90.0, 92.0, 88.0, 90.0),
         (90.5, 91.75, 90.25, 91.5),
     ];
-    let rows: [(usize, f64, &[&str]); 6] = [
+    let rows: [(usize, f64, &[&str]); 7] = [
         (
             1,
             96.0,
@@ -3078,7 +3078,8 @@ fn pattern_marks_and_boundaries_name_their_patterns_on_hover() {
         ),
         (1, 100.0, &[]),
         (3, 97.0, &["Spinning Top White"]),
-        (5, 92.0, &["Falling Window - Bearish", "Doji"]),
+        (5, 92.0, &["Falling Window - Bearish"]),
+        (5, 88.0, &["Doji"]),
         (2, 100.75, &[]),
         (2, 99.25, &[]),
     ];
