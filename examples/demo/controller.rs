@@ -18511,7 +18511,7 @@ mod tests {
     /// Image settings in the demo offer Name and Change picture and stage the host's picture
     /// answer until the dialog applies it as one undoable step.
     #[test]
-    fn image_settings_rename_and_change_picture_in_the_demo() {
+    fn image_settings_offer_name_and_change_picture_in_the_demo() {
         use chrono::{TimeZone, Utc};
         use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType as Tool, ImageConfig};
         use egui_charts::ui::dialogs::PropertiesTab;
