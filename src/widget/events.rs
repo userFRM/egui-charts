@@ -287,8 +287,10 @@ pub enum ChartEvent {
         /// Its [`PostLink::link`](crate::model::PostLink::link).
         link: String,
     },
-    /// The user placed an image or dropped picture files on the price pane. Answer with
-    /// [`Chart::set_drawing_image`]; until then the image shows its placeholder.
+    /// The user placed an image, dropped picture files on the price pane or chose Change picture
+    /// in an image's settings. Answer with [`Chart::set_drawing_image`]; until then a placed
+    /// image shows its placeholder, and a changed picture waits in the settings until they are
+    /// applied.
     #[cfg(feature = "drawings")]
     #[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
     ImageRequested(ImageRequest),
@@ -377,8 +379,8 @@ pub enum ChartEvent {
 
 /// An image drawing waiting for its picture, from [`ChartEvent::ImageRequested`].
 ///
-/// The chart reads no file and opens no dialog. For a placed image, `file` is `None` and the
-/// host may offer a file chooser; for a dropped file it holds egui's handle, which gives the
+/// The chart reads no file and opens no dialog. For a placed image or Change picture, `file`
+/// is `None` and the host may offer a file chooser; for a dropped file it holds egui's handle, which gives the
 /// path on native platforms and the bytes on the web. Treat the file as untrusted: check its
 /// size, format and pixel dimensions before loading it, then call [`Chart::set_drawing_image`]
 /// with an address the host's image loaders resolve.
@@ -389,7 +391,8 @@ pub enum ChartEvent {
 pub struct ImageRequest {
     /// Id of the image drawing to answer.
     pub drawing: usize,
-    /// The dropped file, or `None` when the user placed the image with the tool.
+    /// The dropped file, or `None` when the user placed the image with the tool or chose Change
+    /// picture.
     pub file: Option<egui::DroppedFileHandle>,
 }
 
@@ -433,6 +436,10 @@ pub(super) struct HostEvents {
     pub(super) touch_position: Option<Option<Pos2>>,
     #[cfg(feature = "drawings")]
     dropped_images: Vec<egui::DroppedFileHandle>,
+    /// The image whose settings asked for a new picture with Change picture, and the host's answer
+    /// once given: its address and frame size in points.
+    #[cfg(feature = "ui")]
+    pub(super) picture_change: Option<(usize, Option<(String, [f32; 2])>)>,
 }
 
 /// The study state that host notifications compare.

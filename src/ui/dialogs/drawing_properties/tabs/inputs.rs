@@ -11,6 +11,7 @@ use crate::data::{ProfileDisplay, ProfilePlacement, VolumeProfileConfig};
 use crate::localization as l10n;
 use crate::model::{LineStyle, PriceSource};
 use crate::theme::ThemeExt;
+use crate::tokens::DESIGN_TOKENS;
 use crate::ui_kit::color_picker::keep_opacity;
 use crate::ui_kit::ext::UiExt;
 use crate::ui_kit::{ColorPicker, ColorPickerState, FormGrid, buttons::Button};
@@ -62,6 +63,49 @@ impl InputsTab {
         )
     }
 
+    /// The image's name, Change picture and opacity. Returns whether Change picture was clicked.
+    pub(crate) fn image(ui: &mut Ui, drawing: &mut Drawing, name: &mut String) -> bool {
+        ui.space_md();
+        let mut config = drawing.image.unwrap_or_default();
+        let mut percent = f32::from(config.opacity) * 100.0 / 255.0;
+        let mut change_picture = false;
+        FormGrid::new("image_inputs").show(ui, |ui| {
+            let label = ui.label(l10n::text(ui.ctx(), "Name"));
+            ui.add(
+                egui::TextEdit::singleline(name)
+                    .desired_width(DESIGN_TOKENS.sizing.dialog.input_width),
+            )
+            .labelled_by(label.id);
+            ui.end_row();
+
+            let label = ui.label(l10n::text(ui.ctx(), "Picture"));
+            ui.label_inputs_by(label.id, |ui| {
+                change_picture = Button::new("Change picture…")
+                    .secondary()
+                    .show(ui)
+                    .clicked();
+            });
+            ui.end_row();
+
+            let label = ui.label(l10n::text(ui.ctx(), "Opacity"));
+            ui.label_inputs_by(label.id, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut percent)
+                        .range(0.0..=100.0)
+                        .max_decimals(1)
+                        .suffix("%"),
+                )
+            });
+            ui.end_row();
+        });
+        let opacity = (percent * 255.0 / 100.0).round() as u8;
+        if opacity != config.opacity {
+            config.opacity = opacity;
+            drawing.image = Some(config);
+        }
+        change_picture
+    }
+
     pub(crate) fn show(
         ui: &mut Ui,
         drawing: &mut Drawing,
@@ -73,27 +117,6 @@ impl InputsTab {
     ) {
         ui.space_md();
         match drawing.tool_type {
-            Tool::Image => {
-                let mut config = drawing.image.unwrap_or_default();
-                let mut percent = f32::from(config.opacity) * 100.0 / 255.0;
-                FormGrid::new("image_inputs").show(ui, |ui| {
-                    let label = ui.label(l10n::text(ui.ctx(), "Opacity"));
-                    ui.label_inputs_by(label.id, |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut percent)
-                                .range(0.0..=100.0)
-                                .max_decimals(1)
-                                .suffix("%"),
-                        )
-                    });
-                    ui.end_row();
-                });
-                let opacity = (percent * 255.0 / 100.0).round() as u8;
-                if opacity != config.opacity {
-                    config.opacity = opacity;
-                    drawing.image = Some(config);
-                }
-            }
             Tool::FibonacciRetracement
             | Tool::FibonacciExtension
             | Tool::FibonacciChannel

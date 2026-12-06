@@ -43,6 +43,7 @@ pub struct DrawingPropertiesDialog {
     saving_template: bool,
     default_template: Option<DrawingTemplate>,
     custom_tool: Option<crate::drawings::RegisteredDrawingTool>,
+    picture_requested: bool,
     /// Validation error from the most recent edit.
     pub error: Option<String>,
 }
@@ -72,12 +73,14 @@ impl DrawingPropertiesDialog {
             saving_template: false,
             default_template: None,
             custom_tool: None,
+            picture_requested: false,
         }
     }
 
     /// Open the dialog for a specific drawing
     pub fn open(&mut self, id: DrawingId, name: String, props: DrawingProps) {
         self.custom_tool = None;
+        self.picture_requested = false;
         self.is_open = true;
         self.drawing_id = Some(id);
         self.drawing_name = name;
@@ -121,16 +124,37 @@ impl DrawingPropertiesDialog {
     /// Preview validated edits while open; Ok commits one undoable edit and Cancel restores
     /// the original properties. Apply is a notification the host must not apply a second time.
     /// Call every frame, including after closing externally, to restore an unfinished preview.
+    /// Change picture asks the host through the chart's `ImageRequested` event; the picture it
+    /// gives is previewed and applied or dropped with the other edits. Hosts that call `show`
+    /// alone instead of `show_and_apply` get no picture change.
     pub fn show_and_apply(
         &mut self,
         ctx: &Context,
         chart: &mut crate::widget::Chart,
     ) -> DrawingPropertiesAction {
-        self.vwap_estimated = self
-            .drawing_id
-            .filter(|_| self.is_open)
-            .and_then(|id| chart.vwap_estimated_bars(id.0));
+        let open = self.drawing_id.filter(|_| self.is_open);
+        self.vwap_estimated = open.and_then(|id| chart.vwap_estimated_bars(id.0));
+        // The host's answer to Change picture joins the staged edits, previewed below.
+        if let Some((uri, size)) = chart.take_picture_change(open.map(|id| id.0))
+            && let Some(template) = &mut self.props.tool_settings
+        {
+            self.props.label.clone_from(&uri);
+            template.settings.text = Some(uri);
+            template
+                .settings
+                .image
+                .get_or_insert_with(Default::default)
+                .size = Some(size);
+            ctx.request_repaint();
+        }
         let action = self.show(ctx);
+        if std::mem::take(&mut self.picture_requested)
+            && self.is_open
+            && let Some(id) = self.drawing_id
+        {
+            chart.request_picture_change(id.0);
+            ctx.request_repaint();
+        }
         // Each frame edits the drawings as they were before the preview, as Ok does.
         self.restore_preview(chart);
         if let DrawingPropertiesAction::Apply(id, props) = &action {
@@ -251,7 +275,9 @@ impl DrawingPropertiesDialog {
                 drawing.fill_color = old.fill_color;
                 drawing.extend_left = old.extend_left;
                 drawing.extend_right = old.extend_right;
+                let picture_previewed = drawing.text != old.text;
                 drawing.text = old.text;
+                drawing.label = old.label;
                 drawing.font_size = old.font_size;
                 drawing.glyph_angle = old.glyph_angle;
                 drawing.timeframe_visibility = old.timeframe_visibility;
@@ -263,8 +289,11 @@ impl DrawingPropertiesDialog {
                 drawing.projection = old.projection;
                 drawing.table = old.table;
                 drawing.forecast = old.forecast;
-                // Only the opacity is previewed; a corner drag may have resized the frame since.
-                if let Some(image) = &mut drawing.image {
+                // A previewed picture brings its frame back; otherwise only the opacity was
+                // previewed and a corner drag may have resized the frame since.
+                if picture_previewed {
+                    drawing.image = old.image;
+                } else if let Some(image) = &mut drawing.image {
                     image.opacity = old.image.map_or(255, |c| c.opacity);
                 }
                 drawing.position_size = old.position_size;
@@ -367,6 +396,13 @@ impl DrawingPropertiesDialog {
             && !current.settings.tool_type.supports_text()
         {
             template.settings.text.clone_from(&current.settings.text);
+            if let Some(size) = current.settings.image.and_then(|image| image.size) {
+                template
+                    .settings
+                    .image
+                    .get_or_insert_with(Default::default)
+                    .size = Some(size);
+            }
         }
         let d = &template.settings;
         self.props.color = d.color32();
@@ -553,15 +589,23 @@ impl DrawingPropertiesDialog {
                     let color = self.props.color_rgba();
                     if let Some(template) = &mut self.props.tool_settings {
                         template.settings.color = color;
-                        InputsTab::show(
-                            ui,
-                            &mut template.settings,
-                            &mut state.level_pickers,
-                            &mut self.coordinates,
-                            self.props.tick_size,
-                            self.vwap_estimated,
-                            &mut self.props.fork_color_pick,
-                        );
+                        if template.settings.tool_type == crate::drawings::DrawingToolType::Image {
+                            self.picture_requested |= InputsTab::image(
+                                ui,
+                                &mut template.settings,
+                                self.props.name.get_or_insert_with(String::new),
+                            );
+                        } else {
+                            InputsTab::show(
+                                ui,
+                                &mut template.settings,
+                                &mut state.level_pickers,
+                                &mut self.coordinates,
+                                self.props.tick_size,
+                                self.vwap_estimated,
+                                &mut self.props.fork_color_pick,
+                            );
+                        }
                     }
                 }
                 PropertiesTab::Coordinates => CoordinatesTab::show(ui, &mut self.coordinates),
@@ -1451,10 +1495,146 @@ mod tests {
         }
     }
 
-    /// A previewed image opacity is restored by Cancel and committed by Ok as one undo step,
-    /// without touching a frame resized while the dialog is open.
+    /// Name, picture and opacity edits of an image preview, Cancel restores them, Ok commits them
+    /// as one undo step on the same drawing, and a picture answer after the dialog closes is an
+    /// ordinary one.
     #[test]
-    fn image_opacity_preview_restores_or_commits_once() {
+    fn image_settings_preview_restore_or_commit_once() {
+        let send_key = |dialog: &mut DrawingPropertiesDialog,
+                        chart: &mut Chart,
+                        ctx: &Context,
+                        key: Key,
+                        modifiers: Modifiers| {
+            for pressed in [true, false] {
+                frame(
+                    dialog,
+                    chart,
+                    ctx,
+                    vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                );
+            }
+        };
+        let assert_size = |actual: Option<[f32; 2]>, expected: [f32; 2], context: &str| {
+            let actual = actual.expect(context);
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-3,
+                    "{context}: {actual:?} != {expected:?}"
+                );
+            }
+        };
+        for finish in ["Ok", "Cancel"] {
+            let ctx = Context::default();
+            let mut chart = Chart::new(BarData::new());
+            let mut picture = Drawing::new(7, Tool::Image);
+            picture.stored_id = Some("saved-logo".into());
+            picture.chart_points = vec![ChartPoint::new(2.0, 100.0)];
+            picture.text = Some("test://a".into());
+            picture.label = Some("Logo".into());
+            let mut config = crate::drawings::ImageConfig::default();
+            config.size = Some([64.0, 32.0]);
+            config.opacity = 128;
+            picture.image = Some(config);
+            let stored_id = picture.stored_id.clone();
+            chart.drawings_mut().drawings.push(picture);
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            dialog.active_tab = PropertiesTab::Inputs;
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            click(&mut dialog, &mut chart, &ctx, "Logo");
+            send_key(&mut dialog, &mut chart, &ctx, Key::End, Modifiers::NONE);
+            frame(
+                &mut dialog,
+                &mut chart,
+                &ctx,
+                vec![Event::Text(" 2".into())],
+            );
+            click(&mut dialog, &mut chart, &ctx, "Change picture…");
+            let requests: Vec<_> = chart
+                .drain_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    crate::widget::ChartEvent::ImageRequested(request) => Some(request),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(requests.len(), 1, "{finish}: {requests:?}");
+            assert!(
+                requests[0].drawing == 7 && requests[0].file.is_none(),
+                "{finish}: {:?}",
+                requests[0]
+            );
+            assert_eq!(
+                chart.set_drawing_image(7, "test://b", egui::vec2(400.0, 200.0)),
+                Ok(()),
+                "{finish}"
+            );
+            assert_eq!(
+                chart.drawings().drawings[0].text.as_deref(),
+                Some("test://a"),
+                "{finish}"
+            );
+            assert!(!chart.can_undo(), "{finish}");
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            let preview = &chart.drawings().drawings[0];
+            assert_eq!(preview.text.as_deref(), Some("test://b"), "{finish}");
+            assert_size(preview.image.unwrap().size, [240.0, 120.0], finish);
+            assert_eq!(preview.image.unwrap().opacity, 128, "{finish}");
+            assert_eq!(preview.label.as_deref(), Some("Logo 2"), "{finish}");
+            assert!(!chart.can_undo(), "{finish}");
+            let settings = &mut dialog.props.tool_settings.as_mut().unwrap().settings;
+            settings.image.get_or_insert_with(Default::default).opacity = 64;
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            // Leave an unanswered picture request pending when closing so staging must end on close.
+            click(&mut dialog, &mut chart, &ctx, "Change picture…");
+            let _ = chart.drain_events();
+            click(&mut dialog, &mut chart, &ctx, finish);
+            if finish == "Cancel" {
+                let drawing = &chart.drawings().drawings[0];
+                assert_eq!(drawing.text.as_deref(), Some("test://a"));
+                assert_eq!(drawing.image.unwrap().size, Some([64.0, 32.0]));
+                assert_eq!(drawing.image.unwrap().opacity, 128);
+                assert_eq!(drawing.label.as_deref(), Some("Logo"));
+                assert!(!chart.can_undo());
+            } else {
+                assert_eq!(chart.drawings().drawings.len(), 1);
+                let drawing = &chart.drawings().drawings[0];
+                assert_eq!(drawing.id, 7);
+                assert_eq!(drawing.stored_id, stored_id);
+                assert_eq!(drawing.text.as_deref(), Some("test://b"));
+                assert_size(drawing.image.unwrap().size, [240.0, 120.0], finish);
+                assert_eq!(drawing.image.unwrap().opacity, 64);
+                assert_eq!(drawing.label.as_deref(), Some("Logo 2"));
+                assert!(chart.undo());
+                let drawing = &chart.drawings().drawings[0];
+                assert_eq!(drawing.text.as_deref(), Some("test://a"));
+                assert_eq!(drawing.image.unwrap().size, Some([64.0, 32.0]));
+                assert_eq!(drawing.image.unwrap().opacity, 128);
+                assert_eq!(drawing.label.as_deref(), Some("Logo"));
+                assert!(!chart.can_undo());
+            }
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            assert_eq!(
+                chart.set_drawing_image(7, "test://c", egui::vec2(10.0, 10.0)),
+                Ok(()),
+                "{finish}"
+            );
+            assert_eq!(
+                chart.drawings().drawings[0].text.as_deref(),
+                Some("test://c"),
+                "{finish}"
+            );
+            assert!(chart.can_undo(), "{finish}");
+        }
+        // Without a picture change, a frame resized while the dialog is open survives Cancel and
+        // an opacity-only Ok.
         for finish in ["Ok", "Cancel"] {
             let ctx = Context::default();
             let mut chart = Chart::new(BarData::new());
@@ -1488,6 +1668,59 @@ mod tests {
                 "{finish}"
             );
             assert!(!chart.can_undo(), "{finish}");
+        }
+        // In a multi-selection of images, only the opened image takes the edited name and picture,
+        // and a blank name clears its label.
+        {
+            let ctx = Context::default();
+            let mut chart = Chart::new(BarData::new());
+            for (id, uri, label, size, opacity) in [
+                (7, "test://a", "Logo", [64.0, 32.0], 128),
+                (8, "test://peer", "Peer", [80.0, 40.0], 200),
+            ] {
+                let mut picture = Drawing::new(id, Tool::Image);
+                picture.chart_points = vec![ChartPoint::new(2.0, 100.0)];
+                picture.text = Some(uri.into());
+                picture.label = Some(label.into());
+                let mut config = crate::drawings::ImageConfig::default();
+                config.size = Some(size);
+                config.opacity = opacity;
+                picture.image = Some(config);
+                chart.drawings_mut().drawings.push(picture);
+            }
+            chart.drawings_mut().select_drawings([7, 8]);
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            dialog.active_tab = PropertiesTab::Inputs;
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            click(&mut dialog, &mut chart, &ctx, "Logo");
+            send_key(&mut dialog, &mut chart, &ctx, Key::A, Modifiers::COMMAND);
+            frame(
+                &mut dialog,
+                &mut chart,
+                &ctx,
+                vec![Event::Text("   ".into())],
+            );
+            click(&mut dialog, &mut chart, &ctx, "Change picture…");
+            let _ = chart.drain_events();
+            assert_eq!(
+                chart.set_drawing_image(7, "test://b", egui::vec2(400.0, 200.0)),
+                Ok(())
+            );
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            let settings = &mut dialog.props.tool_settings.as_mut().unwrap().settings;
+            settings.image.get_or_insert_with(Default::default).opacity = 64;
+            frame(&mut dialog, &mut chart, &ctx, vec![]);
+            click(&mut dialog, &mut chart, &ctx, "Ok");
+            let drawings = &chart.drawings().drawings;
+            assert_eq!(drawings[0].label, None);
+            assert_eq!(drawings[0].text.as_deref(), Some("test://b"));
+            assert_size(drawings[0].image.unwrap().size, [240.0, 120.0], "opened");
+            assert_eq!(drawings[0].image.unwrap().opacity, 64);
+            assert_eq!(drawings[1].label.as_deref(), Some("Peer"));
+            assert_eq!(drawings[1].text.as_deref(), Some("test://peer"));
+            assert_eq!(drawings[1].image.unwrap().size, Some([80.0, 40.0]));
+            assert_eq!(drawings[1].image.unwrap().opacity, 64);
         }
     }
 
