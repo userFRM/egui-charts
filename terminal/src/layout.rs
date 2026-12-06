@@ -83,15 +83,35 @@ impl Terminal {
         self.show_region(ui, Region::Right);
         self.show_region(ui, Region::Bottom);
         let mut financials_shown = false;
+        let mut alert_edits = Vec::new();
         egui::CentralPanel::default()
             .frame(panel_frame(panel_bg))
             .show(ui, |ui| {
                 financials_shown = self.show_financials(ui);
                 if !financials_shown {
                     let mut slots: Vec<_> = self.charts.iter_mut().collect();
-                    self.layout.show_with(ui, &mut slots, &mut render);
+                    let alerts = self
+                        .services
+                        .alerts
+                        .is_some()
+                        .then(|| (self.alerts.panel.alerts(), &self.studies.settings.alerts));
+                    self.layout.show_with(ui, &mut slots, |ui, index, chart| {
+                        let response = render(ui, index, chart);
+                        if let Some((panel_alerts, settings)) = alerts
+                            && let Some(alert) =
+                                Terminal::show_chart_alert_levels(ui, chart, panel_alerts, settings)
+                        {
+                            alert_edits.push(alert);
+                        }
+                        response
+                    });
                 }
             });
+        for alert in alert_edits {
+            self.emit(Action::AlertDialog(
+                egui_charts::ui::dialogs::AlertDialogAction::Create(Box::new(alert)),
+            ));
+        }
         if self.layout.active() != self.active {
             self.activate_slot(self.layout.active());
         }
