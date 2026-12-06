@@ -8619,9 +8619,10 @@ mod tests {
         }
     }
 
-    /// The demo's settings preview, cancel, apply and undo the fork type and left extension of Auto
-    /// Pitchfork. Studies, template sets and layouts restore both, and those saved without them
-    /// keep an Original fork that does not reach back, whatever a host's defaults are.
+    /// The demo's settings preview, cancel, apply and undo the fork type, left extension and a
+    /// level's visibility of Auto Pitchfork. Studies, template sets and layouts restore them, and
+    /// those saved without them keep an Original fork with its former levels that does not reach
+    /// back, whatever a host's defaults are.
     #[test]
     fn auto_pitchfork_inputs_preview_apply_and_restore() {
         use eframe::App;
@@ -8635,16 +8636,22 @@ mod tests {
             let mut studies = app.chart.indicators();
             studies.find(|(_, study)| study.name() == NAME).unwrap()
         }
-        // The tool, left extension and last pivot of the only drawing. The rest never changes.
-        fn fork(study: &dyn Indicator) -> (Tool, bool, f64) {
+        // The tool, left extension, last pivot and whether level 0.25 is shown. The rest never
+        // changes.
+        fn fork(study: &dyn Indicator) -> (Tool, bool, f64, bool) {
             let [drawing] = study.drawings() else {
                 panic!("{:?}", study.drawings());
             };
             let config = drawing.pitchfork.as_ref().unwrap();
-            let levels = config.levels.iter().filter(|level| level.visible);
-            assert_eq!(
-                levels.map(|level| level.value).collect::<Vec<_>>(),
-                [0.0, 0.5, 1.0]
+            let levels: Vec<_> = config
+                .levels
+                .iter()
+                .filter(|level| level.visible)
+                .map(|level| level.value)
+                .collect();
+            assert!(
+                levels == [0.0, 0.5, 1.0] || levels == [0.0, 0.25, 0.5, 1.0],
+                "{levels:?}"
             );
             assert!(config.extend_lines);
             assert_eq!(config.background_opacity, 38);
@@ -8657,7 +8664,12 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [(3.0, 113.0), (5.0, 100.0), (9.0, last)]
             );
-            (drawing.tool_type, drawing.extend_left, last)
+            (
+                drawing.tool_type,
+                drawing.extend_left,
+                last,
+                levels.len() == 4,
+            )
         }
         // The values and defaults of the two inputs.
         fn inputs(study: &dyn Indicator) -> [(InputValue, InputValue); 2] {
@@ -8667,9 +8679,9 @@ mod tests {
                 (input.value, input.default)
             })
         }
-        let standard = (Tool::Pitchfork, false, 118.0);
-        let inside = (Tool::InsidePitchfork, true, 118.0);
-        let moved = (Tool::InsidePitchfork, true, 122.0);
+        let standard = (Tool::Pitchfork, false, 118.0, false);
+        let inside = (Tool::InsidePitchfork, true, 118.0, true);
+        let moved = (Tool::InsidePitchfork, true, 122.0, true);
         let pairs = |choice, left| {
             [
                 (InputValue::Choice(choice), InputValue::Choice(0)),
@@ -8752,19 +8764,21 @@ mod tests {
                     frame(app, request(Action::Click, *target));
                     frames(app);
                 };
-                // Chooses Inside with a left extension, which the chart previews until `close`.
+                // Chooses Inside with a left extension and shows level 0.25, which the chart
+                // previews until `close`.
                 let edit = |app: &mut DemoApp, close: &str| {
                     let id = study(app).0;
                     app.open_indicator_settings(id);
                     frames(app);
-                    for label in ["Type", "Inside", "Extend left"] {
+                    for label in ["Type", "Inside", "Extend left", "Style", "Level 1 visible"] {
                         click(app, label);
                     }
                     assert_eq!(fork(study(app).1), inside, "preview before {close}");
                     click(app, close);
                     assert!(!app.indicator_settings.is_open(), "{close}");
                 };
-                // A study, template set and layout as files, `older` ones without the two inputs.
+                // A study, template set and layout as files, `older` ones without the fork type,
+                // left extension or level style inputs.
                 let save = |app: &mut DemoApp, older: bool| {
                     let mut single = StudyTemplate::from_study(study(app).1);
                     let mut set = app.chart.study_template_set();
@@ -8777,7 +8791,7 @@ mod tests {
                         .chain([&mut single])
                     {
                         saved.inputs.retain(|(id, _)| {
-                            !older || !matches!(id.as_str(), "fork_type" | "fork_extend_left")
+                            !older || id == "fork_transparency" || !id.starts_with("fork_")
                         });
                     }
                     (
