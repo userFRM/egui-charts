@@ -656,6 +656,18 @@ impl StudyTemplate {
                     .inputs
                     .push(("original_values".to_owned(), InputValue::Toggle(true)));
             }
+            // Gaps saved with a trail limit before the limit followed the usual rule keep their
+            // zones.
+            "Gaps"
+                if builtin_source
+                    && declares("original_calculation")
+                    && !has("original_calculation")
+                    && value("limit_trail") == Some(&InputValue::Toggle(true)) =>
+            {
+                template
+                    .inputs
+                    .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
+            }
             // Before the switch existed, a chosen lower interval was always in use, including
             // in the input identity a drawing saved for its study pane.
             "Up/Down Volume" | "Volume Delta" | "Cumulative Volume Delta"
@@ -3831,6 +3843,23 @@ mod tests {
                 vec![("std_dev", Number(50.5)), ("original_values", Toggle(true))],
             ),
             (
+                "Gaps",
+                vec![
+                    ("close_partially", Toggle(true)),
+                    ("limit_trail", Toggle(true)),
+                    ("trail_length", Length(3)),
+                ],
+                vec![
+                    ("trail_length", Length(3)),
+                    ("original_calculation", Toggle(true)),
+                ],
+            ),
+            (
+                "Gaps",
+                vec![("close_partially", Toggle(true))],
+                vec![("original_calculation", Toggle(false))],
+            ),
+            (
                 "BB",
                 vec![("std_dev", Number(0.0))],
                 vec![("std_dev", Number(0.0))],
@@ -4695,6 +4724,27 @@ mod tests {
             assert_eq!(restored.settings(), saved.settings);
             assert_eq!(Some(restored.scale()), saved.scale);
         }
+
+        // Saved on origin/main cb4b12f34 before Gaps' Fill state and trail limit rule changed:
+        // restores with the hidden original_calculation flag on and its fills at 15% of the saved
+        // borders.
+        let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Gaps","inputs":[["close_partially",{"Toggle":true}],["max_gaps",{"Length":15}],["deviation",{"Number":30.0}],["limit_trail",{"Toggle":true}],["trail_length",{"Length":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Gaps.html","plots":[{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let restored = saved.create().unwrap();
+        let inputs = restored.inputs();
+        for (id, value) in [
+            ("trail_length", Length(3)),
+            ("original_calculation", Toggle(true)),
+        ] {
+            assert_eq!(
+                inputs
+                    .iter()
+                    .find(|input| input.id == id)
+                    .map(|input| &input.value),
+                Some(&value),
+                "Gaps {id}"
+            );
+        }
+        assert_eq!(Some(restored.scale()), saved.scale);
 
         // Saved on main 7c5548b22 before VWMA's offset range narrowed. Its saved value,
         // styles and input ids survive restoration unchanged.
