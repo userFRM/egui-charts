@@ -506,7 +506,14 @@ impl LiveFeed {
             if let Some(time) = before {
                 bars.retain(|bar| bar.time + TimeDelta::minutes(1) <= time);
             }
-            sim.resampled_history(&bars, timeframe, clock.clone(), sim.adjusted, before)
+            sim.resampled_history(
+                &bars,
+                timeframe,
+                clock.clone(),
+                extended_hours,
+                sim.adjusted,
+                before,
+            )
         } else {
             let trades: Vec<_> = sim
                 .trades
@@ -523,7 +530,14 @@ impl LiveFeed {
                 bars.extend(
                     aggregate_trades(&trades, Timeframe::Min1).expect("generated executions"),
                 );
-                sim.resampled_history(&bars, timeframe, clock.clone(), sim.adjusted, before)
+                sim.resampled_history(
+                    &bars,
+                    timeframe,
+                    clock.clone(),
+                    extended_hours,
+                    sim.adjusted,
+                    before,
+                )
             } else {
                 egui_charts::data::aggregate_trades_with_tick_size(
                     &trades,
@@ -1064,7 +1078,18 @@ impl Simulation {
             ),
             recent,
         );
-        let open = request.clock.bar_open(self.now);
+        let open = if request.clock.has_session()
+            && request.timeframe.duration_ms() >= Timeframe::Day1.duration_ms()
+            && let (Some(hours), Some(session)) = (self.hours, DemoSymbol::session(&self.symbol))
+        {
+            let date = hours.trading_date(self.now);
+            let offset = crate::sampledata::session_clock_offset(&request.clock, &session);
+            request
+                .clock
+                .bar_open(date.and_hms_opt(12, 0, 0).unwrap().and_utc() - offset)
+        } else {
+            request.clock.bar_open(self.now)
+        };
         if recent
             && request.timeframe.duration_ms() > 0
             && (!request.clock.has_session()
@@ -1466,7 +1491,7 @@ impl Simulation {
             self.dividend.map(|(time, _)| time),
         );
         self.unroll(&mut shown);
-        self.resampled_history(&shown, timeframe, clock, adjusted, None)
+        self.resampled_history(&shown, timeframe, clock, extended_hours, adjusted, None)
     }
 
     fn resampled_history(
@@ -1474,6 +1499,7 @@ impl Simulation {
         minutes: &[Bar],
         timeframe: Timeframe,
         clock: BarClock,
+        extended_hours: bool,
         adjusted: bool,
         before: Option<DateTime<Utc>>,
     ) -> Vec<Bar> {
@@ -1513,7 +1539,15 @@ impl Simulation {
         let mut bars = session_calendar_history(&days, minutes, clock.clone(), &session);
         if self.settlement_as_close && DemoSymbol::find(&self.symbol).exchange == "Futures" {
             let now = before.map_or(self.now, |time| time.min(self.now));
-            self.apply_settlements(&mut bars, &days, minutes, &clock, now);
+            let settlements = self.collect_settlements(&days, minutes, now);
+            self.apply_settlements(
+                &mut bars,
+                &settlements,
+                timeframe,
+                &clock,
+                extended_hours,
+                now,
+            );
         }
         bars
     }
@@ -1544,16 +1578,14 @@ impl Simulation {
         }
     }
 
-    /// Replaces the close of completed daily and longer futures bars with the last 16:00 New York
-    /// settlement in each bar's span, clamped to `[low, high]`.
-    fn apply_settlements(
+    /// Collects the weekday 16:00 New York settlements from the daily archive and completed
+    /// 15:59 New York minutes up to `now`.
+    fn collect_settlements(
         &self,
-        bars: &mut [Bar],
         days: &[Bar],
         minutes: &[Bar],
-        clock: &BarClock,
         now: DateTime<Utc>,
-    ) {
+    ) -> Vec<(chrono::NaiveDate, DateTime<Utc>, f64)> {
         use chrono::{Datelike, TimeZone, Weekday};
 
         let zone = us_equity_zone();
@@ -1564,7 +1596,8 @@ impl Simulation {
             )
         };
         let tick = self.tick_size;
-        let mut settlements: Vec<(DateTime<Utc>, f64)> = Vec::with_capacity(days.len() + 8);
+        let mut settlements: Vec<(chrono::NaiveDate, DateTime<Utc>, f64)> =
+            Vec::with_capacity(days.len() + 8);
         for day in days {
             let date = day.time.date_naive();
             if !is_weekday(date) {
@@ -1578,7 +1611,7 @@ impl Simulation {
             let price = (((day.open / tick).round() + 3.0 * (day.close / tick).round()) / 4.0)
                 .round()
                 * tick;
-            settlements.push((at, price));
+            settlements.push((date, at, price));
         }
         for minute in minutes {
             let end = minute.time + TimeDelta::minutes(1);
@@ -1587,19 +1620,75 @@ impl Simulation {
             }
             let local = end.with_timezone(&zone);
             if is_weekday(local.date_naive()) && local.time() == SETTLEMENT_TIME {
-                settlements.push((end, minute.close));
+                settlements.push((local.date_naive(), end, minute.close));
             }
+        }
+        settlements
+    }
+
+    /// Replaces the close of completed daily and longer futures bars with the last 16:00 New York
+    /// settlement in each bar's span, clamped to `[low, high]`.
+    fn apply_settlements(
+        &self,
+        bars: &mut [Bar],
+        settlements: &[(chrono::NaiveDate, DateTime<Utc>, f64)],
+        timeframe: Timeframe,
+        clock: &BarClock,
+        extended_hours: bool,
+        now: DateTime<Utc>,
+    ) {
+        if settlements.is_empty() {
+            return;
+        }
+        if clock.has_session()
+            && let (Some(hours), Some(session)) = (self.hours, DemoSymbol::session(&self.symbol))
+        {
+            let offset = crate::sampledata::session_clock_offset(clock, &session);
+            let utc_clock =
+                BarClock::new(timeframe).with_session(us_equity_zone(), session, extended_hours);
+            let mut next = 0;
+            let len = bars.len();
+            for (i, bar) in bars.iter_mut().enumerate() {
+                let mut settled = None;
+                while next < settlements.len() {
+                    let (date, _, price) = settlements[next];
+                    let slot =
+                        clock.bar_open(date.and_hms_opt(12, 0, 0).unwrap().and_utc() - offset);
+                    if slot < bar.time {
+                        next += 1;
+                        continue;
+                    }
+                    if slot > bar.time {
+                        break;
+                    }
+                    settled = Some((date, price));
+                    next += 1;
+                }
+                if let Some((date, price)) = settled {
+                    let completed = i + 2 < len || {
+                        let utc_open =
+                            utc_clock.bar_open(date.and_hms_opt(0, 0, 0).unwrap().and_utc());
+                        hours
+                            .bar_session_close(utc_open, timeframe, extended_hours)
+                            .is_some_and(|close| close <= now)
+                    };
+                    if completed {
+                        bar.close = price.clamp(bar.low, bar.high);
+                    }
+                }
+            }
+            return;
         }
         let mut next = 0;
         for i in 0..bars.len() {
             let start = bars[i].time;
             let end = bars.get(i + 1).map(|bar| bar.time);
-            while next < settlements.len() && settlements[next].0 < start {
+            while next < settlements.len() && settlements[next].1 < start {
                 next += 1;
             }
             let mut settled = None;
-            while next < settlements.len() && end.is_none_or(|end| settlements[next].0 < end) {
-                settled = Some(settlements[next].1);
+            while next < settlements.len() && end.is_none_or(|end| settlements[next].1 < end) {
+                settled = Some(settlements[next].2);
                 next += 1;
             }
             if let Some(price) = settled

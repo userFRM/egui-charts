@@ -461,6 +461,65 @@ pub fn calendar_history(
     session_calendar_history(daily, minutes, clock, &us_equity_session())
 }
 
+/// Approximate UTC offset of `clock`'s display timezone (exact on the probe date, within one
+/// hour of any DST shift), so `clock.bar_open(date 12:00 UTC - offset)` lands near local noon on
+/// `date` and matches the bar of `date` on `clock` for every timezone and daily-or-longer clock.
+pub(crate) fn session_clock_offset(
+    clock: &egui_charts::model::BarClock,
+    session: &egui_charts::model::Session,
+) -> chrono::TimeDelta {
+    use chrono::{Datelike, Duration, NaiveDate, TimeZone};
+
+    let zone = us_equity_zone();
+    let regular = &session.windows[0];
+    let instrument = Instrument::new("")
+        .with_time_zone(zone.clone())
+        .with_session(session.clone());
+    let open_for = |day: NaiveDate| {
+        let at = zone
+            .from_local_datetime(&day.and_time(regular.open))
+            .single()
+            .expect("the regular open exists")
+            .to_utc();
+        egui_charts::data::resample_with_session(
+            &[Bar::new(at, 1.0, 1.0, 1.0, 1.0, 0.0)],
+            egui_charts::model::Timeframe::Min1,
+            clock.clone(),
+            &instrument,
+            true,
+        )
+        .expect("single session bar")[0]
+            .time
+    };
+    let probe = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+    let rem = open_for(probe).timestamp().rem_euclid(86_400);
+    if rem > 12 * 3600 {
+        return Duration::seconds(86_400 - rem);
+    }
+    if rem < 10 * 3600 {
+        return Duration::seconds(-rem);
+    }
+    // Only UTC-12..UTC-10 and UTC+12..UTC+14 share `rem` in 10:00..12:00 UTC. Walk forward until
+    // the two 24-hour-apart candidates straddle a bar boundary, then match the real session open.
+    let neg = Duration::seconds(-rem);
+    let pos = Duration::seconds(86_400 - rem);
+    let mut day = probe;
+    for _ in 0..370 {
+        if regular.days.contains(&day.weekday()) {
+            let noon = day.and_hms_opt(12, 0, 0).unwrap().and_utc();
+            if clock.bar_open(noon - neg) != clock.bar_open(noon - pos) {
+                return if clock.bar_open(noon - pos) == open_for(day) {
+                    pos
+                } else {
+                    neg
+                };
+            }
+        }
+        day += Duration::days(1);
+    }
+    neg
+}
+
 /// Combine the coarse archive with recent minutes on the requested calendar.
 /// Split synthetic days follow open, low, high, close at 0, 1/4, 3/4 and 1 of their span,
 /// with uniform volume, so a shifted calendar boundary consumes only its share of a UTC day.
@@ -486,8 +545,57 @@ pub fn session_calendar_history(
             result.push(bar);
         }
     };
+    if clock.has_session() {
+        let minute = egui_charts::model::Timeframe::Min1;
+        let offset = session_clock_offset(&clock, session);
+        let first_minute = minutes
+            .first()
+            .map_or(DateTime::<Utc>::MAX_UTC, |minute| minute.time);
+        for (index, bar) in daily.iter().enumerate() {
+            let day = bar.time.date_naive();
+            if !regular.days.contains(&day.weekday()) {
+                continue;
+            }
+            let open = zone
+                .from_local_datetime(&day.and_time(regular.open))
+                .single()
+                .expect("the regular open exists")
+                .to_utc();
+            let close = zone
+                .from_local_datetime(&day.and_time(regular.close))
+                .single()
+                .expect("the regular close exists")
+                .to_utc();
+            let end = (day.and_hms_opt(0, 0, 0).unwrap().and_utc() + Duration::days(1))
+                .min(
+                    daily
+                        .get(index + 1)
+                        .map_or(DateTime::<Utc>::MAX_UTC, |next| next.time),
+                )
+                .min(first_minute)
+                .min(close);
+            if end <= bar.time.max(open) {
+                continue;
+            }
+            // Place each weekday archive bar on the bar of its trading date on `clock`, rather
+            // than splitting across display-timezone midnight.
+            let mut whole = bar.clone();
+            whole.time = clock.bar_open(day.and_hms_opt(12, 0, 0).unwrap().and_utc() - offset);
+            push(whole);
+        }
+        let instrument = Instrument::new("")
+            .with_time_zone(zone)
+            .with_session(session.clone());
+        let recent =
+            egui_charts::data::resample_with_session(minutes, minute, clock, &instrument, true)
+                .expect("nested minute history");
+        for bar in recent {
+            push(bar);
+        }
+        return result;
+    }
     for (index, bar) in daily.iter().enumerate() {
-        let mut end = (bar
+        let end = (bar
             .time
             .date_naive()
             .and_hms_opt(0, 0, 0)
@@ -504,25 +612,7 @@ pub fn session_calendar_history(
                 .first()
                 .map_or(DateTime::<Utc>::MAX_UTC, |minute| minute.time),
         );
-        let mut start = bar.time;
-        if clock.has_session() {
-            let day = bar.time.date_naive();
-            if !regular.days.contains(&day.weekday()) {
-                continue;
-            }
-            let open = zone
-                .from_local_datetime(&day.and_time(regular.open))
-                .single()
-                .expect("the regular open exists")
-                .to_utc();
-            let close = zone
-                .from_local_datetime(&day.and_time(regular.close))
-                .single()
-                .expect("the regular close exists")
-                .to_utc();
-            start = start.max(open);
-            end = end.min(close);
-        }
+        let start = bar.time;
         let span = (end - start).num_milliseconds();
         if span <= 0 {
             continue;
@@ -583,16 +673,7 @@ pub fn session_calendar_history(
         }
     }
     let minute = egui_charts::model::Timeframe::Min1;
-    let recent = if clock.has_session() {
-        // Live trades join the bar of their trading date, so the recent minutes do too.
-        let instrument = Instrument::new("")
-            .with_time_zone(zone)
-            .with_session(session.clone());
-        egui_charts::data::resample_with_session(minutes, minute, clock, &instrument, true)
-    } else {
-        egui_charts::data::resample(minutes, minute, clock)
-    };
-    for bar in recent.expect("nested minute history") {
+    for bar in egui_charts::data::resample(minutes, minute, clock).expect("nested minute history") {
         push(bar);
     }
     result

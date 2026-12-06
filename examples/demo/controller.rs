@@ -16721,6 +16721,121 @@ mod tests {
         app.apply_chart_settings(state);
         settle(&mut app, &ctx);
         assert_eq!(bars(&app), dated_adj);
+
+        // Evening electronic hours and Sunday evening: the completed daily bar takes its 16:00 NY
+        // settlement while the newly opened forming bar keeps its live last-trade close.
+        for (now, completed_open, settled_min, last_min, forming_open) in [
+            (
+                "2026-11-17T23:30:00Z",
+                "2026-11-17T00:00:00Z",
+                "2026-11-17T20:59:00Z",
+                "2026-11-17T21:59:00Z",
+                "2026-11-18T00:00:00Z",
+            ),
+            (
+                "2026-11-15T23:30:00Z",
+                "2026-11-13T00:00:00Z",
+                "2026-11-13T20:59:00Z",
+                "2026-11-13T21:59:00Z",
+                "2026-11-16T00:00:00Z",
+            ),
+        ] {
+            let mut evening = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                now.parse().unwrap(),
+                true,
+            );
+            evening.switch_symbol(crate::sampledata::CONTINUOUS_FUTURES);
+            evening.switch_timeframe(Timeframe::Day1);
+            settle(&mut evening, &ctx);
+            let settled = bars(&evening);
+            let mut state = evening.chart_settings_state();
+            state.settlement_as_close = false;
+            evening.apply_chart_settings(state);
+            settle(&mut evening, &ctx);
+            let last = bars(&evening);
+            let minutes =
+                evening
+                    .live
+                    .snapshot(Timeframe::Min1, BarClock::new(Timeframe::Min1), true);
+            let minute_close = |stamp: &str| {
+                let at: DateTime<Utc> = stamp.parse().unwrap();
+                minutes
+                    .iter()
+                    .find(|bar| bar.time == at)
+                    .unwrap_or_else(|| panic!("missing minute {stamp}"))
+                    .close
+            };
+            let completed_time: DateTime<Utc> = completed_open.parse().unwrap();
+            let forming_time: DateTime<Utc> = forming_open.parse().unwrap();
+            let completed = settled
+                .iter()
+                .position(|bar| bar.time == completed_time)
+                .unwrap_or_else(|| panic!("missing completed bar {completed_open} at {now}"));
+            let forming = settled
+                .iter()
+                .position(|bar| bar.time == forming_time)
+                .unwrap_or_else(|| panic!("missing forming bar {forming_open} at {now}"));
+            assert_eq!(settled[completed].close, minute_close(settled_min), "{now}");
+            assert_eq!(last[completed].close, minute_close(last_min), "{now}");
+            assert_ne!(settled[completed].close, last[completed].close, "{now}");
+            assert_eq!(settled[forming].close, last[forming].close, "{now}");
+        }
+
+        // Eastern display timezone (Asia/Tokyo, UTC+9): archive weekday bars stay one per trading
+        // date, completed bars match their own trading date's settlement, and Wednesday's forming
+        // bar keeps its live close.
+        let tokyo = egui_charts::model::TimezoneId::named("Asia/Tokyo").unwrap();
+        app.switch_symbol(crate::sampledata::CONTINUOUS_FUTURES);
+        apply_timezone(&mut app.chart, &mut app.timeframe_toolbar, "Asia/Tokyo");
+        settle(&mut app, &ctx);
+        let tokyo_settled = bars(&app);
+        let mut state = app.chart_settings_state();
+        state.settlement_as_close = false;
+        app.apply_chart_settings(state);
+        settle(&mut app, &ctx);
+        let tokyo_last = bars(&app);
+        assert_eq!(tokyo_settled.len(), b0.len());
+        assert_eq!(tokyo_last.len(), b1.len());
+        for (tok, utc) in tokyo_settled.iter().zip(&b0) {
+            let local = tok.time.with_timezone(&tokyo);
+            assert_eq!(local.time(), chrono::NaiveTime::MIN);
+            assert_eq!(local.date_naive(), utc.time.date_naive());
+        }
+        assert_eq!(
+            (
+                tokyo_last[10].open,
+                tokyo_last[10].high,
+                tokyo_last[10].low,
+                tokyo_last[10].close,
+                tokyo_last[10].volume,
+            ),
+            (
+                b1[10].open,
+                b1[10].high,
+                b1[10].low,
+                b1[10].close,
+                b1[10].volume
+            )
+        );
+        assert!((tokyo_settled[10].close - expected_archive).abs() < 1e-9);
+        let tokyo_tue = tokyo_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-16T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Tuesday JST bar");
+        let tokyo_wed = tokyo_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-17T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Wednesday JST bar");
+        assert_eq!(
+            tokyo_settled[tokyo_tue].close,
+            minute_close("2026-11-17T20:59:00Z")
+        );
+        assert_eq!(
+            tokyo_last[tokyo_tue].close,
+            minute_close("2026-11-17T21:59:00Z")
+        );
+        assert_eq!(tokyo_settled[tokyo_wed].close, tokyo_last[tokyo_wed].close);
     }
 
     /// The demo opens the footprint colouring rows, hides side shade pickers when unused,
