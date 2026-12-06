@@ -30,7 +30,8 @@ pub struct IndicatorInfo {
     pub category: String,
     /// Whether the study draws on the price pane by default.
     pub is_overlay: bool,
-    /// Display flag for a premium entry; access control belongs to the host.
+    /// Whether the study is in [`IndicatorFactory::PREMIUM`], which a browser marks; access
+    /// control belongs to the host.
     pub is_premium: bool,
 }
 
@@ -59,8 +60,8 @@ impl IndicatorInfo {
         self
     }
 
-    /// Every study `factory` creates, sorted by display name, with its description, category
-    /// and overlay flag
+    /// Every study `factory` creates, sorted by display name, with its description, category,
+    /// overlay and premium flags
     pub(super) fn from_factory(factory: &IndicatorFactory) -> Vec<IndicatorInfo> {
         let mut infos: Vec<IndicatorInfo> = factory
             .list()
@@ -77,6 +78,7 @@ impl IndicatorInfo {
         let (name, desc) = study.desc().split_once(" - ").unwrap_or((id, study.desc()));
         let mut info = Self::new(id, name, desc);
         info.category = factory.category(id).unwrap_or_default().to_string();
+        info.is_premium = info.category == IndicatorFactory::PREMIUM;
         info.is_overlay = study.is_overlay();
         Some(info)
     }

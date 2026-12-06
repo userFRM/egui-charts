@@ -244,9 +244,20 @@ impl SymbolTab {
                     );
                 }
                 ChartType::Renko => {
-                    Self::candle_colors_section(ui, settings);
-                    let body = [settings.bullish_color, settings.bearish_color];
-                    let style = &mut settings.chart_type_params.styles.renko;
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.renko;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising brick colour", &mut style.up_color),
+                            ("Falling brick colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
+                    let body = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
                     Self::switch(ui, "Borders", &mut style.border_visible);
                     Self::custom_colors_row(
                         ui,
@@ -262,9 +273,20 @@ impl SymbolTab {
                     );
                 }
                 ChartType::LineBreak => {
-                    Self::candle_colors_section(ui, settings);
-                    let body = [settings.bullish_color, settings.bearish_color];
-                    let style = &mut settings.chart_type_params.styles.line_break;
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.line_break;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising line colour", &mut style.up_color),
+                            ("Falling line colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
+                    let body = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
                     Self::switch(ui, "Borders", &mut style.border_visible);
                     Self::custom_colors_row(
                         ui,
@@ -311,6 +333,18 @@ impl SymbolTab {
                         }
                     });
                     ui.end_row();
+                }
+                ChartType::Bars => {
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.bars;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising bar colour", &mut style.up_color),
+                            ("Falling bar colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
                 }
                 _ => Self::candle_colors_section(ui, settings),
             }
@@ -1426,6 +1460,13 @@ impl SymbolTab {
                 let label = ui.label(l10n::text(ui.ctx(), "Statistics"));
                 ui.checkbox(&mut params.tpo_statistics, "")
                     .labelled_by(label.id);
+                ui.end_row();
+                let label = ui.label(l10n::text(ui.ctx(), "Statistics in separate pane"));
+                ui.add_enabled(
+                    params.tpo_statistics,
+                    egui::Checkbox::new(&mut params.tpo_statistics_pane, ""),
+                )
+                .labelled_by(label.id);
                 ui.end_row();
                 let label = ui.label(l10n::text(ui.ctx(), "Statistics rows"));
                 ui.label_inputs_by(label.id, |ui| {

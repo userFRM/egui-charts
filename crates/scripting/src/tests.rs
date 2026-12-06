@@ -2061,9 +2061,15 @@ fn reference_names_compile_as_listed() {
             InputValue::Length(3),
             InputKind::Length(1, 9),
         );
+        let bell = StudyInput::new(
+            "bell\u{7}",
+            "Bell",
+            InputValue::Length(2),
+            InputKind::Length(1, 9),
+        );
         let none = |bars: &[Bar]| vec![IndicatorValue::None; bars.len()];
         let study = CustomIndicator::new(host, none)
-            .with_inputs(vec![input], move |bars, _, _, _| none(bars))
+            .with_inputs(vec![input, bell], move |bars, _, _, _| none(bars))
             .unwrap()
             .with_description("a *b* _c_ `d` \\ e\nf")
             .with_overlay(false)
@@ -2179,7 +2185,7 @@ fn reference_names_compile_as_listed() {
                         "id" => "\"o\"",
                         "side" => "\"long\"",
                         "options" => "#{}",
-                        "profit" | "loss" => "1.0",
+                        "profit" | "loss" | "activation" | "offset" => "1.0",
                         "name" | "message" => "\"m\"",
                         "condition" => "true",
                         "r" | "g" => "10",
@@ -2303,6 +2309,7 @@ fn reference_names_compile_as_listed() {
         text(field(&items[0], "signature")),
         "\"smoothing length\" = 3"
     );
+    assert_eq!(text(field(&items[1], "signature")), "\"bell\\u0007\" = 2");
     let output = items.last().unwrap();
     assert_eq!(
         (text(field(output, "kind")), text(field(output, "name"))),
@@ -2508,6 +2515,41 @@ fn completion_follows_the_cursor() {
     let found = reference.complete("fn slope(s, n) {} slo", end);
     assert_eq!(found[0].signature, "fn slope(s, n)");
     assert!(reference.complete("zz_d", end).is_empty());
+    // A host study whose name, input id and output title need escapes in a string: the text
+    // typed is read with its escapes, and each suggestion writes the rest of its name escaped.
+    let mut factory = IndicatorFactory::new();
+    for name in ["Host \"quoted\"", "Host plain"] {
+        factory.register(name, move || {
+            // `InputKind` here names the entry kind.
+            let kind = egui_charts::studies::InputKind::Length(1, 9);
+            let length =
+                |id: &str| StudyInput::new(id, "Length", InputValue::Length(3), kind.clone());
+            let inputs = vec![length("smoothing length"), length("say \"when\"")];
+            let none = |bars: &[Bar]| vec![IndicatorValue::None; bars.len()];
+            let study = CustomIndicator::new(name, none)
+                .with_inputs(inputs, move |bars, _, _, _| none(bars))
+                .unwrap()
+                .with_line_names(vec!["Line \"one\"".into()]);
+            Box::new(study)
+        });
+    }
+    let host = Reference::new(&factory);
+    for (text, expected) in [
+        ("study(\"Host \\\"qu", &["Host \\\"quoted\\\""][..]),
+        ("study(\"Host \\", &["Host \\\"quoted\\\""]),
+        ("study(\"\\x48ost \\\"", &["\\x48ost \\\"quoted\\\""]),
+        ("study(\"Host \\q", &[]),
+        ("study(\"Host \\\"quoted\\\"\", \"sa", &["say \\\"when\\\""]),
+        (
+            "study(\"Host \\\"quoted\\\"\", output = \"Li",
+            &["Line \\\"one\\\""],
+        ),
+        ("study(\"Host plain\", sm", &[]),
+    ] {
+        let found = host.complete(text, end);
+        let names: Vec<_> = found.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, expected, "{text:?}");
+    }
 }
 
 /// The classified pieces of a text are its keywords, declarations, built-in names, numbers,
@@ -3796,12 +3838,47 @@ fn backtest() -> egui_charts::strategies::Backtest {
     egui_charts::strategies::Backtest::new("Run", "TEST", Timeframe::Min1, 10_000.0)
 }
 
-/// Strategies restated as scripts trade as the library's strategies do on the same bars and
-/// settings, through reruns after fills and historical tick decisions: the same orders, prices,
-/// quantities and input properties.
+/// Strategies restated as scripts trade as the library's strategies, and as a native trailing
+/// exit, do on the same bars and settings, through reruns after fills and historical tick
+/// decisions: the same orders, prices, quantities and input properties.
 #[test]
 fn script_strategies_match_library_strategies() {
-    use egui_charts::strategies::{BacktestSettings, Strategy, StrategyFactory};
+    use egui_charts::model::{OrderSide, OrderType};
+    use egui_charts::strategies::{
+        BacktestSettings, Slippage, Strategy, StrategyContext, StrategyFactory,
+    };
+    /// Enters on a rise and protects the side as `exit_trailing` with these distances does.
+    struct Trailing(OrderSide, Option<f64>);
+    impl Strategy for Trailing {
+        fn on_bar(&mut self, context: &mut StrategyContext<'_>) {
+            if context.is_after_fill() {
+                return;
+            }
+            if let [.., previous, last] = context.bars()
+                && last.close > previous.close
+                && context.position() == 0.0
+            {
+                context.entry("In", self.0, None, OrderType::Market);
+            }
+            context.exit_trailing("Trail", self.0, self.1, 1.5, 0.5);
+        }
+    }
+    let mut factory = StrategyFactory::new();
+    factory.register("Trailing long", || {
+        Box::new(Trailing(OrderSide::Buy, Some(2.0)))
+    });
+    factory.register("Trailing short", || {
+        Box::new(Trailing(OrderSide::Sell, None))
+    });
+    let trailing = |side: &str, loss: &str| {
+        format!(
+            "if !after_fill() {{
+                if close > close[1] && position() == 0.0 {{ entry(\"In\", \"{side}\"); }}
+                exit_trailing(\"Trail\", \"{side}\", 1.5, 0.5{loss});
+            }}"
+        )
+    };
+    let (long, short) = (trailing("long", ", 2.0"), trailing("short", ""));
     let consecutive = format!(
         "input length = length(\"Consecutive closes\", 3, 1, 1000);\n{VALID}\
          series up = if close > close[1] {{ 1.0 }} else {{ 0.0 }};
@@ -3836,9 +3913,27 @@ fn script_strategies_match_library_strategies() {
         }"#;
     let mut after_fills = BacktestSettings::default();
     after_fills.recalculate_after_fills = true;
+    let mut slipping = BacktestSettings::default();
+    slipping.price_increment = 0.01;
+    slipping.slippage = Slippage::Increments(3);
     let mut on_history = BacktestSettings::default();
     on_history.recalculate_on_history = true;
-    let mut rows = Vec::new();
+    let mut rows = vec![
+        (
+            "Trailing long",
+            long.as_str(),
+            bars(3000, 7),
+            slipping,
+            None,
+        ),
+        (
+            "Trailing short",
+            short.as_str(),
+            bars(3000, 7),
+            after_fills.clone(),
+            None,
+        ),
+    ];
     for fixture in [bars(3000, 7), with_gaps(3000, 7)] {
         for settings in [
             BacktestSettings::default(),
@@ -3877,7 +3972,7 @@ fn script_strategies_match_library_strategies() {
     for (name, source, fixture, settings, input) in rows {
         let mut engine = backtest();
         engine.settings = settings;
-        let mut native = StrategyFactory::new().create(name).unwrap();
+        let mut native = factory.create(name).unwrap();
         let mut script = compile(source).strategy();
         if let Some((id, value)) = input {
             native.set_input(id, value.clone()).unwrap();
@@ -3885,7 +3980,10 @@ fn script_strategies_match_library_strategies() {
         }
         let expected = engine.run(native.as_mut(), &fixture, &[]);
         let report = engine.run(&mut script, &fixture, &[]);
-        assert!(!expected.trades.is_empty(), "{name}");
+        assert!(
+            expected.trades.iter().any(|trade| trade.exit.is_some()),
+            "{name}"
+        );
         // Debug text, since a missing value in a report differs from itself.
         let (report, expected) = (format!("{report:?}"), format!("{expected:?}"));
         assert!(report == expected, "{name}: {source}\n{report}\n{expected}");
@@ -4080,6 +4178,28 @@ fn script_orders_and_readings_reach_the_backtest() {
             Limits::default(),
             Ok(vec![(103.0, 10.0, Some((104.0, 10.0)))]),
         ),
+        // Trailing starts at 104, 1 above the fill: bar 2's 105 trails the stop to 103, bar 3's
+        // 107 to 105, which bar 4's path 106, 106, 101 reaches.
+        (
+            "if bar_index == 1 { entry(\"Long\", \"long\", #{ qty: 10 }); \
+             exit_trailing(\"Trail\", \"long\", 1.0, 2.0); }",
+            Limits::default(),
+            Ok(vec![(103.0, 10.0, Some((105.0, 20.0)))]),
+        ),
+        // The high 107 never reaches 113, so the fixed stop 1.5 below the fill, 101.5, closes.
+        (
+            "if bar_index == 1 { entry(\"Long\", \"long\", #{ qty: 10 }); \
+             exit_trailing(\"Trail\", \"long\", 10.0, 1.0, 1.5); }",
+            Limits::default(),
+            Ok(vec![(103.0, 10.0, Some((101.5, -15.0)))]),
+        ),
+        // A missing distance places nothing, as a missing price does.
+        (
+            "if bar_index == 1 { entry(\"Long\", \"long\", #{ qty: 10 }); \
+             exit_trailing(\"Trail\", \"long\", na, 2.0); }",
+            Limits::default(),
+            Ok(vec![(103.0, 10.0, None)]),
+        ),
         // Bar 2's high 105 misses the stop; bar 3's path 104, 104, 107 crosses it.
         (stop, Limits::default(), Ok(vec![(106.0, 10.0, None)])),
         (&cancelled, Limits::default(), Ok(vec![])),
@@ -4109,6 +4229,38 @@ fn script_orders_and_readings_reach_the_backtest() {
             "entry(\"Long\", \"long\", #{ qty: true });",
             Limits::default(),
             Err((1, "column 1: qty takes a number; got bool, on bar 0")),
+        ),
+        (
+            "exit_trailing(\"Trail\", \"long\", -1, 2.0);",
+            Limits::default(),
+            Err((
+                1,
+                "column 1: activation takes a distance of 0 or more; got -1, on bar 0",
+            )),
+        ),
+        (
+            "exit_trailing(\"Trail\", \"long\", exp(1000.0), 2.0);",
+            Limits::default(),
+            Err((
+                1,
+                "column 1: activation takes a distance of 0 or more; got inf, on bar 0",
+            )),
+        ),
+        (
+            "exit_trailing(\"Trail\", \"long\", 1.0, 0.0);",
+            Limits::default(),
+            Err((
+                1,
+                "column 1: offset takes a distance above 0; got 0, on bar 0",
+            )),
+        ),
+        (
+            "exit_trailing(\"Trail\", \"long\", 1.0, 2.0, -1.5);",
+            Limits::default(),
+            Err((
+                1,
+                "column 1: loss takes a distance above 0; got -1.5, on bar 0",
+            )),
         ),
         // The backtester supplies no other histories.
         (

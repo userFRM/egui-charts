@@ -334,19 +334,41 @@ impl Default for AlertInputs {
 }
 
 impl AlertInputs {
-    /// Offer newly available study sources during an explicit edit. Existing identifiers keep
-    /// their original definitions, including when another chart reuses an identifier. A saved
-    /// name whose English text equals the offered name takes the offered one, so a name saved
-    /// as finished text is translated from then on.
+    /// Offer newly available sources during an explicit edit. Existing study identifiers keep
+    /// their original definitions, including when another chart reuses an identifier. When `self`
+    /// and `other` carry calendars for different symbols, `other`'s drawing and TPO sources are
+    /// skipped so another symbol's drawings or TPO levels cannot overwrite or enter this alert's
+    /// saved source list. On the same symbol, existing drawing names refresh from `other` even
+    /// when their label changed, while other saved names whose English text equals the offered
+    /// name take the offered one so names saved as finished text are translated from then on.
     pub fn add_sources_from(&mut self, other: &Self) {
+        let same_symbol = self
+            .calendar
+            .as_ref()
+            .zip(other.calendar.as_ref())
+            .is_none_or(|(saved, offered)| saved.symbol == offered.symbol);
+        self.add_sources_from_view(other, same_symbol);
+    }
+
+    /// Like [`Self::add_sources_from`], when the caller knows whether `other` was captured from
+    /// the alert's own single symbol (neither another symbol nor a watchlist).
+    pub(crate) fn add_sources_from_view(&mut self, other: &Self, same_symbol: bool) {
         for study in &other.studies {
             if !self.studies.iter().any(|saved| saved.id == study.id) {
                 self.studies.push(study.clone());
             }
         }
         for (source, name) in &other.sources {
+            if !same_symbol && source.is_symbol_local() {
+                continue;
+            }
             match self.sources.iter_mut().find(|(saved, _)| saved == source) {
-                Some((_, saved)) if *saved == *name => *saved = name.clone(),
+                Some((_, saved))
+                    if (same_symbol && matches!(source, AlertSource::Drawing(_)))
+                        || *saved == *name =>
+                {
+                    *saved = name.clone();
+                }
                 Some(_) => {}
                 None => self.sources.push((source.clone(), name.clone())),
             }
@@ -399,6 +421,11 @@ pub struct AlertStudy {
     pub name: String,
     /// Typed parameters, including auxiliary symbols and intervals.
     pub inputs: Vec<(String, super::InputValue)>,
+    /// The [`definition`](crate::studies::Indicator::definition) the study had when the alert
+    /// was created, such as a script's source, from which the alert rebuilds it; `None` for a
+    /// study resolved by [`name`](Self::name) alone, and in alerts saved without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
 }
 
 impl AlertStudy {
@@ -419,7 +446,22 @@ impl AlertStudy {
             id,
             name: name.into(),
             inputs,
+            definition: None,
         }
+    }
+
+    /// The same study, rebuilt from `definition` rather than from its name alone.
+    ///
+    /// ```
+    /// use egui_charts::model::AlertStudy;
+    ///
+    /// let study = AlertStudy::new(0, "Signals", Vec::new())
+    ///     .with_definition("plot(\"Close\", close);");
+    /// assert_eq!(study.definition.as_deref(), Some("plot(\"Close\", close);"));
+    /// ```
+    pub fn with_definition(mut self, definition: impl Into<String>) -> Self {
+        self.definition = Some(definition.into());
+        self
     }
 }
 
@@ -547,15 +589,23 @@ impl Alert {
     /// name that [`AlertInputs::sources`] gives the drawing or TPO level the first condition tests:
     /// the source if it is one, otherwise the level it compares with or the drawings bounding its
     /// channel, joined by `, `, for a position the level reached last (the entry until its exit),
-    /// and empty if it tests none. `value` gives the value of a source at
+    /// and empty if it tests none. `{{level_text}}` gives the text those levels carry beside their
+    /// ratio, a Fibonacci retracement or extension level's text as it was when the alert was
+    /// created or last edited on the chart holding the drawing, joined by `, ` and skipping levels
+    /// without one, empty if none has one. `value` gives the value of a source at
     /// the bar. A value that is missing or not finite becomes `NaN`, a number is written in the
     /// shortest form that reads back the same. A strategy fill alert also fills `{{order_id}}`,
     /// `{{side}}`, `{{quantity}}`, `{{position}}`, `{{market_position}}`,
     /// `{{market_position_size}}`, `{{prev_market_position}}`, `{{prev_market_position_size}}`,
     /// `{{comment}}` (the order id for an order without a comment) and `{{alert_message}}`, and
-    /// writes its price without binary rounding digits, as `AlertEngine::strategy_fills`
-    /// describes. An alert on a study condition that carries a message, see
-    /// `Indicator::alert_message`, also fills `{{alert_message}}` with it.
+    /// their strategy spellings `{{strategy.order.id}}`, `{{strategy.order.action}}` (`buy` or
+    /// `sell`), `{{strategy.order.contracts}}`, `{{strategy.order.price}}`,
+    /// `{{strategy.order.comment}}`, `{{strategy.order.alert_message}}`,
+    /// `{{strategy.position_size}}`, `{{strategy.market_position}}`,
+    /// `{{strategy.market_position_size}}`, `{{strategy.prev_market_position}}` and
+    /// `{{strategy.prev_market_position_size}}`, and writes its price without binary rounding
+    /// digits, as `AlertEngine::strategy_fills` describes. An alert on a study condition that
+    /// carries a message, see `Indicator::alert_message`, also fills `{{alert_message}}` with it.
     /// A placeholder the alert does not know stays as written.
     ///
     /// ```
@@ -607,6 +657,34 @@ impl Alert {
                 output,
             }))
         };
+        // The saved names of the drawing and TPO levels the first condition tests.
+        let levels = || -> Vec<&AlertSourceName> {
+            let tested = match (&self.source, &self.condition) {
+                (_, AlertCondition::Position { levels, progress }) => [
+                    Some(match progress {
+                        AlertPositionProgress::TargetReached => &levels[1],
+                        AlertPositionProgress::StopReached => &levels[2],
+                        _ => &levels[0],
+                    }),
+                    None,
+                    None,
+                ],
+                (AlertSource::Drawing(_) | AlertSource::TPOLevel(_), _) => {
+                    [Some(&self.source), None, None]
+                }
+                _ => self.condition.partners(),
+            };
+            let saved = self.inputs.as_ref().map_or(&[][..], |i| &i.sources);
+            tested
+                .into_iter()
+                .flatten()
+                .filter(|source| {
+                    matches!(source, AlertSource::Drawing(_) | AlertSource::TPOLevel(_))
+                })
+                .filter_map(|source| saved.iter().find(|(s, _)| s == source))
+                .map(|(_, name)| name)
+                .collect()
+        };
         let field = |name: &str| -> Option<String> {
             Some(match name {
                 "symbol" => symbol.to_owned(),
@@ -621,34 +699,16 @@ impl Alert {
                 "close" => number(Some(bar.close)),
                 "volume" => number(Some(bar.volume)),
                 "value" => number(value(&self.source)),
-                "level" => {
-                    let tested = match (&self.source, &self.condition) {
-                        (_, AlertCondition::Position { levels, progress }) => [
-                            Some(match progress {
-                                AlertPositionProgress::TargetReached => &levels[1],
-                                AlertPositionProgress::StopReached => &levels[2],
-                                _ => &levels[0],
-                            }),
-                            None,
-                            None,
-                        ],
-                        (AlertSource::Drawing(_) | AlertSource::TPOLevel(_), _) => {
-                            [Some(&self.source), None, None]
-                        }
-                        _ => self.condition.partners(),
-                    };
-                    let saved = self.inputs.as_ref().map_or(&[][..], |i| &i.sources);
-                    let labels: Vec<_> = tested
-                        .into_iter()
-                        .flatten()
-                        .filter(|source| {
-                            matches!(source, AlertSource::Drawing(_) | AlertSource::TPOLevel(_))
-                        })
-                        .filter_map(|source| saved.iter().find(|(s, _)| s == source))
-                        .map(|(_, label)| label.to_string())
-                        .collect();
-                    labels.join(", ")
-                }
+                "level" => levels()
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "level_text" => levels()
+                    .into_iter()
+                    .filter_map(AlertSourceName::level_text)
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 _ => {
                     if let Some((_, text)) = extra.iter().find(|(key, _)| *key == name) {
                         return Some(text.clone());
@@ -968,7 +1028,9 @@ impl Eq for TPOLevelSource {}
 /// [`Display`](std::fmt::Display) gives, so names saved as finished text, as alerts and presets
 /// stored every name before names kept their parts, still match the chart's names. A study's
 /// declared condition also carries the message an alert on it starts with
-/// ([`default_message`](Self::default_message)), which equality ignores.
+/// ([`default_message`](Self::default_message)), which equality ignores. A Fibonacci level's name
+/// also keeps the text the level carries beside its ratio, which `{{level_text}}` reads and
+/// equality ignores.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AlertSourceName(SourceName);
@@ -989,6 +1051,10 @@ enum SourceName {
         /// and in names saved before names kept one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// The text the drawing level carries beside its ratio, as written, for `{{level_text}}`;
+        /// `None` for other sources, levels without one and names saved before names kept it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level_text: Option<String>,
     },
     /// Text translated whole.
     Text(String),
@@ -1011,6 +1077,7 @@ impl AlertSourceName {
             values: owned(values),
             labels: owned(labels),
             message: None,
+            level_text: None,
         })
     }
 
@@ -1022,6 +1089,24 @@ impl AlertSourceName {
             *kept = message.filter(|message| !message.is_empty());
         }
         self
+    }
+
+    /// This name with `text` as the text of its drawing level; a text that is empty or only
+    /// spaces counts as none. A name without parts keeps none.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn with_level_text(mut self, text: Option<String>) -> Self {
+        if let SourceName::Parts { level_text, .. } = &mut self.0 {
+            *level_text = text.filter(|text| !text.trim().is_empty());
+        }
+        self
+    }
+
+    /// The text of the drawing level this name names, as written.
+    fn level_text(&self) -> Option<&str> {
+        match &self.0 {
+            SourceName::Parts { level_text, .. } => level_text.as_deref(),
+            SourceName::Text(_) => None,
+        }
     }
 
     /// The message an alert on this source starts with, as written, placeholders included: the
@@ -1213,6 +1298,12 @@ impl AlertRule {
 }
 
 impl AlertSource {
+    /// Whether this source belongs to one chart symbol (a drawing or TPO level) rather than any
+    /// symbol an alert may watch.
+    pub(crate) fn is_symbol_local(&self) -> bool {
+        matches!(self, Self::Drawing(_) | Self::TPOLevel(_))
+    }
+
     fn is_valid(&self) -> bool {
         match self {
             Self::Study { id, .. } | Self::StudyCondition { id, .. } | Self::Drawing(id) => {

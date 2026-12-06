@@ -44,8 +44,8 @@ pub enum TradingLineAction {
     /// for a take profit or a stop order for a stop loss, on the other side for the position's
     /// size.
     Exit(Position, OrderRequest),
-    /// Open the working order's Modify order dialog with this request, including any exit
-    /// added from its menu. Send the confirmed request as a [`Modify`](Self::Modify).
+    /// Open the working order in the order ticket's modify mode with this request, including
+    /// any exit added from its menu. Send the confirmed request as a [`Modify`](Self::Modify).
     Edit(Order, OrderRequest),
     /// Ask for a take profit, a stop loss or both for the position, then place each confirmed
     /// exit as the order an [`Exit`](Self::Exit) asks for.

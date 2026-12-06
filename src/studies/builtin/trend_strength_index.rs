@@ -17,10 +17,12 @@ use std::collections::VecDeque;
 /// the same period.
 ///
 /// Values below zero are drawn in the plot's Below zero colour, the down colour by default, and
-/// other values in the plot colour, the up colour by default. The pane draws a zero guide and
-/// guides at 1 and -1 in the up and down colours, and shades between the line and zero from
-/// transparent at 0 to the up colour at 10% opacity at 1 and the down colour at -1. Values read
-/// to two decimals.
+/// other values in the plot colour, the up colour by default. The pane draws a zero guide, a
+/// guide at 1 in the Bullish colour and a guide at -1 in the Bearish colour, each at full
+/// opacity, and shades between the line and zero from transparent at 0 to the Bullish colour at
+/// 1 and the Bearish colour at -1, at the opacity of that colour. The two colours are the up and
+/// down colours at 10% opacity by default, and editing one recolours its guide and its shading
+/// together. Values read to two decimals.
 #[derive(Clone, Debug)]
 pub struct TrendStrengthIndex {
     period: usize,
@@ -31,6 +33,10 @@ pub struct TrendStrengthIndex {
     positive_color: Color32,
     /// Colour of values below zero.
     negative_color: Color32,
+    /// Colour of the shading above zero, and at full opacity of the guide at 1.
+    bullish_color: Color32,
+    /// Colour of the shading below zero, and at full opacity of the guide at -1.
+    bearish_color: Color32,
     visible: bool,
 }
 
@@ -44,6 +50,8 @@ impl TrendStrengthIndex {
             stepper: Stepper::default(),
             positive_color: palette::UP,
             negative_color: palette::DOWN,
+            bullish_color: palette::UP.gamma_multiply_u8(26),
+            bearish_color: palette::DOWN.gamma_multiply_u8(26),
             visible: true,
         }
     }
@@ -75,7 +83,9 @@ impl Indicator for TrendStrengthIndex {
 
     crate::studies::inputs::study_inputs!(self;
         period: length("Length", 2, usize::MAX),
-        source: choice("Source", PriceSource::all())
+        source: choice("Source", PriceSource::all()),
+        bullish_color: color("Bullish colour"),
+        bearish_color: color("Bearish colour")
     ; {});
 
     fn name(&self) -> &str {
@@ -155,8 +165,8 @@ impl Indicator for TrendStrengthIndex {
             range: Some((-1.1, 1.1)),
             levels: vec![
                 (0.0, palette::GRAY.gamma_multiply_u8(128), "Zero"),
-                (1.0, palette::UP, "Bullish Band"),
-                (-1.0, palette::DOWN, "Bearish Band"),
+                (1.0, opaque(self.bullish_color), "Bullish Band"),
+                (-1.0, opaque(self.bearish_color), "Bearish Band"),
             ],
             ..Default::default()
         }
@@ -167,12 +177,12 @@ impl Indicator for TrendStrengthIndex {
             (
                 "Bullish shading",
                 [1.0, 0.0],
-                [palette::UP.gamma_multiply_u8(26), Color32::TRANSPARENT],
+                [self.bullish_color, Color32::TRANSPARENT],
             ),
             (
                 "Bearish shading",
                 [0.0, -1.0],
-                [Color32::TRANSPARENT, palette::DOWN.gamma_multiply_u8(26)],
+                [Color32::TRANSPARENT, self.bearish_color],
             ),
         ]
         .into_iter()
@@ -205,6 +215,18 @@ impl Indicator for TrendStrengthIndex {
     fn line_names(&self) -> Vec<String> {
         vec![format!("Trend Strength({})", self.period)]
     }
+}
+
+/// `colour` at full opacity. The up and down colours at 10% opacity, the default Bullish and
+/// Bearish colours, give their guides the up and down colours exactly, which their 8-bit
+/// premultiplied channels hold only to within a few units.
+fn opaque(colour: Color32) -> Color32 {
+    let [r, g, b, _] = colour.to_srgba_unmultiplied();
+    let full = Color32::from_rgb(r, g, b);
+    [palette::UP, palette::DOWN]
+        .into_iter()
+        .find(|exact| exact.gamma_multiply_u8(26) == colour)
+        .unwrap_or(full)
 }
 
 #[cfg(test)]
@@ -385,6 +407,109 @@ mod tests {
             .create()
             .unwrap();
         assert_eq!(restored.precision(), Some(3));
+    }
+
+    /// The Bullish and Bearish colours start as the up and down colours at 10% opacity. Each
+    /// recolours its guide at full opacity and its shading at its own opacity, through
+    /// `apply_settings` and `set_input`, while the line keeps its colours; a guide restyled in the
+    /// same edit keeps its style. Templates restore their styles as saved, also one saved before
+    /// the two colours, which opens with them at their defaults.
+    #[test]
+    fn bullish_and_bearish_colours_drive_their_guide_and_shading() {
+        use crate::studies::{ConfiguredStudy, InputValue::Color, StudyTemplate};
+        let styles = |study: &dyn Indicator| {
+            let (levels, shading) = (study.pane().levels, study.gradients());
+            (
+                levels[1].1,
+                levels[2].1,
+                shading[0].colors,
+                shading[1].colors,
+            )
+        };
+        let input = |study: &dyn Indicator, id: &str| {
+            study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == id)
+                .map(|input| (input.label, input.value))
+        };
+        let clear = Color32::TRANSPARENT;
+        let (bull, bear) = (
+            Color32::from_rgba_premultiplied(1, 16, 13, 26),
+            Color32::from_rgba_premultiplied(25, 6, 7, 26),
+        );
+        let mut study = ConfiguredStudy::new(Box::new(TrendStrengthIndex::default()));
+        assert_eq!(
+            input(&study, "bullish_color"),
+            Some(("Bullish colour".into(), Color(bull)))
+        );
+        assert_eq!(
+            input(&study, "bearish_color"),
+            Some(("Bearish colour".into(), Color(bear)))
+        );
+        assert_eq!(
+            styles(&study),
+            (palette::UP, palette::DOWN, [bull, clear], [clear, bear])
+        );
+        // Gold at 10% opacity draws its guide in gold at full opacity, as far as the stored
+        // channels tell: 22 * 255 / 26 is 215.8.
+        let gold = Color32::from_rgba_premultiplied(26, 22, 0, 26);
+        study
+            .apply_settings(&[("bullish_color".into(), Color(gold))], study.settings())
+            .unwrap();
+        assert_eq!(
+            styles(&study),
+            (
+                Color32::from_rgb(255, 216, 0),
+                palette::DOWN,
+                [gold, clear],
+                [clear, bear]
+            )
+        );
+        assert_eq!(study.plot_style(0).color, palette::UP);
+        assert_eq!(study.settings().plot_variants[0][0].color, palette::DOWN);
+        let blue = Color32::BLUE;
+        study.set_input("bearish_color", Color(blue)).unwrap();
+        assert_eq!(styles(&study).1, blue);
+        assert_eq!(styles(&study).3, [clear, blue]);
+        let mut settings = study.settings();
+        settings.levels[1].color = Color32::RED;
+        study
+            .apply_settings(&[("bullish_color".into(), Color(Color32::WHITE))], settings)
+            .unwrap();
+        let white = [Color32::WHITE, clear];
+        assert_eq!(styles(&study), (Color32::RED, blue, white, [clear, blue]));
+        // Restyled back to the up colour while the colour stays white.
+        let mut settings = study.settings();
+        settings.levels[1].color = palette::UP;
+        study.apply_settings(&[], settings).unwrap();
+        let restored = StudyTemplate::from_study(&study).create().unwrap();
+        assert_eq!(
+            styles(restored.as_ref()),
+            (palette::UP, blue, white, [clear, blue])
+        );
+        assert_eq!(
+            input(restored.as_ref(), "bullish_color").unwrap().1,
+            Color(Color32::WHITE)
+        );
+        // Saved before the two colours, with a gold guide at 1 and gold shading above zero.
+        let saved = r#"{"name":"Trend Strength Index","inputs":[["period",{"Length":14}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TrendStrengthIndex.html","plots":[{"color":[8,153,129,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[60,62,67,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[255,215,0,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[242,54,69,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[1,10,8,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Below zero","color":[242,54,69,255],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[{"colors":[[26,22,0,26],[0,0,0,0]],"visible":true},{"colors":[[0,0,0,0],[25,6,7,26]],"visible":true}]},"visible":true,"scale":"Independent"}"#;
+        let restored = serde_json::from_str::<StudyTemplate>(saved)
+            .unwrap()
+            .create()
+            .unwrap();
+        assert_eq!(
+            styles(restored.as_ref()),
+            (Color32::GOLD, palette::DOWN, [gold, clear], [clear, bear])
+        );
+        assert_eq!(
+            input(restored.as_ref(), "bullish_color").unwrap().1,
+            Color(bull)
+        );
+        assert_eq!(
+            input(restored.as_ref(), "bearish_color").unwrap().1,
+            Color(bear)
+        );
     }
 
     /// A missing price blanks every window that holds it and keeps later bar positions true.

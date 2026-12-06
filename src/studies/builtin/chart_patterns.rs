@@ -331,7 +331,7 @@ struct Config {
     tops_tolerance: f64,
     intermediate_tolerance: f64,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
-    /// above, and nothing is in progress.
+    /// above, nothing is in progress and every intersecting formation is drawn.
     original_calculation: bool,
 }
 
@@ -1355,7 +1355,8 @@ impl State {
 /// `original_calculation` on, as studies saved before these inputs restore, both lows (highs) of
 /// a flag or pennant stay above (below) its pole's middle in place of the deviation and rollback
 /// rules, a triple's tops differ by at most `tolerance` percent and it fails above the higher
-/// top (below the lower bottom) by more than that, as for a double, and nothing is in progress.
+/// top (below the lower bottom) by more than that, as for a double, nothing is in progress and
+/// intersecting formations are all drawn.
 ///
 /// # Outputs
 ///
@@ -1369,10 +1370,15 @@ impl State {
 /// "Bear Flag". Line 3, Target, styles dotted targets ending in a Target label: orange while
 /// Awaiting, green when Reached, red when Failed and grey when Indefinable. Hovering it shows
 /// the price and status. Line 4, Price line, styles the path through every pivot, including a
-/// flag's pole. Patterns and Price targets choose the formations and targets drawn. Alerts
+/// flag's pole. Patterns and Price targets choose the formations and targets drawn. Of two
+/// formations of one kind sharing a bar between their first pivot and their breakout, failure or
+/// last bar, one Developing or Awaiting is drawn over one Reached or Failed, and either over an
+/// Indefinable one; formations of equal standing are both drawn. Formations in progress take no
+/// part, and studies with `original_calculation` on draw every formation. Alerts
 /// report New pattern when its last pivot becomes known, Pattern failed and Target reached
-/// when their outcomes are known; an Indefinable outcome raises neither. Display filters do
-/// not change these conditions or the breakout outputs.
+/// when their outcomes are known, and Pattern breakout when a close confirms a formation either
+/// way; an Indefinable outcome raises neither Pattern failed nor Target reached. Display filters
+/// do not change these conditions or the breakout outputs.
 /// The final leg of a flag or pennant in progress uses line 5, In Progress leg,
 /// grey and dotted by default, and emits no confirmation or outcome events.
 ///
@@ -1550,7 +1556,8 @@ impl ChartPatterns {
     }
 
     /// The formations that broke out, oldest first, then those that failed before a breakout,
-    /// then developing ones and previews, from the last calculation, whatever the Patterns input shows.
+    /// then developing ones and previews, from the last calculation, whatever the Patterns input or
+    /// the preference among intersecting formations draws.
     /// Developing and awaiting formations are re-evaluated on every bar.
     pub fn formations(&self) -> Vec<Formation> {
         let state = self.stepper.state();
@@ -1871,6 +1878,30 @@ impl Indicator for ChartPatterns {
                 .filter(|(_, f)| awaiting(f))
                 .max_by_key(|(_, f)| f.anchors[0].0)
                 .map(|(i, _)| i);
+            // Of two intersecting formations of one kind, one developing or awaiting is drawn over
+            // one reached or failed, and either over an indefinable one; equals both stay. Previews
+            // take no part, and the original calculation draws every formation.
+            let rank = |f: &Formation| match f.status {
+                Developing | Awaiting => Some(0),
+                Reached | Failed => Some(1),
+                Indefinable => Some(2),
+                InProgress => None,
+            };
+            let span = |f: &Formation| (f.anchors[0].0, f.boundaries[0][1].0);
+            let original = self.config.original_calculation;
+            let outranked = |f: &Formation| {
+                let (Some(own), (start, end)) = (rank(f), span(f)) else {
+                    return false;
+                };
+                !original
+                    && formations.iter().any(|g| {
+                        let (other_start, other_end) = span(g);
+                        g.kind == f.kind
+                            && rank(g).is_some_and(|other| other < own)
+                            && other_start <= end
+                            && start <= other_end
+                    })
+            };
             for (i, formation) in formations.iter().enumerate() {
                 let shown = match self.pattern_filter {
                     1 => !matches!(formation.status, Failed | Indefinable),
@@ -1878,7 +1909,7 @@ impl Indicator for ChartPatterns {
                     3 => last == Some(i),
                     _ => true,
                 };
-                if !shown {
+                if !shown || outranked(formation) {
                     continue;
                 }
                 let plot = match formation.direction {
@@ -2066,11 +2097,17 @@ impl Indicator for ChartPatterns {
             .collect()
     }
 
-    // Breakouts alert on the Bullish and Bearish outputs.
+    // Breakouts also alert on the Bullish and Bearish outputs, one per side. Pattern breakout comes
+    // last so alerts saved with the earlier conditions keep their index.
     fn alert_conditions(&self) -> Vec<String> {
-        ["New pattern", "Pattern failed", "Target reached"]
-            .map(str::to_owned)
-            .into()
+        [
+            "New pattern",
+            "Pattern failed",
+            "Target reached",
+            "Pattern breakout",
+        ]
+        .map(str::to_owned)
+        .into()
     }
 
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
@@ -2079,6 +2116,7 @@ impl Indicator for ChartPatterns {
             0 => Some(events.found),
             1 => Some(events.failed),
             2 => Some(events.reached),
+            3 => Some(events.marks != [0, 0]),
             _ => None,
         }
     }
@@ -2647,7 +2685,12 @@ mod tests {
             };
             assert_eq!(
                 study.alert_conditions(),
-                ["New pattern", "Pattern failed", "Target reached"]
+                [
+                    "New pattern",
+                    "Pattern failed",
+                    "Target reached",
+                    "Pattern breakout"
+                ]
             );
             for bar in 0..bars.len() {
                 assert_eq!(
@@ -2665,8 +2708,13 @@ mod tests {
                     Some(status == Reached && Some(bar) == resolved),
                     "{label}: target on {bar}"
                 );
+                assert_eq!(
+                    study.alert_condition(3, bar),
+                    Some(Some(bar) == confirmed),
+                    "{label}: breakout on {bar}"
+                );
             }
-            assert_eq!(study.alert_condition(3, 0), None);
+            assert_eq!(study.alert_condition(4, 0), None);
             assert_eq!(study.alert_condition(0, bars.len()), None);
             let formation = &formations[0];
             assert_eq!(
@@ -2865,6 +2913,136 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Of two intersecting formations of one kind, one awaiting its target is drawn over a
+    /// settled one and a settled one over an indefinable one, equals both, also after the last
+    /// bar is corrected; the original calculation draws both. A rectangle on bars 5 to 20 stays
+    /// pending while a second one on bars 25 to 40 breaks out on bar 45, targeting
+    /// 110 + 7.25 = 117.25; bar 46 breaks the first out at 112.05, targeting 122.3.
+    #[cfg(feature = "drawings")]
+    #[test]
+    fn awaiting_formations_are_drawn_over_intersecting_settled_ones() {
+        let anchors = [
+            105.0, 110.0, 100.0, 110.5, 100.5, 109.0, 102.0, 109.5, 102.5, 111.0,
+        ];
+        let with_last = |high: f64, low: f64| {
+            let mut bars = path(&anchors);
+            bars.push(Bar::new(
+                bars[45].time + chrono::TimeDelta::minutes(1),
+                111.0,
+                high,
+                low,
+                112.8,
+                1.0,
+            ));
+            bars
+        };
+        let reached = with_last(118.0, 111.0);
+        let indefinable = with_last(123.0, 102.0);
+        let both_reached = with_last(123.0, 111.0);
+        let rectangles = |original: bool| {
+            let mut study = ChartPatterns::only(FormationKind::Rectangle);
+            study.set_input("strength", InputValue::Length(3)).unwrap();
+            study
+                .set_input("original_calculation", InputValue::Toggle(original))
+                .unwrap();
+            study
+        };
+        // The plot, label and points of each drawing.
+        type Drawn = Vec<(usize, Option<String>, Vec<(f32, f64)>)>;
+        let drawn = |study: &ChartPatterns| -> Drawn {
+            study
+                .drawings()
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    (
+                        study.drawing_plot(i).unwrap(),
+                        d.label.clone(),
+                        d.chart_points
+                            .iter()
+                            .map(|p| (p.bar_idx, p.price))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let target = |price: &str, status: &str| format!("Rectangle\nTarget {price}\n{status}");
+        for (label, bars, original, counts, targets) in [
+            (
+                "both awaiting before bar 46",
+                &reached[..46],
+                false,
+                [2, 0, 2, 3, 6, 0],
+                vec![
+                    target("117.25", "Awaiting"),
+                    target("122.25", "Awaiting"),
+                    target("91.50", "Awaiting"),
+                ],
+            ),
+            (
+                "awaiting over reached",
+                &reached[..],
+                false,
+                [2, 0, 0, 1, 3, 0],
+                vec![target("122.30", "Awaiting")],
+            ),
+            (
+                "reached over indefinable",
+                &indefinable[..],
+                false,
+                [2, 0, 0, 1, 3, 0],
+                vec![target("122.30", "Reached")],
+            ),
+            (
+                "both reached",
+                &both_reached[..],
+                false,
+                [4, 0, 0, 2, 6, 0],
+                vec![target("117.25", "Reached"), target("122.30", "Reached")],
+            ),
+            (
+                "original calculation",
+                &reached[..],
+                true,
+                [4, 0, 0, 2, 6, 0],
+                vec![target("117.25", "Reached"), target("122.30", "Awaiting")],
+            ),
+        ] {
+            let mut study = rectangles(original);
+            study.calculate(bars);
+            let drawings = drawn(&study);
+            let mut actual = [0; 6];
+            for (plot, _, _) in &drawings {
+                actual[*plot] += 1;
+            }
+            assert_eq!(actual, counts, "{label}");
+            let texts: Vec<_> = drawings
+                .into_iter()
+                .filter(|(plot, _, _)| *plot == 3)
+                .filter_map(|(_, text, _)| text)
+                .collect();
+            assert_eq!(texts, targets, "{label}");
+            assert_eq!(study.formations().len(), 2, "{label}");
+        }
+        // Bar by bar, then the last bar corrected twice, as a fresh calculation draws.
+        let mut live = rectangles(false);
+        for k in 1..=reached.len() {
+            live.update(&reached[..k], k - 1);
+        }
+        for bars in [&reached, &indefinable, &both_reached] {
+            live.update(bars, 46);
+            let mut fresh = rectangles(false);
+            fresh.calculate(bars);
+            assert_eq!(
+                drawn(&live),
+                drawn(&fresh),
+                "{} {}",
+                bars[46].high,
+                bars[46].low
+            );
         }
     }
 
