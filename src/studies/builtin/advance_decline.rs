@@ -10,7 +10,8 @@
 //! ratio = count(advancing bars, length) / count(declining bars, length)
 //!       = count(advancing bars, length) when there are no declining bars
 //! ```
-//! with conventional length 10. The pane marks equal counts with a level at 1.
+//! with conventional length 10. Until `length` bars have loaded, the counts cover the bars there
+//! are from the first one, so the first bar already has a value.
 //!
 //! # Example
 //! ```
@@ -46,7 +47,7 @@ impl AdvanceDecline {
         Self {
             period: period.clamp(1, 2000),
             values: IndicatorValues::new(),
-            color: palette::BLUE,
+            color: palette::LIGHT_BLUE,
             visible: true,
         }
     }
@@ -65,9 +66,7 @@ impl AdvanceDecline {
                 advancing -= up;
                 declining -= down;
             }
-            values.push_lines(&[if i + 1 < self.period {
-                f64::NAN
-            } else if declining == 0 {
+            values.push_lines(&[if declining == 0 {
                 advancing as f64
             } else {
                 advancing as f64 / declining as f64
@@ -138,13 +137,6 @@ impl Indicator for AdvanceDecline {
         }
     }
 
-    fn pane(&self) -> crate::studies::StudyPane {
-        crate::studies::StudyPane {
-            levels: vec![(1.0, palette::GRAY, "Equality")],
-            ..Default::default()
-        }
-    }
-
     fn is_overlay(&self) -> bool {
         false
     }
@@ -174,19 +166,20 @@ impl Indicator for AdvanceDecline {
 mod tests {
     use super::*;
 
-    /// Unchanged bars count as neither; a window without declining bars gives its advancing
-    /// count, including zero, calculated at once and bar by bar.
+    /// Bars from the first one count until `length` have loaded; unchanged bars count as neither;
+    /// a window without declining bars gives its advancing count, including zero; a bar without a
+    /// finite open and close has no value and leaves the window, calculated at once and bar by
+    /// bar.
     #[test]
-    fn unchanged_bars_count_as_neither_and_a_window_without_declining_bars_gives_the_advancing_count()
-     {
+    fn counts_the_bars_there_are_from_the_first_bar_and_unchanged_bars_as_neither() {
         type Row = (&'static [f64], &'static [Option<f64>]);
-        let rows: [Row; 2] = [
+        let rows: [Row; 3] = [
             // Up, down, unchanged, up, up, up, unchanged, down.
             (
                 &[1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0, -1.0],
                 &[
-                    None,
-                    None,
+                    Some(1.0),
+                    Some(1.0),
                     Some(1.0),
                     Some(1.0),
                     Some(2.0),
@@ -196,7 +189,20 @@ mod tests {
                 ],
             ),
             // Unchanged only.
-            (&[0.0, 0.0, 0.0], &[None, None, Some(0.0)]),
+            (&[0.0, 0.0, 0.0], &[Some(0.0), Some(0.0), Some(0.0)]),
+            // Up, no close, up, down, up, down, up: the window holds the last three finite bars.
+            (
+                &[1.0, f64::NAN, 1.0, -1.0, 1.0, -1.0, 1.0],
+                &[
+                    Some(1.0),
+                    None,
+                    Some(2.0),
+                    Some(2.0),
+                    Some(2.0),
+                    Some(0.5),
+                    Some(2.0),
+                ],
+            ),
         ];
         for (changes, expected) in rows {
             let bars: Vec<_> = changes
@@ -213,5 +219,13 @@ mod tests {
             assert_eq!(values, expected, "{changes:?}");
             super::super::assert_replay_matches_batch(&ad, &bars);
         }
+    }
+
+    /// A new Advance/Decline draws one #2196F3 line and no guide.
+    #[test]
+    fn opens_without_guides_in_its_usual_blue() {
+        let ad = AdvanceDecline::default();
+        assert_eq!(ad.colors(), [Color32::from_rgb(0x21, 0x96, 0xF3)]);
+        assert!(ad.pane().levels.is_empty());
     }
 }
