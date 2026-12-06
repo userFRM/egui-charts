@@ -3505,7 +3505,7 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
     use chrono::{TimeZone, Utc};
     use egui::Event;
 
-    let rows: [(&str, bool, [(f64, f64, f64, f64); 3]); 2] = [
+    let rows = [
         (
             "bullish",
             true,
