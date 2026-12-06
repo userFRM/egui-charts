@@ -857,8 +857,9 @@ mod tests {
         }
     }
 
-    /// The Symbol tab of Range, Bars, Renko and Line Break charts edits each type's own colours in
-    /// the draft. Ok applies each colour, paints with it and leaves the candle colours alone.
+    /// The Symbol tab of Range, Bars, Renko, Line Break and Candles charts edits each type's own
+    /// and forming colours in the draft. Ok applies each colour, paints with it where the fixture
+    /// shows that element and leaves the candle and completed colours alone.
     #[test]
     fn own_colour_wells_apply_on_ok_and_leave_the_candles() {
         use crate::model::ChartTypeStyles;
@@ -866,7 +867,7 @@ mod tests {
         use egui::accesskit::Role;
         use egui_kittest::{Harness, kittest::Queryable};
         let picked = Color32::from_rgb(49, 27, 146);
-        let range_seeded = vec![
+        let four_seeded = vec![
             Color32::from_rgb(10, 20, 30),
             Color32::from_rgb(40, 50, 60),
             Color32::from_rgb(70, 80, 90),
@@ -881,10 +882,10 @@ mod tests {
             fn(&mut ChartTypeStyles, &[Color32]),
             &'static [usize],
         );
-        let rows: [Row; 4] = [
+        let rows: [Row; 6] = [
             (
                 ChartType::Range,
-                range_seeded,
+                four_seeded.clone(),
                 &["#0A141E", "#28323C", "#46505A", "#646E78"],
                 |styles| {
                     let style = &styles.range;
@@ -936,6 +937,54 @@ mod tests {
                         [values[0], values[1]];
                 },
                 &[0],
+            ),
+            (
+                ChartType::LineBreak,
+                four_seeded.clone(),
+                &["#0A141E", "#28323C", "#46505A", "#646E78"],
+                |styles| {
+                    let style = &styles.line_break;
+                    vec![
+                        style.forming_up,
+                        style.forming_down,
+                        style.forming_border_up,
+                        style.forming_border_down,
+                    ]
+                },
+                |styles, values| {
+                    let style = &mut styles.line_break;
+                    [
+                        style.forming_up,
+                        style.forming_down,
+                        style.forming_border_up,
+                        style.forming_border_down,
+                    ] = [values[0], values[1], values[2], values[3]];
+                },
+                &[],
+            ),
+            (
+                ChartType::Candles,
+                four_seeded,
+                &["#0A141E", "#28323C", "#46505A", "#646E78"],
+                |styles| {
+                    let style = &styles.candles;
+                    vec![
+                        style.forming_up,
+                        style.forming_down,
+                        style.forming_border_up,
+                        style.forming_border_down,
+                    ]
+                },
+                |styles, values| {
+                    let style = &mut styles.candles;
+                    [
+                        style.forming_up,
+                        style.forming_down,
+                        style.forming_border_up,
+                        style.forming_border_down,
+                    ] = [values[0], values[1], values[2], values[3]];
+                },
+                &[],
             ),
         ];
         for (kind, seeded, wells, read, write, painted_indices) in rows {
@@ -1003,6 +1052,14 @@ mod tests {
                     [Color32::GREEN, Color32::RED],
                     "{kind:?} {well}: candles unchanged"
                 );
+                if kind == ChartType::LineBreak {
+                    let style = &chart.chart_type_params().styles.line_break;
+                    assert_eq!(
+                        [style.border_up, style.border_down],
+                        [None, None],
+                        "{kind:?} {well}: borders unchanged"
+                    );
+                }
                 let painted = painted_colours(chart);
                 for &painted_index in painted_indices {
                     assert!(
@@ -1113,7 +1170,17 @@ mod tests {
             border_visible: false,
             border_up: color(18),
             border_down: color(19),
+            forming_up: color(30).unwrap(),
+            forming_down: color(31).unwrap(),
+            forming_border_up: color(32).unwrap(),
+            forming_border_down: color(33).unwrap(),
         };
+        [
+            styles.candles.forming_up,
+            styles.candles.forming_down,
+            styles.candles.forming_border_up,
+            styles.candles.forming_border_down,
+        ] = [color(34), color(35), color(36), color(37)].map(Option::unwrap);
         chart.apply_series_settings(&settings);
         let json = serde_json::to_string(&chart.snapshot().unwrap()).unwrap();
         let mut restored = price_based_chart(ChartType::Candles, [egui::Color32::RED; 2]);
