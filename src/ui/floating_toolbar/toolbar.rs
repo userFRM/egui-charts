@@ -243,8 +243,27 @@ impl FloatingSelectionToolbar {
                 .first()
                 .copied()
                 .unwrap_or(chart.get_rendered_price_rect().center());
-            // Sits just above and right of the first anchor, clear of the line it styles.
-            self.show_at(anchor + Vec2::new(12.0, -52.0));
+            // Sits just above and right of the first anchor, clear of the line it styles and
+            // of an image's turned frame and rotation handle.
+            let y = if drawing.tool_type == DrawingToolType::Image {
+                drawing
+                    .image_corners()
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        chart
+                            .drawings()
+                            .get_handles(drawing)
+                            .into_iter()
+                            .map(|(_, point)| point),
+                    )
+                    .map(|point| point.y)
+                    .fold(anchor.y, f32::min)
+                    - 56.0
+            } else {
+                anchor.y - 52.0
+            };
+            self.show_at(Pos2::new(anchor.x + 12.0, y));
             self.selected = Some(selected);
         }
         // Waits for the pointer so that the toolbar holds still while anchors are dragged; only

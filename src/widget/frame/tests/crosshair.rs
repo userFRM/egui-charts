@@ -3129,7 +3129,7 @@ fn pattern_marks_and_boundaries_name_their_patterns_on_hover() {
             Box::new(ChartPatterns::new(PatternFamily::Reversal).with_geometry(
                 3,
                 10..=200,
-                3.0,
+                10.0,
                 2,
             )),
             Box::new(CandlestickPatterns::new(PatternTrend::NoDetection)),
@@ -3156,7 +3156,7 @@ fn pattern_marks_and_boundaries_name_their_patterns_on_hover() {
     let texts = hovered(
         &flat,
         vec![Box::new(
-            ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 3.0, 2),
+            ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 10.0, 2),
         )],
         |_, painted| {
             painted
