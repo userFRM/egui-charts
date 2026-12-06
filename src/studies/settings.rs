@@ -513,7 +513,8 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             *variants = declared;
             // Saved before this plot had alternate states, all its bars used the plot's width.
             if let Some(plot) = settings.plots.get(line) {
-                for variant in variants.iter_mut() {
+                let zone_fill = study.zone_fill_variant(line);
+                for (index, variant) in variants.iter_mut().enumerate() {
                     variant.width = plot.width;
                     // These older single-colour styles drew every value in the plot colour.
                     let one_colour = match study.name() {
@@ -523,6 +524,10 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
                     };
                     if one_colour {
                         variant.color = plot.color;
+                    } else if zone_fill == Some(index) {
+                        // Zones saved before their fill had a state were filled in their plot
+                        // colour at 15%.
+                        variant.color = plot.color.gamma_multiply(0.15);
                     }
                 }
             }
@@ -2871,6 +2876,9 @@ impl Indicator for ConfiguredStudy {
     }
     fn zones_cover_whole_bars(&self) -> bool {
         self.study.zones_cover_whole_bars()
+    }
+    fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
+        self.study.zone_fill_variant(plot)
     }
     fn labels(&self) -> &[super::StudyLabel] {
         // Source bars of a study on another interval or symbol are not chart bars.

@@ -7851,6 +7851,7 @@ mod tests {
                     "52W High/Low",
                     "Performance",
                     "Higher Interval Candles",
+                    "Gaps",
                 ] {
                     let ctx = egui::Context::default();
                     ctx.enable_accesskit();
@@ -7996,19 +7997,43 @@ mod tests {
                     } else {
                         name
                     };
-                    let (_, texts) = frame(&mut app, vec![egui::Event::Text(row_label.into())]);
-                    let row = texts
+                    let (nodes, _) = frame(&mut app, vec![egui::Event::Text(row_label.into())]);
+                    let row = nodes
                         .iter()
-                        .find(|(text, _)| text == row_label)
+                        .find(|(_, node)| {
+                            node.role() == Role::ListBoxOption && node.label() == Some(row_label)
+                        })
                         .unwrap_or_else(|| panic!("missing browser row {row_label}"))
-                        .1;
+                        .0;
+                    frame(
+                        &mut app,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: Action::ScrollIntoView,
+                            target_tree: TreeId::ROOT,
+                            target_node: row,
+                            data: None,
+                        })],
+                    );
+                    frame(&mut app, vec![]);
+                    let (nodes, _) = frame(&mut app, vec![]);
+                    let bounds = nodes
+                        .iter()
+                        .find(|(node_id, _)| *node_id == row)
+                        .unwrap()
+                        .1
+                        .bounds()
+                        .unwrap();
+                    let center = egui::pos2(
+                        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                    );
                     for pressed in [true, false] {
                         frame(
                             &mut app,
                             vec![
-                                egui::Event::PointerMoved(row.center()),
+                                egui::Event::PointerMoved(center),
                                 egui::Event::PointerButton {
-                                    pos: row.center(),
+                                    pos: center,
                                     button: egui::PointerButton::Primary,
                                     pressed,
                                     modifiers: egui::Modifiers::NONE,
@@ -8063,6 +8088,58 @@ mod tests {
                     };
                     open_settings(&mut app);
                     let mut styles = None;
+                    let mut edit_first_fill = |app: &mut DemoApp| {
+                        // The Fill swatch of the first plot edits only that plot's inside.
+                        styles = Some(app.chart.indicator_mut(id).unwrap().settings());
+                        act(app, "Style", Action::Click, None);
+                        let (nodes, _) = frame(app, vec![]);
+                        let middle = |node: &egui::accesskit::Node| {
+                            let bounds = node.bounds().unwrap();
+                            (bounds.y0 + bounds.y1) / 2.0
+                        };
+                        let fill = &nodes
+                            .iter()
+                            .find(|(_, node)| {
+                                node.role() == Role::Label
+                                    && node.label().or(node.value()) == Some("Fill")
+                            })
+                            .expect("Fill row")
+                            .1;
+                        let well = nodes
+                            .iter()
+                            .filter(|(_, node)| node.role() == Role::ColorWell)
+                            .min_by(|(_, a), (_, b)| {
+                                let a = (middle(a) - middle(fill)).abs();
+                                a.total_cmp(&(middle(b) - middle(fill)).abs())
+                            })
+                            .expect("Fill swatch")
+                            .0;
+                        frame(
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action: Action::ScrollIntoView,
+                                target_tree: TreeId::ROOT,
+                                target_node: well,
+                                data: None,
+                            })],
+                        );
+                        frame(app, vec![]);
+                        frame(
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action: Action::Click,
+                                target_tree: TreeId::ROOT,
+                                target_node: well,
+                                data: None,
+                            })],
+                        );
+                        act(
+                            app,
+                            "R",
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(12.0)),
+                        );
+                    };
                     match name {
                         "Cumulative Volume Index" => {
                             act(&mut app, "Exchange", Action::Click, None);
@@ -8109,47 +8186,9 @@ mod tests {
                             act(&mut app, "True Range", Action::Click, None);
                             act(&mut app, "Display Heikin Ashi values", Action::Click, None);
                             act(&mut app, "Use daily-based values", Action::Click, None);
-                            // The Fill swatch of the Up plot edits only that plot's inside.
-                            styles = Some(app.chart.indicator_mut(id).unwrap().settings());
-                            act(&mut app, "Style", Action::Click, None);
-                            let (nodes, _) = frame(&mut app, vec![]);
-                            let middle = |node: &egui::accesskit::Node| {
-                                let bounds = node.bounds().unwrap();
-                                (bounds.y0 + bounds.y1) / 2.0
-                            };
-                            let fill = &nodes
-                                .iter()
-                                .find(|(_, node)| {
-                                    node.role() == Role::Label
-                                        && node.label().or(node.value()) == Some("Fill")
-                                })
-                                .expect("Fill row")
-                                .1;
-                            let well = nodes
-                                .iter()
-                                .filter(|(_, node)| node.role() == Role::ColorWell)
-                                .min_by(|(_, a), (_, b)| {
-                                    let a = (middle(a) - middle(fill)).abs();
-                                    a.total_cmp(&(middle(b) - middle(fill)).abs())
-                                })
-                                .expect("Fill swatch")
-                                .0;
-                            frame(
-                                &mut app,
-                                vec![egui::Event::AccessKitActionRequest(ActionRequest {
-                                    action: Action::Click,
-                                    target_tree: TreeId::ROOT,
-                                    target_node: well,
-                                    data: None,
-                                })],
-                            );
-                            act(
-                                &mut app,
-                                "R",
-                                Action::SetValue,
-                                Some(ActionData::NumericValue(12.0)),
-                            );
+                            edit_first_fill(&mut app);
                         }
+                        "Gaps" => edit_first_fill(&mut app),
                         _ => unreachable!(),
                     }
                     act(&mut app, "Apply", Action::Click, None);
@@ -8319,15 +8358,17 @@ mod tests {
                             assert_eq!(study.candles()[1].bar.close, 12.5);
                             assert_eq!(study.candle_box(0), Some([11.0, 10.0]));
                             assert_eq!(study.candle_box(1), Some([13.0, 10.5]));
-                            let before = styles.take().unwrap();
-                            let after = study.settings();
-                            assert_ne!(after.plot_variants[0], before.plot_variants[0]);
-                            assert_eq!(after.plot_variants[1], before.plot_variants[1]);
-                            for (after, before) in after.plots.iter().zip(&before.plots) {
-                                assert_eq!(after.color, before.color);
-                            }
                         }
+                        "Gaps" => {}
                         _ => unreachable!(),
+                    }
+                    if let Some(before) = styles.take() {
+                        let after = app.chart.indicator_mut(id).unwrap().settings();
+                        assert_ne!(after.plot_variants[0], before.plot_variants[0]);
+                        assert_eq!(after.plot_variants[1], before.plot_variants[1]);
+                        for (after, before) in after.plots.iter().zip(&before.plots) {
+                            assert_eq!(after.color, before.color);
+                        }
                     }
                 }
             }
