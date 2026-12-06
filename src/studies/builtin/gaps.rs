@@ -21,10 +21,11 @@
 //!
 //! Only the latest `max_gaps` gaps are shown, open or closed, each as one [`StudyZone`] per
 //! extent it has held, the next starting on the bar where the previous ends. Zones of up gaps
-//! take the style of output 0, "Up gaps", and zones of down gaps that of output 1, "Down gaps";
-//! neither output has values, so memory grows with the zones and not with the bars. The
-//! defaults are 15 gaps, a deviation of 30%, partial closing off and a trail length of 300
-//! bars, off.
+//! take the style of output 0, "Up gaps", and zones of down gaps that of output 1, "Down gaps":
+//! the output's colour, width and pattern edge them and its Fill state, by default the edge
+//! colour at 15% opacity, fills them; neither output has values, so memory grows with the zones
+//! and not with the bars. The defaults are 15 gaps, a deviation of 30%, partial closing off and
+//! a trail length of 300 bars, off.
 //!
 //! While bars are loaded and no gap meets the settings, the study shows a notice in its pane.
 //!
@@ -54,7 +55,7 @@ use crate::model::Bar;
 use crate::studies::palette;
 use crate::studies::stepper::Stepper;
 use crate::studies::{
-    Indicator, IndicatorValue, IndicatorValues, StudyCell, StudyTable, StudyZone,
+    Indicator, IndicatorValue, IndicatorValues, PlotVariant, StudyCell, StudyTable, StudyZone,
 };
 use egui::Color32;
 
@@ -355,6 +356,20 @@ impl Indicator for Gaps {
         if let Some(&color) = colors.get(1) {
             self.down_color = color;
         }
+    }
+
+    // The default fills are the default edges at 15% opacity, which every zone had before.
+    fn plot_variants(&self, line: usize) -> Vec<PlotVariant> {
+        let color = match line {
+            0 => palette::GREEN,
+            1 => palette::RED,
+            _ => return Vec::new(),
+        };
+        vec![PlotVariant::new("Fill", color.gamma_multiply(0.15))]
+    }
+
+    fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
+        (plot < 2).then_some(0)
     }
 
     fn is_visible(&self) -> bool {
