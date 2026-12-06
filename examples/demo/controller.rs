@@ -18201,7 +18201,7 @@ mod tests {
                 tool,
                 Tool::FixedRangeVolumeProfile | Tool::AnchoredVolumeProfile
             ) {
-                for label in ["Histogram", "Width (%)"] {
+                for label in ["Executions by candle direction", "Histogram"] {
                     assert!(
                         texts.iter().any(|(text, _)| text == label),
                         "{tool:?}: {label}"
@@ -18217,7 +18217,12 @@ mod tests {
                     .unwrap()
                     .1
                     .center();
-                texts = scroll(&mut app, &ctx, point, -240.0);
+                texts = scroll(&mut app, &ctx, point, -80.0);
+                assert!(
+                    texts.iter().any(|(text, _)| text == "Width (%)"),
+                    "{tool:?}: Width (%)"
+                );
+                texts = scroll(&mut app, &ctx, point, -200.0);
                 Some(point)
             } else {
                 None
