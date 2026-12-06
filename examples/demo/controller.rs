@@ -6856,6 +6856,7 @@ mod tests {
         }
         for label in [
             "Statistics",
+            "Statistics in separate pane",
             "Statistics: Total volume",
             "Hours",
             "Regular hours",
@@ -6866,6 +6867,7 @@ mod tests {
         assert!(!app.series_settings.is_open);
         let params = app.chart.chart_type_params();
         assert!(params.tpo_statistics && params.tpo_statistics_rows.total_volume);
+        assert!(params.tpo_statistics_pane);
         assert_eq!(params.tpo_session, ProfileSession::Regular);
 
         // Numbers are typed through AccessKit's set value.
