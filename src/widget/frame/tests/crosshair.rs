@@ -3126,7 +3126,12 @@ fn pattern_marks_and_boundaries_name_their_patterns_on_hover() {
     flat[18].1 = 90.0;
     for (bar, price) in [(18, 90.0), (14, 105.0)] {
         let studies: Vec<Box<dyn Indicator>> = vec![
-            Box::new(ChartPatterns::new(PatternFamily::Reversal)),
+            Box::new(ChartPatterns::new(PatternFamily::Reversal).with_geometry(
+                3,
+                10..=200,
+                3.0,
+                2,
+            )),
             Box::new(CandlestickPatterns::new(PatternTrend::NoDetection)),
         ];
         let texts = hovered(&flat, studies, |chart, _| {
@@ -3150,7 +3155,9 @@ fn pattern_marks_and_boundaries_name_their_patterns_on_hover() {
     // the zero-length target line: hovering the text itself must show its price and status.
     let texts = hovered(
         &flat,
-        vec![Box::new(ChartPatterns::new(PatternFamily::Reversal))],
+        vec![Box::new(
+            ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 3.0, 2),
+        )],
         |_, painted| {
             painted
                 .iter()

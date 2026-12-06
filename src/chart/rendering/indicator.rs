@@ -2551,7 +2551,9 @@ mod tests {
         // the valley at 105 on bar 10; bar 18 closes at 83.6 once the second top is known.
         let bars = pattern_bars(&[100.0, 120.0, 105.0, 119.0, 60.0]);
         let bearish = Color32::from_rgb(200, 0, 120);
-        let mut study = ConfiguredStudy::new(Box::new(ChartPatterns::new(PatternFamily::Reversal)));
+        let mut study = ConfiguredStudy::new(Box::new(
+            ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 3.0, 2),
+        ));
         let mut settings = study.settings();
         settings.plots[1].color = bearish;
         study.apply_settings(&[], settings).unwrap();
@@ -2927,8 +2929,9 @@ mod tests {
             ),
         ] {
             let bars = pattern_bars(&anchors);
-            let mut study =
-                ConfiguredStudy::new(Box::new(ChartPatterns::new(PatternFamily::Reversal)));
+            let mut study = ConfiguredStudy::new(Box::new(
+                ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 3.0, 2),
+            ));
             let mut settings = study.settings();
             for (plot, color) in settings
                 .plots
