@@ -23,7 +23,7 @@ use std::sync::Arc;
 const TITLE: &str = "Sample close difference";
 /// A sample study the demo offers as premium, to show the browser's Premium section.
 const PREMIUM_TITLE: &str = "Sample premium close difference";
-const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
+const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. An alert keeps the version of the script it was created with. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
     pub open: bool,
@@ -114,6 +114,8 @@ impl SampleStudyEditor {
                 Box::new(script.study())
             });
         }
+        // Alerts rebuild a script from the text they were created with, not the title's latest version.
+        factory.set_definitions(egui_charts_scripting::defined_study);
         factory
     }
 
@@ -1711,6 +1713,130 @@ mod tests {
             }
             app.open_panel = None;
         }
+    }
+
+    /// A saved alert on a script study keeps the version of the script it was created with after
+    /// the script is edited under the same title and the application restarts, while an alert
+    /// created after the edit uses the edited script.
+    #[test]
+    fn saved_alerts_keep_the_script_they_were_created_with() {
+        use egui_charts::data::ReplyReader;
+        use egui_charts::model::AlertStatus;
+        use egui_charts::services::Alerts;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-04T17:30:00Z".parse().unwrap(),
+            false,
+        );
+        app.live.set_paused(true);
+        super::super::tests::finish_feed(&app.live);
+        app.apply_session();
+        app.execute_search_command(&ctx, "sample-study");
+        app.sample_study.editor.open_document(
+            "Signals",
+            "alert(\"Signal\", close > 0.0);\nplot(\"Close\", close);",
+        );
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+
+        // Quick alert on the created version, then pause it so applying the edit cannot fire it
+        // before the restart.
+        app.sample_study.open = false;
+        activate(&mut app, &ctx, "Alerts");
+        assert!(app.open_panel == Some(super::super::SidePanel::Alerts));
+        activate(&mut app, &ctx, "Quick alert");
+        activate(&mut app, &ctx, "Condition");
+        activate(&mut app, &ctx, "Study condition");
+        activate(&mut app, &ctx, "Create alert");
+        let before_edit = app.alert_host.engine().alerts().last().unwrap().clone();
+        let mut paused = before_edit.clone();
+        paused.status = AlertStatus::Disabled;
+        let (done, reply) = ReplyReader::new();
+        app.alert_host.save(paused, reply);
+        assert_eq!(done.take(), Some(Ok(())));
+
+        // Edit the same title to a condition that never holds on positive prices and replace the
+        // registration.
+        app.sample_study.open = true;
+        app.sample_study.editor.open_document(
+            "Signals",
+            "alert(\"Signal\", close < 0.0);\nplot(\"Close\", close);",
+        );
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+        assert!(
+            app.sample_study.message.is_empty(),
+            "edit refused: {}",
+            app.sample_study.message
+        );
+        let id = study_id(&app.chart, "Signals");
+        let (_, edited) = (app.chart.indicators())
+            .find(|(candidate, _)| *candidate == id)
+            .unwrap();
+        let last = app.chart.bars(SeriesId::MAIN).len() - 1;
+        assert_eq!(edited.alert_condition(0, last), Some(false));
+
+        // Create a second alert after the edit, which must use the edited script.
+        app.sample_study.open = false;
+        activate(&mut app, &ctx, "Quick alert");
+        activate(&mut app, &ctx, "Condition");
+        activate(&mut app, &ctx, "Study condition");
+        activate(&mut app, &ctx, "Create alert");
+        let after_edit = app.alert_host.engine().alerts().last().unwrap().clone();
+        assert_ne!(before_edit.id, after_edit.id);
+        assert!(app.alerts.log().is_empty());
+
+        // Restart from saved storage, re-enable the first alert and poll.
+        let answered = super::super::owndata::store::Saved {
+            asked: true,
+            ..Default::default()
+        };
+        answered.save(&app.storage);
+        let mut saved = Memory::default();
+        app.save(&mut saved);
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.storage = Some(&saved);
+        let mut restored = DemoApp::new(&cc);
+        let mut resumed = restored
+            .alert_host
+            .engine()
+            .alerts()
+            .into_iter()
+            .find(|alert| alert.id == before_edit.id)
+            .unwrap();
+        resumed.status = AlertStatus::Active;
+        let (done, reply) = ReplyReader::new();
+        restored.alert_host.save(resumed, reply);
+        assert_eq!(done.take(), Some(Ok(())));
+
+        let fired = restored.alerts.log().len();
+        // Every close of the generated feed is above zero: the created version (`close > 0.0`)
+        // fires once and the edited version (`close < 0.0`) never holds.
+        for _ in 0..1_000 {
+            super::super::tests::finish_feed(&restored.alert_live);
+            restored.poll_alerts(&ctx);
+            if restored.alerts.log().len() > fired {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..20 {
+            super::super::tests::finish_feed(&restored.alert_live);
+            restored.poll_alerts(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(restored.alerts.log().len(), fired + 1);
+        let delivered = restored.alerts.log().back().unwrap();
+        assert_eq!(Some(&delivered.id), before_edit.id.as_ref());
+        let after_edit_state = restored
+            .alert_host
+            .engine()
+            .alerts()
+            .into_iter()
+            .find(|alert| alert.id == after_edit.id)
+            .unwrap();
+        assert_eq!(after_edit_state.status, AlertStatus::Active);
     }
 
     #[test]

@@ -469,12 +469,13 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 26] = [
+        const NARROWED: [(&str, &str, InputValue); 27] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
             ("MFI", "period", Length(1)),
+            ("Mass Index", "sum_period", Length(1)),
             ("RCI", "smoothing_deviation", Number(0.0)),
             ("SuperTrend", "multiplier", Number(0.0)),
             ("Woodies CCI", "turbo_length", Length(1)),
@@ -529,8 +530,10 @@ impl StudyTemplate {
             })
             .cloned()
             .collect();
-        crate::studies::inputs::restoring(saved, || {
-            study.apply_settings(&inputs, settings.clone())
+        super::settings::as_saved(|| {
+            crate::studies::inputs::restoring(saved, || {
+                study.apply_settings(&inputs, settings.clone())
+            })
         })?;
         // Technical Ratings shaded its columns in fixed colours before its rating colours did. A
         // study saved then keeps them where those colours differ. Its save lists its basis, or the
@@ -748,6 +751,36 @@ impl StudyTemplate {
                     crate::studies::palette::LIGHT_BLUE.gamma_multiply_u8(13),
                 )];
             }
+            // Intraday Pivot Points drew the eleven levels of one source period before it drew the
+            // pivots of three periods together; a study saved then keeps its single period, and one
+            // saved before levels were labelled keeps them unlabelled.
+            "Intraday Pivot Points"
+                if builtin_source
+                    && declares("single_period")
+                    && !has("single_period")
+                    && !["look_back", "period_one", "period_two", "period_three"]
+                        .into_iter()
+                        .any(&has)
+                    && ([
+                        "method",
+                        "minutes",
+                        "show_labels",
+                        "show_prices",
+                        "label_side",
+                    ]
+                    .into_iter()
+                    .any(&has)
+                        || self.settings.plots.len() == 11) =>
+            {
+                template
+                    .inputs
+                    .push(("single_period".to_owned(), InputValue::Toggle(true)));
+                if !has("show_labels") {
+                    template
+                        .inputs
+                        .push(("show_labels".to_owned(), InputValue::Toggle(false)));
+                }
+            }
             // Pivot levels had no labels before they could be labelled. Pivot Points Standard and
             // Projected Pivot Points named their levels alone and read the chart's own bars before
             // prices and daily-based values were on by default.
@@ -774,9 +807,15 @@ impl StudyTemplate {
                     }
                 }
             }
-            // Sessions were only highlighted before they could be boxed and named, and drew solid
-            // open, close and average lines before those had styles.
-            "Trading Sessions" if !has("boxes") || !has("open_line_style") => {
+            // Sessions were only highlighted before they could be boxed and named, drew solid open,
+            // close and average lines before those had styles, and edged their boxes, with no band
+            // between the open and the close and a separate average line switch, before boxes were
+            // tints.
+            "Trading Sessions"
+                if !has("boxes")
+                    || !has("open_line_style")
+                    || (declares("legacy_style") && !has("legacy_style")) =>
+            {
                 if !has("boxes") {
                     for id in ["boxes", "name_labels"] {
                         template
@@ -788,6 +827,11 @@ impl StudyTemplate {
                     if !has(id) {
                         template.inputs.push((id.to_owned(), InputValue::Choice(0)));
                     }
+                }
+                if declares("legacy_style") && !has("legacy_style") {
+                    template
+                        .inputs
+                        .push(("legacy_style".to_owned(), InputValue::Toggle(true)));
                 }
             }
             // Older profiles keep their midpoint, volume shading, extreme single prints and layers.
@@ -1060,11 +1104,14 @@ impl StudyTemplate {
             // An Elliott Wave saved before its swings could be sized by price counted bars, showed
             // the developing wave and drew no projections or impulse drawings. One saved before
             // Invert pattern found impulses in both directions and no corrections, and one saved
-            // before main waves drew its sub-waves alone.
+            // before main waves drew its sub-waves alone. One saved before the age limit lists
+            // constructions of any age, and one saved with Percent swings before percentage wave
+            // lengths compares them in price.
             "Elliott Wave"
                 if !has("swing_mode")
                     || (declares("invert") && !has("invert"))
-                    || (declares("main_waves") && !has("main_waves")) =>
+                    || (declares("main_waves") && !has("main_waves"))
+                    || (declares("keep_aged") && !has("keep_aged")) =>
             {
                 let mut added = vec![
                     ("swing_mode", InputValue::Choice(0)),
@@ -1078,6 +1125,16 @@ impl StudyTemplate {
                 }
                 if declares("main_waves") {
                     added.push(("main_waves", InputValue::Toggle(false)));
+                }
+                if declares("keep_aged") {
+                    added.push(("keep_aged", InputValue::Toggle(true)));
+                }
+                let percent = self
+                    .inputs
+                    .iter()
+                    .any(|(id, value)| id == "swing_mode" && *value == InputValue::Choice(2));
+                if declares("price_lengths") && percent {
+                    added.push(("price_lengths", InputValue::Toggle(true)));
                 }
                 for (id, value) in added {
                     if !has(id) {
@@ -1716,16 +1773,19 @@ impl StudyTemplate {
             changed = true;
         }
         // A single candlestick pattern study saved while it drew the bullish, bearish and
-        // neutral lines of All Candlestick Patterns, and took the trend rule whatever its rule
-        // reads, keeps the style of its side's line and drops a rule it now ignores.
+        // neutral lines of All Candlestick Patterns, and took a trend rule or body average its
+        // rule no longer reads, keeps the style of its side's line and drops those inputs.
         if let Some(line) = crate::studies::CandlestickPatterns::pattern_line(study) {
-            if has("trend") && !declares("trend") {
-                template.inputs.retain(|(id, _)| id != "trend");
-                changed = true;
+            use crate::studies::CandlestickPatterns;
+            // A saved trend rule or body average the pattern's rule no longer reads is dropped.
+            for id in ["trend", CandlestickPatterns::BODY_AVERAGE_ID] {
+                if has(id) && !declares(id) {
+                    template.inputs.retain(|(saved, _)| saved != id);
+                    changed = true;
+                }
             }
             // Earlier single patterns used the 14-candle seed, candle-edge marks and an
             // immediate full-formation Background.
-            use crate::studies::CandlestickPatterns;
             for (id, earlier) in [
                 (CandlestickPatterns::BODY_AVERAGE_ID, InputValue::Choice(1)),
                 (
@@ -1869,6 +1929,18 @@ impl StudyTemplate {
                 .push(("bare_periods".to_owned(), InputValue::Toggle(false)));
             changed = true;
         }
+        // Older Seasonality cells ran from transparent to opaque at the cutoff, without a tint
+        // behind standard deviations.
+        if study == "Seasonality"
+            && builtin_source
+            && declares("original_cells")
+            && !has("original_cells")
+        {
+            template
+                .inputs
+                .push(("original_cells".to_owned(), InputValue::Toggle(true)));
+            changed = true;
+        }
         // A pane stored before the study had this input holds it whichever columns it draws.
         if study == "Technical Ratings"
             && !has("original_columns")
@@ -1877,6 +1949,28 @@ impl StudyTemplate {
             template
                 .inputs
                 .push((input.id.clone(), input.value.clone()));
+            changed = true;
+        }
+        // Technical Ratings guided at 0.5 and -0.5 alone before it opened with solid guides at
+        // 1 and -1. A study saved then keeps the guides it drew, as saved or, saved without
+        // levels, as declared, and adds the outer two hidden.
+        if study == "Technical Ratings"
+            && declares("table_buy_color")
+            && matches!(template.settings.levels.len(), 0 | 2)
+        {
+            let (levels, fill, color) = super::settings::declared_levels(&TechnicalRatings::new());
+            if template.settings.levels.is_empty() {
+                template.settings.levels = levels[..2].to_vec();
+                template.settings.fill_between_levels = fill;
+                template.settings.level_fill_color = color;
+            }
+            template
+                .settings
+                .levels
+                .extend(levels[2..].iter().map(|level| crate::studies::LevelStyle {
+                    visible: false,
+                    ..*level
+                }));
             changed = true;
         }
         // Built-in studies that now show a longer Interval only at its closes repeated the last
@@ -1896,6 +1990,24 @@ impl StudyTemplate {
         {
             let exchange = template.inputs.remove(at);
             template.inputs.insert(0, exchange);
+            changed = true;
+        }
+        // Omitted sums retain the opening length used when these studies were saved.
+        if builtin_source
+            && study == "Mass Index"
+            && declares("ema_period")
+            && declares("sum_period")
+            && !has("sum_period")
+        {
+            template
+                .inputs
+                .push(("sum_period".to_owned(), InputValue::Length(25)));
+            changed = true;
+        }
+        // Earlier Automatic readings used two decimals, including saves that omitted precision.
+        if builtin_source && study == "BBTrend" && !template.settings.bbtrend_symbol_precision {
+            template.settings.precision.get_or_insert(2);
+            template.settings.bbtrend_symbol_precision = true;
             changed = true;
         }
         changed.then_some(template)
@@ -3936,6 +4048,8 @@ mod tests {
                 ],
             ),
             // Session lines were solid before they had styles; saved styles restore as saved.
+            // Sessions saved before boxes were tints keep their edges, no band and a separate
+            // average line switch.
             (
                 "Trading Sessions",
                 vec![("show [0]", Toggle(true))],
@@ -3945,12 +4059,17 @@ mod tests {
                     ("open_line_style", Choice(0)),
                     ("close_line_style", Choice(0)),
                     ("average_line_style", Choice(0)),
+                    ("legacy_style", Toggle(true)),
                 ],
             ),
             (
                 "Trading Sessions",
                 vec![("boxes", Toggle(true))],
-                vec![("boxes", Toggle(true)), ("name_labels", Toggle(true))],
+                vec![
+                    ("boxes", Toggle(true)),
+                    ("name_labels", Toggle(true)),
+                    ("legacy_style", Toggle(true)),
+                ],
             ),
             (
                 "Trading Sessions",
@@ -3964,7 +4083,19 @@ mod tests {
                     ("open_line_style", Choice(2)),
                     ("close_line_style", Choice(1)),
                     ("average_line_style", Choice(2)),
+                    ("legacy_style", Toggle(true)),
                 ],
+            ),
+            (
+                "Trading Sessions",
+                vec![
+                    ("boxes", Toggle(true)),
+                    ("open_line_style", Choice(1)),
+                    ("close_line_style", Choice(1)),
+                    ("average_line_style", Choice(2)),
+                    ("legacy_style", Toggle(false)),
+                ],
+                vec![("legacy_style", Toggle(false))],
             ),
             // Saved before the midpoint had a setting, when every profile drew it, and before the
             // volume profile had settings, when its rows were shaded by the TPO value area.
@@ -4151,6 +4282,8 @@ mod tests {
                     ("invert", Toggle(false)),
                     ("legacy_impulses", Toggle(true)),
                     ("main_waves", Toggle(false)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(false)),
                 ],
             ),
             // Saved before corrections.
@@ -4174,6 +4307,8 @@ mod tests {
                     ("invert", Toggle(false)),
                     ("legacy_impulses", Toggle(true)),
                     ("main_waves", Toggle(false)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(true)),
                 ],
             ),
             // Saved before main waves, which draws its sub-waves alone.
@@ -4203,8 +4338,11 @@ mod tests {
                     ("projections", Toggle(true)),
                     ("as_drawings", Toggle(false)),
                     ("main_waves", Toggle(false)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(false)),
                 ],
             ),
+            // Saved before the age limit, and with Percent swings before percentage wave lengths.
             (
                 "Elliott Wave",
                 vec![
@@ -4232,6 +4370,39 @@ mod tests {
                     ("projections", Toggle(true)),
                     ("as_drawings", Toggle(false)),
                     ("main_waves", Toggle(true)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(false)),
+                ],
+            ),
+            (
+                "Elliott Wave",
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(2)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
+                ],
+                vec![
+                    ("legacy_impulses", Toggle(false)),
+                    ("invert", Toggle(true)),
+                    ("swing_mode", Choice(2)),
+                    ("left", Length(4)),
+                    ("right", Length(6)),
+                    ("swing_move", Number(3.0)),
+                    ("history", Length(7)),
+                    ("show_developing", Toggle(true)),
+                    ("projections", Toggle(true)),
+                    ("as_drawings", Toggle(false)),
+                    ("main_waves", Toggle(true)),
+                    ("keep_aged", Toggle(true)),
+                    ("price_lengths", Toggle(true)),
                 ],
             ),
             // Saved without a source while the study read the close: restored on the close.
@@ -4389,13 +4560,15 @@ mod tests {
                 vec![("exchange", Choice(0))],
             ),
             // Saved on origin/main b6346e7a9 with every session line shown, before the lines had
-            // styles: they restore solid.
+            // styles and before boxes were tints: they restore solid, with edged boxes and the
+            // average line on its own switch.
             (
                 r#"{"name":"Trading Sessions","inputs":[["show [0]",{"Toggle":true}],["name [0]",{"Text":"Tokyo"}],["start [0]",{"TimeOfDay":"09:00"}],["end [0]",{"TimeOfDay":"15:00"}],["zone [0]",{"TimeZone":"Asia/Tokyo"}],["show [1]",{"Toggle":true}],["name [1]",{"Text":"London"}],["start [1]",{"TimeOfDay":"08:30"}],["end [1]",{"TimeOfDay":"16:30"}],["zone [1]",{"TimeZone":"Europe/London"}],["show [2]",{"Toggle":true}],["name [2]",{"Text":"New York"}],["start [2]",{"TimeOfDay":"09:30"}],["end [2]",{"TimeOfDay":"16:00"}],["zone [2]",{"TimeZone":"America/New_York"}],["boxes",{"Toggle":true}],["name_labels",{"Toggle":true}],["range_labels",{"Toggle":false}],["average_labels",{"Toggle":false}],["open_lines",{"Toggle":true}],["close_lines",{"Toggle":true}],["average_lines",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TradingSessions.html","plots":[{"color":[6,15,38,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[38,23,0,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[1,23,19,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":0,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,1,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
                 vec![
                     ("open_line_style", Choice(0)),
                     ("close_line_style", Choice(0)),
                     ("average_line_style", Choice(0)),
+                    ("legacy_style", Toggle(true)),
                 ],
             ),
             (
@@ -4416,6 +4589,24 @@ mod tests {
                     ("period", Length(20000)),
                     ("smoothing", Length(5000)),
                     ("signal_period", Length(5000)),
+                ],
+            ),
+            // Saved on origin/main 46b1b4b27 before the three periods were drawn together, and the
+            // same save without the label inputs, from before levels were labelled: both keep their
+            // single period and eleven levels.
+            (
+                r#"{"name":"Intraday Pivot Points","inputs":[["method",{"Choice":0}],["minutes",{"Length":60}],["show_labels",{"Toggle":true}],["show_prices",{"Toggle":false}],["label_side",{"Choice":0}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.IntradayPivotPoints.html","plots":[{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,9,0,16],"untagged_plots":[0,1,2,3,4,5,6,7,8,9,10],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("single_period", Toggle(true)),
+                    ("minutes", Length(60)),
+                    ("show_labels", Toggle(true)),
+                ],
+            ),
+            (
+                r#"{"name":"Intraday Pivot Points","inputs":[["method",{"Choice":0}],["minutes",{"Length":60}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.IntradayPivotPoints.html","plots":[{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,9,0,16],"untagged_plots":[0,1,2,3,4,5,6,7,8,9,10],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("single_period", Toggle(true)),
+                    ("show_labels", Toggle(false)),
                 ],
             ),
             // Saved on origin/main febd7e8b6 before Klinger's Method input existed.
@@ -4937,7 +5128,9 @@ mod tests {
     /// Stochastic RSI and a Connors RSI saved before their guides, a Stochastic saved before its
     /// guides had styles, a Donchian channel saved before its band, a Moving Average Channel saved
     /// before its band had a style and a band saved with its boundary plots hidden before it
-    /// could be drawn without them. Studies whose default colours changed keep the saved ones. Older per-bar studies keep
+    /// could be drawn without them. A Technical Ratings saved with its guides at 0.5 and -0.5, or
+    /// without guides, keeps them and adds those at 1 and -1 hidden. Studies whose default colours
+    /// changed keep the saved ones. Older per-bar studies keep
     /// the colours and widths they drew before every state had its own style control. Renamed
     /// input labels retain the ids, values and styles of the saved studies. Booker Reversal and
     /// Ziv Ghost Pivots saved before their marks changed keep their colours and crosses, and
@@ -5486,6 +5679,36 @@ mod tests {
         plots[0].visible = false;
         plots[1].visible = false;
         assert_eq!(restored.settings().plots, plots);
+        // Its guides at 0.5 and -0.5 restore as saved, edited or not, or as drawn when saved
+        // without levels, and those at 1 and -1 are added hidden, also when saved again.
+        let outer = |color| crate::studies::LevelStyle {
+            value: None,
+            color,
+            pattern: crate::model::LineStyle::Solid,
+            width: 1.0,
+            visible: false,
+            price_line: false,
+        };
+        let outer = [
+            outer(Color32::from_rgba_unmultiplied(91, 156, 246, 128)),
+            outer(Color32::from_rgba_unmultiplied(239, 154, 154, 128)),
+        ];
+        let mut edited = saved.clone();
+        edited.settings.levels[0].value = Some(0.6);
+        edited.settings.levels[1].visible = false;
+        let mut bare = saved.clone();
+        bare.settings.levels.clear();
+        for (template, guides) in [
+            (&saved, &saved.settings.levels),
+            (&edited, &edited.settings.levels),
+            (&bare, &saved.settings.levels),
+        ] {
+            let first = template.create().unwrap();
+            let again = StudyTemplate::from_study(first.as_ref()).create().unwrap();
+            for study in [first, again] {
+                assert_eq!(study.settings().levels, [&guides[..], &outer[..]].concat());
+            }
+        }
         assert!(restored.data_requests().is_empty());
         let inputs = restored.inputs();
         let value = |id: &str| inputs.iter().find(|i| i.id == id).unwrap().value.clone();
@@ -5822,7 +6045,7 @@ mod tests {
     /// guides at 1, -1 and 0, as they opened before they dropped the middle guide and the bounds,
     /// restore those guides with their saved styles and band and keep them when saved again. A
     /// Correlation Coefficient saved with its zero guide alone keeps that guide; one added now has
-    /// only that guide.
+    /// only that guide. An Advance/Decline saved with its equality guide keeps it the same way.
     #[test]
     fn studies_saved_with_guides_they_no_longer_open_with_keep_them() {
         let gray = crate::studies::palette::GRAY;
@@ -5835,6 +6058,7 @@ mod tests {
         );
         let crsi = r#"{"name":"Connors RSI","inputs":[["rsi_period",{"Length":3}],["streak_period",{"Length":2}],["rank_period",{"Length":100}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ConnorsRSI.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":2,"hidden_intervals":[],"interval_range":"All","levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":55.0,"color":[255,152,0,255],"pattern":"Dotted","width":3.0,"visible":true,"price_line":true},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":false,"price_line":false}],"fill_between_levels":true,"level_fill_color":[3,15,24,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
         let correlation = r#"{"name":"Correlation Coefficient","inputs":[["symbol_0",{"Symbol":""}],["source_0",{"Choice":3}],["symbol_1",{"Symbol":""}],["source_1",{"Choice":3}],["length",{"Length":20}],["log_returns",{"Toggle":false}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.Correlation.html","plots":[{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"Area","visible":true}],"precision":2,"hidden_intervals":[],"interval_range":"All","levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":false,"price_line":false},{"value":-0.5,"color":[120,123,134,255],"pattern":"Dashed","width":2.0,"visible":true,"price_line":false},{"value":null,"color":[255,152,0,255],"pattern":"Dotted","width":3.0,"visible":true,"price_line":true}],"fill_between_levels":true,"level_fill_color":[2,9,15,16],"untagged_plots":[],"price_line_plots":[0],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
+        let advance_decline = r#"{"name":"Advance/Decline","inputs":[["period",{"Length":10}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AdvanceDecline.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":1.25,"color":[255,152,0,255],"pattern":"Dotted","width":3.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
         for (saved, levels, fill) in [
             (
                 crsi,
@@ -5855,6 +6079,7 @@ mod tests {
                 None,
             ),
             (CORRELATION_ZERO_GUIDE, vec![(0.0, orange, "Zero")], None),
+            (advance_decline, vec![(1.25, orange, "Equality")], None),
         ] {
             let saved: StudyTemplate = serde_json::from_str(saved).unwrap();
             let restored = saved.create().unwrap();

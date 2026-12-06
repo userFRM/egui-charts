@@ -113,7 +113,9 @@ impl StudyInput {
         self
     }
 
-    /// Show this input while `id` holds one of `choices`, with toggles counted as 0 or 1.
+    /// Show this input while `id` holds one of `choices`, with toggles counted as 0 or 1. With no
+    /// choices the input is never shown, and inputs shown when it holds a value follow that value
+    /// alone, so a hidden switch can pick which inputs a study offers.
     pub fn shown_when(mut self, id: impl Into<String>, choices: impl Into<Vec<usize>>) -> Self {
         self.shown_when = Some((id.into(), choices.into()));
         self
@@ -145,6 +147,14 @@ impl StudyInput {
             };
             if !shown {
                 return false;
+            }
+            // A switch shown under no choice is hidden itself; its dependents follow its value.
+            if parent
+                .shown_when
+                .as_ref()
+                .is_some_and(|(_, choices)| choices.is_empty())
+            {
+                return true;
             }
             input = parent;
         }

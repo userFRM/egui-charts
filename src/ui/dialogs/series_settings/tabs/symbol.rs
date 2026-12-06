@@ -1493,6 +1493,13 @@ impl SymbolTab {
                 ui.checkbox(&mut params.tpo_statistics, "")
                     .labelled_by(label.id);
                 ui.end_row();
+                let label = ui.label(l10n::text(ui.ctx(), "Statistics in separate pane"));
+                ui.add_enabled(
+                    params.tpo_statistics,
+                    egui::Checkbox::new(&mut params.tpo_statistics_pane, ""),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
                 let label = ui.label(l10n::text(ui.ctx(), "Statistics rows"));
                 ui.label_inputs_by(label.id, |ui| {
                     // One switch a line: the longer names would wrap into each other.
