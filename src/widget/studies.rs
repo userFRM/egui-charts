@@ -939,7 +939,8 @@ fn derived_caption(study: &dyn Indicator) -> String {
     let source = study.source();
     let inputs = study.inputs();
     #[cfg(feature = "studies")]
-    let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs);
+    let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs)
+        || matches!(study.name(), "Rising Wedge" | "Falling Wedge");
     #[cfg(not(feature = "studies"))]
     let pattern_filters = false;
     let mut caption: Vec<_> = inputs
@@ -2558,6 +2559,7 @@ mod tests {
             ("Trend Strength Index", "14 close"),
             ("Higher Interval Candles", "1M OHLC"),
             ("Accelerator Oscillator", "hl2"),
+            ("Rising Wedge", "5 5 2 10 100 5"),
             // Their body average start is left out.
             ("Hammer - Bullish", "SMA50"),
             ("Kicking - Bearish", ""),

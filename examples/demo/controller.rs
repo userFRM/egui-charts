@@ -733,9 +733,9 @@ impl DemoApp {
         let alert_live = Arc::new(live.fork());
         alert_live.set_view(SessionType::RTH, false);
         let sample_study = study_editor::SampleStudyEditor::new(storage.clone(), &cc.egui_ctx);
-        let indicator_dialog = Box::new(
-            IndicatorDialog::new().with_factory(sample_study.study_factory(theme.ui.accent)),
-        );
+        let mut studies = sample_study.study_factory(theme.ui.accent);
+        live::register_options_profile(&mut studies, &live);
+        let indicator_dialog = Box::new(IndicatorDialog::new().with_factory(studies));
         // Saved strategy scripts are listed from start-up.
         let strategy_report = Box::new(egui_charts::ui::strategy_report::StrategyTester::new(
             sample_study.strategy_factory(),
@@ -14980,6 +14980,18 @@ mod tests {
                         shapes
                     };
                     let shapes = capture(&mut app, false);
+                    assert!(
+                        app.chart
+                            .indicator_mut(id)
+                            .unwrap()
+                            .drawings()
+                            .iter()
+                            .any(|d| d.text.as_deref() == Some("Target")
+                                && d.label
+                                    .as_deref()
+                                    .is_some_and(|label| label.ends_with("\nAwaiting"))),
+                        "{name}: awaiting target drawing"
+                    );
                     let map = app.chart.get_chart_mapping();
                     let mark_color = app.chart.indicator_mut(id).unwrap().plot_style(2).color;
                     assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "breakout triangle");
@@ -15010,7 +15022,7 @@ mod tests {
                     let map = app.chart.get_chart_mapping();
                     // The first pivot and the breakout of both boundaries, whose lower end marks
                     // the breakout too.
-                    let anchors = [(6, 18.5), (60, 25.25), (6, 10.0), (60, 19.0)].map(
+                    let anchors = [(6, 18.5), (60, 25.25), (6, 10.0), (60, 19.0), (60, 10.5)].map(
                         |(bar, price): (usize, f64)| {
                             egui::pos2(map.idx_to_x(bar), map.price.price_to_y(sign * price))
                         },
@@ -15047,6 +15059,15 @@ mod tests {
                         let nodes = draw(&ctx, app, vec![]);
                         act(app, control(&nodes, label).0, Action::Click, None);
                     };
+                    let nodes = draw(&ctx, &mut app, vec![]);
+                    for label in ["Patterns", "Price targets", "Latest 600 bars only"] {
+                        assert!(
+                            nodes
+                                .iter()
+                                .any(|(_, node)| node.label().or(node.value()) == Some(label)),
+                            "{name}: missing input {label}"
+                        );
+                    }
                     click(&mut app, "Style");
                     let colors = [
                         egui::Color32::from_rgba_unmultiplied(255, 0, 255, 128),
@@ -15155,17 +15176,18 @@ mod tests {
                     ui_click(&ctx, size, drawn, |ui| {
                         app.ui(ui, &mut eframe::Frame::_new_kittest())
                     });
+                    // A low at bar 50 that leaves the lines diverging replaces the wedge before it breaks out.
                     let mut invalidated = bars;
-                    for (bar, close) in invalidated
-                        .iter_mut()
-                        .enumerate()
-                        .skip(49)
-                        .map(|(i, b)| (b, sign * (30.0 + i as f64)))
-                    {
-                        bar.open = close;
-                        bar.high = close;
-                        bar.low = close;
-                        bar.close = close;
+                    for (i, bar) in invalidated.iter_mut().enumerate().skip(49) {
+                        let close = sign * 19.5;
+                        (bar.open, bar.high, bar.low, bar.close) = (close, close, close, close);
+                        if i == 50 {
+                            if sign > 0.0 {
+                                bar.low = 16.0;
+                            } else {
+                                bar.high = -16.0;
+                            }
+                        }
                     }
                     app.chart.set_data(SeriesId::MAIN, invalidated);
                     let shapes = capture(&mut app, true);
@@ -23531,6 +23553,102 @@ mod tests {
                 "chart {idx} price marker did not move to {expected:?}: {painted:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_saved_chain_options_profile_opens_again_after_a_restart() {
+        use eframe::App;
+        use egui_charts::studies::InputValue;
+        use egui_charts::ui::top_toolbar::components::layout_menu::LayoutAction;
+        use egui_charts::ui_kit::notifications::ToastKind;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        settle(&mut app, &ctx);
+
+        let mut profile_id = None;
+        app.user_action(|app| {
+            let Some(IndicatorDialogAction::AddIndicator(study)) =
+                app.indicator_dialog.add("Options Volume Profile")
+            else {
+                panic!("Options Volume Profile must be registered in the demo factory");
+            };
+            profile_id = Some(app.chart.add_indicator(study));
+        });
+        let id = profile_id.unwrap();
+        let edited = [
+            ("layout", InputValue::Choice(0)),
+            ("measure", InputValue::Choice(1)),
+            ("strikes_around_price", InputValue::Length(5)),
+            ("put_call", InputValue::Toggle(false)),
+            ("current_price", InputValue::Toggle(false)),
+            ("max_pain", InputValue::Toggle(true)),
+            ("placement", InputValue::Choice(1)),
+            ("profile_width", InputValue::Number(12.0)),
+            (
+                "values_color",
+                InputValue::Color(egui::Color32::from_rgb(1, 2, 3)),
+            ),
+            ("expected_move", InputValue::Toggle(true)),
+            ("move_method", InputValue::Choice(1)),
+        ];
+        {
+            let study = app.chart.indicator_mut(id).unwrap();
+            for (key, value) in &edited {
+                study
+                    .set_input(key, value.clone())
+                    .unwrap_or_else(|error| panic!("set_input({key}) failed: {error:?}"));
+            }
+        }
+
+        app.handle_top_toolbar(&ctx, TopToolbarAction::Save);
+        app.poll_storage(&ctx);
+        let mut storage = AppStorage::default();
+        app.save(&mut storage);
+        drop(app);
+
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.storage = Some(&storage);
+        let mut app = DemoApp::new(&cc);
+        app.poll_storage(&ctx);
+        app.handle_layout_action(LayoutAction::Open("Unnamed".into()));
+        app.poll_storage(&ctx);
+        settle(&mut app, &ctx);
+
+        assert!(
+            !app.toasts
+                .toasts()
+                .iter()
+                .any(|toast| toast.kind == ToastKind::Error),
+            "unexpected error toast: {:?}",
+            app.toasts
+                .toasts()
+                .iter()
+                .map(|toast| &toast.message)
+                .collect::<Vec<_>>()
+        );
+        let profiles: Vec<_> = app
+            .chart
+            .indicators()
+            .filter(|(_, study)| study.name() == "Options Volume Profile")
+            .collect();
+        assert_eq!(profiles.len(), 1);
+        let inputs = profiles[0].1.inputs();
+        for (key, expected) in &edited {
+            let actual = inputs
+                .iter()
+                .find(|input| input.id == *key)
+                .map(|input| &input.value);
+            assert_eq!(actual, Some(expected), "{key}");
+        }
+        let measure_label = inputs
+            .iter()
+            .find(|input| input.id == "measure_label")
+            .map(|input| &input.value);
+        assert_eq!(
+            measure_label,
+            Some(&InputValue::Text("Open interest".into()))
+        );
     }
 
     /// Account settings apply leverage and scoped commissions to later orders, and Reset keeps

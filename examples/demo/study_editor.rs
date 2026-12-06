@@ -472,7 +472,8 @@ impl DemoApp {
             if orders {
                 self.strategy_report.set_factory(editor.strategy_factory());
             } else {
-                let factory = editor.study_factory(self.theme.ui.accent);
+                let mut factory = editor.study_factory(self.theme.ui.accent);
+                super::live::register_options_profile(&mut factory, &self.live);
                 let dialog = std::mem::take(&mut *self.indicator_dialog);
                 *self.indicator_dialog = dialog.with_factory(factory);
             }
