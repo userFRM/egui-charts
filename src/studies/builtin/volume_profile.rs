@@ -7,7 +7,9 @@
 //! With an instrument tick size and Whole ticks per row, Row count picks whole tick rows too.
 //! While the source interval follows the chart, the study reads the interval the chart
 //! instrument suggests for the length and dates of each profile, or without suggestions the
-//! advertised interval nearest its detail, through Feed suggested interval and
+//! advertised interval nearest its detail, or for a fixed range profile the finest advertised
+//! interval that gives it fewer than 5,000 bars from its first open to its last close, through
+//! Feed suggested interval and
 //! [`Instrument::profile_resolutions`](crate::model::Instrument::profile_resolutions).
 //! Older saved studies keep advertised fallback off, preserving their source selection;
 //! explicit sources and feed suggestions still apply.
@@ -128,6 +130,9 @@ struct ProfileStudy {
     feed_source: bool,
     /// Advertised fallback, disabled when restoring studies saved before it existed.
     advertised_source: bool,
+    /// A fixed range profile picks its advertised interval by the chart interval, as studies
+    /// saved before the span rule did.
+    legacy_fallback: bool,
     /// Sum held executions where they exist; session profiles read candles unless Trades is chosen.
     trades: bool,
     /// Count executions by candle direction instead of their aggressor side; on for new
@@ -209,6 +214,9 @@ struct DevelopingRange {
     opening: Option<VolumeProfile>,
     layout: VolumeProfileConfig,
 }
+
+/// A fixed range profile reads advertised intervals that give it fewer bars than this.
+const FALLBACK_BARS: i64 = 5_000;
 
 /// Chart interval to automatic detail in milliseconds; first matching bound, else one hour.
 const DETAIL: [(i64, i64); 8] = [
@@ -445,6 +453,7 @@ impl ProfileStudy {
             source: None,
             feed_source: true,
             advertised_source: true,
+            legacy_fallback: false,
             trades: kind != Kind::Session,
             candle_sides: matches!(kind, Kind::Anchored | Kind::Auto),
             exact_opacity: false,
@@ -591,6 +600,15 @@ impl ProfileStudy {
                 InputValue::Toggle(self.extend_right),
                 InputKind::Toggle,
             ));
+            inputs.push(
+                StudyInput::new(
+                    "legacy_fallback",
+                    "Advertised interval by chart interval",
+                    InputValue::Toggle(self.legacy_fallback),
+                    InputKind::Toggle,
+                )
+                .shown_when("feed_source", Vec::new()),
+            );
         }
         if self.kind == Kind::Periodic {
             inputs.push(StudyInput::new(
@@ -1006,6 +1024,7 @@ impl ProfileStudy {
             ("source_interval", InputValue::Timeframe(v)) => self.source = v,
             ("feed_source", InputValue::Toggle(v)) => self.feed_source = v,
             ("advertised_source", InputValue::Toggle(v)) => self.advertised_source = v,
+            ("legacy_fallback", InputValue::Toggle(v)) => self.legacy_fallback = v,
             ("legacy_value_area", InputValue::Toggle(v)) => self.legacy_value_area = v,
             ("candle_sides", InputValue::Toggle(v)) => self.candle_sides = v,
             ("volume_source", InputValue::Choice(v)) => self.trades = v == 1,
@@ -1070,15 +1089,20 @@ impl ProfileStudy {
         !source.is_trade_based() && source.duration_ms() < self.interval.duration_ms()
     }
 
+    /// Whether the advertised intervals choose the source: it follows the chart, the feed
+    /// suggests nothing, and the chart's bars are time bars.
+    fn falls_back(&self) -> bool {
+        self.source.is_none()
+            && self.advertised_source
+            && self.feed_source
+            && self.resolutions.is_empty()
+            && !self.interval.is_trade_based()
+    }
+
     /// The coarsest advertised interval reaching the chart's detail, else the finest shorter
     /// interval. Equal durations keep the first advertised entry.
     fn advertised_source(&self) -> Option<Timeframe> {
-        if self.source.is_some()
-            || !self.advertised_source
-            || !self.feed_source
-            || !self.resolutions.is_empty()
-            || self.interval.is_trade_based()
-        {
+        if !self.falls_back() {
             return None;
         }
         let detail = DETAIL
@@ -1096,6 +1120,31 @@ impl ProfileStudy {
             .filter(|(_, t)| t.duration_ms() <= detail)
             .min_by_key(|(i, t)| (std::cmp::Reverse(t.duration_ms()), *i))
             .or_else(|| shorter().min_by_key(|(i, t)| (t.duration_ms(), *i)))
+            .map(|(_, t)| t)
+    }
+
+    /// The advertised interval the profile of chart bars `range` reads: for a fixed range
+    /// profile the finest shorter interval giving it fewer than `FALLBACK_BARS` bars over its
+    /// span, none when no interval does; for the other kinds, and fixed range profiles saved
+    /// before, the interval nearest the chart interval's detail.
+    fn fallback_of(&self, range: Option<&Range<usize>>) -> Option<Timeframe> {
+        if self.kind != Kind::Fixed || self.legacy_fallback {
+            return self.advertised_source();
+        }
+        if !self.falls_back() {
+            return None;
+        }
+        // Fewer than the budget of bars `f` long over `span`: ceil(span / f) < budget.
+        let span = self.range_span(range?)?.num_milliseconds();
+        self.advertised
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, t)| {
+                self.shorter(*t)
+                    && span <= (FALLBACK_BARS - 1).saturating_mul(t.duration_ms().max(1))
+            })
+            .min_by_key(|(i, t)| (t.duration_ms(), *i))
             .map(|(_, t)| t)
     }
 
@@ -1121,7 +1170,7 @@ impl ProfileStudy {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
-                .or_else(|| self.advertised_source());
+                .or_else(|| self.fallback_of(Some(range)));
         }
         let end = range.end.min(self.data.len());
         let first = self.data.get(range.start).filter(|_| range.start < end)?;
@@ -1160,7 +1209,7 @@ impl ProfileStudy {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
-                .or_else(|| self.advertised_source())
+                .or_else(|| self.fallback_of(self.ranges.first()))
                 .into_iter()
                 .collect();
         }
@@ -1183,16 +1232,21 @@ impl ProfileStudy {
         if !self.uses_resolution_hints() {
             return None;
         }
-        let span = |range: &Range<usize>| {
-            let end = range.end.min(self.data.len());
-            let first = self.data.get(range.start).filter(|_| range.start < end)?;
-            Some(self.close(self.data[end - 1].time) - self.open(first.time))
-        };
         if self.kind == Kind::Visible {
-            span(&self.view)
+            self.range_span(&self.view)
         } else {
-            self.ranges.iter().filter_map(span).max()
+            self.ranges
+                .iter()
+                .filter_map(|range| self.range_span(range))
+                .max()
         }
+    }
+
+    /// From the open of the first of chart bars `range` to the close of its last.
+    fn range_span(&self, range: &Range<usize>) -> Option<TimeDelta> {
+        let end = range.end.min(self.data.len());
+        let first = self.data.get(range.start).filter(|_| range.start < end)?;
+        Some(self.close(self.data[end - 1].time) - self.open(first.time))
     }
 
     /// The chart bar's opening instant, which can precede its trading-date stamp.
@@ -6473,6 +6527,76 @@ mod rendering_tests {
         study.interval = Timeframe::Hour1;
         study.feed_source = false;
         assert_eq!(study.advertised_source(), None);
+    }
+    /// Without suggestions a fixed range profile reads the finest advertised interval giving it
+    /// fewer than 5,000 bars from its first open to its calendar close; studies saved before
+    /// keep the interval nearest the chart interval's detail.
+    #[test]
+    fn fixed_profiles_fall_back_by_span_and_bar_budget() {
+        use Timeframe::{Hour1, Min1, Min5, Min15, Month1};
+        let hourly = |n: i64| -> Vec<_> {
+            (0..n)
+                .map(|i| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::hours(i),
+                        10.0,
+                        11.0,
+                        9.0,
+                        10.0,
+                        1.0,
+                    )
+                })
+                .collect()
+        };
+        let month = |date: &str| {
+            let time = format!("{date}T00:00:00Z").parse().unwrap();
+            vec![Bar::new(time, 10.0, 11.0, 9.0, 10.0, 1.0)]
+        };
+        let minutes = [Min1, Min5, Min15, Hour1];
+        let custom = Timeframe::Custom(NonZeroU64::new(535).unwrap());
+        // Hourly bars, whether saved before, and the intervals read.
+        let hours = [
+            (2, false, vec![Min1]),
+            (83, false, vec![Min1]),
+            (84, false, vec![Min5]),
+            (416, false, vec![Min5]),
+            (417, false, vec![Min15]),
+            (1249, false, vec![Min15]),
+            (1250, false, vec![]),
+            (2, true, vec![Min5]),
+        ]
+        .map(|(n, legacy, expected)| {
+            let case = format!("{n} hours, saved before {legacy}");
+            (case, Hour1, hourly(n), minutes.to_vec(), legacy, expected)
+        });
+        // A 31-day and a 30-day month.
+        let months =
+            [("2026-01-01", vec![]), ("2026-04-01", vec![custom])].map(|(date, expected)| {
+                (
+                    date.to_owned(),
+                    Month1,
+                    month(date),
+                    vec![custom],
+                    false,
+                    expected,
+                )
+            });
+        for (case, interval, bars, advertised, legacy, expected) in hours.into_iter().chain(months)
+        {
+            let mut study = ProfileStudy::new(Kind::Fixed, 24);
+            study.interval = interval;
+            study.clock = BarClock::new(interval);
+            study.advertised = advertised;
+            study.legacy_fallback = legacy;
+            study.calculate(&bars);
+            assert_eq!(study.finer_intervals(), expected, "{case}");
+            let range = study.ranges[0].clone();
+            assert_eq!(
+                study.finer_of(None, &range),
+                expected.first().copied(),
+                "{case}"
+            );
+        }
     }
     /// A new auto anchored profile finds its extreme in the last 14 bars.
     #[test]

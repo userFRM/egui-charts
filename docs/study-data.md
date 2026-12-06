@@ -129,7 +129,10 @@ The fixed range and anchored volume profile drawings add the finer interval that
 loads it back to the first bar of the span. A volume profile study asks for each interval its profiles read, each back to the first profile that reads it. While Source interval follows the chart and Feed suggested interval is on, a study without
 profile resolution suggestions and Advertised interval fallback on selects from `supported_timeframes`, or `native_timeframes` when
 supported intervals are unspecified. It reads the coarsest time interval reaching the detail below,
-else the finest interval shorter than the chart's. Suggestions always take precedence, including
+else the finest interval shorter than the chart's. A fixed range profile instead reads the finest
+such interval that gives it fewer than 5,000 bars from the open of its first bar to the close of
+its last, and the chart's bars when none does; fixed range studies saved earlier keep the rule
+above. Suggestions always take precedence, including
 their history dates. Explicit sources, trade-based charts and instruments advertising no shorter
 interval keep their existing source. Older saved studies restore with advertised fallback off,
 preserving their previous source selection while retaining explicit sources and feed suggestions.

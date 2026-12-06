@@ -1636,6 +1636,14 @@ impl StudyTemplate {
                     .push(("advertised_source".to_owned(), InputValue::Toggle(false)));
                 changed = true;
             }
+            // Fixed range profiles saved before the span rule read advertised detail by the
+            // chart interval.
+            if study == "Vol Profile FR" && declares("legacy_fallback") && !has("legacy_fallback") {
+                template
+                    .inputs
+                    .push(("legacy_fallback".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
             if declares("whole_tick_rows") && !has("whole_tick_rows") {
                 template
                     .inputs
@@ -4223,6 +4231,7 @@ mod tests {
                 vec![
                     ("start_time", Text("2026-03-06 23:00:00.500".into())),
                     ("end_time", Text(String::new())),
+                    ("legacy_fallback", Toggle(true)),
                 ],
             ),
             (
@@ -5106,6 +5115,24 @@ mod tests {
                 .map(|profile| profile.bars)
                 .collect::<Vec<_>>(),
             [0..12, 12..42, 42..72, 72..80]
+        );
+        // Saved before fixed range profiles chose their interval by span: two hourly bars
+        // still read the advertised interval nearest the chart's 10-minute detail.
+        let fixed: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile FR","inputs":[["row_count",{"Length":24}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["row_ticks",{"Length":0}],["whole_tick_rows",{"Toggle":true}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["advertised_source",{"Toggle":true}],["candle_sides",{"Toggle":false}],["exact_opacity",{"Toggle":false}],["start_time",{"Text":"2026-03-02 00:00:00"}],["end_time",{"Text":""}],["extend_right",{"Toggle":false}],["width",{"Number":30.0}],["show_rows",{"Toggle":true}],["up_color",{"Color":[0,81,91,110]}],["down_color",{"Color":[101,13,43,110]}],["va_up_color",{"Color":[0,120,136,163]}],["va_down_color",{"Color":[149,19,63,163]}],["show_poc",{"Toggle":true}],["poc_color",{"Color":[64,254,0,128]}],["show_vah",{"Toggle":false}],["vah_color",{"Color":[64,254,0,128]}],["show_val",{"Toggle":false}],["val_color",{"Color":[64,254,0,128]}],["placement",{"Choice":0}],["show_values",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfileFixed.html","plots":[{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,10,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let mut fixed = fixed.create().unwrap();
+        fixed.set_timeframe(Timeframe::Hour1);
+        fixed.set_instrument(Some(
+            &crate::model::Instrument::new("X")
+                .with_supported_timeframes([Timeframe::Min1, Timeframe::Min5]),
+        ));
+        fixed.calculate(&hourly("2026-03-02T00:00:00Z".parse().unwrap(), 2));
+        assert_eq!(
+            fixed
+                .data_requests()
+                .iter()
+                .map(|request| request.timeframe)
+                .collect::<Vec<_>>(),
+            [Some(Timeframe::Min5)]
         );
         let mut expected_settings = saved.settings.clone();
         expected_settings.plots = (0..3)
