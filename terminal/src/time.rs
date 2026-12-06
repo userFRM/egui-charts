@@ -19,7 +19,9 @@ use egui_charts::ui::timeframe_toolbar::{
 use egui_charts::ui::top_toolbar::{ChartTypePreferences, TimeframePreferences, TopToolbarAction};
 use egui_charts::ui_kit::dialog::DialogFooter;
 use egui_charts::ui_kit::modal::Modal;
-use egui_charts::widget::{SeriesId, ShortcutRequest, VisibleRangeMargin, VisibleTimeRange};
+use egui_charts::widget::{
+    MismatchDirection, SeriesId, ShortcutRequest, VisibleRangeMargin, VisibleTimeRange,
+};
 
 /// The zones the time zone menu offers, when the build can resolve them.
 const ZONES: [&str; 2] = ["UTC", "America/New_York"];
@@ -221,10 +223,11 @@ impl Terminal {
         // A price-based chart's newest element can open before the lookback; show it then.
         let element = chart.time_at_index(chart.state().time_scale().base_idx());
         let start = element.map_or(oldest, |time| time.min(oldest));
-        // The left side of the slot, the first of those sharing its time.
+        // The left side of the slot of the first element from then, the first of those sharing
+        // its time. A time between two elements reads as the older one, which may open a group.
         let Some(from) = chart
-            .time_to_index(start)
-            .and_then(|index| chart.index_to_time(index - 0.5))
+            .time_index_at(start, MismatchDirection::NearestRight)
+            .and_then(|index| chart.index_to_time(index as f64 - 0.5))
         else {
             return;
         };
@@ -515,7 +518,6 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, vec2};
     use egui_charts::data::Datafeed;
-    use egui_charts::widget::MismatchDirection;
     use std::sync::Arc;
 
     fn terminal(symbol: &str, timeframe: Timeframe) -> Terminal {
@@ -900,6 +902,52 @@ mod tests {
         assert!((left - (first as f64 - 0.5)).abs() < 0.01, "{left} {first}");
         let margin = chart.chart_options().time_scale.right_offset;
         assert!((chart.get_time_scale_state().1 - margin).abs() < 0.01);
+    }
+
+    /// A price-based chart whose lookback starts between two groups of elements sharing a time
+    /// starts at the first element after the start, not at the older group.
+    #[test]
+    fn date_ranges_between_element_groups_start_at_the_next_one() {
+        let mut terminal = terminal("AAPL", Timeframe::Hour1);
+        let start = Utc.with_ymd_and_hms(2025, 12, 1, 0, 0, 0).unwrap();
+        // The price rises on even hours only, so every other hour opens a group of bricks.
+        let mut price = 100.0;
+        let bars: Vec<_> = (0..200)
+            .map(|i| {
+                if i % 2 == 0 {
+                    price += 60.0;
+                }
+                let time = start + Duration::hours(i.into());
+                Bar::new(time, price, price, price, price, 1.0)
+            })
+            .collect();
+        terminal.chart_mut().set_chart_type(ChartType::Renko);
+        assert!(terminal.chart_mut().set_data(SeriesId::MAIN, bars));
+        frame(&mut terminal, SIZE, vec![]);
+        terminal.run(Action::BottomBar(TimeframeToolbarAction::DateRangeChanged(
+            DateRange::Day1,
+        )));
+        frame(&mut terminal, SIZE, vec![]);
+        let chart = terminal.chart();
+        // The day starts on an odd hour, after the group of the even hour before it.
+        let oldest = chart.bars(SeriesId::MAIN)[chart.bars(SeriesId::MAIN).len() - 25].time;
+        let older = chart
+            .time_index_at(oldest, MismatchDirection::NearestLeft)
+            .unwrap();
+        let older_first = chart
+            .time_index_at(
+                chart.time_at_index(older).unwrap(),
+                MismatchDirection::Exact,
+            )
+            .unwrap();
+        let first = chart
+            .time_index_at(oldest, MismatchDirection::NearestRight)
+            .unwrap();
+        assert!(older_first < older, "a group of one brick: {older_first}");
+        let left = chart
+            .x_to_index(chart.get_rendered_price_rect().left())
+            .unwrap();
+        assert!((left - (first as f64 - 0.5)).abs() < 0.01, "{left} {first}");
     }
 
     /// A range interval shows range bars sized in the instrument's ticks. The test feed gives no
