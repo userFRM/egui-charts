@@ -1,10 +1,18 @@
 //! The values and sources an alert can test on a chart.
 
+use super::PaneId;
 use crate::Chart;
+use crate::chart::rendering::{LevelPane, paint_alert_levels};
 use crate::chart::series::SeriesId;
-use crate::model::{AlertSource, AlertSourceName, ChartType, TPOLevelSource};
+use crate::model::{Alert, AlertSource};
+#[cfg(feature = "drawings")]
+use crate::model::{AlertSourceName, ChartType, TPOLevelSource};
+#[cfg(feature = "drawings")]
 use crate::scales::PriceScaleMode;
+use egui::{Color32, Ui};
 
+#[cfg(feature = "drawings")]
+#[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
 impl Chart {
     /// Lend loaded live bars to the alert evaluator. A paused chart, or one in candle or market
     /// replay, cannot take over an alert's live subscription, and loading history keeps its
@@ -429,7 +437,403 @@ impl Chart {
     }
 }
 
-#[cfg(all(test, feature = "studies"))]
+impl Chart {
+    /// Draws `alerts` as [`render_alert_levels`](crate::chart::render_alert_levels) does, each
+    /// threshold in the pane that shows its source and on that pane's scale as drawn this frame:
+    /// the price in the main series' pane, the volume in the pane of the volume study, the overlay
+    /// band included, and a study output in the study's pane. Volume and study labels use the
+    /// study's value format, `format` the price ones. A threshold whose source is hidden, in a
+    /// collapsed pane or on a chart type that hides volume is not drawn; drawing levels and other
+    /// sources are not drawn either. Call it after [`Self::show`] in the same `Ui`, once for each
+    /// chart; in a layout, call it from the renderer given to
+    /// [`ChartLayout::show_with`](crate::widget::ChartLayout::show_with), so every chart, detached
+    /// ones included, draws its levels. Submit a returned alert through the host's alerts service,
+    /// once per frame.
+    pub fn show_alert_levels<'a>(
+        &self,
+        ui: &mut Ui,
+        alerts: impl IntoIterator<Item = &'a Alert>,
+        color: Color32,
+        labels: bool,
+        active_only: bool,
+        format: impl Fn(f64) -> String,
+    ) -> Option<Alert> {
+        paint_alert_levels(
+            ui,
+            |alert, source| self.alert_level_pane(alert, source),
+            alerts,
+            color,
+            labels,
+            active_only,
+            format,
+        )
+    }
+
+    /// The pane that paints `source` and its scale, as last drawn; `None` when no visible pane
+    /// paints it, for a source without a threshold on a scale, or before the first frame.
+    pub(crate) fn alert_level_pane(
+        &self,
+        alert: &Alert,
+        source: &AlertSource,
+    ) -> Option<LevelPane<'_>> {
+        match source {
+            AlertSource::Price => {
+                let mapping = self.get_chart_mapping();
+                mapping.rect.is_positive().then(|| {
+                    let pane = mapping.rect;
+                    LevelPane {
+                        mapping,
+                        pane,
+                        study: None,
+                    }
+                })
+            }
+            AlertSource::Volume => self.study_ids.iter().enumerate().find_map(|(idx, &sid)| {
+                let study = self.rendered_studies().indicators().get(idx)?.as_ref();
+                if !study.is_volume() {
+                    return None;
+                }
+                self.study_alert_level_pane(sid, study)
+            }),
+            AlertSource::Study { id, output } => {
+                let (sid, study) = self.alert_level_study(alert, id)?;
+                if !study_output_drawn(study, *output) {
+                    return None;
+                }
+                self.study_alert_level_pane(sid, study)
+            }
+            AlertSource::StudyCondition { .. }
+            | AlertSource::Drawing(_)
+            | AlertSource::Footprint(_)
+            | AlertSource::TPOLevel(_) => None,
+        }
+    }
+
+    /// Resolves a study alert source to its study on this chart. When `alert.inputs` carries an
+    /// `AlertStudy` for `id`, any `SeriesId` match (direct or through `restored_studies`) must
+    /// also match that study's name and inputs, and if none matches by id a unique matching study
+    /// on the chart is used. Alerts without that `AlertStudy` fall back to bare `SeriesId` lookup.
+    fn alert_level_study(
+        &self,
+        alert: &Alert,
+        id: &str,
+    ) -> Option<(SeriesId, &dyn crate::studies::Indicator)> {
+        let target = id.parse::<usize>().ok().filter(|n| n.to_string() == id)?;
+        self.alert_level_study_by_id(alert, target, &mut Vec::new())
+    }
+
+    fn alert_level_study_by_id(
+        &self,
+        alert: &Alert,
+        target: usize,
+        visiting: &mut Vec<usize>,
+    ) -> Option<(SeriesId, &dyn crate::studies::Indicator)> {
+        if visiting.contains(&target) {
+            return None;
+        }
+        let by_id = |id: usize| {
+            let idx = self.study_ids.iter().position(|sid| sid.0 == id)?;
+            let study = self.rendered_studies().indicators().get(idx)?.as_ref();
+            Some((self.study_ids[idx], study))
+        };
+        let Some(saved) = alert
+            .inputs
+            .as_deref()
+            .and_then(|inputs| inputs.studies.iter().find(|s| s.id == target))
+        else {
+            return by_id(target);
+        };
+        visiting.push(target);
+        let direct = by_id(saved.id)
+            .filter(|&(_, study)| self.matches_alert_study(alert, saved, study, visiting));
+        #[cfg(feature = "drawings")]
+        let matched = {
+            let restored = self
+                .restored_studies
+                .get(&saved.id)
+                .copied()
+                .and_then(by_id)
+                .filter(|&(_, study)| self.matches_alert_study(alert, saved, study, visiting));
+            match (direct, restored) {
+                (Some((direct_id, direct_study)), Some((restored_id, restored_study)))
+                    if direct_id != restored_id =>
+                {
+                    let studies = alert
+                        .inputs
+                        .as_deref()
+                        .map_or(&[][..], |inputs| inputs.studies.as_slice());
+                    let (mut direct_matches, mut restored_matches) = (0usize, 0usize);
+                    for other in studies {
+                        if other.id == saved.id || visiting.contains(&other.id) {
+                            continue;
+                        }
+                        visiting.push(other.id);
+                        if by_id(other.id).is_some_and(|(_, study)| {
+                            self.matches_alert_study(alert, other, study, visiting)
+                        }) {
+                            direct_matches += 1;
+                        }
+                        if self
+                            .restored_studies
+                            .get(&other.id)
+                            .copied()
+                            .and_then(by_id)
+                            .is_some_and(|(_, study)| {
+                                self.matches_alert_study(alert, other, study, visiting)
+                            })
+                        {
+                            restored_matches += 1;
+                        }
+                        visiting.pop();
+                    }
+                    if restored_matches > direct_matches {
+                        Some((restored_id, restored_study))
+                    } else {
+                        Some((direct_id, direct_study))
+                    }
+                }
+                _ => direct.or(restored),
+            }
+        };
+        #[cfg(not(feature = "drawings"))]
+        let matched = direct;
+        let result = matched.or_else(|| {
+            let mut found = self
+                .study_ids
+                .iter()
+                .zip(self.rendered_studies().indicators())
+                .filter(|&(_, study)| {
+                    self.matches_alert_study(alert, saved, study.as_ref(), visiting)
+                })
+                .map(|(&sid, study)| (sid, study.as_ref()));
+            let first = found.next()?;
+            found.next().is_none().then_some(first)
+        });
+        visiting.pop();
+        result
+    }
+
+    fn matches_alert_study(
+        &self,
+        alert: &Alert,
+        saved: &crate::model::AlertStudy,
+        study: &(dyn crate::studies::Indicator + 'static),
+        visiting: &mut Vec<usize>,
+    ) -> bool {
+        // A study whose outputs cannot follow another symbol or interval was stored with
+        // the inputs it no longer lists.
+        let kept: Vec<(String, crate::model::InputValue)>;
+        let stored_inputs: &[(String, crate::model::InputValue)] = if study.draws_on_other_bars() {
+            &saved.inputs
+        } else {
+            kept = saved
+                .inputs
+                .iter()
+                .filter(|(id, _)| {
+                    !crate::studies::settings::CHART_INPUT_IDS[1..].contains(&id.as_str())
+                })
+                .cloned()
+                .collect();
+            &kept
+        };
+        let inputs = study.inputs();
+        #[cfg(feature = "studies")]
+        let upgraded = upgraded_alert_study(&saved.name, stored_inputs, study, &inputs);
+        #[cfg(feature = "studies")]
+        let (name, stored_inputs) = match &upgraded {
+            Some((name, inputs)) => (name.as_str(), inputs.as_slice()),
+            None => (saved.name.as_str(), stored_inputs),
+        };
+        #[cfg(not(feature = "studies"))]
+        let name = saved.name.as_str();
+        // Match a renamed built-in while preserving a host study's earlier name.
+        #[cfg(feature = "studies")]
+        let name = match crate::studies::IndicatorFactory::renamed(name) {
+            Some(now) if study.registered_name() == now => now,
+            _ => name,
+        };
+        study.registered_name() == name
+            && stored_inputs.iter().all(|(id, value)| {
+                inputs.iter().any(|input| {
+                    input.id == *id
+                        && self.alert_input_matches(alert, &input.value, value, visiting)
+                })
+            })
+            && inputs.iter().all(|input| {
+                stored_inputs.iter().any(|(id, _)| *id == input.id) || input.value == input.default
+            })
+    }
+
+    fn alert_input_matches(
+        &self,
+        alert: &Alert,
+        live: &crate::model::InputValue,
+        saved: &crate::model::InputValue,
+        visiting: &mut Vec<usize>,
+    ) -> bool {
+        if let (
+            crate::model::InputValue::Source(crate::model::StudySource::Study {
+                id: live_id,
+                plot: live_plot,
+            }),
+            crate::model::InputValue::Source(crate::model::StudySource::Study {
+                id: saved_id,
+                plot: saved_plot,
+            }),
+        ) = (live, saved)
+        {
+            if visiting.contains(saved_id) {
+                return false;
+            }
+            let Some((resolved_id, parent_study)) =
+                self.alert_level_study_by_id(alert, *saved_id, visiting)
+            else {
+                return false;
+            };
+            if resolved_id.0 != *live_id {
+                return false;
+            }
+            #[cfg(feature = "studies")]
+            return *live_plot == *saved_plot
+                || *live_plot
+                    == crate::studies::StudyTemplate::upgraded_output(parent_study, *saved_plot);
+            #[cfg(not(feature = "studies"))]
+            {
+                let _ = parent_study;
+                return *live_plot == *saved_plot;
+            }
+        }
+        live == saved
+    }
+
+    fn study_alert_level_pane<'a>(
+        &self,
+        sid: SeriesId,
+        study: &'a dyn crate::studies::Indicator,
+    ) -> Option<LevelPane<'a>> {
+        if !self.is_series_visible(sid)
+            || (study.is_volume()
+                && (!self.chart_type.supports_volume()
+                    || !(0..study.line_count()).any(|line| study.plot_style(line).visible)))
+        {
+            return None;
+        }
+        let pane_id = self.series_pane(sid)?;
+        if study.plots_on_price() {
+            let coords = self.get_chart_mapping();
+            if !coords.rect.is_positive() {
+                return None;
+            }
+            let pane = coords.rect;
+            let mapping = if study.is_overlay() {
+                self.pane_study_mapping(PaneId::MAIN, study, &coords)
+            } else {
+                coords
+            };
+            return Some(LevelPane {
+                mapping,
+                pane,
+                study: Some(study),
+            });
+        }
+        if let Some(entry) = self.last_rendered_indicator_panes.iter().find(|entry| {
+            self.study_ids.get(entry.indicator_idx) == Some(&sid)
+                && self.pane_layout.panes.iter().any(|pane| {
+                    pane.id == pane_id
+                        && pane.rect.is_positive()
+                        && (pane.rect.min - entry.panel_rect.min).abs().max_elem() <= 0.5
+                        && (pane.rect.max - entry.panel_rect.max).abs().max_elem() <= 0.5
+                })
+        }) {
+            return (entry.chart_rect.is_positive() && entry.chart_rect.height() > 24.0).then(
+                || LevelPane {
+                    mapping: entry.mapping.clone(),
+                    pane: entry.chart_rect,
+                    study: Some(study),
+                },
+            );
+        }
+        if pane_id == PaneId::MAIN && self.main_series_pane() == PaneId::MAIN {
+            if study.is_volume()
+                && !matches!(study.scale(), crate::studies::StudyScale::Shared(_))
+                && !self.shows_volume()
+            {
+                return None;
+            }
+            let coords = self.get_chart_mapping();
+            if !coords.rect.is_positive() {
+                return None;
+            }
+            return Some(LevelPane {
+                mapping: self.pane_study_mapping(PaneId::MAIN, study, &coords),
+                pane: coords.rect,
+                study: Some(study),
+            });
+        }
+        None
+    }
+}
+
+fn study_output_drawn(study: &dyn crate::studies::Indicator, output: usize) -> bool {
+    let Some((_, name)) = study
+        .alert_outputs()
+        .into_iter()
+        .find(|(offered, _)| *offered == output)
+    else {
+        return false;
+    };
+    if output < study.line_count() {
+        return !study.readout_only(output) && study.plot_style(output).visible;
+    }
+    // Outputs past `line_count()` (such as Auto Key Levels) carry their owning style plot on
+    // their matching study label.
+    if let Some(label) = study.labels().iter().find(|label| label.text == name)
+        && label.plot < study.line_count()
+    {
+        return study.plot_style(label.plot).visible;
+    }
+    true
+}
+
+#[cfg(feature = "studies")]
+fn upgraded_alert_study(
+    name: &str,
+    stored: &[(String, crate::model::InputValue)],
+    study: &(dyn crate::studies::Indicator + 'static),
+    declared: &[crate::studies::StudyInput],
+) -> Option<(String, Vec<(String, crate::model::InputValue)>)> {
+    // A host may supply its Source through source() alone, just as the built-in does.
+    let configured = study.concrete::<crate::studies::ConfiguredStudy>();
+    let own = configured.map_or(study, crate::studies::ConfiguredStudy::declared_study);
+    let builtin_source = configured
+        .and_then(|study| study.builtin_source)
+        .unwrap_or_else(|| {
+            own.concrete::<crate::studies::WoodiesCCI>().is_some()
+                || own.concrete::<crate::studies::MassIndex>().is_some()
+        });
+    let upgrade_name = match crate::studies::IndicatorFactory::renamed(name) {
+        Some(now) if study.registered_name() == now => now,
+        _ => name,
+    };
+    let template = crate::studies::StudyTemplate {
+        name: name.to_owned(),
+        inputs: stored.to_vec(),
+        // Read only by the upgrade's presentation changes, which are not kept here.
+        settings: study.settings(),
+        visible: true,
+        scale: None,
+        metric: None,
+    }
+    .upgraded(upgrade_name, &own.inputs(), builtin_source)?;
+    // A listed input the study lacks fails the match as stored too, so only `declared` counts.
+    let takes = template
+        .inputs
+        .iter()
+        .all(|(id, _)| declared.iter().any(|input| input.id == *id));
+    takes.then_some((template.name, template.inputs))
+}
+
+#[cfg(all(test, feature = "studies", feature = "drawings"))]
 mod tests {
     use super::*;
     use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
@@ -2199,5 +2603,976 @@ mod tests {
         assert_eq!(chart.bars(SeriesId::MAIN).len(), 2);
         chart.set_market_replay(None);
         assert_eq!(lent(&mut chart), Some(3), "after the exit");
+    }
+
+    fn alert_level_fixture() -> (Chart, SeriesId) {
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        let bars = (0..100)
+            .map(|i| {
+                let t = Utc
+                    .timestamp_opt(1_700_000_000 + i as i64 * 86_400, 0)
+                    .unwrap();
+                let volume = if i % 2 == 0 { 1_000_000.0 } else { 2_000_000.0 };
+                Bar::new(t, 95.0, 110.0, 90.0, 105.0, volume)
+            })
+            .collect();
+        let mut chart = Chart::new(BarData::from_bars(bars));
+        chart.config_mut().show_volume = true;
+        let study = CustomIndicator::new("Index", |bars| {
+            (0..bars.len())
+                .map(|i| IndicatorValue::Single(i as f64))
+                .collect()
+        })
+        .with_overlay(false);
+        let sid = chart.add_indicator(Box::new(study));
+        chart.sync_panes();
+        (chart, sid)
+    }
+
+    fn run_alert_frame(
+        ctx: &egui::Context,
+        chart: &mut Chart,
+        alert: &Alert,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::Shape>, Option<Alert>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(800.0, 600.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut changed = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                chart.show(ui);
+                changed = chart.show_alert_levels(ui, [alert], Color32::GOLD, true, false, |p| {
+                    format!("{p:.1} P")
+                });
+            });
+        });
+        fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, out)),
+                shape => out.push(shape),
+            }
+        }
+        let mut shapes = Vec::new();
+        for clipped in std::mem::take(&mut output.shapes) {
+            flatten(clipped.shape, &mut shapes);
+        }
+        output.drop_without_applying_deltas();
+        (shapes, changed)
+    }
+
+    fn gold_markers(shapes: &[egui::Shape]) -> Vec<egui::Pos2> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Circle(circle)
+                    if circle.radius == 6.0 && circle.fill == Color32::GOLD =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn alert_levels_draw_in_the_pane_of_their_source() {
+        use crate::model::{AlertCondition, AlertId};
+        use crate::studies::{
+            AutoKeyLevels, BollingerBars, KnoxvilleDivergence, Performance, Seasonality,
+        };
+        enum Case {
+            Price,
+            VolumeBand,
+            StudyPane,
+            VolumePane,
+            HiddenStudy,
+            CollapsedStudy,
+            UnknownStudy,
+            HiddenVolume,
+            SeasonalityExpected,
+            SeasonalityCollapsed,
+            HiddenSeasonalityOutput,
+            HiddenPerformancePlot,
+            UntickedStudyPlot,
+            HiddenVolumePanePlots,
+            ReadoutOnlyOutput,
+            UnofferedOutput,
+            AutoKeyLevelsHiddenPlot,
+            AutoKeyLevelsVisiblePlot,
+        }
+        for (name, case) in [
+            ("price", Case::Price),
+            ("volume band", Case::VolumeBand),
+            ("study pane", Case::StudyPane),
+            ("volume pane", Case::VolumePane),
+            ("hidden", Case::HiddenStudy),
+            ("collapsed", Case::CollapsedStudy),
+            ("unknown", Case::UnknownStudy),
+            ("no volume", Case::HiddenVolume),
+            ("seasonality expected", Case::SeasonalityExpected),
+            ("seasonality collapsed", Case::SeasonalityCollapsed),
+            ("hidden seasonality output", Case::HiddenSeasonalityOutput),
+            ("hidden performance plot", Case::HiddenPerformancePlot),
+            ("unticked study plot", Case::UntickedStudyPlot),
+            ("hidden volume pane plots", Case::HiddenVolumePanePlots),
+            ("readout only output", Case::ReadoutOnlyOutput),
+            ("unoffered output", Case::UnofferedOutput),
+            ("auto key levels hidden plot", Case::AutoKeyLevelsHiddenPlot),
+            (
+                "auto key levels visible plot",
+                Case::AutoKeyLevelsVisiblePlot,
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let (mut chart, sid) = if matches!(
+                case,
+                Case::SeasonalityExpected
+                    | Case::SeasonalityCollapsed
+                    | Case::HiddenSeasonalityOutput
+            ) {
+                let bars = (0..100)
+                    .map(|i| {
+                        let t = Utc
+                            .timestamp_opt(1_700_000_000 + i as i64 * 7 * 86_400, 0)
+                            .unwrap();
+                        Bar::new(t, 95.0, 110.0, 90.0, 105.0, 1_000_000.0)
+                    })
+                    .collect();
+                let mut chart = Chart::new(BarData::from_bars(bars));
+                chart.config_mut().show_volume = true;
+                let seas = chart.add_indicator(Box::new(Seasonality::new()));
+                chart.sync_panes();
+                (chart, seas)
+            } else {
+                alert_level_fixture()
+            };
+            let extra_id = match case {
+                Case::HiddenPerformancePlot => {
+                    let id = chart.add_indicator(Box::new(Performance::new()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                Case::ReadoutOnlyOutput => {
+                    let id = chart.add_indicator(Box::new(KnoxvilleDivergence::default()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                Case::UnofferedOutput => {
+                    let id = chart.add_indicator(Box::new(BollingerBars::new()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                Case::AutoKeyLevelsHiddenPlot | Case::AutoKeyLevelsVisiblePlot => {
+                    let id = chart.add_indicator(Box::new(AutoKeyLevels::new()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                _ => None,
+            };
+            let dummy = Alert::new("SYM", AlertCondition::Above(100.0));
+            for i in 0..3 {
+                run_alert_frame(&ctx, &mut chart, &dummy, i as f64 * 0.05, vec![]);
+            }
+            let vol_id = chart
+                .indicators()
+                .find(|(_, study)| study.is_volume())
+                .expect("volume study")
+                .0;
+            let study_entry = chart
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+                .expect("study pane")
+                .clone();
+            let study_mid = (study_entry.y_min + study_entry.y_max) / 2.0;
+
+            let mut alert = match case {
+                Case::Price => Alert::new("SYM", AlertCondition::Above(100.0)),
+                Case::VolumeBand
+                | Case::VolumePane
+                | Case::HiddenVolume
+                | Case::HiddenVolumePanePlots => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(1_500_000.0));
+                    a.source = AlertSource::Volume;
+                    a
+                }
+                Case::StudyPane
+                | Case::HiddenStudy
+                | Case::CollapsedStudy
+                | Case::UntickedStudyPlot => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(study_mid));
+                    a.source = AlertSource::Study {
+                        id: sid.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::UnknownStudy => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(1.0));
+                    a.source = AlertSource::Study {
+                        id: "999".into(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::SeasonalityExpected | Case::SeasonalityCollapsed => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(105.0));
+                    a.source = AlertSource::Study {
+                        id: sid.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::HiddenSeasonalityOutput => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(105.0));
+                    a.source = AlertSource::Study {
+                        id: sid.0.to_string(),
+                        output: 2,
+                    };
+                    a
+                }
+                Case::HiddenPerformancePlot => {
+                    let id = extra_id.expect("performance");
+                    let mut a = Alert::new("SYM", AlertCondition::Above(0.5));
+                    a.source = AlertSource::Study {
+                        id: id.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::ReadoutOnlyOutput | Case::UnofferedOutput => {
+                    let id = extra_id.expect("study");
+                    let mut a = Alert::new("SYM", AlertCondition::Above(100.0));
+                    a.source = AlertSource::Study {
+                        id: id.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::AutoKeyLevelsHiddenPlot | Case::AutoKeyLevelsVisiblePlot => {
+                    let id = extra_id.expect("auto key levels");
+                    let want = if matches!(case, Case::AutoKeyLevelsHiddenPlot) {
+                        "dPOC"
+                    } else {
+                        "wPOC"
+                    };
+                    let output = chart
+                        .indicators()
+                        .find(|(cand, _)| *cand == id)
+                        .expect("auto key levels indicator")
+                        .1
+                        .alert_outputs()
+                        .into_iter()
+                        .find(|(_, label)| label == want)
+                        .expect("expected AutoKeyLevels output")
+                        .0;
+                    let mut a = Alert::new("SYM", AlertCondition::Above(100.0));
+                    a.source = AlertSource::Study {
+                        id: id.0.to_string(),
+                        output,
+                    };
+                    a
+                }
+            };
+            alert.id = Some(AlertId("saved".into()));
+
+            match case {
+                Case::VolumePane => {
+                    let pane = chart.add_pane();
+                    assert!(chart.move_series_to_pane(vol_id, pane));
+                }
+                Case::HiddenStudy => {
+                    assert!(chart.set_series_visible(sid, false));
+                }
+                Case::CollapsedStudy | Case::SeasonalityCollapsed => {
+                    let pane_id = chart.series_pane(sid).expect("study pane id");
+                    chart
+                        .pane_layout
+                        .panes
+                        .iter_mut()
+                        .find(|pane| pane.id == pane_id)
+                        .expect("study pane entry")
+                        .collapsed = Some(true);
+                }
+                Case::HiddenVolume => {
+                    assert!(chart.set_series_visible(vol_id, false));
+                }
+                Case::UntickedStudyPlot => {
+                    let study = chart.indicator_mut(sid).expect("study");
+                    let mut settings = study.settings();
+                    settings.plots[0].visible = false;
+                    study.apply_settings(&[], settings).unwrap();
+                }
+                Case::HiddenVolumePanePlots => {
+                    let pane = chart.add_pane();
+                    assert!(chart.move_series_to_pane(vol_id, pane));
+                    let study = chart.indicator_mut(vol_id).expect("volume");
+                    let mut settings = study.settings();
+                    for plot in &mut settings.plots {
+                        plot.visible = false;
+                    }
+                    study.apply_settings(&[], settings).unwrap();
+                }
+                Case::AutoKeyLevelsHiddenPlot | Case::AutoKeyLevelsVisiblePlot => {
+                    let id = extra_id.expect("auto key levels");
+                    let study = chart.indicator_mut(id).expect("auto key levels");
+                    let mut settings = study.settings();
+                    settings.plots[0].visible = false;
+                    study.apply_settings(&[], settings).unwrap();
+                }
+                _ => {}
+            }
+
+            let mut shapes = Vec::new();
+            for i in 3..6 {
+                shapes = run_alert_frame(&ctx, &mut chart, &alert, i as f64 * 0.05, vec![]).0;
+            }
+            let markers = gold_markers(&shapes);
+            let labels: Vec<_> = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            let price_mapping = chart.get_chart_mapping();
+            let price_rect = price_mapping.rect;
+
+            match case {
+                Case::Price => {
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want =
+                        egui::pos2(price_rect.right() - 12.0, price_mapping.price_to_y(100.0));
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(
+                        labels.iter().any(|text| text == "Alert  100.0 P"),
+                        "{name}: {labels:?}"
+                    );
+                }
+                Case::VolumeBand => {
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    // Range [0, 2_000_000]: 1_500_000 sits at 75% up the volume band.
+                    let baseline = price_rect.bottom() - 12.0;
+                    let band = 0.12 * (baseline - price_rect.top());
+                    let want = egui::pos2(price_rect.right() - 12.0, baseline - 0.75 * band);
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(
+                        labels.iter().any(|text| text == "Alert  1.50M"),
+                        "{name}: {labels:?}"
+                    );
+                }
+                Case::StudyPane => {
+                    let entry = chart
+                        .get_rendered_indicator_panes()
+                        .iter()
+                        .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+                        .expect("study pane");
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want = egui::pos2(
+                        entry.chart_rect.right() - 12.0,
+                        entry.mapping.price_to_y(study_mid),
+                    );
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(entry.chart_rect.contains(markers[0]), "{name}");
+                    assert!(!price_rect.contains(markers[0]), "{name}");
+                    let expected_label = format!("Alert  {study_mid:.2}");
+                    assert!(
+                        labels.contains(&expected_label),
+                        "{name}: missing {expected_label} in {labels:?}"
+                    );
+                }
+                Case::VolumePane => {
+                    let entry = chart
+                        .get_rendered_indicator_panes()
+                        .iter()
+                        .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&vol_id))
+                        .expect("volume pane");
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want = egui::pos2(
+                        entry.chart_rect.right() - 12.0,
+                        entry.mapping.price_to_y(1_500_000.0),
+                    );
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(entry.chart_rect.contains(markers[0]), "{name}");
+                    assert!(!price_rect.contains(markers[0]), "{name}");
+                    assert!(
+                        labels.iter().any(|text| text == "Alert  1.50M"),
+                        "{name}: {labels:?}"
+                    );
+                }
+                Case::SeasonalityExpected | Case::SeasonalityCollapsed => {
+                    let entry = chart
+                        .get_rendered_indicator_panes()
+                        .iter()
+                        .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+                        .expect("seasonality table pane");
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want =
+                        egui::pos2(price_rect.right() - 12.0, price_mapping.price_to_y(105.0));
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(price_rect.contains(markers[0]), "{name}");
+                    assert!(!entry.chart_rect.contains(markers[0]), "{name}");
+                }
+                Case::AutoKeyLevelsVisiblePlot => {
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want =
+                        egui::pos2(price_rect.right() - 12.0, price_mapping.price_to_y(100.0));
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(price_rect.contains(markers[0]), "{name}");
+                }
+                Case::HiddenStudy
+                | Case::CollapsedStudy
+                | Case::UnknownStudy
+                | Case::HiddenVolume
+                | Case::HiddenSeasonalityOutput
+                | Case::HiddenPerformancePlot
+                | Case::UntickedStudyPlot
+                | Case::HiddenVolumePanePlots
+                | Case::ReadoutOnlyOutput
+                | Case::UnofferedOutput
+                | Case::AutoKeyLevelsHiddenPlot => {
+                    assert!(markers.is_empty(), "{name}: {markers:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_study_level_drag_writes_the_pane_value_once() {
+        use crate::model::{AlertCondition, AlertId};
+        let ctx = egui::Context::default();
+        let (mut chart, sid) = alert_level_fixture();
+        let dummy = Alert::new("SYM", AlertCondition::Above(100.0));
+        for i in 0..3 {
+            run_alert_frame(&ctx, &mut chart, &dummy, i as f64 * 0.05, vec![]);
+        }
+        let entry = chart
+            .get_rendered_indicator_panes()
+            .iter()
+            .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+            .expect("study pane")
+            .clone();
+        let start_val = (entry.y_min + entry.y_max) / 2.0;
+        let mut alert = Alert::new("SYM", AlertCondition::Above(start_val));
+        alert.id = Some(AlertId("drag".into()));
+        alert.source = AlertSource::Study {
+            id: sid.0.to_string(),
+            output: 0,
+        };
+        alert.extend_line = false;
+
+        let (shapes, _) = run_alert_frame(&ctx, &mut chart, &alert, 0.2, vec![]);
+        let markers = gold_markers(&shapes);
+        assert_eq!(markers.len(), 1, "{markers:?}");
+        let start = markers[0];
+        let end = start + egui::vec2(0.0, 20.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [
+            vec![egui::Event::PointerMoved(start)],
+            vec![button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![button(end, false)],
+            vec![],
+        ];
+        let mut saved = Vec::new();
+        for (step, events) in steps.into_iter().enumerate() {
+            if let (_, Some(updated)) =
+                run_alert_frame(&ctx, &mut chart, &alert, 0.25 + step as f64 * 0.05, events)
+            {
+                saved.push(updated);
+            }
+        }
+        assert_eq!(saved.len(), 1, "drag must save once: {saved:?}");
+        let AlertCondition::Above(moved) = saved[0].condition else {
+            panic!("expected Above condition, got {:?}", saved[0].condition);
+        };
+        let expected = entry.mapping.y_to_price(end.y);
+        assert!(
+            (moved - expected).abs() < 1e-9,
+            "got {moved}, expected {expected}"
+        );
+        assert!(moved < start_val, "dragging down must lower the level");
+    }
+
+    #[test]
+    fn study_alert_levels_match_study_identity_across_charts_and_restores() {
+        use crate::model::{AlertCondition, AlertId, AlertInputs, AlertStudy, StudySource};
+        use crate::studies::{Envelopes, RSI, RankCorrelationIndex, SMA, Stochastic};
+
+        let make_chart = || {
+            let bars = (0..100)
+                .map(|i| {
+                    let t = Utc
+                        .timestamp_opt(1_700_000_000 + i as i64 * 86_400, 0)
+                        .unwrap();
+                    let wave = [97.0, 99.0, 101.0, 103.0, 101.0, 99.0][i % 6];
+                    Bar::new(t, wave - 0.5, wave + 2.0, wave - 2.0, wave, 1_000_000.0)
+                })
+                .collect();
+            let mut chart = Chart::new(BarData::from_bars(bars));
+            chart.set_symbol("SYM");
+            chart.config_mut().show_volume = false;
+            chart
+        };
+        let render = |chart: &mut Chart, alert: &Alert| {
+            let ctx = egui::Context::default();
+            let mut shapes = Vec::new();
+            for i in 0..3 {
+                shapes = run_alert_frame(&ctx, chart, alert, i as f64 * 0.05, vec![]).0;
+            }
+            gold_markers(&shapes)
+        };
+
+        // (a) Chart 0 has RSI at SeriesId(1); Chart 1 has Stochastic at the same SeriesId(1).
+        let mut chart0 = make_chart();
+        let rsi_id = chart0.add_indicator(Box::new(RSI::new(14)));
+        chart0.sync_panes();
+        let mut alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        alert.source = AlertSource::Study {
+            id: rsi_id.0.to_string(),
+            output: 0,
+        };
+        chart0.prepare_alert(&mut alert);
+        alert.id = Some(AlertId("rsi".into()));
+
+        let markers0 = render(&mut chart0, &alert);
+        assert_eq!(markers0.len(), 1, "source chart RSI pane: {markers0:?}");
+
+        let mut chart1 = make_chart();
+        let stoch_id = chart1.add_indicator(Box::new(Stochastic::default()));
+        assert_eq!(
+            stoch_id, rsi_id,
+            "both charts must assign the same SeriesId"
+        );
+        chart1.sync_panes();
+        let markers1 = render(&mut chart1, &alert);
+        assert!(
+            markers1.is_empty(),
+            "RSI alert must not draw on Stochastic pane at same SeriesId: {markers1:?}"
+        );
+
+        // Same study name with different inputs at the same SeriesId must not match either.
+        let mut diff_inputs = make_chart();
+        let rsi7_id = diff_inputs.add_indicator(Box::new(RSI::new(7)));
+        assert_eq!(rsi7_id, rsi_id);
+        diff_inputs.sync_panes();
+        assert!(
+            render(&mut diff_inputs, &alert).is_empty(),
+            "RSI(14) alert must not match RSI(7) at same SeriesId"
+        );
+
+        // Bare SeriesId lookup stays working when alert.inputs is absent.
+        let mut bare = Alert::new("SYM", AlertCondition::Above(50.0));
+        bare.id = Some(AlertId("bare".into()));
+        bare.source = AlertSource::Study {
+            id: stoch_id.0.to_string(),
+            output: 0,
+        };
+        assert_eq!(
+            render(&mut chart1, &bare).len(),
+            1,
+            "bare SeriesId without AlertStudy must still draw"
+        );
+
+        // (b) Gap in SeriesId numbering: add and remove a study before adding RSI.
+        let mut gapped = make_chart();
+        let temp = gapped.add_indicator(Box::new(SMA::new(5)));
+        assert!(gapped.remove_series(temp));
+        let gapped_rsi = gapped.add_indicator(Box::new(RSI::new(14)));
+        assert_ne!(gapped_rsi, rsi_id);
+        gapped.sync_panes();
+        let mut gapped_alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        gapped_alert.source = AlertSource::Study {
+            id: gapped_rsi.0.to_string(),
+            output: 0,
+        };
+        gapped.prepare_alert(&mut gapped_alert);
+        gapped_alert.id = Some(AlertId("gapped-rsi".into()));
+
+        // Second layout chart where RSI has a different SeriesId (no restored_studies).
+        let mut layout_other = make_chart();
+        let other_rsi = layout_other.add_indicator(Box::new(RSI::new(14)));
+        assert_ne!(other_rsi, gapped_rsi);
+        layout_other.sync_panes();
+        let other_markers = render(&mut layout_other, &gapped_alert);
+        assert_eq!(
+            other_markers.len(),
+            1,
+            "copied/second chart with different SeriesId must draw RSI alert: {other_markers:?}"
+        );
+        let other_entry = layout_other
+            .get_rendered_indicator_panes()
+            .iter()
+            .find(|entry| layout_other.study_ids.get(entry.indicator_idx) == Some(&other_rsi))
+            .expect("other chart RSI pane");
+        assert!(other_entry.chart_rect.contains(other_markers[0]));
+
+        // Ambiguous fallback: two identical RSI(14) studies at different SeriesIds must draw none.
+        let mut ambiguous = make_chart();
+        let first_rsi = ambiguous.add_indicator(Box::new(RSI::new(14)));
+        let second_rsi = ambiguous.add_indicator(Box::new(RSI::new(14)));
+        assert_ne!(first_rsi, gapped_rsi);
+        assert_ne!(second_rsi, gapped_rsi);
+        ambiguous.sync_panes();
+        let mut high_id_alert = gapped_alert.clone();
+        high_id_alert.source = AlertSource::Study {
+            id: "99".into(),
+            output: 0,
+        };
+        if let Some(inputs) = high_id_alert.inputs.as_deref_mut() {
+            for s in &mut inputs.studies {
+                if s.id == gapped_rsi.0 {
+                    s.id = 99;
+                }
+            }
+        }
+        assert!(
+            render(&mut ambiguous, &high_id_alert).is_empty(),
+            "ambiguous fallback with multiple matching studies must draw nothing"
+        );
+
+        // Restoring a snapshot assigns RSI a new SeriesId via restored_studies.
+        #[cfg(feature = "ui")]
+        {
+            let snapshot = gapped.snapshot().expect("snapshot");
+            let mut restored = make_chart();
+            restored.add_indicator(Box::new(SMA::new(5)));
+            restored.restore(&snapshot).expect("restore");
+            let restored_rsi = restored
+                .restored_series_id(gapped_rsi.0)
+                .expect("restored id");
+            assert_ne!(restored_rsi, gapped_rsi);
+            let restored_markers = render(&mut restored, &gapped_alert);
+            assert_eq!(
+                restored_markers.len(),
+                1,
+                "restored chart must draw RSI alert after SeriesId renumbering: {restored_markers:?}"
+            );
+            let restored_entry = restored
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| restored.study_ids.get(entry.indicator_idx) == Some(&restored_rsi))
+                .expect("restored RSI pane");
+            assert!(restored_entry.chart_rect.contains(restored_markers[0]));
+
+            // Two identical RSI(14) panes shifted by restore still route through restored_studies
+            // to the original pane rather than the colliding numeric id.
+            let mut two_rsi = make_chart();
+            let rsi_a = two_rsi.add_indicator(Box::new(RSI::new(14)));
+            let rsi_b = two_rsi.add_indicator(Box::new(RSI::new(14)));
+            two_rsi.sync_panes();
+            let mut alert_b = Alert::new("SYM", AlertCondition::Above(50.0));
+            alert_b.source = AlertSource::Study {
+                id: rsi_b.0.to_string(),
+                output: 0,
+            };
+            two_rsi.prepare_alert(&mut alert_b);
+            alert_b.id = Some(AlertId("rsi-b".into()));
+            let two_snap = two_rsi.snapshot().expect("snapshot two rsi");
+            let mut shifted = make_chart();
+            shifted.restore(&two_snap).expect("restore two rsi");
+            let shifted_a = shifted.restored_series_id(rsi_a.0).expect("shifted a");
+            let shifted_b = shifted.restored_series_id(rsi_b.0).expect("shifted b");
+            assert_eq!(
+                shifted_a, rsi_b,
+                "restored first RSI must collide with second's old id"
+            );
+            assert_ne!(shifted_b, rsi_b);
+            let shifted_markers = render(&mut shifted, &alert_b);
+            assert_eq!(
+                shifted_markers.len(),
+                1,
+                "shifted RSI b: {shifted_markers:?}"
+            );
+            let entry_a = shifted
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_a))
+                .expect("shifted RSI a pane")
+                .clone();
+            let entry_b = shifted
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_b))
+                .expect("shifted RSI b pane")
+                .clone();
+            assert!(
+                entry_b.chart_rect.contains(shifted_markers[0]),
+                "alert for second RSI must draw in second restored pane, not colliding first pane"
+            );
+            assert!(
+                !entry_a.chart_rect.contains(shifted_markers[0]),
+                "alert for second RSI must not draw in first restored pane"
+            );
+
+            // A new alert prepared after the restore for the first restored RSI must resolve to
+            // its own pane rather than being remapped onto the second restored RSI.
+            let mut post_restore_a = Alert::new("SYM", AlertCondition::Above(50.0));
+            post_restore_a.source = AlertSource::Study {
+                id: shifted_a.0.to_string(),
+                output: 0,
+            };
+            shifted.prepare_alert(&mut post_restore_a);
+            post_restore_a.id = Some(AlertId("post-restore-rsi-a".into()));
+            let post_markers = render(&mut shifted, &post_restore_a);
+            assert_eq!(
+                post_markers.len(),
+                1,
+                "post-restore alert for first RSI: {post_markers:?}"
+            );
+            let entry_a = shifted
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_a))
+                .expect("shifted RSI a pane")
+                .clone();
+            let entry_b = shifted
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_b))
+                .expect("shifted RSI b pane")
+                .clone();
+            assert!(
+                entry_a.chart_rect.contains(post_markers[0]),
+                "post-restore alert for first RSI must draw in first restored pane"
+            );
+            assert!(
+                !entry_b.chart_rect.contains(post_markers[0]),
+                "post-restore alert for first RSI must not draw in second restored pane"
+            );
+        }
+
+        // Renamed and upgraded saved studies (RankCorr -> RCI, MA Channel -> Envelopes).
+        let mut upgraded_chart = make_chart();
+        let rci_id = upgraded_chart.add_indicator(Box::new(RankCorrelationIndex::new(14)));
+        let env_id = upgraded_chart.add_indicator(Box::new(Envelopes::default()));
+        upgraded_chart.sync_panes();
+
+        let mut rci_alert = Alert::new("SYM", AlertCondition::Above(0.0));
+        rci_alert.id = Some(AlertId("rci".into()));
+        rci_alert.source = AlertSource::Study {
+            id: "77".into(),
+            output: 0,
+        };
+        let mut rci_inputs = AlertInputs::default();
+        rci_inputs.studies.push(AlertStudy::new(
+            77,
+            "RankCorr",
+            vec![("period".into(), InputValue::Length(14))],
+        ));
+        rci_alert.inputs = Some(Box::new(rci_inputs));
+        let rci_markers = render(&mut upgraded_chart, &rci_alert);
+        assert_eq!(
+            rci_markers.len(),
+            1,
+            "renamed RankCorr alert must match RCI: {rci_markers:?}"
+        );
+        let rci_entry = upgraded_chart
+            .get_rendered_indicator_panes()
+            .iter()
+            .find(|entry| upgraded_chart.study_ids.get(entry.indicator_idx) == Some(&rci_id))
+            .expect("RCI pane");
+        assert!(rci_entry.chart_rect.contains(rci_markers[0]));
+
+        let mut env_alert = Alert::new("SYM", AlertCondition::Above(100.0));
+        env_alert.id = Some(AlertId("env".into()));
+        env_alert.source = AlertSource::Study {
+            id: "88".into(),
+            output: 0,
+        };
+        let mut env_inputs = AlertInputs::default();
+        env_inputs.studies.push(AlertStudy::new(
+            88,
+            "MA Channel",
+            vec![
+                ("period".into(), InputValue::Length(20)),
+                ("offset_percent".into(), InputValue::Number(10.0)),
+            ],
+        ));
+        env_alert.inputs = Some(Box::new(env_inputs));
+        let env_markers = render(&mut upgraded_chart, &env_alert);
+        assert_eq!(
+            env_markers.len(),
+            1,
+            "upgraded MA Channel alert must match Envelopes ({env_id:?}): {env_markers:?}"
+        );
+
+        // Chained study-on-study alerts must resolve the parent study by identity rather than raw
+        // SeriesId: reject a same-id SMA on Stochastic, and match an SMA on RSI whose parent and
+        // child ids differ without restored_studies.
+        let mut chained_src = make_chart();
+        let src_rsi = chained_src.add_indicator(Box::new(RSI::new(14)));
+        let src_sma = chained_src.add_indicator(Box::new(SMA::new(9)));
+        chained_src
+            .set_indicator_source(
+                src_sma,
+                StudySource::Study {
+                    id: src_rsi.0,
+                    plot: 0,
+                },
+            )
+            .unwrap();
+        assert!(chained_src.move_indicator_to_pane(src_sma, src_rsi));
+        chained_src.sync_panes();
+
+        let mut chained_alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        chained_alert.source = AlertSource::Study {
+            id: src_sma.0.to_string(),
+            output: 0,
+        };
+        chained_src.prepare_alert(&mut chained_alert);
+        chained_alert.id = Some(AlertId("sma-on-rsi".into()));
+        let src_markers = render(&mut chained_src, &chained_alert);
+        assert_eq!(
+            src_markers.len(),
+            1,
+            "source chart SMA(RSI) must draw: {src_markers:?}"
+        );
+
+        let mut chained_stoch = make_chart();
+        let stoch_parent = chained_stoch.add_indicator(Box::new(Stochastic::default()));
+        let stoch_sma = chained_stoch.add_indicator(Box::new(SMA::new(9)));
+        assert_eq!(stoch_parent, src_rsi);
+        assert_eq!(stoch_sma, src_sma);
+        chained_stoch
+            .set_indicator_source(
+                stoch_sma,
+                StudySource::Study {
+                    id: stoch_parent.0,
+                    plot: 0,
+                },
+            )
+            .unwrap();
+        assert!(chained_stoch.move_indicator_to_pane(stoch_sma, stoch_parent));
+        chained_stoch.sync_panes();
+        let stoch_markers = render(&mut chained_stoch, &chained_alert);
+        assert!(
+            stoch_markers.is_empty(),
+            "SMA(RSI) alert must not draw on SMA(Stochastic) at same SeriesIds: {stoch_markers:?}"
+        );
+
+        let mut chained_gapped = make_chart();
+        let temp = chained_gapped.add_indicator(Box::new(SMA::new(5)));
+        assert!(chained_gapped.remove_series(temp));
+        let gapped_rsi = chained_gapped.add_indicator(Box::new(RSI::new(14)));
+        let gapped_sma = chained_gapped.add_indicator(Box::new(SMA::new(9)));
+        assert_ne!(gapped_rsi, src_rsi);
+        assert_ne!(gapped_sma, src_sma);
+        chained_gapped
+            .set_indicator_source(
+                gapped_sma,
+                StudySource::Study {
+                    id: gapped_rsi.0,
+                    plot: 0,
+                },
+            )
+            .unwrap();
+        assert!(chained_gapped.move_indicator_to_pane(gapped_sma, gapped_rsi));
+        chained_gapped.sync_panes();
+
+        let mut gapped_chained_alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        gapped_chained_alert.source = AlertSource::Study {
+            id: gapped_sma.0.to_string(),
+            output: 0,
+        };
+        chained_gapped.prepare_alert(&mut gapped_chained_alert);
+        gapped_chained_alert.id = Some(AlertId("gapped-sma-on-rsi".into()));
+
+        assert!(chained_src.restored_studies.is_empty());
+        let shifted_chained_markers = render(&mut chained_src, &gapped_chained_alert);
+        assert_eq!(
+            shifted_chained_markers.len(),
+            1,
+            "SMA(RSI) alert must draw when parent and child SeriesIds differ without restored_studies: {shifted_chained_markers:?}"
+        );
+        let src_sma_entry = chained_src
+            .get_rendered_indicator_panes()
+            .iter()
+            .find(|entry| chained_src.study_ids.get(entry.indicator_idx) == Some(&src_sma))
+            .expect("source chart SMA(RSI) pane");
+        assert!(
+            src_sma_entry
+                .chart_rect
+                .contains(shifted_chained_markers[0])
+        );
+
+        // Malformed cyclic study sources in alert inputs must terminate cleanly and draw nothing.
+        let mut cyclic_alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        cyclic_alert.id = Some(AlertId("cyclic".into()));
+        cyclic_alert.source = AlertSource::Study {
+            id: src_sma.0.to_string(),
+            output: 0,
+        };
+        let mut cyclic_inputs = AlertInputs::default();
+        cyclic_inputs.studies.push(AlertStudy::new(
+            src_sma.0,
+            "SMA",
+            vec![
+                ("period".into(), InputValue::Length(9)),
+                (
+                    "source".into(),
+                    InputValue::Source(StudySource::Study {
+                        id: src_rsi.0,
+                        plot: 0,
+                    }),
+                ),
+            ],
+        ));
+        cyclic_inputs.studies.push(AlertStudy::new(
+            src_rsi.0,
+            "SMA",
+            vec![
+                ("period".into(), InputValue::Length(9)),
+                (
+                    "source".into(),
+                    InputValue::Source(StudySource::Study {
+                        id: src_sma.0,
+                        plot: 0,
+                    }),
+                ),
+            ],
+        ));
+        cyclic_alert.inputs = Some(Box::new(cyclic_inputs));
+        assert!(
+            render(&mut chained_src, &cyclic_alert).is_empty(),
+            "malformed cyclic study alert inputs must draw nothing"
+        );
     }
 }

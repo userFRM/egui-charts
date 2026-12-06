@@ -159,17 +159,26 @@ impl Trading {
     /// undocking leaves its full width. The ticket header changes `display.undocked_ticket`,
     /// as its More menu changes `compact_ticket`; read both back when saving. Sends submitted
     /// orders and depth ladder orders; changes to working orders and positions wait for the
-    /// confirmation [`show`](Self::show) asks for.
+    /// confirmation [`show`](Self::show) asks for. Opens a working order the account panel or
+    /// the chart's order menu asked to modify once the chart shows its symbol.
     pub fn show_ticket(&mut self, ui: &mut egui::Ui, chart: &Chart) {
+        let symbol = chart.symbol();
+        if let Some((order, request, from)) = self.account_panel.editing.take() {
+            if order.request.symbol == symbol {
+                self.ticket.edit_with(&order, &request);
+            } else if from == symbol {
+                // The host has not shown the order's symbol yet.
+                self.account_panel.editing = Some((order, request, from));
+            }
+        }
         if !self.ticket.open {
             return;
         }
-        let symbol = chart.symbol();
         if self.ticket.symbol != symbol {
             // The ticket follows the chart; prices of the previous symbol mean nothing here.
             self.ticket.change_symbol(symbol);
         }
-        if self.account_panel.editing.is_none() && !self.asks_close_quantity() {
+        if !self.asks_close_quantity() {
             self.load_rules(symbol);
         }
         let mut ticket = std::mem::take(&mut self.ticket);
@@ -289,7 +298,7 @@ impl Trading {
     }
 
     /// Starts a confirmation, optionally asking for a Close quantity. The position's rules
-    /// temporarily take the chart's rules slot, as they do for the order editor.
+    /// temporarily take the chart's rules slot.
     pub(super) fn ask(&mut self, action: TradingLineAction, quantity: bool) {
         self.close_quantity = None;
         if let TradingLineAction::Close(position) = &action
@@ -297,7 +306,6 @@ impl Trading {
             && self.capabilities().close
             && self.capabilities().partial_close
         {
-            self.account_panel.editing = None;
             // Changing the rules discards pending actions, so load them before setting this one.
             self.load_rules(&position.symbol);
             self.close_quantity = Some(position.quantity.abs());
@@ -447,6 +455,8 @@ impl Trading {
     /// [`render_executions`](super::render_executions) draws other fills, such as imported trades,
     /// with the same marks.
     /// Asks the user to confirm a change made on a line or in the depth ladder before sending it.
+    /// The order menu's Modify order, Add take profit and Add stop loss open the order in the
+    /// ticket's modify mode that [`show_ticket`](Self::show_ticket) draws.
     pub fn show(&mut self, ui: &mut egui::Ui, chart: &mut Chart) {
         chart.trading_bid_ask = self.display.bid_ask_labels;
         let colors = ui.active_theme().chart;
@@ -457,7 +467,7 @@ impl Trading {
         let logo = market.logo.map(str::to_owned);
         self.chart_logo = Some((symbol.to_owned(), logo));
         self.decimals = decimals;
-        if self.account_panel.editing.is_none() && !self.asks_close_quantity() {
+        if !self.asks_close_quantity() {
             self.load_rules(symbol);
         }
 
@@ -476,8 +486,10 @@ impl Trading {
             chart.trading_tags = lines.tags;
             chart.trading_outlined = lines.outlined;
             match lines.action {
-                // Each dialog is the user's confirmation.
-                Some(TradingLineAction::Edit(order, request)) => self.edit_order(order, request),
+                // Edit opens the order ticket; Protect's dialog is its confirmation.
+                Some(TradingLineAction::Edit(order, request)) => {
+                    self.edit_order(ui.ctx(), order, request, symbol)
+                }
                 Some(TradingLineAction::Protect(position)) => {
                     self.protecting = Some((position, None, None))
                 }
@@ -540,7 +552,6 @@ impl Trading {
             }
         }
 
-        self.show_order_editor(ui.ctx(), symbol);
         self.show_protect(ui.ctx(), symbol);
 
         if let Some(Preview {
@@ -720,11 +731,18 @@ impl Trading {
         }
     }
 
-    /// Opens the Modify order dialog for `order`, starting from `request`.
-    pub(super) fn edit_order(&mut self, order: Order, request: OrderRequest) {
-        self.ticket.open = false;
-        self.load_rules(&order.request.symbol);
-        self.account_panel.editing = Some((order, request));
+    /// Opens `order` in the order ticket's modify mode, starting from `request`, once the chart
+    /// shows the order's symbol; `chart_symbol` is the symbol it shows now.
+    pub(super) fn edit_order(
+        &mut self,
+        ctx: &egui::Context,
+        order: Order,
+        request: OrderRequest,
+        chart_symbol: &str,
+    ) {
+        self.account_panel.editing = Some((order, request, chart_symbol.to_owned()));
+        // The ticket is drawn by show_ticket, which may already have run this pass.
+        ctx.request_repaint();
     }
 
     fn show_protect(&mut self, ctx: &egui::Context, chart_symbol: &str) {
@@ -1317,28 +1335,16 @@ mod tests {
         );
     }
 
-    /// Chart menus open their dialogs without an account panel and send each confirmation once.
+    /// Protect position opens its dialog without an account panel and sends each confirmation
+    /// once.
     #[test]
     fn chart_menus_open_the_order_and_position_dialogs() {
         use egui_kittest::{Harness, kittest::Queryable};
-        for (protect, both, panel) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (false, false, true),
-        ] {
-            let order = Order::new(
-                OrderId::new("7"),
-                OrderRequest::new("SYM", OrderSide::Buy, 1.0, OrderType::Limit(95.0)),
-                OrderStatus::Working,
-            );
+        for both in [false, true] {
             let position = Position::new("SYM", 2.0, 105.0);
             let broker = Arc::new(Recorder {
                 brackets: true,
-                state: vec![
-                    AccountEvent::Order(order.clone()),
-                    AccountEvent::Position(position),
-                ],
+                state: vec![AccountEvent::Position(position)],
                 ..Recorder::default()
             });
             let mut trading = Trading::default();
@@ -1355,9 +1361,6 @@ mod tests {
                         trading.poll(ui.ctx(), &mut Toasts::new());
                         chart.show(ui);
                         trading.show(ui, chart);
-                        if panel {
-                            trading.show_account_panel(ui, "SYM");
-                        }
                     },
                     (trading, chart),
                 );
@@ -1371,13 +1374,12 @@ mod tests {
                 .1
                 .send(Ok(TradingRules::new("SYM")));
             harness.run();
-            let name = if protect { "2" } else { "Limit" };
             let point = harness
                 .output()
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text() == name => {
+                    egui::Shape::Text(text) if text.galley.text() == "2" => {
                         Some(text.visual_bounding_rect().center())
                     }
                     _ => None,
@@ -1394,29 +1396,19 @@ mod tests {
                 });
             }
             harness.run();
-            let label = if protect {
-                "Protect position"
-            } else {
-                "Modify order"
-            };
+            let label = "Protect position";
             harness
                 .get_by_role_and_label(egui::Role::Button, label)
                 .click();
             harness.run();
             assert!(harness.state().0.pending.is_none());
-            if protect {
-                harness
-                    .get_by_role_and_label(egui::Role::CheckBox, "Take profit")
-                    .click();
-                harness.run();
-                harness
-                    .get_by_role_and_label(egui::Role::SpinButton, "Take profit")
-                    .set_value_accesskit(110.0);
-            } else {
-                harness
-                    .get_by_role_and_label(egui::Role::SpinButton, "Limit price")
-                    .set_value_accesskit(96.0);
-            }
+            harness
+                .get_by_role_and_label(egui::Role::CheckBox, "Take profit")
+                .click();
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::Role::SpinButton, "Take profit")
+                .set_value_accesskit(110.0);
             harness.run();
             if both {
                 harness
@@ -1433,32 +1425,21 @@ mod tests {
                 .click();
             harness.run();
             assert!(harness.state().0.pending.is_none());
-            if protect {
-                let mut exit =
-                    OrderRequest::new("SYM", OrderSide::Sell, 2.0, OrderType::Limit(110.0));
-                exit.position_bracket = Some(PositionBracket::TakeProfit);
-                let mut expected = vec![exit];
-                if both {
-                    let mut stop =
-                        OrderRequest::new("SYM", OrderSide::Sell, 2.0, OrderType::Stop(100.0));
-                    stop.position_bracket = Some(PositionBracket::StopLoss);
-                    expected.push(stop);
-                }
-                assert_eq!(*broker.placed.lock().unwrap(), expected);
-                assert!(
-                    harness
-                        .query_by_role_and_label(egui::Role::SpinButton, "Take profit")
-                        .is_none()
-                );
-            } else {
-                let mut changed = order.request;
-                changed.order_type = OrderType::Limit(96.0);
-                assert_eq!(
-                    *broker.modified.lock().unwrap(),
-                    [(OrderId::new("7"), changed)]
-                );
-                assert!(harness.state().0.account_panel.editing.is_none());
+            let mut exit = OrderRequest::new("SYM", OrderSide::Sell, 2.0, OrderType::Limit(110.0));
+            exit.position_bracket = Some(PositionBracket::TakeProfit);
+            let mut expected = vec![exit];
+            if both {
+                let mut stop =
+                    OrderRequest::new("SYM", OrderSide::Sell, 2.0, OrderType::Stop(100.0));
+                stop.position_bracket = Some(PositionBracket::StopLoss);
+                expected.push(stop);
             }
+            assert_eq!(*broker.placed.lock().unwrap(), expected);
+            assert!(
+                harness
+                    .query_by_role_and_label(egui::Role::SpinButton, "Take profit")
+                    .is_none()
+            );
         }
     }
 
@@ -2749,31 +2730,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn chart_frames_keep_the_edited_orders_symbol_rules() {
-        let broker = Arc::new(Recorder::default());
-        let mut trading = Trading::default();
-        trading.set_service(broker.clone());
-        let order = Order::new(
-            OrderId::new("1"),
-            OrderRequest::new("OTHER", OrderSide::Buy, 2.0, OrderType::Limit(100.0)),
-            OrderStatus::Working,
-        );
-        trading.account_panel.editing = Some((order.clone(), order.request));
-        trading.load_rules("OTHER");
-        let (_, reply) = broker.rules.lock().unwrap().pop().unwrap();
-        let mut rules = TradingRules::new("OTHER");
-        rules.quantity_step = 2.0;
-        reply.send(Ok(rules));
-        let mut chart = crate::ChartBuilder::new().with_symbol("MAIN").build();
-        let ctx = egui::Context::default();
-        trading.poll(&ctx, &mut Toasts::new());
-        egui::__run_test_ui(|ui| trading.show(ui, &mut chart));
-        assert_eq!(trading.rules.symbol, "OTHER");
-        assert!(trading.rules_ready);
-        assert!(broker.rules.lock().unwrap().is_empty());
     }
 
     /// Guards the capability gates: an account that does not report closing, reversing or
