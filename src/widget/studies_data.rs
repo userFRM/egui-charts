@@ -4222,7 +4222,10 @@ pub(super) mod tests {
             .unwrap()
             .set_input("value_area", InputValue::Number(68.0))
             .unwrap();
-        assert_eq!(chart.study_data_requests(), [min1_request.clone()]);
+        assert_eq!(
+            chart.study_data_requests(),
+            std::slice::from_ref(&min1_request)
+        );
         crate::widget::test_frames::frame(&ctx, &mut chart, 1.0, Vec::new());
         assert!((row0(&chart, id) - 200.0).abs() < 1e-6);
 
@@ -4246,7 +4249,10 @@ pub(super) mod tests {
             .unwrap()
             .apply_settings(&edited, settings)
             .unwrap();
-        assert_eq!(chart.study_data_requests(), [min1_request.clone()]);
+        assert_eq!(
+            chart.study_data_requests(),
+            std::slice::from_ref(&min1_request)
+        );
         crate::widget::test_frames::frame(&ctx, &mut chart, 2.0, Vec::new());
         assert!((row0(&chart, id) - 200.0).abs() < 1e-6);
 
@@ -4287,7 +4293,10 @@ pub(super) mod tests {
             .unwrap()
             .apply_settings(&extended, settings)
             .unwrap();
-        assert_eq!(ranged.study_data_requests(), [min5_request.clone()]);
+        assert_eq!(
+            ranged.study_data_requests(),
+            std::slice::from_ref(&min5_request)
+        );
 
         ranged
             .indicator_mut(ranged_id)

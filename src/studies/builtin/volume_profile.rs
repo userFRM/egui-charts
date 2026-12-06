@@ -1380,7 +1380,7 @@ impl ProfileStudy {
                 Some(at) => {
                     let prev_non_empty = !old.swap_remove(at).1.is_empty();
                     let bars = source.bars.to_vec();
-                    if prev_non_empty != !bars.is_empty() {
+                    if prev_non_empty == bars.is_empty() {
                         fine_changed = true;
                     }
                     bars
