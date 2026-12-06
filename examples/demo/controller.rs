@@ -15948,6 +15948,8 @@ mod tests {
             ("SAMPLE", SessionType::RTH, SessionType::ETH),
             ("SAMPLE", SessionType::ETH, SessionType::RTH),
             ("STOCKA", SessionType::RTH, SessionType::ETH),
+            ("INDEXFZ2026", SessionType::ETH, SessionType::RTH),
+            ("INDEXFZ2026", SessionType::RTH, SessionType::ETH),
             ("TOKENA", SessionType::Full24x7, SessionType::Full24x7),
         ] {
             let ctx = egui::Context::default();
@@ -16905,6 +16907,199 @@ mod tests {
             minute_close("2026-11-17T21:59:00Z")
         );
         assert_eq!(tokyo_settled[tokyo_wed].close, tokyo_last[tokyo_wed].close);
+    }
+
+    /// `INDEXFZ2026` paints electronic trading hours shading on intraday charts, shows its
+    /// futures session button and menu text in the bottom toolbar, updates shading and session
+    /// state through the Chart settings Symbol tab controls and restores both on undo.
+    #[test]
+    fn futures_session_controls_shade_electronic_hours_and_follow_undo() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let size = egui::vec2(1440.0, 900.0);
+        let app_texts = |app: &mut DemoApp| {
+            ui_frame(&ctx, size, vec![], |ui| {
+                eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest())
+            })
+        };
+        let scroll_to = |app: &mut DemoApp, label: &str| -> Option<egui::Pos2> {
+            let wheel = |dy: f32| {
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: Default::default(),
+                }]
+            };
+            let show = |app: &mut DemoApp, events| -> Vec<(String, egui::Rect)> {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.show_dialogs(ui.ctx()),
+                );
+                let texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => {
+                            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                            shape
+                                .clip_rect
+                                .contains_rect(rect)
+                                .then(|| (text.galley.text().to_owned(), rect))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                output.drop_without_applying_deltas();
+                texts
+            };
+            show(
+                app,
+                vec![egui::Event::PointerMoved(egui::pos2(900.0, 450.0))],
+            );
+            show(app, wheel(5000.0));
+            for _ in 0..20 {
+                for _ in 0..10 {
+                    show(app, vec![]);
+                }
+                if let Some((_, rect)) = show(app, vec![])
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                {
+                    return Some(rect.center());
+                }
+                show(app, wheel(-150.0));
+            }
+            None
+        };
+        let electronic_rects = |app: &mut DemoApp| -> usize {
+            settle(app, &ctx);
+            let fill = app.chart.config().electronic_hours_color;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let plot = app.chart.get_rendered_price_rect();
+            let count = output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect)
+                            if rect.fill == fill && plot.intersects(rect.rect)
+                    )
+                })
+                .count();
+            output.drop_without_applying_deltas();
+            count
+        };
+
+        app.switch_symbol("INDEXFZ2026");
+        app.switch_timeframe(Timeframe::Min5);
+        assert!(
+            electronic_rects(&mut app) > 0,
+            "INDEXFZ2026 intraday chart must paint electronic trading hours shading"
+        );
+        assert_eq!(app.timeframe_toolbar.state.session_type, SessionType::ETH);
+        assert!(app.chart.extended_hours());
+        assert_eq!(app.live.view(true).0, SessionType::ETH);
+        assert_eq!(
+            app.chart.instrument().and_then(|i| i.symbol_type),
+            Some(egui_charts::model::SymbolType::Futures)
+        );
+
+        // Bottom toolbar shows Session ("ETH") for futures and hides DividendAdjustment ("ADJ"),
+        // both after switch_symbol and after refresh_active_chart.
+        let texts = app_texts(&mut app);
+        let eth_btn = texts
+            .iter()
+            .find(|(text, _)| text == "ETH")
+            .expect("futures chart must show Session button in bottom toolbar")
+            .1
+            .center();
+        assert!(
+            !texts.iter().any(|(text, _)| text == "ADJ"),
+            "futures chart must hide dividend adjustment button"
+        );
+        app.refresh_active_chart();
+        let refreshed = app_texts(&mut app);
+        assert!(
+            refreshed.iter().any(|(text, _)| text == "ETH"),
+            "refresh_active_chart must keep Session button visible for futures"
+        );
+        assert!(!refreshed.iter().any(|(text, _)| text == "ADJ"));
+
+        // Clicking the bottom toolbar Session button shows the futures hours description.
+        ui_click(&ctx, size, eth_btn, |ui| {
+            eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(app.timeframe_toolbar.state.session_menu_open);
+        let menu_texts = app_texts(&mut app);
+        assert!(
+            menu_texts.iter().any(|(text, _)| {
+                text == "Weekdays in New York time: regular 09:30\u{2013}16:15; extended 18:00\u{2013}17:00."
+            }),
+            "session menu must display futures regular and electronic hours"
+        );
+        app.timeframe_toolbar.state.session_menu_open = false;
+
+        // Symbol tab: toggling Electronic trading hours off clears shading; undo restores it.
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Pre-market").is_none());
+        let shading_toggle =
+            scroll_to(&mut app, "Electronic trading hours").expect("Electronic trading hours row");
+        ui_click(&ctx, size, shading_toggle, |ui| app.show_dialogs(ui.ctx()));
+        let ok = scroll_to(&mut app, "Ok").expect("Ok button");
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        assert!(!app.settings_dialog.is_open);
+        assert!(!app.chart.config().shade_electronic_hours);
+        assert_eq!(electronic_rects(&mut app), 0);
+
+        assert!(app.chart.undo());
+        app.sync_chart_history();
+        assert!(app.chart.config().shade_electronic_hours);
+        assert!(electronic_rects(&mut app) > 0);
+
+        // Symbol tab: switching Session from Extended to Regular updates chart, toolbar and feed
+        // together and removes electronic shading; undo restores ETH and shading.
+        app.open_chart_settings_dialog();
+        let session_combo =
+            scroll_to(&mut app, "Extended trading hours").expect("Session combo box");
+        ui_click(&ctx, size, session_combo, |ui| app.show_dialogs(ui.ctx()));
+        let rth_choice = ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()))
+            .into_iter()
+            .find(|(text, _)| text == "Regular trading hours")
+            .expect("Regular trading hours menu item")
+            .1
+            .center();
+        ui_click(&ctx, size, rth_choice, |ui| app.show_dialogs(ui.ctx()));
+        let ok = scroll_to(&mut app, "Ok").expect("Ok button");
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        assert!(!app.settings_dialog.is_open);
+        assert!(!app.chart.extended_hours());
+        assert_eq!(app.timeframe_toolbar.state.session_type, SessionType::RTH);
+        assert_eq!(app.live.view(false).0, SessionType::RTH);
+        assert_eq!(electronic_rects(&mut app), 0);
+
+        assert!(app.chart.undo());
+        app.sync_chart_history();
+        assert!(app.chart.extended_hours());
+        assert_eq!(app.timeframe_toolbar.state.session_type, SessionType::ETH);
+        assert_eq!(app.live.view(true).0, SessionType::ETH);
+        assert!(electronic_rects(&mut app) > 0);
     }
 
     /// The demo opens the footprint colouring rows, hides side shade pickers when unused,
