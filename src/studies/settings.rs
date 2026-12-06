@@ -5556,7 +5556,16 @@ mod tests {
                 .iter()
                 .map(|l| (l.value, l.color, l.pattern, l.visible))
                 .collect::<Vec<_>>(),
-            [(None, palette::MUTED, LineStyle::Dashed, true); 3]
+            [
+                (None, palette::MUTED, LineStyle::Dashed, true),
+                (None, palette::MUTED, LineStyle::Dashed, true),
+                (
+                    None,
+                    palette::MUTED.gamma_multiply_u8(128),
+                    LineStyle::Dashed,
+                    true
+                ),
+            ]
         );
         assert!(declared.fill_between_levels);
         assert_eq!(
@@ -5653,6 +5662,7 @@ mod tests {
         let mut inputs = template.inputs.clone();
         inputs.push(("custom_interval".to_owned(), InputValue::Toggle(false)));
         inputs.push(("aggregation".to_owned(), InputValue::Choice(0)));
+        inputs.push(("classification".to_owned(), InputValue::Choice(0)));
         assert!(older.order_flow_inputs().is_empty());
         assert_eq!(older.data_requests()[0].timeframe, Some(Timeframe::Min1));
         assert_eq!(restored.inputs, inputs);

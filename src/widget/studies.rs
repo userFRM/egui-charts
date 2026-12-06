@@ -205,13 +205,34 @@ impl Chart {
                 source.map_or(&[], Vec::as_slice),
             );
         } else {
+            let requests = indicator.data_requests();
             let sources = self.study_data.data(
-                indicator.data_requests(),
+                requests.clone(),
                 &self.symbol,
                 self.timeframe,
                 self.replay_time(),
             );
             indicator.update_data(&self.state.data().bars, 0, &sources);
+            let updated = indicator.data_requests();
+            if updated != requests {
+                let ends_changed = self.study_data.set_history_ends(
+                    indicator.as_mut(),
+                    &updated,
+                    self.feed.history_complete,
+                    &self.symbol,
+                    self.timeframe,
+                );
+                let sources =
+                    self.study_data
+                        .data(updated, &self.symbol, self.timeframe, self.replay_time());
+                if ends_changed
+                    || sources
+                        .iter()
+                        .any(|source| !requests.contains(&source.request))
+                {
+                    indicator.update_data(&self.state.data().bars, 0, &sources);
+                }
+            }
         }
         indicator
     }
@@ -615,6 +636,7 @@ impl Chart {
         let bars = &self.state.data().bars;
         let events = held_events(&self.time_scale_events, self.frozen_source_events);
         let (replay, newest_closed) = (self.replay_time(), self.replay_newest_closed());
+        let mut updated_before = Vec::new();
         let mut requests = Vec::new();
         for (at, study) in self.studies.indicators_mut().iter_mut().enumerate() {
             let instrument_changed = study.set_instrument(instrument.as_ref());
@@ -650,12 +672,15 @@ impl Chart {
                 self.element_studies.dirty = true;
                 self.readout_revision = crate::model::next_revision();
             }
+            if pending(&self.pending_from, &self.stale, at).is_some() {
+                updated_before.push((at, declared.clone()));
+            }
             requests.extend(declared);
         }
         let sources =
             self.study_data
                 .data(requests, &self.symbol, self.timeframe, self.replay_time());
-        refresh_values(
+        let mut wait = refresh_values(
             self.studies.indicators_mut(),
             &self.study_ids,
             bars,
@@ -664,7 +689,38 @@ impl Chart {
             &mut self.next_refresh,
             now,
             &sources,
-        )
+        );
+        for (at, previous) in updated_before {
+            if self.pending_from[at].is_some() || self.stale[at] {
+                continue;
+            }
+            let study = &mut self.studies.indicators_mut()[at];
+            let updated = study.data_requests();
+            if updated != previous {
+                let ends_changed = self.study_data.set_history_ends(
+                    study.as_mut(),
+                    &updated,
+                    self.feed.history_complete,
+                    &self.symbol,
+                    self.timeframe,
+                );
+                let held = self
+                    .study_data
+                    .data(updated, &self.symbol, self.timeframe, replay);
+                if ends_changed
+                    || held
+                        .iter()
+                        .any(|source| !previous.contains(&source.request))
+                {
+                    self.pending_from[at] = Some(0);
+                    self.next_refresh[at] = f64::NEG_INFINITY;
+                    self.element_studies.dirty = true;
+                    self.readout_revision = crate::model::next_revision();
+                    wait = Some(0.0);
+                }
+            }
+        }
+        wait
     }
 
     pub(super) fn refresh_element_studies(&mut self, now: f64) -> Option<f64> {
@@ -702,6 +758,7 @@ impl Chart {
     pub(super) fn recalculate_studies(&mut self) {
         self.readout_revision = crate::model::next_revision();
         let (replay, newest_closed) = (self.replay_time(), self.replay_newest_closed());
+        let mut before = Vec::with_capacity(self.studies.indicators().len());
         let mut requests = Vec::new();
         for study in self.studies.indicators_mut() {
             self.study_data.set_replay_cut(
@@ -719,7 +776,8 @@ impl Chart {
                 &self.symbol,
                 self.timeframe,
             );
-            requests.extend(declared);
+            requests.extend(declared.iter().cloned());
+            before.push(declared);
         }
         let sources =
             self.study_data
@@ -730,6 +788,45 @@ impl Chart {
             &self.state.data().bars,
             &sources,
         );
+        let mut retry = false;
+        let mut updated_requests = Vec::new();
+        for (study, previous) in self.studies.indicators_mut().iter_mut().zip(&before) {
+            let updated = study.data_requests();
+            if updated != *previous {
+                let ends_changed = self.study_data.set_history_ends(
+                    study.as_mut(),
+                    &updated,
+                    self.feed.history_complete,
+                    &self.symbol,
+                    self.timeframe,
+                );
+                let held =
+                    self.study_data
+                        .data(updated.clone(), &self.symbol, self.timeframe, replay);
+                if ends_changed
+                    || held
+                        .iter()
+                        .any(|source| !previous.contains(&source.request))
+                {
+                    retry = true;
+                }
+            }
+            updated_requests.extend(updated);
+        }
+        if retry {
+            let sources = self.study_data.data(
+                updated_requests,
+                &self.symbol,
+                self.timeframe,
+                self.replay_time(),
+            );
+            calculate(
+                self.studies.indicators_mut(),
+                &self.study_ids,
+                &self.state.data().bars,
+                &sources,
+            );
+        }
     }
 
     /// Select a price source or another study's undisplaced output. Rejects missing plots and
@@ -856,9 +953,11 @@ fn derived_caption(study: &dyn Indicator) -> String {
         // restored studies keep their caption.
         .filter(|input| {
             input.is_shown(&inputs)
-                // Leave Time aggregation and the Original fork out to keep earlier captions.
-                && (!matches!(input.id.as_str(), "aggregation" | "fork_type")
-                    || input.value != InputValue::Choice(0))
+                // Leave Time aggregation, the Original fork and the tick rule out to keep earlier captions.
+                && (!matches!(
+                    input.id.as_str(),
+                    "aggregation" | "fork_type" | "classification"
+                ) || input.value != InputValue::Choice(0))
                 && !input.style
                 && !matches!(
                     input.id.as_str(),
@@ -2552,6 +2651,15 @@ mod tests {
             .set_input("aggregation", InputValue::Choice(1))
             .unwrap();
         assert_eq!(chart.indicator_inputs(cvd), Some("Session Ticks"));
+        chart
+            .indicator_mut(cvd)
+            .unwrap()
+            .set_input("classification", InputValue::Choice(1))
+            .unwrap();
+        assert_eq!(
+            chart.indicator_inputs(cvd),
+            Some("Session Ticks Quote rule")
+        );
         #[cfg(feature = "drawings")]
         {
             let fork = chart.add_indicator(factory.create("Auto Pitchfork").unwrap());

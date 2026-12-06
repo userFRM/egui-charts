@@ -3138,7 +3138,7 @@ mod tests {
             harness.run();
             for (label, shown) in [
                 ("Smoothing length", length_shown),
-                ("Band deviation", deviation_shown),
+                ("BB StdDev", deviation_shown),
             ] {
                 let found = harness.query_all_by_label(label).next().is_some();
                 assert_eq!(found, shown, "{label} under choice {choice}");
@@ -4083,8 +4083,8 @@ mod tests {
         assert!(study.apply_settings(&edit.inputs, edit.settings).is_ok());
     }
 
-    /// The Lower interval of a volume study on a five-minute chart reads Auto with the interval
-    /// it picks, one minute, rather than the chart interval it does not read.
+    /// The Timeframe of a volume study saved with Auto on a five-minute chart reads Auto with
+    /// the interval it picks, one minute, rather than the chart interval it does not read.
     #[test]
     fn unset_lower_interval_names_the_interval_it_reads() {
         use egui::accesskit::Role;
@@ -4095,6 +4095,12 @@ mod tests {
         let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
         chart.set_timeframe(Timeframe::Min5);
         let id = chart.add_indicator(Box::new(crate::studies::VolumeDelta::new()));
+        // A study saved with Auto.
+        chart
+            .indicator_mut(id)
+            .unwrap()
+            .set_input("lower_interval", InputValue::Timeframe(None))
+            .unwrap();
         let mut dialog = IndicatorSettingsDialog::default();
         assert!(dialog.open_for_chart(&chart, id));
         let mut harness = Harness::builder()
@@ -4106,7 +4112,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Use custom timeframe").click();
         harness.run();
-        let combo = harness.get_by_role_and_label(Role::ComboBox, "Lower interval");
+        let combo = harness.get_by_role_and_label(Role::ComboBox, "Timeframe");
         assert_eq!(
             combo.accesskit_node().value().as_deref(),
             Some("Auto (1min)")

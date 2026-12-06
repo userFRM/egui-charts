@@ -405,6 +405,16 @@ impl PaperAccount {
         }
     }
 
+    /// The account's currency, such as "USD", which its balance and commissions are in.
+    pub fn currency(&self) -> &str {
+        &self.currency
+    }
+
+    /// The balance the account started with, which [`reset`](Self::reset) returns it to.
+    pub fn initial_capital(&self) -> f64 {
+        self.initial
+    }
+
     /// Sets the leverage: margin is the market value divided by it. Values below 1 count as 1.
     pub fn leverage(mut self, leverage: f64) -> Self {
         self.settings_mut().leverage = leverage_of(leverage);
