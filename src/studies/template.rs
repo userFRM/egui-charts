@@ -469,7 +469,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 27] = [
+        const NARROWED: [(&str, &str, InputValue); 33] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
@@ -497,6 +497,12 @@ impl StudyTemplate {
             ("SMI", "smooth1", Length(1)),
             ("SMI", "smooth2", Length(1)),
             ("SMI", "signal_period", Length(1)),
+            ("SMA", "smoothing_deviation", Number(0.0)),
+            ("SMA", "plot_offset", Integer(i32::MIN)),
+            ("EMA", "smoothing_deviation", Number(0.0)),
+            ("EMA", "plot_offset", Integer(i32::MIN)),
+            ("RSI", "smoothing_deviation", Number(0.0)),
+            ("Williams %R", "smoothing_deviation", Number(0.0)),
         ];
         let saved = inputs
             .iter()
@@ -657,17 +663,29 @@ impl StudyTemplate {
                     .push(("original_values".to_owned(), InputValue::Toggle(true)));
             }
             // Before the switch existed, a chosen lower interval was always in use, including
-            // in the input identity a drawing saved for its study pane.
+            // in the input identity a drawing saved for its study pane. Volume Delta and its
+            // cumulative form read Auto before a new study held one minute.
             "Up/Down Volume" | "Volume Delta" | "Cumulative Volume Delta"
-                if declares("custom_interval") && !has("custom_interval") =>
+                if (declares("custom_interval") && !has("custom_interval"))
+                    || (study != "Up/Down Volume"
+                        && declares("lower_interval")
+                        && !has("lower_interval")) =>
             {
-                let custom = matches!(
-                    value("lower_interval"),
-                    Some(InputValue::Timeframe(Some(_)))
-                );
-                template
-                    .inputs
-                    .push(("custom_interval".to_owned(), InputValue::Toggle(custom)));
+                if study != "Up/Down Volume" && !has("lower_interval") {
+                    template.inputs.insert(
+                        0,
+                        ("lower_interval".to_owned(), InputValue::Timeframe(None)),
+                    );
+                }
+                if declares("custom_interval") && !has("custom_interval") {
+                    let custom = matches!(
+                        value("lower_interval"),
+                        Some(InputValue::Timeframe(Some(_)))
+                    );
+                    template
+                        .inputs
+                        .push(("custom_interval".to_owned(), InputValue::Toggle(custom)));
+                }
             }
             // Before the anchor took any interval it chose a day, a week or a month.
             "Relative Volume at Time"
@@ -903,42 +921,56 @@ impl StudyTemplate {
             // level keeps the styles saved for the other two and stays within their band. Its
             // average then chose from None, SMA and EMA, under ids of its own, before it took the
             // shared smoothing inputs.
-            "RSI" if !has("smoothing") => {
-                template.inputs.retain(|(id, _)| id != "ma_type");
-                for (id, _) in &mut template.inputs {
-                    if id == "ma_length" {
-                        *id = "smoothing_length".to_owned();
+            // It drew no overbought or oversold shading before it declared them; hidden, the
+            // shading keeps the colours it takes once shown.
+            "RSI" if !has("smoothing") || self.settings.gradients.is_empty() => {
+                if self.settings.gradients.is_empty() {
+                    template.settings.gradients = crate::studies::RSI::new(14)
+                        .gradients()
+                        .iter()
+                        .map(|fill| crate::studies::GradientStyle {
+                            colors: fill.colors,
+                            visible: false,
+                        })
+                        .collect();
+                }
+                if !has("smoothing") {
+                    template.inputs.retain(|(id, _)| id != "ma_type");
+                    for (id, _) in &mut template.inputs {
+                        if id == "ma_length" {
+                            *id = "smoothing_length".to_owned();
+                        }
                     }
-                }
-                let smoothing = self.inputs.iter().find_map(|(id, value)| match value {
-                    InputValue::Choice(2) if id == "ma_type" => Some(3),
-                    InputValue::Choice(choice) if id == "ma_type" => Some(*choice),
-                    _ => None,
-                });
-                template.inputs.push((
-                    "smoothing".to_owned(),
-                    InputValue::Choice(smoothing.unwrap_or(0)),
-                ));
-                let declared = crate::studies::RSI::new(14);
-                if template.settings.levels.is_empty() {
-                    let (levels, fill, color) = super::settings::declared_levels(&declared);
-                    template.settings.levels = levels.into_iter().take(2).collect();
-                    template.settings.fill_between_levels = fill;
-                    template.settings.level_fill_color = color;
-                }
-                if let [upper, lower] = template.settings.levels[..] {
-                    let pane = declared.pane();
-                    let upper = upper.value.unwrap_or(pane.levels[0].0);
-                    let lower = lower.value.unwrap_or(pane.levels[1].0);
-                    let band = upper.min(lower)..=upper.max(lower);
-                    template.settings.levels.push(crate::studies::LevelStyle {
-                        value: (!band.contains(&pane.levels[2].0)).then_some(upper),
-                        color: crate::studies::palette::MUTED,
-                        pattern: crate::model::LineStyle::Dashed,
-                        width: 1.0,
-                        visible: false,
-                        price_line: false,
+                    let smoothing = self.inputs.iter().find_map(|(id, value)| match value {
+                        InputValue::Choice(2) if id == "ma_type" => Some(3),
+                        InputValue::Choice(choice) if id == "ma_type" => Some(*choice),
+                        _ => None,
                     });
+                    template.inputs.push((
+                        "smoothing".to_owned(),
+                        InputValue::Choice(smoothing.unwrap_or(0)),
+                    ));
+                    let declared = crate::studies::RSI::new(14);
+                    if template.settings.levels.is_empty() {
+                        let (levels, fill, color) = super::settings::declared_levels(&declared);
+                        template.settings.levels = levels.into_iter().take(2).collect();
+                        template.settings.fill_between_levels = fill;
+                        template.settings.level_fill_color = color;
+                    }
+                    if let [upper, lower] = template.settings.levels[..] {
+                        let pane = declared.pane();
+                        let upper = upper.value.unwrap_or(pane.levels[0].0);
+                        let lower = lower.value.unwrap_or(pane.levels[1].0);
+                        let band = upper.min(lower)..=upper.max(lower);
+                        template.settings.levels.push(crate::studies::LevelStyle {
+                            value: (!band.contains(&pane.levels[2].0)).then_some(upper),
+                            color: pane.levels[2].1,
+                            pattern: crate::model::LineStyle::Dashed,
+                            width: 1.0,
+                            visible: false,
+                            price_line: false,
+                        });
+                    }
                 }
             }
             // An SMI drew no guides and no shading before it declared them. It listed its two
@@ -4001,6 +4033,41 @@ mod tests {
                 vec![("period", Length(20))],
             ),
             (
+                "SMA",
+                vec![
+                    ("smoothing_deviation", Number(0.0)),
+                    ("plot_offset", Integer(-600)),
+                ],
+                vec![
+                    ("smoothing_deviation", Number(0.0)),
+                    ("plot_offset", Integer(-600)),
+                ],
+            ),
+            (
+                "EMA",
+                vec![
+                    ("smoothing_deviation", Number(80.0)),
+                    ("plot_offset", Integer(600)),
+                ],
+                vec![
+                    ("smoothing_deviation", Number(80.0)),
+                    ("plot_offset", Integer(600)),
+                ],
+            ),
+            (
+                "RSI",
+                vec![
+                    ("smoothing", Choice(1)),
+                    ("smoothing_deviation", Number(0.0)),
+                ],
+                vec![("smoothing_deviation", Number(0.0))],
+            ),
+            (
+                "Williams %R",
+                vec![("smoothing_deviation", Number(80.0))],
+                vec![("smoothing_deviation", Number(80.0))],
+            ),
+            (
                 "ADX",
                 vec![("period", Length(20))],
                 vec![("period", Length(20)), ("adx_smoothing", Length(20))],
@@ -4557,6 +4624,10 @@ mod tests {
                 "ASI" => Some(("limit_move", Number(0.075))),
                 "Advance/Decline" => Some(("period", Length(2001))),
                 "SMI" => Some(("period", Length(15001))),
+                "SMA" => Some(("plot_offset", Integer(-501))),
+                "EMA" => Some(("smoothing_deviation", Number(50.5))),
+                "RSI" => Some(("smoothing_deviation", Number(0.0005))),
+                "Williams %R" => Some(("smoothing_deviation", Number(50.5))),
                 _ => None,
             };
             if let Some((id, value)) = refused {
