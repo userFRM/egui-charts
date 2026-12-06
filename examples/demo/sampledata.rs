@@ -10,6 +10,16 @@ use egui_charts::model::{Bar, Instrument, SymbolType};
 pub(crate) const SAMPLE_LOGO: &str = "bytes://demo/sample-logo.svg";
 pub(crate) const SAMPLE_LOGO_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="#455a64"/><rect x="16" y="34" width="8" height="14" rx="1" fill="#fff"/><rect x="28" y="24" width="8" height="24" rx="1" fill="#fff"/><rect x="40" y="16" width="8" height="32" rx="1" fill="#fff"/></svg>"##;
 
+/// The continuous contract: `INDEXFZ2026` until its roll, `INDEXFH2027` after it.
+pub const CONTINUOUS_FUTURES: &str = "INDEXF1!";
+
+/// The March contract's premium over the December one at the roll, in price ticks: without
+/// back adjustment the continuous contract's prices step up by this much at the roll.
+pub const ROLL_TICKS: i64 = 2_000;
+
+/// The New York time of the futures' daily settlement, 15:00 Central time.
+pub const SETTLEMENT_TIME: chrono::NaiveTime = chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap();
+
 /// A tradable instrument the demo knows how to render, including the seed and
 /// starting price used to synthesize its bars.
 pub struct DemoSymbol {
@@ -94,6 +104,13 @@ impl DemoSymbol {
                 exchange: "Futures",
                 start_price: 5_120.0,
                 seed: 61,
+            },
+            DemoSymbol {
+                symbol: CONTINUOUS_FUTURES,
+                company_name: "Sample index A futures, continuous",
+                exchange: "Futures",
+                start_price: 5_120.0,
+                seed: 67,
             },
             // Neutral name for published screenshots: no real ticker with made-up prices.
             DemoSymbol {
@@ -200,6 +217,26 @@ impl DemoSymbol {
         )
     }
 
+    /// The trading hours of a catalog symbol in [`us_equity_zone`]; `None` for symbols that trade
+    /// around the clock.
+    pub fn session(symbol: &str) -> Option<egui_charts::model::Session> {
+        match Self::find(symbol).kind() {
+            SymbolType::Stock | SymbolType::Fund => Some(us_equity_session()),
+            SymbolType::Futures => Some(futures_session()),
+            _ => None,
+        }
+    }
+
+    /// The exchange session provider of a catalog symbol in [`us_equity_zone`]; `None` for
+    /// symbols that trade around the clock.
+    pub fn hours(symbol: &str) -> Option<&'static egui_charts::model::ExchangeSessionProvider> {
+        match Self::find(symbol).kind() {
+            SymbolType::Stock | SymbolType::Fund => Some(us_equity_hours()),
+            SymbolType::Futures => Some(futures_hours()),
+            _ => None,
+        }
+    }
+
     /// The catalog as `Instrument` rows for the symbol-search dialog.
     pub fn symbols() -> Vec<Instrument> {
         Self::catalog()
@@ -242,7 +279,27 @@ pub fn us_equity_session() -> egui_charts::model::Session {
         .with_extended_windows([window((4, 0), (9, 30)), window((16, 0), (20, 0))])
 }
 
-/// The exchange zone of [`us_equity_session`], which follows daylight saving.
+/// Index futures hours: weekdays, regular 09:30 to 16:15 and electronic 18:00 to 09:30 (opening
+/// the previous evening, Sunday to Thursday) and 16:15 to 17:00, in New York time, closed from
+/// 17:00 to 18:00 daily and over the weekend.
+pub fn futures_session() -> egui_charts::model::Session {
+    use chrono::{
+        NaiveTime,
+        Weekday::{Fri, Mon, Thu, Tue, Wed},
+    };
+    use egui_charts::model::{Session, SessionWindow};
+    let window = |open: (u32, u32), close: (u32, u32)| {
+        SessionWindow::new(
+            [Mon, Tue, Wed, Thu, Fri],
+            NaiveTime::from_hms_opt(open.0, open.1, 0).unwrap(),
+            NaiveTime::from_hms_opt(close.0, close.1, 0).unwrap(),
+        )
+    };
+    Session::new([window((9, 30), (16, 15))])
+        .with_extended_windows([window((18, 0), (9, 30)), window((16, 15), (17, 0))])
+}
+
+/// The exchange zone of the demo's sessions, which follows daylight saving.
 pub fn us_equity_zone() -> egui_charts::model::TimezoneId {
     egui_charts::model::TimezoneId::named("America/New_York").expect("America/New_York is known")
 }
@@ -259,17 +316,29 @@ pub fn us_equity_hours() -> &'static egui_charts::model::ExchangeSessionProvider
     })
 }
 
+/// The hours of [`futures_session`] in [`us_equity_zone`], built once.
+pub fn futures_hours() -> &'static egui_charts::model::ExchangeSessionProvider {
+    static HOURS: std::sync::OnceLock<egui_charts::model::ExchangeSessionProvider> =
+        std::sync::OnceLock::new();
+    HOURS.get_or_init(|| {
+        egui_charts::model::ExchangeSessionProvider::new(us_equity_zone(), Some(futures_session()))
+    })
+}
+
 /// The latest open stretch before `time` ends here. Closed nights and weekends are skipped
 /// by local calendar arithmetic, so quote lookups can start at this bound.
-pub fn latest_open_end(time: DateTime<Utc>, extended_hours: bool) -> DateTime<Utc> {
+pub fn latest_open_end(symbol: &str, time: DateTime<Utc>, extended_hours: bool) -> DateTime<Utc> {
     use chrono::{Datelike, Duration, TimeZone};
+    let (Some(hours), Some(session)) = (DemoSymbol::hours(symbol), DemoSymbol::session(symbol))
+    else {
+        return time;
+    };
     let previous = time - Duration::nanoseconds(1);
-    if us_equity_hours().is_open(previous, extended_hours) {
+    if hours.is_open(previous, extended_hours) {
         return time;
     }
     let zone = us_equity_zone();
     let local = previous.with_timezone(&zone);
-    let session = us_equity_session();
     let mut day = local.date_naive();
     loop {
         let close = session
@@ -289,6 +358,33 @@ pub fn latest_open_end(time: DateTime<Utc>, extended_hours: bool) -> DateTime<Ut
         }
         day -= Duration::days(1);
     }
+}
+
+/// The continuous contract's roll instant: the latest electronic open, 18:00 New York time on
+/// Sunday to Thursday, at or before `now - 24 h`.
+pub fn roll_date(now: DateTime<Utc>) -> DateTime<Utc> {
+    use chrono::{Datelike, Duration, NaiveTime, TimeZone, Weekday};
+    let zone = us_equity_zone();
+    let target = now - Duration::hours(24);
+    let open = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
+    let mut day = target.with_timezone(&zone).date_naive();
+    for _ in 0..7 {
+        if matches!(
+            day.weekday(),
+            Weekday::Sun | Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu
+        ) {
+            let instant = zone
+                .from_local_datetime(&day.and_time(open))
+                .single()
+                .expect("the electronic open exists")
+                .to_utc();
+            if instant <= target {
+                return instant;
+            }
+        }
+        day -= Duration::days(1);
+    }
+    unreachable!("a week always holds an electronic open")
 }
 
 /// An ex-dividend instant inside the live history: one to three trading days before the clock,
@@ -355,18 +451,28 @@ pub fn daily_history(symbol: &str, before: DateTime<Utc>) -> Vec<Bar> {
     bars
 }
 
-/// Combine the coarse archive with recent minutes on the requested calendar.
-/// Split synthetic days follow open, low, high, close at 0, 1/4, 3/4 and 1 of their span,
-/// with uniform volume, so a shifted calendar boundary consumes only its share of a UTC day.
-/// Session calendars place coarse daily samples in the demo's regular exchange window and the
-/// recent minutes in the bar of their trading date.
+/// As [`session_calendar_history`], using [`us_equity_session`] for exchange-session calendars.
+#[cfg(test)]
 pub fn calendar_history(
     daily: &[Bar],
     minutes: &[Bar],
     clock: egui_charts::model::BarClock,
 ) -> Vec<Bar> {
+    session_calendar_history(daily, minutes, clock, &us_equity_session())
+}
+
+/// Combine the coarse archive with recent minutes on the requested calendar.
+/// Split synthetic days follow open, low, high, close at 0, 1/4, 3/4 and 1 of their span,
+/// with uniform volume, so a shifted calendar boundary consumes only its share of a UTC day.
+/// Session calendars place coarse daily samples in `session`'s regular exchange window in
+/// [`us_equity_zone`] and the recent minutes in the bar of their trading date.
+pub fn session_calendar_history(
+    daily: &[Bar],
+    minutes: &[Bar],
+    clock: egui_charts::model::BarClock,
+    session: &egui_charts::model::Session,
+) -> Vec<Bar> {
     use chrono::{Datelike, Duration, TimeZone};
-    let session = us_equity_session();
     let regular = &session.windows[0];
     let zone = us_equity_zone();
     let mut result: Vec<Bar> = Vec::new();
@@ -494,22 +600,21 @@ pub fn calendar_history(
 
 /// Derive a displayed session and dividend basis from the unchanged source history.
 ///
-/// Symbols with [`DemoSymbol::has_hours`] show only the bars inside the selected session of
-/// [`us_equity_hours`]. Their synthetic dividend at `dividend` reduces earlier OHLC prices by
-/// [`dividend_factor`] when adjusted; volumes and timestamps do not change.
+/// Symbols with [`DemoSymbol::hours`] show only the bars inside the selected session. When a
+/// `dividend` instant is supplied and `adjusted` is on, earlier OHLC prices are reduced by
+/// [`dividend_factor`]; volumes and timestamps do not change.
 pub fn session_bars(
     symbol: &str,
     source: &[Bar],
     session: egui_charts::ui::timeframe_toolbar::SessionType,
     adjusted: bool,
-    dividend: DateTime<Utc>,
+    dividend: Option<DateTime<Utc>>,
 ) -> Vec<Bar> {
     use egui_charts::ui::timeframe_toolbar::SessionType;
 
-    if !DemoSymbol::has_hours(symbol) {
+    let Some(hours) = DemoSymbol::hours(symbol) else {
         return source.to_vec();
-    }
-    let hours = us_equity_hours();
+    };
     let factor = dividend_factor(symbol);
     source
         .iter()
@@ -518,7 +623,7 @@ pub fn session_bars(
         })
         .map(|bar| {
             let mut bar = bar.clone();
-            if adjusted && bar.time < dividend {
+            if adjusted && dividend.is_some_and(|dividend| bar.time < dividend) {
                 bar.open *= factor;
                 bar.high *= factor;
                 bar.low *= factor;
@@ -600,8 +705,8 @@ mod tests {
                 (SessionType::ETH, vec![0, 1, 2, 4]),
                 (SessionType::Full24x7, vec![0, 1, 2, 3, 4]),
             ] {
-                let raw = session_bars("SAMPLE", &source, session, false, dividend);
-                let adjusted = session_bars("SAMPLE", &source, session, true, dividend);
+                let raw = session_bars("SAMPLE", &source, session, false, Some(dividend));
+                let adjusted = session_bars("SAMPLE", &source, session, true, Some(dividend));
                 assert_eq!(
                     raw,
                     indices
@@ -616,11 +721,11 @@ mod tests {
                 }
             }
             // Stocks keep the same hours with a dividend of their own; continuous markets are untouched.
-            let stock = session_bars("STOCKB", &source, SessionType::RTH, true, dividend);
+            let stock = session_bars("STOCKB", &source, SessionType::RTH, true, Some(dividend));
             assert_eq!(stock.len(), 2);
             assert!((stock[0].close - 101.0 * 0.97).abs() < 1e-9);
             assert_eq!(
-                session_bars("TOKENA", &source, SessionType::RTH, true, dividend),
+                session_bars("TOKENA", &source, SessionType::RTH, true, Some(dividend)),
                 source
             );
             for (range, count) in [
@@ -734,11 +839,11 @@ mod tests {
         ] {
             let time = time.parse().unwrap();
             assert_eq!(
-                latest_open_end(time, false),
+                latest_open_end("SAMPLE", time, false),
                 regular.parse::<DateTime<Utc>>().unwrap()
             );
             assert_eq!(
-                latest_open_end(time, true),
+                latest_open_end("SAMPLE", time, true),
                 extended.parse::<DateTime<Utc>>().unwrap()
             );
         }
