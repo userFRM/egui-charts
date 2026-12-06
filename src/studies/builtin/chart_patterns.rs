@@ -840,7 +840,10 @@ fn multiple(
     }
     let trend = if !triple && config.trend_height > 0.0 {
         let (start, rise) = trend_before(pivots, 3, if top { 1.0 } else { -1.0 })?;
-        if !(rise >= height * (config.trend_height / 100.0)) {
+        if rise
+            .partial_cmp(&(height * (config.trend_height / 100.0)))
+            .is_none_or(std::cmp::Ordering::is_lt)
+        {
             return None;
         }
         Some(start)
@@ -929,7 +932,10 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
     let height = side * (head.price - neckline.at(head.position));
     let trend = if config.trend_height > 0.0 {
         let (start, rise) = trend_before(pivots, 5, side)?;
-        if !(rise >= height * (config.trend_height / 100.0)) {
+        if rise
+            .partial_cmp(&(height * (config.trend_height / 100.0)))
+            .is_none_or(std::cmp::Ordering::is_lt)
+        {
             return None;
         }
         Some(start)
@@ -1022,7 +1028,10 @@ fn cup(
     let trend = if config.cup_trend {
         let (start, rise) = trend_before(pivots, 4, side)?;
         let fall = side * (left.price - base.price);
-        if !(fall <= rise * (config.cup_rollback / 100.0)) {
+        if fall
+            .partial_cmp(&(rise * (config.cup_rollback / 100.0)))
+            .is_none_or(std::cmp::Ordering::is_gt)
+        {
             return None;
         }
         Some(start)
