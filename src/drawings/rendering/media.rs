@@ -1047,27 +1047,35 @@ pub(super) mod tests {
                 "{n} shapes for {dark_squares} visible squares"
             );
         }
-        // Turned 90 degrees, a local square centre (lx, ly) lands at (20000 - ly, lx); the
-        // clip grown by 10 admits rows 1799..=1999 and columns 0..=100 (10,150 dark squares).
-        drawing.image.as_mut().unwrap().angle = 90.0;
+        // Turned 30 degrees about the viewport's centre, the frame-space box of the grown
+        // 2,020 x 1,020 clip covers 190 x 226 squares (21,470 dark), while the per-square view
+        // filter keeps only the 10,302 dark squares whose turned centres land inside it.
+        drawing.points = vec![Pos2::new(-9_000.0, -9_500.0)];
+        drawing.image.as_mut().unwrap().angle = 30.0;
         let ctx = Context::default();
         ctx.tessellation_options_mut(|options| options.feathering = false);
         let input = RawInput {
             screen_rect: Some(viewport),
             ..Default::default()
         };
-        let output = ctx.run_ui(input, |_| {
+        let mut output = ctx.run_ui(input, |_| {
             drawing.render_image(&Painter::new(
                 ctx.clone(),
                 LayerId::background(),
                 Rect::EVERYTHING,
             ));
         });
-        let n = output.shapes.len();
+        let shapes = std::mem::take(&mut output.shapes);
+        let pixels_per_point = output.pixels_per_point;
+        output.drop_without_applying_deltas();
+        let n = shapes.len();
+        assert!(n <= 10_312, "{n} shapes for 10,302 turned visible squares");
         let check_color = DESIGN_TOKENS.semantic.extended.gray.gamma_multiply(0.8);
-        let bounds = viewport.expand(15.0);
+        // A 10 pt square centred inside viewport.expand(10) reaches at most 10 + 5*sqrt(2) < 18 pt
+        // past the viewport.
+        let bounds = viewport.expand(18.0);
         let mut area = 0.0;
-        for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+        for primitive in ctx.tessellate(shapes, pixels_per_point) {
             if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
                 for triangle in mesh.indices.as_chunks::<3>().0 {
                     let vertices = triangle.map(|i| mesh.vertices[i as usize]);
@@ -1084,11 +1092,9 @@ pub(super) mod tests {
                 }
             }
         }
-        output.drop_without_applying_deltas();
         assert!(
-            (area - 1_015_000.0).abs() <= 10.0,
+            (area - 1_030_200.0).abs() <= 20.0,
             "turned visible checker area {area}"
         );
-        assert!(n <= 10_160, "{n} shapes for 10,150 turned visible squares");
     }
 }
