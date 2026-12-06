@@ -404,7 +404,8 @@ pub struct ChartConfig {
     pub candle_width: f32,
     /// Stroke width for candlestick wicks
     pub wick_width: f32,
-    /// Stroke width for candle borders (0 = no border)
+    /// Stroke width of candle borders, drawn inside the body; 0 draws none. 1 by default;
+    /// configurations saved with 0 keep borderless candles.
     pub candle_border_width: f32,
     /// Master visibility switch for horizontal and vertical grid lines
     pub show_grid: bool,
@@ -462,12 +463,12 @@ pub struct ChartConfig {
     /// New compact legends use the session change; older saved legends keep the bar change.
     #[serde(default)]
     pub(crate) compact_legend_day_change: bool,
-    /// Show the backdrop behind the legend's volume and study rows, in the price pane and in
-    /// study panes, at [`indicator_backdrop_opacity`](Self::indicator_backdrop_opacity). Turning
-    /// it off keeps the opacity. On by default and in configurations saved without this field.
+    /// Show the backdrop behind the legend's rows, in the price pane and in study panes, at
+    /// [`indicator_backdrop_opacity`](Self::indicator_backdrop_opacity). Turning it off keeps the
+    /// opacity. On by default and in configurations saved without this field.
     #[serde(default = "backdrop_shown")]
     pub show_indicator_backdrop: bool,
-    /// Opacity of the study rows' backdrop, from 0 to 1.
+    /// Opacity of the legend's backdrop, from 0 to 1. 0.5 by default.
     pub indicator_backdrop_opacity: f32,
     /// Show the host-supplied currency above the price ticks.
     pub show_currency: bool,
@@ -761,8 +762,8 @@ impl Default for ChartConfig {
             candle_width: 0.6,
             // Wick - thin crisp lines
             wick_width: 1.0,
-            // Candle border width (0 = filled candles, >0 = hollow with border)
-            candle_border_width: 0.0,
+            // One point candle borders, inside the body; 0 hides them.
+            candle_border_width: 1.0,
             show_grid: true,
             show_horizontal_grid: true,
             show_vertical_grid: true,
@@ -785,7 +786,7 @@ impl Default for ChartConfig {
             compact_legend: true,
             compact_legend_day_change: true,
             show_indicator_backdrop: true,
-            indicator_backdrop_opacity: 0.6,
+            indicator_backdrop_opacity: 0.5,
             show_currency: true,
             show_unit: true,
             currency_unit_on_hover: true,
@@ -941,7 +942,7 @@ impl ChartConfig {
     /// The opacity of the legend rows' backdrop: `indicator_backdrop_opacity` while
     /// `show_indicator_backdrop` is on, else 0.
     pub(crate) fn indicator_backdrop(&self) -> f32 {
-        if self.show_indicator_backdrop {
+        if self.show_indicator_backdrop && !self.indicator_backdrop_opacity.is_nan() {
             self.indicator_backdrop_opacity
         } else {
             0.0
