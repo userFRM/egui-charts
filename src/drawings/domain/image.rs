@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 ///
 /// The upright frame's top-left corner is the drawing's anchor. Its size is in points, so the
 /// picture keeps its size and proportions when the chart zooms or scrolls.
+///
+/// ```
+/// use egui_charts::drawings::{Drawing, DrawingToolType, ImageConfig};
+///
+/// let mut image = ImageConfig::default();
+/// image.size = Some([240.0, 135.0]);
+/// image.opacity = 200;
+/// image.angle = 30.0;
+/// let mut drawing = Drawing::new(1, DrawingToolType::Image);
+/// drawing.image = Some(image);
+/// assert_eq!(drawing.image.unwrap().angle, 30.0);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
