@@ -550,7 +550,8 @@ mod tests {
             bottom,
             plot: 0,
         };
-        let rows: &[(&[f64], bool, usize, bool, &[StudyZone])] = &[
+        type Row<'a> = (&'a [f64], bool, usize, bool, &'a [StudyZone]);
+        let rows: &[Row<'_>] = &[
             (
                 &[103.0, 102.5, 103.0, 103.0, 103.0],
                 true,
