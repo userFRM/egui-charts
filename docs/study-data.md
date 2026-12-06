@@ -74,7 +74,10 @@ While no loaded bar has volume, the three studies say that the symbol's data has
 Volume Delta and Cumulative Volume Delta can instead add up the chart's executions (Data aggregation Ticks), sided by the feed or
 by the tick rule, and needs no intrabars then. The host supplies historical and live executions
 through its feed or the study's order-flow input. A missing side follows the last price change;
-executions before any price change count for neither side. Subsecond and tick-count charts have no request. 24-hour
+executions before any price change count for neither side. With Trade side Quote rule, an execution
+without a side counts by the bid and ask it printed against ([`Tick::bid`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/quote/struct.Tick.html#structfield.bid), [`Tick::ask`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/quote/struct.Tick.html#structfield.ask)), buying
+above their midpoint and selling below it; at the midpoint, or with a missing, non-finite or
+crossed quote, the last price change decides, and executions before any price change buy. Subsecond and tick-count charts have no request. 24-hour
 Volume uses the same length-based rule, keeping one hour on whole-day custom charts, only
 where chart bars cannot hold exactly 24 hours: on intervals longer than a day or that do not
 divide one. It sums chart bars until those candles are supplied. Its Units input sums the supplied volume (default) or, for

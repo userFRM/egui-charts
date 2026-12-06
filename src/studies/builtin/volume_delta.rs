@@ -10,9 +10,12 @@
 //! session by default, and draws each bar from the total at its open to the total at its close.
 //! A bar without candles has no value and no candle, and the total carries over it.
 //! Volume Delta and Cumulative Volume Delta also offer Ticks aggregation: supplied executions count by their
-//! aggressor side or, when missing, by the last price change. Until a price changes they count
-//! for neither side. This mode requests no lower-interval candles and uses the chart's trade
-//! history, including replay and retention. Both panes draw a dashed grey zero level.
+//! aggressor side or, when missing, by the last price change, and until a price changes they count
+//! for neither side. Their Trade side input can choose the quote rule instead: an execution without
+//! a side counts by the bid and ask it printed against, buying above their midpoint and selling
+//! below it, then by the last price change, and buys before any price change. This mode requests no
+//! lower-interval candles and uses the chart's trade history, including replay and retention. Both
+//! panes draw a dashed grey zero level.
 //! While no loaded chart bar has volume, the pane says that the symbol's data has no volume.
 //!
 //! [`Indicator::candles`] holds one candle per bar with a value, on plot 1 ("Up") when it closes
@@ -58,7 +61,9 @@ struct DeltaCandles {
     anchor_minutes: usize,
     /// Data aggregation Ticks: the deltas come from executions, not candles.
     ticks: bool,
-    /// Executions of the chart, sided by the feed or the tick rule.
+    /// Trade side Quote rule: executions without a side go by their quote before price changes.
+    quotes: bool,
+    /// Executions of the chart, sided by the feed or the chosen rule.
     flow: Option<OrderFlowInput>,
     reset_revision: u64,
     candles: Vec<StudyCandle>,
@@ -72,6 +77,15 @@ struct DeltaCandles {
 }
 
 impl DeltaCandles {
+    /// A new execution source for Ticks aggregation that sides executions by the chosen rule.
+    fn executions(quotes: bool) -> OrderFlowInput {
+        OrderFlowInput::new(OrderFlowKind::FilteredCvd {
+            min: 0.0,
+            max: f64::MAX,
+        })
+        .with_tick_rule(quotes)
+    }
+
     fn new(anchor: Option<Reset>) -> Self {
         Self {
             clock: BarClock::new(Timeframe::Min1),
@@ -79,13 +93,8 @@ impl DeltaCandles {
             anchor,
             anchor_minutes: 60,
             ticks: false,
-            flow: Some(
-                OrderFlowInput::new(OrderFlowKind::FilteredCvd {
-                    min: 0.0,
-                    max: f64::MAX,
-                })
-                .with_tick_rule(),
-            ),
+            quotes: false,
+            flow: Some(Self::executions(false)),
             reset_revision: 0,
             candles: Vec::new(),
             values: IndicatorValues::new(),
@@ -142,6 +151,16 @@ impl DeltaCandles {
             )
             .with_default(InputValue::Choice(0)),
         );
+        inputs.push(
+            StudyInput::new(
+                "classification",
+                "Trade side",
+                InputValue::Choice(usize::from(self.quotes)),
+                InputKind::Choice(vec!["Tick rule".into(), "Quote rule".into()]),
+            )
+            .with_default(InputValue::Choice(0))
+            .shown_when("aggregation", [1]),
+        );
         inputs
     }
 
@@ -157,6 +176,14 @@ impl DeltaCandles {
                 self.anchor_minutes = n
             }
             ("aggregation", InputValue::Choice(at @ 0..=1)) => self.ticks = at == 1,
+            ("classification", InputValue::Choice(at @ 0..=1)) => {
+                // A new source: the chart rebuilds it from its held executions, and copies kept
+                // for undo or export keep theirs.
+                if self.quotes != (at == 1) {
+                    self.quotes = at == 1;
+                    self.flow = Some(Self::executions(self.quotes));
+                }
+            }
             _ => return Err(crate::studies::StudyError::rejected(&self.inputs(), id)),
         }
         self.refresh(&[], 0, &[]);
@@ -938,6 +965,232 @@ mod tests {
                     .set_input("anchor_minutes", InputValue::Length(n))
                     .is_err()
             );
+        }
+    }
+
+    /// Quote rule order: supplied side, valid bid/ask proximity, price change and initial buy,
+    /// keeping price-change carry, source replacement on change, template restore, rebuild and
+    /// replay parity.
+    #[test]
+    fn cumulative_volume_delta_quote_rule_sides_unsided_executions() {
+        use crate::model::{
+            OrderSide::{Buy, Sell},
+            Tick,
+        };
+        use crate::studies::StudyTemplate;
+
+        let clock = BarClock::new(Timeframe::Min1);
+        let t0 = Utc.timestamp_opt(0, 0).unwrap();
+        let chart = [Bar::new(t0, 1.0, 1.0, 1.0, 1.0, 0.0)];
+        let make_tick = |offset: i64, price, size, side, bid: Option<f64>, ask: Option<f64>| {
+            let mut tick = Tick::new(Utc.timestamp_opt(offset, 0).unwrap(), price, size, side);
+            if let (Some(b), Some(a)) = (bid, ask) {
+                tick = tick.with_bid_ask(b, a);
+            } else {
+                tick.bid = bid;
+                tick.ask = ask;
+            }
+            tick
+        };
+        let candle = |study: &dyn Indicator| {
+            assert_eq!(study.candles().len(), 1);
+            let bar = &study.candles()[0].bar;
+            [bar.open, bar.high, bar.low, bar.close]
+        };
+
+        type Row<'a> = (
+            &'a str,
+            &'a [(
+                f64,
+                f64,
+                Option<crate::model::OrderSide>,
+                Option<f64>,
+                Option<f64>,
+            )],
+            [f64; 4],
+        );
+        let rows: [Row<'_>; 6] = [
+            (
+                "R1 initial buy",
+                &[
+                    (100.0, 5.0, None, None, None),
+                    (100.0, 2.0, None, None, None),
+                ],
+                [0.0, 7.0, 0.0, 7.0],
+            ),
+            (
+                "R2 quote proximity",
+                &[
+                    (101.8, 5.0, Some(Buy), Some(100.0), Some(102.0)),
+                    (101.7, 3.0, None, Some(100.0), Some(102.0)),
+                ],
+                [0.0, 8.0, 0.0, 8.0],
+            ),
+            (
+                "R3 supplied precedence",
+                &[(101.9, 4.0, Some(Sell), Some(100.0), Some(102.0))],
+                [0.0, 0.0, -4.0, -4.0],
+            ),
+            (
+                "R4 midpoint tie",
+                &[
+                    (101.5, 2.0, None, None, None),
+                    (101.0, 3.0, None, Some(100.0), Some(102.0)),
+                ],
+                [0.0, 2.0, -1.0, -1.0],
+            ),
+            (
+                "R5 invalid quotes",
+                &[
+                    (100.0, 1.0, None, None, None),
+                    (100.5, 2.0, None, Some(102.0), Some(100.0)),
+                    (100.5, 4.0, None, Some(f64::NAN), Some(101.0)),
+                ],
+                [0.0, 7.0, 0.0, 7.0],
+            ),
+            (
+                "R6 price-change carry",
+                &[
+                    (100.0, 1.0, None, None, None),
+                    (101.0, 2.0, None, Some(101.0), Some(103.0)),
+                    (101.0, 4.0, None, None, None),
+                ],
+                [0.0, 3.0, -1.0, 3.0],
+            ),
+        ];
+
+        let mut last_study = None;
+        for (name, spec, expected) in rows {
+            let mut study = CumulativeVolumeDelta::new();
+            study.set_bar_clock(&clock);
+            study
+                .set_input("aggregation", InputValue::Choice(1))
+                .unwrap();
+            let before = study.order_flow_inputs()[0].clone();
+            study
+                .set_input("classification", InputValue::Choice(1))
+                .unwrap();
+            let after = study.order_flow_inputs()[0].clone();
+            assert!(!before.same_source(&after), "{name}: new source on change");
+            study
+                .set_input("classification", InputValue::Choice(1))
+                .unwrap();
+            assert!(
+                after.same_source(&study.order_flow_inputs()[0]),
+                "{name}: unchanged choice keeps source"
+            );
+            let ticks: Vec<_> = spec
+                .iter()
+                .enumerate()
+                .map(|(i, &(price, size, side, bid, ask))| {
+                    make_tick((i as i64) * 10, price, size, side, bid, ask)
+                })
+                .collect();
+            for trade in &ticks {
+                after.push_trade(&clock, trade);
+            }
+            study.calculate(&chart);
+            assert_eq!(candle(&study), expected, "{name}");
+            if name == "R6 price-change carry" {
+                last_study = Some(study);
+            }
+        }
+
+        let mut study = last_study.unwrap();
+        assert!(
+            study
+                .set_input("classification", InputValue::Choice(2))
+                .is_err()
+        );
+
+        // Volume Delta shares the Trade side input for Ticks aggregation.
+        let mut delta = VolumeDelta::new();
+        delta.set_bar_clock(&clock);
+        delta
+            .set_input("aggregation", InputValue::Choice(1))
+            .unwrap();
+        delta
+            .set_input("classification", InputValue::Choice(1))
+            .unwrap();
+        let delta_input = delta.order_flow_inputs()[0].clone();
+        for (i, &(price, size, side, bid, ask)) in rows[0].1.iter().enumerate() {
+            delta_input.push_trade(
+                &clock,
+                &make_tick((i as i64) * 10, price, size, side, bid, ask),
+            );
+        }
+        delta.calculate(&chart);
+        assert_eq!(candle(&delta), [0.0, 7.0, 0.0, 7.0]);
+
+        // Saved Quote rule template restores the choice and builds a quote-rule source.
+        let saved = serde_json::to_string(&StudyTemplate::from_study(&study)).unwrap();
+        let mut restored = serde_json::from_str::<StudyTemplate>(&saved)
+            .unwrap()
+            .create()
+            .unwrap();
+        assert_eq!(
+            restored
+                .inputs()
+                .iter()
+                .find(|i| i.id == "classification")
+                .map(|i| &i.value),
+            Some(&InputValue::Choice(1))
+        );
+        restored.set_bar_clock(&clock);
+        let restored_input = restored.order_flow_inputs()[0].clone();
+        for (i, &(price, size, side, bid, ask)) in rows[0].1.iter().enumerate() {
+            restored_input.push_trade(
+                &clock,
+                &make_tick((i as i64) * 10, price, size, side, bid, ask),
+            );
+        }
+        restored.calculate(&chart);
+        assert_eq!(restored.values().value(0, 0), Some(7.0));
+
+        // A literal template saved on origin/main without `classification` keeps Tick rule.
+        let older_ticks = r#"{"name":"Cumulative Volume Delta","inputs":[["lower_interval",{"Timeframe":null}],["custom_interval",{"Toggle":false}],["anchor",{"Choice":0}],["anchor_minutes",{"Length":60}],["aggregation",{"Choice":1}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":null,"plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":false},{"color":[8,153,129,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
+        let mut older = serde_json::from_str::<StudyTemplate>(older_ticks)
+            .unwrap()
+            .create()
+            .unwrap();
+        assert_eq!(
+            older
+                .inputs()
+                .iter()
+                .find(|i| i.id == "classification")
+                .map(|i| &i.value),
+            Some(&InputValue::Choice(0))
+        );
+        older.set_bar_clock(&clock);
+        let older_input = older.order_flow_inputs()[0].clone();
+        for (i, &(price, size, side, bid, ask)) in rows[0].1.iter().enumerate() {
+            older_input.push_trade(
+                &clock,
+                &make_tick((i as i64) * 10, price, size, side, bid, ask),
+            );
+        }
+        older.calculate(&chart);
+        assert_eq!(older.values().value(0, 0), Some(0.0));
+
+        #[cfg(feature = "widget")]
+        {
+            let input = study.order_flow_inputs()[0].clone();
+            let mut held = crate::data::trades::Trades::new(100);
+            for (i, &(price, size, side, bid, ask)) in rows[5].1.iter().enumerate() {
+                held.push(make_tick((i as i64) * 10, price, size, side, bid, ask));
+            }
+            input.replace_trades(&clock, &held, &chart, None);
+            study.calculate(&chart);
+            assert_eq!(candle(&study), [0.0, 3.0, -1.0, 3.0]);
+
+            input.set_replay(
+                &clock,
+                Some(Utc.timestamp_opt(15, 0).unwrap()),
+                Some(&held),
+                &chart,
+            );
+            study.calculate(&chart);
+            assert_eq!(candle(&study), [0.0, 1.0, -1.0, -1.0]);
         }
     }
 }
