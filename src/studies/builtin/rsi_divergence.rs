@@ -24,6 +24,12 @@
 //! of `p`. Hidden divergences are off by default. The defaults are an RSI of 14, 5 bars on
 //! each side of a pivot and 5 to 60 bars between pivots.
 //!
+//! # Alerts
+//!
+//! Conditions 0 to 3, Regular bullish divergence, Hidden bullish divergence, Regular bearish
+//! divergence and Hidden bearish divergence, hold on the bar that confirms a divergence of their
+//! kind, the `right`th usable bar after its mark, and never while that kind's Plot input is off.
+//!
 //! # Example
 //!
 //! ```rust
@@ -71,6 +77,8 @@ pub struct RsiDivergence {
     values: IndicatorValues,
     stepper: Stepper<State>,
     undo: Confirmed,
+    /// Confirming source bars and condition indices, sorted by bar then condition.
+    confirmations: Vec<(usize, usize)>,
     /// The colour of each plot, in the order of `line_names`.
     plot_colors: [Color32; 9],
     fill_color: Color32,
@@ -327,6 +335,7 @@ impl RsiDivergence {
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
             undo: Confirmed::default(),
+            confirmations: Vec::new(),
             plot_colors: [
                 palette::BLUE,
                 green,
@@ -422,9 +431,18 @@ impl Indicator for RsiDivergence {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
+        let old = self.values.len();
         if !self.undo.begin(&mut self.values, data.len(), from) {
             return;
         }
+        // The bar the stepper resumes from: confirmations from it on are found again.
+        let start = if old > 0 && from >= old - 1 && data.len() >= old {
+            from.min(old)
+        } else {
+            0
+        };
+        let kept = self.confirmations.partition_point(|&(bar, _)| bar < start);
+        self.confirmations.truncate(kept);
         let search = Search {
             left: self.left,
             right: self.right,
@@ -456,11 +474,42 @@ impl Indicator for RsiDivergence {
                 row[0] = rsi;
                 IndicatorValue::Multiple(row)
             });
+        // Found in bar order, each bar's kinds in order, so the list stays sorted.
+        self.confirmations.extend(
+            found
+                .iter()
+                .map(|segment| (segment.confirming, segment.lines.0 - 1)),
+        );
         self.undo.draw(&mut self.values, found, data.len());
     }
 
     fn is_incremental(&self) -> bool {
         true
+    }
+
+    /// The four kinds of divergence on their confirming bars, in a fixed order.
+    fn alert_conditions(&self) -> Vec<String> {
+        [
+            "Regular bullish divergence",
+            "Hidden bullish divergence",
+            "Regular bearish divergence",
+            "Hidden bearish divergence",
+        ]
+        .map(str::to_owned)
+        .into()
+    }
+
+    fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
+        let enabled = [
+            self.bullish,
+            self.hidden_bullish,
+            self.bearish,
+            self.hidden_bearish,
+        ]
+        .get(condition)
+        .copied()?;
+        self.values.value(0, bar)?;
+        Some(enabled && self.confirmations.binary_search(&(bar, condition)).is_ok())
     }
 
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
@@ -579,6 +628,141 @@ mod tests {
     use super::*;
     use crate::studies::StudyTemplate;
 
+    /// Closes step by one about 11, every high 20 and low 0 but a high of 19 on bar 6 and a low
+    /// of -1 on bar 7, so an RSI of 2 is 50, 75, 37.5, 68.75, 84.375, 42.1875 and 71.09375 from
+    /// bar 2. With one bar on each side of a pivot, pivot highs 3 and 6 make a hidden bearish
+    /// divergence, its RSI rising from 75 to 84.375 as the high falls, marked on 6 and confirmed
+    /// on 7; pivot lows 4 and 7 a regular bullish one, from 37.5 to 42.1875 as the low falls,
+    /// marked on 7 and confirmed on 8. Reflected about 11, the RSI is 100 less each value, the
+    /// highs and lows trade places and the two become hidden bullish on 7 and regular bearish on 8.
+    /// `gap` inserts a bar with that close before bar 7, which is not a usable bar.
+    fn swings(reflect: bool, gap: Option<f64>) -> Vec<Bar> {
+        let closes = [10.0, 11.0, 10.0, 11.0, 10.0, 11.0, 12.0, 11.0, 12.0];
+        let mut bars: Vec<_> = closes
+            .iter()
+            .enumerate()
+            .map(|(at, &close)| {
+                let high = if at == 6 { 19.0 } else { 20.0 };
+                let low = if at == 7 { -1.0 } else { 0.0 };
+                let (close, high, low) = if reflect {
+                    (22.0 - close, 22.0 - low, 22.0 - high)
+                } else {
+                    (close, high, low)
+                };
+                let time = chrono::DateTime::from_timestamp(at as i64 * 60, 0).unwrap();
+                Bar::new(time, close, high, low, close, 1.0)
+            })
+            .collect();
+        if let Some(close) = gap {
+            let bar = Bar {
+                close,
+                ..bars[6].clone()
+            };
+            bars.insert(7, bar);
+        }
+        bars
+    }
+
+    /// Each kind of divergence holds on the bar that confirms it, the usable bar after its mark,
+    /// only while its Plot input is on, and as a live bar confirms, withdraws and confirms it
+    /// again or a correction removes its pivot.
+    #[test]
+    fn divergence_alerts_follow_confirming_bars_and_their_inputs() {
+        use crate::studies::InputValue;
+        let names = [
+            "Regular bullish divergence",
+            "Hidden bullish divergence",
+            "Regular bearish divergence",
+            "Hidden bearish divergence",
+        ];
+        let toggles = ["bullish", "hidden_bullish", "bearish", "hidden_bearish"];
+        let holds = |study: &RsiDivergence, len: usize| -> [Vec<usize>; 4] {
+            std::array::from_fn(|condition| {
+                (0..len)
+                    .filter(|&bar| study.alert_condition(condition, bar) == Some(true))
+                    .collect()
+            })
+        };
+        let study = |on: [bool; 4]| {
+            RsiDivergence::new(2, 1, 1, 1, 2).with_divergences(on[0], on[1], on[2], on[3])
+        };
+        // The confirming bars of each kind, in the order of the conditions.
+        type Kinds = [&'static [usize]; 4];
+        // An unusable bar between the pivot at 6 and the bar after it moves both confirmations a
+        // bar further from their marks.
+        let rows: [(bool, Option<f64>, Kinds); 4] = [
+            (false, None, [&[8], &[], &[], &[7]]),
+            (true, None, [&[], &[7], &[8], &[]]),
+            (false, Some(f64::NAN), [&[9], &[], &[], &[8]]),
+            (true, Some(f64::INFINITY), [&[], &[8], &[9], &[]]),
+        ];
+        for (reflect, gap, expected) in rows {
+            let bars = swings(reflect, gap);
+            let len = bars.len();
+            let row = format!("reflected {reflect}, gap {gap:?}");
+            for mask in 0..16 {
+                let on = std::array::from_fn(|kind| mask & (1 << kind) != 0);
+                let mut divergence = study(on);
+                divergence.calculate(&bars);
+                assert_eq!(divergence.alert_conditions(), names, "{row}");
+                let shown: [Vec<usize>; 4] = std::array::from_fn(|kind| {
+                    if on[kind] {
+                        expected[kind].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                assert_eq!(holds(&divergence, len), shown, "{row}, inputs {on:?}");
+            }
+            let mut full = study([true; 4]);
+            full.calculate(&bars);
+            assert_eq!(full.alert_condition(0, 1), None, "{row}: warm-up");
+            assert_eq!(full.alert_condition(0, len), None, "{row}");
+            assert_eq!(full.alert_condition(4, len - 1), None, "{row}");
+            assert_eq!(full.alert_condition(0, 2), Some(false), "{row}");
+            if gap.is_some() {
+                assert_eq!(full.alert_condition(0, 7), None, "{row}: unusable bar");
+            }
+            // Switching a kind off withdraws its alerts before the study recalculates.
+            let mut off = full.clone();
+            for toggle in toggles {
+                off.set_input(toggle, InputValue::Toggle(false)).unwrap();
+            }
+            assert_eq!(holds(&off, len), <[Vec<usize>; 4]>::default(), "{row}");
+            // Bar by bar, each bar arriving and then corrected to itself, as a live bar is.
+            let mut live = study([true; 4]);
+            for end in 1..=len {
+                live.update(&bars[..end], end - 1);
+                live.update(&bars[..end], end - 1);
+                let clipped = expected.map(|confirmed| {
+                    let early = confirmed.iter().filter(|&&bar| bar < end);
+                    early.copied().collect::<Vec<_>>()
+                });
+                assert_eq!(holds(&live, end), clipped, "{row}, {end} bars");
+            }
+        }
+
+        let bars = swings(false, None);
+        let mut study = study([true; 4]);
+        study.calculate(&bars);
+        // A close of 10 on the last bar lowers its RSI to 21.09375, below the pivot low's at 7,
+        // and withdraws the regular bullish divergence, which the close of 12 brings back.
+        let mut lower = bars.clone();
+        lower[8].close = 10.0;
+        study.update(&lower, 8);
+        assert_eq!(holds(&study, 9), [vec![], vec![], vec![], vec![7]]);
+        assert_eq!(study.plot_text(5, 7), None);
+        study.update(&bars, 8);
+        assert_eq!(holds(&study, 9), [vec![8], vec![], vec![], vec![7]]);
+        assert_eq!(study.plot_text(5, 7).as_deref(), Some("Bull"));
+        // A high of 20 on bar 6 leaves pivot highs 3 and 6 level: no hidden bearish divergence.
+        let mut level = bars.clone();
+        level[6].high = 20.0;
+        study.update(&level, 6);
+        assert_eq!(holds(&study, 9), [vec![8], vec![], vec![], vec![]]);
+        assert_eq!(study.plot_text(8, 6), None);
+    }
+
     /// Selecting a source changes only the RSI prices; divergence comparisons keep the wicks.
     #[test]
     fn the_source_replaces_the_close_and_pivots_keep_the_wicks() {
@@ -652,7 +836,8 @@ mod tests {
 
     /// A colour list names each of the nine plots in turn, so a saved study restores as it was
     /// saved, and recolouring the RSI line, or Hidden Bullish through its own colour, leaves every
-    /// other plot the colour it had and never reads the level fill as a plot colour.
+    /// other plot the colour it had and never reads the level fill as a plot colour. Its saved
+    /// Plot inputs decide which divergences alert.
     #[test]
     fn a_colour_list_names_each_plot_in_turn() {
         // Saved while the study held one colour per kind of divergence, with Hidden Bullish
@@ -690,6 +875,28 @@ mod tests {
             red,
         ];
         assert_eq!(plots(restored().as_ref()), saved_plots);
+        // Its saved inputs keep the hidden divergences off, so only the regular ones alert.
+        let mut study = restored();
+        for (id, length) in [
+            ("period", 2),
+            ("right", 1),
+            ("left", 1),
+            ("max_range", 2),
+            ("min_range", 1),
+        ] {
+            study
+                .set_input(id, crate::studies::InputValue::Length(length))
+                .unwrap();
+        }
+        let bars = swings(false, None);
+        study.calculate(&bars);
+        let holds = |condition| -> Vec<usize> {
+            (0..bars.len())
+                .filter(|&bar| study.alert_condition(condition, bar) == Some(true))
+                .collect()
+        };
+        assert_eq!(study.alert_conditions().len(), 4);
+        assert_eq!([0, 1, 2, 3].map(holds), [vec![8], vec![], vec![], vec![]]);
         // The RSI line recoloured by a list of one colour, and Hidden Bullish by its own.
         type Recolour = fn(&mut dyn Indicator, Color32);
         let rows: [(Recolour, usize); 2] = [

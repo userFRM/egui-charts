@@ -118,6 +118,10 @@ impl IndicatorFactory {
     pub const PATTERNS: &'static str = "Patterns";
     /// The category of studies computed from trades, quotes or the order book.
     pub const ORDER_FLOW: &'static str = "Order flow";
+    /// The category of studies the host offers only to some users, such as invite-only or paid
+    /// scripts. A study browser lists them in their own marked section. The factory creates
+    /// them like any other study, so register only those the user may use.
+    pub const PREMIUM: &'static str = "Premium";
 
     /// Create a factory with the built-in catalogue enabled by the current features.
     pub fn new() -> Self {
@@ -527,8 +531,9 @@ impl IndicatorFactory {
     }
 
     /// Register a named indicator constructor in `category`, such as [`PERSONAL`](Self::PERSONAL)
-    /// for a script the user imported, [`COMMUNITY`](Self::COMMUNITY) or
-    /// [`PROFILES`](Self::PROFILES) or [`ORDER_FLOW`](Self::ORDER_FLOW).
+    /// for a script the user imported, [`PREMIUM`](Self::PREMIUM) for a study the user was
+    /// granted, [`COMMUNITY`](Self::COMMUNITY) or [`PROFILES`](Self::PROFILES) or
+    /// [`ORDER_FLOW`](Self::ORDER_FLOW).
     ///
     /// A constructor already registered under `name`, a built-in included, is replaced. Returns
     /// `false`, registering nothing, when `name` is empty or only whitespace. Created studies

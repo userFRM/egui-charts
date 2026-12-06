@@ -70,6 +70,7 @@ struct Action {
     main_series_visible: Option<bool>,
     price_targets_visible: Option<bool>,
     indicators_hidden: Option<bool>,
+    editable_indicators_hidden: Option<bool>,
     #[cfg(feature = "drawings")]
     drawings_hidden: Option<bool>,
     #[cfg(feature = "drawings")]
@@ -138,6 +139,7 @@ impl Action {
             && self.main_series.is_none()
             && self.main_series_visible.is_none()
             && self.indicators_hidden.is_none()
+            && self.editable_indicators_hidden.is_none()
             && self.price_targets_visible.is_none()
             && self.event_visibility.is_none()
             && self.options.is_none()
@@ -575,6 +577,7 @@ impl Chart {
                 main_series_visible: Some(self.main_series_visible),
                 price_targets_visible: Some(self.show_price_targets),
                 indicators_hidden: Some(self.indicators_hidden),
+                editable_indicators_hidden: Some(self.editable_indicators_hidden),
                 #[cfg(feature = "drawings")]
                 drawings_hidden: Some(self.drawings.is_hidden()),
                 #[cfg(feature = "drawings")]
@@ -701,6 +704,9 @@ impl Chart {
         }
         if action.indicators_hidden == Some(self.indicators_hidden) {
             action.indicators_hidden = None;
+        }
+        if action.editable_indicators_hidden == Some(self.editable_indicators_hidden) {
+            action.editable_indicators_hidden = None;
         }
         #[cfg(feature = "drawings")]
         if action.drawings_hidden == Some(self.drawings.is_hidden()) {
@@ -1435,6 +1441,11 @@ impl Chart {
         if let Some(hidden) = &mut action.indicators_hidden {
             let current = self.indicators_hidden;
             self.set_indicators_hidden(*hidden);
+            *hidden = current;
+        }
+        if let Some(hidden) = &mut action.editable_indicators_hidden {
+            let current = self.editable_indicators_hidden;
+            self.set_editable_indicators_hidden(*hidden);
             *hidden = current;
         }
         #[cfg(feature = "drawings")]
