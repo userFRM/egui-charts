@@ -907,10 +907,34 @@ mod tests {
             OrderRequest::new("ES", OrderSide::Buy, 1.0, OrderType::Limit(99.5)),
             crate::model::OrderStatus::Working,
         );
+        let mut exit_req = OrderRequest::new("ES", OrderSide::Sell, 2.5, OrderType::Stop(95.0));
+        exit_req.position_bracket = Some(crate::model::PositionBracket::StopLoss);
+        let working_exit = Order::new(
+            OrderId::new("2"),
+            exit_req,
+            crate::model::OrderStatus::Working,
+        );
+        let working_trail = Order::new(
+            OrderId::new("3"),
+            OrderRequest::new(
+                "ES",
+                OrderSide::Buy,
+                1.0,
+                OrderType::TrailingStop {
+                    distance: crate::model::TrailDistance::Ticks {
+                        ticks: 10,
+                        tick_size: 0.25,
+                    },
+                    activation: None,
+                },
+            ),
+            crate::model::OrderStatus::Working,
+        );
+        let other_qty = OrderPreset::new("Preset 6", 5.0);
         for (row, (capabilities, editing, applied, switch, expected)) in [
             (
                 base,
-                false,
+                None,
                 vec![trailing.clone()],
                 false,
                 &[
@@ -918,14 +942,14 @@ mod tests {
                     "Time in force Fill or kill is not offered for this symbol",
                 ][..],
             ),
-            (base, false, vec![trailing.clone(), fits], false, &[]),
+            (base, None, vec![trailing.clone(), fits], false, &[]),
             (
                 Capabilities {
                     brackets: false,
                     ..base
                 },
-                false,
-                vec![risk],
+                None,
+                vec![risk.clone()],
                 false,
                 &[
                     "Risk sizing is not available for this order, so the quantity is in units",
@@ -934,7 +958,7 @@ mod tests {
             ),
             (
                 base,
-                false,
+                None,
                 vec![levels(None)],
                 false,
                 &[
@@ -946,7 +970,7 @@ mod tests {
                     take_profit_levels: true,
                     ..base
                 },
-                false,
+                None,
                 vec![levels(Some(ticks(4.0)))],
                 false,
                 &[
@@ -955,12 +979,42 @@ mod tests {
             ),
             (
                 base,
-                true,
+                Some(&working),
                 vec![stop],
                 false,
                 &["Order type Stop cannot be applied to a working order"],
             ),
-            (base, false, vec![trailing.clone()], true, &[]),
+            (
+                base,
+                Some(&working_exit),
+                vec![other_qty],
+                false,
+                &["Quantity cannot be applied to a position exit"],
+            ),
+            (
+                base,
+                Some(&working_exit),
+                vec![risk.clone()],
+                false,
+                &[
+                    "Quantity cannot be applied to a position exit",
+                    "Take profit and stop loss are not available for this order",
+                ],
+            ),
+            (
+                Capabilities {
+                    trailing_stop: true,
+                    ..base
+                },
+                Some(&working_trail),
+                vec![risk],
+                false,
+                &[
+                    "Risk sizing is not available for this order, so the quantity is in units",
+                    "Take profit and stop loss are not available for this order",
+                ],
+            ),
+            (base, None, vec![trailing.clone()], true, &[]),
         ]
         .into_iter()
         .enumerate()
@@ -970,14 +1024,14 @@ mod tests {
                 symbol: "ES".into(),
                 ..OrderTicket::default()
             };
-            if editing {
-                ticket.edit(&working);
+            if let Some(order) = editing {
+                ticket.edit(order);
             }
             let presets = BTreeMap::from([
                 ("a".to_owned(), applied.clone()),
                 ("b".to_owned(), applied.clone()),
             ]);
-            let orders = vec![working.clone()];
+            let orders = vec![working.clone(), working_exit.clone(), working_trail.clone()];
             let mut harness = egui_kittest::Harness::builder()
                 .with_context_setup(egui_extras::install_image_loaders)
                 .with_size(vec2(700.0, 900.0))
@@ -2033,6 +2087,9 @@ mod tests {
                 harness.run();
             };
             answer(&mut harness, "SYM");
+            if entry == "Add take profit" {
+                harness.state_mut().0.ticket.exits_open = false;
+            }
             if matches!(entry, "Modify order" | "Add take profit") {
                 let point = harness
                     .output()
@@ -2107,6 +2164,13 @@ mod tests {
                 Some(&order),
                 "row {row}"
             );
+            if entry == "Add take profit" {
+                let inputs = harness
+                    .query_all_by_role(egui::Role::TextInput)
+                    .filter(|node| node.value().as_deref() == Some("95.00"))
+                    .count();
+                assert_eq!(inputs, 2, "row {row}: take profit input visible");
+            }
             if order.request.position_bracket.is_some() {
                 let quantity = harness
                     .query_all_by_role(egui::Role::TextInput)
