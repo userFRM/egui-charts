@@ -1575,6 +1575,11 @@ mod tests {
     /// the table, labels and drawings; from 607 bars on the developing one does too. The values
     /// they left on their bars stay, a live feed gives the same results and a study saved before
     /// the age limit keeps every construction.
+    ///
+    /// Pivots that wait past 600 bars before gaining a fourth pivot (`[100, 110, 106, ..., 106,
+    /// 122, 118]` sized by a price move of 2, 605 bars) also find nothing on bar 604, neither as a
+    /// developing impulse nor, with Invert pattern on, as a confirmed correction; with `keep_aged`
+    /// on, both are found.
     #[test]
     fn constructions_age_out_after_600_bars() {
         use crate::studies::StudyTemplate;
@@ -1605,7 +1610,7 @@ mod tests {
         };
         let first = fresh(11);
         assert_eq!(patterns(&first).len(), 3);
-        fn developing(study: &ElliottWave) -> Vec<(usize, f64, &str, usize)> {
+        fn shown_labels(study: &ElliottWave) -> Vec<(usize, f64, &str, usize)> {
             let labels = study.labels().iter();
             labels
                 .map(|l| (l.bar, l.price, l.text.as_str(), l.plot))
@@ -1633,7 +1638,7 @@ mod tests {
                 _ => {
                     assert_eq!(patterns(&fresh), ["Sub-waves: Bullish, wave 3"], "{end}");
                     assert_eq!(
-                        developing(&fresh),
+                        shown_labels(&fresh),
                         [(7, 175.0, "1", 0), (8, 150.0, "2", 0), (9, 190.0, "3", 0)],
                         "{end}"
                     );
@@ -1649,6 +1654,70 @@ mod tests {
         restored.calculate(&bars);
         assert_eq!(restored.table(), first.table(), "saved before the limit");
         assert_eq!(restored.labels(), first.labels(), "saved before the limit");
+        // Pivots staying unconsumed past 600 bars must not construct a pattern when a new pivot
+        // arrives: L100 (bar 0), H110 (1), L106 (2) and H122 (603), confirmed on bar 604 (oldest
+        // 5). Invert pattern turns the same pivots from a developing impulse into a correction.
+        let mut late = vec![100.0, 110.0];
+        late.resize(603, 106.0);
+        late.extend([122.0, 118.0]);
+        for (invert, line, pattern, kept_labels) in [
+            (
+                false,
+                0,
+                "Sub-waves: Bullish, wave 3",
+                [(1, 110.0, "1", 0), (2, 106.0, "2", 0), (603, 122.0, "3", 0)],
+            ),
+            (
+                true,
+                1,
+                "Sub-waves: Bullish, wave c",
+                [(1, 110.0, "a", 1), (2, 106.0, "b", 1), (603, 122.0, "c", 1)],
+            ),
+        ] {
+            let (bars, mut study) = run_with(&late, invert);
+            study
+                .set_input("swing_mode", InputValue::Choice(1))
+                .unwrap();
+            study
+                .set_input("swing_move", InputValue::Number(2.0))
+                .unwrap();
+            study.calculate(&bars);
+            let mut streamed = study.clone();
+            stream(&mut streamed, &bars, |_, _| {});
+            for (kind, got) in [("fresh", &study), ("streamed", &streamed)] {
+                let case = format!("late invert {invert} {kind}");
+                assert_eq!(patterns(got), ["No pattern"], "{case}");
+                assert!(got.labels().is_empty(), "{case}");
+                #[cfg(feature = "drawings")]
+                assert!(got.drawings().is_empty(), "{case}");
+                assert_eq!(got.values().value(line, 604), None, "{case}");
+                assert_eq!(got.alert_condition(0, 604), Some(false), "{case}");
+            }
+            study
+                .set_input("keep_aged", InputValue::Toggle(true))
+                .unwrap();
+            study.calculate(&bars);
+            assert_eq!(
+                patterns(&study),
+                [pattern],
+                "late keep_aged invert {invert}"
+            );
+            assert_eq!(
+                shown_labels(&study),
+                kept_labels,
+                "late keep_aged invert {invert}"
+            );
+            assert_eq!(
+                study.values().value(line, 604),
+                Some(122.0),
+                "late keep_aged invert {invert}"
+            );
+            assert_eq!(
+                study.alert_condition(0, 604),
+                Some(true),
+                "late keep_aged invert {invert}"
+            );
+        }
     }
 
     /// Events by hand. `IMPULSE`: wave 3 develops on bar 8 and wave 4 on bar 10, and the impulse
