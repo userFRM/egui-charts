@@ -225,6 +225,13 @@ pub struct VolumeProfileConfig {
     /// stay above them. Off by default; volume profile drawings ignore this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_row_opacity: bool,
+    /// Count a volume profile drawing's complete executions by the direction of the chart bar
+    /// holding them instead of their aggressor side, unknown aggressors included: all of a bar's
+    /// executions are up volume when it closes above its open and down volume when it closes
+    /// below. A bar that closes at its open is up in a span of several bars and down alone, as
+    /// estimated profiles count bars. Changes Up / down and Delta only. Off by default and in
+    /// older saves. Studies use their Executions by candle direction input and ignore this.
+    pub candle_sides: bool,
 }
 
 /// Stored settings of a volume profile, checked by [`VolumeProfileConfig::new`] on load.
@@ -284,6 +291,8 @@ struct VolumeProfileFields {
     developing_value_area_colors: [[u8; 4]; 2],
     #[serde(default)]
     exact_row_opacity: bool,
+    #[serde(default)]
+    candle_sides: bool,
 }
 
 impl TryFrom<VolumeProfileFields> for VolumeProfileConfig {
@@ -316,6 +325,7 @@ impl TryFrom<VolumeProfileFields> for VolumeProfileConfig {
         config.developing_poc_color = fields.developing_poc_color;
         config.developing_value_area_colors = fields.developing_value_area_colors;
         config.exact_row_opacity = fields.exact_row_opacity;
+        config.candle_sides = fields.candle_sides;
         config
             .with_row_size(fields.row_size)
             .ok_or("volume profile row height must be finite and positive")?
@@ -485,6 +495,7 @@ impl Default for VolumeProfileConfig {
             developing_poc_color: developing_poc_color(),
             developing_value_area_colors: developing_value_area_colors(),
             exact_row_opacity: false,
+            candle_sides: false,
         }
     }
 }
@@ -500,8 +511,8 @@ pub enum ProfileSource {
     /// finer candles where they cover the chart bars and from the chart's bars otherwise, as a
     /// study whose source is candles reads it.
     Candles,
-    /// Executed volume in each price row, split by aggressor side or, when a study selects it,
-    /// candle direction, with unclassified volume
+    /// Executed volume in each price row, split by aggressor side or, when a study or drawing
+    /// selects it, candle direction, with unclassified volume
     /// apart. `complete` is false when the span starts before held coverage or includes a bar
     /// whose executions may be missing. Prepared bars before a later gap can still form a complete span.
     Executions {
@@ -1041,6 +1052,50 @@ impl VolumeProfile {
         let mut rows = FootprintBar::empty(bar.time);
         rows.absorb_grouped(bar, steps);
         Self::from_executions(&rows, steps as f64 * step, tick_size, complete)
+    }
+
+    /// `bar`'s executions all on the side of `candle`, the chart bar holding them: buys when it
+    /// rises, sells when it falls, unknown aggressors included, so each row keeps its volume and
+    /// executions. A candle that closes at its open rises, except alone in its profile
+    /// (`single`), where it falls, as an estimate from one bar counts it. `None` when the
+    /// candle's open or close is not finite, which keeps the aggressor sides.
+    #[cfg(any(feature = "studies", feature = "drawings"))]
+    pub(crate) fn candle_sided(
+        bar: super::FootprintBarView<'_>,
+        candle: &Bar,
+        single: bool,
+    ) -> Option<FootprintBar> {
+        if !candle.open.is_finite() || !candle.close.is_finite() {
+            return None;
+        }
+        let up = if single {
+            candle.close > candle.open
+        } else {
+            candle.close >= candle.open
+        };
+        let mut result = FootprintBar::empty(bar.time);
+        for level in bar.levels.values() {
+            let mut row = super::FootprintLevel {
+                level: level.level,
+                ..Default::default()
+            };
+            if up {
+                row.ask = level.volume();
+                row.ask_trades = level.trades();
+            } else {
+                row.bid = level.volume();
+                row.bid_trades = level.trades();
+            }
+            result.levels.insert(row.level, row);
+        }
+        if up {
+            result.ask = bar.volume();
+            result.max_delta = bar.volume();
+        } else {
+            result.bid = bar.volume();
+            result.min_delta = -bar.volume();
+        }
+        Some(result)
     }
 
     /// Whether the volumes are estimated from bars, executed or option turnover.

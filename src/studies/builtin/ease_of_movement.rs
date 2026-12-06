@@ -13,7 +13,8 @@ use egui::Color32;
 /// volume and a nonzero range has no raw value (its box ratio is 0). A bar with a NaN or
 /// infinite high, low or volume has no value and is left out: the next bar's raw value
 /// compares with the last usable bar. The mean is taken over the bars of the window that have a raw value, and a
-/// window without one has no value.
+/// window without one has no value. Readings from a thousand are written in K, M and B units, with
+/// two decimals at every size unless a precision is set.
 #[derive(Clone, Debug)]
 pub struct EaseOfMovement {
     /// SMA smoothing period (typically 14)
@@ -153,6 +154,10 @@ impl Indicator for EaseOfMovement {
 
     fn is_overlay(&self) -> bool {
         false
+    }
+
+    fn value_format(&self) -> crate::scales::StudyFormat {
+        crate::scales::StudyFormat::Compact
     }
 
     fn draws_only_plots(&self) -> bool {

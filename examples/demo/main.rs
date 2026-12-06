@@ -155,6 +155,73 @@ mod tests {
         );
     }
 
+    /// Each RSI shading has its own row in the Style tab.
+    #[test]
+    fn rsi_shading_is_editable_in_the_style_tab() {
+        use egui::Color32;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        *app.chart = Chart::new(BarData::new());
+        app.chart.set_data(
+            SeriesId::MAIN,
+            (0..30)
+                .map(|i| {
+                    let close = 100.0 + (i % 7) as f64;
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i * 60, 0).unwrap(),
+                        close,
+                        close,
+                        close,
+                        close,
+                        1.0,
+                    )
+                })
+                .collect(),
+        );
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(5);
+        press(&mut h, "Indicators");
+        h.get_by_role(Role::TextInput)
+            .type_text("Relative Strength Index");
+        h.run_steps(5);
+        h.get_by_label("Relative Strength Index").click();
+        h.run_steps(5);
+        for _ in 0..2 {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+        }
+        open_settings(&mut h);
+        press(&mut h, "Style");
+        assert!(h.query_by_label("Oversold gradient fill").is_some());
+        press(&mut h, "Overbought gradient fill");
+        press(&mut h, "Apply");
+        let (_, rsi) = (h.state().chart.indicators())
+            .find(|(_, study)| study.name() == "RSI")
+            .unwrap();
+        let shown: Vec<_> = (rsi.settings().gradients.iter())
+            .map(|fill| fill.visible)
+            .collect();
+        assert_eq!(shown, [false, true]);
+        assert_eq!(
+            rsi.gradients()[1].colors,
+            [Color32::TRANSPARENT, Color32::from_rgb(242, 54, 69)]
+        );
+    }
+
     #[test]
     fn bbw_controls_and_readouts_are_reachable() {
         use egui_charts::scales::CustomPriceFormatter;
@@ -327,6 +394,89 @@ mod tests {
                     .any(|t| t == "133.333")
             );
         }
+    }
+
+    #[test]
+    fn klinger_method_is_reachable() {
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.theme = theme.clone();
+        *app.chart = Chart::new(BarData::new());
+        app.chart.set_data(
+            SeriesId::MAIN,
+            [2.0, 4.0, 2.0, 4.0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, close)| {
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                        close,
+                        close,
+                        close,
+                        close,
+                        1.0,
+                    )
+                })
+                .collect(),
+        );
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        egui_charts::theme::apply_to_egui(&h.ctx, &theme);
+        let ctx = h.ctx.clone();
+        h.state_mut().chart.set_theme(&ctx, &theme);
+        h.run_steps(5);
+        press(&mut h, "Indicators");
+        h.get_by_role(Role::TextInput).type_text("Klinger");
+        h.run_steps(5);
+        h.get_by_label("Klinger Volume Oscillator").click();
+        h.run_steps(5);
+        for _ in 0..2 {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+        }
+        let id = h
+            .state()
+            .chart
+            .indicators()
+            .find(|(_, s)| s.name() == "Klinger")
+            .unwrap()
+            .0;
+        let method = |h: &DemoHarness| {
+            h.state()
+                .chart
+                .indicators()
+                .find(|(at, _)| *at == id)
+                .unwrap()
+                .1
+                .inputs()
+                .into_iter()
+                .find(|i| i.id == "volume_method")
+                .unwrap()
+                .value
+        };
+        assert_eq!(method(&h), InputValue::Choice(0));
+        assert_eq!(h.state().chart.indicator_inputs(id), Some("34 55 13"));
+        open_settings(&mut h);
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Volume force").click();
+        h.run_steps(3);
+        press(&mut h, "Apply");
+        assert_eq!(method(&h), InputValue::Choice(1));
+        assert_eq!(h.state().chart.indicator_inputs(id), Some("34 55 13"));
     }
 
     /// Indicators adds the flag and triple studies, whose legend opens their settings with the

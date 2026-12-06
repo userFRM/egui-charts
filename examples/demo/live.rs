@@ -11,7 +11,7 @@ use egui_charts::data::{
 };
 use egui_charts::model::{
     Bar, BarClock, DataStatus, ExtendedHoursQuote, ExtendedSession, FeedService, Instrument,
-    Level1Quote, OrderSide, Quote, Tick, Timeframe,
+    Level1Quote, OrderSide, Quote, SymbolType, Tick, Timeframe,
 };
 use egui_charts::model::{Direction, Signal, SignalId, SignalShape};
 use egui_charts::services::{Events, SignalEvent, Signals};
@@ -23,8 +23,8 @@ use super::market::Market;
 use super::orders::Orders;
 use super::replay::book_snapshot;
 use crate::sampledata::{
-    DemoSymbol, SAMPLE_LOGO, dividend_date, dividend_factor, latest_open_end, session_bars,
-    us_equity_hours, us_equity_session, us_equity_zone,
+    DemoSymbol, SAMPLE_LOGO, dividend_date, dividend_factor, futures_session, latest_open_end,
+    session_bars, us_equity_hours, us_equity_session, us_equity_zone,
 };
 use egui_charts::ui::timeframe_toolbar::SessionType;
 
@@ -553,6 +553,12 @@ impl LiveFeed {
             instrument = instrument
                 .with_time_zone(us_equity_zone())
                 .with_session(us_equity_session());
+        }
+        if spec.exchange == "Futures" {
+            instrument = instrument
+                .with_symbol_type(SymbolType::Futures)
+                .with_time_zone(us_equity_zone())
+                .with_session(futures_session());
         }
         if sim.symbol == "SAMPLE" {
             instrument = instrument.with_logo(SAMPLE_LOGO);
@@ -1668,9 +1674,14 @@ impl Simulation {
 
         if self.initializing.is_none()
             && let Some(sub) = &self.subscription
-            && let Some(shown) = self.shown_trade(&trade, sub.extended_hours)
+            && let Some(mut shown) = self.shown_trade(&trade, sub.extended_hours)
         {
             let price = (shown.price / self.tick_size).round() as i64;
+            // The book before this trade holds the quote it printed against.
+            if let Some(market) = &self.market {
+                let quote = market.quote(trade.ts);
+                shown = shown.with_bid_ask(quote.bid, quote.ask);
+            }
             if self.capture.needs_checkpoint(trade.ts)
                 && let Some(market) = &self.market
             {
@@ -2634,6 +2645,17 @@ mod tests {
                     | egui_charts::data::MarketEvent::OrderSnapshot { .. }
             ));
             assert!(events[0].time > now, "expired chunks must be removed");
+            let trades: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.event {
+                    egui_charts::data::MarketEvent::Trade(trade) => Some(trade),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !trades.is_empty() && trades.iter().all(|t| t.bid.is_some() && t.ask.is_some()),
+                "{symbol} records the quote each trade printed against"
+            );
             assert!(events.last().unwrap().time - events[0].time <= TimeDelta::minutes(5));
             let mut encoded = egui_charts::data::RecordingWriter::new(Vec::new()).unwrap();
             for event in &events {
@@ -3766,5 +3788,101 @@ mod tests {
             }
             assert_eq!(positions, expected, "{name}");
         }
+    }
+
+    /// The demo's futures contracts open with one Electronic trading hours row, paint the
+    /// electronic band on intraday charts and drop it when unchecked, while stocks keep their
+    /// phase rows.
+    #[test]
+    fn futures_contracts_offer_one_electronic_background() {
+        use super::super::DemoApp;
+        use super::super::tests::{settle, ui_click, ui_frame};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let size = egui::vec2(1440.0, 900.0);
+        let scroll_to = |app: &mut DemoApp, label: &str| -> Option<egui::Pos2> {
+            let wheel = |dy: f32| {
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: Default::default(),
+                }]
+            };
+            let show = |app: &mut DemoApp, events| {
+                ui_frame(&ctx, size, events, |ui| app.show_dialogs(ui.ctx()))
+            };
+            show(
+                app,
+                vec![egui::Event::PointerMoved(egui::pos2(900.0, 450.0))],
+            );
+            show(app, wheel(5000.0));
+            for _ in 0..20 {
+                for _ in 0..10 {
+                    show(app, vec![]);
+                }
+                if let Some((_, rect)) = show(app, vec![])
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                {
+                    return Some(rect.center());
+                }
+                show(app, wheel(-150.0));
+            }
+            None
+        };
+        let electronic_rects = |app: &mut DemoApp| -> usize {
+            settle(app, &ctx);
+            let fill = app.chart.config().electronic_hours_color;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let plot = app.chart.get_rendered_price_rect();
+            let count = output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect)
+                            if rect.fill == fill && plot.intersects(rect.rect)
+                    )
+                })
+                .count();
+            output.drop_without_applying_deltas();
+            count
+        };
+
+        app.switch_symbol(ORDER_LEVEL_SYMBOL);
+        app.switch_timeframe(Timeframe::Min5);
+        assert!(
+            electronic_rects(&mut app) > 0,
+            "futures intraday chart must shade its electronic trading hours by default"
+        );
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Electronic trading hours").is_some());
+        assert!(scroll_to(&mut app, "Pre-market").is_none());
+        let toggle = scroll_to(&mut app, "Electronic trading hours").expect("futures row");
+        ui_click(&ctx, size, toggle, |ui| app.show_dialogs(ui.ctx()));
+        let ok = scroll_to(&mut app, "Ok").expect("Ok");
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        assert!(!app.settings_dialog.is_open);
+        assert!(!app.chart.config().shade_electronic_hours);
+        assert_eq!(electronic_rects(&mut app), 0);
+
+        app.switch_symbol("STOCKA");
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Pre-market").is_some());
+        assert!(scroll_to(&mut app, "Electronic trading hours").is_none());
+        app.settings_dialog.close();
     }
 }

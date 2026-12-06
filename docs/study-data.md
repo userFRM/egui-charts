@@ -64,16 +64,20 @@ Up/Down Volume, Volume Delta and Cumulative Volume Delta need actual intrabars f
 Their [`data_requests`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/trait.Indicator.html#method.data_requests) declaration uses one second on second charts, one minute on minute and
 hour charts, five minutes on charts of whole days such as 1D and 2D, and one hour on weekly,
 monthly and other longer intervals. A custom interval that cannot contain whole candles of that
-size uses one-second intrabars. The Lower interval input, shown as Auto with the interval it
+size uses one-second intrabars. The Timeframe input, shown as Auto with the interval it
 picks while unset, chooses another interval: one no longer than the chart's is read as chosen,
 also when it does not divide the chart interval, and a longer or trade-based one is not read and
 the study shows a table saying so. The Use custom timeframe switch reads the chosen interval only
-while it is on; off, the study reads the automatic one and keeps the choice. A new Up/Down Volume
-keeps one minute as its chosen interval, so turning the switch on reads one-minute candles.
+while it is on; off, the study reads the automatic one and keeps the choice. A new Up/Down Volume, Volume
+Delta or Cumulative Volume Delta keeps one minute as its chosen interval, so turning the switch on reads one-minute candles.
+While no loaded bar has volume, the three studies say that the symbol's data has no volume.
 Volume Delta and Cumulative Volume Delta can instead add up the chart's executions (Data aggregation Ticks), sided by the feed or
 by the tick rule, and needs no intrabars then. The host supplies historical and live executions
 through its feed or the study's order-flow input. A missing side follows the last price change;
-executions before any price change count for neither side. Subsecond and tick-count charts have no request. 24-hour
+executions before any price change count for neither side. With Trade side Quote rule, an execution
+without a side counts by the bid and ask it printed against ([`Tick::bid`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/quote/struct.Tick.html#structfield.bid), [`Tick::ask`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/quote/struct.Tick.html#structfield.ask)), buying
+above their midpoint and selling below it; at the midpoint, or with a missing, non-finite or
+crossed quote, the last price change decides, and executions before any price change buy. Subsecond and tick-count charts have no request. 24-hour
 Volume uses the same length-based rule, keeping one hour on whole-day custom charts, only
 where chart bars cannot hold exactly 24 hours: on intervals longer than a day or that do not
 divide one. It sums chart bars until those candles are supplied. Its Units input sums the supplied volume (default) or, for
@@ -108,6 +112,14 @@ fn supply_snapshots(
     }
 }
 ```
+
+On a chart, a study calculated on a longer Interval repeats the latest closed value on every
+chart bar, and with Wait for interval close off its newest bar reads the forming one. With
+waiting on, Choppiness Index, KAMA, BBTrend, Bollinger BandWidth, Bollinger Bands %b, Chaikin
+Money Flow, EMA, LSMA, DEMA, Elder's Force Index, Ease of Movement, Directional Movement,
+Klinger Oscillator, Mass Index, MACD, MA Cross and MA with EMA Cross instead show each value
+only on the chart bar where its interval bar closes, so the legend, data window, export and
+alerts read no value between closes. Studies saved before this behaviour keep repeating.
 
 A response replaces the prior snapshot. The chart sorts, deduplicates and validates it through
 its shared study-data path; a connected [`Datafeed`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/data/trait.Datafeed.html) loads and subscribes automatically.

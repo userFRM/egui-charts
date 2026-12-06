@@ -118,8 +118,8 @@ pub struct ChartImage {
 }
 
 /// What [`Chart::data_table_with`] and `Chart::export_csv_with` (with `csv`) list. The default
-/// lists what [`Chart::data_table`] and `Chart::export_csv` do: every loaded bar with its time and
-/// main series values, the visible added series and every visible plot of the visible studies, as
+/// lists what [`Chart::data_table`] and `Chart::export_csv` do: every loaded bar with its source
+/// time and main series values, the visible added series and every visible plot of the visible studies, as
 /// plain numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -130,10 +130,26 @@ pub struct DataExportOptions {
     /// The latest row time listed, inclusive. `None`, the default, ends at the last row. A `to`
     /// before `from` lists no rows.
     pub to: Option<DateTime<Utc>>,
-    /// List the time column first. Defaults to `true`.
+    /// List the source time column first: the time each row's bar carries, in RFC 3339 in UTC
+    /// (`+00:00`), with the subseconds it holds, in every display zone and value mode. On a
+    /// [horizontal scale](Chart::set_horizontal_scale) other than time, the key as the crosshair
+    /// label reads it. Defaults to `true`. Written in the [`time_format`](Self::time_format)
+    /// chosen.
     pub include_time: bool,
+    /// List the display time column after the source time: the time of each row as the chart
+    /// dates it, in RFC 3339 with the UTC offset of that zone at that instant, so rows on either
+    /// side of a DST change carry their own offsets. Bars of a day or longer that
+    /// [`Chart::format_time`] reads in UTC keep their trading date there. On a horizontal scale
+    /// other than time, the key as the crosshair label reads it. Defaults to `false`.
+    pub include_display_time: bool,
+    /// How the source time column writes times. Defaults to [`DataTimeFormat::Rfc3339`].
+    pub time_format: DataTimeFormat,
     /// List the main series' open, high, low, close and volume. Defaults to `true`.
     pub include_main_series: bool,
+    /// List the open, high, low and close of every visible added series, also of one drawn
+    /// from a single value, such as a line, an area or columns, which otherwise lists its close
+    /// alone. How the series is drawn does not change. Defaults to `false`.
+    pub include_added_series_ohlc: bool,
     /// Also list studies and study plots hidden on the chart, including studies hidden with
     /// [`Chart::set_indicators_hidden`]. Defaults to `false`.
     pub include_hidden_studies: bool,
@@ -156,7 +172,10 @@ impl Default for DataExportOptions {
             from: None,
             to: None,
             include_time: true,
+            include_display_time: false,
+            time_format: DataTimeFormat::Rfc3339,
             include_main_series: true,
+            include_added_series_ohlc: false,
             include_hidden_studies: false,
             include_values_past_last_bar: false,
             studies: None,
@@ -165,7 +184,8 @@ impl Default for DataExportOptions {
     }
 }
 
-/// How [`DataExportOptions`] writes values. Times are written the same way in every mode.
+/// How [`DataExportOptions`] writes values. Times are written the same way in every mode; see
+/// [`DataTimeFormat`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataValues {
@@ -179,16 +199,38 @@ pub enum DataValues {
     Raw,
 }
 
+/// How [`DataExportOptions`] writes the source time column, [`DataColumn::Time`]. The display
+/// time column and the keys of a [horizontal scale](Chart::set_horizontal_scale) other than time
+/// are written the same way in both formats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DataTimeFormat {
+    /// RFC 3339 in UTC, such as `2024-01-02T14:30:00+00:00`, with the fraction of a second the
+    /// time holds in 3, 6 or 9 digits.
+    #[default]
+    Rfc3339,
+    /// UNIX time: seconds since 1970-01-01T00:00:00Z, negative before it, such as `1704205800`
+    /// for 2024-01-02T14:30:00Z and `-0.500` for 1969-12-31T23:59:59.5Z, with the fraction of a
+    /// second the time holds in 3, 6 or 9 digits, as [`Rfc3339`](Self::Rfc3339) writes it, so
+    /// the cell reads back as the same instant.
+    UnixSeconds,
+}
+
 /// What a column of a [`DataTable`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataColumn {
-    /// The time of each row, or the key of a horizontal scale other than time.
+    /// The source time of each row, in UTC as [`DataTimeFormat`] writes it, or the key of a
+    /// horizontal scale other than time.
     Time,
+    /// The time of each row as the chart dates it, with the offset of that zone, or the key of
+    /// a horizontal scale other than time.
+    DisplayTime,
     /// A value of a series. `plot` 0 to 3 is the open, high, low and close, and of the main
     /// series ([`SeriesId::MAIN`](super::SeriesId::MAIN)) `plot` 4 is its volume. An added series
     /// drawn from its open, high, low and close, such as candles or bars, lists plots 0 to 3; one
-    /// drawn from a single value, such as a line or an area, lists only its close, `plot` 3.
+    /// drawn from a single value, such as a line or an area, lists only its close, `plot` 3,
+    /// unless [`DataExportOptions::include_added_series_ohlc`] asks for all four.
     Series {
         /// The series.
         id: super::SeriesId,
@@ -211,7 +253,11 @@ pub enum DataColumn {
 /// keeps, and the plot of the value, numbered as [`DataColumn::Series`] numbers it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ColumnId {
+    /// A main column: `Main(0)` is the source time, `Main(1)` to `Main(5)` the main series'
+    /// open, high, low, close and volume.
     Main(usize),
+    /// The display time column.
+    DisplayTime,
     Series(String, usize, usize),
     Study(usize, String, usize),
 }
@@ -221,10 +267,11 @@ pub(crate) enum ColumnId {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DataTable {
-    /// Column titles: time, open, high, low, close and volume, then, for each visible added
-    /// series, its open, high, low and close titled with its legend title and the value, such as
-    /// `B: open`, or its close titled as its legend shows it for a series drawn from a single
-    /// value, and one per visible study plot, of those the [`DataExportOptions`] list.
+    /// Column titles: time and display time as asked, open, high, low, close and volume, then,
+    /// for each visible added series, its open, high, low and close titled with its legend title
+    /// and the value, such as `B: open`, or its close titled as its legend shows it for a series
+    /// drawn from a single value unless [`DataExportOptions::include_added_series_ohlc`] asks for
+    /// all four, and one per visible study plot, of those the [`DataExportOptions`] list.
     pub headers: Vec<String>,
     /// What each column holds, one per header.
     pub columns: Vec<DataColumn>,
@@ -377,13 +424,32 @@ impl std::fmt::Display for ExportError {
 impl std::error::Error for ExportError {}
 
 impl Chart {
-    /// `time` with the UTC offset of `zone`, the zone [`Self::bar_date_timezone`] gives.
+    /// `time` with the UTC offset of `zone`, the zone [`Self::bar_date_timezone`] gives: the
+    /// display time column's cell.
     fn export_time(time: DateTime<Utc>, zone: &crate::scales::TimezoneMode) -> String {
         match zone {
             crate::scales::TimezoneMode::Local => time.with_timezone(&chrono::Local).to_rfc3339(),
             zone => time
                 .with_timezone(&zone.to_tz().unwrap_or(crate::model::TimezoneId::utc()))
                 .to_rfc3339(),
+        }
+    }
+
+    /// `time` as UNIX seconds, as [`DataTimeFormat::UnixSeconds`] describes.
+    fn unix_seconds(time: DateTime<Utc>) -> String {
+        // Nanoseconds in i128 hold chrono's whole range; a leap second carries into the next.
+        let nanos = i128::from(time.timestamp()) * 1_000_000_000
+            + i128::from(time.timestamp_subsec_nanos());
+        let sign = if nanos < 0 { "-" } else { "" };
+        let (whole, fraction) = (
+            nanos.unsigned_abs() / 1_000_000_000,
+            nanos.unsigned_abs() % 1_000_000_000,
+        );
+        match fraction {
+            0 => format!("{sign}{whole}"),
+            f if f % 1_000_000 == 0 => format!("{sign}{whole}.{:03}", f / 1_000_000),
+            f if f % 1_000 == 0 => format!("{sign}{whole}.{:06}", f / 1_000),
+            f => format!("{sign}{whole}.{f:09}"),
         }
     }
 
@@ -406,17 +472,19 @@ impl Chart {
     }
 
     /// Exports all loaded source bars, the open, high, low and close of each visible added series
-    /// drawn from them, and the close of one drawn from a single value, and visible study plots
+    /// drawn from them, and the close of one drawn from a single value unless
+    /// [`DataExportOptions::include_added_series_ohlc`] asks for all four, and visible study plots
     /// as UTF-8 CSV. An added series fills the rows whose time matches one of its bars and
     /// leaves the others empty.
     /// Recalculates copies of the studies so streaming updates and pending refreshes are included
     /// without altering the live chart. Price-based charts export source-bar calculations, aligned
     /// by source index and plot displacement, rather than mixing element values with source bars.
-    /// Times include the UTC offset of the zone that dates the bars, including DST changes and
-    /// subsecond timestamps: the display zone, or UTC for bars of a day or longer that
-    /// [`format_time`](Self::format_time) reads in UTC, so each row keeps the date the chart gives
-    /// its bar. On a [horizontal scale](Self::set_horizontal_scale) other than time, keys read as
-    /// the crosshair label does.
+    /// The time column writes each bar's own time in UTC with the subseconds it holds, and
+    /// [`DataExportOptions::time_format`] writes it as UNIX seconds instead;
+    /// [`DataExportOptions::include_display_time`] adds the time as the chart dates it, with the
+    /// offset of that zone, including DST changes, so a bar of a day or longer keeps the date the
+    /// chart gives it. On a [horizontal scale](Self::set_horizontal_scale) other than time, keys
+    /// read as the crosshair label does.
     /// Prices use the instrument's decimals, and the main series the precision chosen for the
     /// price scale in their place. Without `price_decimals` or a valid `tick_size`, price studies
     /// take the main series' precision, and without a chosen one the main series and price
@@ -457,7 +525,8 @@ impl Chart {
     }
 
     /// [`Self::data_table`] of the rows, columns and values `options` chooses: the rows whose
-    /// time is in `from..=to`, the time and main series columns only when asked, the studies
+    /// time is in `from..=to`, the source and display time and main series columns only when
+    /// asked, the source time as RFC 3339 or UNIX seconds, the studies
     /// listed by id, hidden studies and plots when asked, the rows past the last bar on which a
     /// displaced plot draws a value when asked, and values plain, as displayed or raw. Each
     /// value keeps the decimals it takes in the full table, and [`DataTable::columns`] names
@@ -554,11 +623,12 @@ impl Chart {
                 name => name.to_owned(),
             };
             let place = series.iter().filter(|other| other.1 == title).count();
-            let plots: &'static [usize] = if item.options.chart_type.uses_ohlc() {
-                &[0, 1, 2, 3]
-            } else {
-                &[3]
-            };
+            let plots: &'static [usize] =
+                if options.include_added_series_ohlc || item.options.chart_type.uses_ohlc() {
+                    &[0, 1, 2, 3]
+                } else {
+                    &[3]
+                };
             let values = |bar: &crate::model::Bar| {
                 let prices = prices(bar);
                 plots.iter().map(move |&plot| prices[plot])
@@ -586,19 +656,34 @@ impl Chart {
                 plots,
             ));
         }
-        let main_columns = [
-            (options.include_time, ["time"].as_slice(), 0),
-            (
-                options.include_main_series,
-                ["open", "high", "low", "close", "volume"].as_slice(),
-                1,
-            ),
-        ];
-        let mut header: Vec<String> = main_columns
-            .iter()
-            .filter(|(included, ..)| *included)
-            .flat_map(|(_, names, _)| names.iter().map(|name| (*name).to_owned()))
-            .collect();
+        // The time and main series columns asked for, in order.
+        let mut main: Vec<(&str, DataColumn, ColumnId)> = Vec::new();
+        if options.include_time {
+            main.push(("time", DataColumn::Time, ColumnId::Main(0)));
+        }
+        if options.include_display_time {
+            main.push((
+                "display time",
+                DataColumn::DisplayTime,
+                ColumnId::DisplayTime,
+            ));
+        }
+        if options.include_main_series {
+            main.extend(
+                ["open", "high", "low", "close", "volume"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(plot, name)| {
+                        let id = super::SeriesId::MAIN;
+                        (
+                            name,
+                            DataColumn::Series { id, plot },
+                            ColumnId::Main(plot + 1),
+                        )
+                    }),
+            );
+        }
+        let mut header: Vec<String> = main.iter().map(|(name, ..)| (*name).to_owned()).collect();
         header.extend(series.iter().flat_map(|item| {
             item.5.iter().map(|&plot| match item.5 {
                 [_] => item.1.clone(),
@@ -725,6 +810,13 @@ impl Chart {
         for (index, time, bar) in listed {
             let mut row = Vec::with_capacity(header.len());
             if options.include_time {
+                row.push(match (&self.horizontal_scale, options.time_format) {
+                    (Some(_), _) => self.format_time(time),
+                    (None, DataTimeFormat::UnixSeconds) => Self::unix_seconds(time),
+                    (None, DataTimeFormat::Rfc3339) => time.to_rfc3339(),
+                });
+            }
+            if options.include_display_time {
                 row.push(if self.horizontal_scale.is_some() {
                     self.format_time(time)
                 } else {
@@ -778,19 +870,9 @@ impl Chart {
             );
             rows.push(row);
         }
-        let main = main_columns
-            .iter()
-            .filter(|(included, ..)| *included)
-            .flat_map(|&(_, names, first)| first..first + names.len());
         let data_columns = main
-            .clone()
-            .map(|column| match column {
-                0 => DataColumn::Time,
-                column => DataColumn::Series {
-                    id: super::SeriesId::MAIN,
-                    plot: column - 1,
-                },
-            })
+            .iter()
+            .map(|(_, column, _)| *column)
             .chain(series.iter().flat_map(|item| {
                 item.5
                     .iter()
@@ -802,7 +884,8 @@ impl Chart {
             }))
             .collect();
         let column_ids = main
-            .map(ColumnId::Main)
+            .into_iter()
+            .map(|(.., id)| id)
             .chain(series.iter().flat_map(|item| {
                 item.5
                     .iter()
@@ -1159,6 +1242,7 @@ impl Chart {
         chart.pending_box_sizes = self.pending_box_sizes;
         chart.main_series_visible = self.main_series_visible;
         chart.indicators_hidden = self.indicators_hidden;
+        chart.editable_indicators_hidden = self.editable_indicators_hidden;
         chart.main_series_present = self.main_series_present;
         chart.main_series_scale = self.main_series_scale;
         chart.main_series_style = self.main_series_style.clone();
@@ -1297,32 +1381,19 @@ mod tests {
         ]
         .map(|time| DateTime::parse_from_rfc3339(time).unwrap().to_utc())
         .into();
-        let zones = [
-            (
-                crate::scales::TimezoneMode::Utc,
-                [
-                    "2024-11-03T05:30:00.125+00:00",
-                    "2024-11-03T06:30:00.125+00:00",
-                ],
-            ),
-            #[cfg(feature = "timezones")]
-            (
-                crate::scales::TimezoneMode::Timezone("America/New_York".parse().unwrap()),
-                [
-                    "2024-11-03T01:30:00.125-04:00",
-                    "2024-11-03T01:30:00.125-05:00",
-                ],
-            ),
-            #[cfg(feature = "timezones")]
-            (
-                crate::scales::TimezoneMode::Exchange(crate::model::TimezoneId::utc()),
-                [
-                    "2024-11-03T01:30:00.125-04:00",
-                    "2024-11-03T01:30:00.125-05:00",
-                ],
-            ),
+        // The time column writes each bar's own time in UTC whatever zone displays it.
+        let expected_times = [
+            "2024-11-03T05:30:00.125+00:00",
+            "2024-11-03T06:30:00.125+00:00",
         ];
-        for (zone, expected_times) in zones {
+        let zones = [
+            crate::scales::TimezoneMode::Utc,
+            #[cfg(feature = "timezones")]
+            crate::scales::TimezoneMode::Timezone("America/New_York".parse().unwrap()),
+            #[cfg(feature = "timezones")]
+            crate::scales::TimezoneMode::Exchange(crate::model::TimezoneId::utc()),
+        ];
+        for zone in zones {
             let bars: Vec<_> = times
                 .iter()
                 .zip([10.0, 14.0, 18.0])
@@ -1585,7 +1656,8 @@ mod tests {
 
     /// An added series drawn from its open, high, low and close lists all four, titled with its
     /// legend title and the value and numbered as the main series' prices, with the decimals of
-    /// all four; one drawn from a single value keeps its close alone, still numbered as a close.
+    /// all four; one drawn from a single value keeps its close alone, still numbered as a close,
+    /// unless the options ask for all four.
     #[test]
     #[cfg(feature = "csv")]
     fn added_series_list_the_prices_their_chart_type_draws() {
@@ -1594,16 +1666,18 @@ mod tests {
             &'static str,
             ChartType,
             DataValues,
+            bool,
             &'static [&'static str],
             &'static [usize],
             [&'static [&'static str]; 2],
         );
         let ohlc: &[&str] = &["B: open", "B: high", "B: low", "B: close"];
-        let cases: [Row; 3] = [
+        let cases: [Row; 5] = [
             (
                 "candles plain",
                 ChartType::Candles,
                 DataValues::Plain,
+                false,
                 ohlc,
                 &[0, 1, 2, 3],
                 [
@@ -1615,6 +1689,7 @@ mod tests {
                 "candles raw",
                 ChartType::Candles,
                 DataValues::Raw,
+                false,
                 ohlc,
                 &[0, 1, 2, 3],
                 [&["9", "12", "8", "10"], &["109.5", "111.125", "109", "110"]],
@@ -1623,16 +1698,38 @@ mod tests {
                 "line",
                 ChartType::Line,
                 DataValues::Plain,
+                false,
                 &["B"],
                 &[3],
                 [&["10.00"], &["110.00"]],
+            ),
+            (
+                "line with OHLC",
+                ChartType::Line,
+                DataValues::Plain,
+                true,
+                ohlc,
+                &[0, 1, 2, 3],
+                [
+                    &["9.000", "12.000", "8.000", "10.000"],
+                    &["109.500", "111.125", "109.000", "110.000"],
+                ],
+            ),
+            (
+                "area raw with OHLC",
+                ChartType::Area,
+                DataValues::Raw,
+                true,
+                ohlc,
+                &[0, 1, 2, 3],
+                [&["9", "12", "8", "10"], &["109.5", "111.125", "109", "110"]],
             ),
         ];
         let t0 = DateTime::parse_from_rfc3339("2024-01-02T00:00:00Z")
             .unwrap()
             .to_utc();
         let t1 = t0 + chrono::Duration::hours(1);
-        for (case, chart_type, values, headers, plots, cells) in cases {
+        for (case, chart_type, values, include_added_series_ohlc, headers, plots, cells) in cases {
             let mut chart = Chart::new(BarData::from_bars(
                 [t0, t1]
                     .map(|time| Bar::new(time, 10.0, 10.0, 10.0, 10.0, 1.0))
@@ -1652,6 +1749,7 @@ mod tests {
             );
             let options = DataExportOptions {
                 include_main_series: false,
+                include_added_series_ohlc,
                 values,
                 ..Default::default()
             };
@@ -1668,6 +1766,195 @@ mod tests {
                 .chain(plots.iter().map(|&plot| DataColumn::Series { id: b, plot }))
                 .collect();
             assert_eq!(chart.data_table_with(&options).columns, expected, "{case}");
+        }
+    }
+
+    /// The source time column writes each bar's own time in UTC in every zone; the display time
+    /// column writes it as the chart dates it, with the offset of that zone on each side of a DST
+    /// change and the trading date of daily bars. Either, both or neither can be listed.
+    #[test]
+    #[cfg(feature = "timezones")]
+    fn time_columns_write_the_source_instant_and_the_displayed_time() {
+        use crate::model::{Bar, BarData, Timeframe};
+        type Row = (
+            &'static str,
+            &'static str,
+            Timeframe,
+            &'static [&'static str],
+            [bool; 2],
+            &'static [DataColumn],
+            &'static [&'static [&'static str]],
+        );
+        let both: &[DataColumn] = &[DataColumn::Time, DataColumn::DisplayTime];
+        let cases: [Row; 7] = [
+            (
+                "Zurich hourly default",
+                "Europe/Zurich",
+                Timeframe::Hour1,
+                &["2024-01-02T00:00:00Z"],
+                [true, false],
+                &[DataColumn::Time],
+                &[&["2024-01-02T00:00:00+00:00"]],
+            ),
+            (
+                "Zurich hourly display only",
+                "Europe/Zurich",
+                Timeframe::Hour1,
+                &["2024-01-02T00:00:00Z"],
+                [false, true],
+                &[DataColumn::DisplayTime],
+                &[&["2024-01-02T01:00:00+01:00"]],
+            ),
+            (
+                "Zurich hourly neither",
+                "Europe/Zurich",
+                Timeframe::Hour1,
+                &["2024-01-02T00:00:00Z"],
+                [false, false],
+                &[],
+                &[&[]],
+            ),
+            (
+                "Zurich DST start",
+                "Europe/Zurich",
+                Timeframe::Hour1,
+                &["2024-03-31T00:30:00Z", "2024-03-31T01:30:00Z"],
+                [true, true],
+                both,
+                &[
+                    &["2024-03-31T00:30:00+00:00", "2024-03-31T01:30:00+01:00"],
+                    &["2024-03-31T01:30:00+00:00", "2024-03-31T03:30:00+02:00"],
+                ],
+            ),
+            (
+                "New York DST end",
+                "America/New_York",
+                Timeframe::Hour1,
+                &["2024-11-03T05:30:00.125Z", "2024-11-03T06:30:00.125Z"],
+                [true, true],
+                both,
+                &[
+                    &[
+                        "2024-11-03T05:30:00.125+00:00",
+                        "2024-11-03T01:30:00.125-04:00",
+                    ],
+                    &[
+                        "2024-11-03T06:30:00.125+00:00",
+                        "2024-11-03T01:30:00.125-05:00",
+                    ],
+                ],
+            ),
+            // Behind UTC, a supplied daily bar keeps its trading date in UTC.
+            (
+                "New York daily",
+                "America/New_York",
+                Timeframe::Day1,
+                &["2024-01-02T00:00:00Z"],
+                [true, true],
+                both,
+                &[&["2024-01-02T00:00:00+00:00", "2024-01-02T00:00:00+00:00"]],
+            ),
+            (
+                "Zurich daily",
+                "Europe/Zurich",
+                Timeframe::Day1,
+                &["2024-01-02T00:00:00Z"],
+                [true, true],
+                both,
+                &[&["2024-01-02T00:00:00+00:00", "2024-01-02T01:00:00+01:00"]],
+            ),
+        ];
+        for (case, zone, timeframe, times, [include_time, include_display_time], columns, rows) in
+            cases
+        {
+            let bars = times
+                .iter()
+                .map(|time| {
+                    let time = DateTime::parse_from_rfc3339(time).unwrap().to_utc();
+                    Bar::new(time, 10.0, 10.0, 10.0, 10.0, 1.0)
+                })
+                .collect();
+            let mut chart = Chart::new(BarData::from_bars(bars));
+            chart.set_timeframe(timeframe);
+            chart.chart_options.time_scale.timezone =
+                crate::scales::TimezoneMode::Timezone(zone.parse().unwrap());
+            let table = chart.data_table_with(&DataExportOptions {
+                include_time,
+                include_display_time,
+                include_main_series: false,
+                ..Default::default()
+            });
+            assert_eq!(table.columns, columns, "{case}");
+            assert_eq!(table.rows, rows, "{case}");
+            if columns == both {
+                assert_eq!(table.headers, ["time", "display time"], "{case}");
+            }
+        }
+    }
+
+    /// UNIX seconds write each source instant exactly: whole seconds as an integer, a fraction
+    /// in 3, 6 or 9 digits, and before 1970 the signed instant, not the floored second plus its
+    /// fraction. The display zone does not reach the cell, and the display column keeps RFC 3339.
+    #[test]
+    fn unix_seconds_write_each_source_instant_with_its_fraction() {
+        use crate::model::{Bar, BarData};
+        for (time, unix, display) in [
+            (
+                "2024-01-02T14:30:00Z",
+                "1704205800",
+                "2024-01-02T15:30:00+01:00",
+            ),
+            (
+                "2024-11-03T05:30:00.125Z",
+                "1730611800.125",
+                "2024-11-03T06:30:00.125+01:00",
+            ),
+            (
+                "2024-01-02T14:30:00.000123Z",
+                "1704205800.000123",
+                "2024-01-02T15:30:00.000123+01:00",
+            ),
+            (
+                "2024-01-02T14:30:00.000000001Z",
+                "1704205800.000000001",
+                "2024-01-02T15:30:00.000000001+01:00",
+            ),
+            ("1970-01-01T00:00:00Z", "0", "1970-01-01T01:00:00+01:00"),
+            (
+                "1969-12-31T23:59:59.5Z",
+                "-0.500",
+                "1970-01-01T00:59:59.500+01:00",
+            ),
+            (
+                "1969-12-31T23:59:58.999999Z",
+                "-1.000001",
+                "1970-01-01T00:59:58.999999+01:00",
+            ),
+            (
+                "1969-12-31T00:00:00Z",
+                "-86400",
+                "1969-12-31T01:00:00+01:00",
+            ),
+        ] {
+            let bar_time = DateTime::parse_from_rfc3339(time).unwrap().to_utc();
+            let mut chart = Chart::new(BarData::from_bars(vec![Bar::new(
+                bar_time, 10.0, 10.0, 10.0, 10.0, 1.0,
+            )]));
+            chart.chart_options.time_scale.timezone =
+                crate::scales::TimezoneMode::Timezone("+01:00".parse().unwrap());
+            let table = chart.data_table_with(&DataExportOptions {
+                include_main_series: false,
+                include_display_time: true,
+                time_format: DataTimeFormat::UnixSeconds,
+                ..Default::default()
+            });
+            assert_eq!(
+                table.columns,
+                [DataColumn::Time, DataColumn::DisplayTime],
+                "{time}"
+            );
+            assert_eq!(table.headers, ["time", "display time"], "{time}");
+            assert_eq!(table.rows, [[unix, display]], "{time}");
         }
     }
 

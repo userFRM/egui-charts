@@ -1666,6 +1666,7 @@ mod tests {
             drawing.channel_midline = true;
             drawing.closed = true;
             drawing.smoothing = 9;
+            drawing.brush_smooth = false;
             drawing.elliott_degree = ElliottDegree::Submicro;
             drawing.elliott_show_wave = false;
             drawing.selectable = false;
@@ -1932,6 +1933,10 @@ mod tests {
                         (None, None, None, None)
                     );
                     assert!(config.show_box && config.show_poc && !config.show_values);
+                    assert!(
+                        !config.candle_sides,
+                        "older profile drawings keep aggressor sides"
+                    );
                 }
                 assert!(
                     !serde_json::to_string(&stored.drawing)
@@ -2050,9 +2055,10 @@ mod tests {
             ElliottDegree::Minor
         );
 
-        // A version 10 sticker saved before glyph angles still loads upright, and a highlighter
-        // saved before smoothing still draws through every sample.
-        for tool in ["Sticker", "Highlighter"] {
+        // A version 10 sticker saved before glyph angles still loads upright, a highlighter saved
+        // before smoothing still draws through every sample, and a brush saved before its Smooth
+        // setting still draws smooth.
+        for tool in ["Sticker", "Highlighter", "Brush"] {
             let mut value: serde_json::Value =
                 serde_json::from_str(include_str!("fixtures/storage_v10_channels.json")).unwrap();
             let records = value["drawings"].as_array_mut().unwrap();
@@ -2061,7 +2067,11 @@ mod tests {
             let (loaded, skipped) = DrawingStorage::from_json(&value.to_string()).unwrap();
             assert!(skipped.is_empty(), "{tool}: {skipped:?}");
             let drawing = &loaded.drawings[0].drawing;
-            assert_eq!((drawing.glyph_angle, drawing.smoothing), (0.0, 0), "{tool}");
+            assert_eq!(
+                (drawing.glyph_angle, drawing.smoothing, drawing.brush_smooth),
+                (0.0, 0, true),
+                "{tool}"
+            );
         }
 
         let (v2, skipped) =
