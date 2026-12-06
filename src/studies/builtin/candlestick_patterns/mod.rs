@@ -112,7 +112,8 @@
 //! such a bar is skipped as in every other study.
 //!
 //! Each single study declares "New pattern detected" as an alert condition. The combined study
-//! declares one per pattern in the toggle order; disabled patterns and excluded sides read false.
+//! declares one per pattern in the toggle order; each follows the pattern's formation and the
+//! trend rule, whatever its toggle and the pattern type.
 //!
 //! # Example
 //! ```
@@ -266,8 +267,9 @@ pub struct CandlestickPatterns {
     /// A single study's toggle index, or `None` for the combined study.
     only: Option<usize>,
     patterns: [bool; PATTERNS.len()],
-    /// One bit per pattern of [`PATTERNS`] found on each source bar.
-    found: Vec<u64>,
+    /// One bit per pattern of [`PATTERNS`] formed on each source bar under the trend rule,
+    /// whatever the toggles and pattern type; a single study sets only its own pattern's bit.
+    formed: Vec<u64>,
     /// For a single study, the first source bar of the pattern found on each source bar.
     spans: Vec<Option<usize>>,
     /// A single study's Background colour.
@@ -323,7 +325,7 @@ impl CandlestickPatterns {
             pattern_type: PatternType::Both,
             only: None,
             patterns: [true; PATTERNS.len()],
-            found: Vec::new(),
+            formed: Vec::new(),
             spans: Vec::new(),
             background: Color32::TRANSPARENT,
             first_body: false,
@@ -376,9 +378,19 @@ impl CandlestickPatterns {
         self
     }
 
-    /// The patterns found on a source bar, from the last calculation.
+    /// The patterns marks and labels show: enabled toggles of the sides the pattern type marks.
+    fn shown(&self) -> u64 {
+        PATTERNS
+            .iter()
+            .zip(self.patterns)
+            .enumerate()
+            .filter(|(_, (pattern, on))| *on && self.pattern_type.marks(pattern.side))
+            .fold(0, |bits, (k, _)| bits | 1 << k)
+    }
+
+    /// The shown patterns found on a source bar, from the last calculation.
     fn found(&self, bar: usize, side: Side) -> impl Iterator<Item = &'static Pattern> + '_ {
-        let bits = self.found.get(bar).copied().unwrap_or(0);
+        let bits = self.formed.get(bar).copied().unwrap_or(0) & self.shown();
         PATTERNS
             .iter()
             .enumerate()
@@ -685,7 +697,7 @@ impl Indicator for CandlestickPatterns {
         } else {
             0
         };
-        self.found.truncate(start);
+        self.formed.truncate(start);
         let dropped = self
             .spans
             .get(start..)
@@ -698,13 +710,14 @@ impl Indicator for CandlestickPatterns {
         let kept = self.labels.partition_point(|&(bar, _)| bar < start);
         self.labels.truncate(kept);
         let own = self.only.map(|k| PATTERNS[k].side.line());
+        let shown = self.shown();
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
                 let at = state.next;
                 state.next += 1;
                 if !usable(bar) {
                     self.spans.push(None);
-                    self.found.push(0);
+                    self.formed.push(0);
                     return IndicatorValue::None;
                 }
                 state.closes.push_back(bar.close);
@@ -806,10 +819,9 @@ impl Indicator for CandlestickPatterns {
                     state.sources.pop_front();
                 }
                 let candles = state.candles.make_contiguous();
-                let mut bits = 0;
+                let mut formed = 0;
                 for (bit, pattern) in PATTERNS.iter().enumerate() {
-                    if self.patterns[bit]
-                        && self.pattern_type.marks(pattern.side)
+                    if self.only.is_none_or(|k| k == bit)
                         && candles.len() >= pattern.bars
                         // A formation over a skipped source bar is not consecutive.
                         && (!self.consecutive
@@ -817,10 +829,11 @@ impl Indicator for CandlestickPatterns {
                                 == at)
                         && (pattern.found)(&candles[candles.len() - pattern.bars..])
                     {
-                        bits |= 1 << bit;
+                        formed |= 1 << bit;
                     }
                 }
-                self.found.push(bits);
+                self.formed.push(formed);
+                let bits = formed & shown;
                 self.spans.push(
                     self.only
                         .filter(|&k| bits >> k & 1 == 1)
@@ -942,7 +955,7 @@ impl Indicator for CandlestickPatterns {
             None => condition,
         };
         PATTERNS.get(pattern)?;
-        Some(self.found.get(bar)? >> pattern & 1 == 1)
+        Some(self.formed.get(bar)? >> pattern & 1 == 1)
     }
 
     // A mark's value only places its shape at the bar's high or low, so it is no reading.
@@ -2175,7 +2188,12 @@ mod tests {
         assert_eq!(study.plot_text(2, last).as_deref(), Some("D"));
         assert_eq!(study.values().value(2, last), Some(99.0));
         let doji = PATTERNS.iter().position(|p| p.label == "Doji").unwrap();
+        let tri = PATTERNS
+            .iter()
+            .position(|p| p.label == "Tri-Star - Bearish")
+            .unwrap();
         assert_eq!(study.alert_condition(doji, last), Some(true));
+        assert_eq!(study.alert_condition(tri, last), Some(true));
         assert_eq!(
             study.alert_outputs(),
             [(0, "Bullish".into()), (2, "Neutral".into())]
@@ -2184,6 +2202,24 @@ mod tests {
         study.calculate(&data);
         assert_eq!(study.plot_text(1, last).as_deref(), Some("3S\nD"));
         assert_eq!(study.plot_text(2, last), None);
+
+        // Alert conditions follow formations and the trend rule, whatever the toggles and type.
+        let mut hidden = CandlestickPatterns::new(none).with_patterns(|_| false);
+        hidden.calculate(&data);
+        assert_eq!(hidden.alert_condition(doji, last), Some(true));
+        assert_eq!(hidden.alert_condition(tri, last), Some(true));
+        assert_eq!(hidden.plot_text(1, last), None);
+        assert_eq!(hidden.plot_text(2, last), None);
+        let mut withdrawn = data.clone();
+        withdrawn[last] = separator();
+        hidden.update(&withdrawn, last);
+        assert_eq!(hidden.alert_condition(doji, last), Some(false));
+        assert_eq!(hidden.alert_condition(tri, last), Some(false));
+
+        let mut trended = CandlestickPatterns::new(PatternTrend::Sma50).with_patterns(|_| false);
+        trended.calculate(&data);
+        assert_eq!(trended.alert_condition(tri, last), Some(false));
+        assert_eq!(trended.alert_condition(doji, last), Some(true));
     }
 
     /// With Consecutive candles only on, a bar without finite prices inside a formation prevents
