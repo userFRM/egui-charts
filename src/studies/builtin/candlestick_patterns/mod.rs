@@ -7,14 +7,13 @@
 //!
 //! Each bar has a body from `min(open, close)` to `max(open, close)`, an upper shadow
 //! `high - max(open, close)`, a lower shadow `min(open, close) - low` and a range
-//! `high - low`. The body average is the EMA of the body over 14 bars. Single studies start it
-//! at the first candle's body; Body average can instead seed it with the first 14 bodies'
-//! mean, which All Candlestick Patterns uses. A body is long above the average and small
-//! below it. A bar is white when its close
-//! is above its open and black when below. A doji body is at most 5% of a nonzero range;
-//! a doji has a doji body and shadows within twice each other's length. A shadow is
-//! present when it exceeds 5% of the body. Prices are equal when they differ by at most
-//! 5% of the body average.
+//! `high - low`. The body average is the EMA of the body over 14 bars. Body average starts it
+//! at the first candle's body, as new single studies do, or seeds it with the mean of the
+//! first 14 bodies, as All Candlestick Patterns does unless chosen otherwise. A body is long
+//! above the average and small below it. A bar is white when its close is above its open and
+//! black when below. A doji body is at most 5% of a nonzero range; a doji has a doji body and
+//! shadows within twice each other's length. A shadow is present when it exceeds 5% of the
+//! body. Prices are equal when they differ by at most 5% of the body average.
 //!
 //! The trend rule decides whether a bar is in a downtrend or an uptrend: `Sma50` compares
 //! the close with SMA(close, 50) (below is down, above is up), `Sma50Sma200` also requires
@@ -250,7 +249,8 @@ fn usable(bar: &Bar) -> bool {
 }
 
 /// All Candlestick Patterns: the common candlestick patterns, each with a toggle, marked
-/// and labelled at the bar that completes them.
+/// and labelled at the bar that completes them. Body average chooses whether the body average
+/// starts at the first candle or after 14 candles.
 ///
 /// The factory also lists each pattern under its label, such as "Engulfing - Bearish". That
 /// study marks only its pattern, tints its candles, and offers the trend rule, SMA50 by
@@ -272,7 +272,7 @@ pub struct CandlestickPatterns {
     spans: Vec<Option<usize>>,
     /// A single study's Background colour.
     background: Color32,
-    /// Start the single study's body average at its first usable candle.
+    /// Start the body average at the first usable candle.
     first_body: bool,
     /// Place single-pattern marks beyond the completing candle using ATR(30).
     atr_marks: bool,
@@ -308,7 +308,7 @@ struct State {
 }
 
 impl CandlestickPatterns {
-    /// Saved input id of a single study's body-average seed.
+    /// Saved input id of the body-average seed.
     pub(crate) const BODY_AVERAGE_ID: &str = "body_average";
     /// Saved input id of the single study's volatility-based label position.
     pub(crate) const LABEL_OFFSET_ID: &str = "label_offset";
@@ -469,6 +469,19 @@ impl Indicator for CandlestickPatterns {
             .then(|| self.trend_input())
             .into_iter()
             .collect();
+        // Choice 0 starts the EMA at the first candle's body, choice 1 at the mean of the first 14.
+        let body_average = |default: usize| {
+            StudyInput::new(
+                Self::BODY_AVERAGE_ID,
+                "Body average",
+                InputValue::Choice(usize::from(!self.first_body)),
+                InputKind::Choice(vec![
+                    "From the first candle".into(),
+                    "From the first 14 candles".into(),
+                ]),
+            )
+            .with_default(InputValue::Choice(default))
+        };
         if let Some(k) = self.only {
             inputs.push(
                 StudyInput::new(
@@ -489,18 +502,7 @@ impl Indicator for CandlestickPatterns {
                 .with_default(InputValue::Toggle(true)),
             );
             if !AVERAGE_FREE.contains(&PATTERNS[k].label) {
-                inputs.push(
-                    StudyInput::new(
-                        Self::BODY_AVERAGE_ID,
-                        "Body average",
-                        InputValue::Choice(usize::from(!self.first_body)),
-                        InputKind::Choice(vec![
-                            "From the first candle".into(),
-                            "From the first 14 candles".into(),
-                        ]),
-                    )
-                    .with_default(InputValue::Choice(0)),
-                );
+                inputs.push(body_average(0));
             }
             inputs.push(
                 StudyInput::new(
@@ -543,6 +545,8 @@ impl Indicator for CandlestickPatterns {
                 )
                 .with_default(InputValue::Choice(0)),
             );
+            // New and saved combined studies start from the 14-body mean, as the usual study does.
+            inputs.push(body_average(1));
             // These ids, including the space, are stored in existing charts and templates.
             inputs.extend(PATTERNS.iter().zip(self.patterns).enumerate().map(
                 |(k, (pattern, on))| {
@@ -2498,6 +2502,39 @@ mod tests {
             marks(&mut combined, &dragonfly, 0).as_deref(),
             Some("DD\nH")
         );
+        // Body average: the 14-body mean by default; the first-candle seed marks a long white
+        // second body. Average 1 + (2 / 15) * (2 - 1) = 17 / 15 on bar 1.
+        let body_average = combined
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == "body_average")
+            .unwrap();
+        assert_eq!(body_average.value, InputValue::Choice(1));
+        assert_eq!(body_average.default, InputValue::Choice(1));
+        let white = PATTERNS
+            .iter()
+            .position(|pattern| pattern.label == "Marubozu White - Bullish")
+            .unwrap();
+        combined
+            .set_input(&format!("patterns [{white}]"), InputValue::Toggle(true))
+            .unwrap();
+        let long_white = with(
+            Vec::new(),
+            &[(100.0, 101.0, 100.0, 101.0), (101.0, 103.0, 101.0, 103.0)],
+        );
+        assert_eq!(marks(&mut combined, &long_white, 0), None);
+        combined
+            .set_input("body_average", InputValue::Choice(0))
+            .unwrap();
+        assert_eq!(marks(&mut combined, &long_white, 0).as_deref(), Some("MW"));
+        assert_eq!(combined.plot_text(0, 0), None);
+        assert_eq!(combined.values().value(0, 1), Some(101.0));
+        let saved = serde_json::to_string(&StudyTemplate::from_study(combined.as_ref())).unwrap();
+        let mut restored = serde_json::from_str::<StudyTemplate>(&saved)
+            .unwrap()
+            .create()
+            .unwrap();
+        assert_eq!(marks(&mut restored, &long_white, 0).as_deref(), Some("MW"));
 
         let mut study = IndicatorFactory::new().create("Hammer - Bullish").unwrap();
         let ids: Vec<String> = study.inputs().into_iter().map(|input| input.id).collect();
@@ -2546,6 +2583,8 @@ mod tests {
             ],
         );
         assert_eq!(marks(&mut restored, &tri_star, 1), None);
+        // Saved before the choice: the 14-body mean, so no Marubozu on the second candle.
+        assert_eq!(marks(&mut restored, &long_white, 0), None);
 
         // Charts saved while every pattern study drew three lines and took the trend rule:
         // Kicking - Bearish without trend detection and an orange bearish line, Marubozu White -
