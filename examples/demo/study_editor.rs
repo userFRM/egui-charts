@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 /// The native sample study, still registered so that charts saved with it open.
 const TITLE: &str = "Sample close difference";
+/// A sample study the demo offers as premium, to show the browser's Premium section.
+const PREMIUM_TITLE: &str = "Sample premium close difference";
 const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
@@ -92,12 +94,15 @@ impl SampleStudyEditor {
         }
     }
 
-    /// The demo catalogue: the built-in studies, the native sample and every saved study script
-    /// that compiles, so that saved charts holding them open from start-up.
+    /// The demo catalogue: the built-in studies, the native sample, a premium sample and every
+    /// saved study script that compiles, so that saved charts holding them open from start-up.
     pub(super) fn study_factory(&self, color: egui::Color32) -> IndicatorFactory {
         let mut factory = IndicatorFactory::new();
         factory.register_in(IndicatorFactory::PERSONAL, TITLE, move || {
-            Box::new(sample(color))
+            Box::new(sample(TITLE, color))
+        });
+        factory.register_in(IndicatorFactory::PREMIUM, PREMIUM_TITLE, move || {
+            Box::new(sample(PREMIUM_TITLE, color))
         });
         let studies = self
             .scripts
@@ -166,8 +171,8 @@ impl SampleStudyEditor {
 }
 
 /// The native sample: the close less the close a number of bars before, 10 by default.
-fn sample(color: egui::Color32) -> CustomIndicator {
-    CustomIndicator::new(TITLE, |bars| difference(bars, 10))
+fn sample(title: &str, color: egui::Color32) -> CustomIndicator {
+    CustomIndicator::new(title, |bars| difference(bars, 10))
         .with_overlay(false)
         .with_color(color)
         .with_inputs(
@@ -2243,6 +2248,34 @@ if bar_index == 6 {
                 .iter()
                 .map(|trade| trade.quantity)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// The premium sample is listed in the browser's own Premium section, with its badge, and
+    /// clicking its row adds it to the chart.
+    #[test]
+    fn premium_sample_is_listed_in_its_own_section_and_added() {
+        use egui_charts::ui::top_toolbar::TopToolbarAction;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.handle_top_toolbar(&ctx, TopToolbarAction::OpenIndicators);
+        for _ in 0..3 {
+            render(&mut app, &ctx, Vec::new());
+        }
+        click(&mut app, &ctx, "Premium");
+        let texts = render(&mut app, &ctx, Vec::new());
+        for label in [super::PREMIUM_TITLE, "PREMIUM"] {
+            assert!(texts.iter().any(|(text, _)| text == label), "{label}");
+        }
+        click(&mut app, &ctx, super::PREMIUM_TITLE);
+        assert!(
+            app.chart
+                .indicators()
+                .any(|(_, study)| study.name() == super::PREMIUM_TITLE)
         );
     }
 }

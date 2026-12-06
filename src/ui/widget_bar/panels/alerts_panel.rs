@@ -464,7 +464,8 @@ impl AlertsPanel {
     }
 
     /// Offer these study outputs and drawings, as stable identifiers and names, which are
-    /// translated when shown, to the inline alert form.
+    /// translated when shown, to the inline alert form, as sources and as the two boundaries
+    /// of a channel.
     pub fn set_sources(&mut self, sources: Vec<(AlertSource, AlertSourceName)>) {
         self.sources = sources;
     }
@@ -605,11 +606,30 @@ impl AlertsPanel {
             .iter()
             .any(|old| old.id == alert.id && old.same_monitoring(&alert));
         if !display_only && let Some((available, timeframe)) = &self.inputs {
+            let available_symbol = if self.symbol.is_empty() {
+                available
+                    .calendar
+                    .as_ref()
+                    .map(|calendar| calendar.symbol.as_str())
+            } else {
+                Some(self.symbol.as_str())
+            };
+            let same_symbol = alert.watchlist.is_none()
+                && available_symbol.is_none_or(|symbol| symbol == alert.symbol)
+                && available
+                    .calendar
+                    .as_ref()
+                    .is_none_or(|calendar| calendar.symbol == alert.symbol);
             if let Some(inputs) = &mut alert.inputs {
-                inputs.add_sources_from(available);
+                inputs.add_sources_from_view(available, same_symbol);
             } else if alert.id.is_none() {
                 let mut inputs = available.clone();
                 alert.timeframe = alert.timeframe.or(*timeframe);
+                if !same_symbol {
+                    inputs
+                        .sources
+                        .retain(|(source, _)| !source.is_symbol_local());
+                }
                 if alert.symbol != self.symbol
                     || alert.timeframe != *timeframe
                     || alert.watchlist.is_some()
