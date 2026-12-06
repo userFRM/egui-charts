@@ -7,7 +7,9 @@
 //! With an instrument tick size and Whole ticks per row, Row count picks whole tick rows too.
 //! While the source interval follows the chart, the study reads the interval the chart
 //! instrument suggests for the length and dates of each profile, or without suggestions the
-//! advertised interval nearest its detail, through Feed suggested interval and
+//! advertised interval nearest its detail, or for a fixed range profile the finest advertised
+//! interval that gives it fewer than 5,000 bars from its first open to its last close, through
+//! Feed suggested interval and
 //! [`Instrument::profile_resolutions`](crate::model::Instrument::profile_resolutions).
 //! Older saved studies keep advertised fallback off, preserving their source selection;
 //! explicit sources and feed suggestions still apply.
@@ -111,8 +113,11 @@ struct ProfileStudy {
     /// The open of the first bar of the last profile counted in bars or trading days, so that
     /// loading older bars leaves every period where it was; `None` until counted.
     period_start: Option<DateTime<Utc>>,
-    /// Start the periods again at the first bar of each trading year.
+    /// Start the periods again at the first bar of each trading year; minute and hour periods
+    /// end with the year and keep the bar calendar.
     restart: bool,
+    /// Minute and hour periods ignore `restart`, as studies saved before they restarted did.
+    legacy_clock_periods: bool,
     anchor: Anchor,
     /// The chart's earnings, dividend and split events, from `set_time_scale_events`.
     events: Vec<(EventKind, DateTime<Utc>)>,
@@ -125,9 +130,13 @@ struct ProfileStudy {
     feed_source: bool,
     /// Advertised fallback, disabled when restoring studies saved before it existed.
     advertised_source: bool,
+    /// A fixed range profile picks its advertised interval by the chart interval, as studies
+    /// saved before the span rule did.
+    legacy_fallback: bool,
     /// Sum held executions where they exist; session profiles read candles unless Trades is chosen.
     trades: bool,
-    /// Count executions by candle direction instead of their aggressor side.
+    /// Count executions by candle direction instead of their aggressor side; on for new
+    /// anchored and auto anchored profiles.
     candle_sides: bool,
     /// Paint row colours at their selected opacity beneath price bars.
     exact_opacity: bool,
@@ -153,6 +162,9 @@ struct ProfileStudy {
     /// The finer intervals and their data starts stated before the chart emptied the profile
     /// to wait for its full recompute, still stated until it has bars again.
     held: Option<Vec<(Timeframe, Option<DateTime<Utc>>)>>,
+    /// Inputs changed since the last calculation: `data` and `ranges` stay only to answer
+    /// `finer_intervals` and `data_start` until the next `calculate` or `update`.
+    edited: bool,
     /// Chart bars in view, from `set_visible_range`.
     view: Range<usize>,
     days: ExchangeDays,
@@ -205,6 +217,9 @@ struct DevelopingRange {
     opening: Option<VolumeProfile>,
     layout: VolumeProfileConfig,
 }
+
+/// A fixed range profile reads advertised intervals that give it fewer bars than this.
+const FALLBACK_BARS: i64 = 5_000;
 
 /// Chart interval to automatic detail in milliseconds; first matching bound, else one hour.
 const DETAIL: [(i64, i64); 8] = [
@@ -405,16 +420,18 @@ impl ProfileStudy {
             period_count: 1,
             period_start: None,
             restart: true,
+            legacy_clock_periods: false,
             anchor: Anchor::Bars(AutoAnchor::Auto),
             events: Vec::new(),
-            length: 100,
+            length: 14,
             interval: Timeframe::Min1,
             clock: BarClock::new(Timeframe::Min1),
             source: None,
             feed_source: true,
             advertised_source: true,
+            legacy_fallback: false,
             trades: kind != Kind::Session,
-            candle_sides: false,
+            candle_sides: matches!(kind, Kind::Anchored | Kind::Auto),
             exact_opacity: false,
             adaptive: false,
             sessions: 0,
@@ -437,6 +454,7 @@ impl ProfileStudy {
             resolutions: Vec::new(),
             advertised: Vec::new(),
             held: None,
+            edited: false,
             view: 0..0,
             days: ExchangeDays::default(),
             hours: (TimezoneId::utc(), None),
@@ -559,6 +577,15 @@ impl ProfileStudy {
                 InputValue::Toggle(self.extend_right),
                 InputKind::Toggle,
             ));
+            inputs.push(
+                StudyInput::new(
+                    "legacy_fallback",
+                    "Advertised interval by chart interval",
+                    InputValue::Toggle(self.legacy_fallback),
+                    InputKind::Toggle,
+                )
+                .shown_when("feed_source", Vec::new()),
+            );
         }
         if self.kind == Kind::Periodic {
             inputs.push(StudyInput::new(
@@ -586,8 +613,25 @@ impl ProfileStudy {
                     InputValue::Toggle(self.restart),
                     InputKind::Toggle,
                 )
-                // Trading days, weeks, months, quarters and bars.
-                .shown_when("period", [0, 1, 2, 3, 7]),
+                // Trading days, weeks, months, quarters and bars, and minutes and hours unless
+                // saved before they restarted.
+                .shown_when(
+                    "period",
+                    if self.legacy_clock_periods {
+                        vec![0, 1, 2, 3, 7]
+                    } else {
+                        vec![0, 1, 2, 3, 7, 8, 9]
+                    },
+                ),
+            );
+            inputs.push(
+                StudyInput::new(
+                    "legacy_clock_periods",
+                    "Minute and hour periods span year ends",
+                    InputValue::Toggle(self.legacy_clock_periods),
+                    InputKind::Toggle,
+                )
+                .shown_when("period", Vec::new()),
             );
         }
         if self.kind == Kind::Auto {
@@ -957,6 +1001,7 @@ impl ProfileStudy {
             ("source_interval", InputValue::Timeframe(v)) => self.source = v,
             ("feed_source", InputValue::Toggle(v)) => self.feed_source = v,
             ("advertised_source", InputValue::Toggle(v)) => self.advertised_source = v,
+            ("legacy_fallback", InputValue::Toggle(v)) => self.legacy_fallback = v,
             ("legacy_value_area", InputValue::Toggle(v)) => self.legacy_value_area = v,
             ("candle_sides", InputValue::Toggle(v)) => self.candle_sides = v,
             ("volume_source", InputValue::Choice(v)) => self.trades = v == 1,
@@ -992,6 +1037,7 @@ impl ProfileStudy {
             ("period", InputValue::Choice(v)) => self.period = PERIOD_UNITS[v],
             ("period_count", InputValue::Length(v)) => self.period_count = v,
             ("restart_yearly", InputValue::Toggle(v)) => self.restart = v,
+            ("legacy_clock_periods", InputValue::Toggle(v)) => self.legacy_clock_periods = v,
             ("anchor", InputValue::Choice(v)) => self.anchor = ANCHORS[v].0,
             ("length", InputValue::Length(v)) => self.length = v,
             ("width", InputValue::Number(v)) => self.width = v / 100.0,
@@ -1003,15 +1049,59 @@ impl ProfileStudy {
             ("extend_val", InputValue::Toggle(v)) => self.extend[2] = v,
             _ => return Err(crate::studies::StudyError::invalid_input(id)),
         }
+        let ranges_changed = window.is_some()
+            || matches!(
+                id,
+                "start_time"
+                    | "end_time"
+                    | "extend_right"
+                    | "sessions"
+                    | "hours_only"
+                    | "custom_sessions"
+                    | "session_overlap"
+                    | "clip_hours"
+                    | "period"
+                    | "period_count"
+                    | "restart_yearly"
+                    | "legacy_clock_periods"
+                    | "anchor"
+                    | "length"
+            );
+        let requests_changed = ranges_changed
+            || matches!(
+                id,
+                "source_interval"
+                    | "feed_source"
+                    | "advertised_source"
+                    | "legacy_fallback"
+                    | "previous_levels"
+                    | "untested_poc"
+                    | "extend_poc"
+                    | "extend_vah"
+                    | "extend_val"
+            );
         self.values.clear();
-        self.data.clear();
-        self.held = None;
         // An edited study counts its trading days and bars afresh.
         self.period_start = None;
         self.fine.clear();
-        self.ranges.clear();
+        self.developing.clear();
+        self.developing_start = None;
         self.cache.get_mut().clear();
         *self.levels.get_mut() = LevelCache::default();
+        if !self.data.is_empty() {
+            self.edited = true;
+            self.held = None;
+            if ranges_changed {
+                self.refresh_ranges();
+                self.period_start = None;
+            }
+        } else {
+            self.edited = false;
+            self.ranges.clear();
+            if requests_changed {
+                self.held = None;
+            }
+        }
         Ok(())
     }
 
@@ -1020,15 +1110,20 @@ impl ProfileStudy {
         !source.is_trade_based() && source.duration_ms() < self.interval.duration_ms()
     }
 
+    /// Whether the advertised intervals choose the source: it follows the chart, the feed
+    /// suggests nothing, and the chart's bars are time bars.
+    fn falls_back(&self) -> bool {
+        self.source.is_none()
+            && self.advertised_source
+            && self.feed_source
+            && self.resolutions.is_empty()
+            && !self.interval.is_trade_based()
+    }
+
     /// The coarsest advertised interval reaching the chart's detail, else the finest shorter
     /// interval. Equal durations keep the first advertised entry.
     fn advertised_source(&self) -> Option<Timeframe> {
-        if self.source.is_some()
-            || !self.advertised_source
-            || !self.feed_source
-            || !self.resolutions.is_empty()
-            || self.interval.is_trade_based()
-        {
+        if !self.falls_back() {
             return None;
         }
         let detail = DETAIL
@@ -1046,6 +1141,31 @@ impl ProfileStudy {
             .filter(|(_, t)| t.duration_ms() <= detail)
             .min_by_key(|(i, t)| (std::cmp::Reverse(t.duration_ms()), *i))
             .or_else(|| shorter().min_by_key(|(i, t)| (t.duration_ms(), *i)))
+            .map(|(_, t)| t)
+    }
+
+    /// The advertised interval the profile of chart bars `range` reads: for a fixed range
+    /// profile the finest shorter interval giving it fewer than `FALLBACK_BARS` bars over its
+    /// span, none when no interval does; for the other kinds, and fixed range profiles saved
+    /// before, the interval nearest the chart interval's detail.
+    fn fallback_of(&self, range: Option<&Range<usize>>) -> Option<Timeframe> {
+        if self.kind != Kind::Fixed || self.legacy_fallback {
+            return self.advertised_source();
+        }
+        if !self.falls_back() {
+            return None;
+        }
+        // Fewer than the budget of bars `f` long over `span`: ceil(span / f) < budget.
+        let span = self.range_span(range?)?.num_milliseconds();
+        self.advertised
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, t)| {
+                self.shorter(*t)
+                    && span <= (FALLBACK_BARS - 1).saturating_mul(t.duration_ms().max(1))
+            })
+            .min_by_key(|(i, t)| (t.duration_ms(), *i))
             .map(|(_, t)| t)
     }
 
@@ -1071,7 +1191,7 @@ impl ProfileStudy {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
-                .or_else(|| self.advertised_source());
+                .or_else(|| self.fallback_of(Some(range)));
         }
         let end = range.end.min(self.data.len());
         let first = self.data.get(range.start).filter(|_| range.start < end)?;
@@ -1110,7 +1230,7 @@ impl ProfileStudy {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
-                .or_else(|| self.advertised_source())
+                .or_else(|| self.fallback_of(self.ranges.first()))
                 .into_iter()
                 .collect();
         }
@@ -1133,16 +1253,21 @@ impl ProfileStudy {
         if !self.uses_resolution_hints() {
             return None;
         }
-        let span = |range: &Range<usize>| {
-            let end = range.end.min(self.data.len());
-            let first = self.data.get(range.start).filter(|_| range.start < end)?;
-            Some(self.close(self.data[end - 1].time) - self.open(first.time))
-        };
         if self.kind == Kind::Visible {
-            span(&self.view)
+            self.range_span(&self.view)
         } else {
-            self.ranges.iter().filter_map(span).max()
+            self.ranges
+                .iter()
+                .filter_map(|range| self.range_span(range))
+                .max()
         }
+    }
+
+    /// From the open of the first of chart bars `range` to the close of its last.
+    fn range_span(&self, range: &Range<usize>) -> Option<TimeDelta> {
+        let end = range.end.min(self.data.len());
+        let first = self.data.get(range.start).filter(|_| range.start < end)?;
+        Some(self.close(self.data[end - 1].time) - self.open(first.time))
     }
 
     /// The chart bar's opening instant, which can precede its trading-date stamp.
@@ -1233,33 +1358,47 @@ impl ProfileStudy {
     /// Takes the finer bars of each requested interval, replacing all of them from bar 0 and
     /// from the first changed chart bar on otherwise, so a reply for another interval is dropped.
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
+        let (from, times_changed) = self.update_bars(data, from);
         let mut old = std::mem::take(&mut self.fine);
+        let mut fine_changed = false;
         for timeframe in self.finer_intervals() {
             let Some(source) = sources.iter().find(|source| source.timeframe == timeframe) else {
                 continue;
             };
             let bars = match old.iter().position(|(held, _)| *held == timeframe) {
-                Some(at) if from > 0 && !data.is_empty() => {
+                Some(at) if from > 0 && !self.data.is_empty() && !old[at].1.is_empty() => {
                     let mut bars = old.swap_remove(at).1;
-                    let cut = self.open(data[from.min(data.len() - 1)].time);
+                    let cut = self.open(self.data[from.min(self.data.len() - 1)].time);
                     bars.truncate(bars.partition_point(|bar| bar.time < cut));
                     let skip = source.bars.partition_point(|bar| bar.time < cut);
                     bars.extend_from_slice(&source.bars[skip..]);
+                    if bars.is_empty() {
+                        fine_changed = true;
+                    }
                     bars
                 }
-                _ => source.bars.to_vec(),
+                Some(at) => {
+                    let prev_non_empty = !old.swap_remove(at).1.is_empty();
+                    let bars = source.bars.to_vec();
+                    if prev_non_empty == bars.is_empty() {
+                        fine_changed = true;
+                    }
+                    bars
+                }
+                None => {
+                    let bars = source.bars.to_vec();
+                    if !bars.is_empty() {
+                        fine_changed = true;
+                    }
+                    bars
+                }
             };
             self.fine.push((timeframe, bars));
         }
-        // Profiles that read finer bars no longer held are estimated again from the start.
-        let lost = old.iter().any(|(timeframe, bars)| {
-            !bars.is_empty()
-                && !self
-                    .fine
-                    .iter()
-                    .any(|(held, bars)| held == timeframe && !bars.is_empty())
-        });
-        self.update(data, if lost { 0 } else { from });
+        // Profiles that read finer bars no longer held, or newly gained, are built again from the
+        // start.
+        fine_changed |= old.iter().any(|(_, bars)| !bars.is_empty());
+        self.finish_update(if fine_changed { 0 } else { from }, times_changed);
     }
 
     /// What each profile in `visible` was built from.
@@ -1407,6 +1546,21 @@ impl ProfileStudy {
     }
 
     fn calculate(&mut self, data: &[Bar]) {
+        if data.is_empty() && !self.data.is_empty() {
+            // Keeps `data` and `ranges` for `finer_intervals` and `data_start` until the next
+            // bars arrive, so resetting an edited study does not drop held histories.
+            self.edited = true;
+            self.held = None;
+            self.values.clear();
+            self.fine.clear();
+            self.developing.clear();
+            self.developing_start = None;
+            self.cache.get_mut().clear();
+            *self.levels.get_mut() = LevelCache::default();
+            return;
+        }
+        self.edited = false;
+        self.held = None;
         self.data = data.to_vec();
         self.values = IndicatorValues::missing(data.len());
         self.developing.clear();
@@ -1417,7 +1571,7 @@ impl ProfileStudy {
         self.refresh_developing(0);
     }
 
-    fn update(&mut self, data: &[Bar], from: usize) {
+    fn update_bars(&mut self, data: &[Bar], from: usize) -> (usize, bool) {
         if data.is_empty() && !self.data.is_empty() {
             // Keeps requesting what it read, so the chart keeps those bars for the recompute.
             let held = self.finer_intervals().into_iter();
@@ -1425,15 +1579,41 @@ impl ProfileStudy {
                 held.map(|interval| (interval, self.data_start(Some(interval))))
                     .collect(),
             );
+        } else if !data.is_empty() {
+            self.held = None;
         }
-        let from = from.min(data.len()).min(self.data.len());
-        let times_changed = self.data.len() != data.len()
+        let edited = std::mem::take(&mut self.edited);
+        let from = if edited {
+            0
+        } else {
+            from.min(data.len()).min(self.data.len())
+        };
+        let times_changed = edited
+            || self.data.len() != data.len()
             || self.data[from..]
                 .iter()
                 .zip(&data[from..])
                 .any(|(a, b)| a.time != b.time);
         self.data.truncate(from);
         self.data.extend_from_slice(&data[from..]);
+        // A change of instrument, bar calendar or events reaches the study as an update from bar 0
+        // over the same bars.
+        if times_changed
+            || from == 0
+            || (self.kind == Kind::Auto
+                && matches!(
+                    self.anchor,
+                    Anchor::Bars(
+                        AutoAnchor::HighestHigh | AutoAnchor::LowestLow | AutoAnchor::HighestVolume
+                    )
+                ))
+        {
+            self.refresh_ranges();
+        }
+        (from, times_changed)
+    }
+
+    fn finish_update(&mut self, from: usize, times_changed: bool) {
         self.cache.get_mut().retain_mut(|cached| {
             if cached.plot.bars.end.saturating_sub(1) > from {
                 return false;
@@ -1451,20 +1631,6 @@ impl ProfileStudy {
             }
             level.searched = level.searched.min(from);
         }
-        // A change of instrument, bar calendar or events reaches the study as an update from bar 0
-        // over the same bars.
-        if times_changed
-            || from == 0
-            || (self.kind == Kind::Auto
-                && matches!(
-                    self.anchor,
-                    Anchor::Bars(
-                        AutoAnchor::HighestHigh | AutoAnchor::LowestLow | AutoAnchor::HighestVolume
-                    )
-                ))
-        {
-            self.refresh_ranges();
-        }
         // Restore the previous endpoint to cumulative arithmetic when its range grows.
         // Finer inputs also stop at the changed bar's open.
         let developing_from = if times_changed {
@@ -1473,6 +1639,11 @@ impl ProfileStudy {
             from
         };
         self.refresh_developing(developing_from);
+    }
+
+    fn update(&mut self, data: &[Bar], from: usize) {
+        let (from, times_changed) = self.update_bars(data, from);
+        self.finish_update(from, times_changed);
     }
 
     /// The profile of chart bars `range`, from the finer bars `fine` its profile reads where
@@ -1835,7 +2006,15 @@ impl ProfileStudy {
                     let seconds = if unit == PeriodUnit::Minute { 60 } else { 3600 };
                     let length = NonZeroU64::new(seconds * self.period_count as u64).unwrap();
                     let clock = self.clock.for_timeframe(Timeframe::Custom(length));
-                    runs(data.iter().map(|bar| clock.bar_open(bar.time)))
+                    // Restarted, a period also ends with its trading year.
+                    let years =
+                        (self.restart && !self.legacy_clock_periods).then(|| self.days.of(data));
+                    runs(data.iter().enumerate().map(|(i, bar)| {
+                        (
+                            years.as_ref().map(|days| days[i].year()),
+                            clock.bar_open(bar.time),
+                        )
+                    }))
                 }
             },
             Kind::Auto => match self.anchor {
@@ -1943,6 +2122,9 @@ impl ProfileStudy {
     }
 
     fn profiles(&self, visible: Range<usize>) -> Vec<StudyProfile> {
+        if self.edited {
+            return Vec::new();
+        }
         let ranges: Vec<_> = self.ranges_in(visible).collect();
         if ranges.is_empty() {
             return Vec::new();
@@ -2179,7 +2361,9 @@ impl ProfileStudy {
 
     fn level_plots(&self, visible: Range<usize>) -> Vec<(ProfileLevel, &'static str)> {
         let len = self.data.len();
-        if !self.extend.contains(&true) && !self.previous_levels && !self.untested_poc {
+        if self.edited
+            || (!self.extend.contains(&true) && !self.previous_levels && !self.untested_poc)
+        {
             return Vec::new();
         }
         let in_view: Vec<_> = self.ranges_in(visible.clone()).collect();
@@ -2558,7 +2742,7 @@ macro_rules! profile_study {
                         0
                     };
                     self.profile.view = range;
-                    if self.profile.kind == Kind::Visible {
+                    if self.profile.kind == Kind::Visible && !self.profile.edited {
                         self.profile
                             .refresh_developing(from.min(self.profile.data.len()));
                     }
@@ -2690,7 +2874,10 @@ impl VolProfileFixed {
     ) -> Self {
         self.profile.start_time = start.timestamp_millis() as f64;
         self.profile.end_time = end.timestamp_millis() as f64;
+        self.profile.edited = false;
+        self.profile.held = None;
         self.profile.data.clear();
+        self.profile.ranges.clear();
         self.profile.values.clear();
         self.profile.cache.get_mut().clear();
         self
@@ -2700,7 +2887,10 @@ impl VolProfileAnchored {
     /// Include bars at or after `start`, retaining the time when history is prepended.
     pub fn with_anchor(mut self, start: chrono::DateTime<chrono::Utc>) -> Self {
         self.profile.start_time = start.timestamp_millis() as f64;
+        self.profile.edited = false;
+        self.profile.held = None;
         self.profile.data.clear();
+        self.profile.ranges.clear();
         self.profile.values.clear();
         self.profile.cache.get_mut().clear();
         self
@@ -4387,8 +4577,9 @@ mod tests {
     /// calendar opens bars of that length, and trading days and bars from the first bar of the
     /// newest profile, so loading older bars leaves every period where it was. A new study
     /// counts trading days and bars from its first bar. Restarted each year in the exchange's time
-    /// zone, weeks and longer group from the period holding 1 January, and trading days and bars
-    /// from each year's first bar, the oldest year's as before.
+    /// zone, weeks and longer group from the period holding 1 January, trading days and bars
+    /// from each year's first bar, the oldest year's as before, and minutes and hours also end
+    /// with each trading year; studies saved before that keep minutes and hours across it.
     #[test]
     fn periodic_counts_keep_their_period_starts_when_older_bars_load() {
         let at = |time: &str| time.parse::<DateTime<Utc>>().unwrap();
@@ -4432,6 +4623,9 @@ mod tests {
                 .map(|minute| bar(at(start) + TimeDelta::minutes(minute)))
                 .collect()
         };
+        let year_end: Vec<_> = (0..80)
+            .map(|hour| bar(at("2025-12-30T00:00:00Z") + TimeDelta::hours(hour)))
+            .collect();
         let west = BarClock::new(Timeframe::Hour1)
             .with_timezone(TimezoneId::fixed_offset(-5 * 3600).unwrap());
         let exchange =
@@ -4575,6 +4769,21 @@ mod tests {
                 vec![0..30, 30..120, 120..220, 220..250],
                 vec![0..100, 100..120, 120..220, 220..250],
             ),
+            // 30 hours from the epoch open at 30 December 12:00, 31 December 18:00 and
+            // 2 January 00:00 UTC; restarted, 2026 starts its own profile at bar 48.
+            (
+                9,
+                30,
+                true,
+                year_end.clone(),
+                Timeframe::Hour1,
+                None,
+                None,
+                30,
+                vec![30..42, 42..48, 48..72, 72..80],
+                vec![0..12, 12..42, 42..48, 48..72, 72..80],
+                vec![0..12, 12..42, 42..48, 48..72, 72..80],
+            ),
         ] {
             let profiles = |study: &VolProfilePeriodic, shift| -> Vec<_> {
                 study
@@ -4609,6 +4818,29 @@ mod tests {
             new.calculate(&bars);
             assert_eq!(profiles(&new, 0), fresh, "{case}");
         }
+        let mut legacy = periodic(9, 30, true, Timeframe::Hour1, None, None);
+        let shown = |study: &VolProfilePeriodic| {
+            let inputs = study.inputs();
+            inputs
+                .iter()
+                .find(|i| i.id == "restart_yearly")
+                .unwrap()
+                .is_shown(&inputs)
+        };
+        assert!(shown(&legacy));
+        legacy
+            .set_input("legacy_clock_periods", InputValue::Toggle(true))
+            .unwrap();
+        assert!(!shown(&legacy));
+        legacy.calculate(&year_end);
+        assert_eq!(
+            legacy
+                .volume_profiles(0..80)
+                .into_iter()
+                .map(|p| p.bars)
+                .collect::<Vec<_>>(),
+            [0..12, 12..42, 42..72, 72..80]
+        );
     }
 
     #[test]
@@ -6372,7 +6604,303 @@ mod rendering_tests {
         study.feed_source = false;
         assert_eq!(study.advertised_source(), None);
     }
-    /// Candle classification retains totals and uses the single-bar flat-close rule.
+    /// Without suggestions a fixed range profile reads the finest advertised interval giving it
+    /// fewer than 5,000 bars from its first open to its calendar close; studies saved before
+    /// keep the interval nearest the chart interval's detail.
+    #[test]
+    fn fixed_profiles_fall_back_by_span_and_bar_budget() {
+        use Timeframe::{Hour1, Min1, Min5, Min15, Month1};
+        let hourly = |n: i64| -> Vec<_> {
+            (0..n)
+                .map(|i| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::hours(i),
+                        10.0,
+                        11.0,
+                        9.0,
+                        10.0,
+                        1.0,
+                    )
+                })
+                .collect()
+        };
+        let month = |date: &str| {
+            let time = format!("{date}T00:00:00Z").parse().unwrap();
+            vec![Bar::new(time, 10.0, 11.0, 9.0, 10.0, 1.0)]
+        };
+        let minutes = [Min1, Min5, Min15, Hour1];
+        let custom = Timeframe::Custom(NonZeroU64::new(535).unwrap());
+        // Hourly bars, whether saved before, and the intervals read.
+        let hours = [
+            (2, false, vec![Min1]),
+            (83, false, vec![Min1]),
+            (84, false, vec![Min5]),
+            (416, false, vec![Min5]),
+            (417, false, vec![Min15]),
+            (1249, false, vec![Min15]),
+            (1250, false, vec![]),
+            (2, true, vec![Min5]),
+        ]
+        .map(|(n, legacy, expected)| {
+            let case = format!("{n} hours, saved before {legacy}");
+            (case, Hour1, hourly(n), minutes.to_vec(), legacy, expected)
+        });
+        // A 31-day and a 30-day month.
+        let months =
+            [("2026-01-01", vec![]), ("2026-04-01", vec![custom])].map(|(date, expected)| {
+                (
+                    date.to_owned(),
+                    Month1,
+                    month(date),
+                    vec![custom],
+                    false,
+                    expected,
+                )
+            });
+        for (case, interval, bars, advertised, legacy, expected) in hours.into_iter().chain(months)
+        {
+            let mut study = ProfileStudy::new(Kind::Fixed, 24);
+            study.interval = interval;
+            study.clock = BarClock::new(interval);
+            study.advertised = advertised;
+            study.legacy_fallback = legacy;
+            study.calculate(&bars);
+            assert_eq!(study.finer_intervals(), expected, "{case}");
+            let range = study.ranges[0].clone();
+            assert_eq!(
+                study.finer_of(None, &range),
+                expected.first().copied(),
+                "{case}"
+            );
+        }
+
+        // Fresh update_data without a prior calculate picks up matching finer bars at once.
+        let chart_bars = |n: i64| -> Vec<Bar> {
+            (0..n)
+                .map(|i| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::hours(i),
+                        100.0,
+                        110.0,
+                        100.0,
+                        110.0,
+                        100.0,
+                    )
+                })
+                .collect()
+        };
+        let fine_bars = |hours: i64, step_minutes: i64, low: f64, high: f64| -> Vec<Bar> {
+            let per_hour = 60 / step_minutes;
+            let volume = 100.0 / per_hour as f64;
+            (0..hours * per_hour)
+                .map(|i| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::minutes(i * step_minutes),
+                        low,
+                        high,
+                        low,
+                        high,
+                        volume,
+                    )
+                })
+                .collect()
+        };
+        fn make_source(timeframe: Timeframe, bars: &[Bar]) -> StudyData<'_> {
+            StudyData {
+                request: StudyDataRequest {
+                    symbol: String::new(),
+                    timeframe: Some(timeframe),
+                    metric: None,
+                },
+                bars,
+                clock: BarClock::new(timeframe),
+                instrument: None,
+                timeframe,
+                chart: None,
+            }
+        }
+        let assert_same_output =
+            |label: &str, actual: &VolProfileFixed, fresh: &VolProfileFixed, len: usize| {
+                assert_eq!(
+                    actual.data_requests(),
+                    fresh.data_requests(),
+                    "{label}: requests"
+                );
+                assert_eq!(
+                    actual.profile_inputs(0..len),
+                    fresh.profile_inputs(0..len),
+                    "{label}: inputs"
+                );
+                for line in 0..3 {
+                    for bar in 0..len {
+                        assert_eq!(
+                            actual.values().value(line, bar),
+                            fresh.values().value(line, bar),
+                            "{label}: line {line} bar {bar}"
+                        );
+                    }
+                }
+                let actual_profiles = actual.volume_profiles(0..len);
+                let fresh_profiles = fresh.volume_profiles(0..len);
+                assert_eq!(
+                    actual_profiles.len(),
+                    fresh_profiles.len(),
+                    "{label}: profile count"
+                );
+                for (a, b) in actual_profiles.iter().zip(&fresh_profiles) {
+                    assert_eq!(a.bars, b.bars, "{label}: bars");
+                    assert_eq!(a.profile.volume(), b.profile.volume(), "{label}: volumes");
+                    assert_eq!(
+                        a.profile.poc_and_value_area(0.70),
+                        b.profile.poc_and_value_area(0.70),
+                        "{label}: poc/va"
+                    );
+                }
+            };
+
+        let two = chart_bars(2);
+        let two_min1 = [
+            Bar::new(DateTime::UNIX_EPOCH, 100.0, 100.9, 100.0, 100.9, 100.0),
+            Bar::new(
+                DateTime::UNIX_EPOCH + TimeDelta::minutes(1),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + TimeDelta::hours(1),
+                100.0,
+                100.9,
+                100.0,
+                100.9,
+                100.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + TimeDelta::minutes(61),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+        ];
+        let instrument = Instrument::new("MAIN").with_supported_timeframes([Min1, Min5]);
+        let mut fresh_update = VolProfileFixed::new(10);
+        fresh_update.set_timeframe(Hour1);
+        fresh_update.set_instrument(Some(&instrument));
+        fresh_update.update_data(&two, 0, &[make_source(Min1, &two_min1)]);
+        assert_eq!(fresh_update.profile_inputs(0..2)[0].coverage, 1.0);
+        assert!((fresh_update.volume_profiles(0..2)[0].profile.volume()[0] - 200.0).abs() < 1e-6);
+
+        let mut baseline = VolProfileFixed::new(10);
+        baseline.set_timeframe(Hour1);
+        baseline.set_instrument(Some(&instrument));
+        baseline.calculate(&two);
+        baseline.update_data(&two, 0, &[make_source(Min1, &two_min1)]);
+        assert_same_output("fresh update_data", &fresh_update, &baseline, 2);
+
+        // Incremental updates crossing the 83 -> 84 hour (Min1 -> Min5) boundary drop Min1 and
+        // recompute developing values and profiles from bar 0, both before and with Min5 present.
+        let hourly_84 = chart_bars(84);
+        let min1_84 = fine_bars(84, 1, 100.0, 100.09);
+        let min5_84 = fine_bars(84, 5, 109.1, 109.9);
+        for with_min5 in [false, true] {
+            let mut inc = VolProfileFixed::new(10);
+            inc.set_timeframe(Hour1);
+            inc.set_instrument(Some(&instrument));
+            inc.calculate(&hourly_84[..83]);
+            inc.update_data(&hourly_84[..83], 0, &[make_source(Min1, &min1_84)]);
+            assert_eq!(inc.profile_inputs(0..83)[0].coverage, 1.0);
+
+            let mut sources = vec![make_source(Min1, &min1_84)];
+            if with_min5 {
+                sources.push(make_source(Min5, &min5_84));
+            }
+            inc.update_data(&hourly_84, 83, &sources);
+
+            let mut fresh = VolProfileFixed::new(10);
+            fresh.set_timeframe(Hour1);
+            fresh.set_instrument(Some(&instrument));
+            fresh.calculate(&hourly_84);
+            fresh.update_data(&hourly_84, 0, &sources);
+            assert_eq!(
+                inc.profile_inputs(0..84)[0].coverage,
+                if with_min5 { 1.0 } else { 0.0 }
+            );
+            assert_same_output(
+                if with_min5 {
+                    "83->84 with Min5"
+                } else {
+                    "83->84 before Min5"
+                },
+                &inc,
+                &fresh,
+                84,
+            );
+        }
+
+        // Incremental update crossing the 1,249 -> 1,250 hour (Min15 -> None) budget boundary
+        // drops Min15 and recomputes developing values and profiles from bar 0.
+        let hourly_1250 = chart_bars(1250);
+        let min15_1250 = fine_bars(1250, 15, 100.0, 100.09);
+        let min15_instrument = Instrument::new("MAIN").with_supported_timeframes([Min15]);
+        let mut inc = VolProfileFixed::new(10);
+        inc.set_timeframe(Hour1);
+        inc.set_instrument(Some(&min15_instrument));
+        inc.calculate(&hourly_1250[..1249]);
+        inc.update_data(&hourly_1250[..1249], 0, &[make_source(Min15, &min15_1250)]);
+        assert_eq!(inc.profile_inputs(0..1249)[0].coverage, 1.0);
+        inc.update_data(&hourly_1250, 1249, &[make_source(Min15, &min15_1250)]);
+
+        let mut fresh = VolProfileFixed::new(10);
+        fresh.set_timeframe(Hour1);
+        fresh.set_instrument(Some(&min15_instrument));
+        fresh.calculate(&hourly_1250);
+        fresh.update_data(&hourly_1250, 0, &[make_source(Min15, &min15_1250)]);
+        assert!(inc.data_requests().is_empty());
+        assert_eq!(inc.profile_inputs(0..1250)[0].coverage, 0.0);
+        assert_same_output("1249->1250 budget drop", &inc, &fresh, 1250);
+    }
+    /// A new auto anchored profile finds its extreme in the last 14 bars.
+    #[test]
+    fn auto_anchored_extremes_look_back_fourteen_bars_by_default() {
+        // An old high of 20 at bar 2; the other highs rise from 10 to 13.9.
+        let bars: Vec<_> = (0..40)
+            .map(|i| {
+                let high = if i == 2 { 20.0 } else { 10.0 + 0.1 * i as f64 };
+                Bar::new(
+                    DateTime::UNIX_EPOCH + TimeDelta::hours(i),
+                    9.0,
+                    high,
+                    8.0,
+                    9.0,
+                    1.0,
+                )
+            })
+            .collect();
+        for (length, expected) in [(None, 39..40), (Some(100), 2..40)] {
+            let mut study = VolProfileAutoAnchored::default();
+            // Highest high
+            study.set_input("anchor", InputValue::Choice(1)).unwrap();
+            if let Some(length) = length {
+                study
+                    .set_input("length", InputValue::Length(length))
+                    .unwrap();
+            }
+            study.set_timeframe(Timeframe::Hour1);
+            study.calculate(&bars);
+            let ranges: Vec<_> = study
+                .volume_profiles(0..40)
+                .into_iter()
+                .map(|p| p.bars)
+                .collect();
+            assert_eq!(ranges, [expected], "{length:?}");
+        }
+    }
+    /// Candle classification retains totals and uses the single-bar flat-close rule; new
+    /// anchored profiles count by candle direction, the others by aggressor side.
     #[test]
     fn candle_sides_count_executions_by_bar_direction() {
         use crate::model::{OrderSide, Tick};
@@ -6412,6 +6940,15 @@ mod rendering_tests {
                     (0.0, 0.0),
                     (0.0, 6.0),
                 ),
+                (
+                    vec![(10.0, 11.0), (10.0, 11.0)],
+                    vec![
+                        (0, 10.0, Some(OrderSide::Sell)),
+                        (1, 10.0, Some(OrderSide::Sell)),
+                    ],
+                    (0.0, 20.0),
+                    (20.0, 0.0),
+                ),
             ] {
                 let bars: Vec<_> = candles
                     .iter()
@@ -6421,11 +6958,12 @@ mod rendering_tests {
                     })
                     .collect();
                 let mut study = ProfileStudy::new(kind, 2);
+                let default = matches!(kind, Kind::Anchored | Kind::Auto);
                 assert!(
                     study
                         .inputs()
                         .iter()
-                        .any(|i| i.id == "candle_sides" && i.value == InputValue::Toggle(false))
+                        .any(|i| i.id == "candle_sides" && i.value == InputValue::Toggle(default))
                 );
                 study.flow.set_tick_size(Some(1.0));
                 for (i, volume, side) in trades {
@@ -6435,20 +6973,25 @@ mod rendering_tests {
                     );
                 }
                 study.view = 0..bars.len();
+                let sums = |study: &ProfileStudy| {
+                    let plot = &study.profiles(0..bars.len())[0];
+                    (
+                        plot.profile.up().iter().sum::<f64>(),
+                        plot.profile.down().iter().sum::<f64>(),
+                    )
+                };
+                study.calculate(&bars);
+                assert_eq!(
+                    sums(&study),
+                    if default { expected } else { aggressor },
+                    "{kind:?}, {candles:?}, default"
+                );
                 for (enabled, expected) in [(false, aggressor), (true, expected)] {
                     study
                         .set_input("candle_sides", InputValue::Toggle(enabled))
                         .unwrap();
                     study.calculate(&bars);
-                    let plot = &study.profiles(0..bars.len())[0];
-                    assert_eq!(
-                        (
-                            plot.profile.up().iter().sum::<f64>(),
-                            plot.profile.down().iter().sum::<f64>()
-                        ),
-                        expected,
-                        "{kind:?}, {candles:?}, {enabled}"
-                    );
+                    assert_eq!(sums(&study), expected, "{kind:?}, {candles:?}, {enabled}");
                 }
             }
         }
