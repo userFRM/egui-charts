@@ -734,6 +734,8 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             "Offset",
             vec![(Integer(-600), true), (Integer(600), true)],
         ),
+        ("RSI", "period", "RSI Length", vec![]),
+        ("RSI", "smoothing_deviation", "BB StdDev", vec![]),
     ];
     let factory = IndicatorFactory::new();
     for (name, id, label, values) in rows {

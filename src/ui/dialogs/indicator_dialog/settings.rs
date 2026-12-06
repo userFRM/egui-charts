@@ -3122,7 +3122,7 @@ mod tests {
             harness.run();
             for (label, shown) in [
                 ("Smoothing length", length_shown),
-                ("Band deviation", deviation_shown),
+                ("BB StdDev", deviation_shown),
             ] {
                 let found = harness.query_all_by_label(label).next().is_some();
                 assert_eq!(found, shown, "{label} under choice {choice}");
