@@ -8575,6 +8575,88 @@ mod tests {
         }
     }
 
+    /// All Candlestick Patterns exposes family toggles in the demo settings dialog and applying
+    /// a family toggle updates both sides while keeping family inputs.
+    #[test]
+    fn candlestick_pattern_families_toggle_in_the_demo_dialog() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+
+        let size = egui::vec2(1440.0, 900.0);
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-03T15:00:00Z".parse().unwrap(),
+            true,
+        );
+        app.chart.set_feed_paused(true);
+        settle(&mut app, &ctx);
+        let id = app.chart.add_indicator(
+            IndicatorFactory::new()
+                .create("All Candlestick Patterns")
+                .unwrap(),
+        );
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw_sized(&ctx, &mut app, size, vec![]);
+        }
+        let act = |app: &mut DemoApp, label: &str| {
+            let nodes = draw_sized(&ctx, app, size, vec![]);
+            let target = control(&nodes, label).0;
+            draw_sized(
+                &ctx,
+                app,
+                size,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::ScrollIntoView,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                })],
+            );
+            draw_sized(&ctx, app, size, vec![]);
+            let nodes = draw_sized(&ctx, app, size, vec![]);
+            let node = control(&nodes, label);
+            let bounds = node.1.bounds().unwrap();
+            assert!(
+                bounds.x0 >= 0.0
+                    && bounds.x1 <= f64::from(size.x)
+                    && bounds.y0 >= 0.0
+                    && bounds.y1 <= f64::from(size.y),
+                "{label} outside {size:?}: {bounds:?}"
+            );
+            draw_sized(
+                &ctx,
+                app,
+                size,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: node.0,
+                    data: None,
+                })],
+            );
+        };
+        act(&mut app, "Engulfing");
+        act(&mut app, "Apply");
+        assert!(!app.indicator_settings.is_open());
+        settle(&mut app, &ctx);
+        let inputs = app.chart.indicator_mut(id).unwrap().inputs();
+        assert_eq!(
+            inputs
+                .iter()
+                .find(|input| input.id == "family_engulfing")
+                .unwrap()
+                .value,
+            InputValue::Toggle(false)
+        );
+        assert!(
+            inputs
+                .iter()
+                .all(|input| !input.id.starts_with("patterns ["))
+        );
+    }
+
     /// The demo's settings preview, cancel, apply and undo the fork type and left extension of Auto
     /// Pitchfork. Studies, template sets and layouts restore both, and those saved without them
     /// keep an Original fork that does not reach back, whatever a host's defaults are.
