@@ -215,15 +215,15 @@ impl Terminal {
             ) => self.user_action(Self::remove_all_studies),
             Action::DrawingToolbar(DrawingToolbarAction::HideAllIndicators) => {
                 // The toolbar belongs to the drawings group, so the toggle follows the chart:
-                // hide while any study shows, show once none does.
-                let hide = self
-                    .chart()
-                    .indicators()
-                    .any(|(_, study)| study.is_visible());
-                let ids: Vec<SeriesId> = self.chart().indicators().map(|(id, _)| id).collect();
+                // hide while any study shows, show once none does. The chart's group switches
+                // hide without touching each study's own visibility, and showing also lifts a
+                // hide of every study, as the action's docs describe.
+                let hide =
+                    !self.chart().indicators_hidden() && !self.chart().editable_indicators_hidden();
                 self.user_action(|terminal| {
-                    for id in ids {
-                        terminal.chart_mut().set_indicator_visible(id, !hide);
+                    terminal.chart_mut().set_editable_indicators_hidden(hide);
+                    if !hide {
+                        terminal.chart_mut().set_indicators_hidden(false);
                     }
                 });
             }
@@ -2148,7 +2148,8 @@ mod tests {
         );
     }
 
-    /// Guards that hiding all studies follows what the chart shows: it hides, then shows again.
+    /// Guards that hiding all studies follows what the chart shows: the group switches
+    /// alternate, and each study keeps its own visibility (#4797).
     #[test]
     fn hide_all_indicators_alternates() {
         let mut terminal = terminal();
@@ -2157,20 +2158,28 @@ mod tests {
                 .chart_mut()
                 .add_indicator(Box::new(SMA::new(period)));
         }
-        let visible = |terminal: &Terminal| {
+        let own_visibility = |terminal: &Terminal| {
             terminal
                 .chart()
                 .indicators()
                 .map(|(_, study)| study.is_visible())
                 .collect::<Vec<_>>()
         };
-        for shown in [false, true] {
-            terminal.run(Action::DrawingToolbar(
-                DrawingToolbarAction::HideAllIndicators,
-            ));
-            let visible = visible(&terminal);
-            assert!(visible.len() >= 2 && visible.iter().all(|v| *v == shown));
-        }
+        let own = own_visibility(&terminal);
+        assert!(own.len() >= 2 && own.iter().all(|v| *v));
+
+        terminal.run(Action::DrawingToolbar(
+            DrawingToolbarAction::HideAllIndicators,
+        ));
+        assert!(terminal.chart().editable_indicators_hidden());
+        assert_eq!(own_visibility(&terminal), own);
+
+        terminal.run(Action::DrawingToolbar(
+            DrawingToolbarAction::HideAllIndicators,
+        ));
+        assert!(!terminal.chart().editable_indicators_hidden());
+        assert!(!terminal.chart().indicators_hidden());
+        assert_eq!(own_visibility(&terminal), own);
     }
 
     /// Adding a volume study, applying its settings, and loading a template use the library's
