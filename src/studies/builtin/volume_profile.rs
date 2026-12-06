@@ -1310,33 +1310,47 @@ impl ProfileStudy {
     /// Takes the finer bars of each requested interval, replacing all of them from bar 0 and
     /// from the first changed chart bar on otherwise, so a reply for another interval is dropped.
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
+        let (from, times_changed) = self.update_bars(data, from);
         let mut old = std::mem::take(&mut self.fine);
+        let mut fine_changed = false;
         for timeframe in self.finer_intervals() {
             let Some(source) = sources.iter().find(|source| source.timeframe == timeframe) else {
                 continue;
             };
             let bars = match old.iter().position(|(held, _)| *held == timeframe) {
-                Some(at) if from > 0 && !data.is_empty() => {
+                Some(at) if from > 0 && !self.data.is_empty() && !old[at].1.is_empty() => {
                     let mut bars = old.swap_remove(at).1;
-                    let cut = self.open(data[from.min(data.len() - 1)].time);
+                    let cut = self.open(self.data[from.min(self.data.len() - 1)].time);
                     bars.truncate(bars.partition_point(|bar| bar.time < cut));
                     let skip = source.bars.partition_point(|bar| bar.time < cut);
                     bars.extend_from_slice(&source.bars[skip..]);
+                    if bars.is_empty() {
+                        fine_changed = true;
+                    }
                     bars
                 }
-                _ => source.bars.to_vec(),
+                Some(at) => {
+                    let prev_non_empty = !old.swap_remove(at).1.is_empty();
+                    let bars = source.bars.to_vec();
+                    if prev_non_empty != !bars.is_empty() {
+                        fine_changed = true;
+                    }
+                    bars
+                }
+                None => {
+                    let bars = source.bars.to_vec();
+                    if !bars.is_empty() {
+                        fine_changed = true;
+                    }
+                    bars
+                }
             };
             self.fine.push((timeframe, bars));
         }
-        // Profiles that read finer bars no longer held are estimated again from the start.
-        let lost = old.iter().any(|(timeframe, bars)| {
-            !bars.is_empty()
-                && !self
-                    .fine
-                    .iter()
-                    .any(|(held, bars)| held == timeframe && !bars.is_empty())
-        });
-        self.update(data, if lost { 0 } else { from });
+        // Profiles that read finer bars no longer held, or newly gained, are built again from the
+        // start.
+        fine_changed |= old.iter().any(|(_, bars)| !bars.is_empty());
+        self.finish_update(if fine_changed { 0 } else { from }, times_changed);
     }
 
     /// What each profile in `visible` was built from.
@@ -1484,6 +1498,7 @@ impl ProfileStudy {
     }
 
     fn calculate(&mut self, data: &[Bar]) {
+        self.held = None;
         self.data = data.to_vec();
         self.values = IndicatorValues::missing(data.len());
         self.developing.clear();
@@ -1494,7 +1509,7 @@ impl ProfileStudy {
         self.refresh_developing(0);
     }
 
-    fn update(&mut self, data: &[Bar], from: usize) {
+    fn update_bars(&mut self, data: &[Bar], from: usize) -> (usize, bool) {
         if data.is_empty() && !self.data.is_empty() {
             // Keeps requesting what it read, so the chart keeps those bars for the recompute.
             let held = self.finer_intervals().into_iter();
@@ -1502,6 +1517,8 @@ impl ProfileStudy {
                 held.map(|interval| (interval, self.data_start(Some(interval))))
                     .collect(),
             );
+        } else if !data.is_empty() {
+            self.held = None;
         }
         let from = from.min(data.len()).min(self.data.len());
         let times_changed = self.data.len() != data.len()
@@ -1511,6 +1528,24 @@ impl ProfileStudy {
                 .any(|(a, b)| a.time != b.time);
         self.data.truncate(from);
         self.data.extend_from_slice(&data[from..]);
+        // A change of instrument, bar calendar or events reaches the study as an update from bar 0
+        // over the same bars.
+        if times_changed
+            || from == 0
+            || (self.kind == Kind::Auto
+                && matches!(
+                    self.anchor,
+                    Anchor::Bars(
+                        AutoAnchor::HighestHigh | AutoAnchor::LowestLow | AutoAnchor::HighestVolume
+                    )
+                ))
+        {
+            self.refresh_ranges();
+        }
+        (from, times_changed)
+    }
+
+    fn finish_update(&mut self, from: usize, times_changed: bool) {
         self.cache.get_mut().retain_mut(|cached| {
             if cached.plot.bars.end.saturating_sub(1) > from {
                 return false;
@@ -1528,20 +1563,6 @@ impl ProfileStudy {
             }
             level.searched = level.searched.min(from);
         }
-        // A change of instrument, bar calendar or events reaches the study as an update from bar 0
-        // over the same bars.
-        if times_changed
-            || from == 0
-            || (self.kind == Kind::Auto
-                && matches!(
-                    self.anchor,
-                    Anchor::Bars(
-                        AutoAnchor::HighestHigh | AutoAnchor::LowestLow | AutoAnchor::HighestVolume
-                    )
-                ))
-        {
-            self.refresh_ranges();
-        }
         // Restore the previous endpoint to cumulative arithmetic when its range grows.
         // Finer inputs also stop at the changed bar's open.
         let developing_from = if times_changed {
@@ -1550,6 +1571,11 @@ impl ProfileStudy {
             from
         };
         self.refresh_developing(developing_from);
+    }
+
+    fn update(&mut self, data: &[Bar], from: usize) {
+        let (from, times_changed) = self.update_bars(data, from);
+        self.finish_update(from, times_changed);
     }
 
     /// The profile of chart bars `range`, from the finer bars `fine` its profile reads where
@@ -6568,6 +6594,195 @@ mod rendering_tests {
                 "{case}"
             );
         }
+
+        // Fresh update_data without a prior calculate picks up matching finer bars at once.
+        let chart_bars = |n: i64| -> Vec<Bar> {
+            (0..n)
+                .map(|i| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::hours(i),
+                        100.0,
+                        110.0,
+                        100.0,
+                        110.0,
+                        100.0,
+                    )
+                })
+                .collect()
+        };
+        let fine_bars = |hours: i64, step_minutes: i64, low: f64, high: f64| -> Vec<Bar> {
+            let per_hour = 60 / step_minutes;
+            let volume = 100.0 / per_hour as f64;
+            (0..hours * per_hour)
+                .map(|i| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + TimeDelta::minutes(i * step_minutes),
+                        low,
+                        high,
+                        low,
+                        high,
+                        volume,
+                    )
+                })
+                .collect()
+        };
+        fn make_source(timeframe: Timeframe, bars: &[Bar]) -> StudyData<'_> {
+            StudyData {
+                request: StudyDataRequest {
+                    symbol: String::new(),
+                    timeframe: Some(timeframe),
+                    metric: None,
+                },
+                bars,
+                clock: BarClock::new(timeframe),
+                instrument: None,
+                timeframe,
+                chart: None,
+            }
+        }
+        let assert_same_output =
+            |label: &str, actual: &VolProfileFixed, fresh: &VolProfileFixed, len: usize| {
+                assert_eq!(
+                    actual.data_requests(),
+                    fresh.data_requests(),
+                    "{label}: requests"
+                );
+                assert_eq!(
+                    actual.profile_inputs(0..len),
+                    fresh.profile_inputs(0..len),
+                    "{label}: inputs"
+                );
+                for line in 0..3 {
+                    for bar in 0..len {
+                        assert_eq!(
+                            actual.values().value(line, bar),
+                            fresh.values().value(line, bar),
+                            "{label}: line {line} bar {bar}"
+                        );
+                    }
+                }
+                let actual_profiles = actual.volume_profiles(0..len);
+                let fresh_profiles = fresh.volume_profiles(0..len);
+                assert_eq!(
+                    actual_profiles.len(),
+                    fresh_profiles.len(),
+                    "{label}: profile count"
+                );
+                for (a, b) in actual_profiles.iter().zip(&fresh_profiles) {
+                    assert_eq!(a.bars, b.bars, "{label}: bars");
+                    assert_eq!(a.profile.volume(), b.profile.volume(), "{label}: volumes");
+                    assert_eq!(
+                        a.profile.poc_and_value_area(0.70),
+                        b.profile.poc_and_value_area(0.70),
+                        "{label}: poc/va"
+                    );
+                }
+            };
+
+        let two = chart_bars(2);
+        let two_min1 = [
+            Bar::new(DateTime::UNIX_EPOCH, 100.0, 100.9, 100.0, 100.9, 100.0),
+            Bar::new(
+                DateTime::UNIX_EPOCH + TimeDelta::minutes(1),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + TimeDelta::hours(1),
+                100.0,
+                100.9,
+                100.0,
+                100.9,
+                100.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + TimeDelta::minutes(61),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+        ];
+        let instrument = Instrument::new("MAIN").with_supported_timeframes([Min1, Min5]);
+        let mut fresh_update = VolProfileFixed::new(10);
+        fresh_update.set_timeframe(Hour1);
+        fresh_update.set_instrument(Some(&instrument));
+        fresh_update.update_data(&two, 0, &[make_source(Min1, &two_min1)]);
+        assert_eq!(fresh_update.profile_inputs(0..2)[0].coverage, 1.0);
+        assert!((fresh_update.volume_profiles(0..2)[0].profile.volume()[0] - 200.0).abs() < 1e-6);
+
+        let mut baseline = VolProfileFixed::new(10);
+        baseline.set_timeframe(Hour1);
+        baseline.set_instrument(Some(&instrument));
+        baseline.calculate(&two);
+        baseline.update_data(&two, 0, &[make_source(Min1, &two_min1)]);
+        assert_same_output("fresh update_data", &fresh_update, &baseline, 2);
+
+        // Incremental updates crossing the 83 -> 84 hour (Min1 -> Min5) boundary drop Min1 and
+        // recompute developing values and profiles from bar 0, both before and with Min5 present.
+        let hourly_84 = chart_bars(84);
+        let min1_84 = fine_bars(84, 1, 100.0, 100.09);
+        let min5_84 = fine_bars(84, 5, 109.1, 109.9);
+        for with_min5 in [false, true] {
+            let mut inc = VolProfileFixed::new(10);
+            inc.set_timeframe(Hour1);
+            inc.set_instrument(Some(&instrument));
+            inc.calculate(&hourly_84[..83]);
+            inc.update_data(&hourly_84[..83], 0, &[make_source(Min1, &min1_84)]);
+            assert_eq!(inc.profile_inputs(0..83)[0].coverage, 1.0);
+
+            let mut sources = vec![make_source(Min1, &min1_84)];
+            if with_min5 {
+                sources.push(make_source(Min5, &min5_84));
+            }
+            inc.update_data(&hourly_84, 83, &sources);
+
+            let mut fresh = VolProfileFixed::new(10);
+            fresh.set_timeframe(Hour1);
+            fresh.set_instrument(Some(&instrument));
+            fresh.calculate(&hourly_84);
+            fresh.update_data(&hourly_84, 0, &sources);
+            assert_eq!(
+                inc.profile_inputs(0..84)[0].coverage,
+                if with_min5 { 1.0 } else { 0.0 }
+            );
+            assert_same_output(
+                if with_min5 {
+                    "83->84 with Min5"
+                } else {
+                    "83->84 before Min5"
+                },
+                &inc,
+                &fresh,
+                84,
+            );
+        }
+
+        // Incremental update crossing the 1,249 -> 1,250 hour (Min15 -> None) budget boundary
+        // drops Min15 and recomputes developing values and profiles from bar 0.
+        let hourly_1250 = chart_bars(1250);
+        let min15_1250 = fine_bars(1250, 15, 100.0, 100.09);
+        let min15_instrument = Instrument::new("MAIN").with_supported_timeframes([Min15]);
+        let mut inc = VolProfileFixed::new(10);
+        inc.set_timeframe(Hour1);
+        inc.set_instrument(Some(&min15_instrument));
+        inc.calculate(&hourly_1250[..1249]);
+        inc.update_data(&hourly_1250[..1249], 0, &[make_source(Min15, &min15_1250)]);
+        assert_eq!(inc.profile_inputs(0..1249)[0].coverage, 1.0);
+        inc.update_data(&hourly_1250, 1249, &[make_source(Min15, &min15_1250)]);
+
+        let mut fresh = VolProfileFixed::new(10);
+        fresh.set_timeframe(Hour1);
+        fresh.set_instrument(Some(&min15_instrument));
+        fresh.calculate(&hourly_1250);
+        fresh.update_data(&hourly_1250, 0, &[make_source(Min15, &min15_1250)]);
+        assert!(inc.data_requests().is_empty());
+        assert_eq!(inc.profile_inputs(0..1250)[0].coverage, 0.0);
+        assert_same_output("1249->1250 budget drop", &inc, &fresh, 1250);
     }
     /// A new auto anchored profile finds its extreme in the last 14 bars.
     #[test]

@@ -4051,4 +4051,94 @@ pub(super) mod tests {
             assert_eq!(requests[0].timeframe, Some(expected));
         }
     }
+
+    /// Adding a fixed range volume profile immediately uses already-held study data, both when
+    /// supplied through `set_study_data` beforehand and when another study already holds it.
+    #[test]
+    fn fixed_profile_added_with_preloaded_study_data_reads_finer_bars_immediately() {
+        use crate::studies::{Indicator, VolProfileFixed, VolProfileSession};
+        let chart_bars: Vec<Bar> = (0..2)
+            .map(|h| {
+                Bar::new(
+                    DateTime::UNIX_EPOCH + Duration::hours(h),
+                    100.0,
+                    110.0,
+                    100.0,
+                    110.0,
+                    100.0,
+                )
+            })
+            .collect();
+        let min1_bars = vec![
+            Bar::new(DateTime::UNIX_EPOCH, 100.0, 100.9, 100.0, 100.9, 100.0),
+            Bar::new(
+                DateTime::UNIX_EPOCH + Duration::minutes(1),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + Duration::hours(1),
+                100.0,
+                100.9,
+                100.0,
+                100.9,
+                100.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + Duration::minutes(61),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+        ];
+        let instrument =
+            Instrument::new("MAIN").with_supported_timeframes([Timeframe::Min1, Timeframe::Min5]);
+        let min1_request = StudyDataRequest {
+            symbol: "MAIN".into(),
+            timeframe: Some(Timeframe::Min1),
+            metric: None,
+        };
+        let row0 = |chart: &Chart, id: crate::widget::SeriesId| {
+            let study = chart.indicators().find(|(c, _)| *c == id).unwrap().1;
+            study.volume_profiles(0..2)[0].profile.volume()[0]
+        };
+
+        // Case 1: host supplies study data before adding VolProfileFixed.
+        let mut chart = Chart::new(crate::model::BarData::from_bars(chart_bars.clone()));
+        chart.set_symbol("MAIN");
+        chart.set_timeframe(Timeframe::Hour1);
+        chart.set_instrument(Some(instrument.clone()));
+        chart.set_study_data(min1_request.clone(), min1_bars.clone(), None);
+        let id = chart.add_indicator(Box::new(VolProfileFixed::new(10)));
+        assert!((row0(&chart, id) - 200.0).abs() < 1e-6);
+        let ctx = egui::Context::default();
+        crate::widget::test_frames::frame(&ctx, &mut chart, 0.0, Vec::new());
+        assert!((row0(&chart, id) - 200.0).abs() < 1e-6);
+
+        // Case 2: another study already holds Min1 across frames before VolProfileFixed is added.
+        let mut shared = Chart::new(crate::model::BarData::from_bars(chart_bars));
+        shared.set_symbol("MAIN");
+        shared.set_timeframe(Timeframe::Hour1);
+        shared.set_instrument(Some(instrument));
+        let mut session = VolProfileSession::default();
+        session
+            .set_input(
+                "source_interval",
+                InputValue::Timeframe(Some(Timeframe::Min1)),
+            )
+            .unwrap();
+        shared.add_indicator(Box::new(session));
+        shared.set_study_data(min1_request.clone(), min1_bars, None);
+        crate::widget::test_frames::frame(&ctx, &mut shared, 0.0, Vec::new());
+        assert_eq!(shared.study_data_requests(), [min1_request]);
+        let id = shared.add_indicator(Box::new(VolProfileFixed::new(10)));
+        assert!((row0(&shared, id) - 200.0).abs() < 1e-6);
+        crate::widget::test_frames::frame(&ctx, &mut shared, 1.0, Vec::new());
+        assert!((row0(&shared, id) - 200.0).abs() < 1e-6);
+    }
 }
