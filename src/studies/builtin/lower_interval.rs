@@ -592,17 +592,36 @@ mod tests {
                 "{name} on {chart}, on the chart"
             );
         }
-        // A literal default template on origin/main 50da7fab2 keeps Auto with the switch off.
-        let saved = r#"{"name":"Up/Down Volume","inputs":[["lower_interval",{"Timeframe":null}],["custom_interval",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.UpDownVolume.html","plots":[{"color":[30,70,32,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[97,22,28,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"Dashes","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[2,4,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
-        let template: StudyTemplate = serde_json::from_str(saved).unwrap();
-        let mut restored = template.create_with(&factory).unwrap();
-        restored.set_bar_clock(&BarClock::new(Timeframe::Day1));
-        assert_eq!(restored.settings(), template.settings);
-        let inputs = restored.inputs();
-        for (id, value) in &template.inputs {
-            assert_eq!(&inputs.iter().find(|i| i.id == *id).unwrap().value, value);
+        // Literal default templates keep Auto with the switch off, and read it once the switch is
+        // on: Up/Down Volume from origin/main 50da7fab2, Volume Delta from origin/main 88b1cfc56.
+        for saved in [
+            r#"{"name":"Up/Down Volume","inputs":[["lower_interval",{"Timeframe":null}],["custom_interval",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.UpDownVolume.html","plots":[{"color":[30,70,32,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[97,22,28,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"Dashes","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[2,4,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            r#"{"name":"Volume Delta","inputs":[["lower_interval",{"Timeframe":null}],["custom_interval",{"Toggle":false}],["aggregation",{"Choice":0}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolumeDelta.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[8,153,129,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        ] {
+            let template: StudyTemplate = serde_json::from_str(saved).unwrap();
+            let mut restored = template.create_with(&factory).unwrap();
+            restored.set_bar_clock(&BarClock::new(Timeframe::Day1));
+            assert_eq!(restored.settings(), template.settings, "{}", template.name);
+            let inputs = restored.inputs();
+            for (id, value) in &template.inputs {
+                assert_eq!(
+                    &inputs.iter().find(|i| i.id == *id).unwrap().value,
+                    value,
+                    "{}: {id}",
+                    template.name
+                );
+            }
+            assert_eq!(restored.data_requests()[0].timeframe, Some(Timeframe::Min5));
+            restored
+                .set_input("custom_interval", InputValue::Toggle(true))
+                .unwrap();
+            assert_eq!(
+                restored.data_requests()[0].timeframe,
+                Some(Timeframe::Min5),
+                "{}",
+                template.name
+            );
         }
-        assert_eq!(restored.data_requests()[0].timeframe, Some(Timeframe::Min5));
         // Saves that omit the interval read Auto, as they did before new studies held one minute.
         for name in ["Volume Delta", "Cumulative Volume Delta"] {
             let mut study = factory.create(name).unwrap();
