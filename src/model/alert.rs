@@ -421,6 +421,11 @@ pub struct AlertStudy {
     pub name: String,
     /// Typed parameters, including auxiliary symbols and intervals.
     pub inputs: Vec<(String, super::InputValue)>,
+    /// The [`definition`](crate::studies::Indicator::definition) the study had when the alert
+    /// was created, such as a script's source, from which the alert rebuilds it; `None` for a
+    /// study resolved by [`name`](Self::name) alone, and in alerts saved without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
 }
 
 impl AlertStudy {
@@ -441,7 +446,22 @@ impl AlertStudy {
             id,
             name: name.into(),
             inputs,
+            definition: None,
         }
+    }
+
+    /// The same study, rebuilt from `definition` rather than from its name alone.
+    ///
+    /// ```
+    /// use egui_charts::model::AlertStudy;
+    ///
+    /// let study = AlertStudy::new(0, "Signals", Vec::new())
+    ///     .with_definition("plot(\"Close\", close);");
+    /// assert_eq!(study.definition.as_deref(), Some("plot(\"Close\", close);"));
+    /// ```
+    pub fn with_definition(mut self, definition: impl Into<String>) -> Self {
+        self.definition = Some(definition.into());
+        self
     }
 }
 

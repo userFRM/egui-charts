@@ -875,6 +875,16 @@ pub trait Indicator: Send + ConcreteStudy {
         false
     }
 
+    /// The text a host rebuilds this study from, such as the source of a script, or `None`, the
+    /// default, for a study the factory recreates from its
+    /// [`registered_name`](Self::registered_name) alone. An alert saves it with the study, and
+    /// `services::AlertEvaluator` rebuilds the study from it through
+    /// `IndicatorFactory::set_definitions`, so that the alert keeps calculating the version it was
+    /// created with after the host registers another study under the same name.
+    fn definition(&self) -> Option<&str> {
+        None
+    }
+
     /// Report `defaults`, values keyed by input id, as the [`default`](super::StudyInput::default)
     /// of the matching [`inputs`](Self::inputs) that accept them, so that resetting the inputs
     /// restores them. `IndicatorFactory` passes the inputs a study it creates under the host's

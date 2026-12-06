@@ -11,7 +11,9 @@
 //! Use [`Strategy::study_inputs`] and [`Strategy::set_input`] to edit bounded parameters before
 //! a run, then [`Strategy::validate_inputs`] to check them together. Gap and inside/outside
 //! strategies take the host instrument's `tick_size` input; their exits are distances from the
-//! actual position fill price. The engine's settings supply size and pyramiding. Built-ins ignore
+//! actual position fill price. The engine's settings supply size and pyramiding; a strategy can
+//! suggest them and its other account and cost properties through
+//! [`Strategy::default_properties`]. Built-ins ignore
 //! fill callbacks; live tick recalculation follows the run settings.
 //!
 //! [`Backtest::update`] retains the execution state as the host appends bars or changes the
@@ -35,5 +37,5 @@ pub(crate) use backtest::{same_bars, valid_bar};
 
 pub use backtest::{
     Backtest, BacktestSettings, Commission, OrderSize, OrderTag, Slippage, Strategy, StrategyAlert,
-    StrategyAlertFrequency, StrategyContext, StrategyFill,
+    StrategyAlertFrequency, StrategyContext, StrategyFill, StrategyProperties,
 };

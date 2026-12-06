@@ -3,7 +3,8 @@
 //! Lists the loaded bars with their volume and the visible study plots, aligned by chart time.
 //! Prices read as the status line and the data window write them, in the chart's price format,
 //! while Export CSV writes the shown columns, with the table's time and price choices, as plain
-//! numbers, as [`Chart::export_csv`] does.
+//! numbers, as [`Chart::export_csv`] does. Source times read as RFC 3339 or UNIX seconds, as
+//! chosen, in the table, Copy and Export CSV alike.
 //! It follows the chart it is shown with, including its replay cutoff, and loads nothing: only
 //! bars already loaded appear. The host opens it from
 //! [`ContextMenuAction::OpenDataTable`](crate::ui::context_menu::ContextMenuAction::OpenDataTable)
@@ -280,6 +281,13 @@ impl DataTableDialog {
                     &mut options.include_display_time,
                     l10n::text(ui.ctx(), "Display time"),
                 );
+                for (format, name) in [
+                    (crate::widget::DataTimeFormat::Rfc3339, "ISO time"),
+                    (crate::widget::DataTimeFormat::UnixSeconds, "UNIX timestamp"),
+                ] {
+                    ui.radio_value(&mut options.time_format, format, l10n::text(ui.ctx(), name));
+                }
+                ui.separator();
                 for (index, (header, column)) in table.headers.iter().zip(columns).enumerate() {
                     if is_time(index) {
                         continue;
@@ -1242,9 +1250,10 @@ mod tests {
         assert_eq!(shown(&dialog, &chart), ["Other"]);
     }
 
-    /// The Columns menu chooses the source and display time columns and the open, high and low
-    /// of an added line, and the shown table, Copy and Export CSV follow the same choices and
-    /// column identities: a close turned off stays off when the other prices are added.
+    /// The Columns menu chooses the source and display time columns, the source time format and
+    /// the open, high and low of an added line, and the shown table, Copy and Export CSV follow
+    /// the same choices and column identities: a close turned off stays off when the other prices
+    /// are added.
     #[test]
     fn time_and_price_choices_reach_copy_and_export_alike() {
         use egui::Role;
@@ -1306,26 +1315,40 @@ mod tests {
             "time\topen\thigh\tlow\tclose\tvolume\tB\n\
              2024-01-02T01:00:00+00:00\t10.00\t10.00\t10.00\t10.00\t1\t110.00"
         );
-        for label in ["B", "Display time", "Added series OHLC", "Source time"] {
+        let choose = |h: &mut Harness<'_, (DataTableDialog, Vec<DataTableAction>)>,
+                      role: Role,
+                      label: &str| {
             if h.query_by_role_and_label(Role::CheckBox, "Source time")
                 .is_none()
             {
                 h.get_by_label("Columns").click();
                 h.run();
             }
-            h.get_by_role_and_label(Role::CheckBox, label).click();
+            h.get_by_role_and_label(role, label).click();
             h.run();
+        };
+        for label in ["B", "Display time", "Added series OHLC", "Source time"] {
+            choose(&mut h, Role::CheckBox, label);
         }
+        let export = |h: &mut Harness<'_, (DataTableDialog, Vec<DataTableAction>)>| {
+            h.get_by_label("Export CSV").click();
+            h.step();
+            let Some(DataTableAction::Export(csv)) = h.state_mut().1.pop() else {
+                panic!("expected a CSV export");
+            };
+            csv.lines().take(2).collect::<Vec<_>>().join("\n")
+        };
         let expected = "display time\topen\thigh\tlow\tclose\tvolume\tB: open\tB: high\tB: low\n\
                         2024-01-02T02:00:00+01:00\t10.00\t10.00\t10.00\t10.00\t1\t109.500\t111.125\t109.000";
         assert_eq!(copy(&mut h), expected);
-        h.get_by_label("Export CSV").click();
-        h.step();
-        let Some(DataTableAction::Export(csv)) = h.state_mut().1.pop() else {
-            panic!("expected a CSV export");
-        };
-        let csv: Vec<_> = csv.lines().take(2).collect();
-        assert_eq!(csv.join("\n"), expected.replace('\t', ","));
+        assert_eq!(export(&mut h), expected.replace('\t', ","));
+        // UNIX seconds reach the source time column of the table, Copy and Export CSV alike.
+        choose(&mut h, Role::CheckBox, "Source time");
+        choose(&mut h, Role::RadioButton, "UNIX timestamp");
+        let expected = "time\tdisplay time\topen\thigh\tlow\tclose\tvolume\tB: open\tB: high\tB: low\n\
+                        1704157200\t2024-01-02T02:00:00+01:00\t10.00\t10.00\t10.00\t10.00\t1\t109.500\t111.125\t109.000";
+        assert_eq!(copy(&mut h), expected);
+        assert_eq!(export(&mut h), expected.replace('\t', ","));
     }
 
     /// The dialog and Copy write prices as the data window writes them, for the main series, an

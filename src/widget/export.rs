@@ -133,7 +133,8 @@ pub struct DataExportOptions {
     /// List the source time column first: the time each row's bar carries, in RFC 3339 in UTC
     /// (`+00:00`), with the subseconds it holds, in every display zone and value mode. On a
     /// [horizontal scale](Chart::set_horizontal_scale) other than time, the key as the crosshair
-    /// label reads it. Defaults to `true`.
+    /// label reads it. Defaults to `true`. Written in the [`time_format`](Self::time_format)
+    /// chosen.
     pub include_time: bool,
     /// List the display time column after the source time: the time of each row as the chart
     /// dates it, in RFC 3339 with the UTC offset of that zone at that instant, so rows on either
@@ -141,6 +142,8 @@ pub struct DataExportOptions {
     /// [`Chart::format_time`] reads in UTC keep their trading date there. On a horizontal scale
     /// other than time, the key as the crosshair label reads it. Defaults to `false`.
     pub include_display_time: bool,
+    /// How the source time column writes times. Defaults to [`DataTimeFormat::Rfc3339`].
+    pub time_format: DataTimeFormat,
     /// List the main series' open, high, low, close and volume. Defaults to `true`.
     pub include_main_series: bool,
     /// List the open, high, low and close of every visible added series, also of one drawn
@@ -170,6 +173,7 @@ impl Default for DataExportOptions {
             to: None,
             include_time: true,
             include_display_time: false,
+            time_format: DataTimeFormat::Rfc3339,
             include_main_series: true,
             include_added_series_ohlc: false,
             include_hidden_studies: false,
@@ -180,7 +184,8 @@ impl Default for DataExportOptions {
     }
 }
 
-/// How [`DataExportOptions`] writes values. Times are written the same way in every mode.
+/// How [`DataExportOptions`] writes values. Times are written the same way in every mode; see
+/// [`DataTimeFormat`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataValues {
@@ -194,11 +199,29 @@ pub enum DataValues {
     Raw,
 }
 
+/// How [`DataExportOptions`] writes the source time column, [`DataColumn::Time`]. The display
+/// time column and the keys of a [horizontal scale](Chart::set_horizontal_scale) other than time
+/// are written the same way in both formats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DataTimeFormat {
+    /// RFC 3339 in UTC, such as `2024-01-02T14:30:00+00:00`, with the fraction of a second the
+    /// time holds in 3, 6 or 9 digits.
+    #[default]
+    Rfc3339,
+    /// UNIX time: seconds since 1970-01-01T00:00:00Z, negative before it, such as `1704205800`
+    /// for 2024-01-02T14:30:00Z and `-0.500` for 1969-12-31T23:59:59.5Z, with the fraction of a
+    /// second the time holds in 3, 6 or 9 digits, as [`Rfc3339`](Self::Rfc3339) writes it, so
+    /// the cell reads back as the same instant.
+    UnixSeconds,
+}
+
 /// What a column of a [`DataTable`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataColumn {
-    /// The source time of each row, in UTC, or the key of a horizontal scale other than time.
+    /// The source time of each row, in UTC as [`DataTimeFormat`] writes it, or the key of a
+    /// horizontal scale other than time.
     Time,
     /// The time of each row as the chart dates it, with the offset of that zone, or the key of
     /// a horizontal scale other than time.
@@ -412,6 +435,24 @@ impl Chart {
         }
     }
 
+    /// `time` as UNIX seconds, as [`DataTimeFormat::UnixSeconds`] describes.
+    fn unix_seconds(time: DateTime<Utc>) -> String {
+        // Nanoseconds in i128 hold chrono's whole range; a leap second carries into the next.
+        let nanos = i128::from(time.timestamp()) * 1_000_000_000
+            + i128::from(time.timestamp_subsec_nanos());
+        let sign = if nanos < 0 { "-" } else { "" };
+        let (whole, fraction) = (
+            nanos.unsigned_abs() / 1_000_000_000,
+            nanos.unsigned_abs() % 1_000_000_000,
+        );
+        match fraction {
+            0 => format!("{sign}{whole}"),
+            f if f % 1_000_000 == 0 => format!("{sign}{whole}.{:03}", f / 1_000_000),
+            f if f % 1_000 == 0 => format!("{sign}{whole}.{:06}", f / 1_000),
+            f => format!("{sign}{whole}.{f:09}"),
+        }
+    }
+
     /// The export time above an image: the date and clock with seconds as the chart writes
     /// times, also on daily bars, in its display zone and followed by the zone's name, as the
     /// bottom toolbar's clock names it.
@@ -438,7 +479,8 @@ impl Chart {
     /// Recalculates copies of the studies so streaming updates and pending refreshes are included
     /// without altering the live chart. Price-based charts export source-bar calculations, aligned
     /// by source index and plot displacement, rather than mixing element values with source bars.
-    /// The time column writes each bar's own time in UTC with the subseconds it holds;
+    /// The time column writes each bar's own time in UTC with the subseconds it holds, and
+    /// [`DataExportOptions::time_format`] writes it as UNIX seconds instead;
     /// [`DataExportOptions::include_display_time`] adds the time as the chart dates it, with the
     /// offset of that zone, including DST changes, so a bar of a day or longer keeps the date the
     /// chart gives it. On a [horizontal scale](Self::set_horizontal_scale) other than time, keys
@@ -484,7 +526,7 @@ impl Chart {
 
     /// [`Self::data_table`] of the rows, columns and values `options` chooses: the rows whose
     /// time is in `from..=to`, the source and display time and main series columns only when
-    /// asked, the studies
+    /// asked, the source time as RFC 3339 or UNIX seconds, the studies
     /// listed by id, hidden studies and plots when asked, the rows past the last bar on which a
     /// displaced plot draws a value when asked, and values plain, as displayed or raw. Each
     /// value keeps the decimals it takes in the full table, and [`DataTable::columns`] names
@@ -768,10 +810,10 @@ impl Chart {
         for (index, time, bar) in listed {
             let mut row = Vec::with_capacity(header.len());
             if options.include_time {
-                row.push(if self.horizontal_scale.is_some() {
-                    self.format_time(time)
-                } else {
-                    time.to_rfc3339()
+                row.push(match (&self.horizontal_scale, options.time_format) {
+                    (Some(_), _) => self.format_time(time),
+                    (None, DataTimeFormat::UnixSeconds) => Self::unix_seconds(time),
+                    (None, DataTimeFormat::Rfc3339) => time.to_rfc3339(),
                 });
             }
             if options.include_display_time {
@@ -1847,6 +1889,72 @@ mod tests {
             if columns == both {
                 assert_eq!(table.headers, ["time", "display time"], "{case}");
             }
+        }
+    }
+
+    /// UNIX seconds write each source instant exactly: whole seconds as an integer, a fraction
+    /// in 3, 6 or 9 digits, and before 1970 the signed instant, not the floored second plus its
+    /// fraction. The display zone does not reach the cell, and the display column keeps RFC 3339.
+    #[test]
+    fn unix_seconds_write_each_source_instant_with_its_fraction() {
+        use crate::model::{Bar, BarData};
+        for (time, unix, display) in [
+            (
+                "2024-01-02T14:30:00Z",
+                "1704205800",
+                "2024-01-02T15:30:00+01:00",
+            ),
+            (
+                "2024-11-03T05:30:00.125Z",
+                "1730611800.125",
+                "2024-11-03T06:30:00.125+01:00",
+            ),
+            (
+                "2024-01-02T14:30:00.000123Z",
+                "1704205800.000123",
+                "2024-01-02T15:30:00.000123+01:00",
+            ),
+            (
+                "2024-01-02T14:30:00.000000001Z",
+                "1704205800.000000001",
+                "2024-01-02T15:30:00.000000001+01:00",
+            ),
+            ("1970-01-01T00:00:00Z", "0", "1970-01-01T01:00:00+01:00"),
+            (
+                "1969-12-31T23:59:59.5Z",
+                "-0.500",
+                "1970-01-01T00:59:59.500+01:00",
+            ),
+            (
+                "1969-12-31T23:59:58.999999Z",
+                "-1.000001",
+                "1970-01-01T00:59:58.999999+01:00",
+            ),
+            (
+                "1969-12-31T00:00:00Z",
+                "-86400",
+                "1969-12-31T01:00:00+01:00",
+            ),
+        ] {
+            let bar_time = DateTime::parse_from_rfc3339(time).unwrap().to_utc();
+            let mut chart = Chart::new(BarData::from_bars(vec![Bar::new(
+                bar_time, 10.0, 10.0, 10.0, 10.0, 1.0,
+            )]));
+            chart.chart_options.time_scale.timezone =
+                crate::scales::TimezoneMode::Timezone("+01:00".parse().unwrap());
+            let table = chart.data_table_with(&DataExportOptions {
+                include_main_series: false,
+                include_display_time: true,
+                time_format: DataTimeFormat::UnixSeconds,
+                ..Default::default()
+            });
+            assert_eq!(
+                table.columns,
+                [DataColumn::Time, DataColumn::DisplayTime],
+                "{time}"
+            );
+            assert_eq!(table.headers, ["time", "display time"], "{time}");
+            assert_eq!(table.rows, [[unix, display]], "{time}");
         }
     }
 
