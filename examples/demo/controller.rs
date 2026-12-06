@@ -20838,6 +20838,155 @@ mod tests {
         assert!(notice.bottom() <= kind.rect().top(), "{notice:?}");
     }
 
+    /// The account panel's Modify and the chart order label's Modify order both open a working
+    /// trailing stop in the order ticket, whose trailing distance the dialog it replaced could not
+    /// change; each confirmed change reaches the paper account as one modification of the same
+    /// working order.
+    #[test]
+    fn the_account_panels_modify_opens_the_ticket_for_a_trailing_stop() {
+        use egui::accesskit::Role;
+        use egui_charts::model::{
+            OrderId, OrderRequest, OrderSide, OrderType, TimeInForce, TrailDistance,
+        };
+        use egui_kittest::kittest::NodeT as _;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+        let symbol = app.chart.symbol().to_owned();
+        let bars = app.chart.bars(SeriesId::MAIN);
+        let last = bars.iter().rfind(|bar| !bar.is_whitespace()).unwrap().close;
+        let tick = app
+            .chart
+            .instrument()
+            .and_then(|instrument| instrument.tick_size)
+            .unwrap_or(0.01);
+        app.paper.set_price(&symbol, last);
+        let trailing = |ticks: f64| OrderType::TrailingStop {
+            distance: TrailDistance::Price(ticks * tick),
+            activation: None,
+        };
+        let mut request = OrderRequest::new(&symbol, OrderSide::Buy, 3.0, trailing(5.0));
+        request.time_in_force = TimeInForce::GoodTillCancelled;
+        let (answer, reply) = egui_charts::data::ReplyReader::<OrderId>::new();
+        egui_charts::services::Broker::place(&*app.paper, request, reply);
+        let id = answer
+            .take()
+            .expect("trailing reply")
+            .expect("working trailing stop");
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_label("Orders 1").click_accesskit();
+        h.run_steps(2);
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        h.get_by_role_and_label(Role::Button, "Modify order")
+            .click_accesskit();
+        h.run_steps(3);
+        let near = |text: Option<String>, ticks: f64| {
+            text.and_then(|text| text.parse::<f64>().ok())
+                .is_some_and(|value| (value - ticks * tick).abs() < tick / 2.0)
+        };
+        let edit_and_confirm =
+            |h: &mut Harness<'_, Box<DemoApp>>, from_ticks: f64, to_ticks: f64, pencil| {
+                h.get_by_label(&format!("Modifying order {}", id.0));
+                let distance = h
+                    .query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the trailing distance field");
+                distance.focus();
+                // A focused field keeps repainting for its cursor, so the frames are counted.
+                h.run_steps(2);
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+                h.query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the focused trailing distance field")
+                    .type_text(&format!("{}", to_ticks * tick));
+                h.run_steps(2);
+                assert!(
+                    h.query_all_by_role(Role::TextInput)
+                        .any(|node| near(node.value(), to_ticks)),
+                    "the updated trailing distance field"
+                );
+                h.query_all_by_role(Role::Button)
+                    .find(|node| {
+                        (node.accesskit_node().label())
+                            .is_some_and(|label| label.starts_with("Modify order "))
+                    })
+                    .expect("the ticket's Modify order button")
+                    .click_accesskit();
+                h.run_steps(3);
+                h.get_by_role_and_label(Role::Button, "Discard");
+                // The confirmation's button shares its name with the row's pencil.
+                h.query_all_by_role_and_label(Role::Button, "Modify order")
+                    .find(|node| node.rect() != pencil)
+                    .expect("the confirmation")
+                    .click_accesskit();
+                h.run_steps(3);
+                let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+                let working = saved["working"].as_array().unwrap();
+                assert_eq!(working.len(), 1, "{working:?}");
+                assert_eq!(working[0]["id"], serde_json::json!(id.0));
+                let changed: OrderType =
+                    serde_json::from_value(working[0]["request"]["order_type"].clone()).unwrap();
+                let OrderType::TrailingStop {
+                    distance: TrailDistance::Price(distance),
+                    activation: None,
+                } = changed
+                else {
+                    panic!("{changed:?}");
+                };
+                assert!((distance - to_ticks * tick).abs() < 1e-9, "{distance}");
+            };
+        edit_and_confirm(&mut h, 5.0, 8.0, pencil);
+
+        // Now modify the same working order through the chart order label's context menu.
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        let mapping = h.state().chart.get_chart_mapping();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Trailing stop" => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    mapping.rect.contains(rect.center()).then(|| rect.center())
+                }
+                _ => None,
+            })
+            .expect("the trailing stop label on the chart");
+        h.hover_at(label);
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: label,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(3);
+        // Pointer click closes the chart's context menu popup when triggering Modify order.
+        h.query_all_by_role_and_label(Role::Button, "Modify order")
+            .find(|node| node.rect() != pencil)
+            .expect("the chart menu's Modify order entry")
+            .click();
+        h.run_steps(3);
+        edit_and_confirm(&mut h, 8.0, 11.0, pencil);
+    }
+
     /// A day picked in the dialog is a day on the chart's clock. New York is five hours behind
     /// UTC in November, so its 10 November starts at 05:00 UTC, and the days 9 and 10 November
     /// run from 05:00 UTC on the 9th to 05:00 UTC on the 11th.
