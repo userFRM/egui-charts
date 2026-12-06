@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- The terminal's date range buttons, 1D through All, keep the chart's configured right margin after the newest bar instead of leaving half an empty slot. ([#4803](https://github.com/userFRM/egui-charts/issues/4803))
+
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
 - Footprints show known live quantities from a mid-minute stream immediately, with a partial marker, live side totals and a dashed provisional POC. Session Volume Profile includes these known contributions with its partial note. Certified history replaces provisional rows without counting executions twice.
