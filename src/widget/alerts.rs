@@ -494,8 +494,11 @@ impl Chart {
                 }
                 self.study_alert_level_pane(sid, study)
             }),
-            AlertSource::Study { id, .. } => {
+            AlertSource::Study { id, output } => {
                 let (sid, study) = self.alert_level_study(alert, id)?;
+                if !study_output_drawn(study, *output) {
+                    return None;
+                }
                 self.study_alert_level_pane(sid, study)
             }
             AlertSource::StudyCondition { .. }
@@ -646,11 +649,31 @@ impl Chart {
         sid: SeriesId,
         study: &'a dyn crate::studies::Indicator,
     ) -> Option<LevelPane<'a>> {
-        if !self.is_series_visible(sid) || (study.is_volume() && !self.chart_type.supports_volume())
+        if !self.is_series_visible(sid)
+            || (study.is_volume()
+                && (!self.chart_type.supports_volume()
+                    || !(0..study.line_count()).any(|line| study.plot_style(line).visible)))
         {
             return None;
         }
         let pane_id = self.series_pane(sid)?;
+        if study.plots_on_price() {
+            let coords = self.get_chart_mapping();
+            if !coords.rect.is_positive() {
+                return None;
+            }
+            let pane = coords.rect;
+            let mapping = if study.is_overlay() {
+                self.pane_study_mapping(PaneId::MAIN, study, &coords)
+            } else {
+                coords
+            };
+            return Some(LevelPane {
+                mapping,
+                pane,
+                study: Some(study),
+            });
+        }
         if let Some(entry) = self.last_rendered_indicator_panes.iter().find(|entry| {
             self.study_ids.get(entry.indicator_idx) == Some(&sid)
                 && self.pane_layout.panes.iter().any(|pane| {
@@ -687,6 +710,27 @@ impl Chart {
         }
         None
     }
+}
+
+fn study_output_drawn(study: &dyn crate::studies::Indicator, output: usize) -> bool {
+    let Some((_, name)) = study
+        .alert_outputs()
+        .into_iter()
+        .find(|(offered, _)| *offered == output)
+    else {
+        return false;
+    };
+    if output < study.line_count() {
+        return !study.readout_only(output) && study.plot_style(output).visible;
+    }
+    // Outputs past `line_count()` (such as Auto Key Levels) carry their owning style plot on
+    // their matching study label.
+    if let Some(label) = study.labels().iter().find(|label| label.text == name)
+        && label.plot < study.line_count()
+    {
+        return study.plot_style(label.plot).visible;
+    }
+    true
 }
 
 #[cfg(feature = "studies")]
@@ -2579,6 +2623,9 @@ mod tests {
     #[test]
     fn alert_levels_draw_in_the_pane_of_their_source() {
         use crate::model::{AlertCondition, AlertId};
+        use crate::studies::{
+            AutoKeyLevels, BollingerBars, KnoxvilleDivergence, Performance, Seasonality,
+        };
         enum Case {
             Price,
             VolumeBand,
@@ -2588,6 +2635,16 @@ mod tests {
             CollapsedStudy,
             UnknownStudy,
             HiddenVolume,
+            SeasonalityExpected,
+            SeasonalityCollapsed,
+            HiddenSeasonalityOutput,
+            HiddenPerformancePlot,
+            UntickedStudyPlot,
+            HiddenVolumePanePlots,
+            ReadoutOnlyOutput,
+            UnofferedOutput,
+            AutoKeyLevelsHiddenPlot,
+            AutoKeyLevelsVisiblePlot,
         }
         for (name, case) in [
             ("price", Case::Price),
@@ -2598,9 +2655,66 @@ mod tests {
             ("collapsed", Case::CollapsedStudy),
             ("unknown", Case::UnknownStudy),
             ("no volume", Case::HiddenVolume),
+            ("seasonality expected", Case::SeasonalityExpected),
+            ("seasonality collapsed", Case::SeasonalityCollapsed),
+            ("hidden seasonality output", Case::HiddenSeasonalityOutput),
+            ("hidden performance plot", Case::HiddenPerformancePlot),
+            ("unticked study plot", Case::UntickedStudyPlot),
+            ("hidden volume pane plots", Case::HiddenVolumePanePlots),
+            ("readout only output", Case::ReadoutOnlyOutput),
+            ("unoffered output", Case::UnofferedOutput),
+            ("auto key levels hidden plot", Case::AutoKeyLevelsHiddenPlot),
+            (
+                "auto key levels visible plot",
+                Case::AutoKeyLevelsVisiblePlot,
+            ),
         ] {
             let ctx = egui::Context::default();
-            let (mut chart, sid) = alert_level_fixture();
+            let (mut chart, sid) = if matches!(
+                case,
+                Case::SeasonalityExpected
+                    | Case::SeasonalityCollapsed
+                    | Case::HiddenSeasonalityOutput
+            ) {
+                let bars = (0..100)
+                    .map(|i| {
+                        let t = Utc
+                            .timestamp_opt(1_700_000_000 + i as i64 * 7 * 86_400, 0)
+                            .unwrap();
+                        Bar::new(t, 95.0, 110.0, 90.0, 105.0, 1_000_000.0)
+                    })
+                    .collect();
+                let mut chart = Chart::new(BarData::from_bars(bars));
+                chart.config_mut().show_volume = true;
+                let seas = chart.add_indicator(Box::new(Seasonality::new()));
+                chart.sync_panes();
+                (chart, seas)
+            } else {
+                alert_level_fixture()
+            };
+            let extra_id = match case {
+                Case::HiddenPerformancePlot => {
+                    let id = chart.add_indicator(Box::new(Performance::new()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                Case::ReadoutOnlyOutput => {
+                    let id = chart.add_indicator(Box::new(KnoxvilleDivergence::default()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                Case::UnofferedOutput => {
+                    let id = chart.add_indicator(Box::new(BollingerBars::new()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                Case::AutoKeyLevelsHiddenPlot | Case::AutoKeyLevelsVisiblePlot => {
+                    let id = chart.add_indicator(Box::new(AutoKeyLevels::new()));
+                    chart.sync_panes();
+                    Some(id)
+                }
+                _ => None,
+            };
             let dummy = Alert::new("SYM", AlertCondition::Above(100.0));
             for i in 0..3 {
                 run_alert_frame(&ctx, &mut chart, &dummy, i as f64 * 0.05, vec![]);
@@ -2620,12 +2734,18 @@ mod tests {
 
             let mut alert = match case {
                 Case::Price => Alert::new("SYM", AlertCondition::Above(100.0)),
-                Case::VolumeBand | Case::VolumePane | Case::HiddenVolume => {
+                Case::VolumeBand
+                | Case::VolumePane
+                | Case::HiddenVolume
+                | Case::HiddenVolumePanePlots => {
                     let mut a = Alert::new("SYM", AlertCondition::Above(1_500_000.0));
                     a.source = AlertSource::Volume;
                     a
                 }
-                Case::StudyPane | Case::HiddenStudy | Case::CollapsedStudy => {
+                Case::StudyPane
+                | Case::HiddenStudy
+                | Case::CollapsedStudy
+                | Case::UntickedStudyPlot => {
                     let mut a = Alert::new("SYM", AlertCondition::Above(study_mid));
                     a.source = AlertSource::Study {
                         id: sid.0.to_string(),
@@ -2641,6 +2761,64 @@ mod tests {
                     };
                     a
                 }
+                Case::SeasonalityExpected | Case::SeasonalityCollapsed => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(105.0));
+                    a.source = AlertSource::Study {
+                        id: sid.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::HiddenSeasonalityOutput => {
+                    let mut a = Alert::new("SYM", AlertCondition::Above(105.0));
+                    a.source = AlertSource::Study {
+                        id: sid.0.to_string(),
+                        output: 2,
+                    };
+                    a
+                }
+                Case::HiddenPerformancePlot => {
+                    let id = extra_id.expect("performance");
+                    let mut a = Alert::new("SYM", AlertCondition::Above(0.5));
+                    a.source = AlertSource::Study {
+                        id: id.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::ReadoutOnlyOutput | Case::UnofferedOutput => {
+                    let id = extra_id.expect("study");
+                    let mut a = Alert::new("SYM", AlertCondition::Above(100.0));
+                    a.source = AlertSource::Study {
+                        id: id.0.to_string(),
+                        output: 0,
+                    };
+                    a
+                }
+                Case::AutoKeyLevelsHiddenPlot | Case::AutoKeyLevelsVisiblePlot => {
+                    let id = extra_id.expect("auto key levels");
+                    let want = if matches!(case, Case::AutoKeyLevelsHiddenPlot) {
+                        "dPOC"
+                    } else {
+                        "wPOC"
+                    };
+                    let output = chart
+                        .indicators()
+                        .find(|(cand, _)| *cand == id)
+                        .expect("auto key levels indicator")
+                        .1
+                        .alert_outputs()
+                        .into_iter()
+                        .find(|(_, label)| label == want)
+                        .expect("expected AutoKeyLevels output")
+                        .0;
+                    let mut a = Alert::new("SYM", AlertCondition::Above(100.0));
+                    a.source = AlertSource::Study {
+                        id: id.0.to_string(),
+                        output,
+                    };
+                    a
+                }
             };
             alert.id = Some(AlertId("saved".into()));
 
@@ -2652,7 +2830,7 @@ mod tests {
                 Case::HiddenStudy => {
                     assert!(chart.set_series_visible(sid, false));
                 }
-                Case::CollapsedStudy => {
+                Case::CollapsedStudy | Case::SeasonalityCollapsed => {
                     let pane_id = chart.series_pane(sid).expect("study pane id");
                     chart
                         .pane_layout
@@ -2664,6 +2842,29 @@ mod tests {
                 }
                 Case::HiddenVolume => {
                     assert!(chart.set_series_visible(vol_id, false));
+                }
+                Case::UntickedStudyPlot => {
+                    let study = chart.indicator_mut(sid).expect("study");
+                    let mut settings = study.settings();
+                    settings.plots[0].visible = false;
+                    study.apply_settings(&[], settings).unwrap();
+                }
+                Case::HiddenVolumePanePlots => {
+                    let pane = chart.add_pane();
+                    assert!(chart.move_series_to_pane(vol_id, pane));
+                    let study = chart.indicator_mut(vol_id).expect("volume");
+                    let mut settings = study.settings();
+                    for plot in &mut settings.plots {
+                        plot.visible = false;
+                    }
+                    study.apply_settings(&[], settings).unwrap();
+                }
+                Case::AutoKeyLevelsHiddenPlot | Case::AutoKeyLevelsVisiblePlot => {
+                    let id = extra_id.expect("auto key levels");
+                    let study = chart.indicator_mut(id).expect("auto key levels");
+                    let mut settings = study.settings();
+                    settings.plots[0].visible = false;
+                    study.apply_settings(&[], settings).unwrap();
                 }
                 _ => {}
             }
@@ -2761,10 +2962,45 @@ mod tests {
                         "{name}: {labels:?}"
                     );
                 }
+                Case::SeasonalityExpected | Case::SeasonalityCollapsed => {
+                    let entry = chart
+                        .get_rendered_indicator_panes()
+                        .iter()
+                        .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+                        .expect("seasonality table pane");
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want =
+                        egui::pos2(price_rect.right() - 12.0, price_mapping.price_to_y(105.0));
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(price_rect.contains(markers[0]), "{name}");
+                    assert!(!entry.chart_rect.contains(markers[0]), "{name}");
+                }
+                Case::AutoKeyLevelsVisiblePlot => {
+                    assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+                    let want =
+                        egui::pos2(price_rect.right() - 12.0, price_mapping.price_to_y(100.0));
+                    assert!(
+                        (markers[0] - want).length() < 1e-3,
+                        "{name}: got {:?}, want {want:?}",
+                        markers[0]
+                    );
+                    assert!(price_rect.contains(markers[0]), "{name}");
+                }
                 Case::HiddenStudy
                 | Case::CollapsedStudy
                 | Case::UnknownStudy
-                | Case::HiddenVolume => {
+                | Case::HiddenVolume
+                | Case::HiddenSeasonalityOutput
+                | Case::HiddenPerformancePlot
+                | Case::UntickedStudyPlot
+                | Case::HiddenVolumePanePlots
+                | Case::ReadoutOnlyOutput
+                | Case::UnofferedOutput
+                | Case::AutoKeyLevelsHiddenPlot => {
                     assert!(markers.is_empty(), "{name}: {markers:?}");
                 }
             }
