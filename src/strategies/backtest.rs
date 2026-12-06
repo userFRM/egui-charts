@@ -295,6 +295,100 @@ impl BacktestSettings {
     }
 }
 
+/// Account and order properties a strategy is usually tested with, as
+/// [`Strategy::default_properties`] declares them. `None` leaves that setting to the host and the
+/// user. Each field has the meaning and units of the [`BacktestSettings`] field of the same name.
+///
+/// ```
+/// use egui_charts::strategies::{
+///     BacktestSettings, Commission, Slippage, Strategy, StrategyContext, StrategyProperties,
+/// };
+///
+/// struct Breakout;
+///
+/// impl Strategy for Breakout {
+///     fn default_properties(&self) -> StrategyProperties {
+///         let mut properties = StrategyProperties::default();
+///         properties.commission = Some(Commission::Fraction(0.0005));
+///         properties.slippage = Some(Slippage::Increments(3));
+///         properties.pyramiding = Some(2);
+///         properties
+///     }
+///
+///     fn on_bar(&mut self, _: &mut StrategyContext<'_>) {}
+/// }
+///
+/// // The strategy tester applies them on selection; a host running backtests itself applies
+/// // them to its settings.
+/// let mut settings = BacktestSettings::default();
+/// Breakout.default_properties().apply(&mut settings);
+/// assert_eq!(settings.commission, Commission::Fraction(0.0005));
+/// assert_eq!(settings.slippage, Slippage::Increments(3));
+/// assert_eq!(settings.pyramiding, 2);
+/// assert_eq!(settings.initial_capital, 1_000_000.0);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct StrategyProperties {
+    /// Starting account value in the account currency.
+    pub initial_capital: Option<f64>,
+    /// Account currency code, such as "EUR"; an empty code uses the instrument currency.
+    pub currency: Option<String>,
+    /// Size of entries that do not supply their own quantity.
+    pub order_size: Option<OrderSize>,
+    /// Maximum simultaneously open entries in one direction; zero counts as one.
+    pub pyramiding: Option<usize>,
+    /// Fee paid on each fill.
+    pub commission: Option<Commission>,
+    /// Adverse market and stop execution adjustment.
+    pub slippage: Option<Slippage>,
+    /// Long margin: the fraction of long exposure funded by equity, such as 0.25 for 25%.
+    pub long_funding: Option<f64>,
+    /// Short margin: the fraction of short exposure funded by equity.
+    pub short_funding: Option<f64>,
+}
+
+impl StrategyProperties {
+    /// Sets each declared property in `settings` and leaves the others as they are. Values are
+    /// set as declared; the strategy tester also drops the ones its form refuses.
+    pub fn apply(&self, settings: &mut BacktestSettings) {
+        let Self {
+            initial_capital,
+            currency,
+            order_size,
+            pyramiding,
+            commission,
+            slippage,
+            long_funding,
+            short_funding,
+        } = self.clone();
+        if let Some(initial_capital) = initial_capital {
+            settings.initial_capital = initial_capital;
+        }
+        if currency.is_some() {
+            settings.currency = currency;
+        }
+        if let Some(order_size) = order_size {
+            settings.order_size = order_size;
+        }
+        if let Some(pyramiding) = pyramiding {
+            settings.pyramiding = pyramiding;
+        }
+        if let Some(commission) = commission {
+            settings.commission = commission;
+        }
+        if let Some(slippage) = slippage {
+            settings.slippage = slippage;
+        }
+        if long_funding.is_some() {
+            settings.long_funding = long_funding;
+        }
+        if short_funding.is_some() {
+            settings.short_funding = short_funding;
+        }
+    }
+}
+
 /// A trading strategy that decides on closed bars and, when enabled, live ticks.
 ///
 /// # Example
@@ -390,11 +484,23 @@ pub trait Strategy {
     }
 
     /// The order size this strategy is usually tested with, such as a fraction of equity, or
-    /// `None` for the default [`BacktestSettings::order_size`]. The strategy tester applies it
-    /// when the strategy is selected, and the user can still change it; [`Backtest::run`] reads
-    /// only its settings. Returns `None` by default.
+    /// `None` for the default [`BacktestSettings::order_size`]. The default
+    /// [`default_properties`](Self::default_properties) declares it, which the strategy tester
+    /// applies on selection; [`Backtest::run`] reads only its settings. Returns `None` by default.
     fn default_order_size(&self) -> Option<OrderSize> {
         None
+    }
+
+    /// The account and order properties this strategy is usually tested with, such as its
+    /// commission, slippage, pyramiding or margin. The strategy tester applies the declared ones
+    /// when the strategy is selected, as one settings step, and the user can still change them;
+    /// [`Backtest::run`] reads only its settings, and [`StrategyProperties::apply`] sets them
+    /// there. Returns [`default_order_size`](Self::default_order_size) alone by default.
+    fn default_properties(&self) -> StrategyProperties {
+        StrategyProperties {
+            order_size: self.default_order_size(),
+            ..Default::default()
+        }
     }
 
     /// Receives the interval of the bars this strategy will see. [`Backtest::run`],
