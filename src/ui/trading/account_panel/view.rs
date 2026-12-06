@@ -136,7 +136,8 @@ impl Trading {
         });
 
         if ui.available_height() < HEADER_HEIGHT {
-            return action;
+            let paper = self.account_panel.show_paper_settings(ui.ctx());
+            return action.or(paper);
         }
         // Keep selectors and every summary figure reachable in narrow panels.
         egui::ScrollArea::horizontal()

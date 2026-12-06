@@ -1530,4 +1530,37 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
         );
         assert!(harness.state().0.account_panel.paper.is_none());
     }
+
+    /// An open paper settings modal stays visible and interactive when the panel is collapsed to
+    /// its tab strip (`42.0`-point height).
+    #[test]
+    fn paper_settings_modal_works_when_account_panel_is_collapsed() {
+        let paper = crate::services::PaperAccount::new("USD", 100_000.0).leverage(10.0);
+        let mut trading = Trading::default();
+        trading.account_panel.open_paper_settings(&paper);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, state: &mut (Trading, Option<AccountPanelAction>)| {
+                    ui.allocate_ui(egui::vec2(ui.available_width(), 42.0), |ui| {
+                        if let Some(action) = state.0.show_account_panel(ui, "SYM") {
+                            state.1 = Some(action);
+                        }
+                    });
+                },
+                (trading, None),
+            );
+        harness.run();
+        harness.run();
+
+        harness.get_by_label("Ok").click();
+        harness.run();
+
+        assert_eq!(
+            harness.state().1,
+            Some(AccountPanelAction::PaperSettings(paper.settings()))
+        );
+        assert!(harness.state().0.account_panel.paper.is_none());
+    }
 }
