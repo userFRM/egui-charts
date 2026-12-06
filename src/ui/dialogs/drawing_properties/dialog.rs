@@ -1537,10 +1537,10 @@ mod tests {
             picture.chart_points = vec![ChartPoint::new(2.0, 100.0)];
             picture.text = Some("test://a".into());
             picture.label = Some("Logo".into());
-            let mut config = crate::drawings::ImageConfig::default();
-            config.size = Some([64.0, 32.0]);
-            config.opacity = 128;
-            picture.image = Some(config);
+            picture.image = Some(crate::drawings::ImageConfig {
+                size: Some([64.0, 32.0]),
+                opacity: 128,
+            });
             let stored_id = picture.stored_id.clone();
             chart.drawings_mut().drawings.push(picture);
             let mut dialog = DrawingPropertiesDialog::new();
@@ -1558,7 +1558,6 @@ mod tests {
             click(&mut dialog, &mut chart, &ctx, "Change picture…");
             let requests: Vec<_> = chart
                 .drain_events()
-                .into_iter()
                 .filter_map(|event| match event {
                     crate::widget::ChartEvent::ImageRequested(request) => Some(request),
                     _ => None,
@@ -1682,10 +1681,10 @@ mod tests {
                 picture.chart_points = vec![ChartPoint::new(2.0, 100.0)];
                 picture.text = Some(uri.into());
                 picture.label = Some(label.into());
-                let mut config = crate::drawings::ImageConfig::default();
-                config.size = Some(size);
-                config.opacity = opacity;
-                picture.image = Some(config);
+                picture.image = Some(crate::drawings::ImageConfig {
+                    size: Some(size),
+                    opacity,
+                });
                 chart.drawings_mut().drawings.push(picture);
             }
             chart.drawings_mut().select_drawings([7, 8]);

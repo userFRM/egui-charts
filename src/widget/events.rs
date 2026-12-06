@@ -439,7 +439,14 @@ pub(super) struct HostEvents {
     /// The image whose settings asked for a new picture with Change picture, and the host's answer
     /// once given: its address and frame size in points.
     #[cfg(feature = "ui")]
-    pub(super) picture_change: Option<(usize, Option<(String, [f32; 2])>)>,
+    pub(super) picture_change: Option<PictureChange>,
+}
+
+/// Pending Change picture request from an image's settings and the host's staged answer.
+#[cfg(feature = "ui")]
+pub(super) struct PictureChange {
+    pub(super) drawing: usize,
+    pub(super) answer: Option<(String, [f32; 2])>,
 }
 
 /// The study state that host notifications compare.

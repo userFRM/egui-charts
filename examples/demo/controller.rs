@@ -18513,7 +18513,6 @@ mod tests {
         let requests: Vec<_> = app
             .chart
             .drain_events()
-            .into_iter()
             .filter_map(|event| match event {
                 egui_charts::widget::ChartEvent::ImageRequested(request) => Some(request),
                 _ => None,

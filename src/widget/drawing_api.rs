@@ -508,10 +508,10 @@ impl Chart {
         let frame = image_frame(&uri, size)?;
         // The drawing's settings asked for it: the picture waits there for Ok or Cancel.
         #[cfg(feature = "ui")]
-        if let Some((pending, answer)) = &mut self.host_events.picture_change
-            && *pending == id
+        if let Some(pending) = &mut self.host_events.picture_change
+            && pending.drawing == id
         {
-            *answer = Some((uri, frame.into()));
+            pending.answer = Some((uri, frame.into()));
             return Ok(());
         }
         self.user_action(|chart| {
@@ -534,7 +534,10 @@ impl Chart {
     /// does. The answer waits for [`Self::take_picture_change`] instead of changing the drawing.
     #[cfg(feature = "ui")]
     pub(crate) fn request_picture_change(&mut self, id: usize) {
-        self.host_events.picture_change = Some((id, None));
+        self.host_events.picture_change = Some(super::events::PictureChange {
+            drawing: id,
+            answer: None,
+        });
         self.push_event(crate::widget::ChartEvent::ImageRequested(
             crate::widget::ImageRequest {
                 drawing: id,
@@ -552,8 +555,8 @@ impl Chart {
         open: Option<usize>,
     ) -> Option<(String, [f32; 2])> {
         match &mut self.host_events.picture_change {
-            Some((id, answer)) if Some(*id) == open => {
-                let answer = answer.take();
+            Some(pending) if Some(pending.drawing) == open => {
+                let answer = pending.answer.take();
                 if answer.is_some() {
                     self.host_events.picture_change = None;
                 }
