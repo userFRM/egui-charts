@@ -306,18 +306,31 @@ fn paint_fills(
     coords: &ChartMapping,
 ) {
     use crate::studies::FillBoundary;
+    let inverted = map.y_to_price(coords.rect.top()) < map.y_to_price(coords.rect.bottom());
+    // Between two levels an infinite one is the pane edge on its side.
+    let level_y = |level: f64| {
+        if level.is_infinite() {
+            if (level > 0.0) != inverted {
+                coords.rect.top()
+            } else {
+                coords.rect.bottom()
+            }
+        } else {
+            map.price_to_y(level)
+        }
+    };
     for fill in study.fills() {
         // Colour selection uses values so inverted price maps retain the same meaning.
-        let colors = if map.y_to_price(coords.rect.top()) < map.y_to_price(coords.rect.bottom()) {
+        let colors = if inverted {
             (fill.inverted_color.unwrap_or(fill.color), Some(fill.color))
         } else {
             (fill.color, fill.inverted_color)
         };
         if let (FillBoundary::Level(a), FillBoundary::Level(b)) = (fill.first, fill.second) {
-            if !a.is_finite() || !b.is_finite() {
+            if a.is_nan() || b.is_nan() {
                 continue;
             }
-            let (a, b) = (map.price_to_y(a), map.price_to_y(b));
+            let (a, b) = (level_y(a), level_y(b));
             if a.is_finite() && b.is_finite() {
                 paint_band(
                     painter,

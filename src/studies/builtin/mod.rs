@@ -445,7 +445,7 @@ pub use vroc::VolumeRateOfChange;
 // Re-exports - Trend/Volatility indicators (additional)
 pub use choppiness::ChoppinessIndex;
 pub use historical_volatility::HistoricalVolatility;
-pub use klinger::KlingerOscillator;
+pub use klinger::{KlingerMethod, KlingerOscillator};
 pub use schaff_trend::SchaffTrendCycle;
 pub use vortex::VortexIndicator;
 

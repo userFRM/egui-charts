@@ -873,7 +873,7 @@ mod tests {
     /// takes the forming colour of its direction, bold or thin, while it is in view. Bricks of
     /// 1 from 100 to 102 take the border and wick colours set for rising bricks, a translucent
     /// border as set. Shown Line Break borders take the colour set for rising lines, or else the
-    /// rising body colour at full opacity.
+    /// rising line colour at full opacity.
     #[test]
     fn range_and_renko_styles_reach_the_painter() {
         use crate::model::{BarData, PriceLineSource};
@@ -1210,7 +1210,7 @@ mod tests {
                 bars(0, &[100.0, 101.0, 102.0], None),
             );
             let plot = chart.get_rendered_price_rect();
-            let expected = own.unwrap_or(chart.config().bullish_color);
+            let expected = own.unwrap_or(chart.chart_type_params().styles.line_break.up_color);
             let borders = painted
                 .iter()
                 .filter(|shape| {

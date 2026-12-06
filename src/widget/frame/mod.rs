@@ -628,6 +628,33 @@ impl Chart {
                     Pos2::new(layout.price_rect.right(), bottom),
                 )
             });
+        // The TPO statistics strip takes the foot of the price pane, above the time axis.
+        let pane_height = layout.price_rect.height();
+        let tpo_strip = statistics_rect
+            .is_none()
+            .then(|| self.tpo_statistics_strip_height(pane_height, footprint.is_some()))
+            .flatten()
+            .map(|height| {
+                let foot = layout
+                    .price_rect
+                    .with_min_y(layout.price_rect.bottom() - height);
+                let id = response.id.with("tpo_statistics_strip");
+                let edge = self.tpo_statistics_strip_handle(ui, id, foot, pane_height);
+                // A drag this frame moved the edge.
+                let height = self
+                    .tpo_statistics_strip_height(pane_height, footprint.is_some())
+                    .unwrap_or(height);
+                layout.price_rect.max.y -= height;
+                if self.shows_volume() {
+                    layout.volume_rect =
+                        super::volume::overlay_rect(layout.price_rect, &self.config);
+                }
+                (foot.with_min_y(layout.price_rect.bottom()), edge)
+            });
+        // The strip's edge owns its whole gesture, also once the drag has moved the edge.
+        let tpo_strip_interaction = tpo_strip.as_ref().is_some_and(|(_, edge)| {
+            edge.is_pointer_button_down_on() || edge.drag_stopped() || edge.clicked()
+        });
         let chart_rect = layout.price_rect;
 
         self.handle_secondary_axes(ui, rect, chart_rect);
@@ -729,8 +756,7 @@ impl Chart {
             self.zoom_mode_active = false;
         }
         #[cfg(not(feature = "drawings"))]
-        let (is_drawing_interaction, drawing_gesture, edit_interaction, marking) =
-            (false, false, false, false);
+        let (is_drawing_interaction, drawing_gesture, edit_interaction) = (false, false, false);
         #[cfg(feature = "drawings")]
         if self.drawings.selection_area().is_some_and(|area| {
             area.pane
@@ -758,7 +784,6 @@ impl Chart {
         );
         // A mark owns its gesture, so a drag paints rather than pans or moves a drawing. A press
         // on another pane reaches that pane's plot, which time navigation reads below as well.
-        #[cfg(feature = "drawings")]
         let mark_response =
             shared_plot.map_or_else(|| response.clone(), |plot| response.union(plot.clone()));
         #[cfg(feature = "drawings")]
@@ -776,7 +801,8 @@ impl Chart {
                 && self.drawings.curr_drawing.is_none()
                 && !self.zoom_mode_active
                 && !navigation_interaction
-                && !realtime_interaction,
+                && !realtime_interaction
+                && !tpo_strip_interaction,
         );
         // Before the empty-chart return below, so that a trail keeps fading on every frame.
         #[cfg(feature = "drawings")]
@@ -790,10 +816,30 @@ impl Chart {
                 marking && ui.input(|input| input.pointer.primary_down()),
             );
             // The layout changes this chart's rect, so its Alt click must leave no mark there.
-            if self.layout_alt_click.is_some() && self.cursor_modes.alt_clicked(&mark_response) {
+            if self.layout_alt_click.is_some()
+                && mark_response.clicked_by(egui::PointerButton::Primary)
+                && self.cursor_modes.alt_clicked(&mark_response)
+            {
                 self.layout_alt_click = Some(true);
                 self.cursor_modes.move_pointer(None);
             }
+        }
+        // Without drawing support nothing marks the plot, but an Alt (Option) click on a grid
+        // chart's plot still maximizes or restores it and, like a mark, keeps the selection.
+        #[cfg(not(feature = "drawings"))]
+        let marking = self.layout_alt_click.is_some()
+            && !self.zoom_mode_active
+            && !navigation_interaction
+            && !realtime_interaction
+            && !tpo_strip_interaction
+            && mark_response.clicked_by(egui::PointerButton::Primary)
+            && mark_response
+                .interact_pointer_pos()
+                .is_some_and(|pos| hover_rect.contains(pos))
+            && ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command);
+        #[cfg(not(feature = "drawings"))]
+        if marking {
+            self.layout_alt_click = Some(true);
         }
         // The gestures that own the pointer wherever they began.
         #[cfg(feature = "drawings")]
@@ -863,6 +909,7 @@ impl Chart {
                 || eraser_mode
                 || navigation_interaction
                 || realtime_interaction
+                || tpo_strip_interaction
                 || (axis_interaction && !price_button_interaction)
                 || self.menu_open
                 || egui::Popup::is_any_open(ui.ctx())
@@ -888,7 +935,11 @@ impl Chart {
             response.flags.remove(readout_flags);
             shown.flags.remove(readout_flags);
         }
-        if navigation_interaction || realtime_interaction || axis_interaction {
+        if navigation_interaction
+            || realtime_interaction
+            || tpo_strip_interaction
+            || axis_interaction
+        {
             response = ui.interact(
                 Rect::NOTHING,
                 response.id.with("navigation_input"),
@@ -947,7 +998,11 @@ impl Chart {
             .study_ids
             .iter()
             .enumerate()
-            .filter(|(_, id)| !self.indicators_hidden && self.series_pane(**id) == Some(main_pane))
+            .filter(|(_, id)| {
+                !self.indicators_hidden
+                    && !self.hides_editable_study(**id)
+                    && self.series_pane(**id) == Some(main_pane)
+            })
             .map(|(idx, _)| idx)
             .collect();
 
@@ -1401,8 +1456,10 @@ impl Chart {
             .zip(&self.study_autoscale)
             .enumerate()
             .filter(|(idx, (study, autoscale))| {
+                let group_hidden = self.indicators_hidden
+                    || (self.editable_indicators_hidden && study.user_edit_enabled());
                 (study_indices.contains(idx)
-                    || (study.plots_on_price() && !study.is_overlay() && !self.indicators_hidden))
+                    || (study.plots_on_price() && !study.is_overlay() && !group_hidden))
                     && !self.config.scale_price_chart_only
                     && **autoscale
                     && !study.is_volume()
@@ -2275,7 +2332,9 @@ impl Chart {
             .iter()
             .copied()
             .filter(|id| {
-                !rendered.contains(id) && (*id != super::SeriesId::MAIN || self.main_series_visible)
+                !rendered.contains(id)
+                    && !self.hides_editable_study(*id)
+                    && (*id != super::SeriesId::MAIN || self.main_series_visible)
             })
             .collect();
         let last_bar = self.state.shown().len().saturating_sub(1);
@@ -3980,6 +4039,15 @@ impl Chart {
             self.readout_index = crosshair_x
                 .and_then(|x| coords.local_idx_at_x(x, visible_data.len()))
                 .map(|index| start_idx + index);
+            if let Some((strip, edge)) = &tpo_strip {
+                self.paint_tpo_statistics_strip(
+                    &painter,
+                    *strip,
+                    price_rect,
+                    start_idx..end_idx,
+                    edge,
+                );
+            }
             let selected = self.readout_index.unwrap_or_else(|| {
                 // The last bar with a value, before any whitespace bars at the end.
                 let shown = self.state.shown();
@@ -4857,6 +4925,7 @@ impl Chart {
         // The pane layout reads it to maximize or restore the price pane.
         self.price_plot_double_click = response.double_clicked()
             && !drawing_gesture
+            && !marking
             && !eraser_mode
             && self.host_events.target.is_none()
             && response

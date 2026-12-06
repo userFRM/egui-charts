@@ -8,7 +8,9 @@ use egui::Color32;
 pub enum FillBoundary {
     /// A zero-based output line, including its offset. Its visibility does not hide the fill.
     Plot(usize),
-    /// A constant level across the pane.
+    /// A constant level across the pane. Between two levels, an infinite level stands for the
+    /// pane edge on its side, so `Level(f64::INFINITY)` and `Level(1.0)` shade everything above 1;
+    /// against a plot it draws nothing.
     Level(f64),
 }
 
@@ -42,7 +44,9 @@ pub struct StudyGradient {
     pub colors: [Color32; 2],
 }
 
-/// Prices of visible bands and ramps, even when their boundary plots are hidden.
+/// Prices of visible bands and ramps, even when their boundary plots are hidden. A band between
+/// two levels where one is infinite holds its finite level on bars where the study has a value;
+/// an infinite level, the pane edge, is never a price.
 #[cfg(feature = "widget")]
 pub(crate) fn fill_prices(
     study: &dyn super::Indicator,
@@ -68,9 +72,25 @@ pub(crate) fn fill_prices(
                         };
                         let a = value(fill.first)?;
                         let b = value(fill.second)?;
-                        (a.is_finite() && b.is_finite()).then_some([a, b])
+                        if a.is_finite() && b.is_finite() {
+                            return Some([a, b]);
+                        }
+                        // Between two levels an infinite one is the pane edge: the band holds its
+                        // other level only on bars where the study has a value, so a view beyond
+                        // the data does not pull the scale.
+                        let levels = matches!(
+                            (fill.first, fill.second),
+                            (FillBoundary::Level(_), FillBoundary::Level(_))
+                        );
+                        (levels
+                            && !a.is_nan()
+                            && !b.is_nan()
+                            && (0..study.line_count())
+                                .any(|line| study.plot_value(line, bar).is_some()))
+                        .then_some([a, b])
                     })
                     .flatten()
+                    .filter(|price| price.is_finite())
             }
         });
     bands.chain(
@@ -114,7 +134,8 @@ pub struct StudyZone {
     /// Lower price.
     pub bottom: f64,
     /// Output whose colour, stroke width, line pattern and visibility apply to this zone: its
-    /// edges in that colour and pattern, and its band at 15% opacity.
+    /// edges in that colour and pattern, and its band at 15% opacity. An output of width 0
+    /// fills the band in its colour as it is, without edges.
     pub plot: usize,
 }
 
