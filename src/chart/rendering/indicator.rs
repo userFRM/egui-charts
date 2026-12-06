@@ -625,6 +625,10 @@ impl IndicatorRenderer {
             context.rect.contains(pos) && ctx.layer_id_at(pos) == Some(context.painter.layer_id())
         });
         let mut tooltip_shown = false;
+        // The outer edge of the labels this study drew at a bar, per side, so later lines stack
+        // beyond without overlapping.
+        let mut stacked: std::collections::HashMap<(usize, bool), f32> =
+            std::collections::HashMap::new();
 
         for line_idx in 0..line_count {
             // Replaced values remain available to readouts and scales.
@@ -997,8 +1001,27 @@ impl IndicatorRenderer {
                             egui::FontId::proportional(11.0),
                             foreground,
                         );
-                        let bounds =
+                        let mut bounds =
                             anchor.anchor_size(centre + egui::vec2(0.0, gap), galley.size());
+                        let down = gap > 0.0;
+                        if let Some(&edge) = stacked.get(&(display_bar, down)) {
+                            let shift = if down {
+                                (edge - bounds.top()).max(0.0)
+                            } else {
+                                (edge - bounds.bottom()).min(0.0)
+                            };
+                            bounds = bounds.translate(egui::vec2(0.0, shift));
+                        }
+                        // Two 2 px background margins plus a 2 px gap keep stacked badges clear of
+                        // each other.
+                        stacked.insert(
+                            (display_bar, down),
+                            if down {
+                                bounds.bottom() + 6.0
+                            } else {
+                                bounds.top() - 6.0
+                            },
+                        );
                         if let Some(background) = background {
                             painter.rect_filled(bounds.expand(2.0), 0.0, background);
                         }

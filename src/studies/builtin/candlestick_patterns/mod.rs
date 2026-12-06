@@ -72,11 +72,11 @@
 //!
 //! Three lines: Bullish at the low of a bar with a bullish pattern (an upward triangle),
 //! Bearish at the high of a bar with a bearish one (a downward triangle) and Neutral at the
-//! low of a bar with only a doji or spinning top (a circle). These values only place the marks: the
+//! low of a bar with a doji or spinning top (a circle). These values only place the marks: the
 //! legend lists none of them, and the price scale starts without their tags. Each mark is
-//! labelled with the abbreviations of the patterns found on the bar, one per line; on a bar with a
-//! bearish pattern the neutral ones join the bearish label, and on a bar with only a bullish one
-//! the bullish label, so no two labels overlap. Hovering a
+//! labelled with the abbreviations of its side's patterns found on the bar, one per line, so a
+//! neutral pattern keeps its own label below the low, in the neutral colour and with its own
+//! hover text, when a bullish or bearish pattern completes on the same bar. Hovering a
 //! mark shows the full name of each pattern it labels, such as "Three White Soldiers - Bullish",
 //! each followed by its rule in words, in the label's order. Every pattern has a toggle; Abandoned
 //! Baby, Doji, Dragonfly Doji, Engulfing and Hammer are on by default. The pattern type marks
@@ -94,7 +94,6 @@
 //! carry only that pattern's abbreviation and hover text. Keep only the 50 latest labels,
 //! on for new single studies, hides older marks, text and hover targets across the whole history,
 //! while their detections, alerts and Background remain. Older saves keep all their labels.
-//! A neutral pattern keeps its own line even when a bearish pattern completes on the same bar.
 //! A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
 //! offers Body average: From the first candle (the default) or From the first 14 candles.
@@ -398,32 +397,14 @@ impl CandlestickPatterns {
             .map(|(_, p)| p)
     }
 
-    /// The patterns one line labels at a source bar: its side's, joined by neutral names on
-    /// the bearish line, or the bullish line when there is no bearish pattern.
+    /// The patterns one line labels at a source bar: those of its side.
     fn labelled(&self, line: usize, bar: usize) -> Vec<&'static Pattern> {
         if self.only.is_some() && (line == BACKGROUND || self.values.value(0, bar).is_none()) {
             return Vec::new();
         }
-        let Some(side) = [Bullish, Bearish, Neutral]
+        [Bullish, Bearish, Neutral]
             .get(self.combined_line(line))
-            .copied()
-        else {
-            return Vec::new();
-        };
-        let bearish = self.found(bar, Bearish).next().is_some();
-        let bullish = self.found(bar, Bullish).next().is_some();
-        match side {
-            Bearish if bearish => self
-                .found(bar, Bearish)
-                .chain(self.found(bar, Neutral))
-                .collect(),
-            Bullish if bullish && !bearish => self
-                .found(bar, Bullish)
-                .chain(self.found(bar, Neutral))
-                .collect(),
-            Neutral if bearish || bullish => Vec::new(),
-            _ => self.found(bar, side).collect(),
-        }
+            .map_or_else(Vec::new, |&side| self.found(bar, side).collect())
     }
 
     /// The combined side's line for a mark. Line 0 of a single study stands for its side's
@@ -867,7 +848,7 @@ impl Indicator for CandlestickPatterns {
                     } else {
                         f64::NAN
                     },
-                    if neutral && !bull && !bear {
+                    if neutral {
                         beyond(bar.low, -1.0)
                     } else {
                         f64::NAN
@@ -2156,23 +2137,23 @@ mod tests {
             Some("H")
         );
 
-        // A neutral doji closing a bearish Tri-Star shares the high, so the bearish label names it.
+        // A neutral doji closing a bearish Tri-Star keeps its own label below the low.
         let tri_star: &[Ohlc] = &[
             (100.0, 101.0, 99.0, 100.0),
             (102.0, 103.0, 101.0, 102.0),
             (100.0, 101.0, 99.0, 100.0),
         ];
-        assert_eq!(text(none, &flat, tri_star, "", 1).as_deref(), Some("3S\nD"));
-        assert_eq!(text(none, &flat, tri_star, "", 2), None);
+        assert_eq!(text(none, &flat, tri_star, "", 1).as_deref(), Some("3S"));
+        assert_eq!(text(none, &flat, tri_star, "", 2).as_deref(), Some("D"));
 
-        // A bullish Tri-Star and the last doji share the low and one label.
+        // A neutral doji closing a bullish Tri-Star keeps its own label below the low.
         let bullish: &[Ohlc] = &[
             (100.0, 101.0, 99.0, 100.0),
             (98.0, 99.0, 97.0, 98.0),
             (100.0, 101.0, 99.0, 100.0),
         ];
-        assert_eq!(text(none, &flat, bullish, "", 0).as_deref(), Some("3S\nD"));
-        assert_eq!(text(none, &flat, bullish, "", 2), None);
+        assert_eq!(text(none, &flat, bullish, "", 0).as_deref(), Some("3S"));
+        assert_eq!(text(none, &flat, bullish, "", 2).as_deref(), Some("D"));
 
         // The pattern type filters directional patterns while neutral patterns remain enabled.
         let mut data = flat.clone();
@@ -2181,9 +2162,13 @@ mod tests {
                 .iter()
                 .map(|&(o, h, l, c)| Bar::new(Utc::now(), o, h, l, c, 1.0)),
         );
+        let last = data.len() - 1;
+        let mut both = CandlestickPatterns::new(none);
+        both.calculate(&data);
+        assert_eq!(both.values().value(1, last), Some(101.0));
+        assert_eq!(both.values().value(2, last), Some(99.0));
         let mut study = CandlestickPatterns::new(none).with_pattern_type(PatternType::Bullish);
         study.calculate(&data);
-        let last = data.len() - 1;
         assert_eq!(study.plot_text(1, last), None);
         assert_eq!(study.plot_text(2, last).as_deref(), Some("D"));
         assert_eq!(study.values().value(2, last), Some(99.0));
@@ -2200,8 +2185,8 @@ mod tests {
         );
         let mut study = study.with_pattern_type(PatternType::Bearish);
         study.calculate(&data);
-        assert_eq!(study.plot_text(1, last).as_deref(), Some("3S\nD"));
-        assert_eq!(study.plot_text(2, last), None);
+        assert_eq!(study.plot_text(1, last).as_deref(), Some("3S"));
+        assert_eq!(study.plot_text(2, last).as_deref(), Some("D"));
 
         // Alert conditions follow formations and the trend rule, whatever the toggles and type.
         let mut hidden = CandlestickPatterns::new(none).with_patterns(|_| false);

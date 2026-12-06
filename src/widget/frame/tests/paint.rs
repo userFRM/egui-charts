@@ -3494,6 +3494,160 @@ fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
     }
 }
 
+/// Separate labels drawn by All Candlestick Patterns on one side of a candle stack outward
+/// without overlapping, in both scale directions, and keep each label's tooltip reachable.
+#[cfg(feature = "studies")]
+#[test]
+fn combined_pattern_labels_on_one_side_do_not_overlap() {
+    use crate::model::{Bar, BarData};
+    use crate::studies::{CandlestickPatterns, PatternTrend};
+    use crate::widget::Chart;
+    use chrono::{TimeZone, Utc};
+    use egui::Event;
+
+    let rows: [(&str, bool, [(f64, f64, f64, f64); 3]); 2] = [
+        (
+            "bullish",
+            true,
+            [
+                (100.0, 101.0, 99.0, 100.0),
+                (98.0, 99.0, 97.0, 98.0),
+                (100.0, 101.0, 99.0, 100.0),
+            ],
+        ),
+        (
+            "bearish",
+            false,
+            [
+                (100.0, 101.0, 99.0, 100.0),
+                (102.0, 103.0, 101.0, 102.0),
+                (100.0, 101.0, 99.0, 100.0),
+            ],
+        ),
+    ];
+    for (kind, same_side, formation) in rows {
+        let mut previous = 99.0_f64;
+        let mut bars: Vec<_> = (0..14)
+            .map(|i| {
+                let close = 100.0 + f64::from(i % 2);
+                let open = previous;
+                previous = close;
+                Bar::new(
+                    Utc.timestamp_opt(1_700_000_000 + i64::from(i) * 60, 0)
+                        .unwrap(),
+                    open,
+                    open.max(close) + 0.25,
+                    open.min(close) - 0.25,
+                    close,
+                    1.0,
+                )
+            })
+            .collect();
+        bars.extend(formation.iter().enumerate().map(|(i, &(o, h, l, c))| {
+            Bar::new(
+                Utc.timestamp_opt(1_700_000_000 + (14 + i as i64) * 60, 0)
+                    .unwrap(),
+                o,
+                h,
+                l,
+                c,
+                1.0,
+            )
+        }));
+        for inverted in [false, true] {
+            let ctx = egui::Context::default();
+            let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+            chart.config_mut().show_volume = false;
+            chart.chart_options.tooltip.enabled = false;
+            chart.price_scale_mut().options_mut().invert_scale = inverted;
+            chart.add_indicator(Box::new(CandlestickPatterns::new(
+                PatternTrend::NoDetection,
+            )));
+            chart.fit_content();
+            frame(&ctx, &mut chart, 0.0, vec![Event::PointerGone]);
+            frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
+            let painted = shapes(&ctx, &mut chart, 0.2, vec![Event::PointerGone]);
+            let map = chart.get_chart_mapping();
+            let x = map.idx_to_x(16);
+            let label = |wanted: &str| {
+                painted
+                    .iter()
+                    .find_map(|shape| match shape {
+                        Shape::Text(text) if text.galley.text() == wanted => {
+                            let rect = text.galley.rect.translate(text.pos.to_vec2());
+                            ((rect.center().x - x).abs() <= 1.0).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing label {wanted} at bar 16 ({kind}, inverted={inverted})")
+                    })
+            };
+            let rect_3s = label("3S");
+            let rect_d = label("D");
+            assert!(
+                !rect_3s.expand(2.0).intersects(rect_d.expand(2.0)),
+                "{kind} inverted={inverted}: {rect_3s:?} overlaps {rect_d:?}"
+            );
+            if same_side {
+                if inverted {
+                    assert!(
+                        rect_d.bottom() <= rect_3s.top(),
+                        "{kind} inverted: D {rect_d:?} not above 3S {rect_3s:?}"
+                    );
+                } else {
+                    assert!(
+                        rect_d.top() >= rect_3s.bottom(),
+                        "{kind}: D {rect_d:?} not below 3S {rect_3s:?}"
+                    );
+                }
+                for (step, (pos, want, forbid)) in [
+                    (rect_3s.center(), "Tri-Star - Bullish", "Doji"),
+                    (rect_d.center(), "Doji", "Tri-Star - Bullish"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    frame(
+                        &ctx,
+                        &mut chart,
+                        1.0 + step as f64,
+                        vec![Event::PointerGone],
+                    );
+                    let mut hovered = Vec::new();
+                    for tick in 1..=3 {
+                        let t = 1.0 + step as f64 + tick as f64 * 0.1;
+                        hovered = shapes(&ctx, &mut chart, t, vec![Event::PointerMoved(pos)]);
+                    }
+                    let texts: Vec<_> = hovered
+                        .iter()
+                        .filter_map(|shape| match shape {
+                            Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|t| t.starts_with(want) && !t.contains(forbid)),
+                        "{kind} inverted={inverted} hover {want}: {texts:?}"
+                    );
+                }
+            } else if inverted {
+                assert!(
+                    rect_3s.top() > map.price_to_y(101.0) && rect_d.bottom() < map.price_to_y(99.0),
+                    "{kind} inverted: 3S {rect_3s:?} D {rect_d:?}"
+                );
+            } else {
+                assert!(
+                    rect_3s.bottom() < map.price_to_y(101.0) && rect_d.top() > map.price_to_y(99.0),
+                    "{kind}: 3S {rect_3s:?} D {rect_d:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The panel shares quote intents, replaces the legend buttons, clamps movement, counts one
 /// layout edit per drag and restores its place. Old saves retain the default placement.
 #[cfg(feature = "ui")]
