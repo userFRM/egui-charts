@@ -198,6 +198,16 @@ impl DemoApp {
             true
         });
         chart.set_storage(self.storage.clone());
+        if super::follow_futures_choices(&chart, &live) {
+            chart.set_data(
+                SeriesId::MAIN,
+                live.snapshot(
+                    chart.timeframe().unwrap_or(Timeframe::Min1),
+                    chart.bar_clock(),
+                    chart.extended_hours(),
+                ),
+            );
+        }
         DemoChart {
             chart,
             live,
@@ -372,15 +382,14 @@ impl DemoApp {
         self.state.chart_type = self.chart.chart_type();
         self.bars = self.chart.bars(SeriesId::MAIN).to_vec();
         self.timeframe_toolbar.state.timeframe = self.state.timeframe;
-        for control in [
+        self.timeframe_toolbar.set_control_visible(
             egui_charts::ui::Control::Session,
+            self.own_data.is_none() && DemoSymbol::session(&self.state.symbol).is_some(),
+        );
+        self.timeframe_toolbar.set_control_visible(
             egui_charts::ui::Control::DividendAdjustment,
-        ] {
-            self.timeframe_toolbar.set_control_visible(
-                control,
-                self.own_data.is_none() && DemoSymbol::has_hours(&self.state.symbol),
-            );
-        }
+            self.own_data.is_none() && DemoSymbol::has_hours(&self.state.symbol),
+        );
         let (session, adjusted) = self.live.view(self.chart.extended_hours());
         self.timeframe_toolbar.set_session(session);
         self.timeframe_toolbar.state.adjust_for_dividends = adjusted;
@@ -967,6 +976,9 @@ impl DemoApp {
                 };
                 let target = &mut self.extra_charts[index];
                 target.live.set_symbol(target.chart.symbol());
+                if super::follow_futures_choices(&target.chart, &target.live) {
+                    target.chart.reload_feed();
+                }
                 target.chart.set_data(
                     SeriesId::MAIN,
                     target.live.snapshot(
@@ -984,6 +996,9 @@ impl DemoApp {
             }
         }
         self.refresh_active_chart();
+        if super::follow_futures_choices(&self.chart, &self.live) {
+            self.apply_session();
+        }
         self.apply_formatting();
         let mut settings =
             egui_charts::widget::settings::ChartSettingsState::from_chart(&self.chart);
