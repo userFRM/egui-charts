@@ -556,7 +556,9 @@ fn warm_ups_show_each_value_on_a_series_ending_at_its_bar() {
     let studies: [Case; 5] = [
         ("MACD(12,26,9)", || Box::new(MACD::default())),
         ("Chop(14)", || Box::new(ChoppinessIndex::default())),
-        ("Mass(9,25)", || Box::new(MassIndex::default())),
+        ("Mass(9,25)", || {
+            Box::new(MassIndex::new().with_periods(9, 25))
+        }),
         ("SuperTrend(10,3)", || Box::new(SuperTrend::default())),
         ("SuperTrend(10,1)", || Box::new(SuperTrend::new(10, 1.0))),
     ];
@@ -736,7 +738,7 @@ fn staple_studies_match_published_definitions() {
         ("Vortex(14)", Box::new(VortexIndicator::default())),
         ("Chop(14)", Box::new(ChoppinessIndex::default())),
         ("TRIX(15,9)", Box::new(TRIX::new(15))),
-        ("Mass(9,25)", Box::new(MassIndex::default())),
+        ("Mass(9,25)", Box::new(MassIndex::new().with_periods(9, 25))),
         ("%B(20,2)", Box::new(PercentB::default())),
         ("BBW(20,2)", Box::new(BollingerBandsWidth::default())),
         (
