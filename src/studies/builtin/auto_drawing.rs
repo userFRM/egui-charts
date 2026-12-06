@@ -60,8 +60,9 @@ pub enum AutoDrawingKind {
     /// it, stepping back one pivot at a time until three qualify; the levels project the first
     /// leg from the third pivot.
     FibonacciExtension,
-    /// Last three pivots, drawn as the chosen fork type, by default the original fork with the
-    /// median from the first to the midpoint of the other two.
+    /// Last three pivots, in the catalogue the three confirmed pivots before the newest, drawn as
+    /// the chosen fork type, by default the original fork with the median from the first to the
+    /// midpoint of the other two.
     Pitchfork,
 }
 
@@ -131,7 +132,8 @@ impl AutoDrawingKind {
         match self {
             Self::FibonacciRetracement => SwingSize::AtrPivots,
             Self::FibonacciExtension => SwingSize::Bars,
-            _ => SwingSize::Atr,
+            Self::Pitchfork => SwingSize::Pivots,
+            Self::ParallelChannel => SwingSize::Atr,
         }
     }
 
@@ -148,7 +150,12 @@ impl AutoDrawingKind {
                 (SwingSize::Percent, "Percent"),
                 (SwingSize::Bars, "Bars"),
             ],
-            _ => &[
+            Self::Pitchfork => &[
+                (SwingSize::Atr, "ATR multiple"),
+                (SwingSize::Percent, "Percent"),
+                (SwingSize::Pivots, "Pivots"),
+            ],
+            Self::ParallelChannel => &[
                 (SwingSize::Atr, "ATR multiple"),
                 (SwingSize::Percent, "Percent"),
             ],
@@ -178,10 +185,13 @@ enum SwingSize {
     /// Highs and lows found by half the depth of bars, at least two, on each side, where a bar can
     /// be both, with opposite swings filtered by ATR; offered for the retracement only.
     AtrPivots,
+    /// Highs and lows found as for `AtrPivots`, accepting any opposite pivot beyond the last one,
+    /// without a deviation filter; offered for the pitchfork only.
+    Pivots,
 }
 
-/// The retracement's latest usable bars, as source index, high and low, its latest two accepted
-/// pivots and the next source index, including skipped bars.
+/// The study's latest usable bars, as source index, high and low, its latest accepted pivots, two
+/// for a retracement and four for a pitchfork, and the next source index, including skipped bars.
 #[derive(Clone, Debug, Default)]
 struct Legs {
     window: VecDeque<(usize, f64, f64)>,
@@ -215,15 +225,18 @@ fn extension_anchors(
 /// least two bars on each side and lets one bar confirm a high and then a low. It accepts an
 /// opposite pivot when the move from the last accepted one, as a percentage of that pivot, is at
 /// least the ATR multiple times the confirming bar's average true range as a percentage of its
-/// close, and joins the latest two accepted pivots. Extension's "Bars" choice uses symmetric
-/// pivots without an ATR filter.
+/// close, and joins the latest two accepted pivots. Pitchfork's "Pivots" choice finds the same
+/// pivots without the ATR filter, accepting any opposite pivot beyond the last one, and draws the
+/// three before the newest, which a more extreme pivot can still replace. Extension's "Bars"
+/// choice uses symmetric pivots without an ATR filter.
 ///
 /// Add through the normal study API or calculate directly and read [`Indicator::drawings`].
 /// No drawing is emitted until enough pivots exist. A channel includes the moving last extreme;
 /// a retracement uses the latest accepted leg. An extension uses the latest three confirmed
 /// pivots whose last leg takes back 23.6% to 100% of the leg before it, steps back one pivot at a
 /// time until three qualify and draws nothing when none do; its levels project the first leg
-/// from the third pivot. A pitchfork follows the latest three pivots as an Original, Schiff,
+/// from the third pivot. A pitchfork follows the latest three Zig Zag pivots, or the three settled
+/// pivots in Pivots mode, as an Original, Schiff,
 /// Modified Schiff or Inside fork, chosen by the `fork_type` input in that order (Original by
 /// default), and runs its median and tines back to the pane's left edge when the
 /// `fork_extend_left` toggle is on (off by default). Updating or replacing bars
@@ -248,7 +261,7 @@ pub struct AutoDrawing {
     fork_extend_left: bool,
     /// The swings found by bars, for [`SwingSize::Bars`].
     bar_swings: Stepper<Swings>,
-    /// The accepted pivots for [`SwingSize::AtrPivots`].
+    /// The accepted pivots for [`SwingSize::AtrPivots`] and [`SwingSize::Pivots`].
     legs: Stepper<Legs>,
     /// Source bars whose values hold the drawn anchors.
     anchors: Vec<usize>,
@@ -306,8 +319,9 @@ impl AutoDrawing {
         self
     }
 
-    /// Catalogue defaults: depth 10, ATR multiple 3 and period 10. Fibonacci studies use
-    /// symmetric confirmed pivots, with an ATR deviation filter for retracement only.
+    /// Catalogue defaults: depth 10, ATR multiple 3 and period 10. Fibonacci studies and the
+    /// pitchfork use symmetric confirmed pivots, with an ATR deviation filter for retracement
+    /// only.
     pub(crate) fn catalogue(kind: AutoDrawingKind) -> Self {
         let mut study = Self::new(kind, 5.0, 10).with_atr(ATR_MULTIPLE, ATR_PERIOD);
         study.swing_size = kind.default_swing_size();
@@ -384,10 +398,11 @@ impl Indicator for AutoDrawing {
         }
     }
 
-    /// Swing detection, including symmetric ATR-filtered pivots for retracement and Bars for
-    /// extension, ATR multiple and period, fixed reversal deviation and depth, and Fibonacci
-    /// options, its number of levels and each level's visibility, ratio, label, colour and price
-    /// label, or the pitchfork's type, left extension and background transparency.
+    /// Swing detection, including symmetric ATR-filtered pivots for retracement, Bars for
+    /// extension and settled pivots for the pitchfork, ATR multiple and period, fixed reversal
+    /// deviation and depth, and Fibonacci options, its number of levels and each level's
+    /// visibility, ratio, label, colour and price label, or the pitchfork's type, left extension
+    /// and background transparency.
     fn inputs(&self) -> Vec<StudyInput> {
         let sizes = self.kind.swing_sizes();
         let choice = |size| sizes.iter().position(|&(mode, _)| mode == size).unwrap();
@@ -698,153 +713,174 @@ impl Indicator for AutoDrawing {
         }
         self.anchors.clear();
         self.drawings.clear();
-        let recent: Vec<ZigZagPivot> = if self.kind == AutoDrawingKind::FibonacciRetracement
-            && self.swing_size == SwingSize::AtrPivots
-        {
-            self.atr.update(data, from);
-            let half = (self.zigzag.depth() / 2).max(2);
-            let (atr, multiple) = (&self.atr, self.atr_multiple);
-            self.legs
-                .run(data, from, &mut IndicatorValues::new(), |legs, bar| {
-                    let source = legs.source;
-                    legs.source += 1;
-                    if ![bar.high, bar.low, bar.close]
-                        .iter()
-                        .all(|p| p.is_finite() && *p > 0.0)
-                    {
-                        return IndicatorValue::None;
-                    }
-                    legs.window.push_back((source, bar.high, bar.low));
-                    if legs.window.len() > 2 * half + 1 {
-                        legs.window.pop_front();
-                    }
-                    if legs.window.len() <= 2 * half {
-                        return IndicatorValue::None;
-                    }
-                    let (index, high, low) = legs.window[half];
-                    // The average true range as a percentage of the confirming close. A zero
-                    // multiple skips the percentage, which can overflow for a tiny close.
-                    let threshold = atr.values().value(0, source).map_or(f64::NAN, |a| {
-                        if multiple == 0.0 {
-                            0.0
-                        } else {
-                            a / bar.close * 100.0 * multiple
-                        }
-                    });
-                    // A high above the bars before it and not below those after it, then a low
-                    // the other way round, so that one bar can confirm both.
-                    for (is_high, price) in [(true, high), (false, low)] {
-                        let level = |&(_, h, l): &(usize, f64, f64)| if is_high { h } else { -l };
-                        let extreme = if is_high { price } else { -price };
-                        if legs.window.range(..half).any(|b| level(b) >= extreme)
-                            || legs.window.range(half + 1..).any(|b| level(b) > extreme)
-                        {
-                            continue;
-                        }
-                        let accepted = match legs.pivots.last().copied() {
-                            None => true,
-                            // Of two in a row of a kind, the more extreme replaces the other.
-                            Some(last) if last.is_high == is_high => {
-                                let further = if is_high {
-                                    price > last.price
-                                } else {
-                                    price < last.price
-                                };
-                                if further {
-                                    legs.pivots.pop();
-                                }
-                                further
-                            }
-                            // The move in percent of the last pivot, in the pivot's direction.
-                            Some(last) => {
-                                let deviation = (price - last.price) / last.price * 100.0;
-                                if is_high {
-                                    deviation >= threshold
-                                } else {
-                                    deviation <= -threshold
-                                }
-                            }
-                        };
-                        if accepted {
-                            legs.pivots.push(ZigZagPivot {
-                                bar_index: index,
-                                price,
-                                is_high,
-                            });
-                            if legs.pivots.len() > 2 {
-                                legs.pivots.remove(0);
-                            }
-                        }
-                    }
-                    IndicatorValue::None
-                });
-            let pivots = &self.legs.state().pivots;
-            if pivots.len() < 2 {
-                return;
-            }
-            pivots.clone()
-        } else if self.swing_size == SwingSize::Bars {
-            let half = (self.zigzag.depth() / 2).max(1);
-            // shortcut: the stepper copies every pivot on each update, about 50 bytes a pivot;
-            // keep a checkpoint of the newest pivot only if long histories make ticks slow.
-            self.bar_swings
-                .run(data, from, &mut IndicatorValues::new(), |swings, bar| {
-                    if bar.high.is_finite() && bar.low.is_finite() {
-                        swings.push(bar, half, half, usize::MAX);
-                    } else {
-                        swings.skip();
-                    }
-                    IndicatorValue::None
-                });
-            let pivots = &self.bar_swings.state().pivots;
-            let Some(anchors) = extension_anchors(pivots.len(), |i| ZigZagPivot {
-                bar_index: pivots[i].index,
-                price: pivots[i].price,
-                is_high: pivots[i].high,
-            }) else {
-                return;
-            };
-            anchors.to_vec()
-        } else {
-            if self.swing_size == SwingSize::Atr {
-                self.atr.update(data, from);
-            }
-            let (atr, multiple) = (&self.atr, self.atr_multiple);
-            let by_atr = |source: usize| {
-                atr.values()
-                    .value(0, source)
-                    .map_or(f64::NAN, |atr| 100.0 * multiple * atr / data[source].close)
-            };
-            self.zigzag.update_swings(
-                data,
-                from,
-                (self.swing_size == SwingSize::Atr).then_some(&by_atr as &dyn Fn(usize) -> f64),
-            );
-            let pivots = self.zigzag.pivots();
-            // The retracement and extension leave out the last pivot, which still moves.
-            let pivots = match self.kind {
-                AutoDrawingKind::FibonacciRetracement | AutoDrawingKind::FibonacciExtension => {
-                    &pivots[..pivots.len().saturating_sub(1)]
+        let recent: Vec<ZigZagPivot> =
+            if matches!(self.swing_size, SwingSize::AtrPivots | SwingSize::Pivots) {
+                let filtered = self.swing_size == SwingSize::AtrPivots;
+                if filtered {
+                    self.atr.update(data, from);
                 }
-                _ => pivots,
-            };
-            if self.kind == AutoDrawingKind::FibonacciExtension {
-                let Some(anchors) = extension_anchors(pivots.len(), |i| pivots[i]) else {
+                // A pitchfork keeps one pivot more than it draws: the newest can still move.
+                let kept = if self.kind == AutoDrawingKind::Pitchfork {
+                    4
+                } else {
+                    2
+                };
+                let half = (self.zigzag.depth() / 2).max(2);
+                let (atr, multiple) = (&self.atr, self.atr_multiple);
+                self.legs
+                    .run(data, from, &mut IndicatorValues::new(), |legs, bar| {
+                        let source = legs.source;
+                        legs.source += 1;
+                        if ![bar.high, bar.low, bar.close]
+                            .iter()
+                            .all(|p| p.is_finite() && (!filtered || *p > 0.0))
+                        {
+                            return IndicatorValue::None;
+                        }
+                        legs.window.push_back((source, bar.high, bar.low));
+                        if legs.window.len() > 2 * half + 1 {
+                            legs.window.pop_front();
+                        }
+                        if legs.window.len() <= 2 * half {
+                            return IndicatorValue::None;
+                        }
+                        let (index, high, low) = legs.window[half];
+                        // The average true range as a percentage of the confirming close. A zero
+                        // multiple skips the percentage, which can overflow for a tiny close.
+                        let threshold = if filtered {
+                            atr.values().value(0, source).map_or(f64::NAN, |a| {
+                                if multiple == 0.0 {
+                                    0.0
+                                } else {
+                                    a / bar.close * 100.0 * multiple
+                                }
+                            })
+                        } else {
+                            0.0
+                        };
+                        // A high above the bars before it and not below those after it, then a low
+                        // the other way round, so that one bar can confirm both.
+                        for (is_high, price) in [(true, high), (false, low)] {
+                            let level =
+                                |&(_, h, l): &(usize, f64, f64)| if is_high { h } else { -l };
+                            let extreme = if is_high { price } else { -price };
+                            if legs.window.range(..half).any(|b| level(b) >= extreme)
+                                || legs.window.range(half + 1..).any(|b| level(b) > extreme)
+                            {
+                                continue;
+                            }
+                            let accepted = match legs.pivots.last().copied() {
+                                None => true,
+                                // Of two in a row of a kind, the more extreme replaces the other.
+                                Some(last) if last.is_high == is_high => {
+                                    let further = if is_high {
+                                        price > last.price
+                                    } else {
+                                        price < last.price
+                                    };
+                                    if further {
+                                        legs.pivots.pop();
+                                    }
+                                    further
+                                }
+                                // Any opposite pivot beyond the last one counts without a filter.
+                                Some(last) if !filtered => {
+                                    if is_high {
+                                        price >= last.price
+                                    } else {
+                                        price <= last.price
+                                    }
+                                }
+                                // The move in percent of the last pivot, in the pivot's direction.
+                                Some(last) => {
+                                    let deviation = (price - last.price) / last.price * 100.0;
+                                    if is_high {
+                                        deviation >= threshold
+                                    } else {
+                                        deviation <= -threshold
+                                    }
+                                }
+                            };
+                            if accepted {
+                                legs.pivots.push(ZigZagPivot {
+                                    bar_index: index,
+                                    price,
+                                    is_high,
+                                });
+                                if legs.pivots.len() > kept {
+                                    legs.pivots.remove(0);
+                                }
+                            }
+                        }
+                        IndicatorValue::None
+                    });
+                let pivots = &self.legs.state().pivots;
+                if pivots.len() < kept {
+                    return;
+                }
+                pivots[..kept.min(3)].to_vec()
+            } else if self.swing_size == SwingSize::Bars {
+                let half = (self.zigzag.depth() / 2).max(1);
+                // shortcut: the stepper copies every pivot on each update, about 50 bytes a pivot;
+                // keep a checkpoint of the newest pivot only if long histories make ticks slow.
+                self.bar_swings
+                    .run(data, from, &mut IndicatorValues::new(), |swings, bar| {
+                        if bar.high.is_finite() && bar.low.is_finite() {
+                            swings.push(bar, half, half, usize::MAX);
+                        } else {
+                            swings.skip();
+                        }
+                        IndicatorValue::None
+                    });
+                let pivots = &self.bar_swings.state().pivots;
+                let Some(anchors) = extension_anchors(pivots.len(), |i| ZigZagPivot {
+                    bar_index: pivots[i].index,
+                    price: pivots[i].price,
+                    is_high: pivots[i].high,
+                }) else {
                     return;
                 };
                 anchors.to_vec()
             } else {
-                let needed = if self.kind == AutoDrawingKind::FibonacciRetracement {
-                    2
+                if self.swing_size == SwingSize::Atr {
+                    self.atr.update(data, from);
+                }
+                let (atr, multiple) = (&self.atr, self.atr_multiple);
+                let by_atr = |source: usize| {
+                    atr.values()
+                        .value(0, source)
+                        .map_or(f64::NAN, |atr| 100.0 * multiple * atr / data[source].close)
+                };
+                self.zigzag.update_swings(
+                    data,
+                    from,
+                    (self.swing_size == SwingSize::Atr).then_some(&by_atr as &dyn Fn(usize) -> f64),
+                );
+                let pivots = self.zigzag.pivots();
+                // The retracement and extension leave out the last pivot, which still moves.
+                let pivots = match self.kind {
+                    AutoDrawingKind::FibonacciRetracement | AutoDrawingKind::FibonacciExtension => {
+                        &pivots[..pivots.len().saturating_sub(1)]
+                    }
+                    _ => pivots,
+                };
+                if self.kind == AutoDrawingKind::FibonacciExtension {
+                    let Some(anchors) = extension_anchors(pivots.len(), |i| pivots[i]) else {
+                        return;
+                    };
+                    anchors.to_vec()
                 } else {
-                    3
-                };
-                let Some(start) = pivots.len().checked_sub(needed) else {
-                    return;
-                };
-                pivots[start..].to_vec()
-            }
-        };
+                    let needed = if self.kind == AutoDrawingKind::FibonacciRetracement {
+                        2
+                    } else {
+                        3
+                    };
+                    let Some(start) = pivots.len().checked_sub(needed) else {
+                        return;
+                    };
+                    pivots[start..].to_vec()
+                }
+            };
         let order: &[usize] = match self.kind {
             AutoDrawingKind::ParallelChannel => &[0, 2, 1],
             AutoDrawingKind::FibonacciRetracement => &[0, 1],
@@ -1197,7 +1233,8 @@ mod tests {
     /// Confirmed retracement pivots take at least two bars on each side, let one bar confirm a
     /// high and then a low, use the confirming ATR percentage and retain the newest accepted leg,
     /// equally through appends, live replacements, corrections and skipped bars. Reversal-based
-    /// constructions and the extension's unfiltered triples retain their anchors.
+    /// constructions, the extension's unfiltered triples and the pitchfork's settled pivots retain
+    /// their anchors.
     #[test]
     fn automatic_drawings_size_swings_by_average_true_range() {
         let series = |count: usize, seconds: i64, h: f64, mid: &dyn Fn(usize) -> f64| {
@@ -1233,7 +1270,7 @@ mod tests {
                     vec![(20, low), (40, low), (30, high)],
                     vec![(30, high), (40, low)],
                     vec![(20, low), (30, high), (40, low)],
-                    vec![(20, low), (30, high), (40, low)],
+                    vec![(10, high), (20, low), (30, high)],
                 ],
             ),
             (
@@ -1244,7 +1281,7 @@ mod tests {
                     vec![(11, 112.0), (40, 111.0), (26, 95.0)],
                     vec![(26, 95.0), (40, 111.0)],
                     vec![(11, 112.0), (26, 95.0), (40, 111.0)],
-                    vec![(11, 112.0), (26, 95.0), (40, 111.0)],
+                    vec![],
                 ],
             ),
         ] {
@@ -1252,9 +1289,10 @@ mod tests {
                 let name = AutoDrawing::new(kind, 5.0, 10).name().to_owned();
                 let mut study = IndicatorFactory::new().create(&name).unwrap();
                 let points = |study: &dyn Indicator| -> Vec<(usize, f64)> {
-                    study.drawings()[0]
-                        .chart_points
+                    study
+                        .drawings()
                         .iter()
+                        .flat_map(|drawing| &drawing.chart_points)
                         .map(|p| (p.bar_idx as usize, p.price))
                         .collect()
                 };
@@ -2126,9 +2164,105 @@ mod tests {
         let mut pitchfork = IndicatorFactory::new().create("Auto Pitchfork").unwrap();
         assert!(
             pitchfork
-                .set_input("swing_size", InputValue::Choice(2))
+                .set_input("swing_size", InputValue::Choice(3))
                 .is_err()
         );
+    }
+
+    /// A new Auto Pitchfork anchors on the three confirmed pivots before the newest one,
+    /// without a deviation filter, identically from a fresh calculation and streaming updates.
+    #[test]
+    fn auto_pitchfork_draws_the_three_settled_pivots() {
+        let series = |shift: f64| {
+            (0..46)
+                .map(|i| {
+                    let t = if i % 20 < 10 { i % 20 } else { 20 - i % 20 };
+                    let c = 100.0 + t as f64 - shift;
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                        c,
+                        c + 0.5,
+                        c - 0.5,
+                        c,
+                        1.0,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let bars = series(0.0);
+        let mut study =
+            ConfiguredStudy::new(IndicatorFactory::new().create("Auto Pitchfork").unwrap());
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|input| input.id == "swing_size")
+                .map(|input| (&input.value, &input.default)),
+            Some((&InputValue::Choice(2), &InputValue::Choice(2)))
+        );
+        assert!(
+            study
+                .set_input("swing_size", InputValue::Choice(3))
+                .is_err()
+        );
+
+        // Depth 10 checks 5 bars a side: high 10 confirms on bar 15, low 20 on 25, high 30 on 35
+        // and low 40 on 45, so 45 bars hold three pivots and draw nothing.
+        study.calculate(&bars[..45]);
+        assert!(study.drawings().is_empty());
+        assert!((0..45).all(|i| study.values().value(0, i).is_none()));
+
+        let anchors = |study: &ConfiguredStudy| -> Vec<(f32, f64)> {
+            study.drawings()[0]
+                .chart_points
+                .iter()
+                .map(|p| (p.bar_idx, p.price))
+                .collect()
+        };
+        let expected = [(10.0, 110.5), (20.0, 99.5), (30.0, 110.5)];
+        study.calculate(&bars);
+        assert_eq!(study.drawings().len(), 1);
+        assert_eq!(study.drawings()[0].tool_type, DrawingToolType::Pitchfork);
+        assert_eq!(anchors(&study), expected);
+        for i in 0..bars.len() {
+            let want = match i {
+                10 | 30 => Some(110.5),
+                20 => Some(99.5),
+                _ => None,
+            };
+            assert_eq!(study.values().value(0, i), want, "bar {i}");
+        }
+
+        // Incremental update at bar 45 confirms the fourth pivot and matches fresh calculation.
+        let mut streamed =
+            ConfiguredStudy::new(IndicatorFactory::new().create("Auto Pitchfork").unwrap());
+        streamed.calculate(&bars[..45]);
+        assert!(streamed.drawings().is_empty());
+        streamed.update(&bars, 45);
+        assert_eq!(streamed.drawings().len(), 1);
+        assert_eq!(streamed.drawings()[0].tool_type, DrawingToolType::Pitchfork);
+        assert_eq!(anchors(&streamed), expected);
+        for i in 0..bars.len() {
+            assert_eq!(
+                streamed.values().value(0, i),
+                study.values().value(0, i),
+                "streamed bar {i}"
+            );
+        }
+
+        // Negative and zero prices work without a percentage filter.
+        let signed = series(105.0);
+        study.calculate(&signed);
+        assert_eq!(anchors(&study), [(10.0, 5.5), (20.0, -5.5), (30.0, 5.5)]);
+
+        // A non-finite bar is skipped while source indices stay aligned to the remaining bars.
+        let mut with_gap = bars.clone();
+        let mut bad = bars[42].clone();
+        bad.time += chrono::TimeDelta::seconds(30);
+        bad.close = f64::NAN;
+        with_gap.insert(43, bad);
+        study.calculate(&with_gap);
+        assert_eq!(anchors(&study), expected);
     }
 
     // Literal study saves from the previous defaults.

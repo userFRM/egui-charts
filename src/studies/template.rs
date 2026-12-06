@@ -1462,6 +1462,19 @@ impl StudyTemplate {
                 changed = true;
             }
         }
+        // Pitchforks saved before their settled pivots keep their reversal swings.
+        #[cfg(feature = "drawings")]
+        if builtin_source
+            && study == "Auto Pitchfork"
+            && declares("swing_size")
+            && !has("swing_size")
+        {
+            let choice = if has("deviation_percent") { 1 } else { 0 };
+            template
+                .inputs
+                .push(("swing_size".to_owned(), InputValue::Choice(choice)));
+            changed = true;
+        }
         // Two-plot saves keep the fixed crossing geometry and visibility they were saved with.
         if matches!(study, "MA Cross" | "EMA Cross" | "SMA/EMA Cross")
             && declares("legacy_crosses")
@@ -4041,6 +4054,13 @@ mod tests {
                 "Auto Pitchfork",
                 vec![("deviation_percent", Number(0.0))],
                 vec![("deviation_percent", Number(0.000_01))],
+            ),
+            // Saved before settled pivots: reversal swings.
+            #[cfg(feature = "drawings")]
+            (
+                "Auto Pitchfork",
+                vec![("depth", Length(10))],
+                vec![("depth", Length(10)), ("swing_size", Choice(0))],
             ),
             // Saved before labels and the extension to the last bar, both on by default since.
             (
