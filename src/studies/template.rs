@@ -663,17 +663,29 @@ impl StudyTemplate {
                     .push(("original_values".to_owned(), InputValue::Toggle(true)));
             }
             // Before the switch existed, a chosen lower interval was always in use, including
-            // in the input identity a drawing saved for its study pane.
+            // in the input identity a drawing saved for its study pane. Volume Delta and its
+            // cumulative form read Auto before a new study held one minute.
             "Up/Down Volume" | "Volume Delta" | "Cumulative Volume Delta"
-                if declares("custom_interval") && !has("custom_interval") =>
+                if (declares("custom_interval") && !has("custom_interval"))
+                    || (study != "Up/Down Volume"
+                        && declares("lower_interval")
+                        && !has("lower_interval")) =>
             {
-                let custom = matches!(
-                    value("lower_interval"),
-                    Some(InputValue::Timeframe(Some(_)))
-                );
-                template
-                    .inputs
-                    .push(("custom_interval".to_owned(), InputValue::Toggle(custom)));
+                if study != "Up/Down Volume" && !has("lower_interval") {
+                    template.inputs.insert(
+                        0,
+                        ("lower_interval".to_owned(), InputValue::Timeframe(None)),
+                    );
+                }
+                if declares("custom_interval") && !has("custom_interval") {
+                    let custom = matches!(
+                        value("lower_interval"),
+                        Some(InputValue::Timeframe(Some(_)))
+                    );
+                    template
+                        .inputs
+                        .push(("custom_interval".to_owned(), InputValue::Toggle(custom)));
+                }
             }
             // Before the anchor took any interval it chose a day, a week or a month.
             "Relative Volume at Time"

@@ -2152,8 +2152,7 @@ fn reference_names_compile_as_listed() {
             .iter()
             .find(|item| item.name == "lower_interval")
             .unwrap();
-        let default = if name == "Up/Down Volume" { "1min" } else { "" };
-        assert_eq!(lower.signature, format!("lower_interval = {default:?}"));
+        assert_eq!(lower.signature, "lower_interval = \"1min\"", "{name}");
         assert!(!entry.summary.contains("A call gives"));
         for interval in ["", "1min", "5min"] {
             let source = format!("plot(\"x\", study({name:?}, lower_interval = {interval:?}));");
