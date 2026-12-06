@@ -38,7 +38,7 @@ pub fn render_alert_levels<'a>(
 ) -> Option<Alert> {
     paint_alert_levels(
         ui,
-        |source| {
+        |_, source| {
             (*source == AlertSource::Price).then(|| LevelPane {
                 mapping: mapping.clone(),
                 pane: mapping.rect,
@@ -55,7 +55,7 @@ pub fn render_alert_levels<'a>(
 
 pub(crate) fn paint_alert_levels<'s, 'a>(
     ui: &mut Ui,
-    pane_of: impl Fn(&AlertSource) -> Option<LevelPane<'s>>,
+    pane_of: impl Fn(&Alert, &AlertSource) -> Option<LevelPane<'s>>,
     alerts: impl IntoIterator<Item = &'a Alert>,
     color: Color32,
     labels: bool,
@@ -111,7 +111,7 @@ pub(crate) fn paint_alert_levels<'s, 'a>(
                 .map(|r| (&r.source, &r.condition)),
         );
         for (index, (source, condition)) in rules.enumerate() {
-            let Some(at) = pane_of(source) else {
+            let Some(at) = pane_of(alert, source) else {
                 continue;
             };
             let painter = ui.painter().with_clip_rect(at.pane);
