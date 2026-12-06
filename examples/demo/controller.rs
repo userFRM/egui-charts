@@ -6863,6 +6863,7 @@ mod tests {
         }
         for label in [
             "Statistics",
+            "Statistics in separate pane",
             "Statistics: Total volume",
             "Hours",
             "Regular hours",
@@ -6873,6 +6874,7 @@ mod tests {
         assert!(!app.series_settings.is_open);
         let params = app.chart.chart_type_params();
         assert!(params.tpo_statistics && params.tpo_statistics_rows.total_volume);
+        assert!(params.tpo_statistics_pane);
         assert_eq!(params.tpo_session, ProfileSession::Regular);
 
         // Numbers are typed through AccessKit's set value.
@@ -8330,6 +8332,7 @@ mod tests {
             Zero,
             Precision,
             Inputs(&'static [(&'static str, &'static str, f64)]),
+            Colour(&'static str),
         }
         let cases = [
             ("BBTrend", Change::Zero),
@@ -8348,6 +8351,7 @@ mod tests {
                 "Trend Strength Index",
                 Change::Inputs(&[("Length", "period", 7.0)]),
             ),
+            ("Trend Strength Index", Change::Colour("Bullish colour")),
             (
                 "PSAR",
                 Change::Inputs(&[
@@ -8490,6 +8494,15 @@ mod tests {
                             );
                         }
                     }
+                    Change::Colour(label) => {
+                        act(&mut app, label, Action::Click, None);
+                        act(
+                            &mut app,
+                            "R",
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(255.0)),
+                        );
+                    }
                 }
                 act(&mut app, "Apply", Action::Click, None);
                 assert!(!app.indicator_settings.is_open(), "{name} {size:?}");
@@ -8517,6 +8530,19 @@ mod tests {
                                 "{name} {id}"
                             );
                         }
+                    }
+                    Change::Colour(_) => {
+                        // Full red over the up colour at 10% opacity, 26 of 255: its guide
+                        // takes it at full opacity, 16 * 255 / 26 = 156.9 and 13 * 255 / 26 = 127.5.
+                        let bullish = egui::Color32::from_rgba_premultiplied(26, 16, 13, 26);
+                        let input = study.inputs().into_iter().find(|i| i.id == "bullish_color");
+                        assert_eq!(input.unwrap().value, InputValue::Color(bullish));
+                        let settings = study.settings();
+                        assert_eq!(
+                            settings.levels[1].color,
+                            egui::Color32::from_rgb(255, 157, 128)
+                        );
+                        assert_eq!(settings.gradients[0].colors[0], bullish);
                     }
                 }
                 let title = study.name().to_owned();
