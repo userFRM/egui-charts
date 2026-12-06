@@ -32,7 +32,8 @@ pub(crate) struct Compiled {
     pub orders: bool,
     engine: Engine,
     ast: AST,
-    source: String,
+    /// The script's text, which its studies carry as their definition.
+    pub source: Arc<str>,
 }
 
 /// Compile `source` in two passes: the first reads the declarations and reports syntax errors,
@@ -123,7 +124,7 @@ pub(crate) fn compile(
         spec: Arc::new(spec),
         engine,
         ast,
-        source: source.to_owned(),
+        source: source.into(),
     })
 }
 

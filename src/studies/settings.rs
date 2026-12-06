@@ -1445,6 +1445,9 @@ impl Indicator for ConfiguredStudy {
         self.registered = name.to_owned();
         true
     }
+    fn definition(&self) -> Option<&str> {
+        self.study.definition()
+    }
     fn set_input_defaults(&mut self, defaults: &[(String, InputValue)]) {
         self.input_defaults = defaults.to_vec();
     }
