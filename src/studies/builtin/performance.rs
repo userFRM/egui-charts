@@ -569,13 +569,7 @@ pub(super) fn share(percent: f64) -> Option<f32> {
 pub(super) fn table_pane_height(table: &StudyTable) -> f32 {
     let rows = table.rows.len() + 1 + usize::from(!table.title.is_empty());
     let content = 2.0 * table.text_size.points() * rows as f32;
-    // Fitted tables use at most half the pane, so leave room for their full content.
-    let minimum = if table.height.is_none() {
-        2.0 * content
-    } else {
-        0.0
-    };
-    (content + 40.0).max(minimum).min(420.0)
+    (content + 40.0).min(420.0)
 }
 
 impl Indicator for Performance {
