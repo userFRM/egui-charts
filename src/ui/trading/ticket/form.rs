@@ -5,7 +5,9 @@ use super::{
     Bracket, BracketMode, Kind, Market, OrderTicket, PresetLevel, Sizing, TrailUnit, exit_lines,
     levels_accepted, reward, risk,
 };
-use crate::chart::{COVERAGE_CELL, coverage_text, entry_price, exit_coverage, paint_coverage};
+use crate::chart::{
+    COVERAGE_CELL, coverage_text, entry_price, exit_coverage, paint_coverage, quantity_decimals,
+};
 use crate::icons::icons;
 use crate::localization as l10n;
 use crate::model::{OrderRequest, OrderSide, OrderType, Position, PositionBracket, TimeInForce};
@@ -215,7 +217,7 @@ impl OrderTicket {
                     let mut places = decimals(rules.quantity_step);
                     if ticket.edits_exit() {
                         // A position's exit may be off the step; show it as the broker gives it.
-                        places = places.max(decimals(quantity));
+                        places = places.max(quantity_decimals(quantity));
                     }
                     if number(ui, "units", &mut shown, places).changed() {
                         (ticket.sizing, ticket.quantity) = (Sizing::Units, shown);
@@ -989,7 +991,10 @@ fn position_info(ui: &mut Ui, market: &Market<'_>, position: &Position) {
     info(
         ui,
         "Quantity",
-        &numbers.quantity(size, decimals(rules.quantity_step)),
+        &numbers.quantity(
+            size,
+            decimals(rules.quantity_step).max(quantity_decimals(size)),
+        ),
         "",
         theme.ui.text,
     );

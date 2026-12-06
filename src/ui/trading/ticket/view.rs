@@ -6,6 +6,7 @@ use super::{
     Action, Kind, Market, OrderPreset, OrderTicket, Tab, confirmation, levels_accepted,
     order_quantity, summary,
 };
+use crate::chart::quantity_decimals;
 use crate::icons::{Icon, icons};
 use crate::localization as l10n;
 use crate::painting::symbol_mark::paint_symbol_mark;
@@ -574,9 +575,11 @@ impl OrderTicket {
                     "Enter more than the filled quantity of {quantity}",
                     &[(
                         "quantity",
-                        market
-                            .numbers()
-                            .quantity(order.filled, decimals(market.rules.quantity_step)),
+                        market.numbers().quantity(
+                            order.filled,
+                            decimals(market.rules.quantity_step)
+                                .max(quantity_decimals(order.filled)),
+                        ),
                     )],
                 ));
             }
@@ -632,7 +635,7 @@ impl OrderTicket {
                 ui.ctx(),
                 request,
                 &market.numbers(),
-                decimals(market.rules.quantity_step),
+                decimals(market.rules.quantity_step).max(quantity_decimals(request.quantity)),
             )
         });
         let translated_label = format!("{} {detail}", l10n::text(ui.ctx(), name));
@@ -2184,14 +2187,42 @@ mod tests {
             }
             change(&mut harness.state_mut().0.ticket);
             harness.run();
-            harness
+            let submit = harness
                 .query_all_by_role(egui::Role::Button)
                 .find(|node| {
                     (node.accesskit_node().label())
                         .is_some_and(|label| label.starts_with("Modify order "))
                 })
-                .expect("ticket's Modify order button")
-                .click_accesskit();
+                .expect("ticket's Modify order button");
+            if order.request.position_bracket.is_some() {
+                assert_eq!(
+                    submit.accesskit_node().label().as_deref(),
+                    Some("Modify order 2.5 SYM @ 96.00 STOP"),
+                    "row {row}"
+                );
+                let labels: Vec<_> = harness
+                    .output()
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some((
+                            text.galley.text().to_owned(),
+                            text.visual_bounding_rect().center().y,
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    labels.iter().any(|(name, y)| {
+                        name == "Quantity"
+                            && labels
+                                .iter()
+                                .any(|(text, value_y)| text == "2.5" && (y - value_y).abs() < 2.0)
+                    }),
+                    "row {row}: Position info Quantity should be 2.5: {labels:?}"
+                );
+            }
+            submit.click_accesskit();
             harness.run();
             assert!(broker.modified.lock().unwrap().is_empty(), "row {row}");
             harness
@@ -2208,5 +2239,44 @@ mod tests {
             let ticket = &harness.state().0.ticket;
             assert!(ticket.editing.is_none() && !ticket.open, "row {row}");
         }
+    }
+
+    /// A broker-reported filled quantity finer than the quantity step keeps its decimals in the
+    /// filled-quantity error instead of rounding to the step.
+    #[test]
+    fn off_step_filled_quantity_keeps_its_decimals_in_the_modify_error() {
+        let rules = TradingRules::new("ES");
+        let mut order = Order::new(
+            OrderId::new("7"),
+            OrderRequest::new("ES", OrderSide::Buy, 3.0, OrderType::Limit(99.5)),
+            crate::model::OrderStatus::Working,
+        );
+        order.filled = 1.5;
+        let orders = vec![order.clone()];
+        let mut ticket = OrderTicket::default();
+        ticket.edit(&order);
+        ticket.quantity = 1.0;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .with_size(vec2(340.0, 900.0))
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, ticket: &mut OrderTicket| {
+                    let mut market = super::super::tests::market(&rules);
+                    market.capabilities.modify = true;
+                    market.orders = &orders;
+                    ticket.show(
+                        ui,
+                        &market,
+                        &mut BTreeMap::new(),
+                        &mut false,
+                        &mut false,
+                        &mut false,
+                    );
+                },
+                ticket,
+            );
+        harness.run();
+        harness.get_by_label("Enter more than the filled quantity of 1.5");
     }
 }
