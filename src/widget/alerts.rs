@@ -544,15 +544,41 @@ impl Chart {
                 .copied()
                 .and_then(by_id)
                 .filter(|&(_, study)| self.matches_alert_study(saved, study));
-            let direct_is_remapped = self
-                .restored_studies
-                .values()
-                .any(|&mapped| mapped == saved.id)
-                && self.restored_studies.get(&saved.id) != Some(&saved.id);
-            if direct_is_remapped {
-                restored.or(direct)
-            } else {
-                direct.or(restored)
+            match (direct, restored) {
+                (Some((direct_id, direct_study)), Some((restored_id, restored_study)))
+                    if direct_id != restored_id =>
+                {
+                    let studies = alert
+                        .inputs
+                        .as_deref()
+                        .map_or(&[][..], |inputs| inputs.studies.as_slice());
+                    let (mut direct_matches, mut restored_matches) = (0usize, 0usize);
+                    for other in studies {
+                        if other.id == saved.id {
+                            continue;
+                        }
+                        if by_id(other.id)
+                            .is_some_and(|(_, study)| self.matches_alert_study(other, study))
+                        {
+                            direct_matches += 1;
+                        }
+                        if self
+                            .restored_studies
+                            .get(&other.id)
+                            .copied()
+                            .and_then(by_id)
+                            .is_some_and(|(_, study)| self.matches_alert_study(other, study))
+                        {
+                            restored_matches += 1;
+                        }
+                    }
+                    if restored_matches > direct_matches {
+                        Some((restored_id, restored_study))
+                    } else {
+                        Some((direct_id, direct_study))
+                    }
+                }
+                _ => direct.or(restored),
             }
         };
         #[cfg(not(feature = "drawings"))]
@@ -3259,14 +3285,61 @@ mod tests {
                 1,
                 "shifted RSI b: {shifted_markers:?}"
             );
+            let entry_a = shifted
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_a))
+                .expect("shifted RSI a pane")
+                .clone();
             let entry_b = shifted
                 .get_rendered_indicator_panes()
                 .iter()
                 .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_b))
-                .expect("shifted RSI b pane");
+                .expect("shifted RSI b pane")
+                .clone();
             assert!(
                 entry_b.chart_rect.contains(shifted_markers[0]),
                 "alert for second RSI must draw in second restored pane, not colliding first pane"
+            );
+            assert!(
+                !entry_a.chart_rect.contains(shifted_markers[0]),
+                "alert for second RSI must not draw in first restored pane"
+            );
+
+            // A new alert prepared after the restore for the first restored RSI must resolve to
+            // its own pane rather than being remapped onto the second restored RSI.
+            let mut post_restore_a = Alert::new("SYM", AlertCondition::Above(50.0));
+            post_restore_a.source = AlertSource::Study {
+                id: shifted_a.0.to_string(),
+                output: 0,
+            };
+            shifted.prepare_alert(&mut post_restore_a);
+            post_restore_a.id = Some(AlertId("post-restore-rsi-a".into()));
+            let post_markers = render(&mut shifted, &post_restore_a);
+            assert_eq!(
+                post_markers.len(),
+                1,
+                "post-restore alert for first RSI: {post_markers:?}"
+            );
+            let entry_a = shifted
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_a))
+                .expect("shifted RSI a pane")
+                .clone();
+            let entry_b = shifted
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| shifted.study_ids.get(entry.indicator_idx) == Some(&shifted_b))
+                .expect("shifted RSI b pane")
+                .clone();
+            assert!(
+                entry_a.chart_rect.contains(post_markers[0]),
+                "post-restore alert for first RSI must draw in first restored pane"
+            );
+            assert!(
+                !entry_b.chart_rect.contains(post_markers[0]),
+                "post-restore alert for first RSI must not draw in second restored pane"
             );
         }
 
