@@ -1968,21 +1968,61 @@ mod tests {
             change(&mut request);
             request
         };
+        fn type_into(
+            harness: &mut egui_kittest::Harness<'_, State>,
+            current: &str,
+            index: usize,
+            value: &str,
+        ) {
+            let field = harness
+                .query_all_by_role(egui::Role::TextInput)
+                .filter(|node| node.value().as_deref() == Some(current))
+                .nth(index)
+                .unwrap_or_else(|| panic!("TextInput {current:?} #{index}"));
+            assert!(
+                !field.accesskit_node().is_disabled(),
+                "TextInput {current:?} #{index} disabled"
+            );
+            field.focus();
+            // A focused field keeps repainting for its cursor, so the frames are counted.
+            harness.run_steps(2);
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness
+                .query_all_by_role(egui::Role::TextInput)
+                .filter(|node| node.value().as_deref() == Some(current))
+                .nth(index)
+                .unwrap_or_else(|| panic!("focused TextInput {current:?} #{index}"))
+                .type_text(value);
+            harness.run_steps(2);
+        }
         // (entry, working order, the user's change in the ticket, expected modification)
         type Row = (
             &'static str,
             OrderRequest,
-            fn(&mut OrderTicket),
+            fn(&mut egui_kittest::Harness<'_, State>),
             Option<OrderRequest>,
         );
         let rows: [Row; 6] = [
             (
                 "panel",
                 trailing.clone(),
-                |ticket| {
-                    ticket.time_in_force = TimeInForce::GoodTillCancelled;
-                    ticket.trail.1 = 12.0;
-                    ticket.activation = (true, 101.0);
+                |harness| {
+                    harness
+                        .query_all_by_role(egui::Role::ComboBox)
+                        .find(|node| node.value().as_deref() == Some("Day"))
+                        .expect("Time in force combo")
+                        .click();
+                    harness.run_steps(2);
+                    harness
+                        .get_by_role_and_label(egui::Role::Button, "Good till cancelled")
+                        .click();
+                    harness.run_steps(2);
+                    type_into(harness, "10", 0, "12");
+                    harness
+                        .get_by_role_and_label(egui::Role::Switch, "Activation price")
+                        .click();
+                    harness.run_steps(2);
+                    type_into(harness, "115.00", 0, "101.00");
                 },
                 Some(with(&trailing, |r| {
                     r.order_type = OrderType::TrailingStop {
@@ -1998,7 +2038,12 @@ mod tests {
             (
                 "Modify order",
                 levels.clone(),
-                |ticket| ticket.levels.clear(),
+                |harness| {
+                    harness
+                        .get_by_role_and_label(egui::Role::Button, "Remove level")
+                        .click();
+                    harness.run_steps(2);
+                },
                 Some(with(&levels, |r| {
                     r.take_profit_levels.clear();
                     r.take_profit = Some(105.0);
@@ -2007,7 +2052,11 @@ mod tests {
             (
                 "Add take profit",
                 request(OrderSide::Buy, 1.0, OrderType::Limit(95.0)),
-                |ticket| ticket.take_profit.1.value = 100.0,
+                |harness| {
+                    harness
+                        .get_by_label("The take profit must lie on the profit side of the entry");
+                    type_into(harness, "95.00", 1, "100.00");
+                },
                 Some(with(
                     &request(OrderSide::Buy, 1.0, OrderType::Limit(95.0)),
                     |r| r.take_profit = Some(100.0),
@@ -2016,13 +2065,13 @@ mod tests {
             (
                 "panel",
                 exit.clone(),
-                |ticket| ticket.price = 96.0,
+                |harness| type_into(harness, "95.00", 0, "96.00"),
                 Some(with(&exit, |r| r.order_type = OrderType::Stop(96.0))),
             ),
             (
                 "other",
                 other.clone(),
-                |ticket| ticket.price = 98.0,
+                |harness| type_into(harness, "99.00", 0, "98.00"),
                 Some(with(&other, |r| r.order_type = OrderType::Limit(98.0))),
             ),
             ("third", other.clone(), |_| {}, None),
@@ -2185,8 +2234,7 @@ mod tests {
                      change it.",
                 );
             }
-            change(&mut harness.state_mut().0.ticket);
-            harness.run();
+            change(&mut harness);
             let submit = harness
                 .query_all_by_role(egui::Role::Button)
                 .find(|node| {
@@ -2223,13 +2271,13 @@ mod tests {
                 );
             }
             submit.click_accesskit();
-            harness.run();
+            harness.run_steps(3);
             assert!(broker.modified.lock().unwrap().is_empty(), "row {row}");
             harness
                 .get_by_role_and_label(egui::Role::Button, "Modify order")
                 .click_accesskit();
             for _ in 0..4 {
-                harness.run();
+                harness.run_steps(2);
             }
             assert_eq!(
                 *broker.modified.lock().unwrap(),

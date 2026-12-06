@@ -20831,9 +20831,10 @@ mod tests {
         assert!(notice.bottom() <= kind.rect().top(), "{notice:?}");
     }
 
-    /// The account panel's Modify opens a working trailing stop in the order ticket, whose
-    /// trailing distance the dialog it replaced could not change; the confirmed change reaches
-    /// the paper account as one modification of the same working order.
+    /// The account panel's Modify and the chart order label's Modify order both open a working
+    /// trailing stop in the order ticket, whose trailing distance the dialog it replaced could not
+    /// change; each confirmed change reaches the paper account as one modification of the same
+    /// working order.
     #[test]
     fn the_account_panels_modify_opens_the_ticket_for_a_trailing_stop() {
         use egui::accesskit::Role;
@@ -20887,52 +20888,96 @@ mod tests {
         h.get_by_role_and_label(Role::Button, "Modify order")
             .click_accesskit();
         h.run_steps(3);
-        h.get_by_label(&format!("Modifying order {}", id.0));
         let near = |text: Option<String>, ticks: f64| {
             text.and_then(|text| text.parse::<f64>().ok())
                 .is_some_and(|value| (value - ticks * tick).abs() < tick / 2.0)
         };
-        let distance = h
-            .query_all_by_role(Role::TextInput)
-            .find(|node| near(node.value(), 5.0))
-            .expect("the trailing distance field");
-        distance.focus();
-        // A focused field keeps repainting for its cursor, so the frames are counted.
-        h.run_steps(2);
-        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-        h.query_all_by_role(Role::TextInput)
-            .find(|node| near(node.value(), 5.0))
-            .expect("the focused trailing distance field")
-            .type_text(&format!("{}", 8.0 * tick));
-        h.run_steps(2);
-        h.query_all_by_role(Role::Button)
-            .find(|node| {
-                (node.accesskit_node().label())
-                    .is_some_and(|label| label.starts_with("Modify order "))
+        let edit_and_confirm =
+            |h: &mut Harness<'_, Box<DemoApp>>, from_ticks: f64, to_ticks: f64, pencil| {
+                h.get_by_label(&format!("Modifying order {}", id.0));
+                let distance = h
+                    .query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the trailing distance field");
+                distance.focus();
+                // A focused field keeps repainting for its cursor, so the frames are counted.
+                h.run_steps(2);
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+                h.query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the focused trailing distance field")
+                    .type_text(&format!("{}", to_ticks * tick));
+                h.run_steps(2);
+                assert!(
+                    h.query_all_by_role(Role::TextInput)
+                        .any(|node| near(node.value(), to_ticks)),
+                    "the updated trailing distance field"
+                );
+                h.query_all_by_role(Role::Button)
+                    .find(|node| {
+                        (node.accesskit_node().label())
+                            .is_some_and(|label| label.starts_with("Modify order "))
+                    })
+                    .expect("the ticket's Modify order button")
+                    .click_accesskit();
+                h.run_steps(3);
+                h.get_by_role_and_label(Role::Button, "Discard");
+                // The confirmation's button shares its name with the row's pencil.
+                h.query_all_by_role_and_label(Role::Button, "Modify order")
+                    .find(|node| node.rect() != pencil)
+                    .expect("the confirmation")
+                    .click_accesskit();
+                h.run_steps(3);
+                let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+                let working = saved["working"].as_array().unwrap();
+                assert_eq!(working.len(), 1, "{working:?}");
+                assert_eq!(working[0]["id"], serde_json::json!(id.0));
+                let changed: OrderType =
+                    serde_json::from_value(working[0]["request"]["order_type"].clone()).unwrap();
+                let OrderType::TrailingStop {
+                    distance: TrailDistance::Price(distance),
+                    activation: None,
+                } = changed
+                else {
+                    panic!("{changed:?}");
+                };
+                assert!((distance - to_ticks * tick).abs() < 1e-9, "{distance}");
+            };
+        edit_and_confirm(&mut h, 5.0, 8.0, pencil);
+
+        // Now modify the same working order through the chart order label's context menu.
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        let mapping = h.state().chart.get_chart_mapping();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Trailing stop" => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    mapping.rect.contains(rect.center()).then(|| rect.center())
+                }
+                _ => None,
             })
-            .expect("the ticket's Modify order button")
-            .click_accesskit();
+            .expect("the trailing stop label on the chart");
+        h.hover_at(label);
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: label,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
         h.run_steps(3);
-        // The confirmation's button shares its name with the row's pencil.
+        // Pointer click closes the chart's context menu popup when triggering Modify order.
         h.query_all_by_role_and_label(Role::Button, "Modify order")
             .find(|node| node.rect() != pencil)
-            .expect("the confirmation")
-            .click_accesskit();
+            .expect("the chart menu's Modify order entry")
+            .click();
         h.run_steps(3);
-        let saved = serde_json::to_value(h.state().paper.save()).unwrap();
-        let working = saved["working"].as_array().unwrap();
-        assert_eq!(working.len(), 1, "{working:?}");
-        assert_eq!(working[0]["id"], serde_json::json!(id.0));
-        let changed: OrderType =
-            serde_json::from_value(working[0]["request"]["order_type"].clone()).unwrap();
-        let OrderType::TrailingStop {
-            distance: TrailDistance::Price(distance),
-            activation: None,
-        } = changed
-        else {
-            panic!("{changed:?}");
-        };
-        assert!((distance - 8.0 * tick).abs() < 1e-9, "{distance}");
+        edit_and_confirm(&mut h, 8.0, 11.0, pencil);
     }
 
     /// A day picked in the dialog is a day on the chart's clock. New York is five hours behind
