@@ -3494,13 +3494,16 @@ fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
     }
 }
 
-/// Separate labels drawn by All Candlestick Patterns on one side of a candle stack outward
-/// without overlapping, in both scale directions, and keep each label's tooltip reachable.
+/// Separate labels drawn by a study on one side of a candle stack outward without overlapping,
+/// while separated same-direction marks keep their labels beside their own marks, in both scale
+/// directions, with each label's tooltip reachable.
 #[cfg(feature = "studies")]
 #[test]
 fn combined_pattern_labels_on_one_side_do_not_overlap() {
     use crate::model::{Bar, BarData};
-    use crate::studies::{CandlestickPatterns, PatternTrend};
+    use crate::studies::{
+        CandlestickPatterns, ConfiguredStudy, Indicator, LunarPhases, PatternTrend,
+    };
     use crate::widget::Chart;
     use chrono::{TimeZone, Utc};
     use egui::Event;
@@ -3509,6 +3512,17 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
         (
             "bullish",
             true,
+            None,
+            [
+                (100.0, 101.0, 99.0, 100.0),
+                (98.0, 99.0, 97.0, 98.0),
+                (100.0, 101.0, 99.0, 100.0),
+            ],
+        ),
+        (
+            "bullish-wide",
+            true,
+            Some(10.0_f32),
             [
                 (100.0, 101.0, 99.0, 100.0),
                 (98.0, 99.0, 97.0, 98.0),
@@ -3518,6 +3532,7 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
         (
             "bearish",
             false,
+            None,
             [
                 (100.0, 101.0, 99.0, 100.0),
                 (102.0, 103.0, 101.0, 102.0),
@@ -3525,7 +3540,7 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
             ],
         ),
     ];
-    for (kind, same_side, formation) in rows {
+    for (kind, same_side, bullish_width, formation) in rows {
         let mut previous = 99.0_f64;
         let mut bars: Vec<_> = (0..14)
             .map(|i| {
@@ -3560,9 +3575,18 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
             chart.config_mut().show_volume = false;
             chart.chart_options.tooltip.enabled = false;
             chart.price_scale_mut().options_mut().invert_scale = inverted;
-            chart.add_indicator(Box::new(CandlestickPatterns::new(
-                PatternTrend::NoDetection,
-            )));
+            let study: Box<dyn Indicator> = if let Some(width) = bullish_width {
+                let mut configured = ConfiguredStudy::new(Box::new(CandlestickPatterns::new(
+                    PatternTrend::NoDetection,
+                )));
+                let mut settings = configured.settings();
+                settings.plots[0].width = width;
+                configured.apply_settings(&[], settings).unwrap();
+                Box::new(configured)
+            } else {
+                Box::new(CandlestickPatterns::new(PatternTrend::NoDetection))
+            };
+            chart.add_indicator(study);
             chart.fit_content();
             frame(&ctx, &mut chart, 0.0, vec![Event::PointerGone]);
             frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
@@ -3592,13 +3616,13 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
             if same_side {
                 if inverted {
                     assert!(
-                        rect_d.bottom() <= rect_3s.top(),
-                        "{kind} inverted: D {rect_d:?} not above 3S {rect_3s:?}"
+                        rect_d.bottom() + 2.0 <= rect_3s.top() - 2.0 - 1.9,
+                        "{kind} inverted: D {rect_d:?} not stacked clear above 3S {rect_3s:?}"
                     );
                 } else {
                     assert!(
-                        rect_d.top() >= rect_3s.bottom(),
-                        "{kind}: D {rect_d:?} not below 3S {rect_3s:?}"
+                        rect_d.top() - 2.0 >= rect_3s.bottom() + 2.0 + 1.9,
+                        "{kind}: D {rect_d:?} not stacked clear below 3S {rect_3s:?}"
                     );
                 }
                 for (step, (pos, want, forbid)) in [
@@ -3644,6 +3668,68 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
                     "{kind}: 3S {rect_3s:?} D {rect_d:?}"
                 );
             }
+        }
+    }
+
+    // Two separated same-direction marks on one bar keep their labels beside their own marks.
+    let lunar_bars = vec![
+        Bar::new(
+            Utc.with_ymd_and_hms(2023, 12, 1, 0, 0, 0).unwrap(),
+            120.0,
+            200.0,
+            100.0,
+            150.0,
+            1.0,
+        ),
+        Bar::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+            120.0,
+            200.0,
+            100.0,
+            150.0,
+            1.0,
+        ),
+    ];
+    for inverted in [false, true] {
+        let ctx = egui::Context::default();
+        let mut chart = Chart::new(BarData::from_bars(lunar_bars.clone()));
+        chart.config_mut().show_volume = false;
+        chart.chart_options.tooltip.enabled = false;
+        chart.price_scale_mut().options_mut().invert_scale = inverted;
+        chart.add_indicator(Box::new(LunarPhases::new()));
+        chart.fit_content();
+        frame(&ctx, &mut chart, 0.0, vec![Event::PointerGone]);
+        frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
+        let painted = shapes(&ctx, &mut chart, 0.2, vec![Event::PointerGone]);
+        let map = chart.get_chart_mapping();
+        let x = map.idx_to_x(1);
+        let label = |wanted: &str| {
+            painted
+                .iter()
+                .find_map(|shape| match shape {
+                    Shape::Text(text) if text.galley.text() == wanted => {
+                        let rect = text.galley.rect.translate(text.pos.to_vec2());
+                        ((rect.center().x - x).abs() <= 1.0).then_some(rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing lunar label {wanted} at bar 1 (inverted={inverted})")
+                })
+        };
+        let rect_new = label("New");
+        let rect_full = label("Full");
+        assert!(
+            !rect_new.expand(2.0).intersects(rect_full.expand(2.0)),
+            "lunar inverted={inverted}: New {rect_new:?} overlaps Full {rect_full:?}"
+        );
+        for (wanted, rect, price) in [("New", rect_new, 100.0), ("Full", rect_full, 200.0)] {
+            let y_mark = map.price_to_y(price);
+            let above = y_mark - rect.bottom();
+            assert!(
+                0.0 < above && above < 30.0,
+                "lunar inverted={inverted}: {wanted} {rect:?} not just above y={y_mark} (above={above})"
+            );
         }
     }
 }

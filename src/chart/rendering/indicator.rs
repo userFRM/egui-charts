@@ -625,9 +625,9 @@ impl IndicatorRenderer {
             context.rect.contains(pos) && ctx.layer_id_at(pos) == Some(context.painter.layer_id())
         });
         let mut tooltip_shown = false;
-        // The outer edge of the labels this study drew at a bar, per side, so later lines stack
-        // beyond without overlapping.
-        let mut stacked: std::collections::HashMap<(usize, bool), f32> =
+        // Placed vertical (top, bottom) spans of marks and badges this study drew at a bar, per
+        // direction, so later labels shift past only the spans they would overlap.
+        let mut stacked: std::collections::HashMap<(usize, bool), Vec<(f32, f32)>> =
             std::collections::HashMap::new();
 
         for line_idx in 0..line_count {
@@ -1004,29 +1004,27 @@ impl IndicatorRenderer {
                         let mut bounds =
                             anchor.anchor_size(centre + egui::vec2(0.0, gap), galley.size());
                         let down = gap > 0.0;
-                        if let Some(&edge) = stacked.get(&(display_bar, down)) {
-                            let shift = if down {
-                                (edge - bounds.top()).max(0.0)
-                            } else {
-                                (edge - bounds.bottom()).min(0.0)
-                            };
-                            bounds = bounds.translate(egui::vec2(0.0, shift));
-                        }
-                        // Two 2 px background margins plus a 2 px gap keep stacked badges clear of
-                        // each other.
-                        stacked.insert(
-                            (display_bar, down),
+                        let height = bounds.height();
+                        let spans = stacked.entry((display_bar, down)).or_default();
+                        // Keep a 2 px gap between this label's 2 px badge margin and any earlier
+                        // mark or badge span on the same bar and direction.
+                        while let Some(&(top, bottom)) = spans.iter().find(|&&(top, bottom)| {
+                            bounds.top() < bottom + 4.0 && bounds.bottom() > top - 4.0
+                        }) {
                             if down {
-                                bounds.bottom() + 6.0
+                                bounds.min.y = bottom + 4.0;
+                                bounds.max.y = bounds.min.y + height;
                             } else {
-                                bounds.top() - 6.0
-                            },
-                        );
+                                bounds.max.y = top - 4.0;
+                                bounds.min.y = bounds.max.y - height;
+                            }
+                        }
                         if let Some(background) = background {
                             painter.rect_filled(bounds.expand(2.0), 0.0, background);
                         }
                         painter.galley(bounds.min, galley, foreground);
                         target = target.union(bounds.expand(2.0));
+                        spans.push((target.top(), target.bottom()));
                     }
                     if !tooltip_shown
                         && hover.is_some_and(|pos| target.contains(pos))
