@@ -1563,4 +1563,130 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
         );
         assert!(harness.state().0.account_panel.paper.is_none());
     }
+
+    /// In a short window, the paper settings and reset modals scroll their form body so the modal
+    /// and footer stay within the 24-point window margin and remain clickable, while auto-shrinking
+    /// at full height.
+    #[test]
+    fn paper_settings_modal_fits_and_scrolls_in_a_short_window() {
+        let paper = crate::services::PaperAccount::new("USD", 100_000.0).leverage(10.0);
+
+        for (size, themed) in [
+            (egui::vec2(800.0, 400.0), false),
+            (egui::vec2(800.0, 450.0), true),
+        ] {
+            let mut trading = Trading::default();
+            trading.account_panel.open_paper_settings(&paper);
+            let mut harness = Harness::builder()
+                .with_size(size)
+                .with_context_setup(move |ctx| {
+                    egui_extras::install_image_loaders(ctx);
+                    if themed {
+                        crate::theme::apply_to_egui(ctx, &crate::theme::Theme::dark());
+                    }
+                })
+                .build_ui_state(
+                    |ui, state: &mut (Trading, Option<AccountPanelAction>)| {
+                        if let Some(action) = state.0.show_account_panel(ui, "SYM") {
+                            state.1 = Some(action);
+                        }
+                    },
+                    (trading, None),
+                );
+            for _ in 0..3 {
+                harness.run();
+            }
+            let dialog = harness
+                .get_by_role_and_label(egui::Role::Dialog, "Account settings")
+                .rect();
+            let ok = harness.get_by_label("Ok");
+            let ok_rect = ok.rect();
+            assert!(
+                dialog.top() >= 23.0 && dialog.bottom() <= size.y - 23.0,
+                "settings modal overflows {size:?} (themed={themed}): {dialog:?}"
+            );
+            assert!(
+                ok_rect.bottom() <= size.y - 23.0,
+                "Ok button overflows {size:?} (themed={themed}): {ok_rect:?}"
+            );
+            ok.click();
+            harness.run();
+            assert_eq!(
+                harness.state().1,
+                Some(AccountPanelAction::PaperSettings(paper.settings()))
+            );
+            assert!(harness.state().0.account_panel.paper.is_none());
+        }
+
+        // At desktop height the scroll area auto-shrinks rather than stretching to the window cap.
+        let mut trading = Trading::default();
+        trading.account_panel.open_paper_settings(&paper);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(|ctx| {
+                egui_extras::install_image_loaders(ctx);
+                crate::theme::apply_to_egui(ctx, &crate::theme::Theme::dark());
+            })
+            .build_ui_state(
+                |ui, trading: &mut Trading| {
+                    trading.show_account_panel(ui, "SYM");
+                },
+                trading,
+            );
+        for _ in 0..3 {
+            harness.run();
+        }
+        let dialog = harness
+            .get_by_role_and_label(egui::Role::Dialog, "Account settings")
+            .rect();
+        assert!(
+            dialog.height() < 520.0,
+            "settings modal should auto-shrink at 1440x900: {dialog:?}"
+        );
+
+        // The Reset view also stays within the 24-point window margin in a very short window.
+        let mut trading = Trading::default();
+        trading.account_panel.open_paper_settings(&paper);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(800.0, 220.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, state: &mut (Trading, Option<AccountPanelAction>)| {
+                    if let Some(action) = state.0.show_account_panel(ui, "SYM") {
+                        state.1 = Some(action);
+                    }
+                },
+                (trading, None),
+            );
+        for _ in 0..3 {
+            harness.run();
+        }
+        harness.get_by_label("Reset account…").click();
+        for _ in 0..3 {
+            harness.run();
+        }
+        let dialog = harness
+            .get_by_role_and_label(egui::Role::Dialog, "Reset paper account")
+            .rect();
+        let reset = harness.get_by_label("Reset");
+        let reset_rect = reset.rect();
+        assert!(
+            dialog.top() >= 23.0 && dialog.bottom() <= 220.0 - 23.0,
+            "reset modal overflows 220pt window: {dialog:?}"
+        );
+        assert!(
+            reset_rect.bottom() <= 220.0 - 23.0,
+            "Reset button overflows 220pt window: {reset_rect:?}"
+        );
+        reset.click();
+        harness.run();
+        assert_eq!(
+            harness.state().1,
+            Some(AccountPanelAction::ResetPaper {
+                currency: "USD".into(),
+                initial_capital: 100_000.0,
+            })
+        );
+        assert!(harness.state().0.account_panel.paper.is_none());
+    }
 }

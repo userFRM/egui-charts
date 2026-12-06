@@ -981,31 +981,48 @@ impl AccountPanel {
             .width(DESIGN_TOKENS.sizing.dialog.default_width)
             .show(ctx, &mut open, |ui| {
                 let theme = ui.active_theme();
+                // Reserve room for `DialogFooter`: two `spacing.lg` gaps, the separator,
+                // vertical item spacing and the button row.
+                let footer_height = 2.0 * (theme.spacing.lg + ui.spacing().item_spacing.y)
+                    + DESIGN_TOKENS
+                        .sizing
+                        .settings_dialog
+                        .button_height
+                        .max(ui.spacing().interact_size.y)
+                    + 6.0;
+                let body_max_height = (ui.available_height() - footer_height).max(0.0);
                 if let Some((text, capital)) = &mut dialog.reset {
-                    ui.label(l10n::text(
-                        ctx,
-                        "Close every position, cancel every order and start the account again with:",
-                    ));
-                    ui.add_space(theme.spacing.md);
-                    FormGrid::new("paper_reset").show(ui, |ui| {
-                        let label = ui.label(l10n::text(ctx, "Initial capital"));
-                        ui.add(
-                            egui::DragValue::new(capital)
-                                .range(1.0..=1.0e12)
-                                .speed(100.0)
-                                .max_decimals(2),
-                        )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                        let label = ui.label(l10n::text(ctx, "Currency"));
-                        ui.add(
-                            egui::TextEdit::singleline(text)
-                                .char_limit(8)
-                                .desired_width(64.0),
-                        )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("paper_reset_body")
+                        .auto_shrink([false, true])
+                        .min_scrolled_height(0.0)
+                        .max_height(body_max_height)
+                        .show(ui, |ui| {
+                            ui.label(l10n::text(
+                                ctx,
+                                "Close every position, cancel every order and start the account again with:",
+                            ));
+                            ui.add_space(theme.spacing.md);
+                            FormGrid::new("paper_reset").show(ui, |ui| {
+                                let label = ui.label(l10n::text(ctx, "Initial capital"));
+                                ui.add(
+                                    egui::DragValue::new(capital)
+                                        .range(1.0..=1.0e12)
+                                        .speed(100.0)
+                                        .max_decimals(2),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                                let label = ui.label(l10n::text(ctx, "Currency"));
+                                ui.add(
+                                    egui::TextEdit::singleline(text)
+                                        .char_limit(8)
+                                        .desired_width(64.0),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                            });
+                        });
                     let (confirm, cancel) = DialogFooter::new("Reset")
                         .danger()
                         .secondary("Cancel")
@@ -1039,101 +1056,114 @@ impl AccountPanel {
                                 .color(crate::ui_kit::section::menu_heading_color(&theme)),
                         );
                     };
-                    heading(ui, "Leverage");
-                    FormGrid::new("paper_leverage").show(ui, |ui| {
-                        let label = ui.label(l10n::text(ctx, "Default"));
-                        ui.add(
-                            egui::DragValue::new(&mut dialog.settings.leverage)
-                                .range(1.0..=1000.0)
-                                .speed(0.1)
-                                .max_decimals(2)
-                                .suffix(":1"),
-                        )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                        for (class, name) in PAPER_CLASSES {
-                            let entry = dialog
-                                .settings
-                                .leverage_by_class
-                                .iter()
-                                .position(|(c, _)| *c == class);
-                            let mut value = entry.map_or(dialog.settings.leverage, |i| {
-                                dialog.settings.leverage_by_class[i].1
-                            });
-                            let label = ui.label(l10n::text(ctx, name));
-                            let changed = ui
-                                .add(
-                                    egui::DragValue::new(&mut value)
+                    egui::ScrollArea::vertical()
+                        .id_salt("paper_settings_body")
+                        .auto_shrink([false, true])
+                        .min_scrolled_height(0.0)
+                        .max_height(body_max_height)
+                        .show(ui, |ui| {
+                            heading(ui, "Leverage");
+                            FormGrid::new("paper_leverage").show(ui, |ui| {
+                                let label = ui.label(l10n::text(ctx, "Default"));
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.settings.leverage)
                                         .range(1.0..=1000.0)
                                         .speed(0.1)
                                         .max_decimals(2)
                                         .suffix(":1"),
                                 )
-                                .labelled_by(label.id)
-                                .changed();
-                            // Written back only when edited, so untouched classes follow Default.
-                            if changed {
-                                match entry {
-                                    Some(i) => dialog.settings.leverage_by_class[i].1 = value,
-                                    None => {
-                                        dialog.settings.leverage_by_class.push((class, value));
+                                .labelled_by(label.id);
+                                ui.end_row();
+                                for (class, name) in PAPER_CLASSES {
+                                    let entry = dialog
+                                        .settings
+                                        .leverage_by_class
+                                        .iter()
+                                        .position(|(c, _)| *c == class);
+                                    let mut value = entry.map_or(dialog.settings.leverage, |i| {
+                                        dialog.settings.leverage_by_class[i].1
+                                    });
+                                    let label = ui.label(l10n::text(ctx, name));
+                                    let changed = ui
+                                        .add(
+                                            egui::DragValue::new(&mut value)
+                                                .range(1.0..=1000.0)
+                                                .speed(0.1)
+                                                .max_decimals(2)
+                                                .suffix(":1"),
+                                        )
+                                        .labelled_by(label.id)
+                                        .changed();
+                                    // Written back only when edited, so untouched classes follow Default.
+                                    if changed {
+                                        match entry {
+                                            Some(i) => {
+                                                dialog.settings.leverage_by_class[i].1 = value;
+                                            }
+                                            None => {
+                                                dialog
+                                                    .settings
+                                                    .leverage_by_class
+                                                    .push((class, value));
+                                            }
+                                        }
                                     }
+                                    ui.end_row();
                                 }
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(theme.spacing.lg);
-                    heading(ui, "Commission");
-                    FormGrid::new("paper_commission").show(ui, |ui| {
-                        let label = ui.label(l10n::text(ctx, "Commission"));
-                        let mut percent = dialog.settings.commission * 100.0;
-                        let changed = ui
-                            .add(
-                                egui::DragValue::new(&mut percent)
-                                    .range(0.0..=100.0)
-                                    .speed(0.01)
-                                    .max_decimals(4)
-                                    .suffix("%"),
-                            )
-                            .labelled_by(label.id)
-                            .changed();
-                        // Written back only when edited, so an untouched rate never drifts.
-                        if changed {
-                            dialog.settings.commission = percent / 100.0;
-                        }
-                        ui.end_row();
-                        let unit = if dialog.currency.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" {}", dialog.currency)
-                        };
-                        let label = ui.label(l10n::text(ctx, "Per order"));
-                        ui.add(
-                            egui::DragValue::new(&mut dialog.settings.commission_per_order)
-                                .range(0.0..=1.0e9)
-                                .speed(0.01)
-                                .max_decimals(2)
-                                .suffix(unit.as_str()),
-                        )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                        let per_unit = if dialog.settings.commission_per_unit_classes.is_some() {
-                            "Per contract"
-                        } else {
-                            "Per unit"
-                        };
-                        let label = ui.label(l10n::text(ctx, per_unit));
-                        ui.add(
-                            egui::DragValue::new(&mut dialog.settings.commission_per_unit)
-                                .range(0.0..=1.0e9)
-                                .speed(0.01)
-                                .max_decimals(2)
-                                .suffix(unit.as_str()),
-                        )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                    });
+                            });
+                            ui.add_space(theme.spacing.lg);
+                            heading(ui, "Commission");
+                            FormGrid::new("paper_commission").show(ui, |ui| {
+                                let label = ui.label(l10n::text(ctx, "Commission"));
+                                let mut percent = dialog.settings.commission * 100.0;
+                                let changed = ui
+                                    .add(
+                                        egui::DragValue::new(&mut percent)
+                                            .range(0.0..=100.0)
+                                            .speed(0.01)
+                                            .max_decimals(4)
+                                            .suffix("%"),
+                                    )
+                                    .labelled_by(label.id)
+                                    .changed();
+                                // Written back only when edited, so an untouched rate never drifts.
+                                if changed {
+                                    dialog.settings.commission = percent / 100.0;
+                                }
+                                ui.end_row();
+                                let unit = if dialog.currency.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" {}", dialog.currency)
+                                };
+                                let label = ui.label(l10n::text(ctx, "Per order"));
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.settings.commission_per_order)
+                                        .range(0.0..=1.0e9)
+                                        .speed(0.01)
+                                        .max_decimals(2)
+                                        .suffix(unit.as_str()),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                                let per_unit = if dialog.settings.commission_per_unit_classes.is_some()
+                                {
+                                    "Per contract"
+                                } else {
+                                    "Per unit"
+                                };
+                                let label = ui.label(l10n::text(ctx, per_unit));
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.settings.commission_per_unit)
+                                        .range(0.0..=1.0e9)
+                                        .speed(0.01)
+                                        .max_decimals(2)
+                                        .suffix(unit.as_str()),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                            });
+                        });
                     let mut open_reset = false;
                     let (ok, cancel) = DialogFooter::new("Ok").secondary("Cancel").show_with_left(
                         ui,
