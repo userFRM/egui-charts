@@ -8335,6 +8335,11 @@ mod tests {
             ("BBTrend", Change::Zero),
             ("Bull Bear Power", Change::Zero),
             ("SMI", Change::Precision),
+            ("BBTrend", Change::Precision),
+            (
+                "Mass Index",
+                Change::Inputs(&[("Length", "sum_period", 7.0)]),
+            ),
             (
                 "GK Vol",
                 Change::Inputs(&[("Market closed fraction", "closed_fraction", 0.25)]),
@@ -8353,7 +8358,18 @@ mod tests {
             ),
         ];
         for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
-            for (name, change) in &cases {
+            for (name, change, theme) in cases.iter().flat_map(|(name, change)| {
+                let themes = if *name == "Mass Index"
+                    || (*name == "BBTrend" && matches!(change, Change::Precision))
+                {
+                    vec![Theme::dark(), Theme::light()]
+                } else {
+                    vec![Theme::dark()]
+                };
+                themes.into_iter().map(move |theme| (name, change, theme))
+            }) {
+                let new_case = *name == "Mass Index"
+                    || (*name == "BBTrend" && matches!(change, Change::Precision));
                 let ctx = egui::Context::default();
                 let mut app = DemoApp::new_at(
                     &eframe::CreationContext::_new_kittest(ctx.clone()),
@@ -8361,10 +8377,45 @@ mod tests {
                     true,
                 );
                 app.chart.set_feed_paused(true);
+                app.theme = theme.clone();
+                app.chart.set_theme(&ctx, &app.theme);
                 settle(&mut app, &ctx);
                 let id = app
                     .chart
                     .add_indicator(IndicatorFactory::new().create(name).unwrap());
+                if new_case {
+                    let study = app.chart.indicator_mut(id).unwrap();
+                    if *name == "Mass Index" {
+                        assert_eq!(
+                            study
+                                .inputs()
+                                .iter()
+                                .find(|i| i.id == "sum_period")
+                                .unwrap()
+                                .value,
+                            InputValue::Length(10)
+                        );
+                    } else {
+                        assert_eq!(study.settings().precision, None);
+                    }
+                    for (key, color) in [
+                        ("Force Index", egui::Color32::from_rgb(242, 54, 69)),
+                        ("RCI", egui::Color32::from_rgb(33, 150, 243)),
+                    ] {
+                        let added = app
+                            .chart
+                            .add_indicator(IndicatorFactory::new().create(key).unwrap());
+                        draw_sized(&ctx, &mut app, size, vec![]);
+                        let study = app.chart.indicator_mut(added).unwrap();
+                        assert_eq!(study.plot_style(0).color, color);
+                        if key == "RCI" {
+                            assert_eq!(
+                                study.level_fill_color(),
+                                egui::Color32::from_rgba_premultiplied(3, 15, 25, 26)
+                            );
+                        }
+                    }
+                }
                 app.open_indicator_settings(id);
                 for _ in 0..3 {
                     draw_sized(&ctx, &mut app, size, vec![]);
@@ -8455,7 +8506,7 @@ mod tests {
                     }
                     Change::Inputs(inputs) => {
                         for (_, id, value) in *inputs {
-                            let want = if *id == "period" {
+                            let want = if matches!(*id, "period" | "sum_period") {
                                 InputValue::Length(*value as usize)
                             } else {
                                 InputValue::Number(*value)
