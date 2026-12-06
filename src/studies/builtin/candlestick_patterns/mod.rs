@@ -1202,7 +1202,7 @@ mod tests {
               &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.0, 104.5, 103.75, 104.25)]]),
     ];
 
-    const LABEL_CASES: [(&str, &str); 10] = [
+    const LABEL_CASES: [(&str, &str); 19] = [
         ("Evening Star - Bearish", "ES"),
         ("Falling Three Methods - Bearish", "FTM"),
         ("Falling Window - Bearish", "FW"),
@@ -1213,6 +1213,15 @@ mod tests {
         ("Harami - Bullish", "BH"),
         ("Harami Cross - Bearish", "HC"),
         ("Harami Cross - Bullish", "HC"),
+        ("Inverted Hammer - Bullish", "IH"),
+        ("Kicking - Bearish", "K"),
+        ("Rising Window - Bullish", "RW"),
+        ("Shooting Star - Bearish", "SS"),
+        ("Spinning Top Black", "STB"),
+        ("Spinning Top White", "STW"),
+        ("Three Black Crows - Bearish", "3BC"),
+        ("Three White Soldiers - Bullish", "3WS"),
+        ("Tri-Star - Bearish", "3S"),
     ];
 
     fn candle((o, h, l, c): Ohlc) -> Bar {
@@ -2228,11 +2237,12 @@ mod tests {
                 .map(|input| input.value)
         };
         let candle = |&(o, h, l, c): &Ohlc| Bar::new(Utc::now(), o, h, l, c, 1.0);
-        // A doji that neither completes nor continues any of the formations below.
-        let doji = candle(&(100.0, 101.0, 99.0, 100.0));
+        // A candle that neither completes nor continues any of the formations below, wherever it
+        // falls in them; a doji would complete Tri-Star and Rising Window.
+        let plain = candle(&(99.75, 101.75, 98.75, 100.75));
         let nan_open = Bar {
             open: f64::NAN,
-            ..doji.clone()
+            ..plain.clone()
         };
         let blank = Bar::whitespace(Utc::now());
         let flat = walk((0..40).map(|i| 100.0 + f64::from(i % 2)));
@@ -2266,16 +2276,16 @@ mod tests {
                 (Some(true), true, Some(abbr.to_owned()), tinted)
             };
             let missing: Outcome = (Some(false), false, None, Vec::new());
-            // Found on the last candle across the gap at 40 + n - 1, which stays untinted.
-            let skip = found((40..40 + n - 1).chain([40 + n]).collect());
+            // Found on the last candle across the gap at 40 + at, which stays untinted.
+            let skip = |at: usize| found((40..=40 + n).filter(|&bar| bar != 40 + at).collect());
             let mut adjacent = flat.clone();
             adjacent.extend(formation.iter().map(candle));
-            // The formation with `gap` before its last candle.
-            let with_gap = |gap: &Bar| {
+            // The formation with `gap` before its candle `at`, from 1 to n - 1.
+            let with_gap = |at: usize, gap: &Bar| {
                 let mut data = flat.clone();
-                data.extend(formation[..n - 1].iter().map(candle));
+                data.extend(formation[..at].iter().map(candle));
                 data.push(gap.clone());
-                data.push(candle(&formation[n - 1]));
+                data.extend(formation[at..].iter().map(candle));
                 data
             };
             // Correct an unavailable penultimate candle both in history and while it is live.
@@ -2324,7 +2334,6 @@ mod tests {
                     );
                 }
             }
-            let gap = 40 + n - 1;
             assert_eq!(
                 study(label, false).alert_conditions(),
                 ["New pattern detected"],
@@ -2332,13 +2341,22 @@ mod tests {
             );
             for on in [false, true] {
                 let mode = if on { "on" } else { "off" };
-                let skipped = if on { missing.clone() } else { skip.clone() };
-                let cases = [
-                    ("adjacent", adjacent.clone(), found((40..40 + n).collect())),
-                    ("finite", with_gap(&doji), missing.clone()),
-                    ("non-finite open", with_gap(&nan_open), skipped.clone()),
-                    ("whitespace", with_gap(&blank), skipped.clone()),
-                ];
+                let skipped = |at: usize| if on { missing.clone() } else { skip(at) };
+                let mut cases = vec![(
+                    "adjacent".to_owned(),
+                    adjacent.clone(),
+                    found((40..40 + n).collect()),
+                )];
+                // Every gap of a longer formation, not only the one before its last candle.
+                for at in 1..n {
+                    for (kind, gap, expected) in [
+                        ("finite", &plain, missing.clone()),
+                        ("non-finite open", &nan_open, skipped(at)),
+                        ("whitespace", &blank, skipped(at)),
+                    ] {
+                        cases.push((format!("{kind} {}", 40 + at), with_gap(at, gap), expected));
+                    }
+                }
                 for (case, data, expected) in &cases {
                     let mut full = study(label, on);
                     full.calculate(data);
@@ -2352,7 +2370,7 @@ mod tests {
                 }
 
                 // A blank live bar completes the formation, then turns blank again.
-                let mut live = with_gap(&blank);
+                let mut live = with_gap(n - 1, &blank);
                 live.pop();
                 let last = live.len() - 1;
                 let mut corrected = study(label, on);
@@ -2372,21 +2390,25 @@ mod tests {
                 let result = outcome(corrected.as_ref(), live.len());
                 assert_eq!(result, missing, "{label}, {mode}, live removal");
 
-                // Filling the blank bar before the last one, then blanking it again.
-                let mut data = with_gap(&blank);
-                let mut corrected = study(label, on);
-                corrected.calculate(&data);
-                data[gap] = doji.clone();
-                corrected.update(&data, gap);
-                let result = outcome(corrected.as_ref(), data.len());
-                assert_eq!(result, missing, "{label}, {mode}, filled");
-                data[gap] = blank.clone();
-                corrected.update(&data, gap);
-                let result = outcome(corrected.as_ref(), data.len());
-                assert_eq!(result, skipped, "{label}, {mode}, blanked");
+                // Filling each blank bar inside the formation, then blanking it again.
+                for at in 1..n {
+                    let gap = 40 + at;
+                    let mut data = with_gap(at, &blank);
+                    let mut corrected = study(label, on);
+                    corrected.calculate(&data);
+                    data[gap] = plain.clone();
+                    corrected.update(&data, gap);
+                    let result = outcome(corrected.as_ref(), data.len());
+                    assert_eq!(result, missing, "{label}, {mode}, filled {gap}");
+                    data[gap] = blank.clone();
+                    corrected.update(&data, gap);
+                    let result = outcome(corrected.as_ref(), data.len());
+                    assert_eq!(result, skipped(at), "{label}, {mode}, blanked {gap}");
+                }
 
                 // Saved on, the choice restores on; a save without it restores off.
                 if on {
+                    let data = with_gap(n - 1, &blank);
                     let mut template = StudyTemplate::from_study(study(label, true).as_ref());
                     let saved = serde_json::to_string(&template).unwrap();
                     let mut restored = serde_json::from_str::<StudyTemplate>(&saved)
@@ -2407,7 +2429,7 @@ mod tests {
                     assert_eq!(consecutive(older.as_ref()), Some(InputValue::Toggle(false)));
                     older.calculate(&data);
                     let result = outcome(older.as_ref(), data.len());
-                    assert_eq!(result, skip, "{label}, saved without the choice");
+                    assert_eq!(result, skip(n - 1), "{label}, saved without the choice");
                 }
 
                 // On a chart only whitespace reaches a study; filling the slot breaks the pattern.
@@ -2417,7 +2439,7 @@ mod tests {
                     use crate::widget::{Chart, SeriesId, test_frames::frame};
                     use chrono::TimeZone;
 
-                    let bars: Vec<Bar> = with_gap(&blank)
+                    let bars: Vec<Bar> = with_gap(n - 1, &blank)
                         .into_iter()
                         .enumerate()
                         .map(|(i, bar)| Bar {
@@ -2431,10 +2453,10 @@ mod tests {
                         let (_, added) = chart.indicators().find(|(at, _)| *at == id).unwrap();
                         outcome(added, bars.len())
                     };
-                    assert_eq!(read(&chart), skipped, "{label}, {mode}, chart");
+                    assert_eq!(read(&chart), skipped(n - 1), "{label}, {mode}, chart");
                     let filled = Bar {
-                        time: bars[gap].time,
-                        ..doji.clone()
+                        time: bars[40 + n - 1].time,
+                        ..plain.clone()
                     };
                     chart.update(SeriesId::MAIN, filled);
                     frame(&egui::Context::default(), &mut chart, 0.0, Vec::new());
