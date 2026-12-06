@@ -70,6 +70,7 @@ also when it does not divide the chart interval, and a longer or trade-based one
 the study shows a table saying so. The Use custom timeframe switch reads the chosen interval only
 while it is on; off, the study reads the automatic one and keeps the choice. A new Up/Down Volume, Volume
 Delta or Cumulative Volume Delta keeps one minute as its chosen interval, so turning the switch on reads one-minute candles.
+While no loaded bar has volume, the three studies say that the symbol's data has no volume.
 Volume Delta and Cumulative Volume Delta can instead add up the chart's executions (Data aggregation Ticks), sided by the feed or
 by the tick rule, and needs no intrabars then. The host supplies historical and live executions
 through its feed or the study's order-flow input. A missing side follows the last price change;

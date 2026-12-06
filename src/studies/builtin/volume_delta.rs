@@ -13,6 +13,7 @@
 //! aggressor side or, when missing, by the last price change. Until a price changes they count
 //! for neither side. This mode requests no lower-interval candles and uses the chart's trade
 //! history, including replay and retention. Both panes draw a dashed grey zero level.
+//! While no loaded chart bar has volume, the pane says that the symbol's data has no volume.
 //!
 //! [`Indicator::candles`] holds one candle per bar with a value, on plot 1 ("Up") when it closes
 //! above its open and on plot 2 ("Down") otherwise, so a Volume Delta bar whose delta is zero is
@@ -66,6 +67,8 @@ struct DeltaCandles {
     visible: bool,
     /// Shown while the chosen lower interval is not read.
     notice: Option<StudyTable>,
+    /// Shown while no chart bar has volume.
+    volume: lower_interval::NoVolume,
 }
 
 impl DeltaCandles {
@@ -89,6 +92,7 @@ impl DeltaCandles {
             colors: [palette::BLUE, palette::UP, palette::DOWN],
             visible: true,
             notice: None,
+            volume: lower_interval::NoVolume::default(),
         }
     }
 
@@ -368,6 +372,7 @@ macro_rules! delta_study {
                     .collect()
             }
             fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
+                self.core.volume.update($name, data, from);
                 self.core.update_data(data, from, sources);
             }
             fn set_timeframe(&mut self, timeframe: Timeframe) {
@@ -386,6 +391,7 @@ macro_rules! delta_study {
                 self.update(data, 0);
             }
             fn update(&mut self, data: &[Bar], from: usize) {
+                self.core.volume.update($name, data, from);
                 if self.core.ticks {
                     self.core.refresh_ticks(data, from);
                 } else {
@@ -423,7 +429,7 @@ macro_rules! delta_study {
                 &self.core.candles
             }
             fn table(&self) -> Option<&StudyTable> {
-                self.core.notice.as_ref()
+                self.core.volume.notice().or(self.core.notice.as_ref())
             }
             fn colors(&self) -> Vec<Color32> {
                 self.core.colors.to_vec()

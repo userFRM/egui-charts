@@ -1,5 +1,6 @@
 //! Lower-interval candles that the volume studies request from the host: the interval they read,
-//! the reply they accept, the chart bar each candle belongs to and the volume delta of a bar.
+//! the reply they accept, the chart bar each candle belongs to and the volume delta of a bar,
+//! and the notice shown while the chart's bars have no volume.
 
 use crate::model::{Bar, BarClock, Timeframe};
 use crate::studies::{
@@ -322,6 +323,47 @@ fn side(candles: &[Bar], at: usize) -> Option<bool> {
     }
 }
 
+/// The notice a volume study shows while none of the chart's loaded bars has volume, as on a
+/// symbol whose data has none. It goes once a bar with volume loads.
+#[derive(Clone, Debug, Default)]
+pub(super) struct NoVolume {
+    /// Chart bars read so far; the next update reads again from here at the latest.
+    read: usize,
+    /// The first bar read with a finite volume above zero.
+    first: Option<usize>,
+    notice: Option<StudyTable>,
+}
+
+impl NoVolume {
+    /// Reads the chart bars `data[from..]` of the study `title`, keeping a volume found before
+    /// `from`.
+    pub(super) fn update(&mut self, title: &str, data: &[Bar], from: usize) {
+        let from = from.min(self.read).min(data.len());
+        if self.first.is_none_or(|at| at >= from) {
+            self.first = data[from..]
+                .iter()
+                .position(|bar| bar.volume.is_finite() && bar.volume > 0.0)
+                .map(|at| at + from);
+        }
+        self.read = data.len();
+        let wanted = !data.is_empty() && self.first.is_none();
+        if wanted != self.notice.is_some() {
+            self.notice = wanted.then(|| StudyTable {
+                title: title.to_owned(),
+                columns: vec!["Volume".to_owned()],
+                rows: vec![vec![StudyCell::Text(
+                    "This symbol's data has no volume".into(),
+                )]],
+                ..StudyTable::default()
+            });
+        }
+    }
+
+    pub(super) fn notice(&self) -> Option<&StudyTable> {
+        self.notice.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::model::{Bar, BarClock, Timeframe};
@@ -586,6 +628,56 @@ mod tests {
             assert_eq!(
                 restored.data_requests()[0].timeframe,
                 Some(Timeframe::Min5),
+                "{name}"
+            );
+        }
+    }
+
+    /// While no chart bar has volume the three studies say so, before a refused interval, until a
+    /// bar with volume loads.
+    #[test]
+    fn studies_without_volume_show_a_notice() {
+        use crate::studies::{Indicator, InputValue, StudyCell};
+        let factory = IndicatorFactory::new();
+        let bar = |s: i64, volume: f64| {
+            Bar::new(Utc.timestamp_opt(s, 0).unwrap(), 1.0, 1.0, 1.0, 1.0, volume)
+        };
+        let without = [bar(0, 0.0), bar(300, 0.0), bar(600, f64::NAN)];
+        let mut with = without.to_vec();
+        with.push(bar(900, 2.0));
+        let shown = |study: &dyn Indicator| {
+            study
+                .table()
+                .map(|t| (t.title.clone(), t.columns.clone(), t.rows.clone()))
+        };
+        let text = |s: &str| vec![vec![StudyCell::Text(s.into())]];
+        for name in ["Up/Down Volume", "Volume Delta", "Cumulative Volume Delta"] {
+            let mut study = factory.create(name).unwrap();
+            study.set_bar_clock(&BarClock::new(Timeframe::Min5));
+            study
+                .set_input(
+                    "lower_interval",
+                    InputValue::Timeframe(Some(Timeframe::Hour1)),
+                )
+                .unwrap();
+            study.update_data(&without, 0, &[]);
+            assert_eq!(
+                shown(study.as_ref()),
+                Some((
+                    name.to_owned(),
+                    vec!["Volume".to_owned()],
+                    text("This symbol's data has no volume")
+                )),
+                "{name}"
+            );
+            study.update_data(&with, 3, &[]);
+            assert_eq!(
+                shown(study.as_ref()),
+                Some((
+                    name.to_owned(),
+                    vec!["Timeframe".to_owned()],
+                    text("1h is not used: choose 5min or shorter")
+                )),
                 "{name}"
             );
         }
