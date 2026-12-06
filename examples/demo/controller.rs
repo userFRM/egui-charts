@@ -14812,6 +14812,18 @@ mod tests {
                         shapes
                     };
                     let shapes = capture(&mut app, false);
+                    assert!(
+                        app.chart
+                            .indicator_mut(id)
+                            .unwrap()
+                            .drawings()
+                            .iter()
+                            .any(|d| d.text.as_deref() == Some("Target")
+                                && d.label
+                                    .as_deref()
+                                    .is_some_and(|label| label.ends_with("\nAwaiting"))),
+                        "{name}: awaiting target drawing"
+                    );
                     let map = app.chart.get_chart_mapping();
                     let mark_color = app.chart.indicator_mut(id).unwrap().plot_style(2).color;
                     assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == mark_color)), "breakout triangle");
@@ -14842,7 +14854,7 @@ mod tests {
                     let map = app.chart.get_chart_mapping();
                     // The first pivot and the breakout of both boundaries, whose lower end marks
                     // the breakout too.
-                    let anchors = [(6, 18.5), (60, 25.25), (6, 10.0), (60, 19.0)].map(
+                    let anchors = [(6, 18.5), (60, 25.25), (6, 10.0), (60, 19.0), (60, 10.5)].map(
                         |(bar, price): (usize, f64)| {
                             egui::pos2(map.idx_to_x(bar), map.price.price_to_y(sign * price))
                         },
@@ -14879,6 +14891,15 @@ mod tests {
                         let nodes = draw(&ctx, app, vec![]);
                         act(app, control(&nodes, label).0, Action::Click, None);
                     };
+                    let nodes = draw(&ctx, &mut app, vec![]);
+                    for label in ["Patterns", "Price targets", "Latest 600 bars only"] {
+                        assert!(
+                            nodes
+                                .iter()
+                                .any(|(_, node)| node.label().or(node.value()) == Some(label)),
+                            "{name}: missing input {label}"
+                        );
+                    }
                     click(&mut app, "Style");
                     let colors = [
                         egui::Color32::from_rgba_unmultiplied(255, 0, 255, 128),
@@ -14987,17 +15008,18 @@ mod tests {
                     ui_click(&ctx, size, drawn, |ui| {
                         app.ui(ui, &mut eframe::Frame::_new_kittest())
                     });
+                    // A low at bar 50 that leaves the lines diverging replaces the wedge before it breaks out.
                     let mut invalidated = bars;
-                    for (bar, close) in invalidated
-                        .iter_mut()
-                        .enumerate()
-                        .skip(49)
-                        .map(|(i, b)| (b, sign * (30.0 + i as f64)))
-                    {
-                        bar.open = close;
-                        bar.high = close;
-                        bar.low = close;
-                        bar.close = close;
+                    for (i, bar) in invalidated.iter_mut().enumerate().skip(49) {
+                        let close = sign * 19.5;
+                        (bar.open, bar.high, bar.low, bar.close) = (close, close, close, close);
+                        if i == 50 {
+                            if sign > 0.0 {
+                                bar.low = 16.0;
+                            } else {
+                                bar.high = -16.0;
+                            }
+                        }
                     }
                     app.chart.set_data(SeriesId::MAIN, invalidated);
                     let shapes = capture(&mut app, true);
