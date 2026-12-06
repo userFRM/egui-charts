@@ -4141,4 +4141,166 @@ pub(super) mod tests {
         crate::widget::test_frames::frame(&ctx, &mut shared, 1.0, Vec::new());
         assert!((row0(&shared, id) - 200.0).abs() < 1e-6);
     }
+
+    /// Editing inputs on a fixed range volume profile preserves its held study data requests so
+    /// the next frame does not evict host-supplied series or reset feed streams, while range and
+    /// source edits update the requested interval immediately.
+    #[test]
+    fn fixed_profile_retains_held_study_data_across_input_edits() {
+        use crate::studies::VolProfileFixed;
+        let hourly = |n: i64| -> Vec<Bar> {
+            (0..n)
+                .map(|h| {
+                    Bar::new(
+                        DateTime::UNIX_EPOCH + Duration::hours(h),
+                        100.0,
+                        110.0,
+                        100.0,
+                        110.0,
+                        100.0,
+                    )
+                })
+                .collect()
+        };
+        let min1_bars = vec![
+            Bar::new(DateTime::UNIX_EPOCH, 100.0, 100.9, 100.0, 100.9, 100.0),
+            Bar::new(
+                DateTime::UNIX_EPOCH + Duration::minutes(1),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + Duration::hours(1),
+                100.0,
+                100.9,
+                100.0,
+                100.9,
+                100.0,
+            ),
+            Bar::new(
+                DateTime::UNIX_EPOCH + Duration::minutes(61),
+                109.5,
+                110.0,
+                109.5,
+                110.0,
+                0.0,
+            ),
+        ];
+        let instrument =
+            Instrument::new("MAIN").with_supported_timeframes([Timeframe::Min1, Timeframe::Min5]);
+        let min1_request = StudyDataRequest {
+            symbol: "MAIN".into(),
+            timeframe: Some(Timeframe::Min1),
+            metric: None,
+        };
+        let min5_request = StudyDataRequest {
+            symbol: "MAIN".into(),
+            timeframe: Some(Timeframe::Min5),
+            metric: None,
+        };
+        let row0 = |chart: &Chart, id: crate::widget::SeriesId| {
+            let study = chart.indicators().find(|(c, _)| *c == id).unwrap().1;
+            study.volume_profiles(0..2)[0].profile.volume()[0]
+        };
+
+        let mut chart = Chart::new(crate::model::BarData::from_bars(hourly(2)));
+        chart.set_symbol("MAIN");
+        chart.set_timeframe(Timeframe::Hour1);
+        chart.set_instrument(Some(instrument.clone()));
+        let id = chart.add_indicator(Box::new(VolProfileFixed::new(10)));
+        chart.set_study_data(min1_request.clone(), min1_bars.clone(), None);
+        let ctx = egui::Context::default();
+        crate::widget::test_frames::frame(&ctx, &mut chart, 0.0, Vec::new());
+        assert!((row0(&chart, id) - 200.0).abs() < 1e-6);
+
+        // Single set_input edit keeps Min1 across the next frame.
+        chart
+            .indicator_mut(id)
+            .unwrap()
+            .set_input("value_area", InputValue::Number(68.0))
+            .unwrap();
+        assert_eq!(chart.study_data_requests(), [min1_request.clone()]);
+        crate::widget::test_frames::frame(&ctx, &mut chart, 1.0, Vec::new());
+        assert!((row0(&chart, id) - 200.0).abs() < 1e-6);
+
+        // Multi-input apply_settings (as the settings dialog runs) keeps Min1 too.
+        let (inputs, settings) = {
+            let study = chart.indicators().find(|(c, _)| *c == id).unwrap().1;
+            (study.inputs(), study.settings())
+        };
+        let edited: Vec<(String, InputValue)> = inputs
+            .into_iter()
+            .map(|input| {
+                if input.id == "value_area" {
+                    (input.id, InputValue::Number(65.0))
+                } else {
+                    (input.id, input.value)
+                }
+            })
+            .collect();
+        chart
+            .indicator_mut(id)
+            .unwrap()
+            .apply_settings(&edited, settings)
+            .unwrap();
+        assert_eq!(chart.study_data_requests(), [min1_request.clone()]);
+        crate::widget::test_frames::frame(&ctx, &mut chart, 2.0, Vec::new());
+        assert!((row0(&chart, id) - 200.0).abs() < 1e-6);
+
+        // Range and source edits update the requested interval immediately, even inside
+        // apply_settings after earlier inputs such as row_count.
+        let bars_100 = hourly(100);
+        let mut ranged = Chart::new(crate::model::BarData::from_bars(bars_100.clone()));
+        ranged.set_symbol("MAIN");
+        ranged.set_timeframe(Timeframe::Hour1);
+        ranged.set_instrument(Some(instrument));
+        let ranged_id = ranged.add_indicator(Box::new(
+            VolProfileFixed::new(10).with_range(bars_100[0].time, bars_100[1].time),
+        ));
+        ranged.set_study_data(min1_request.clone(), min1_bars, None);
+        crate::widget::test_frames::frame(&ctx, &mut ranged, 0.0, Vec::new());
+        assert_eq!(ranged.study_data_requests(), [min1_request]);
+
+        let (inputs, settings) = {
+            let study = ranged
+                .indicators()
+                .find(|(c, _)| *c == ranged_id)
+                .unwrap()
+                .1;
+            (study.inputs(), study.settings())
+        };
+        let extended: Vec<(String, InputValue)> = inputs
+            .into_iter()
+            .map(|input| {
+                if input.id == "extend_right" {
+                    (input.id, InputValue::Toggle(true))
+                } else {
+                    (input.id, input.value)
+                }
+            })
+            .collect();
+        ranged
+            .indicator_mut(ranged_id)
+            .unwrap()
+            .apply_settings(&extended, settings)
+            .unwrap();
+        assert_eq!(ranged.study_data_requests(), [min5_request.clone()]);
+
+        ranged
+            .indicator_mut(ranged_id)
+            .unwrap()
+            .set_input("feed_source", InputValue::Toggle(false))
+            .unwrap();
+        assert!(ranged.study_data_requests().is_empty());
+
+        chart
+            .indicator_mut(id)
+            .unwrap()
+            .set_input("legacy_fallback", InputValue::Toggle(true))
+            .unwrap();
+        assert_eq!(chart.study_data_requests(), [min5_request]);
+    }
 }

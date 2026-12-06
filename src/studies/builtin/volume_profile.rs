@@ -162,6 +162,9 @@ struct ProfileStudy {
     /// The finer intervals and their data starts stated before the chart emptied the profile
     /// to wait for its full recompute, still stated until it has bars again.
     held: Option<Vec<(Timeframe, Option<DateTime<Utc>>)>>,
+    /// Inputs changed since the last calculation: `data` and `ranges` stay only to answer
+    /// `finer_intervals` and `data_start` until the next `calculate` or `update`.
+    edited: bool,
     /// Chart bars in view, from `set_visible_range`.
     view: Range<usize>,
     days: ExchangeDays,
@@ -451,6 +454,7 @@ impl ProfileStudy {
             resolutions: Vec::new(),
             advertised: Vec::new(),
             held: None,
+            edited: false,
             view: 0..0,
             days: ExchangeDays::default(),
             hours: (TimezoneId::utc(), None),
@@ -1045,15 +1049,59 @@ impl ProfileStudy {
             ("extend_val", InputValue::Toggle(v)) => self.extend[2] = v,
             _ => return Err(crate::studies::StudyError::invalid_input(id)),
         }
+        let ranges_changed = window.is_some()
+            || matches!(
+                id,
+                "start_time"
+                    | "end_time"
+                    | "extend_right"
+                    | "sessions"
+                    | "hours_only"
+                    | "custom_sessions"
+                    | "session_overlap"
+                    | "clip_hours"
+                    | "period"
+                    | "period_count"
+                    | "restart_yearly"
+                    | "legacy_clock_periods"
+                    | "anchor"
+                    | "length"
+            );
+        let requests_changed = ranges_changed
+            || matches!(
+                id,
+                "source_interval"
+                    | "feed_source"
+                    | "advertised_source"
+                    | "legacy_fallback"
+                    | "previous_levels"
+                    | "untested_poc"
+                    | "extend_poc"
+                    | "extend_vah"
+                    | "extend_val"
+            );
         self.values.clear();
-        self.data.clear();
-        self.held = None;
         // An edited study counts its trading days and bars afresh.
         self.period_start = None;
         self.fine.clear();
-        self.ranges.clear();
+        self.developing.clear();
+        self.developing_start = None;
         self.cache.get_mut().clear();
         *self.levels.get_mut() = LevelCache::default();
+        if !self.data.is_empty() {
+            self.edited = true;
+            self.held = None;
+            if ranges_changed {
+                self.refresh_ranges();
+                self.period_start = None;
+            }
+        } else {
+            self.edited = false;
+            self.ranges.clear();
+            if requests_changed {
+                self.held = None;
+            }
+        }
         Ok(())
     }
 
@@ -1498,6 +1546,20 @@ impl ProfileStudy {
     }
 
     fn calculate(&mut self, data: &[Bar]) {
+        if data.is_empty() && !self.data.is_empty() {
+            // Keeps `data` and `ranges` for `finer_intervals` and `data_start` until the next
+            // bars arrive, so resetting an edited study does not drop held histories.
+            self.edited = true;
+            self.held = None;
+            self.values.clear();
+            self.fine.clear();
+            self.developing.clear();
+            self.developing_start = None;
+            self.cache.get_mut().clear();
+            *self.levels.get_mut() = LevelCache::default();
+            return;
+        }
+        self.edited = false;
         self.held = None;
         self.data = data.to_vec();
         self.values = IndicatorValues::missing(data.len());
@@ -1520,8 +1582,14 @@ impl ProfileStudy {
         } else if !data.is_empty() {
             self.held = None;
         }
-        let from = from.min(data.len()).min(self.data.len());
-        let times_changed = self.data.len() != data.len()
+        let edited = std::mem::take(&mut self.edited);
+        let from = if edited {
+            0
+        } else {
+            from.min(data.len()).min(self.data.len())
+        };
+        let times_changed = edited
+            || self.data.len() != data.len()
             || self.data[from..]
                 .iter()
                 .zip(&data[from..])
@@ -2054,6 +2122,9 @@ impl ProfileStudy {
     }
 
     fn profiles(&self, visible: Range<usize>) -> Vec<StudyProfile> {
+        if self.edited {
+            return Vec::new();
+        }
         let ranges: Vec<_> = self.ranges_in(visible).collect();
         if ranges.is_empty() {
             return Vec::new();
@@ -2290,7 +2361,9 @@ impl ProfileStudy {
 
     fn level_plots(&self, visible: Range<usize>) -> Vec<(ProfileLevel, &'static str)> {
         let len = self.data.len();
-        if !self.extend.contains(&true) && !self.previous_levels && !self.untested_poc {
+        if self.edited
+            || (!self.extend.contains(&true) && !self.previous_levels && !self.untested_poc)
+        {
             return Vec::new();
         }
         let in_view: Vec<_> = self.ranges_in(visible.clone()).collect();
@@ -2669,7 +2742,7 @@ macro_rules! profile_study {
                         0
                     };
                     self.profile.view = range;
-                    if self.profile.kind == Kind::Visible {
+                    if self.profile.kind == Kind::Visible && !self.profile.edited {
                         self.profile
                             .refresh_developing(from.min(self.profile.data.len()));
                     }
@@ -2801,7 +2874,10 @@ impl VolProfileFixed {
     ) -> Self {
         self.profile.start_time = start.timestamp_millis() as f64;
         self.profile.end_time = end.timestamp_millis() as f64;
+        self.profile.edited = false;
+        self.profile.held = None;
         self.profile.data.clear();
+        self.profile.ranges.clear();
         self.profile.values.clear();
         self.profile.cache.get_mut().clear();
         self
@@ -2811,7 +2887,10 @@ impl VolProfileAnchored {
     /// Include bars at or after `start`, retaining the time when history is prepended.
     pub fn with_anchor(mut self, start: chrono::DateTime<chrono::Utc>) -> Self {
         self.profile.start_time = start.timestamp_millis() as f64;
+        self.profile.edited = false;
+        self.profile.held = None;
         self.profile.data.clear();
+        self.profile.ranges.clear();
         self.profile.values.clear();
         self.profile.cache.get_mut().clear();
         self
