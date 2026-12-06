@@ -263,9 +263,10 @@ impl DrawingPropertiesDialog {
                 drawing.projection = old.projection;
                 drawing.table = old.table;
                 drawing.forecast = old.forecast;
-                // Only the opacity is previewed; a corner drag may have resized the frame since.
+                // Only the opacity and angle are previewed; a corner drag may have resized the frame since.
                 if let Some(image) = &mut drawing.image {
                     image.opacity = old.image.map_or(255, |c| c.opacity);
+                    image.angle = old.image.map_or(0.0, |c| c.angle);
                 }
                 drawing.position_size = old.position_size;
                 drawing.position_sizing = old.position_sizing;
@@ -1451,10 +1452,10 @@ mod tests {
         }
     }
 
-    /// A previewed image opacity is restored by Cancel and committed by Ok as one undo step,
-    /// without touching a frame resized while the dialog is open.
+    /// Previewed image opacity and angle are restored by Cancel and committed by Ok as one undo
+    /// step, without touching a frame resized while the dialog is open.
     #[test]
-    fn image_opacity_preview_restores_or_commits_once() {
+    fn image_settings_preview_restores_or_commits_once() {
         for finish in ["Ok", "Cancel"] {
             let ctx = Context::default();
             let mut chart = Chart::new(BarData::new());
@@ -1469,15 +1470,20 @@ mod tests {
                 .get_or_insert_with(Default::default)
                 .size = Some([200.0, 100.0]);
             let settings = &mut dialog.props.tool_settings.as_mut().unwrap().settings;
-            settings.image.get_or_insert_with(Default::default).opacity = 64;
+            let staged = settings.image.get_or_insert_with(Default::default);
+            staged.opacity = 64;
+            staged.angle = 30.0;
             frame(&mut dialog, &mut chart, &ctx, vec![]);
             frame(&mut dialog, &mut chart, &ctx, vec![]);
-            assert_eq!(chart.drawings().drawings[0].image.unwrap().opacity, 64);
+            let preview = chart.drawings().drawings[0].image.unwrap();
+            assert_eq!(preview.opacity, 64);
+            assert_eq!(preview.angle, 30.0);
             click(&mut dialog, &mut chart, &ctx, finish);
             let image = chart.drawings().drawings[0].image.unwrap();
             assert_eq!(image.size, Some([200.0, 100.0]), "{finish}");
             if finish == "Ok" {
                 assert_eq!(image.opacity, 64);
+                assert_eq!(image.angle, 30.0);
                 assert!(chart.undo());
             }
             assert_eq!(
@@ -1485,6 +1491,11 @@ mod tests {
                     .image
                     .map_or(255, |c| c.opacity),
                 255,
+                "{finish}"
+            );
+            assert_eq!(
+                chart.drawings().drawings[0].image.map_or(0.0, |c| c.angle),
+                0.0,
                 "{finish}"
             );
             assert!(!chart.can_undo(), "{finish}");

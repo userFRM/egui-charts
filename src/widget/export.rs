@@ -3320,6 +3320,71 @@ mod tests {
                 && (covered.max - on_screen.max).abs().max_elem() <= 1.0,
             "{covered:?} in the image, {on_screen:?} on the screen"
         );
+        // Turned 90 degrees about its centre, the 160 by 80 picture becomes 80 by 160 in PNG
+        // and writes both the picture quad and its border with SVG transforms.
+        chart
+            .drawings_mut()
+            .edit_drawing(id, |d| {
+                d.image.get_or_insert_with(Default::default).angle = 90.0;
+            })
+            .unwrap();
+        frame(&ctx, &mut chart, 0.2, vec![]);
+        let png = chart.export_png(&ctx, &options).unwrap();
+        let mut reader = png::Decoder::new(png.as_slice()).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut pixels).unwrap();
+        let covered: Vec<_> = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| **pixel == [201, 17, 233, 255])
+            .map(|(at, _)| egui::pos2((at % 800) as f32 + 0.5, (at / 800) as f32 + 0.5))
+            .collect();
+        assert!(
+            (159 * 79..=160 * 80).contains(&covered.len()),
+            "{} turned pixels",
+            covered.len()
+        );
+        let covered = egui::Rect::from_points(&covered).expand(0.5);
+        let turned_screen =
+            egui::Rect::from_center_size(on_screen.center(), egui::vec2(80.0, 160.0));
+        assert!(
+            (covered.min - turned_screen.min).abs().max_elem() <= 1.0
+                && (covered.max - turned_screen.max).abs().max_elem() <= 1.0,
+            "{covered:?} in the turned image, {turned_screen:?} expected"
+        );
+        let svg = chart.export_svg(&ctx, &options).unwrap();
+        assert!(svg.contains(r#"transform="matrix("#), "{svg}");
+        resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
+        // A rotated rectangle that reaches the SVG writer untessellated writes a rotate group.
+        let layout_svg = chart
+            .export_layout_svg(&ctx, &options, |ui, chart| {
+                ui.painter().add(
+                    egui::epaint::RectShape::stroke(
+                        egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(20.0, 10.0)),
+                        0.0,
+                        egui::Stroke::new(1.0, egui::Color32::RED),
+                        egui::epaint::StrokeKind::Outside,
+                    )
+                    .with_angle(std::f32::consts::FRAC_PI_2),
+                );
+                chart.show(ui);
+            })
+            .unwrap();
+        assert!(
+            layout_svg.contains(r#"transform="matrix("#)
+                && layout_svg.contains(r#"transform="rotate(90 20 15)""#),
+            "{layout_svg}"
+        );
+        resvg::usvg::Tree::from_str(&layout_svg, &Default::default()).unwrap();
+        chart
+            .drawings_mut()
+            .edit_drawing(id, |d| {
+                d.image.get_or_insert_with(Default::default).angle = 0.0;
+            })
+            .unwrap();
+        frame(&ctx, &mut chart, 0.3, vec![]);
         // The number of pictures an image holds.
         let pictures = |image: Result<ChartImage, ExportError>| {
             image.map(|mut image| {

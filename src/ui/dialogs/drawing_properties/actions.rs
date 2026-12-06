@@ -607,10 +607,16 @@ impl DrawingProps {
                     drawing.position_readout.conversion_rate =
                         settings.position_readout.conversion_rate;
                 }
-                // Only the image's opacity: each picture keeps its own frame size.
-                let opacity = settings.image.map_or(255, |c| c.opacity);
-                if opacity != target.image.map_or(255, |c| c.opacity) {
-                    drawing.image.get_or_insert_with(Default::default).opacity = opacity;
+                // Only the image's opacity and angle: each picture keeps its own frame size.
+                let (edited, original) = (
+                    settings.image.unwrap_or_default(),
+                    target.image.unwrap_or_default(),
+                );
+                if edited.opacity != original.opacity {
+                    drawing.image.get_or_insert_with(Default::default).opacity = edited.opacity;
+                }
+                if edited.angle.total_cmp(&original.angle).is_ne() {
+                    drawing.image.get_or_insert_with(Default::default).angle = edited.angle;
                 }
             }
             if drawing.id == id.0
@@ -1524,14 +1530,17 @@ mod tests {
         );
         assert_eq!(tables[0].column_widths, [Some(90.0)]);
         assert_eq!(tables[1].column_widths, [None, Some(50.0)]);
-        // An image's opacity is independent of its frame and of the other selected pictures.
+        // An image's opacity and angle are independent of its frame and of the other selected pictures.
         for opacity in [None, Some(128)] {
             let mut chart = Chart::new(crate::model::BarData::new());
-            for (id, size, opacity) in [(1, [240.0, 120.0], 255), (2, [120.0, 240.0], 64)] {
+            for (id, size, opacity, angle) in
+                [(1, [240.0, 120.0], 255, 0.0), (2, [120.0, 240.0], 64, 45.0)]
+            {
                 let mut picture = Drawing::new(id, DrawingToolType::Image);
                 picture.image = Some(crate::drawings::ImageConfig {
                     size: Some(size),
                     opacity,
+                    angle,
                 });
                 chart.drawings_mut().drawings.push(picture);
             }
@@ -1545,24 +1554,33 @@ mod tests {
                 .size = Some([480.0, 240.0]);
             props.color = Color32::BLUE;
             if let Some(opacity) = opacity {
-                props
+                let image = props
                     .tool_settings
                     .as_mut()
                     .unwrap()
                     .settings
                     .image
                     .as_mut()
-                    .unwrap()
-                    .opacity = opacity;
+                    .unwrap();
+                image.opacity = opacity;
+                image.angle = 30.0;
             }
             let edits = props.edited_drawings(DrawingId(1), &chart).unwrap();
-            for (drawing, size, original_opacity) in [
-                (&edits[0], [480.0, 240.0], 255),
-                (&edits[1], [120.0, 240.0], 64),
+            for (drawing, size, original_opacity, original_angle) in [
+                (&edits[0], [480.0, 240.0], 255, 0.0),
+                (&edits[1], [120.0, 240.0], 64, 45.0),
             ] {
                 let config = drawing.image.unwrap();
                 assert_eq!(config.size, Some(size));
                 assert_eq!(config.opacity, opacity.unwrap_or(original_opacity));
+                assert_eq!(
+                    config.angle,
+                    if opacity.is_some() {
+                        30.0
+                    } else {
+                        original_angle
+                    }
+                );
             }
         }
         // Opened drawing, peer, dialog edit, and the peer's independently expected settings.

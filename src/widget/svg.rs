@@ -227,7 +227,25 @@ impl Svg {
             }
             Shape::Rect(r) => {
                 if r.angle != 0.0 {
-                    return Err("Rotated rectangles cannot be written as SVG".into());
+                    if !r.angle.is_finite() {
+                        return Err(
+                            "Rectangles at a non-finite angle cannot be written as SVG".into()
+                        );
+                    }
+                    let center = r.rect.center();
+                    let _ = write!(
+                        self.body,
+                        r#"<g transform="rotate({} {} {})">"#,
+                        r.angle.to_degrees(),
+                        center.x,
+                        center.y
+                    );
+                    self.shape(&Shape::Rect(egui::epaint::RectShape {
+                        angle: 0.0,
+                        ..r.clone()
+                    }))?;
+                    self.body.push_str("</g>");
+                    return Ok(());
                 }
                 if let Some(brush) = &r.brush {
                     let radius = r.corner_radius;
@@ -562,9 +580,10 @@ impl Svg {
         Ok(())
     }
 
-    /// A mesh of one axis-aligned textured quad.
+    /// A mesh of one textured quad, upright or turned.
     fn quad(&mut self, mesh: &Mesh) -> Result<(), String> {
-        let unsupported = "Only untilted, unflipped image quads can be written as SVG";
+        let unsupported =
+            "Only image quads that are parallelograms of one colour can be written as SVG";
         let v = &mesh.vertices;
         if v.len() != 4 || mesh.indices.len() != 6 {
             return Err(unsupported.into());
@@ -577,10 +596,52 @@ impl Svg {
                 && (v.pos.x == pos.min.x || v.pos.x == pos.max.x)
                 && (v.pos.y == pos.min.y || v.pos.y == pos.max.y)
         });
-        if !upright || v.iter().any(|x| x.color != v[0].color) {
+        if upright {
+            if v.iter().any(|x| x.color != v[0].color) {
+                return Err(unsupported.into());
+            }
+            return self.image(mesh.texture_id, pos, uv, v[0].color);
+        }
+        // A turned quad: the texture's top and left edges give the axes of an affine map.
+        let at = |u: f32, w: f32| v.iter().find(|x| x.uv == Pos2::new(u, w)).map(|x| x.pos);
+        let (Some(o), Some(x), Some(y), Some(far)) = (
+            at(uv.min.x, uv.min.y),
+            at(uv.max.x, uv.min.y),
+            at(uv.min.x, uv.max.y),
+            at(uv.max.x, uv.max.y),
+        ) else {
+            return Err(unsupported.into());
+        };
+        let (ex, ey) = (x - o, y - o);
+        let (width, height) = (ex.length(), ey.length());
+        if !(width > 0.0
+            && width.is_finite()
+            && height > 0.0
+            && height.is_finite()
+            && o.is_finite()
+            && (o + ex + ey - far).length() <= 1e-3 * (width + height))
+            || v.iter().any(|x| x.color != v[0].color)
+        {
             return Err(unsupported.into());
         }
-        self.image(mesh.texture_id, pos, uv, v[0].color)
+        let _ = write!(
+            self.body,
+            r#"<g transform="matrix({} {} {} {} {} {})">"#,
+            ex.x / width,
+            ex.y / width,
+            ey.x / height,
+            ey.y / height,
+            o.x,
+            o.y
+        );
+        self.image(
+            mesh.texture_id,
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(width, height)),
+            uv,
+            v[0].color,
+        )?;
+        self.body.push_str("</g>");
+        Ok(())
     }
 
     /// The `uv` part of a frame texture in `pos`, multiplied by `tint`.

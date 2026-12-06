@@ -75,22 +75,37 @@ impl InputsTab {
         match drawing.tool_type {
             Tool::Image => {
                 let mut config = drawing.image.unwrap_or_default();
+                let before = config;
                 let mut percent = f32::from(config.opacity) * 100.0 / 255.0;
                 FormGrid::new("image_inputs").show(ui, |ui| {
                     let label = ui.label(l10n::text(ui.ctx(), "Opacity"));
-                    ui.label_inputs_by(label.id, |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut percent)
-                                .range(0.0..=100.0)
+                    ui.add(
+                        egui::DragValue::new(&mut percent)
+                            .range(0.0..=100.0)
+                            .max_decimals(1)
+                            .suffix("%"),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+                    let label = ui.label(l10n::text(ui.ctx(), "Angle"));
+                    let mut degrees = config.angle.rem_euclid(360.0);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut degrees)
+                                .range(0.0..=360.0)
+                                .speed(1.0)
                                 .max_decimals(1)
-                                .suffix("%"),
+                                .suffix("°"),
                         )
-                    });
+                        .labelled_by(label.id)
+                        .changed()
+                    {
+                        config.set_angle(degrees);
+                    }
                     ui.end_row();
                 });
-                let opacity = (percent * 255.0 / 100.0).round() as u8;
-                if opacity != config.opacity {
-                    config.opacity = opacity;
+                config.opacity = (percent * 255.0 / 100.0).round() as u8;
+                if config != before {
                     drawing.image = Some(config);
                 }
             }

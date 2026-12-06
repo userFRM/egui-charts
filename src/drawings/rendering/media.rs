@@ -34,15 +34,27 @@ struct Card {
 #[derive(Clone, Default)]
 pub(crate) struct UnpaintedPicture(pub(crate) Option<String>);
 
+/// `point` turned clockwise by `radians` about `pivot`. Without a turn it stays exactly where
+/// it is.
+pub(crate) fn turned(point: Pos2, pivot: Pos2, radians: f32) -> Pos2 {
+    if radians == 0.0 {
+        point
+    } else {
+        pivot + egui::emath::Rot2::from_angle(radians) * (point - pivot)
+    }
+}
+
 /// Paints the picture at `uri`, loaded through the host's egui image loaders, fitted inside
-/// `frame` without stretching, and returns where; otherwise the line saying that it is loading or
-/// could not be loaded, which an image export reports with the address as its
-/// [`UnpaintedPicture`]. The loaders repaint once a pending load finishes.
+/// `frame` without stretching and turned clockwise by `radians` about `frame`'s centre, and
+/// returns its upright fitted box; otherwise the line saying that it is loading or could not be
+/// loaded, which an image export reports with the address as its [`UnpaintedPicture`]. The
+/// loaders repaint once a pending load finishes.
 fn paint_fitted(
     painter: &egui::Painter,
     uri: &str,
     frame: Rect,
     tint: Color32,
+    radians: f32,
 ) -> Result<Rect, &'static str> {
     let (status, reason) = match painter.ctx().try_load_texture(
         uri,
@@ -52,12 +64,16 @@ fn paint_fitted(
         Ok(TexturePoll::Ready { texture }) if texture.size.min_elem() > 0.0 => {
             let scale = (frame.width() / texture.size.x).min(frame.height() / texture.size.y);
             let rect = Rect::from_center_size(frame.center(), texture.size * scale);
-            painter.image(
-                texture.id,
+            let mut mesh = egui::Mesh::with_texture(texture.id);
+            mesh.add_rect_with_uv(
                 rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 tint,
             );
+            if radians != 0.0 {
+                mesh.rotate(egui::emath::Rot2::from_angle(radians), frame.center());
+            }
+            painter.add(egui::Shape::mesh(mesh));
             return Ok(rect);
         }
         Ok(TexturePoll::Pending { .. }) => ("Loading image…", "is still loading".to_owned()),
@@ -67,8 +83,22 @@ fn paint_fitted(
             format!("could not be loaded: {error}"),
         ),
     };
+    let bounds = if radians == 0.0 {
+        frame
+    } else {
+        let center = frame.center();
+        Rect::from_points(
+            &[
+                frame.left_top(),
+                frame.right_top(),
+                frame.right_bottom(),
+                frame.left_bottom(),
+            ]
+            .map(|corner| turned(corner, center, radians)),
+        )
+    };
     // A picture outside the view is missing from no image.
-    if frame.intersects(painter.clip_rect()) {
+    if bounds.intersects(painter.clip_rect()) {
         painter.ctx().data_mut(|data| {
             if let Some(UnpaintedPicture(None)) = data.get_temp(egui::Id::NULL) {
                 let missing = format!("The picture at {uri} {reason}");
@@ -80,7 +110,7 @@ fn paint_fitted(
 }
 
 impl Drawing {
-    /// The image frame at its top-left anchor, sized in points or the default 120 x 90.
+    /// The upright image frame at its top-left anchor, sized in points or the default 120 x 90.
     /// `None` before the anchor has a screen position.
     pub(crate) fn image_frame(&self) -> Option<Rect> {
         let size = self.image.and_then(|c| c.size).map_or(
@@ -93,12 +123,38 @@ impl Drawing {
         Some(Rect::from_min_size(*self.points.first()?, size))
     }
 
+    /// Clockwise radians the picture is turned by about its frame's centre; 0 when upright.
+    pub(crate) fn image_radians(&self) -> f32 {
+        self.image
+            .map_or(0.0, crate::drawings::ImageConfig::radians)
+    }
+
+    /// The image frame's corners, top-left, top-right, bottom-right and bottom-left, turned with
+    /// the picture. `None` before the anchor has a screen position.
+    pub(crate) fn image_corners(&self) -> Option<[Pos2; 4]> {
+        let frame = self.image_frame()?;
+        let radians = self.image_radians();
+        Some(
+            [
+                frame.left_top(),
+                frame.right_top(),
+                frame.right_bottom(),
+                frame.left_bottom(),
+            ]
+            .map(|corner| turned(corner, frame.center(), radians)),
+        )
+    }
+
     /// Renders the picture fitted inside its frame, or the placeholder saying that it is
     /// missing, loading or could not be loaded. Only the picture takes the configured opacity.
     pub(crate) fn render_image(&self, painter: &egui::Painter) {
         let Some(frame_rect) = self.image_frame() else {
             return;
         };
+        let radians = self.image_radians();
+        let center = frame_rect.center();
+        let turn = |p| turned(p, center, radians);
+        let turn_rect = |r: Rect| r.translate(turn(r.center()) - r.center());
         let color = self.color32();
         let tint = Color32::from_white_alpha(self.image.map_or(255, |c| c.opacity));
         let uri = self
@@ -106,13 +162,16 @@ impl Drawing {
             .as_deref()
             .map(str::trim)
             .filter(|uri| !uri.is_empty());
-        let status = match uri.map(|uri| paint_fitted(painter, uri, frame_rect, tint)) {
+        let status = match uri.map(|uri| paint_fitted(painter, uri, frame_rect, tint, radians)) {
             Some(Ok(rect)) => {
-                painter.rect_stroke(
-                    rect,
-                    0.0,
-                    Stroke::new(stroke::HAIRLINE, color),
-                    StrokeKind::Outside,
+                painter.add(
+                    egui::epaint::RectShape::stroke(
+                        rect,
+                        0.0,
+                        Stroke::new(stroke::HAIRLINE, color),
+                        StrokeKind::Outside,
+                    )
+                    .with_angle(radians),
                 );
                 return;
             }
@@ -122,14 +181,38 @@ impl Drawing {
         let theme = painter.ctx().active_theme();
 
         // Background with subtle pattern (checkerboard for transparency indication)
-        painter.rect_filled(frame_rect, DESIGN_TOKENS.rounding.md, theme.ui.panel_bg);
+        painter.add(
+            egui::epaint::RectShape::filled(
+                frame_rect,
+                DESIGN_TOKENS.rounding.md,
+                theme.ui.panel_bg,
+            )
+            .with_angle(radians),
+        );
 
         // Only paint the checker squares in view; the frame may be much larger than the screen.
         let check_size = DESIGN_TOKENS.sizing.media.checkerboard_size;
         let check_color = DESIGN_TOKENS.semantic.extended.gray.gamma_multiply(0.8);
         let cols = (frame_rect.width() / check_size) as i32;
         let rows = (frame_rect.height() / check_size) as i32;
-        let visible = finite_clip(painter).map_or(Rect::NOTHING, |clip| frame_rect.intersect(clip));
+        let clip = finite_clip(painter);
+        let visible = clip.map_or(Rect::NOTHING, |clip| {
+            frame_rect.intersect(if radians == 0.0 {
+                clip
+            } else {
+                // The frame-space box of the view grown by one square, turned back.
+                let grown = clip.expand(check_size);
+                Rect::from_points(
+                    &[
+                        grown.left_top(),
+                        grown.right_top(),
+                        grown.right_bottom(),
+                        grown.left_bottom(),
+                    ]
+                    .map(|p| turned(p, center, -radians)),
+                )
+            })
+        });
         // Squares overlapping `from..to` px from the frame's corner, within `0..count`; none when
         // nothing is visible.
         let span = |from: f32, to: f32, count: i32| {
@@ -147,19 +230,34 @@ impl Drawing {
                         ),
                         egui::vec2(check_size, check_size),
                     );
-                    if frame_rect.contains_rect(check_rect) {
-                        painter.rect_filled(check_rect, 0.0, check_color);
+                    if frame_rect.contains_rect(check_rect)
+                        && (radians == 0.0
+                            || clip.is_some_and(|clip| {
+                                clip.expand(check_size).contains(turn(check_rect.center()))
+                            }))
+                    {
+                        painter.add(
+                            egui::epaint::RectShape::filled(
+                                turn_rect(check_rect),
+                                0.0,
+                                check_color,
+                            )
+                            .with_angle(radians),
+                        );
                     }
                 }
             }
         }
 
         // Border
-        painter.rect_stroke(
-            frame_rect,
-            DESIGN_TOKENS.rounding.md,
-            Stroke::new(stroke::THICK, color),
-            StrokeKind::Outside,
+        painter.add(
+            egui::epaint::RectShape::stroke(
+                frame_rect,
+                DESIGN_TOKENS.rounding.md,
+                Stroke::new(stroke::THICK, color),
+                StrokeKind::Outside,
+            )
+            .with_angle(radians),
         );
 
         // Image icon (landscape with sun and mountains)
@@ -167,16 +265,19 @@ impl Drawing {
 
         // Sun
         painter.circle_filled(
-            Pos2::new(icon_rect.right() - 10.0, icon_rect.top() + 8.0),
+            turn(Pos2::new(icon_rect.right() - 10.0, icon_rect.top() + 8.0)),
             6.0,
             DESIGN_TOKENS.semantic.extended.favorite_gold,
         );
 
         // Mountains (filled triangles)
         let mountain1 = vec![
-            Pos2::new(icon_rect.left(), icon_rect.bottom()),
-            Pos2::new(icon_rect.left() + 18.0, icon_rect.center().y - 5.0),
-            Pos2::new(icon_rect.left() + 36.0, icon_rect.bottom()),
+            turn(Pos2::new(icon_rect.left(), icon_rect.bottom())),
+            turn(Pos2::new(
+                icon_rect.left() + 18.0,
+                icon_rect.center().y - 5.0,
+            )),
+            turn(Pos2::new(icon_rect.left() + 36.0, icon_rect.bottom())),
         ];
         let mountain1_shape = egui::epaint::PathShape::convex_polygon(
             mountain1,
@@ -186,9 +287,9 @@ impl Drawing {
         painter.add(mountain1_shape);
 
         let mountain2 = vec![
-            Pos2::new(icon_rect.center().x - 5.0, icon_rect.bottom()),
-            Pos2::new(icon_rect.center().x + 15.0, icon_rect.center().y),
-            Pos2::new(icon_rect.right(), icon_rect.bottom()),
+            turn(Pos2::new(icon_rect.center().x - 5.0, icon_rect.bottom())),
+            turn(Pos2::new(icon_rect.center().x + 15.0, icon_rect.center().y)),
+            turn(Pos2::new(icon_rect.right(), icon_rect.bottom())),
         ];
         let mountain2_shape = egui::epaint::PathShape::convex_polygon(
             mountain2,
@@ -204,13 +305,12 @@ impl Drawing {
             theme.ui.text,
             frame_rect.width() - 2.0 * DESIGN_TOKENS.spacing.sm,
         );
-        painter.galley(
-            Pos2::new(
-                frame_rect.center().x - status.size().x / 2.0,
-                frame_rect.max.y - DESIGN_TOKENS.spacing.sm - status.size().y,
-            ),
-            status,
-            theme.ui.text,
+        let pos = Pos2::new(
+            frame_rect.center().x - status.size().x / 2.0,
+            frame_rect.max.y - DESIGN_TOKENS.spacing.sm - status.size().y,
+        );
+        painter.add(
+            egui::epaint::TextShape::new(turn(pos), status, theme.ui.text).with_angle(radians),
         );
     }
 
@@ -401,7 +501,7 @@ impl Drawing {
         painter.galley(card.first.0, card.first.1, theme.ui.text);
         painter.galley(card.rest.0, card.rest.1, theme.ui.text_secondary);
         if let Some((box_rect, uri)) = card.picture
-            && let Err(status) = paint_fitted(painter, &uri, box_rect, Color32::WHITE)
+            && let Err(status) = paint_fitted(painter, &uri, box_rect, Color32::WHITE, 0.0)
         {
             painter.rect_stroke(
                 box_rect,
@@ -813,6 +913,7 @@ pub(super) mod tests {
                         } else {
                             255
                         },
+                        ..Default::default()
                     });
                 }
                 drawing.text = text.map(Into::into);
@@ -946,5 +1047,48 @@ pub(super) mod tests {
                 "{n} shapes for {dark_squares} visible squares"
             );
         }
+        // Turned 90 degrees, a local square centre (lx, ly) lands at (20000 - ly, lx); the
+        // clip grown by 10 admits rows 1799..=1999 and columns 0..=100 (10,150 dark squares).
+        drawing.image.as_mut().unwrap().angle = 90.0;
+        let ctx = Context::default();
+        ctx.tessellation_options_mut(|options| options.feathering = false);
+        let input = RawInput {
+            screen_rect: Some(viewport),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |_| {
+            drawing.render_image(&Painter::new(
+                ctx.clone(),
+                LayerId::background(),
+                Rect::EVERYTHING,
+            ));
+        });
+        let n = output.shapes.len();
+        let check_color = DESIGN_TOKENS.semantic.extended.gray.gamma_multiply(0.8);
+        let bounds = viewport.expand(15.0);
+        let mut area = 0.0;
+        for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                for triangle in mesh.indices.as_chunks::<3>().0 {
+                    let vertices = triangle.map(|i| mesh.vertices[i as usize]);
+                    if vertices.iter().all(|v| v.color == check_color) {
+                        let [a, b, c] = vertices.map(|v| v.pos);
+                        for vertex in [a, b, c] {
+                            assert!(
+                                bounds.contains(vertex),
+                                "dark checker vertex {vertex:?} outside {bounds:?}"
+                            );
+                        }
+                        area += ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0;
+                    }
+                }
+            }
+        }
+        output.drop_without_applying_deltas();
+        assert!(
+            (area - 1_015_000.0).abs() <= 10.0,
+            "turned visible checker area {area}"
+        );
+        assert!(n <= 10_160, "{n} shapes for 10,150 turned visible squares");
     }
 }
