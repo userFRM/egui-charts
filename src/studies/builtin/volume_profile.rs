@@ -40,9 +40,9 @@
 use super::AutoAnchor;
 use super::anchor_period::{AnchorPeriod, ExchangeDays};
 use crate::data::{
-    DevelopingVolume, FootprintBar, FootprintBarView, FootprintLevel, OrderFlowFootprints,
-    OrderFlowInput, ProfileDisplay, ProfileLevel, ProfileLevelKind, ProfileSource, StudyProfile,
-    VolumeProfile, VolumeProfileConfig, grid_row,
+    DevelopingVolume, FootprintBar, OrderFlowFootprints, OrderFlowInput, ProfileDisplay,
+    ProfileLevel, ProfileLevelKind, ProfileSource, StudyProfile, VolumeProfile,
+    VolumeProfileConfig, grid_row,
 };
 use crate::model::{
     Bar, BarClock, CustomProfileSession, CustomProfileSessions, EventKind, Instrument,
@@ -229,33 +229,6 @@ const DETAIL: [(i64, i64); 8] = [
     (7_200_000, 900_000),
     (14_400_000, 1_800_000),
 ];
-
-/// All executions on the candle's side, including unknown aggressors and running delta.
-fn sided(bar: FootprintBarView<'_>, up: bool) -> FootprintBar {
-    let mut result = FootprintBar::empty(bar.time);
-    for level in bar.levels.values() {
-        let mut row = FootprintLevel {
-            level: level.level,
-            ..Default::default()
-        };
-        if up {
-            row.ask = level.volume();
-            row.ask_trades = level.trades();
-        } else {
-            row.bid = level.volume();
-            row.bid_trades = level.trades();
-        }
-        result.levels.insert(row.level, row);
-    }
-    if up {
-        result.ask = bar.volume();
-        result.max_delta = bar.volume();
-    } else {
-        result.bid = bar.volume();
-        result.min_delta = -bar.volume();
-    }
-    result
-}
 
 /// The kinds of level the extend inputs carry, in their order.
 const LEVELS: [ProfileLevelKind; 3] = [
@@ -1445,15 +1418,13 @@ impl ProfileStudy {
                 return None;
             }
             let candle = &self.data[i];
-            if self.candle_sides && candle.open.is_finite() && candle.close.is_finite() {
-                let up = if range.len() == 1 {
-                    candle.close > candle.open
-                } else {
-                    candle.close >= candle.open
-                };
-                merged.absorb_grouped(&sided(bar, up), 1);
-            } else {
-                merged.absorb_grouped(bar, 1);
+            let sided = self
+                .candle_sides
+                .then(|| VolumeProfile::candle_sided(bar, candle, range.len() == 1))
+                .flatten();
+            match &sided {
+                Some(sided) => merged.absorb_grouped(sided, 1),
+                None => merged.absorb_grouped(bar, 1),
             }
         }
         let complete = flow.span_is_complete(start, end);
