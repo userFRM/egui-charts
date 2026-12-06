@@ -4067,8 +4067,8 @@ mod tests {
         assert!(study.apply_settings(&edit.inputs, edit.settings).is_ok());
     }
 
-    /// The Lower interval of a volume study on a five-minute chart reads Auto with the interval
-    /// it picks, one minute, rather than the chart interval it does not read.
+    /// The Lower interval of a volume study saved with Auto on a five-minute chart reads Auto with
+    /// the interval it picks, one minute, rather than the chart interval it does not read.
     #[test]
     fn unset_lower_interval_names_the_interval_it_reads() {
         use egui::accesskit::Role;
@@ -4079,6 +4079,12 @@ mod tests {
         let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
         chart.set_timeframe(Timeframe::Min5);
         let id = chart.add_indicator(Box::new(crate::studies::VolumeDelta::new()));
+        // A study saved with Auto.
+        chart
+            .indicator_mut(id)
+            .unwrap()
+            .set_input("lower_interval", InputValue::Timeframe(None))
+            .unwrap();
         let mut dialog = IndicatorSettingsDialog::default();
         assert!(dialog.open_for_chart(&chart, id));
         let mut harness = Harness::builder()

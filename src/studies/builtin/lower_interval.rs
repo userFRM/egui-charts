@@ -80,7 +80,7 @@ pub(super) fn request(timeframe: Timeframe) -> StudyDataRequest {
 
 /// The Lower interval input and its Use custom timeframe switch. Off, the study reads the
 /// automatic interval and keeps the chosen one for when the switch is turned on again.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct Choice {
     /// The interval chosen in the Lower interval input; `None` is Auto.
     pub(super) chosen: Option<Timeframe>,
@@ -340,7 +340,8 @@ mod tests {
         &'static [[f64; 3]],
     );
 
-    /// Disabling a chosen interval keeps it for the next enable and through template restore.
+    /// Disabling a chosen interval keeps it for the next enable and through template restore;
+    /// new studies hold one minute.
     #[test]
     fn custom_timeframe_switch_keeps_the_chosen_interval() {
         use crate::studies::{ConfiguredStudy, Indicator, InputValue, StudyTemplate};
@@ -401,14 +402,12 @@ mod tests {
         for name in ["Volume Delta", "Cumulative Volume Delta"] {
             let mut study = factory.create(name).unwrap();
             study.set_bar_clock(&BarClock::new(Timeframe::Day1));
-            assert_eq!(
-                value(study.as_ref(), "lower_interval"),
-                InputValue::Timeframe(None)
-            );
+            assert_eq!(value(study.as_ref(), "lower_interval"), minute, "{name}");
+            assert_eq!(requested(study.as_ref()), Some(Timeframe::Min5), "{name}");
             study
                 .set_input("custom_interval", InputValue::Toggle(true))
                 .unwrap();
-            assert_eq!(requested(study.as_ref()), Some(Timeframe::Min5));
+            assert_eq!(requested(study.as_ref()), Some(Timeframe::Min1), "{name}");
         }
         for name in ["Up/Down Volume", "Volume Delta", "Cumulative Volume Delta"] {
             let mut study = factory.create(name).unwrap();
@@ -562,6 +561,34 @@ mod tests {
             assert_eq!(&inputs.iter().find(|i| i.id == *id).unwrap().value, value);
         }
         assert_eq!(restored.data_requests()[0].timeframe, Some(Timeframe::Min5));
+        // Saves that omit the interval read Auto, as they did before new studies held one minute.
+        for name in ["Volume Delta", "Cumulative Volume Delta"] {
+            let mut study = factory.create(name).unwrap();
+            study
+                .set_input("custom_interval", InputValue::Toggle(true))
+                .unwrap();
+            let mut saved = StudyTemplate::from_study(study.as_ref());
+            saved.inputs.retain(|(id, _)| id != "lower_interval");
+            let mut restored = saved.create_with(&factory).unwrap();
+            restored.set_bar_clock(&BarClock::new(Timeframe::Day1));
+            let inputs = restored.inputs();
+            let value = |id: &str| &inputs.iter().find(|i| i.id == id).unwrap().value;
+            assert_eq!(
+                value("lower_interval"),
+                &InputValue::Timeframe(None),
+                "{name}"
+            );
+            assert_eq!(
+                value("custom_interval"),
+                &InputValue::Toggle(true),
+                "{name}"
+            );
+            assert_eq!(
+                restored.data_requests()[0].timeframe,
+                Some(Timeframe::Min5),
+                "{name}"
+            );
+        }
     }
 
     /// A lower-interval candle that closes at its open and at the previous close takes the side
