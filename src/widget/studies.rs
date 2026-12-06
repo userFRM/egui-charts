@@ -2562,7 +2562,7 @@ mod tests {
             // Its legend names its moving average instead.
             ("Volume", ""),
             #[cfg(feature = "drawings")]
-            ("Auto Pitchfork", "ATR multiple 3 10 5 10 85"),
+            ("Auto Pitchfork", "Pivots 3 10 5 10 85"),
         ] {
             assert_eq!(caption(name), expected, "{name}");
         }
@@ -2671,7 +2671,7 @@ mod tests {
             study.set_input("fork_type", InputValue::Choice(3)).unwrap();
             assert_eq!(
                 chart.indicator_inputs(fork),
-                Some("ATR multiple 3 10 5 10 Inside 85")
+                Some("Pivots 3 10 5 10 Inside 85")
             );
         }
     }
