@@ -1462,18 +1462,34 @@ impl StudyTemplate {
                 changed = true;
             }
         }
-        // Pitchforks saved before their settled pivots keep their reversal swings.
+        // Pitchforks saved before their settled pivots and level styles keep the reversal swings
+        // and the levels they drew, in plot 0's colour and width where the study's line colour was
+        // changed.
         #[cfg(feature = "drawings")]
-        if builtin_source
-            && study == "Auto Pitchfork"
-            && declares("swing_size")
-            && !has("swing_size")
-        {
-            let choice = if has("deviation_percent") { 1 } else { 0 };
-            template
-                .inputs
-                .push(("swing_size".to_owned(), InputValue::Choice(choice)));
-            changed = true;
+        if builtin_source && study == "Auto Pitchfork" && declares("fork_median_color") {
+            if !has("swing_size") {
+                let choice = if has("deviation_percent") { 1 } else { 0 };
+                template
+                    .inputs
+                    .push(("swing_size".to_owned(), InputValue::Choice(choice)));
+                changed = true;
+            }
+            let (color, width) = self
+                .settings
+                .plots
+                .first()
+                .map_or((crate::studies::palette::BRIGHT_RED, 1.0), |plot| {
+                    (plot.color, plot.width)
+                });
+            let mut legacy =
+                crate::studies::AutoDrawing::catalogue(crate::studies::AutoDrawingKind::Pitchfork);
+            legacy.restore_fork_levels(color, width);
+            for input in legacy.inputs() {
+                if input.style && !has(&input.id) {
+                    template.inputs.push((input.id, input.value));
+                    changed = true;
+                }
+            }
         }
         // Two-plot saves keep the fixed crossing geometry and visibility they were saved with.
         if matches!(study, "MA Cross" | "EMA Cross" | "SMA/EMA Cross")
@@ -4055,12 +4071,29 @@ mod tests {
                 vec![("deviation_percent", Number(0.0))],
                 vec![("deviation_percent", Number(0.000_01))],
             ),
-            // Saved before settled pivots: reversal swings.
+            // Saved before settled pivots and level styles: reversal swings and the former levels.
             #[cfg(feature = "drawings")]
             (
                 "Auto Pitchfork",
                 vec![("depth", Length(10))],
-                vec![("depth", Length(10)), ("swing_size", Choice(0))],
+                vec![
+                    ("depth", Length(10)),
+                    ("swing_size", Choice(0)),
+                    (
+                        "fork_median_color",
+                        InputValue::Color(Color32::from_rgb(244, 67, 54)),
+                    ),
+                    (
+                        "fork_color_2",
+                        InputValue::Color(Color32::from_rgb(76, 175, 80)),
+                    ),
+                    (
+                        "fork_color_6",
+                        InputValue::Color(Color32::from_rgb(41, 98, 255)),
+                    ),
+                    ("fork_visible_6", Toggle(false)),
+                    ("fork_width_2", Number(1.0)),
+                ],
             ),
             // Saved before labels and the extension to the last bar, both on by default since.
             (

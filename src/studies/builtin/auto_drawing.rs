@@ -2,8 +2,11 @@
 
 use super::swings::Swings;
 use super::{ATR, ZigZag, ZigZagPivot};
-use crate::drawings::{ChartPoint, Drawing, DrawingToolType, FibonacciConfig, FibonacciLevel};
-use crate::model::Bar;
+use crate::drawings::{
+    ChartPoint, Drawing, DrawingToolType, FibonacciConfig, FibonacciLevel, PitchforkConfig,
+    PitchforkLevel,
+};
+use crate::model::{Bar, LineStyle};
 use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, InputKind, InputValue, Stepper, StudyInput,
 };
@@ -19,6 +22,9 @@ const MIN_RETRACEMENT: f64 = 0.236;
 
 /// The most Fibonacci levels that the study inputs can hold.
 const MAX_FIB_LEVELS: usize = 24;
+
+/// The nine pitchfork levels configured beside the median in the Style tab.
+const FORK_LEVELS: usize = 9;
 
 /// The pitchfork's type choices and the drawing tool of each, in the order `fork_type` saves.
 const FORK_TYPES: [(&str, DrawingToolType); 4] = [
@@ -45,6 +51,44 @@ fn level_slot(id: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// The pitchfork's default median (slot 0) and nine levels (slots 1 to 9), each solid and one
+/// point wide in its own colour, with 0.5 and 1 shown.
+fn default_fork_levels() -> Vec<PitchforkLevel> {
+    [
+        (0.0, true, [244, 67, 54, 255]),
+        (0.25, false, [255, 183, 77, 255]),
+        (0.382, false, [129, 199, 132, 255]),
+        (0.5, true, [76, 175, 80, 255]),
+        (0.618, false, [0, 150, 136, 255]),
+        (0.75, false, [100, 181, 246, 255]),
+        (1.0, true, [41, 98, 255, 255]),
+        (1.5, false, [156, 39, 176, 255]),
+        (1.75, false, [233, 30, 99, 255]),
+        (2.0, false, [233, 30, 99, 255]),
+    ]
+    .into_iter()
+    .map(|(value, visible, color)| PitchforkLevel {
+        value,
+        visible,
+        color,
+        line_style: LineStyle::Solid,
+        width: Some(1.0),
+    })
+    .collect()
+}
+
+/// The slot among the pitchfork's median (0) and levels (1 to 9) and the field that an input such
+/// as `fork_ratio_2` or `fork_median_width` edits.
+fn fork_field(id: &str) -> Option<(usize, &str)> {
+    let rest = id.strip_prefix("fork_")?;
+    if let Some(field) = rest.strip_prefix("median_") {
+        return Some((0, field));
+    }
+    let (field, index) = rest.rsplit_once('_')?;
+    let index: usize = index.parse().ok()?;
+    (index < FORK_LEVELS).then_some((index + 1, field))
 }
 
 /// Construction to place on the latest swing pivots.
@@ -242,7 +286,8 @@ fn extension_anchors(
 /// `fork_extend_left` toggle is on (off by default). Updating or replacing bars
 /// rebuilds the anchors; generated drawings belong to the study, not the editable drawing list.
 /// Output 0 contains anchor prices for scaling and readouts; the drawing renderer paints the
-/// construction instead of joining these values. Its colour, width and visibility use plot 0.
+/// construction instead of joining these values. Its colour, width and visibility use plot 0;
+/// the pitchfork's median and levels take their own Style tab styles.
 #[derive(Clone, Debug)]
 pub struct AutoDrawing {
     kind: AutoDrawingKind,
@@ -253,7 +298,8 @@ pub struct AutoDrawing {
     atr_period: usize,
     atr: ATR,
     fibonacci: FibonacciConfig,
-    fork_colors: [Color32; 2],
+    /// The pitchfork's median, then its nine levels, as their Style tab inputs set them.
+    fork_levels: Vec<PitchforkLevel>,
     fork_transparency: usize,
     /// Index of the chosen fork type in `FORK_TYPES`.
     fork_type: usize,
@@ -290,10 +336,7 @@ impl AutoDrawing {
             atr_period: ATR_PERIOD,
             atr: ATR::new(ATR_PERIOD),
             fibonacci: kind.default_fibonacci(),
-            fork_colors: [
-                crate::studies::palette::GREEN,
-                crate::studies::palette::BLUE,
-            ],
+            fork_levels: default_fork_levels(),
             fork_transparency: 85,
             fork_type: 0,
             fork_extend_left: false,
@@ -343,24 +386,33 @@ impl AutoDrawing {
         };
     }
 
-    fn fork_config(&self) -> crate::drawings::PitchforkConfig {
-        let mut config = crate::drawings::PitchforkConfig::legacy();
-        let colors = [
-            self.zigzag.colors()[0],
-            self.fork_colors[0],
-            self.fork_colors[1],
-        ];
-        for level in &mut config.levels {
-            level.visible = level.value <= 1.0;
-            level.color = colors[if level.value == 0.0 {
-                0
-            } else if level.value == 0.5 {
-                1
+    /// Set the median and levels a pitchfork saved before they had inputs drew, from its plot 0
+    /// `color` and `width`: the median in that colour, 0.5 and 1 shown and 1.5 hidden, 0.5 in
+    /// green and 1 and 1.5 in blue unless the line colour had been changed from the former
+    /// default, which then coloured all of them; every level in that width and solid.
+    pub(crate) fn restore_fork_levels(&mut self, color: Color32, width: f32) {
+        let shared = |default| {
+            if color == crate::studies::palette::BRIGHT_RED {
+                default
             } else {
-                2
-            }]
-            .to_srgba_unmultiplied();
+                color
+            }
+        };
+        let mut levels = default_fork_levels();
+        for level in &mut levels {
+            level.width = Some(width);
         }
+        levels[0].color = color.to_srgba_unmultiplied();
+        levels[3].color = shared(crate::studies::palette::GREEN).to_srgba_unmultiplied();
+        for slot in [6, 7] {
+            levels[slot].color = shared(crate::studies::palette::BLUE).to_srgba_unmultiplied();
+        }
+        self.fork_levels = levels;
+    }
+
+    fn fork_config(&self) -> PitchforkConfig {
+        let mut config = PitchforkConfig::legacy();
+        config.levels = self.fork_levels.clone();
         // Convert percent transparency to the nearest byte of opacity.
         config.background_opacity = (((100 - self.fork_transparency) * 255 + 50) / 100) as u8;
         config
@@ -401,8 +453,10 @@ impl Indicator for AutoDrawing {
     /// Swing detection, including symmetric ATR-filtered pivots for retracement, Bars for
     /// extension and settled pivots for the pitchfork, ATR multiple and period, fixed reversal
     /// deviation and depth, and Fibonacci options, its number of levels and each level's
-    /// visibility, ratio, label, colour and price label, or the pitchfork's type, left extension
-    /// and background transparency.
+    /// visibility, ratio, label, colour and price label, or the pitchfork's type, left extension,
+    /// background transparency, and in the Style tab, its only Style tab inputs, the median's
+    /// colour, width and pattern and each of nine levels' visibility, ratio, colour, width and
+    /// pattern.
     fn inputs(&self) -> Vec<StudyInput> {
         let sizes = self.kind.swing_sizes();
         let choice = |size| sizes.iter().position(|&(mode, _)| mode == size).unwrap();
@@ -445,7 +499,22 @@ impl Indicator for AutoDrawing {
             )
             .with_default(InputValue::Length(10)),
         );
+        let colour = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
         if self.kind == AutoDrawingKind::Pitchfork {
+            let defaults = default_fork_levels();
+            let patterns = || {
+                LineStyle::all()
+                    .iter()
+                    .map(|style| style.name().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let pattern = |style| {
+                LineStyle::all()
+                    .iter()
+                    .position(|candidate| *candidate == style)
+                    .unwrap_or(0)
+            };
+            let (median, default_median) = (&self.fork_levels[0], &defaults[0]);
             inputs.extend([
                 StudyInput::new(
                     "fork_type",
@@ -468,7 +537,85 @@ impl Indicator for AutoDrawing {
                     InputKind::Length(0, 100),
                 )
                 .with_default(InputValue::Length(85)),
+                StudyInput::new(
+                    "fork_median_color",
+                    "Median colour",
+                    InputValue::Color(colour(median.color)),
+                    InputKind::Color,
+                )
+                .with_default(InputValue::Color(colour(default_median.color)))
+                .in_style_tab(),
+                StudyInput::new(
+                    "fork_median_width",
+                    "Median width",
+                    InputValue::Number(f64::from(median.width.unwrap_or(1.0))),
+                    InputKind::Number(0.5, 10.0),
+                )
+                .with_step(1.0)
+                .with_default(InputValue::Number(f64::from(
+                    default_median.width.unwrap_or(1.0),
+                )))
+                .in_style_tab(),
+                StudyInput::new(
+                    "fork_median_pattern",
+                    "Median pattern",
+                    InputValue::Choice(pattern(median.line_style)),
+                    InputKind::Choice(patterns()),
+                )
+                .with_default(InputValue::Choice(pattern(default_median.line_style)))
+                .in_style_tab(),
             ]);
+            for i in 0..FORK_LEVELS {
+                let (level, default) = (&self.fork_levels[i + 1], &defaults[i + 1]);
+                let n = i + 1;
+                inputs.extend([
+                    StudyInput::new(
+                        format!("fork_visible_{i}"),
+                        format!("Level {n} visible"),
+                        InputValue::Toggle(level.visible),
+                        InputKind::Toggle,
+                    )
+                    .with_default(InputValue::Toggle(default.visible))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_ratio_{i}"),
+                        format!("Level {n} ratio"),
+                        InputValue::Number(f64::from(level.value)),
+                        InputKind::Number(
+                            0.0,
+                            f64::from(crate::drawings::validation::MAX_PITCHFORK_LEVEL),
+                        ),
+                    )
+                    .with_step(0.1)
+                    .with_default(InputValue::Number(f64::from(default.value)))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_color_{i}"),
+                        format!("Level {n} colour"),
+                        InputValue::Color(colour(level.color)),
+                        InputKind::Color,
+                    )
+                    .with_default(InputValue::Color(colour(default.color)))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_width_{i}"),
+                        format!("Level {n} width"),
+                        InputValue::Number(f64::from(level.width.unwrap_or(1.0))),
+                        InputKind::Number(0.5, 10.0),
+                    )
+                    .with_step(1.0)
+                    .with_default(InputValue::Number(f64::from(default.width.unwrap_or(1.0))))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_pattern_{i}"),
+                        format!("Level {n} pattern"),
+                        InputValue::Choice(pattern(level.line_style)),
+                        InputKind::Choice(patterns()),
+                    )
+                    .with_default(InputValue::Choice(pattern(default.line_style)))
+                    .in_style_tab(),
+                ]);
+            }
         }
         if !self.kind.fibonacci() {
             return inputs;
@@ -479,7 +626,6 @@ impl Indicator for AutoDrawing {
             StudyInput::new(id, label, InputValue::Toggle(value), InputKind::Toggle)
                 .with_default(InputValue::Toggle(default))
         };
-        let colour = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
         let optional = |id, label, value: Option<bool>, default: Option<bool>| {
             let index = |value| match value {
                 None => 0,
@@ -674,6 +820,23 @@ impl Indicator for AutoDrawing {
                         .cloned()
                         .unwrap_or_else(|| FibonacciLevel::new(1.0, "100%", color));
                     config.levels.push(level);
+                }
+            }
+            (id, value) if self.kind == AutoDrawingKind::Pitchfork => {
+                let (slot, field) = fork_field(id)
+                    .ok_or_else(|| crate::studies::StudyError::UnknownInput(id.into()))?;
+                let level = &mut self.fork_levels[slot];
+                match (field, value) {
+                    ("visible", InputValue::Toggle(on)) => level.visible = on,
+                    ("ratio", InputValue::Number(ratio)) => level.value = ratio as f32,
+                    ("color", InputValue::Color(color)) => {
+                        level.color = color.to_srgba_unmultiplied();
+                    }
+                    ("width", InputValue::Number(width)) => level.width = Some(width as f32),
+                    ("pattern", InputValue::Choice(index)) => {
+                        level.line_style = LineStyle::all()[index];
+                    }
+                    _ => return Err(crate::studies::StudyError::UnknownInput(id.into())),
                 }
             }
             (id, value) => {
@@ -924,28 +1087,10 @@ impl Indicator for AutoDrawing {
         &self.drawings
     }
     fn colors(&self) -> Vec<Color32> {
-        let mut colors = self.zigzag.colors();
-        if self.kind == AutoDrawingKind::Pitchfork {
-            colors.extend(self.fork_colors);
-        }
-        colors
+        self.zigzag.colors()
     }
     fn set_colors(&mut self, colors: Vec<Color32>) {
-        if self.kind == AutoDrawingKind::Pitchfork
-            && let Some(&color) = colors.first()
-        {
-            self.fork_colors = [
-                colors.get(1).copied().unwrap_or(color),
-                colors.get(2).copied().unwrap_or(color),
-            ];
-        }
         self.zigzag.set_colors(colors);
-        if self.kind == AutoDrawingKind::Pitchfork {
-            let config = self.fork_config();
-            for drawing in &mut self.drawings {
-                drawing.pitchfork = Some(config.clone());
-            }
-        }
     }
     fn set_color(&mut self, line: usize, color: Color32) {
         if line == 0 {
@@ -2265,6 +2410,89 @@ mod tests {
         assert_eq!(anchors(&study), expected);
     }
 
+    /// The pitchfork's median and nine levels each take their own saved style, independent of the
+    /// study's line colour.
+    #[test]
+    fn auto_pitchfork_levels_follow_their_inputs_and_saves() {
+        use crate::studies::StudyTemplate;
+        let level = |value, visible, color, line_style, width| PitchforkLevel {
+            value,
+            visible,
+            color,
+            line_style,
+            width: Some(width),
+        };
+        let expected_defaults = vec![
+            level(0.0, true, [244, 67, 54, 255], LineStyle::Solid, 1.0),
+            level(0.25, false, [255, 183, 77, 255], LineStyle::Solid, 1.0),
+            level(0.382, false, [129, 199, 132, 255], LineStyle::Solid, 1.0),
+            level(0.5, true, [76, 175, 80, 255], LineStyle::Solid, 1.0),
+            level(0.618, false, [0, 150, 136, 255], LineStyle::Solid, 1.0),
+            level(0.75, false, [100, 181, 246, 255], LineStyle::Solid, 1.0),
+            level(1.0, true, [41, 98, 255, 255], LineStyle::Solid, 1.0),
+            level(1.5, false, [156, 39, 176, 255], LineStyle::Solid, 1.0),
+            level(1.75, false, [233, 30, 99, 255], LineStyle::Solid, 1.0),
+            level(2.0, false, [233, 30, 99, 255], LineStyle::Solid, 1.0),
+        ];
+        let data = bars();
+        let mut study =
+            ConfiguredStudy::new(IndicatorFactory::new().create("Auto Pitchfork").unwrap());
+        study
+            .set_input("swing_size", InputValue::Choice(1))
+            .unwrap();
+        study.set_input("depth", InputValue::Length(3)).unwrap();
+        study.calculate(&data);
+        assert_eq!(
+            study.drawings()[0].pitchfork.as_ref().unwrap().levels,
+            expected_defaults
+        );
+
+        for (id, value) in [
+            ("fork_median_width", InputValue::Number(2.0)),
+            ("fork_median_pattern", InputValue::Choice(1)),
+            ("fork_visible_0", InputValue::Toggle(true)),
+            ("fork_ratio_0", InputValue::Number(0.3)),
+            (
+                "fork_color_0",
+                InputValue::Color(Color32::from_rgb(10, 20, 30)),
+            ),
+            ("fork_width_0", InputValue::Number(3.0)),
+            ("fork_pattern_0", InputValue::Choice(2)),
+            ("fork_visible_5", InputValue::Toggle(false)),
+        ] {
+            study.set_input(id, value).unwrap();
+        }
+        study.set_color(0, Color32::from_rgb(1, 2, 3));
+        study.calculate(&data);
+
+        let mut expected_edited = expected_defaults;
+        expected_edited[0] = level(0.0, true, [244, 67, 54, 255], LineStyle::Dashed, 2.0);
+        expected_edited[1] = level(0.3, true, [10, 20, 30, 255], LineStyle::Dotted, 3.0);
+        expected_edited[6] = level(1.0, false, [41, 98, 255, 255], LineStyle::Solid, 1.0);
+        assert_eq!(
+            study.drawings()[0].pitchfork.as_ref().unwrap().levels,
+            expected_edited
+        );
+
+        for (id, value) in [
+            ("fork_ratio_0", InputValue::Number(100.5)),
+            ("fork_width_0", InputValue::Number(0.25)),
+            ("fork_pattern_0", InputValue::Choice(5)),
+            ("fork_ratio_9", InputValue::Number(1.0)),
+        ] {
+            assert!(study.set_input(id, value).is_err(), "{id}");
+        }
+
+        let json = serde_json::to_string(&StudyTemplate::from_study(&study)).unwrap();
+        let saved: StudyTemplate = serde_json::from_str(&json).unwrap();
+        let mut restored = saved.create().unwrap();
+        restored.calculate(&data);
+        assert_eq!(
+            restored.drawings()[0].pitchfork.as_ref().unwrap().levels,
+            expected_edited
+        );
+    }
+
     // Literal study saves from the previous defaults.
     const LEGACY_FIBONACCI: &str = r#"{"name":"Auto Fibonacci Extension","inputs":[["swing_size",{"Choice":0}],["atr_multiple",{"Number":3.0}],["atr_period",{"Length":10}],["deviation_percent",{"Number":5.0}],["depth",{"Length":10}],["fib_show_prices",{"Choice":0}],["fib_show_levels",{"Choice":0}],["fib_levels_as_percent",{"Toggle":false}],["fib_labels_on_left",{"Toggle":true}],["fib_reverse",{"Toggle":false}],["fib_extend_left",{"Toggle":false}],["fib_extend_right",{"Toggle":true}],["fib_background",{"Toggle":true}],["fib_background_opacity",{"Length":51}],["fib_logarithmic",{"Toggle":false}],["fib_level_count",{"Length":24}],["fib_visible_0",{"Toggle":true}],["fib_ratio_0",{"Number":0.0}],["fib_label_0",{"Text":""}],["fib_color_0",{"Color":[128,128,128,255]}],["fib_price_0",{"Toggle":true}],["fib_visible_1",{"Toggle":true}],["fib_ratio_1",{"Number":0.23600000143051147}],["fib_label_1",{"Text":""}],["fib_color_1",{"Color":[242,54,69,255]}],["fib_price_1",{"Toggle":true}],["fib_visible_2",{"Toggle":true}],["fib_ratio_2",{"Number":0.38199999928474426}],["fib_label_2",{"Text":""}],["fib_color_2",{"Color":[255,152,0,255]}],["fib_price_2",{"Toggle":true}],["fib_visible_3",{"Toggle":true}],["fib_ratio_3",{"Number":0.5}],["fib_label_3",{"Text":""}],["fib_color_3",{"Color":[76,175,80,255]}],["fib_price_3",{"Toggle":true}],["fib_visible_4",{"Toggle":true}],["fib_ratio_4",{"Number":0.6179999709129333}],["fib_label_4",{"Text":""}],["fib_color_4",{"Color":[8,153,129,255]}],["fib_price_4",{"Toggle":true}],["fib_visible_5",{"Toggle":true}],["fib_ratio_5",{"Number":0.7860000133514404}],["fib_label_5",{"Text":""}],["fib_color_5",{"Color":[0,188,212,255]}],["fib_price_5",{"Toggle":true}],["fib_visible_6",{"Toggle":true}],["fib_ratio_6",{"Number":1.0}],["fib_label_6",{"Text":""}],["fib_color_6",{"Color":[128,128,128,255]}],["fib_price_6",{"Toggle":true}],["fib_visible_7",{"Toggle":true}],["fib_ratio_7",{"Number":1.6180000305175781}],["fib_label_7",{"Text":""}],["fib_color_7",{"Color":[41,98,255,255]}],["fib_price_7",{"Toggle":true}],["fib_visible_8",{"Toggle":true}],["fib_ratio_8",{"Number":2.618000030517578}],["fib_label_8",{"Text":""}],["fib_color_8",{"Color":[242,54,69,255]}],["fib_price_8",{"Toggle":true}],["fib_visible_9",{"Toggle":true}],["fib_ratio_9",{"Number":3.618000030517578}],["fib_label_9",{"Text":""}],["fib_color_9",{"Color":[156,39,176,255]}],["fib_price_9",{"Toggle":true}],["fib_visible_10",{"Toggle":true}],["fib_ratio_10",{"Number":4.236000061035156}],["fib_label_10",{"Text":""}],["fib_color_10",{"Color":[233,30,99,255]}],["fib_price_10",{"Toggle":true}],["fib_visible_11",{"Toggle":false}],["fib_ratio_11",{"Number":1.2719999551773071}],["fib_label_11",{"Text":""}],["fib_color_11",{"Color":[255,152,0,255]}],["fib_price_11",{"Toggle":true}],["fib_visible_12",{"Toggle":false}],["fib_ratio_12",{"Number":1.4140000343322754}],["fib_label_12",{"Text":""}],["fib_color_12",{"Color":[242,54,69,255]}],["fib_price_12",{"Toggle":true}],["fib_visible_13",{"Toggle":false}],["fib_ratio_13",{"Number":2.2720000743865967}],["fib_label_13",{"Text":""}],["fib_color_13",{"Color":[255,152,0,255]}],["fib_price_13",{"Toggle":true}],["fib_visible_14",{"Toggle":false}],["fib_ratio_14",{"Number":2.4140000343322754}],["fib_label_14",{"Text":""}],["fib_color_14",{"Color":[76,175,80,255]}],["fib_price_14",{"Toggle":true}],["fib_visible_15",{"Toggle":false}],["fib_ratio_15",{"Number":2.0}],["fib_label_15",{"Text":""}],["fib_color_15",{"Color":[8,153,129,255]}],["fib_price_15",{"Toggle":true}],["fib_visible_16",{"Toggle":false}],["fib_ratio_16",{"Number":3.0}],["fib_label_16",{"Text":""}],["fib_color_16",{"Color":[0,188,212,255]}],["fib_price_16",{"Toggle":true}],["fib_visible_17",{"Toggle":false}],["fib_ratio_17",{"Number":3.2720000743865967}],["fib_label_17",{"Text":""}],["fib_color_17",{"Color":[128,128,128,255]}],["fib_price_17",{"Toggle":true}],["fib_visible_18",{"Toggle":false}],["fib_ratio_18",{"Number":3.4140000343322754}],["fib_label_18",{"Text":""}],["fib_color_18",{"Color":[41,98,255,255]}],["fib_price_18",{"Toggle":true}],["fib_visible_19",{"Toggle":false}],["fib_ratio_19",{"Number":4.0}],["fib_label_19",{"Text":""}],["fib_color_19",{"Color":[242,54,69,255]}],["fib_price_19",{"Toggle":true}],["fib_visible_20",{"Toggle":false}],["fib_ratio_20",{"Number":4.271999835968018}],["fib_label_20",{"Text":""}],["fib_color_20",{"Color":[156,39,176,255]}],["fib_price_20",{"Toggle":true}],["fib_visible_21",{"Toggle":false}],["fib_ratio_21",{"Number":4.414000034332275}],["fib_label_21",{"Text":""}],["fib_color_21",{"Color":[233,30,99,255]}],["fib_price_21",{"Toggle":true}],["fib_visible_22",{"Toggle":false}],["fib_ratio_22",{"Number":4.618000030517578}],["fib_label_22",{"Text":""}],["fib_color_22",{"Color":[255,152,0,255]}],["fib_price_22",{"Toggle":true}],["fib_visible_23",{"Toggle":false}],["fib_ratio_23",{"Number":4.763999938964844}],["fib_label_23",{"Text":""}],["fib_color_23",{"Color":[8,153,129,255]}],["fib_price_23",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
     const OMITTED_FIBONACCI: &str = r#"{"name":"Auto Fibonacci Retracement","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AutoDrawing.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
@@ -2321,6 +2549,61 @@ mod tests {
         let config = drawing.pitchfork.as_ref().unwrap();
         assert!(config.extend_lines);
         assert_eq!(config.background_opacity, 102);
+        let drawn_levels = |study: &dyn Indicator, plot_width: f32| {
+            let levels = &study.drawings()[0].pitchfork.as_ref().unwrap().levels;
+            let visible: Vec<_> = levels
+                .iter()
+                .filter(|level| level.visible)
+                .map(|level| {
+                    (
+                        level.value,
+                        level.color,
+                        level.width.unwrap_or(plot_width),
+                        level.line_style,
+                    )
+                })
+                .collect();
+            let hidden_15 = levels
+                .iter()
+                .find(|level| (level.value - 1.5).abs() < 1e-6)
+                .map(|level| {
+                    (
+                        level.visible,
+                        level.color,
+                        level.width.unwrap_or(plot_width),
+                        level.line_style,
+                    )
+                });
+            (visible, hidden_15)
+        };
+        assert_eq!(
+            drawn_levels(restored.as_ref(), 1.0),
+            (
+                vec![
+                    (0.0, [244, 67, 54, 255], 1.0, LineStyle::Solid),
+                    (0.5, [76, 175, 80, 255], 1.0, LineStyle::Solid),
+                    (1.0, [41, 98, 255, 255], 1.0, LineStyle::Solid),
+                ],
+                Some((false, [41, 98, 255, 255], 1.0, LineStyle::Solid)),
+            )
+        );
+        let mut recoloured_fork = fork.clone();
+        recoloured_fork.settings.plots[0].color = Color32::from_rgb(156, 39, 176);
+        recoloured_fork.settings.plots[0].width = 2.0;
+        let mut restored_recoloured = recoloured_fork.create().unwrap();
+        restored_recoloured.calculate(&bars());
+        let purple = [156, 39, 176, 255];
+        assert_eq!(
+            drawn_levels(restored_recoloured.as_ref(), 2.0),
+            (
+                vec![
+                    (0.0, purple, 2.0, LineStyle::Solid),
+                    (0.5, purple, 2.0, LineStyle::Solid),
+                    (1.0, purple, 2.0, LineStyle::Solid),
+                ],
+                Some((false, purple, 2.0, LineStyle::Solid)),
+            )
+        );
 
         for name in ["Auto Fibonacci Retracement", "Auto Fibonacci Extension"] {
             let mut legacy = complete.clone();
