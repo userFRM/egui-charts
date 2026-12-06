@@ -485,6 +485,18 @@ impl InputsTab {
                         );
                     });
                     ui.end_row();
+                    if config.display != ProfileDisplay::Total {
+                        ui.label("");
+                        // Wrap in narrow dialogs so the checkbox label stays within the dialog width.
+                        ui.vertical(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            ui.checkbox(
+                                &mut config.candle_sides,
+                                l10n::text(ui.ctx(), "Executions by candle direction"),
+                            );
+                        });
+                        ui.end_row();
+                    }
                     if drawing.tool_type == Tool::FixedRangeVolumeProfile {
                         ui.label("");
                         ui.checkbox(
@@ -3869,6 +3881,7 @@ mod tests {
         config.developing_poc_color = [9, 8, 7, 255];
         config.developing_value_area_colors = [[4, 5, 6, 255], [6, 5, 4, 255]];
         let mut edited = config.with_row_ticks(Some(24)).unwrap();
+        edited.candle_sides = true;
         edited.show_rows = true;
         edited.histogram_width = 45;
         edited.show_developing_poc = true;
@@ -3935,6 +3948,7 @@ mod tests {
                 h.get_by_label("Ticks per row").click();
                 h.run();
                 for switch in [
+                    "Executions by candle direction",
                     "Histogram",
                     "Developing POC",
                     "POC",
@@ -3987,6 +4001,40 @@ mod tests {
                 assert_eq!(saved(&h), Some(config), "{tool:?} restored");
                 assert!(!h.state().0.can_undo());
             }
+            // Volume Total hides Executions by candle direction while keeping its value; Delta shows it.
+            {
+                let (chart, dialog) = h.state_mut();
+                chart.drawings_mut().drawings[0]
+                    .volume_profile
+                    .as_mut()
+                    .unwrap()
+                    .candle_sides = true;
+                dialog.open_for_chart(chart, DrawingId(7));
+                dialog.active_tab = PropertiesTab::Inputs;
+            }
+            h.run();
+            assert!(
+                h.query_by_role_and_label(Role::CheckBox, "Executions by candle direction")
+                    .is_some()
+            );
+            click(&mut h, Role::ComboBox, "Volume");
+            h.get_by_label("Total").click();
+            h.run();
+            assert!(
+                h.query_by_role_and_label(Role::CheckBox, "Executions by candle direction")
+                    .is_none()
+            );
+            assert!(saved(&h).unwrap().candle_sides);
+            click(&mut h, Role::ComboBox, "Volume");
+            h.get_by_label("Delta").click();
+            h.run();
+            assert!(
+                h.query_by_role_and_label(Role::CheckBox, "Executions by candle direction")
+                    .is_some()
+            );
+            assert!(saved(&h).unwrap().candle_sides);
+            h.state_mut().1.close();
+            h.run();
         }
     }
 }

@@ -1891,20 +1891,25 @@ impl Chart {
                     color
                 }
             };
-            let premarket = self
-                .config
-                .premarket_color
-                .unwrap_or(self.config.extended_hours_color);
-            let postmarket = self
-                .config
-                .postmarket_color
-                .unwrap_or(self.config.extended_hours_color);
-            rendering::render_extended_hours(
-                &session_ctx,
-                time_data,
-                &exchange_session,
-                &time_coords,
-                time_coords.start_idx,
+            let futures = self.instrument().is_some_and(|instrument| {
+                instrument.symbol_type == Some(crate::model::SymbolType::Futures)
+            });
+            // Futures name every hour outside regular hours electronic, on either side of them.
+            let fills = if futures {
+                let electronic = self
+                    .config
+                    .shade_electronic_hours
+                    .then(|| shade(self.config.electronic_hours_color, 0.08));
+                (electronic, electronic, electronic)
+            } else {
+                let premarket = self
+                    .config
+                    .premarket_color
+                    .unwrap_or(self.config.extended_hours_color);
+                let postmarket = self
+                    .config
+                    .postmarket_color
+                    .unwrap_or(self.config.extended_hours_color);
                 (
                     self.config.shade_premarket.then(|| shade(premarket, 0.08)),
                     self.config
@@ -1913,7 +1918,15 @@ impl Chart {
                     self.config
                         .shade_overnight
                         .then(|| shade(self.config.overnight_hours_color, 0.16)),
-                ),
+                )
+            };
+            rendering::render_extended_hours(
+                &session_ctx,
+                time_data,
+                &exchange_session,
+                &time_coords,
+                time_coords.start_idx,
+                fills,
             )
         } else {
             Vec::new()
@@ -1960,16 +1973,13 @@ impl Chart {
         } else {
             Vec::new()
         };
-        // The newest range bar is drawn apart while it is in view and still in progress.
-        let range_forming = self.chart_type == ChartType::Range
-            && self.state.shows_elements()
-            && start_idx + visible_data.len() == self.state.shown().len()
-            && rendering::candles::price_based::range_forming(
-                &self.execution_ranges,
-                &self.state.data().bars,
-                self.state.revision(),
-                &self.chart_type_params,
-            );
+        // The newest element is drawn apart while it is in view and still in progress.
+        let range_forming = self.newest_forming()
+            && self
+                .state
+                .shown()
+                .get(start_idx + visible_data.len()..)
+                .is_some_and(|rest| rest.iter().all(|bar| bar.is_whitespace()));
         let tpo_request = tpo_chart
             .as_ref()
             .and_then(|(_, config)| self.tpo_block_request(config));
@@ -2189,7 +2199,7 @@ impl Chart {
             .map(|at| last_from + at);
         let last = last_at.map(|at| &last_bars[at]);
         let last_color = last_at.map(|at| {
-            self.range_value_color(style.price_line_source)
+            self.forming_value_color(style.price_line_source)
                 .unwrap_or_else(|| self.main_value_color(last_bars, at))
         });
         let heikin_style = self.chart_type_params.styles.heikin.clone();
@@ -2649,6 +2659,9 @@ impl Chart {
                         Some(_) => data.visible_data,
                         None => &visible_data[..candles],
                     };
+                    if candles < visible_data.len() {
+                        data.range_forming = false;
+                    }
                 }
                 // A host's footprint replaces any chart type, so what it leaves is always candles.
                 let series_type = if host.is_some() {
@@ -2698,6 +2711,8 @@ impl Chart {
                             let data = rendering::CandleDataContext {
                                 visible_data: run,
                                 start_idx: first,
+                                range_forming: render_ctx.range_forming
+                                    && first + run.len() == start_idx + visible_data.len(),
                                 ..render_ctx
                             };
                             paint_series(&data, &render_params, None);

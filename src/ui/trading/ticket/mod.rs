@@ -622,6 +622,9 @@ pub(crate) struct OrderTicket {
     dom_error: Option<String>,
     /// The working order the Order tab modifies instead of placing a new one.
     pub(super) editing: Option<Order>,
+    /// Where the ticket goes once an edit ends: back to the tab it showed before, or closed
+    /// when it opened for the edit.
+    after_edit: Option<Tab>,
 }
 
 impl Default for OrderTicket {
@@ -662,6 +665,7 @@ impl Default for OrderTicket {
             cancel: None,
             dom_error: None,
             editing: None,
+            after_edit: Some(Tab::Dom),
         }
     }
 }
@@ -713,6 +717,9 @@ impl OrderTicket {
             Some((first, rest)) => (Some(first.price), rest),
             None => (request.take_profit, &[][..]),
         };
+        if first.is_some() || request.stop_loss.is_some() {
+            self.exits_open = true;
+        }
         self.levels = rest
             .iter()
             .map(|level| {
@@ -754,10 +761,37 @@ impl OrderTicket {
         self.open(&request);
     }
 
+    /// Opens the working `order` on the Order tab to modify it, starting from `request`: its own
+    /// request, or one with an exit the chart's order menu added.
+    pub(super) fn edit_with(&mut self, order: &Order, request: &OrderRequest) {
+        // Replacing an edit keeps where the first one came from.
+        let back = match self.editing {
+            Some(_) if self.open => self.after_edit,
+            _ => self.open.then_some(self.tab),
+        };
+        self.open(request);
+        self.editing = Some(order.clone());
+        self.after_edit = back;
+    }
+
     /// Opens the working order with its quantity, prices, time in force and brackets.
     pub(super) fn edit(&mut self, order: &Order) {
-        self.open(&order.request);
-        self.editing = Some(order.clone());
+        self.edit_with(order, &order.request);
+    }
+
+    /// Ends the edit: the ticket returns to the tab it came from, or closes when it opened for
+    /// the edit.
+    fn end_edit(&mut self) {
+        self.editing = None;
+        match self.after_edit {
+            Some(tab) => self.tab = tab,
+            None => self.open = false,
+        }
+    }
+
+    /// Whether the ticket modifies a position's exit, whose quantity belongs to the position.
+    fn edits_exit(&self) -> bool {
+        (self.editing.as_ref()).is_some_and(|order| order.request.position_bracket.is_some())
     }
 
     /// The ask for a buy and the bid for a sell, if the market quotes them.
@@ -810,9 +844,16 @@ impl OrderTicket {
                 } else {
                     0
                 },
-                tick_size: market
-                    .grid()
-                    .tick_at(self.touch(market).or(market.last).unwrap_or(f64::NAN)),
+                // An edited order keeps its tick size; the grid's may differ at today's price.
+                tick_size: match self.editing.as_ref().map(|order| order.request.order_type) {
+                    Some(OrderType::TrailingStop {
+                        distance: TrailDistance::Ticks { tick_size, .. },
+                        ..
+                    }) => tick_size,
+                    _ => market
+                        .grid()
+                        .tick_at(self.touch(market).or(market.last).unwrap_or(f64::NAN)),
+                },
             },
             TrailUnit::Percent => TrailDistance::Percent(value),
         };
@@ -835,9 +876,9 @@ impl OrderTicket {
     }
 
     /// Whether the order may carry a take profit and a stop loss: the account takes brackets
-    /// and the order is not a trailing stop.
+    /// and the order is neither a trailing stop nor a position's exit.
     fn brackets(&self, market: &Market<'_>) -> bool {
-        market.capabilities.brackets && self.kind != Kind::TrailingStop
+        market.capabilities.brackets && self.kind != Kind::TrailingStop && !self.edits_exit()
     }
 
     /// The enabled take profit or stop loss of an order entering at `entry`, snapped to the tick,
@@ -1031,7 +1072,15 @@ impl OrderTicket {
             Sizing::Risk => None,
         };
         let mut quantity = quantity
-            .map(|quantity| order_quantity(quantity, rules).map_err(reason))
+            .map(|quantity| {
+                if self.edits_exit() {
+                    // A position's exit keeps the quantity its broker gives it, on the step or
+                    // not; the ticket opens it in units and does not let the unit change.
+                    Ok(quantity)
+                } else {
+                    order_quantity(quantity, rules).map_err(reason)
+                }
+            })
             .transpose()?;
         let stop_loss = self.exit(market, self.side, entry, quantity, false)?;
         let quantity = match quantity.take() {
@@ -1127,25 +1176,30 @@ impl OrderTicket {
 
     /// Applies every parameter the account, symbol and order take, returning whether all fit.
     pub(super) fn apply(&mut self, preset: &OrderPreset, market: &Market<'_>) -> bool {
-        match preset.sizing {
-            None => {}
-            Some(PresetSizing::Value(amount)) => {
-                (self.sizing, self.amount) = (Sizing::Value, amount)
+        if self.edits_exit() {
+            // A position exit keeps its position's quantity in units.
+            self.sizing = Sizing::Units;
+        } else {
+            match preset.sizing {
+                None => {}
+                Some(PresetSizing::Value(amount)) => {
+                    (self.sizing, self.amount) = (Sizing::Value, amount)
+                }
+                Some(PresetSizing::BalancePercent(percent)) => {
+                    (self.sizing, self.amount) = (Sizing::Balance, percent);
+                }
+                // Risk needs a stop loss, which an account without brackets cannot take.
+                Some(PresetSizing::RiskPercent(percent)) if market.capabilities.brackets => {
+                    (self.sizing, self.amount, self.risk_in_money) = (Sizing::Risk, percent, false);
+                }
+                Some(PresetSizing::RiskMoney(amount)) if market.capabilities.brackets => {
+                    (self.sizing, self.amount, self.risk_in_money) = (Sizing::Risk, amount, true);
+                }
+                Some(_) => self.sizing = Sizing::Units,
             }
-            Some(PresetSizing::BalancePercent(percent)) => {
-                (self.sizing, self.amount) = (Sizing::Balance, percent);
+            if preset.sizing.is_some() {
+                self.quantity = preset.quantity;
             }
-            // Risk needs a stop loss, which an account without brackets cannot take.
-            Some(PresetSizing::RiskPercent(percent)) if market.capabilities.brackets => {
-                (self.sizing, self.amount, self.risk_in_money) = (Sizing::Risk, percent, false);
-            }
-            Some(PresetSizing::RiskMoney(amount)) if market.capabilities.brackets => {
-                (self.sizing, self.amount, self.risk_in_money) = (Sizing::Risk, amount, true);
-            }
-            Some(_) => self.sizing = Sizing::Units,
-        }
-        if preset.sizing.is_some() {
-            self.quantity = preset.quantity;
         }
         if preset.exits {
             self.take_profit = preset
@@ -1184,6 +1238,10 @@ impl OrderTicket {
                 }
                 self.price_in_ticks = true;
             }
+        }
+        if !self.brackets(market) && self.sizing == Sizing::Risk {
+            // Risk sizing needs a stop loss, which this order cannot take.
+            self.sizing = Sizing::Units;
         }
         if let Some(value) = preset
             .time_in_force
@@ -1230,7 +1288,13 @@ impl OrderTicket {
                 Some(time_in_force_name(value)),
             ));
         }
-        if matches!(
+        if self.edits_exit() {
+            if preset.sizing.is_some_and(|sizing| {
+                sizing != PresetSizing::Units || preset.quantity != self.quantity
+            }) {
+                notice.push(("Quantity cannot be applied to a position exit", None));
+            }
+        } else if matches!(
             preset.sizing,
             Some(PresetSizing::RiskPercent(_) | PresetSizing::RiskMoney(_))
         ) && self.sizing != Sizing::Risk
@@ -1872,6 +1936,104 @@ mod tests {
             Kind::Stop,
             "a preset respects the working order type lock"
         );
+
+        let mut rules = TradingRules::new("ES");
+        rules.time_in_force.push(TimeInForce::GoodTillCancelled);
+        let mut market = self::market(&rules);
+        market.capabilities.trailing_stop = true;
+        let mut exit_req = OrderRequest::new("ES", OrderSide::Sell, 2.5, OrderType::Stop(95.0));
+        exit_req.position_bracket = Some(crate::model::PositionBracket::StopLoss);
+        let exit_order = Order::new(
+            OrderId::new("exit"),
+            exit_req,
+            crate::model::OrderStatus::Working,
+        );
+        ticket.edit(&exit_order);
+        let mut other_qty = OrderPreset::new("Other qty", 5.0);
+        other_qty.time_in_force = Some(TimeInForce::GoodTillCancelled);
+        assert!(!ticket.apply(&other_qty, &market));
+        assert_eq!((ticket.sizing, ticket.quantity), (Sizing::Units, 2.5));
+        let req = ticket
+            .request(&ctx, &market)
+            .expect("exit stays valid after units preset");
+        assert_eq!(req.quantity, 2.5);
+        assert_eq!(req.time_in_force, TimeInForce::GoodTillCancelled);
+        assert_eq!(
+            ticket.preset_notice.as_ref().map(|(_, n)| n.as_slice()),
+            Some(&[("Quantity cannot be applied to a position exit", None)][..])
+        );
+        let risk_preset = OrderPreset {
+            sizing: Some(PresetSizing::RiskPercent(1.0)),
+            stop_loss: Some(ticks(8.0)),
+            ..OrderPreset::new("Risk", 5.0)
+        };
+        assert!(!ticket.apply(&risk_preset, &market));
+        assert_eq!((ticket.sizing, ticket.quantity), (Sizing::Units, 2.5));
+        let req = ticket
+            .request(&ctx, &market)
+            .expect("exit stays valid after risk preset");
+        assert_eq!(req.quantity, 2.5);
+        assert_eq!(req.stop_loss, None);
+        assert_eq!(
+            ticket.preset_notice.as_ref().map(|(_, n)| n.as_slice()),
+            Some(
+                &[
+                    ("Quantity cannot be applied to a position exit", None),
+                    (
+                        "Take profit and stop loss are not available for this order",
+                        None
+                    ),
+                ][..]
+            )
+        );
+        let same_qty = OrderPreset {
+            exits: false,
+            ..OrderPreset::new("Same qty", 2.5)
+        };
+        assert!(ticket.apply(&same_qty, &market));
+        assert!(ticket.preset_notice.is_none());
+
+        let trailing_order = Order::new(
+            OrderId::new("trail"),
+            OrderRequest::new(
+                "ES",
+                OrderSide::Buy,
+                1.0,
+                OrderType::TrailingStop {
+                    distance: TrailDistance::Ticks {
+                        ticks: 10,
+                        tick_size: 0.25,
+                    },
+                    activation: None,
+                },
+            ),
+            crate::model::OrderStatus::Working,
+        );
+        ticket.edit(&trailing_order);
+        let risk_limit = OrderPreset {
+            order_type: Some(Kind::Limit),
+            sizing: Some(PresetSizing::RiskMoney(50.0)),
+            ..risk_preset.clone()
+        };
+        for preset in [risk_preset, risk_limit] {
+            assert!(!ticket.apply(&preset, &market));
+            assert_eq!((ticket.sizing, ticket.quantity), (Sizing::Units, 5.0));
+            let req = ticket
+                .request(&ctx, &market)
+                .expect("trailing stop falls back to units after risk preset");
+            assert_eq!(req.quantity, 5.0);
+            assert!(matches!(req.order_type, OrderType::TrailingStop { .. }));
+            assert!(
+                ticket
+                    .preset_notice
+                    .as_ref()
+                    .is_some_and(|(_, n)| n.iter().any(|(msg, _)| {
+                        *msg == "Risk sizing is not available for this order, so the quantity is in units"
+                    })),
+                "{:?}",
+                ticket.preset_notice
+            );
+        }
     }
 
     /// A preset that keeps the order type restores a trailing stop's distance with its unit and
@@ -2277,6 +2439,25 @@ mod tests {
                 }
                 Err(message) => assert_eq!(request, Err(message.to_owned()), "{label}"),
             }
+        }
+        // A modified ticks trailing stop keeps its own tick size, though the grid's is 0.25.
+        let mut market = market(&rules);
+        market.capabilities.trailing_stop = true;
+        let half = |ticks| Ticks {
+            ticks,
+            tick_size: 0.5,
+        };
+        let order = Order::new(
+            OrderId::new("7"),
+            OrderRequest::new("ES", OrderSide::Buy, 1.0, trailing(half(10), None)),
+            crate::model::OrderStatus::Working,
+        );
+        let mut ticket = OrderTicket::default();
+        ticket.edit(&order);
+        for ticks in [10, 12] {
+            ticket.trail.1 = f64::from(ticks);
+            let request = ticket.request(&ctx, &market).unwrap();
+            assert_eq!(request.order_type, trailing(half(ticks), None));
         }
     }
 

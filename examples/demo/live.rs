@@ -11,7 +11,7 @@ use egui_charts::data::{
 };
 use egui_charts::model::{
     Bar, BarClock, DataStatus, ExtendedHoursQuote, ExtendedSession, FeedService, Instrument,
-    Level1Quote, OrderSide, Quote, Tick, Timeframe,
+    Level1Quote, OrderSide, Quote, SymbolType, Tick, Timeframe,
 };
 use egui_charts::model::{Direction, Signal, SignalId, SignalShape};
 use egui_charts::services::{Events, SignalEvent, Signals};
@@ -584,6 +584,9 @@ impl LiveFeed {
         if sim.cents {
             instrument.currency = None;
             instrument.unit = Some("US cents".into());
+        }
+        if spec.exchange == "Futures" {
+            instrument = instrument.with_symbol_type(SymbolType::Futures);
         }
         if !sim.continuous
             && let Some(session) = DemoSymbol::session(&sim.symbol)
@@ -3972,5 +3975,101 @@ mod tests {
             }
             assert_eq!(positions, expected, "{name}");
         }
+    }
+
+    /// The demo's futures contracts open with one Electronic trading hours row, paint the
+    /// electronic band on intraday charts and drop it when unchecked, while stocks keep their
+    /// phase rows.
+    #[test]
+    fn futures_contracts_offer_one_electronic_background() {
+        use super::super::DemoApp;
+        use super::super::tests::{settle, ui_click, ui_frame};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let size = egui::vec2(1440.0, 900.0);
+        let scroll_to = |app: &mut DemoApp, label: &str| -> Option<egui::Pos2> {
+            let wheel = |dy: f32| {
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: Default::default(),
+                }]
+            };
+            let show = |app: &mut DemoApp, events| {
+                ui_frame(&ctx, size, events, |ui| app.show_dialogs(ui.ctx()))
+            };
+            show(
+                app,
+                vec![egui::Event::PointerMoved(egui::pos2(900.0, 450.0))],
+            );
+            show(app, wheel(5000.0));
+            for _ in 0..20 {
+                for _ in 0..10 {
+                    show(app, vec![]);
+                }
+                if let Some((_, rect)) = show(app, vec![])
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                {
+                    return Some(rect.center());
+                }
+                show(app, wheel(-150.0));
+            }
+            None
+        };
+        let electronic_rects = |app: &mut DemoApp| -> usize {
+            settle(app, &ctx);
+            let fill = app.chart.config().electronic_hours_color;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let plot = app.chart.get_rendered_price_rect();
+            let count = output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect)
+                            if rect.fill == fill && plot.intersects(rect.rect)
+                    )
+                })
+                .count();
+            output.drop_without_applying_deltas();
+            count
+        };
+
+        app.switch_symbol(ORDER_LEVEL_SYMBOL);
+        app.switch_timeframe(Timeframe::Min5);
+        assert!(
+            electronic_rects(&mut app) > 0,
+            "futures intraday chart must shade its electronic trading hours by default"
+        );
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Electronic trading hours").is_some());
+        assert!(scroll_to(&mut app, "Pre-market").is_none());
+        let toggle = scroll_to(&mut app, "Electronic trading hours").expect("futures row");
+        ui_click(&ctx, size, toggle, |ui| app.show_dialogs(ui.ctx()));
+        let ok = scroll_to(&mut app, "Ok").expect("Ok");
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        assert!(!app.settings_dialog.is_open);
+        assert!(!app.chart.config().shade_electronic_hours);
+        assert_eq!(electronic_rects(&mut app), 0);
+
+        app.switch_symbol("STOCKA");
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Pre-market").is_some());
+        assert!(scroll_to(&mut app, "Electronic trading hours").is_none());
+        app.settings_dialog.close();
     }
 }
