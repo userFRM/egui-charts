@@ -4,8 +4,8 @@
 //! equals close, a close above the previous intrabar close counts as up, one below it as down,
 //! and one at it takes the side of the intrabar before; a first intrabar at its open counts as
 //! up. Up volume is positive, down volume negative and delta their sum. Missing intrabar
-//! history has no value; the parent candle's volume is never substituted for it. The Lower
-//! interval input chooses the candles' interval, read as chosen when it is no longer than the
+//! history has no value; the parent candle's volume is never substituted for it. The Timeframe
+//! input chooses the candles' interval, read as chosen when it is no longer than the
 //! chart's; a longer or trade-based one is not read, and the study shows a table saying so.
 
 use super::lower_interval;
@@ -34,7 +34,7 @@ pub struct UpDownVolume {
 
 impl UpDownVolume {
     /// One-minute intrabars on a one-minute chart until the chart supplies its interval.
-    /// A new study keeps one minute as its Lower interval for when Use custom timeframe is on.
+    /// A new study keeps one minute as its Timeframe for when Use custom timeframe is on.
     /// Hosts answer [`Indicator::data_requests`] through the chart or `update_data`.
     pub fn new() -> Self {
         Self {

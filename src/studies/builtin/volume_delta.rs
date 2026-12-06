@@ -320,7 +320,7 @@ macro_rules! delta_study {
 
         impl $ty {
             /// One-minute candles on a one-minute chart until the chart supplies its interval.
-            /// A new study keeps one minute as its Lower interval for when Use custom timeframe is on.
+            /// A new study keeps one minute as its Timeframe for when Use custom timeframe is on.
             /// Hosts answer [`Indicator::data_requests`] through the chart or `update_data`.
             pub fn new() -> Self {
                 Self {

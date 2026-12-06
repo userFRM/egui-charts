@@ -232,7 +232,7 @@ on every host.
 | choice | string, the label chosen |
 | text, symbol | string |
 | interval | string, as for `bars` |
-| interval a study picks, such as Lower interval | string, as for interval, or `""` for the one the study picks |
+| interval a study picks, such as the Timeframe of Volume Delta | string, as for interval, or `""` for the one the study picks |
 | source | price series, or a price of a `bars` history |
 
 A series given to an input of another kind stands for its value on the current bar. The input

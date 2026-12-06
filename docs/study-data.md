@@ -64,7 +64,7 @@ Up/Down Volume, Volume Delta and Cumulative Volume Delta need actual intrabars f
 Their [`data_requests`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/trait.Indicator.html#method.data_requests) declaration uses one second on second charts, one minute on minute and
 hour charts, five minutes on charts of whole days such as 1D and 2D, and one hour on weekly,
 monthly and other longer intervals. A custom interval that cannot contain whole candles of that
-size uses one-second intrabars. The Lower interval input, shown as Auto with the interval it
+size uses one-second intrabars. The Timeframe input, shown as Auto with the interval it
 picks while unset, chooses another interval: one no longer than the chart's is read as chosen,
 also when it does not divide the chart interval, and a longer or trade-based one is not read and
 the study shows a table saying so. The Use custom timeframe switch reads the chosen interval only

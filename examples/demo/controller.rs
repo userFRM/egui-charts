@@ -7781,11 +7781,11 @@ mod tests {
         assert!(
             !nodes
                 .iter()
-                .any(|(_, n)| n.label() == Some("Lower interval"))
+                .any(|(_, n)| n.role() == Role::ComboBox && n.label() == Some("Timeframe"))
         );
         click(&mut app, "Use custom timeframe");
         let nodes = draw(&ctx, &mut app, vec![]);
-        control(&nodes, "Lower interval");
+        control(&nodes, "Timeframe");
         click(&mut app, "Anchor period");
         let nodes = draw(&ctx, &mut app, vec![]);
         draw(

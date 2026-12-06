@@ -30,7 +30,7 @@ pub(super) fn below(clock: &BarClock) -> Option<Timeframe> {
     })
 }
 
-/// The interval the Lower interval input reads on a chart of `clock`'s interval: `chosen` when it
+/// The interval the Timeframe input reads on a chart of `clock`'s interval: `chosen` when it
 /// is a time interval no longer than the chart's, also one that does not divide it, and `None`
 /// when it is longer or trade-based. Unset, five minutes on charts of whole days, such as 1D and
 /// 2D, and [`below`] on the others. `None` on tick, volume, range, delta and subsecond charts,
@@ -50,7 +50,7 @@ pub(super) fn lower_timeframe(clock: &BarClock, chosen: Option<Timeframe>) -> Op
     }
 }
 
-/// The table `study` shows while the interval chosen in its Lower interval input is not read,
+/// The table `study` shows while the interval chosen in its Timeframe input is not read,
 /// being longer than the chart's or trade-based, on a chart that reads lower-interval candles.
 pub(super) fn notice(
     study: &str,
@@ -61,7 +61,7 @@ pub(super) fn notice(
     let chart = clock.timeframe()?;
     (below(clock).is_some() && lower_timeframe(clock, Some(chosen)).is_none()).then(|| StudyTable {
         title: study.to_owned(),
-        columns: vec!["Lower interval".to_owned()],
+        columns: vec!["Timeframe".to_owned()],
         rows: vec![vec![StudyCell::Text(format!(
             "{chosen} is not used: choose {chart} or shorter"
         ))]],
@@ -78,11 +78,11 @@ pub(super) fn request(timeframe: Timeframe) -> StudyDataRequest {
     }
 }
 
-/// The Lower interval input and its Use custom timeframe switch. Off, the study reads the
+/// The Timeframe input and its Use custom timeframe switch. Off, the study reads the
 /// automatic interval and keeps the chosen one for when the switch is turned on again.
 #[derive(Clone, Debug)]
 pub(super) struct Choice {
-    /// The interval chosen in the Lower interval input; `None` is Auto.
+    /// The interval chosen in the Timeframe input; `None` is Auto.
     pub(super) chosen: Option<Timeframe>,
     /// The Use custom timeframe switch.
     pub(super) custom: bool,
@@ -134,12 +134,12 @@ impl Choice {
     }
 }
 
-/// The Lower interval input. Unset, it reads the interval [`lower_timeframe`] picks on a chart of
+/// The Timeframe input. Unset, it reads the interval [`lower_timeframe`] picks on a chart of
 /// `clock`'s interval, which its kind names for the settings to show.
 fn input(clock: &BarClock, chosen: Option<Timeframe>, default: Option<Timeframe>) -> StudyInput {
     StudyInput::new(
         "lower_interval",
-        "Lower interval",
+        "Timeframe",
         InputValue::Timeframe(chosen),
         InputKind::AutoTimeframe(lower_timeframe(clock, None)),
     )
@@ -500,7 +500,7 @@ mod tests {
         }
     }
 
-    /// The three volume studies saved with the Lower interval unset, read or not read, on time,
+    /// The three volume studies saved with the Timeframe unset, read or not read, on time,
     /// tick and subsecond charts, restore from their templates with the inputs they were saved
     /// with, before and after the chart gives them its interval.
     #[test]

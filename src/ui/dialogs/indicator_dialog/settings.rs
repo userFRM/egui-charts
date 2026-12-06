@@ -4067,7 +4067,7 @@ mod tests {
         assert!(study.apply_settings(&edit.inputs, edit.settings).is_ok());
     }
 
-    /// The Lower interval of a volume study saved with Auto on a five-minute chart reads Auto with
+    /// The Timeframe of a volume study saved with Auto on a five-minute chart reads Auto with
     /// the interval it picks, one minute, rather than the chart interval it does not read.
     #[test]
     fn unset_lower_interval_names_the_interval_it_reads() {
@@ -4096,7 +4096,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Use custom timeframe").click();
         harness.run();
-        let combo = harness.get_by_role_and_label(Role::ComboBox, "Lower interval");
+        let combo = harness.get_by_role_and_label(Role::ComboBox, "Timeframe");
         assert_eq!(
             combo.accesskit_node().value().as_deref(),
             Some("Auto (1min)")
