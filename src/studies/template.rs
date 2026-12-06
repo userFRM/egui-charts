@@ -1493,6 +1493,30 @@ impl StudyTemplate {
             }
             changed = true;
         }
+        // Wedges saved before targets and the 600-bar limit draw no target and keep every wedge; a
+        // target style follows their three plot styles.
+        if builtin_source
+            && matches!(study, "Rising Wedge" | "Falling Wedge")
+            && declares("price_targets")
+        {
+            for (id, value) in [
+                ("price_targets", InputValue::Choice(3)),
+                ("recent", InputValue::Toggle(false)),
+            ] {
+                if !has(id) {
+                    template.inputs.push((id.to_owned(), value));
+                    changed = true;
+                }
+            }
+            if template.settings.plots.len() == 3 {
+                let declared = crate::studies::RisingWedge::default();
+                template.settings.plots.push(declared.plot_style(3));
+                if !template.settings.untagged_plots.contains(&3) {
+                    template.settings.untagged_plots.push(3);
+                }
+                changed = true;
+            }
+        }
         // Omitted Fibonacci fields keep the study defaults they were saved with, including
         // the input identities used to place ordinary drawings on their study panes.
         #[cfg(feature = "drawings")]
