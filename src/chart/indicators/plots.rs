@@ -259,10 +259,23 @@ pub(crate) fn paint_zones(
     price: &crate::scales::PriceMap,
     coords: &crate::chart::coords::ChartMapping,
 ) {
+    let zones = study.zones();
+    if zones.is_empty() {
+        return;
+    }
+    let fills: Vec<Option<egui::Color32>> = (0..study.line_count())
+        .map(|plot| {
+            let variant = study.zone_fill_variant(plot)?;
+            study
+                .plot_variants(plot)
+                .get(variant)
+                .map(|state| state.color)
+        })
+        .collect();
     let clip = painter.clip_rect();
-    for zone in study.zones() {
+    let whole_bars = study.zones_cover_whole_bars();
+    for zone in zones {
         let style = study.plot_style(zone.plot);
-        let whole_bars = study.zones_cover_whole_bars();
         let Some(rect) = zone_rect(zone, whole_bars, coords, |p| price.price_to_y(p))
             .filter(|rect| style.visible && rect.intersects(clip.expand(style.width)))
         else {
@@ -276,7 +289,12 @@ pub(crate) fn paint_zones(
             }
             continue;
         }
-        painter.rect_filled(rect, 0.0, style.color.gamma_multiply(0.15));
+        let fill = fills
+            .get(zone.plot)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| style.color.gamma_multiply(0.15));
+        painter.rect_filled(rect, 0.0, fill);
         let line = crate::studies::PlotStyle {
             plot_type: crate::studies::PlotType::Line,
             ..style
@@ -915,6 +933,96 @@ mod tests {
             assert_eq!(pieces.len(), count, "{pattern:?}: {pieces:?}");
             assert!(close(pieces[0], first), "{pattern:?}: {pieces:?}");
             assert!(close(pieces[count - 1], last), "{pattern:?}: {pieces:?}");
+        }
+    }
+
+    /// Fourteen bars at 50 and two at 53 and 54 leave one up gap from 51 to 52 over bars 13 to 15.
+    /// A new Gaps study fills it in green at 15% opacity over green edges; editing the border and
+    /// Fill colours keeps them independent, also after saving and restoring; and a study saved
+    /// before Fill had a state restores the fill at 15% of its saved border colour.
+    #[test]
+    fn gap_zones_fill_in_their_own_colours() {
+        use crate::studies::{ConfiguredStudy, Gaps, StudyTemplate};
+        use egui::Color32;
+
+        let bars: Vec<_> = [50.0; 14]
+            .into_iter()
+            .chain([53.0, 54.0])
+            .enumerate()
+            .map(|(i, p)| {
+                let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i as i64);
+                crate::model::Bar::new(time, p, p + 1.0, p - 1.0, p, 1.0)
+            })
+            .collect();
+        let price = PriceMap::new(
+            PriceTransform::default(),
+            PriceRange::new(0.0, 100.0),
+            0.0,
+            100.0,
+            false,
+        );
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 100.0));
+        let coords = ChartMapping::new(rect, 30.0, 0, 15, 0.0, price);
+
+        let mut edited = ConfiguredStudy::new(Box::new(Gaps::default()));
+        let mut settings = edited.settings();
+        let blue = Color32::from_rgb(33, 150, 243);
+        let amber_fill = Color32::from_rgba_premultiplied(64, 38, 0, 64);
+        settings.plots[0].color = blue;
+        settings.plot_variants[0][0].color = amber_fill;
+        edited.apply_settings(&[], settings).unwrap();
+        let round_tripped_json =
+            serde_json::to_string(&StudyTemplate::from_study(&edited)).unwrap();
+        let round_tripped = serde_json::from_str::<StudyTemplate>(&round_tripped_json)
+            .unwrap()
+            .create()
+            .unwrap();
+        // Saved on origin/main cb4b12f34 before Gaps declared a Fill state, with Up gaps in blue.
+        let older_json = r#"{"name":"Gaps","inputs":[["close_partially",{"Toggle":false}],["max_gaps",{"Length":15}],["deviation",{"Number":30.0}],["limit_trail",{"Toggle":false}],["trail_length",{"Length":300}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Gaps.html","plots":[{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let older = serde_json::from_str::<StudyTemplate>(older_json)
+            .unwrap()
+            .create()
+            .unwrap();
+        let blue_fill = Color32::from_rgba_premultiplied(5, 23, 36, 38);
+        let red_fill = Color32::from_rgba_premultiplied(36, 8, 10, 38);
+        let restored_settings = older.settings();
+        assert_eq!(restored_settings.plot_variants[0][0].color, blue_fill);
+        assert_eq!(restored_settings.plot_variants[1][0].color, red_fill);
+
+        let rows: [(&str, Box<dyn Indicator>, Color32, Color32); 4] = [
+            (
+                "new",
+                Box::new(ConfiguredStudy::new(Box::new(Gaps::default()))),
+                Color32::from_rgba_premultiplied(11, 26, 12, 38),
+                Color32::from_rgb(76, 175, 80),
+            ),
+            ("edited", Box::new(edited), amber_fill, blue),
+            ("round-tripped", round_tripped, amber_fill, blue),
+            ("older save", older, blue_fill, blue),
+        ];
+        for (case, mut study, fill, edge) in rows {
+            study.calculate(&bars);
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                paint_zones(
+                    &ui.painter().with_clip_rect(rect),
+                    study.as_ref(),
+                    &price,
+                    &coords,
+                );
+            });
+            let mut fills = Vec::new();
+            let mut edges = Vec::new();
+            for shape in &output.shapes {
+                match &shape.shape {
+                    egui::Shape::Rect(r) => fills.push(r.fill),
+                    egui::Shape::LineSegment { stroke, .. } => edges.push(stroke.color),
+                    _ => {}
+                }
+            }
+            output.drop_without_applying_deltas();
+            assert_eq!(fills, [fill], "{case}");
+            assert!(!edges.is_empty(), "{case}");
+            assert!(edges.iter().all(|&c| c == edge), "{case}: {edges:?}");
         }
     }
 
