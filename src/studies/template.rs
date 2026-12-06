@@ -469,7 +469,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 27] = [
+        const NARROWED: [(&str, &str, InputValue); 33] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
@@ -497,6 +497,12 @@ impl StudyTemplate {
             ("SMI", "smooth1", Length(1)),
             ("SMI", "smooth2", Length(1)),
             ("SMI", "signal_period", Length(1)),
+            ("SMA", "smoothing_deviation", Number(0.0)),
+            ("SMA", "plot_offset", Integer(i32::MIN)),
+            ("EMA", "smoothing_deviation", Number(0.0)),
+            ("EMA", "plot_offset", Integer(i32::MIN)),
+            ("RSI", "smoothing_deviation", Number(0.0)),
+            ("Williams %R", "smoothing_deviation", Number(0.0)),
         ];
         let saved = inputs
             .iter()
@@ -3968,6 +3974,41 @@ mod tests {
                 vec![("period", Length(20))],
             ),
             (
+                "SMA",
+                vec![
+                    ("smoothing_deviation", Number(0.0)),
+                    ("plot_offset", Integer(-600)),
+                ],
+                vec![
+                    ("smoothing_deviation", Number(0.0)),
+                    ("plot_offset", Integer(-600)),
+                ],
+            ),
+            (
+                "EMA",
+                vec![
+                    ("smoothing_deviation", Number(80.0)),
+                    ("plot_offset", Integer(600)),
+                ],
+                vec![
+                    ("smoothing_deviation", Number(80.0)),
+                    ("plot_offset", Integer(600)),
+                ],
+            ),
+            (
+                "RSI",
+                vec![
+                    ("smoothing", Choice(1)),
+                    ("smoothing_deviation", Number(0.0)),
+                ],
+                vec![("smoothing_deviation", Number(0.0))],
+            ),
+            (
+                "Williams %R",
+                vec![("smoothing_deviation", Number(80.0))],
+                vec![("smoothing_deviation", Number(80.0))],
+            ),
+            (
                 "ADX",
                 vec![("period", Length(20))],
                 vec![("period", Length(20)), ("adx_smoothing", Length(20))],
@@ -4524,6 +4565,10 @@ mod tests {
                 "ASI" => Some(("limit_move", Number(0.075))),
                 "Advance/Decline" => Some(("period", Length(2001))),
                 "SMI" => Some(("period", Length(15001))),
+                "SMA" => Some(("plot_offset", Integer(-501))),
+                "EMA" => Some(("smoothing_deviation", Number(50.5))),
+                "RSI" => Some(("smoothing_deviation", Number(0.0005))),
+                "Williams %R" => Some(("smoothing_deviation", Number(50.5))),
                 _ => None,
             };
             if let Some((id, value)) = refused {
