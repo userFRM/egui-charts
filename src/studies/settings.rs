@@ -356,6 +356,8 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         mfi_auto_range: false,
         tsi_unit_range: false,
         seasonality_month_boxes: false,
+        bbtrend_symbol_precision: study.name() == "BBTrend"
+            && study.value_format() == crate::scales::StudyFormat::Price,
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -545,6 +547,77 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             inverted_color: fill.inverted_color,
             ..FillStyle::new(fill.color)
         }));
+    if study.name() == "BBTrend" && study.value_format() == crate::scales::StudyFormat::Price {
+        settings.bbtrend_symbol_precision = true;
+    }
+}
+
+thread_local! {
+    /// Set while a saved study is restored, whose saved guide and band styles stand whatever its
+    /// inputs declare.
+    static AS_SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `restore` with the guide and band styles it applies kept as passed, as a saved study
+/// restores them.
+#[cfg(feature = "studies")]
+pub(super) fn as_saved<R>(restore: impl FnOnce() -> R) -> R {
+    let outer = AS_SAVED.replace(true);
+    let result = restore();
+    AS_SAVED.set(outer);
+    result
+}
+
+/// The colours `study` declares for its guides and gradient bands, which inputs can change.
+fn declared_colours(study: &dyn Indicator) -> (Vec<Color32>, Vec<[Color32; 2]>) {
+    (
+        study.pane().levels.iter().map(|level| level.1).collect(),
+        study.gradients().iter().map(|band| band.colors).collect(),
+    )
+}
+
+/// Gives the guide and band styles of `settings` the colours an input edit changed in the
+/// declaration of `study` from `before`. A style the caller changed from `held`, the styles the
+/// study held, keeps the caller's colour; `None` means the caller kept every style. Nothing
+/// follows while a saved study is restored.
+fn follow_declared_colours(
+    settings: &mut StudySettings,
+    held: Option<&StudySettings>,
+    before: &(Vec<Color32>, Vec<[Color32; 2]>),
+    study: &dyn Indicator,
+) {
+    if AS_SAVED.get() {
+        return;
+    }
+    let (levels, bands) = declared_colours(study);
+    if levels.len() == before.0.len() {
+        for (index, (was, now)) in before.0.iter().zip(&levels).enumerate() {
+            let kept = held.is_none_or(|held| {
+                held.levels.get(index).map(|style| style.color)
+                    == settings.levels.get(index).map(|style| style.color)
+            });
+            if was != now
+                && kept
+                && let Some(style) = settings.levels.get_mut(index)
+            {
+                style.color = *now;
+            }
+        }
+    }
+    if bands.len() == before.1.len() {
+        for (index, (was, now)) in before.1.iter().zip(&bands).enumerate() {
+            let kept = held.is_none_or(|held| {
+                held.gradients.get(index).map(|style| style.colors)
+                    == settings.gradients.get(index).map(|style| style.colors)
+            });
+            if was != now
+                && kept
+                && let Some(style) = settings.gradients.get_mut(index)
+            {
+                style.colors = *now;
+            }
+        }
+    }
 }
 
 /// Fits `settings` to the plots and bands of `study` after its inputs changed them from `lines`
@@ -630,6 +703,7 @@ fn former_guides(study: &dyn Indicator, saved: usize) -> Option<(Guides, Option<
             ],
             None,
         ),
+        ("Advance/Decline", 1) => (vec![], vec![(1.0, GRAY, "Equality")], None),
         _ => return None,
     };
     (study.pane().levels == current).then_some((former, fill))
@@ -737,7 +811,8 @@ pub struct StudySettings {
     /// Oscillator saved with its zero guide alone, or with none, keeps that guide and adds those
     /// at 90 and -90 hidden.
     /// A Connors RSI or a Correlation Coefficient with three levels keeps the guides it
-    /// opened with before: 70, 50 and 30 with the band between 70 and 30, or 1, -1 and 0.
+    /// opened with before: 70, 50 and 30 with the band between 70 and 30, or 1, -1 and 0, and an
+    /// Advance/Decline with one level keeps its equality guide at 1.
     #[serde(default)]
     pub levels: Vec<LevelStyle>,
     /// Whether the band between the boundary levels is filled.
@@ -757,6 +832,9 @@ pub struct StudySettings {
     /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) seasonality_month_boxes: bool,
+    /// BBTrend automatic precision follows the symbol; absent in saves made before that default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) bbtrend_symbol_precision: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -810,6 +888,7 @@ impl Default for StudySettings {
             mfi_auto_range: false,
             tsi_unit_range: false,
             seasonality_month_boxes: false,
+            bbtrend_symbol_precision: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -952,6 +1031,10 @@ impl StudySettingsSnapshot {
 /// [`apply_settings`](Indicator::apply_settings), keeps the styles of the plots that remain, and
 /// added plots start with the study's own style. `apply_settings` sets an input the study
 /// refuses as unknown again after the others, which can add it.
+///
+/// An input edit that changes the colour a study declares for a guide or gradient band, through
+/// `set_input` or `apply_settings`, recolours that guide's or band's style, unless the same
+/// `apply_settings` call restyles it. Restored templates keep their saved styles.
 ///
 /// Calculated on another interval or symbol, a study's volume profiles, zones and candles span
 /// the chart bars that share time with their bars. Each candle keeps the colour of its first
@@ -1445,6 +1528,9 @@ impl Indicator for ConfiguredStudy {
         self.registered = name.to_owned();
         true
     }
+    fn definition(&self) -> Option<&str> {
+        self.study.definition()
+    }
     fn set_input_defaults(&mut self, defaults: &[(String, InputValue)]) {
         self.input_defaults = defaults.to_vec();
     }
@@ -1686,7 +1772,9 @@ impl Indicator for ConfiguredStudy {
                 self.study.line_names(),
                 self.study.fills().len(),
             );
+            let declared = declared_colours(self.study.as_ref());
             self.study.set_input(id, value)?;
+            follow_declared_colours(&mut self.settings, None, &declared, self.study.as_ref());
             if self.study.value_format() != format {
                 self.formatter = None;
             }
@@ -2499,6 +2587,7 @@ impl Indicator for ConfiguredStudy {
                 _ => 2,
             });
         }
+        let declared = (!inputs.is_empty()).then(|| declared_colours(self.study.as_ref()));
         // An input can list inputs that come before it, such as slots before their count.
         while !inputs.is_empty() {
             let tried = inputs.len();
@@ -2546,6 +2635,14 @@ impl Indicator for ConfiguredStudy {
             if plot.color != edited.study.plot_style(line).color {
                 edited.study.set_color(line, plot.color);
             }
+        }
+        if let Some(declared) = &declared {
+            follow_declared_colours(
+                &mut settings,
+                Some(&self.settings),
+                declared,
+                edited.study.as_ref(),
+            );
         }
         #[cfg(feature = "studies")]
         restore_seasonality_boxes(edited.study.as_mut(), settings.seasonality_month_boxes);
@@ -6107,6 +6204,9 @@ mod tests {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
             let older = saved.create().unwrap();
             let mut expected = saved.settings.clone();
+            if saved.name == "BBTrend" {
+                expected.bbtrend_symbol_precision = true;
+            }
             match saved.name.as_str() {
                 "BBTrend" | "Bull Bear Power" => expected.levels.push(hidden(
                     ConfiguredStudy::new(factory.create(&saved.name).unwrap())

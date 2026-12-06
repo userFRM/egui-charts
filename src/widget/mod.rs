@@ -58,7 +58,7 @@ use egui::{Pos2, Rect, Vec2};
 #[cfg(feature = "ui")]
 pub(crate) use export::ColumnId;
 pub use export::{
-    ChartImage, DataColumn, DataExportOptions, DataTable, DataValues, ExportError,
+    ChartImage, DataColumn, DataExportOptions, DataTable, DataTimeFormat, DataValues, ExportError,
     ImageExportOptions, PixelDensity,
 };
 pub use feed::checkpoint::{
@@ -73,8 +73,6 @@ use std::collections::BTreeMap;
 use pan_zoom::state;
 
 mod accessibility;
-#[cfg(feature = "drawings")]
-#[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
 mod alerts;
 #[cfg(feature = "drawings")]
 #[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
