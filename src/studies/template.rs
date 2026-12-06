@@ -1668,6 +1668,14 @@ impl StudyTemplate {
                     .push(("advertised_source".to_owned(), InputValue::Toggle(false)));
                 changed = true;
             }
+            // Fixed range profiles saved before the span rule read advertised detail by the
+            // chart interval.
+            if study == "Vol Profile FR" && declares("legacy_fallback") && !has("legacy_fallback") {
+                template
+                    .inputs
+                    .push(("legacy_fallback".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
             if declares("whole_tick_rows") && !has("whole_tick_rows") {
                 template
                     .inputs
@@ -1678,6 +1686,34 @@ impl StudyTemplate {
                 template
                     .inputs
                     .push(("restart_yearly".to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
+            // Minute and hour periods saved before they restarted each year span year ends.
+            if study == "Vol Profile Periodic"
+                && declares("legacy_clock_periods")
+                && !has("legacy_clock_periods")
+            {
+                template
+                    .inputs
+                    .push(("legacy_clock_periods".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
+            // Anchored profiles saved before candle direction became their default counted
+            // executions by aggressor side.
+            if matches!(study, "Vol Profile Anchored" | "Vol Profile Auto Anchored")
+                && declares("candle_sides")
+                && !has("candle_sides")
+            {
+                template
+                    .inputs
+                    .push(("candle_sides".to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
+            // Auto anchored profiles saved without a lookback looked back 100 bars.
+            if study == "Vol Profile Auto Anchored" && declares("length") && !has("length") {
+                template
+                    .inputs
+                    .push(("length".to_owned(), InputValue::Length(100)));
                 changed = true;
             }
             if self.settings.plots.is_empty() {
@@ -4262,12 +4298,24 @@ mod tests {
                 vec![
                     ("start_time", Text("2026-03-06 23:00:00.500".into())),
                     ("end_time", Text(String::new())),
+                    ("legacy_fallback", Toggle(true)),
                 ],
             ),
             (
                 "Vol Profile Anchored",
                 vec![("start_time", Number(-8e15))],
                 vec![("start_time", Text(String::new()))],
+            ),
+            // Saved before anchored profiles counted executions by candle direction, and
+            // without the lookback, then 100 bars.
+            (
+                "Vol Profile Auto Anchored",
+                vec![("anchor", Choice(1))],
+                vec![
+                    ("anchor", Choice(1)),
+                    ("length", Length(100)),
+                    ("candle_sides", Toggle(false)),
+                ],
             ),
             // Saved before the levels could extend past their profiles, and before sessions,
             // leaving out the bars outside them and rows in ticks could be chosen.
@@ -4529,7 +4577,7 @@ mod tests {
                 "Delta [100, ∞) lots"
             ]
         );
-        let periods = (0..7).map(|period| {
+        let periods = (0..10).map(|period| {
             (
                 "Vol Profile Periodic",
                 vec![("period", Choice(period))],
@@ -4540,6 +4588,7 @@ mod tests {
                     ("extend_val", Toggle(false)),
                     ("period_count", Length(1)),
                     ("restart_yearly", Toggle(false)),
+                    ("legacy_clock_periods", Toggle(true)),
                     ("row_ticks", Length(0)),
                 ],
             )
@@ -5116,6 +5165,46 @@ mod tests {
                 "older profile save: {id}"
             );
         }
+        let hourly = |from: chrono::DateTime<Utc>, count| -> Vec<_> {
+            (0..count)
+                .map(|hour| {
+                    let time = from + chrono::TimeDelta::hours(hour);
+                    Bar::new(time, 100.0, 110.0, 100.0, 105.0, 100.0)
+                })
+                .collect()
+        };
+        // Saved before minute and hour periods restarted each year: 30-hour profiles still
+        // span the year end.
+        let periodic: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile Periodic","inputs":[["row_count",{"Length":24}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["row_ticks",{"Length":0}],["whole_tick_rows",{"Toggle":true}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["advertised_source",{"Toggle":true}],["candle_sides",{"Toggle":false}],["exact_opacity",{"Toggle":false}],["period_count",{"Length":30}],["period",{"Choice":9}],["restart_yearly",{"Toggle":true}],["width",{"Number":30.0}],["extend_poc",{"Toggle":false}],["extend_vah",{"Toggle":false}],["extend_val",{"Toggle":false}],["show_rows",{"Toggle":true}],["up_color",{"Color":[0,81,91,110]}],["down_color",{"Color":[101,13,43,110]}],["va_up_color",{"Color":[0,120,136,163]}],["va_down_color",{"Color":[149,19,63,163]}],["show_poc",{"Toggle":true}],["poc_color",{"Color":[64,254,0,128]}],["show_vah",{"Toggle":false}],["vah_color",{"Color":[64,254,0,128]}],["show_val",{"Toggle":false}],["val_color",{"Color":[64,254,0,128]}],["placement",{"Choice":0}],["show_values",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfilePeriodic.html","plots":[{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,10,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let mut periodic = periodic.create().unwrap();
+        periodic.set_timeframe(Timeframe::Hour1);
+        periodic.calculate(&hourly("2025-12-30T00:00:00Z".parse().unwrap(), 80));
+        assert_eq!(
+            periodic
+                .volume_profiles(0..80)
+                .into_iter()
+                .map(|profile| profile.bars)
+                .collect::<Vec<_>>(),
+            [0..12, 12..42, 42..72, 72..80]
+        );
+        // Saved before fixed range profiles chose their interval by span: two hourly bars
+        // still read the advertised interval nearest the chart's 10-minute detail.
+        let fixed: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile FR","inputs":[["row_count",{"Length":24}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["row_ticks",{"Length":0}],["whole_tick_rows",{"Toggle":true}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["advertised_source",{"Toggle":true}],["candle_sides",{"Toggle":false}],["exact_opacity",{"Toggle":false}],["start_time",{"Text":"2026-03-02 00:00:00"}],["end_time",{"Text":""}],["extend_right",{"Toggle":false}],["width",{"Number":30.0}],["show_rows",{"Toggle":true}],["up_color",{"Color":[0,81,91,110]}],["down_color",{"Color":[101,13,43,110]}],["va_up_color",{"Color":[0,120,136,163]}],["va_down_color",{"Color":[149,19,63,163]}],["show_poc",{"Toggle":true}],["poc_color",{"Color":[64,254,0,128]}],["show_vah",{"Toggle":false}],["vah_color",{"Color":[64,254,0,128]}],["show_val",{"Toggle":false}],["val_color",{"Color":[64,254,0,128]}],["placement",{"Choice":0}],["show_values",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfileFixed.html","plots":[{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,10,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let mut fixed = fixed.create().unwrap();
+        fixed.set_timeframe(Timeframe::Hour1);
+        fixed.set_instrument(Some(
+            &crate::model::Instrument::new("X")
+                .with_supported_timeframes([Timeframe::Min1, Timeframe::Min5]),
+        ));
+        fixed.calculate(&hourly("2026-03-02T00:00:00Z".parse().unwrap(), 2));
+        assert_eq!(
+            fixed
+                .data_requests()
+                .iter()
+                .map(|request| request.timeframe)
+                .collect::<Vec<_>>(),
+            [Some(Timeframe::Min5)]
+        );
         let mut expected_settings = saved.settings.clone();
         expected_settings.plots = (0..3)
             .map(|line| crate::studies::VolProfileSession::default().plot_style(line))
