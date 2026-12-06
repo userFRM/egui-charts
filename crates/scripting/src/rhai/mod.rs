@@ -130,7 +130,13 @@ pub(crate) fn compile(
 
 /// Whether `source`, which compiled into `ast`, calls an order function it does not define.
 fn places_orders(source: &str, ast: &AST) -> bool {
-    const ORDERS: [&str; 4] = ["entry", "exit_order", "exit_relative", "cancel"];
+    const ORDERS: [&str; 5] = [
+        "entry",
+        "exit_order",
+        "exit_relative",
+        "exit_trailing",
+        "cancel",
+    ];
     let tokens = syntax::tokens(source);
     tokens.windows(2).any(|pair| match pair {
         [
