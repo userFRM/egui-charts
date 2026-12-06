@@ -16,9 +16,9 @@ pub(super) use crate::chart::quantity_decimals;
 use super::{Trading, changed};
 use crate::model::{
     BalanceChange, ClosedPosition, Execution, JournalEntry, Order, OrderId, OrderRequest,
-    OrderStatus, OrderType, Position,
+    OrderStatus, OrderType, Position, SymbolType,
 };
-use crate::services::{AccountEvent, HistoryKind};
+use crate::services::{AccountEvent, HistoryKind, PaperAccount, PaperAccountSettings};
 
 const TAB_HEIGHT: f32 = 38.0;
 const HEADER_HEIGHT: f32 = 52.0;
@@ -242,9 +242,25 @@ pub enum AccountPanelAction {
     /// [`BrokerPicker`](crate::ui::trading::BrokerPicker), to choose another broker. The current
     /// broker stays connected until the user picks another.
     ChangeBroker,
-    /// Open the account's settings, such as resetting a [paper
-    /// account](crate::services::PaperAccount).
+    /// Open the account's settings. For a [paper account](crate::services::PaperAccount) the
+    /// host opens them with [`AccountPanel::open_paper_settings`].
     Settings,
+    /// Apply these settings to the paper account whose settings
+    /// [`AccountPanel::open_paper_settings`] opened, with
+    /// [`PaperAccount::set_settings`](crate::services::PaperAccount::set_settings), as the user
+    /// confirmed them.
+    PaperSettings(PaperAccountSettings),
+    /// Start that paper account again, without orders, positions or history, holding
+    /// `initial_capital` in `currency`, as the user confirmed in its Reset account form. With
+    /// the account's own currency and initial capital,
+    /// [`PaperAccount::reset`](crate::services::PaperAccount::reset) does it; otherwise the
+    /// host replaces the account with a new one on the same settings and connects that one.
+    ResetPaper {
+        /// The currency, trimmed and upper-case, such as "EUR".
+        currency: String,
+        /// The starting balance: positive and finite.
+        initial_capital: f64,
+    },
     /// Collapse the panel to its tab bar, or restore it.
     Minimize,
     /// Give the panel the full height, or restore it.
@@ -305,7 +321,33 @@ pub struct AccountPanel {
     pub(super) editing: Option<(Order, OrderRequest)>,
     /// The pass that last drew the edit dialog, which the chart and the account panel share.
     pub(super) editor_pass: Option<u64>,
+    /// The paper account settings dialog while open.
+    paper: Option<PaperDialog>,
 }
+
+/// A paper account's settings dialog, open after [`AccountPanel::open_paper_settings`].
+#[derive(Debug)]
+struct PaperDialog {
+    /// The settings being edited, from the account's.
+    settings: PaperAccountSettings,
+    /// The account's currency, which its amounts are in.
+    currency: String,
+    initial_capital: f64,
+    /// The Reset account form while it shows: its currency text and initial capital.
+    reset: Option<(String, f64)>,
+}
+
+/// The asset classes whose leverage the paper settings dialog sets, with their row names.
+const PAPER_CLASSES: [(SymbolType, &str); 8] = [
+    (SymbolType::Stock, "Stocks"),
+    (SymbolType::Fund, "Funds"),
+    (SymbolType::Index, "Indices"),
+    (SymbolType::Forex, "Forex"),
+    (SymbolType::Crypto, "Crypto"),
+    (SymbolType::Futures, "Futures"),
+    (SymbolType::Option, "Options"),
+    (SymbolType::Cfd, "CFDs"),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Tab {
@@ -536,6 +578,23 @@ fn status(ctx: &egui::Context, status: &OrderStatus) -> String {
 }
 
 impl AccountPanel {
+    /// Opens the account settings of the paper account `paper`, as a host does on
+    /// [`AccountPanelAction::Settings`]: its leverage, as a default and for stocks, funds,
+    /// indices, forex, crypto, futures, options and CFDs, and its commissions as a percentage,
+    /// per order and per contract (per unit when the account charges it on every symbol).
+    /// Reset account asks for an initial capital and currency before it starts the account
+    /// again. [`Trading::show_account_panel`] shows the dialog and returns the user's choice as
+    /// [`AccountPanelAction::PaperSettings`] or [`AccountPanelAction::ResetPaper`]; closing it
+    /// changes nothing. A new connection closes it.
+    pub fn open_paper_settings(&mut self, paper: &PaperAccount) {
+        self.paper = Some(PaperDialog {
+            settings: paper.settings(),
+            currency: paper.currency().to_owned(),
+            initial_capital: paper.initial_capital(),
+            reset: None,
+        });
+    }
+
     /// Keeps the broker's finished orders, closed positions, balance changes and journal.
     pub(super) fn record(&mut self, event: &AccountEvent) {
         if let AccountEvent::Order(order) = event
@@ -589,6 +648,7 @@ impl AccountPanel {
         self.closed_paged = 0;
         self.paging.clear();
         self.editing = None;
+        self.paper = None;
     }
 }
 
@@ -1679,5 +1739,68 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
         fills.order(&delayed);
         assert_eq!(fills.price("NQ"), Some(99.0));
         assert_eq!(fills.price("ES"), Some(100.0));
+    }
+
+    /// Editing one asset class and the commissions returns only that class alongside existing
+    /// entries, divides percent by 100, preserves the per-unit scope and closes on Ok.
+    #[test]
+    fn the_paper_settings_dialog_returns_edited_leverage_and_commissions() {
+        let paper = crate::services::PaperAccount::new("USD", 100_000.0).leverage(10.0);
+        let mut initial = paper.settings();
+        initial.leverage_by_class = vec![(crate::model::SymbolType::Stock, 2.0)];
+        initial.commission_per_unit_classes = Some(vec![
+            crate::model::SymbolType::Futures,
+            crate::model::SymbolType::Option,
+        ]);
+        paper.set_settings(initial);
+
+        let mut trading = Trading::default();
+        trading.account_panel.open_paper_settings(&paper);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, state: &mut (Trading, Option<AccountPanelAction>)| {
+                    if let Some(action) = state.0.show_account_panel(ui, "SYM") {
+                        state.1 = Some(action);
+                    }
+                },
+                (trading, None),
+            );
+        harness.run();
+        harness.run();
+
+        for (label, value) in [
+            ("Futures", 20.0),
+            ("Commission", 0.5),
+            ("Per order", 1.0),
+            ("Per contract", 2.5),
+        ] {
+            harness
+                .get_by_role_and_label(egui::Role::SpinButton, label)
+                .set_value_accesskit(value);
+            harness.run();
+        }
+        harness.get_by_label("Ok").click();
+        harness.run();
+
+        let mut expected = crate::services::PaperAccountSettings::default();
+        expected.leverage = 10.0;
+        expected.leverage_by_class = vec![
+            (crate::model::SymbolType::Stock, 2.0),
+            (crate::model::SymbolType::Futures, 20.0),
+        ];
+        expected.commission = 0.005;
+        expected.commission_per_order = 1.0;
+        expected.commission_per_unit = 2.5;
+        expected.commission_per_unit_classes = Some(vec![
+            crate::model::SymbolType::Futures,
+            crate::model::SymbolType::Option,
+        ]);
+        assert_eq!(
+            harness.state().1,
+            Some(AccountPanelAction::PaperSettings(expected))
+        );
+        assert!(harness.state().0.account_panel.paper.is_none());
     }
 }

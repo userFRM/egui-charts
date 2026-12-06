@@ -7,8 +7,9 @@ use egui::{
 };
 
 use super::{
-    ACTIONS_WIDTH, AccountPanelAction, Cell, Column, HEADER_HEIGHT, ROW_HEIGHT, Row, RowAction,
-    TAB_HEIGHT, Tab, Trading, csv, kind, pnl_color, quantity_decimals, status, time,
+    ACTIONS_WIDTH, AccountPanel, AccountPanelAction, Cell, Column, HEADER_HEIGHT, PAPER_CLASSES,
+    ROW_HEIGHT, Row, RowAction, TAB_HEIGHT, Tab, Trading, csv, kind, pnl_color, quantity_decimals,
+    status, time,
 };
 use crate::chart::TradingLineAction;
 use crate::icons::icons;
@@ -16,12 +17,16 @@ use crate::model::{Order, OrderSide, OrderType};
 use crate::painting::symbol_mark::paint_symbol_mark;
 use crate::scales::{decimals, to_step};
 use crate::theme::ThemeExt;
+use crate::tokens::DESIGN_TOKENS;
 use crate::ui::connection_status::{show_connection_status, show_connection_status_with_label};
 use crate::ui::top_toolbar::buttons::rule_color;
 use crate::ui::trading::format::Numbers;
 use crate::ui::trading::ticket::{limit_text, order_quantity, round_down};
 use crate::ui::trading::widgets::{grouped, semibold, side_color};
 use crate::ui_kit::buttons::ButtonSize;
+use crate::ui_kit::dialog::DialogFooter;
+use crate::ui_kit::form::FormGrid;
+use crate::ui_kit::modal::Modal;
 use crate::ui_kit::{EmptyState, IconButton};
 
 impl Trading {
@@ -939,7 +944,8 @@ impl Trading {
             None => {}
         }
         self.show_order_editor(ui.ctx(), chart_symbol);
-        action
+        let paper = self.account_panel.show_paper_settings(ui.ctx());
+        action.or(paper)
     }
 
     /// The edit dialog of a working order: its quantity, prices and brackets. Saving sends the
@@ -1149,6 +1155,251 @@ impl Trading {
             self.execute(Some(TradingLineAction::Modify(order, request)));
         } else if !open {
             self.account_panel.editing = None;
+        }
+    }
+}
+
+impl AccountPanel {
+    /// The paper account's settings dialog and its Reset account form, while open.
+    fn show_paper_settings(&mut self, ctx: &egui::Context) -> Option<AccountPanelAction> {
+        let Some(dialog) = &mut self.paper else {
+            return None;
+        };
+        let title = if dialog.reset.is_some() {
+            "Reset paper account"
+        } else {
+            "Account settings"
+        };
+        enum Outcome {
+            Keep,
+            Close,
+            OpenReset,
+            Back,
+            Apply,
+            Reset {
+                currency: String,
+                initial_capital: f64,
+            },
+        }
+        let mut open = true;
+        let response = Modal::new("account_panel_paper_settings", title)
+            .width(DESIGN_TOKENS.sizing.dialog.default_width)
+            .show(ctx, &mut open, |ui| {
+                let theme = ui.active_theme();
+                if let Some((text, capital)) = &mut dialog.reset {
+                    ui.label(l10n::text(
+                        ctx,
+                        "Close every position, cancel every order and start the account again with:",
+                    ));
+                    ui.add_space(theme.spacing.md);
+                    FormGrid::new("paper_reset").show(ui, |ui| {
+                        let label = ui.label(l10n::text(ctx, "Initial capital"));
+                        ui.add(
+                            egui::DragValue::new(capital)
+                                .range(1.0..=1.0e12)
+                                .speed(100.0)
+                                .max_decimals(2),
+                        )
+                        .labelled_by(label.id);
+                        ui.end_row();
+                        let label = ui.label(l10n::text(ctx, "Currency"));
+                        ui.add(
+                            egui::TextEdit::singleline(text)
+                                .char_limit(8)
+                                .desired_width(64.0),
+                        )
+                        .labelled_by(label.id);
+                        ui.end_row();
+                    });
+                    let (confirm, cancel) = DialogFooter::new("Reset")
+                        .danger()
+                        .secondary("Cancel")
+                        .show(ui);
+                    if confirm {
+                        let currency = text.trim().to_uppercase();
+                        let currency = if currency.is_empty() {
+                            dialog.currency.clone()
+                        } else {
+                            currency
+                        };
+                        let initial_capital = if capital.is_finite() {
+                            capital.clamp(1.0, 1.0e12)
+                        } else {
+                            1.0
+                        };
+                        Outcome::Reset {
+                            currency,
+                            initial_capital,
+                        }
+                    } else if cancel {
+                        Outcome::Back
+                    } else {
+                        Outcome::Keep
+                    }
+                } else {
+                    let heading = |ui: &mut Ui, label: &str| {
+                        ui.label(
+                            RichText::new(l10n::text(ui.ctx(), label).to_uppercase())
+                                .size(theme.text.small)
+                                .color(crate::ui_kit::section::menu_heading_color(&theme)),
+                        );
+                    };
+                    heading(ui, "Leverage");
+                    FormGrid::new("paper_leverage").show(ui, |ui| {
+                        let label = ui.label(l10n::text(ctx, "Default"));
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.settings.leverage)
+                                .range(1.0..=1000.0)
+                                .speed(0.1)
+                                .max_decimals(2)
+                                .suffix(":1"),
+                        )
+                        .labelled_by(label.id);
+                        ui.end_row();
+                        for (class, name) in PAPER_CLASSES {
+                            let entry = dialog
+                                .settings
+                                .leverage_by_class
+                                .iter()
+                                .position(|(c, _)| *c == class);
+                            let mut value = entry.map_or(dialog.settings.leverage, |i| {
+                                dialog.settings.leverage_by_class[i].1
+                            });
+                            let label = ui.label(l10n::text(ctx, name));
+                            let changed = ui
+                                .add(
+                                    egui::DragValue::new(&mut value)
+                                        .range(1.0..=1000.0)
+                                        .speed(0.1)
+                                        .max_decimals(2)
+                                        .suffix(":1"),
+                                )
+                                .labelled_by(label.id)
+                                .changed();
+                            // Written back only when edited, so untouched classes follow Default.
+                            if changed {
+                                match entry {
+                                    Some(i) => dialog.settings.leverage_by_class[i].1 = value,
+                                    None => {
+                                        dialog.settings.leverage_by_class.push((class, value));
+                                    }
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(theme.spacing.lg);
+                    heading(ui, "Commission");
+                    FormGrid::new("paper_commission").show(ui, |ui| {
+                        let label = ui.label(l10n::text(ctx, "Commission"));
+                        let mut percent = dialog.settings.commission * 100.0;
+                        let changed = ui
+                            .add(
+                                egui::DragValue::new(&mut percent)
+                                    .range(0.0..=100.0)
+                                    .speed(0.01)
+                                    .max_decimals(4)
+                                    .suffix("%"),
+                            )
+                            .labelled_by(label.id)
+                            .changed();
+                        // Written back only when edited, so an untouched rate never drifts.
+                        if changed {
+                            dialog.settings.commission = percent / 100.0;
+                        }
+                        ui.end_row();
+                        let unit = if dialog.currency.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", dialog.currency)
+                        };
+                        let label = ui.label(l10n::text(ctx, "Per order"));
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.settings.commission_per_order)
+                                .range(0.0..=1.0e9)
+                                .speed(0.01)
+                                .max_decimals(2)
+                                .suffix(unit.as_str()),
+                        )
+                        .labelled_by(label.id);
+                        ui.end_row();
+                        let per_unit = if dialog.settings.commission_per_unit_classes.is_some() {
+                            "Per contract"
+                        } else {
+                            "Per unit"
+                        };
+                        let label = ui.label(l10n::text(ctx, per_unit));
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.settings.commission_per_unit)
+                                .range(0.0..=1.0e9)
+                                .speed(0.01)
+                                .max_decimals(2)
+                                .suffix(unit.as_str()),
+                        )
+                        .labelled_by(label.id);
+                        ui.end_row();
+                    });
+                    let mut open_reset = false;
+                    let (ok, cancel) = DialogFooter::new("Ok").secondary("Cancel").show_with_left(
+                        ui,
+                        |ui| {
+                            open_reset =
+                                ui.button(l10n::text(ui.ctx(), "Reset account…")).clicked();
+                        },
+                    );
+                    if open_reset {
+                        Outcome::OpenReset
+                    } else if ok {
+                        Outcome::Apply
+                    } else if cancel {
+                        Outcome::Close
+                    } else {
+                        Outcome::Keep
+                    }
+                }
+            });
+        let Some(response) = response else {
+            return None;
+        };
+        if response.close_requested {
+            self.paper = None;
+            return None;
+        }
+        match response.inner {
+            Outcome::Keep => None,
+            Outcome::Close => {
+                self.paper = None;
+                None
+            }
+            Outcome::OpenReset => {
+                if let Some(dialog) = &mut self.paper {
+                    dialog.reset = Some((
+                        dialog.currency.clone(),
+                        dialog.initial_capital.clamp(1.0, 1.0e12),
+                    ));
+                }
+                None
+            }
+            Outcome::Back => {
+                if let Some(dialog) = &mut self.paper {
+                    dialog.reset = None;
+                }
+                None
+            }
+            Outcome::Apply => self
+                .paper
+                .take()
+                .map(|dialog| AccountPanelAction::PaperSettings(dialog.settings)),
+            Outcome::Reset {
+                currency,
+                initial_capital,
+            } => {
+                self.paper = None;
+                Some(AccountPanelAction::ResetPaper {
+                    currency,
+                    initial_capital,
+                })
+            }
         }
     }
 }
