@@ -1933,17 +1933,16 @@ impl StudyTemplate {
         // the swing and span defaults of their family then, and inputs added since set so as not
         // to change what they find. Their paths stay hidden, in the styles they take once shown.
         if detects_chart_patterns(own) {
+            // Reversal saves declare a depth and no pole, every formation both.
+            let (min_length, max_length, tolerance) = match (declares("depth"), declares("pole")) {
+                (true, false) => (10, 200, 3.0),
+                (true, true) => (8, 200, 1.0),
+                _ => (8, 120, 1.0),
+            };
             if !matches!(
                 value("original_calculation"),
                 Some(InputValue::Toggle(false))
             ) {
-                // Reversal saves declare a depth and no pole, every formation both.
-                let (min_length, max_length, tolerance) =
-                    match (declares("depth"), declares("pole")) {
-                        (true, false) => (10, 200, 3.0),
-                        (true, true) => (8, 200, 1.0),
-                        _ => (8, 120, 1.0),
-                    };
                 for (id, value) in [
                     ("original_calculation", InputValue::Toggle(true)),
                     ("strength", InputValue::Length(3)),
@@ -1964,6 +1963,22 @@ impl StudyTemplate {
                         template.inputs.push((id.to_owned(), value));
                         changed = true;
                     }
+                }
+            } else if declares("price_tolerance") && !has("price_tolerance") && !has("tolerance") {
+                template
+                    .inputs
+                    .push(("tolerance".to_owned(), InputValue::Number(tolerance)));
+                changed = true;
+            }
+            // Saves from before tolerance and depth measured the formation's height, and cups
+            // broke out on their handle's line, keep the price measure and the rim.
+            for (id, earlier) in [
+                ("price_tolerance", InputValue::Toggle(true)),
+                ("handle_line", InputValue::Toggle(false)),
+            ] {
+                if declares(id) && !has(id) {
+                    template.inputs.push((id.to_owned(), earlier));
+                    changed = true;
                 }
             }
             if (3..6).contains(&template.settings.plots.len()) {
@@ -4762,6 +4777,16 @@ mod tests {
             (
                 r#"{"name":"Klinger","inputs":[["short_period",{"Length":34}],["long_period",{"Length":55}],["signal_period",{"Length":13}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.KlingerOscillator.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[67,160,71,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
                 vec![("volume_method", Choice(1))],
+            ),
+            // Saved on origin/main 67cca2e98 before chart pattern tolerances measured height and
+            // cups broke out on handle lines.
+            (
+                r#"{"name":"Reversal Chart Patterns","inputs":[["pattern_filter",{"Choice":0}],["price_targets",{"Choice":0}],["strength",{"Length":3}],["min_length",{"Length":10}],["max_length",{"Length":200}],["tolerance",{"Number":3.0}],["depth",{"Number":3.0}],["handle",{"Number":50.0}],["tops_tolerance",{"Number":10.0}],["intermediate_tolerance",{"Number":10.0}],["original_calculation",{"Toggle":false}],["patterns[0]",{"Toggle":true}],["patterns[1]",{"Toggle":true}],["patterns[2]",{"Toggle":true}],["patterns[3]",{"Toggle":true}],["patterns[4]",{"Toggle":true}],["patterns[5]",{"Toggle":true}],["patterns[6]",{"Toggle":true}],["patterns[7]",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dashed","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("price_tolerance", Toggle(true)),
+                    ("handle_line", Toggle(false)),
+                    ("tolerance", Number(3.0)),
+                ],
             ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();

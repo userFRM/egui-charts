@@ -13601,6 +13601,128 @@ mod tests {
         }
     }
 
+    /// An image drawing turns from its rotation handle and from its Angle setting in the demo,
+    /// each committed as one undo step.
+    #[test]
+    fn image_turns_from_its_handle_and_settings() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use egui_charts::drawings::HandlePos;
+        use egui_charts::ui::dialogs::PropertiesTab;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        settle(&mut app, &ctx);
+        let id = app
+            .chart
+            .paste_image("test://none", egui::vec2(120.0, 60.0))
+            .unwrap();
+        let step = |app: &mut DemoApp, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            )
+            .drop_without_applying_deltas();
+        };
+        step(&mut app, vec![]);
+        let (rotate, center) = {
+            let drawing = app
+                .chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap();
+            let rotate = app
+                .chart
+                .drawings()
+                .get_handles(drawing)
+                .into_iter()
+                .find_map(|(h, p)| (h == HandlePos::Rotate).then_some(p))
+                .expect("image rotation handle");
+            (rotate, drawing.points[0] + egui::vec2(60.0, 30.0))
+        };
+        let target = center + egui::vec2(100.0, 0.0);
+        step(&mut app, vec![egui::Event::PointerMoved(rotate)]);
+        step(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: rotate,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        step(&mut app, vec![egui::Event::PointerMoved(target)]);
+        step(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let angle = |app: &DemoApp| {
+            app.chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap()
+                .image
+                .unwrap()
+                .angle
+        };
+        assert!((angle(&app) - 90.0).abs() < 1e-3, "got {}", angle(&app));
+        assert!(app.chart.undo());
+        assert_eq!(angle(&app), 0.0);
+        assert!(app.chart.redo());
+        assert!((angle(&app) - 90.0).abs() < 1e-3);
+
+        app.open_drawing_props_for(id);
+        app.drawing_props.active_tab = PropertiesTab::Inputs;
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let nodes = draw(&ctx, &mut app, vec![]);
+        let angle_node = control(&nodes, "Angle").0;
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: angle_node,
+                data: Some(ActionData::NumericValue(45.0)),
+            })],
+        );
+        let nodes = draw(&ctx, &mut app, vec![]);
+        let ok_node = control(&nodes, "Ok").0;
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: ok_node,
+                data: None,
+            })],
+        );
+        assert!(!app.drawing_props.is_open);
+        assert!((angle(&app) - 45.0).abs() < 1e-3, "got {}", angle(&app));
+        assert!(app.chart.undo());
+        assert!((angle(&app) - 90.0).abs() < 1e-3, "got {}", angle(&app));
+    }
+
     /// Native clipboard events paste the selected drawings without a session cache,
     /// and the pasted group is one undoable addition.
     #[test]
