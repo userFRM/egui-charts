@@ -5,7 +5,7 @@
 //! head and shoulders), or every formation together, including wedges, in a bar history, and
 //! returns each one's anchors, boundary segments, direction and confirmation time through
 //! [`ChartPatterns::formations`]. Developing formations are told apart from confirmed ones, a
-//! flag or pennant whose last points are not yet pivots can be reported in progress, and every
+//! formation whose last point is not yet a pivot can be reported in progress, and every
 //! confirmed formation is marked on the bar that confirms it. The factory also offers each
 //! formation under its own name.
 
@@ -276,9 +276,9 @@ pub enum FormationStatus {
     /// A bar after breakout reached the target and passed the failure level, with no known
     /// order, on [`Formation::resolved_at`].
     Indefinable,
-    /// A flag or pennant whose first three pivots are known and whose later points, before they
-    /// are pivots, are each the most extreme bar since the point before: it moves or disappears
-    /// with later bars, and never confirms or marks a bar.
+    /// A formation whose last point is not yet a pivot, the most extreme bar since the pivot
+    /// before standing in for it, and for a flag or pennant possibly its fourth point too: it
+    /// moves or disappears with later bars, and never confirms, marks a bar or raises an alert.
     InProgress,
 }
 
@@ -296,6 +296,9 @@ pub struct Formation {
     /// The pivots that form it, as bar index and price, oldest first; the last one or two of a
     /// formation in progress are the bars that stand in for pivots not yet known.
     pub anchors: Vec<(usize, f64)>,
+    /// Where the trend into the formation starts, which Trend height or Cup max rollback
+    /// measured, as bar index and price; `None` when no such rule applied.
+    pub trend_start: Option<(usize, f64)>,
     /// Boundary segments as bar index and price at each end. They end at the breakout bar, the
     /// failure bar for a failure before breakout, or the last bar while developing.
     pub boundaries: Vec<[(usize, f64); 2]>,
@@ -324,15 +327,86 @@ struct Config {
     deviation: f64,
     /// The largest pullback of a flag or pennant from the end of its pole, in percent of the pole.
     rollback: f64,
-    /// Whether flags and pennants whose last point is not yet a pivot are reported.
+    /// Whether formations whose last point is not yet a pivot are reported.
     in_progress: bool,
     /// The largest spread of a triple top's or bottom's three extremes, and of its two pivots
     /// between them, in percent of the pattern's height.
     tops_tolerance: f64,
     intermediate_tolerance: f64,
+    /// How high the trend into a double top or bottom or a head and shoulders rises (falls), from
+    /// the pivot before the formation to its first top (bottom) or left shoulder, at least, in
+    /// percent of the formation's height; 0 requires no trend.
+    trend_height: f64,
+    /// Whether a cup needs a trend into its left rim, from the pivot before it, of which the cup
+    /// gives back at most `cup_rollback` percent between that rim and its extreme.
+    cup_trend: bool,
+    cup_rollback: f64,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, nothing is in progress and every intersecting formation is drawn.
     original_calculation: bool,
+}
+
+impl Config {
+    fn of(scope: Scope) -> Self {
+        let reversal = !scope.covers(PatternFamily::Continuation);
+        let flags = scope.kinds().iter().any(|kind| kind.has_pole());
+        let trend_height = match scope {
+            Scope::One(
+                FormationKind::DoubleTop
+                | FormationKind::DoubleBottom
+                | FormationKind::HeadAndShoulders
+                | FormationKind::InverseHeadAndShoulders,
+            ) => 50.0,
+            _ => 0.0,
+        };
+        Self {
+            strength: 5,
+            min_length: if reversal { 10 } else { 8 },
+            max_length: if flags {
+                600
+            } else if reversal {
+                200
+            } else {
+                120
+            },
+            tolerance: if reversal { 3.0 } else { 1.0 },
+            touches: 2,
+            pole: 5.0,
+            depth: 3.0,
+            handle: 50.0,
+            deviation: 10.0,
+            rollback: 50.0,
+            in_progress: true,
+            tops_tolerance: 10.0,
+            intermediate_tolerance: 10.0,
+            trend_height,
+            cup_trend: false,
+            cup_rollback: 50.0,
+            original_calculation: false,
+        }
+    }
+}
+
+/// The rules a study finds each of its formations with, and the swings they share.
+#[derive(Clone, Copy, Debug)]
+struct Rules {
+    /// The pivots, the bars kept, the original calculation and In Progress.
+    swing: Config,
+    /// Per slot of the scope's kinds, the rules that formation is found with.
+    kinds: [Config; 18],
+    /// Whether formations other than flags and pennants are previewed in progress.
+    previews: bool,
+}
+
+impl Rules {
+    /// The longest span any formation may take, for the bars kept.
+    fn longest(&self, slots: usize) -> usize {
+        self.kinds[..slots]
+            .iter()
+            .map(|config| config.max_length)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// A usable bar, kept for the rules that read every bar of a formation.
@@ -395,6 +469,8 @@ enum Outcome {
 struct Candidate {
     kind: FormationKind,
     anchors: Vec<Swing>,
+    /// The pivot where a measured preceding trend starts, `None` unless a trend rule required one.
+    trend: Option<Swing>,
     /// Index of the anchor the drawn boundaries start at.
     from: usize,
     upper: Line,
@@ -407,11 +483,13 @@ struct Candidate {
     height: f64,
     /// Failure below this price after a bullish breakout, above it after a bearish one.
     fail: [f64; 2],
+    /// The longest span of the rule set that found this candidate, for expiry.
+    max_length: usize,
 }
 
 impl Candidate {
-    fn resolve(&self, close: f64, seq: usize, max_length: usize) -> Option<Outcome> {
-        if seq - self.anchors[0].position > max_length {
+    fn resolve(&self, close: f64, seq: usize) -> Option<Outcome> {
+        if seq - self.anchors[0].position > self.max_length {
             Some(Outcome::Expire)
         } else if close > self.upper.at(seq) {
             Some(self.on_up)
@@ -435,6 +513,7 @@ impl Candidate {
             status,
             direction,
             anchors: self.anchors.iter().map(|p| (p.index, p.price)).collect(),
+            trend_start: self.trend.map(|p| (p.index, p.price)),
             boundaries: [self.upper, self.lower]
                 .iter()
                 .zip(self.shown)
@@ -460,6 +539,14 @@ fn near(a: f64, b: f64, tolerance: f64) -> bool {
 
 fn last_pivots(pivots: &VecDeque<Swing>, count: usize) -> Option<Vec<Swing>> {
     (pivots.len() >= count).then(|| pivots.iter().skip(pivots.len() - count).copied().collect())
+}
+
+/// The pivot before the last `count` and how far price rose (`side` 1) or fell (`side` -1) from it
+/// to the first of them; `None` without such a pivot or a positive, finite move.
+fn trend_before(pivots: &VecDeque<Swing>, count: usize, side: f64) -> Option<(Swing, f64)> {
+    let w = last_pivots(pivots, count + 1)?;
+    let trend = side * (w[1].price - w[0].price);
+    (trend > 0.0 && trend.is_finite()).then_some((w[0], trend))
 }
 
 /// A flag or pennant: a pole from the first pivot to the second, then lines through the
@@ -523,6 +610,7 @@ fn flag(
             [f64::NAN, w[2].price.max(w[4].price)]
         },
         anchors: w,
+        trend: None,
         from: 1,
         upper,
         lower,
@@ -537,6 +625,7 @@ fn flag(
         } else {
             Outcome::Confirm(PatternDirection::Bearish)
         },
+        max_length: config.max_length,
     })
 }
 
@@ -651,6 +740,7 @@ fn channel(config: &Config, pivots: &VecDeque<Swing>) -> Option<Candidate> {
             [lows.last()?.price, highs.last()?.price]
         },
         anchors: w,
+        trend: None,
         from: 0,
         upper,
         lower,
@@ -671,6 +761,7 @@ fn channel(config: &Config, pivots: &VecDeque<Swing>) -> Option<Candidate> {
         } else {
             down
         },
+        max_length: config.max_length,
     })
 }
 
@@ -741,6 +832,15 @@ fn multiple(
     {
         return None;
     }
+    let trend = if !triple && config.trend_height > 0.0 {
+        let (start, rise) = trend_before(pivots, 3, if top { 1.0 } else { -1.0 })?;
+        if !(rise >= height * (config.trend_height / 100.0)) {
+            return None;
+        }
+        Some(start)
+    } else {
+        None
+    };
     let tolerance = config.tolerance / 100.0;
     // A triple bounded by its height fails beyond its extremes by more than their tolerance.
     let beyond = height * (config.tops_tolerance / 100.0);
@@ -781,19 +881,21 @@ fn multiple(
     };
     Some(Candidate {
         kind,
-        height: if top { high - neckline } else { neckline - low },
+        height,
         fail: if top {
             [f64::NAN, w[w.len() - 1].price]
         } else {
             [w[w.len() - 1].price, f64::NAN]
         },
         anchors: w,
+        trend,
         from: 0,
         upper,
         lower,
         on_up,
         on_down,
         shown,
+        max_length: config.max_length,
     })
 }
 
@@ -818,6 +920,16 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
         return None;
     }
     let neckline = Line::through(&first, &second);
+    let height = side * (head.price - neckline.at(head.position));
+    let trend = if config.trend_height > 0.0 {
+        let (start, rise) = trend_before(pivots, 5, side)?;
+        if !(rise >= height * (config.trend_height / 100.0)) {
+            return None;
+        }
+        Some(start)
+    } else {
+        None
+    };
     let guard = level(head.price);
     let (kind, upper, lower, on_up, on_down, shown) = if top {
         (
@@ -840,19 +952,21 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
     };
     Some(Candidate {
         kind,
-        height: side * (head.price - neckline.at(head.position)),
+        height,
         fail: if top {
             [f64::NAN, right.price]
         } else {
             [right.price, f64::NAN]
         },
         anchors: w,
+        trend,
         from: 1,
         upper,
         lower,
         on_up,
         on_down,
         shown,
+        max_length: config.max_length,
     })
 }
 
@@ -899,6 +1013,16 @@ fn cup(
     if 2 * near_base < duration - 1 {
         return None;
     }
+    let trend = if config.cup_trend {
+        let (start, rise) = trend_before(pivots, 4, side)?;
+        let fall = side * (left.price - base.price);
+        if !(fall <= rise * (config.cup_rollback / 100.0)) {
+            return None;
+        }
+        Some(start)
+    } else {
+        None
+    };
     let (kind, upper, lower, on_up, on_down, shown) = if bull {
         (
             FormationKind::CupAndHandle,
@@ -931,13 +1055,105 @@ fn cup(
             [f64::NAN, handle.price]
         },
         anchors: w,
+        trend,
         from: 0,
         upper,
         lower,
         on_up,
         on_down,
         shown,
+        max_length: config.max_length,
     })
+}
+
+/// Every enabled candidate in `scope` ending at the last pivot of `pivots`, suppressing triangles
+/// and wedges that coincide with an enabled flag or pennant.
+fn candidates(
+    rules: &Rules,
+    pivots: &VecDeque<Swing>,
+    bars: &VecDeque<PatternBar>,
+    end: usize,
+    scope: Scope,
+    enabled: &[bool; 18],
+) -> Vec<(usize, Candidate)> {
+    let slot_of = |kind| scope.kinds().iter().position(|&k| k == kind);
+    let config = |kind| slot_of(kind).map(|slot| &rules.kinds[slot]);
+    let mut found: Vec<Option<Candidate>> = Vec::new();
+    for (kind, bull, pennant) in [
+        (FormationKind::BullFlag, true, false),
+        (FormationKind::BearFlag, false, false),
+        (FormationKind::BullPennant, true, true),
+        (FormationKind::BearPennant, false, true),
+    ] {
+        if let Some(cfg) = config(kind) {
+            found.push(flag(cfg, pivots, bars, bull, pennant));
+        }
+    }
+    if let Some(cfg) = [
+        FormationKind::Rectangle,
+        FormationKind::AscendingTriangle,
+        FormationKind::DescendingTriangle,
+        FormationKind::SymmetricalTriangle,
+        FormationKind::RisingWedge,
+        FormationKind::FallingWedge,
+    ]
+    .into_iter()
+    .find_map(config)
+    {
+        found.push(channel(cfg, pivots));
+    }
+    for (kind, bull) in [
+        (FormationKind::CupAndHandle, true),
+        (FormationKind::InvertedCupAndHandle, false),
+    ] {
+        if let Some(cfg) = config(kind) {
+            found.push(cup(cfg, pivots, bars, end, bull));
+        }
+    }
+    for (kind, top, triple) in [
+        (FormationKind::DoubleTop, true, false),
+        (FormationKind::DoubleBottom, false, false),
+        (FormationKind::TripleTop, true, true),
+        (FormationKind::TripleBottom, false, true),
+    ] {
+        if let Some(cfg) = config(kind) {
+            found.push(multiple(cfg, pivots, top, triple));
+        }
+    }
+    for (kind, top) in [
+        (FormationKind::HeadAndShoulders, true),
+        (FormationKind::InverseHeadAndShoulders, false),
+    ] {
+        if let Some(cfg) = config(kind) {
+            found.push(head_and_shoulders(cfg, pivots, top));
+        }
+    }
+    // A pennant's last four pivots are also a symmetrical triangle, and a narrowing flag's
+    // a wedge; only the flag or pennant is kept.
+    let pole = found
+        .iter()
+        .flatten()
+        .any(|c| c.kind.has_pole() && slot_of(c.kind).is_some_and(|slot| enabled[slot]));
+    found
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| {
+            if pole
+                && matches!(
+                    candidate.kind,
+                    FormationKind::SymmetricalTriangle
+                        | FormationKind::RisingWedge
+                        | FormationKind::FallingWedge
+                )
+                && candidate.anchors.len() == 4
+            {
+                return None;
+            }
+            // Wedges and the other family's formations are not this study's.
+            let slot = slot_of(candidate.kind)?;
+            enabled[slot].then_some((slot, candidate))
+        })
+        .collect()
 }
 
 /// A formation that broke out and the price beyond which it fails.
@@ -978,13 +1194,7 @@ struct State {
 }
 
 impl State {
-    fn advance(
-        &mut self,
-        config: &Config,
-        scope: Scope,
-        enabled: &[bool; 18],
-        bar: &Bar,
-    ) -> Events {
+    fn advance(&mut self, rules: &Rules, scope: Scope, enabled: &[bool; 18], bar: &Bar) -> Events {
         // Every family keeps its share of developing and confirmed formations.
         let share = if scope == Scope::All { 2 } else { 1 };
         let index = self.index;
@@ -1029,22 +1239,22 @@ impl State {
             close: bar.close,
         });
         if self.bars.len()
-            > config
-                .max_length
-                .saturating_add(config.strength)
+            > rules
+                .longest(scope.kinds().len())
+                .saturating_add(rules.swing.strength)
                 .saturating_add(1)
         {
             self.bars.pop_front();
         }
         if self
             .swings
-            .push(bar, config.strength, config.strength, MAX_PIVOTS)
+            .push(bar, rules.swing.strength, rules.swing.strength, MAX_PIVOTS)
         {
-            events.found = self.detect(config, scope, enabled, share * MAX_PENDING);
+            events.found = self.detect(rules, scope, enabled, share * MAX_PENDING);
         }
         let mut i = 0;
         while i < self.pending.len() {
-            match self.pending[i].resolve(bar.close, seq, config.max_length) {
+            match self.pending[i].resolve(bar.close, seq) {
                 None => i += 1,
                 Some(Outcome::Expire) => {
                     self.pending.remove(i);
@@ -1107,65 +1317,21 @@ impl State {
         events
     }
 
-    fn detect(
-        &mut self,
-        config: &Config,
-        scope: Scope,
-        enabled: &[bool; 18],
-        limit: usize,
-    ) -> bool {
-        let (pivots, bars) = (&self.swings.pivots, &self.bars);
-        let mut found: Vec<Option<Candidate>> = Vec::new();
-        if scope.covers(PatternFamily::Continuation) {
-            found.extend([
-                flag(config, pivots, bars, true, false),
-                flag(config, pivots, bars, false, false),
-                flag(config, pivots, bars, true, true),
-                flag(config, pivots, bars, false, true),
-                channel(config, pivots),
-            ]);
-        }
-        if scope.covers(PatternFamily::Reversal) {
-            found.extend([
-                cup(config, pivots, bars, self.swings.position, true),
-                cup(config, pivots, bars, self.swings.position, false),
-                multiple(config, pivots, true, false),
-                multiple(config, pivots, false, false),
-                multiple(config, pivots, true, true),
-                multiple(config, pivots, false, true),
-                head_and_shoulders(config, pivots, true),
-                head_and_shoulders(config, pivots, false),
-            ]);
-        }
-        let slot_of = |kind| scope.kinds().iter().position(|&k| k == kind);
-        // A pennant's last four pivots are also a symmetrical triangle, and a narrowing flag's
-        // a wedge; only the flag or pennant is kept.
-        let pole = found
-            .iter()
-            .flatten()
-            .any(|c| c.kind.has_pole() && slot_of(c.kind).is_some_and(|slot| enabled[slot]));
+    fn detect(&mut self, rules: &Rules, scope: Scope, enabled: &[bool; 18], limit: usize) -> bool {
         let mut detected = false;
-        for candidate in found.into_iter().flatten() {
-            if pole
-                && matches!(
-                    candidate.kind,
-                    FormationKind::SymmetricalTriangle
-                        | FormationKind::RisingWedge
-                        | FormationKind::FallingWedge
-                )
-                && candidate.anchors.len() == 4
-            {
-                continue;
-            }
-            // Wedges and the other family's formations are not this study's.
-            let Some(slot) = slot_of(candidate.kind) else {
-                continue;
-            };
+        for (slot, candidate) in candidates(
+            rules,
+            &self.swings.pivots,
+            &self.bars,
+            self.swings.position,
+            scope,
+            enabled,
+        ) {
             let (first, last) = (
                 candidate.anchors[0].position,
                 candidate.anchors.last().unwrap().position,
             );
-            if !enabled[slot] || self.used[slot].is_some_and(|used| first <= used) {
+            if self.used[slot].is_some_and(|used| first <= used) {
                 continue;
             }
             self.used[slot] = Some(last);
@@ -1178,21 +1344,18 @@ impl State {
         detected
     }
 
-    /// The flags and pennants in progress after the last bar: the last three or four pivots, all
-    /// after the last pivot a formation of the kind took, then for each point still missing the
-    /// highest high or lowest low since the point before, the first of equal ones, standing in
-    /// for a pivot not yet known, while no close from the last of them on has broken out or
-    /// failed. Read afresh from the state after the last bar, so a changed or removed bar moves or
-    /// drops them, and never kept.
-    fn in_progress(&self, config: &Config, scope: Scope, enabled: &[bool; 18]) -> Vec<Formation> {
+    /// The formations in progress after the last bar: for flags and pennants, the last three or
+    /// four pivots followed by the most extreme bar since each preceding point; for every other
+    /// formation when `rules.previews` is set, the confirmed pivots followed by the most extreme
+    /// bar since the last pivot; each while no close from the last stand-in bar on has broken out
+    /// or failed. Read afresh from the state after the last bar, so a changed or removed bar moves
+    /// or drops them, and never kept.
+    fn in_progress(&self, rules: &Rules, scope: Scope, enabled: &[bool; 18]) -> Vec<Formation> {
         let mut formations = Vec::new();
         let (Some(first), Some(last)) = (self.bars.front(), self.bars.back()) else {
             return formations;
         };
-        if !config.in_progress || config.original_calculation {
-            return formations;
-        }
-        // The two readings point opposite ways, so each kind is read at most once.
+        // The two readings point opposite ways, so each flag or pennant kind is read at most once.
         for known in [4, 3] {
             let Some(pivots) = last_pivots(&self.swings.pivots, known) else {
                 continue;
@@ -1233,7 +1396,10 @@ impl State {
                 PatternDirection::Bearish
             };
             for (slot, &kind) in scope.kinds().iter().enumerate() {
+                let config = &rules.kinds[slot];
                 if !kind.has_pole()
+                    || !config.in_progress
+                    || config.original_calculation
                     || kind.expected() != Some(direction)
                     || !enabled[slot]
                     || self.used[slot].is_some_and(|used| points[0].position <= used)
@@ -1252,11 +1418,7 @@ impl State {
                     .bars
                     .iter()
                     .skip(tip.position - first.position)
-                    .any(|bar| {
-                        candidate
-                            .resolve(bar.close, bar.position, config.max_length)
-                            .is_some()
-                    });
+                    .any(|bar| candidate.resolve(bar.close, bar.position).is_some());
                 if open > 0.0 && open.is_finite() && !resolved {
                     formations.push(candidate.formation(
                         Some(direction),
@@ -1264,6 +1426,62 @@ impl State {
                         None,
                         (last.position, last.index),
                     ));
+                }
+            }
+        }
+        if rules.previews
+            && let Some(&previous) = self.swings.pivots.back()
+        {
+            let high = !previous.high;
+            let reach = |bar: &&PatternBar| if high { -bar.high } else { bar.low };
+            if let Some(&tip) = (previous.position + 1)
+                .checked_sub(first.position)
+                .and_then(|from| {
+                    self.bars
+                        .iter()
+                        .skip(from)
+                        .min_by(|a, b| reach(a).partial_cmp(&reach(b)).unwrap())
+                })
+            {
+                let mut points = self.swings.pivots.clone();
+                points.push_back(Swing {
+                    position: tip.position,
+                    index: tip.index,
+                    time: tip.time,
+                    price: if high { tip.high } else { tip.low },
+                    high,
+                });
+                for (slot, candidate) in candidates(
+                    rules,
+                    &points,
+                    &self.bars,
+                    self.swings.position,
+                    scope,
+                    enabled,
+                ) {
+                    let config = &rules.kinds[slot];
+                    if candidate.kind.has_pole()
+                        || !config.in_progress
+                        || config.original_calculation
+                        || self.used[slot].is_some_and(|used| candidate.anchors[0].position <= used)
+                    {
+                        continue;
+                    }
+                    let open =
+                        candidate.upper.at(last.position) - candidate.lower.at(last.position);
+                    let resolved = self
+                        .bars
+                        .iter()
+                        .skip(tip.position - first.position)
+                        .any(|bar| candidate.resolve(bar.close, bar.position).is_some());
+                    if open > 0.0 && open.is_finite() && !resolved {
+                        formations.push(candidate.formation(
+                            candidate.kind.expected(),
+                            FormationStatus::InProgress,
+                            None,
+                            (last.position, last.index),
+                        ));
+                    }
                 }
             }
         }
@@ -1283,7 +1501,7 @@ impl State {
 /// bars before it and at least (at most) those of the `strength` bars after it. It is known
 /// `strength` bars later, and consecutive pivots of one kind keep the more extreme. A
 /// formation is built from the last pivots, so it exists only once its last pivot is known,
-/// except a flag or pennant in progress.
+/// except a formation in progress.
 ///
 /// A line through two pivots is projected forward. A formation is confirmed on the first bar
 /// from the one that completes it onward whose close lies beyond its breakout boundary, and
@@ -1305,13 +1523,13 @@ impl State {
 /// | Rising wedge | as the rectangle | neither boundary flat, both rise and the lower more steeply; confirms bearish below the lower boundary, fails above the upper |
 /// | Falling wedge | as the rectangle | neither boundary flat, both fall and the upper more steeply; confirms bullish above the upper boundary, fails below the lower |
 ///
-/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of their mean; the cup is at least `depth` percent deep below the mean rim, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; confirms bullish above the higher rim, fails below the cup's low |
+/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of their mean; the cup is at least `depth` percent deep below the mean rim, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; with `cup_trend` on, the cup gives back at most `cup_rollback` percent of the trend from the pivot before its left rim; confirms bullish above the higher rim, fails below the cup's low |
 /// | Inverted cup and handle | mirror | confirms bearish below the lower rim |
-/// | Double top | high, low, high | the tops differ by at most `tolerance` percent; at least `min_length` bars apart; the valley at least `depth` percent below them; the neckline is the valley's low; confirms bearish below it, fails above the higher top by more than `tolerance` percent |
+/// | Double top | high, low, high | the tops differ by at most `tolerance` percent; at least `min_length` bars apart; the valley at least `depth` percent below them; with `trend_height` above 0, the trend from the pivot before the first top rises at least `trend_height` percent of the height; the neckline is the valley's low; confirms bearish below it, fails above the higher top by more than `tolerance` percent |
 /// | Double bottom | mirror | the neckline is the valley's high; confirms bullish above it |
 /// | Triple top | high, low, high, low, high | the tops differ by at most `tops_tolerance` percent and the valleys by at most `intermediate_tolerance` percent of the height from the highest top to the lower valley; otherwise as the double top for all three tops and both valleys; the neckline is the lower valley; fails above the highest top by more than `tops_tolerance` percent of the height |
 /// | Triple bottom | mirror | the neckline is the higher valley |
-/// | Head and shoulders | high, low, high, low, high | the shoulders differ by at most `tolerance` percent, the head is at least `depth` percent above each, each valley lies below its shoulder, the shoulders are between `min_length` and `max_length` bars apart; the neckline runs through the valleys and may slope; confirms bearish below it, fails above the head |
+/// | Head and shoulders | high, low, high, low, high | the shoulders differ by at most `tolerance` percent, the head is at least `depth` percent above each, each valley lies below its shoulder, the shoulders are between `min_length` and `max_length` bars apart; with `trend_height` above 0, the trend from the pivot before the left shoulder rises at least `trend_height` percent of the head height; the neckline runs through the valleys and may slope; confirms bearish below it, fails above the head |
 /// | Inverse head and shoulders | mirror | confirms bullish above the neckline |
 ///
 /// After breakout, a target projects the formation's height from its breakout boundary:
@@ -1342,21 +1560,25 @@ impl State {
 /// [`RisingWedge`](crate::studies::RisingWedge) and [`FallingWedge`](crate::studies::FallingWedge)
 /// studies use their own touch and convergence rules and can find different wedges.
 ///
-/// With `in_progress` on, a flag or pennant whose first three pivots are known is also reported
-/// in progress, a fourth point not yet a pivot the highest high (lowest low) since the third,
-/// and its fifth the lowest low (highest high) since the fourth, the first of equal ones, while
-/// no close from that bar on lies beyond its lines. It moves with later bars, disappears once a
-/// close breaks out or its points no longer fit the rules, and never confirms or marks a bar: the
-/// formation is found once those points are pivots.
+/// With `in_progress` on, a formation whose last point is not yet a pivot is also reported in
+/// progress, the most extreme bar since the pivot before standing in for it, and for a flag or
+/// pennant possibly its fourth point too (the highest high or lowest low since the point before,
+/// the first of equal ones), while no close from that bar on lies beyond its lines. It moves with
+/// later bars, disappears once a close breaks out or its points no longer fit the rules, and never
+/// confirms, marks a bar or raises an alert: the formation is found once those points are pivots.
 ///
-/// A flag or pennant, the continuation family and all formations together find pivots with 5
-/// bars on each side and formations of up to 600 bars by default; the other formations with 3
-/// bars and up to 120 bars for a continuation formation, 200 for a reversal one. With
-/// `original_calculation` on, as studies saved before these inputs restore, both lows (highs) of
-/// a flag or pennant stay above (below) its pole's middle in place of the deviation and rollback
-/// rules, a triple's tops differ by at most `tolerance` percent and it fails above the higher
-/// top (below the lower bottom) by more than that, as for a double, nothing is in progress and
-/// intersecting formations are all drawn.
+/// Every study finds pivots with 5 bars on each side by default; formations of up to 600 bars for
+/// flags and pennants, 120 for the other continuation formations and 200 for reversal ones. The
+/// continuation and reversal families and All Chart Patterns find each formation with the defaults
+/// of its own study (Each pattern's defaults); with it off, as studies saved before it restore,
+/// they find every formation with their shared inputs and only flags and pennants in progress.
+/// Double tops and bottoms and head and shoulders require a preceding trend of half their height
+/// by default; Second top keeps the double tops drawn whose second top is higher or lower than the
+/// first. With `original_calculation` on, as studies saved before these inputs restore, both lows
+/// (highs) of a flag or pennant stay above (below) its pole's middle in place of the deviation and
+/// rollback rules, a triple's tops differ by at most `tolerance` percent and it fails above the
+/// higher top (below the lower bottom) by more than that, as for a double, nothing is in progress
+/// and intersecting formations are all drawn.
 ///
 /// # Outputs
 ///
@@ -1369,8 +1591,9 @@ impl State {
 /// neckline or breakout level. Hovering a mark or a boundary shows the formation's name, such as
 /// "Bear Flag". Line 3, Target, styles dotted targets ending in a Target label: orange while
 /// Awaiting, green when Reached, red when Failed and grey when Indefinable. Hovering it shows
-/// the price and status. Line 4, Price line, styles the path through every pivot, including a
-/// flag's pole. Patterns and Price targets choose the formations and targets drawn. Of two
+/// the price and status. Line 4, Price line, styles the path through every pivot, starting from
+/// `trend_start` when a trend rule applied and including a flag's pole. Patterns, Price targets
+/// and Second top choose the formations and targets drawn. Of two
 /// formations of one kind sharing a bar between their first pivot and their breakout, failure or
 /// last bar, one Developing or Awaiting is drawn over one Reached or Failed, and either over an
 /// Indefinable one; formations of equal standing are both drawn. Formations in progress take no
@@ -1379,7 +1602,7 @@ impl State {
 /// when their outcomes are known, and Pattern breakout when a close confirms a formation either
 /// way; an Indefinable outcome raises neither Pattern failed nor Target reached. Display filters
 /// do not change these conditions or the breakout outputs.
-/// The final leg of a flag or pennant in progress uses line 5, In Progress leg,
+/// The final leg of a formation in progress uses line 5, In Progress leg,
 /// grey and dotted by default, and emits no confirmation or outcome events.
 ///
 /// ```
@@ -1396,9 +1619,11 @@ impl State {
 pub struct ChartPatterns {
     scope: Scope,
     config: Config,
+    pattern_defaults: bool,
     enabled: [bool; 18],
     pattern_filter: usize,
     price_targets: usize,
+    second_top: usize,
     /// Formation discoveries, breakouts and outcomes on each bar.
     found: Vec<Events>,
     values: IndicatorValues,
@@ -1415,55 +1640,32 @@ pub struct ChartPatterns {
 }
 
 impl ChartPatterns {
-    /// Detect every formation of `family` with its conventional parameters.
+    /// Detect every formation of `family`, each with the defaults of its own study.
     pub fn new(family: PatternFamily) -> Self {
         Self::scoped(Scope::Family(family))
     }
 
-    /// Detect every formation of both families and the rising and falling wedges, with one
-    /// set of inputs and a toggle per formation; registered as All Chart Patterns.
+    /// Detect every formation of both families and the rising and falling wedges, with a toggle per
+    /// formation, each found with the defaults of its own study; registered as All Chart Patterns.
     pub fn all() -> Self {
         Self::scoped(Scope::All)
     }
 
-    /// Detect only `kind`, with the inputs and defaults of its family, under the name of the
-    /// formation. Not for a wedge, whose name the Rising Wedge and Falling Wedge studies hold.
+    /// Detect only `kind`, with its own inputs and defaults, under the name of the formation.
+    /// Not for a wedge, whose name the Rising Wedge and Falling Wedge studies hold.
     pub(crate) fn only(kind: FormationKind) -> Self {
         Self::scoped(Scope::One(kind))
     }
 
     fn scoped(scope: Scope) -> Self {
-        let reversal = !scope.covers(PatternFamily::Continuation);
-        // Flags and pennants, and the formations sharing their pivots, take wider swings over
-        // longer formations.
-        let flags = scope.kinds().iter().any(|kind| kind.has_pole());
         Self {
             scope,
-            config: Config {
-                strength: if flags { 5 } else { 3 },
-                min_length: if reversal { 10 } else { 8 },
-                max_length: if flags {
-                    600
-                } else if reversal {
-                    200
-                } else {
-                    120
-                },
-                tolerance: if reversal { 3.0 } else { 1.0 },
-                touches: 2,
-                pole: 5.0,
-                depth: 3.0,
-                handle: 50.0,
-                deviation: 10.0,
-                rollback: 50.0,
-                in_progress: true,
-                tops_tolerance: 10.0,
-                intermediate_tolerance: 10.0,
-                original_calculation: false,
-            },
+            config: Config::of(scope),
+            pattern_defaults: true,
             enabled: [true; 18],
             pattern_filter: 0,
             price_targets: 0,
+            second_top: 0,
             found: Vec::new(),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
@@ -1485,6 +1687,27 @@ impl ChartPatterns {
         }
     }
 
+    fn rules(&self) -> Rules {
+        let kinds = self.scope.kinds();
+        let c = self.config;
+        let mut rules = Rules {
+            swing: c,
+            kinds: [c; 18],
+            previews: kinds.len() == 1 || self.pattern_defaults,
+        };
+        if kinds.len() > 1 && self.pattern_defaults {
+            rules.swing.strength = Config::of(self.scope).strength;
+            for (slot, &kind) in kinds.iter().enumerate() {
+                rules.kinds[slot] = Config {
+                    in_progress: c.in_progress,
+                    original_calculation: c.original_calculation,
+                    ..Config::of(Scope::One(kind))
+                };
+            }
+        }
+        rules
+    }
+
     /// Detect only the formations whose label, such as `"Bull Flag"`, `keep` accepts.
     pub fn with_patterns(mut self, keep: impl Fn(&str) -> bool) -> Self {
         for (on, kind) in self.enabled.iter_mut().zip(self.scope.kinds()) {
@@ -1495,7 +1718,8 @@ impl ChartPatterns {
 
     /// Set the bars on each side of a pivot (at least 1), the shortest and longest formation in
     /// bars, the price tolerance in percent and the pivots per boundary (2 to 8). Bounds are
-    /// clamped, NaN to the bottom.
+    /// clamped, NaN to the bottom. Every formation then takes these shared inputs: Each pattern's
+    /// defaults turns off.
     pub fn with_geometry(
         mut self,
         strength: usize,
@@ -1503,6 +1727,7 @@ impl ChartPatterns {
         tolerance: f64,
         touches: usize,
     ) -> Self {
+        self.pattern_defaults = false;
         self.config.strength = strength.max(1);
         self.config.min_length = *length.start();
         self.config.max_length = (*length.end()).max(*length.start());
@@ -1512,15 +1737,19 @@ impl ChartPatterns {
     }
 
     /// The smallest rise or fall of a flag or pennant pole, in percent; NaN counts as zero.
+    /// Every formation then takes these shared inputs: Each pattern's defaults turns off.
     pub fn with_pole(mut self, percent: f64) -> Self {
+        self.pattern_defaults = false;
         self.config.pole = clamp_param(percent, 0.0, f64::MAX);
         self
     }
 
     /// The smallest depth of a cup, of a valley between tops and of a head above its shoulders,
     /// in percent, and the largest pullback of a cup's handle, in percent of the cup's depth,
-    /// each clamped into 0 to 100, NaN to 0.
+    /// each clamped into 0 to 100, NaN to 0. Every formation then takes these shared inputs: Each
+    /// pattern's defaults turns off.
     pub fn with_depth(mut self, depth: f64, handle: f64) -> Self {
+        self.pattern_defaults = false;
         self.config.depth = clamp_param(depth, 0.0, 100.0);
         self.config.handle = clamp_param(handle, 0.0, 100.0);
         self
@@ -1556,8 +1785,8 @@ impl ChartPatterns {
     }
 
     /// The formations that broke out, oldest first, then those that failed before a breakout,
-    /// then developing ones and previews, from the last calculation, whatever the Patterns input or
-    /// the preference among intersecting formations draws.
+    /// then developing ones and previews, from the last calculation, whatever the Patterns input,
+    /// Second top or the preference among intersecting formations draws.
     /// Developing and awaiting formations are re-evaluated on every bar.
     pub fn formations(&self) -> Vec<Formation> {
         let state = self.stepper.state();
@@ -1574,7 +1803,7 @@ impl ChartPatterns {
                 .iter()
                 .map(|c| c.formation(c.kind.expected(), FormationStatus::Developing, None, end)),
         );
-        formations.extend(state.in_progress(&self.config, self.scope, &self.enabled));
+        formations.extend(state.in_progress(&self.rules(), self.scope, &self.enabled));
         formations
     }
 
@@ -1620,11 +1849,40 @@ impl Indicator for ChartPatterns {
             StudyInput::new(id, label, InputValue::Toggle(value), InputKind::Toggle)
                 .with_default(InputValue::Toggle(default))
         };
+        let (c, d) = (&self.config, &defaults.config);
+        let kinds = self.scope.kinds();
+        let combined = kinds.len() > 1;
+        let pd = |input: StudyInput| {
+            if combined {
+                input.shown_when("pattern_defaults", [0])
+            } else {
+                input
+            }
+        };
         // The original calculation reads none of the inputs added with it, which an editor and
         // the legend caption then leave out, as before they existed.
         let current = |input: StudyInput| input.shown_when("original_calculation", [0]);
-        let (c, d) = (&self.config, &defaults.config);
-        let kinds = self.scope.kinds();
+        let has_pole = kinds.iter().any(|kind| kind.has_pole());
+        let has_channel = kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                FormationKind::Rectangle
+                    | FormationKind::AscendingTriangle
+                    | FormationKind::DescendingTriangle
+                    | FormationKind::SymmetricalTriangle
+                    | FormationKind::RisingWedge
+                    | FormationKind::FallingWedge
+            )
+        });
+        let has_cup = kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                FormationKind::CupAndHandle | FormationKind::InvertedCupAndHandle
+            )
+        });
+        let has_triple = kinds
+            .iter()
+            .any(|kind| matches!(kind, FormationKind::TripleTop | FormationKind::TripleBottom));
         let mut inputs = vec![
             StudyInput::new(
                 "pattern_filter",
@@ -1653,30 +1911,48 @@ impl Indicator for ChartPatterns {
                 ),
             )
             .with_default(InputValue::Choice(0)),
-            length("strength", "Swing strength", c.strength, d.strength),
-            length("min_length", "Minimum length", c.min_length, d.min_length),
-            length("max_length", "Maximum length", c.max_length, d.max_length),
-            number("tolerance", "Tolerance %", c.tolerance, d.tolerance),
         ];
-        if self.scope.covers(PatternFamily::Continuation) {
-            inputs.extend([
-                StudyInput::new(
-                    "touches",
-                    "Touches per boundary",
-                    InputValue::Length(c.touches),
-                    InputKind::Length(2, MAX_PIVOTS / 2),
-                )
-                .with_default(InputValue::Length(d.touches)),
-                StudyInput::new(
-                    "pole",
-                    "Pole %",
-                    InputValue::Number(c.pole),
-                    InputKind::Number(0.0, f64::MAX),
-                )
-                .with_default(InputValue::Number(d.pole)),
-            ]);
+        if combined {
+            inputs.push(toggle(
+                "pattern_defaults",
+                "Each pattern's defaults",
+                self.pattern_defaults,
+                true,
+            ));
         }
-        if kinds.iter().any(|kind| kind.has_pole()) {
+        inputs.extend(
+            [
+                length("strength", "Swing strength", c.strength, d.strength),
+                length("min_length", "Minimum length", c.min_length, d.min_length),
+                length("max_length", "Maximum length", c.max_length, d.max_length),
+            ]
+            .map(pd),
+        );
+        if combined || !has_pole {
+            let tolerance = number("tolerance", "Tolerance %", c.tolerance, d.tolerance);
+            inputs.push(if !combined && has_triple {
+                tolerance.shown_when("original_calculation", [1])
+            } else {
+                pd(tolerance)
+            });
+        }
+        if has_channel {
+            inputs.push(pd(StudyInput::new(
+                "touches",
+                "Touches per boundary",
+                InputValue::Length(c.touches),
+                InputKind::Length(2, MAX_PIVOTS / 2),
+            )
+            .with_default(InputValue::Length(d.touches))));
+        }
+        if has_pole {
+            inputs.push(pd(StudyInput::new(
+                "pole",
+                "Pole %",
+                InputValue::Number(c.pole),
+                InputKind::Number(0.0, f64::MAX),
+            )
+            .with_default(InputValue::Number(d.pole))));
             inputs.extend(
                 [
                     number(
@@ -1686,21 +1962,86 @@ impl Indicator for ChartPatterns {
                         d.deviation,
                     ),
                     number("rollback", "Max rollback %", c.rollback, d.rollback),
-                    toggle("in_progress", "In Progress", c.in_progress, d.in_progress),
                 ]
                 .map(current),
             );
         }
+        let in_progress = toggle("in_progress", "In Progress", c.in_progress, d.in_progress);
+        inputs.push(if combined {
+            in_progress
+        } else {
+            current(in_progress)
+        });
         if self.scope.covers(PatternFamily::Reversal) {
+            inputs.push(pd(number("depth", "Depth %", c.depth, d.depth)));
+        }
+        if has_cup {
+            inputs.push(pd(number(
+                "handle",
+                "Handle pullback %",
+                c.handle,
+                d.handle,
+            )));
+        }
+        if matches!(
+            self.scope,
+            Scope::One(
+                FormationKind::DoubleTop
+                    | FormationKind::DoubleBottom
+                    | FormationKind::HeadAndShoulders
+                    | FormationKind::InverseHeadAndShoulders
+            )
+        ) {
+            inputs.push(current(
+                StudyInput::new(
+                    "trend_height",
+                    "Trend height %",
+                    InputValue::Number(c.trend_height),
+                    InputKind::Number(0.0, f64::MAX),
+                )
+                .with_default(InputValue::Number(d.trend_height)),
+            ));
+        }
+        if matches!(
+            self.scope,
+            Scope::One(FormationKind::DoubleTop | FormationKind::DoubleBottom)
+        ) {
+            let label = if self.scope == Scope::One(FormationKind::DoubleBottom) {
+                "Second bottom"
+            } else {
+                "Second top"
+            };
+            inputs.push(current(
+                StudyInput::new(
+                    "second_top",
+                    label,
+                    InputValue::Choice(self.second_top),
+                    InputKind::Choice(["Both", "Higher", "Lower"].map(String::from).into()),
+                )
+                .with_default(InputValue::Choice(0)),
+            ));
+        }
+        if matches!(
+            self.scope,
+            Scope::One(FormationKind::CupAndHandle | FormationKind::InvertedCupAndHandle)
+        ) {
             inputs.extend([
-                number("depth", "Depth %", c.depth, d.depth),
-                number("handle", "Handle pullback %", c.handle, d.handle),
+                current(toggle(
+                    "cup_trend",
+                    "Cup max rollback",
+                    c.cup_trend,
+                    d.cup_trend,
+                )),
+                number(
+                    "cup_rollback",
+                    "Cup max rollback %",
+                    c.cup_rollback,
+                    d.cup_rollback,
+                )
+                .shown_when("cup_trend", [1]),
             ]);
         }
-        if kinds
-            .iter()
-            .any(|kind| matches!(kind, FormationKind::TripleTop | FormationKind::TripleBottom))
-        {
+        if has_triple {
             inputs.extend(
                 [
                     number(
@@ -1719,14 +2060,14 @@ impl Indicator for ChartPatterns {
                 .map(current),
             );
         }
-        inputs.push(toggle(
+        inputs.push(pd(toggle(
             "original_calculation",
             "Original calculation",
             c.original_calculation,
             d.original_calculation,
-        ));
+        )));
         // A study of one formation has no toggle to switch it off.
-        if kinds.len() > 1 {
+        if combined {
             inputs.extend(kinds.iter().enumerate().map(|(k, kind)| {
                 StudyInput::new(
                     format!("patterns[{k}]"),
@@ -1766,6 +2107,11 @@ impl Indicator for ChartPatterns {
             ("intermediate_tolerance", InputValue::Number(v)) => {
                 self.config.intermediate_tolerance = v;
             }
+            ("trend_height", InputValue::Number(v)) => self.config.trend_height = v,
+            ("cup_rollback", InputValue::Number(v)) => self.config.cup_rollback = v,
+            ("second_top", InputValue::Choice(v)) => self.second_top = v,
+            ("pattern_defaults", InputValue::Toggle(on)) => self.pattern_defaults = on,
+            ("cup_trend", InputValue::Toggle(on)) => self.config.cup_trend = on,
             ("in_progress", InputValue::Toggle(on)) => self.config.in_progress = on,
             ("original_calculation", InputValue::Toggle(on)) => {
                 self.config.original_calculation = on;
@@ -1849,10 +2195,10 @@ impl Indicator for ChartPatterns {
             0
         };
         self.found.truncate(start);
-        let (config, scope, enabled) = (self.config, self.scope, self.enabled);
+        let (rules, scope, enabled) = (self.rules(), self.scope, self.enabled);
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
-                let events = state.advance(&config, scope, &enabled, bar);
+                let events = state.advance(&rules, scope, &enabled, bar);
                 self.found.push(events);
                 let marks = events.marks;
                 if marks == [0, 0] {
@@ -1870,7 +2216,20 @@ impl Indicator for ChartPatterns {
             use FormationStatus::*;
             self.drawings.clear();
             self.drawing_plots.clear();
-            let formations = self.formations();
+            let formations: Vec<_> = self
+                .formations()
+                .into_iter()
+                .filter(|f| {
+                    !matches!(
+                        f.kind,
+                        FormationKind::DoubleTop | FormationKind::DoubleBottom
+                    ) || match self.second_top {
+                        1 => f.anchors[2].1 >= f.anchors[0].1,
+                        2 => f.anchors[2].1 <= f.anchors[0].1,
+                        _ => true,
+                    }
+                })
+                .collect();
             let awaiting = |f: &Formation| matches!(f.status, Developing | Awaiting | InProgress);
             let last = formations
                 .iter()
@@ -1918,8 +2277,13 @@ impl Indicator for ChartPatterns {
                     _ => 2,
                 };
                 let name = formation.kind.label();
-                let legs = formation.anchors.len() - 1;
-                let path = formation.anchors.windows(2).enumerate().map(|(leg, ends)| {
+                let points: Vec<_> = formation
+                    .trend_start
+                    .into_iter()
+                    .chain(formation.anchors.iter().copied())
+                    .collect();
+                let legs = points.len() - 1;
+                let path = points.windows(2).enumerate().map(|(leg, ends)| {
                     let plot = if formation.status == InProgress && leg + 1 == legs {
                         5
                     } else {
@@ -2210,6 +2574,12 @@ mod tests {
         ChartPatterns::new(PatternFamily::Continuation).with_geometry(3, 8..=120, 1.0, 2)
     }
 
+    /// The reversal family with the swings its fixtures are drawn for: pivots of 3 bars on
+    /// each side, formations of 10 to 200 bars and shared inputs without a trend rule.
+    fn reversal() -> ChartPatterns {
+        ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 3.0, 2)
+    }
+
     /// Every formation, with pivots of 3 bars on each side and formations of up to 200 bars.
     fn all_patterns() -> ChartPatterns {
         ChartPatterns::all().with_geometry(3, 8..=200, 1.0, 2)
@@ -2279,7 +2649,7 @@ mod tests {
         assert!(formations.iter().all(|f| f.kind != BullFlag));
 
         // A swing strength at the input's upper bound finds no pivot instead of overflowing.
-        let mut wide = ChartPatterns::new(PatternFamily::Continuation);
+        let mut wide = continuation();
         wide.set_input("strength", InputValue::Length(usize::MAX))
             .unwrap();
         assert!(found(&mut wide, &path(&BULL_FLAG)).is_empty());
@@ -2297,9 +2667,9 @@ mod tests {
             [(Some(Bearish), Some(26))]
         );
 
-        // A flag or pennant, alone, in its family or among all formations, opens with pivots of 5
-        // bars on each side and formations of up to 600 bars; the other formations keep 3 bars
-        // and 120 or 200.
+        // Every chart pattern study opens with pivots of 5 bars on each side; flags, pennants,
+        // the continuation family and all formations together allow up to 600 bars, other
+        // continuation studies 120 and reversal studies 200.
         let factory = crate::studies::IndicatorFactory::new();
         for (name, strength, longest) in [
             ("Bull Flag", 5, 600),
@@ -2308,9 +2678,9 @@ mod tests {
             ("Bear Pennant", 5, 600),
             ("Continuation Chart Patterns", 5, 600),
             ("All Chart Patterns", 5, 600),
-            ("Rectangle", 3, 120),
-            ("Reversal Chart Patterns", 3, 200),
-            ("Triple Top", 3, 200),
+            ("Rectangle", 5, 120),
+            ("Reversal Chart Patterns", 5, 200),
+            ("Triple Top", 5, 200),
         ] {
             let inputs = factory.create(name).unwrap().inputs();
             for (id, length) in [("strength", strength), ("max_length", longest)] {
@@ -2442,6 +2812,7 @@ mod tests {
                     (20, 127.0),
                     (25, 119.0)
                 ],
+                trend_start: None,
                 boundaries: vec![[(10, 130.0), (28, 124.6)], [(10, 123.5), (28, 118.1)]],
                 confirmed_at: Some(28),
                 target: Some(154.6),
@@ -2469,6 +2840,7 @@ mod tests {
                     (20, 127.0),
                     (25, 119.0)
                 ],
+                trend_start: None,
                 boundaries: vec![[(10, 130.0), (26, 125.2)], [(10, 123.5), (26, 118.7)]],
                 confirmed_at: None,
                 target: None,
@@ -2492,9 +2864,12 @@ mod tests {
     }
 
     const DOUBLE_TOP: [f64; 5] = [100.0, 120.0, 105.0, 119.0, 60.0];
+    const DOUBLE_TOP_TREND: [f64; 6] = [110.0, 100.0, 120.0, 105.0, 119.0, 60.0];
     const TRIPLE_TOP: [f64; 7] = [100.0, 120.0, 105.0, 119.5, 105.5, 119.0, 60.0];
     const HEAD_AND_SHOULDERS: [f64; 7] = [100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 80.0];
+    const SHOULDERS_TREND: [f64; 8] = [105.0, 100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 80.0];
     const CUP: [f64; 8] = [110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 114.0, 130.0];
+    const CUP_TREND: [f64; 9] = [85.0, 80.0, 120.0, 104.0, 100.0, 104.0, 119.0, 114.0, 130.0];
     const V_CUP: [f64; 8] = [110.0, 120.0, 110.0, 100.0, 109.5, 119.0, 114.0, 130.0];
     const NARROW_CUP: [f64; 7] = [110.0, 120.0, 101.0, 100.0, 119.0, 114.0, 130.0];
 
@@ -2675,6 +3050,11 @@ mod tests {
         for (label, kind, bars, status, confirmed, target, resolved) in cases {
             let mut study = ChartPatterns::only(kind);
             study.set_input("strength", InputValue::Length(3)).unwrap();
+            if matches!(kind, DoubleTop | HeadAndShoulders) {
+                study
+                    .set_input("trend_height", InputValue::Number(0.0))
+                    .unwrap();
+            }
             let formations = found(&mut study, &bars);
             assert_eq!(formations.len(), 1, "{label}");
             let found_at = match kind {
@@ -2842,6 +3222,7 @@ mod tests {
                 for patterns in 0..4 {
                     for targets in 0..4 {
                         let mut study = ChartPatterns::only(kind);
+                        study.set_input("strength", InputValue::Length(3)).unwrap();
                         study
                             .set_input("pattern_filter", InputValue::Choice(patterns))
                             .unwrap();
@@ -2912,6 +3293,49 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+        // Second top / Second bottom filters double-top and double-bottom drawings by the second
+        // extreme's price relative to the first, leaving `formations()` unchanged.
+        for (kind, anchors, expected) in [
+            (
+                FormationKind::DoubleTop,
+                vec![110.0, 100.0, 120.0, 105.0, 119.0, 60.0],
+                [true, false, true],
+            ),
+            (
+                FormationKind::DoubleTop,
+                vec![110.0, 100.0, 120.0, 105.0, 120.0, 60.0],
+                [true, true, true],
+            ),
+            (
+                FormationKind::DoubleTop,
+                vec![110.0, 100.0, 120.0, 105.0, 121.0, 60.0],
+                [true, true, false],
+            ),
+            (
+                FormationKind::DoubleBottom,
+                mirror(&[110.0, 100.0, 120.0, 105.0, 119.0, 60.0]),
+                [true, true, false],
+            ),
+        ] {
+            let bars = path(&anchors);
+            for (choice, drawn) in expected.into_iter().enumerate() {
+                let mut study = ChartPatterns::only(kind);
+                study
+                    .set_input("second_top", InputValue::Choice(choice))
+                    .unwrap();
+                study.calculate(&bars);
+                let has_drawing = study
+                    .drawings()
+                    .iter()
+                    .any(|d| d.label.as_deref() == Some(kind.label()));
+                assert_eq!(has_drawing, drawn, "{kind:?} {anchors:?} choice {choice}");
+                assert_eq!(
+                    study.formations().iter().filter(|f| f.kind == kind).count(),
+                    1,
+                    "{kind:?} formations choice {choice}"
+                );
             }
         }
     }
@@ -3094,10 +3518,7 @@ mod tests {
         use FormationKind::*;
         use PatternDirection::*;
         for (label, anchors, kind, expected) in reversal_cases() {
-            let formations = found(
-                &mut ChartPatterns::new(PatternFamily::Reversal),
-                &path(&anchors),
-            );
+            let formations = found(&mut reversal(), &path(&anchors));
             let got: Vec<_> = formations
                 .iter()
                 .filter(|f| f.kind == kind && f.confirmed_at.is_some())
@@ -3108,10 +3529,7 @@ mod tests {
 
         // The double top without a break is developing, with only its neckline as boundary,
         // ending on the last bar.
-        let formations = found(
-            &mut ChartPatterns::new(PatternFamily::Reversal),
-            &path(&[100.0, 120.0, 105.0, 119.0, 112.0]),
-        );
+        let formations = found(&mut reversal(), &path(&[100.0, 120.0, 105.0, 119.0, 112.0]));
         let double: Vec<_> = formations.iter().filter(|f| f.kind == DoubleTop).collect();
         assert_eq!(double.len(), 1);
         assert_eq!(double[0].status, FormationStatus::Developing);
@@ -3121,10 +3539,7 @@ mod tests {
 
         // A head and shoulders with a sloping neckline through (10, 100) and (20, 101) breaks
         // it where the line is, 101.7 on bar 27, but is known only on bar 28.
-        let formations = found(
-            &mut ChartPatterns::new(PatternFamily::Reversal),
-            &path(&HEAD_AND_SHOULDERS),
-        );
+        let formations = found(&mut reversal(), &path(&HEAD_AND_SHOULDERS));
         let shoulders = formations
             .iter()
             .find(|f| f.kind == HeadAndShoulders)
@@ -3189,7 +3604,7 @@ mod tests {
                 (TripleTop, Bearish, anchors.clone()),
                 (TripleBottom, Bullish, mirror(&anchors)),
             ] {
-                let mut study = ChartPatterns::new(PatternFamily::Reversal);
+                let mut study = reversal();
                 for (id, value) in inputs.clone() {
                     study.set_input(id, value).unwrap();
                 }
@@ -3229,7 +3644,7 @@ mod tests {
             for (label, anchors, _, _) in cases {
                 let mut one_family = match family {
                     PatternFamily::Continuation => continuation(),
-                    PatternFamily::Reversal => ChartPatterns::new(family),
+                    PatternFamily::Reversal => reversal(),
                 };
                 let mut all = ChartPatterns::all();
                 for input in one_family.inputs() {
@@ -3357,12 +3772,18 @@ mod tests {
         for (name, extra) in [
             (
                 "Double Top",
-                &["depth", "handle", "original_calculation"] as &[&str],
+                &[
+                    "tolerance",
+                    "in_progress",
+                    "depth",
+                    "trend_height",
+                    "second_top",
+                    "original_calculation",
+                ] as &[&str],
             ),
             (
                 "Bull Flag",
                 &[
-                    "touches",
                     "pole",
                     "deviation",
                     "rollback",
@@ -3373,8 +3794,9 @@ mod tests {
             (
                 "Triple Top",
                 &[
+                    "tolerance",
+                    "in_progress",
                     "depth",
-                    "handle",
                     "tops_tolerance",
                     "intermediate_tolerance",
                     "original_calculation",
@@ -3384,17 +3806,16 @@ mod tests {
             let single = factory.create(name).unwrap();
             let ids: Vec<_> = single.inputs().into_iter().map(|input| input.id).collect();
             assert_eq!(
-                ids[..6],
+                ids[..5],
                 [
                     "pattern_filter",
                     "price_targets",
                     "strength",
                     "min_length",
                     "max_length",
-                    "tolerance"
                 ]
             );
-            assert_eq!(ids[6..], *extra, "{name}");
+            assert_eq!(ids[5..], *extra, "{name}");
             let single = ConfiguredStudy::new(single);
             let mut restored = StudyTemplate::from_study(&single).create().unwrap();
             assert_eq!(restored.name(), name);
@@ -3402,10 +3823,10 @@ mod tests {
                 StudyTemplate::from_study(restored.as_ref()).inputs,
                 StudyTemplate::from_study(&single).inputs
             );
-            // The flag's pivots of 5 bars on each side know its last low on bar 30.
+            // Pivots of 5 bars on each side know the last anchor 5 bars later.
             let (anchors, line, bar, text): (&[f64], _, _, _) = match name {
-                "Double Top" => (&DOUBLE_TOP, 1, 18, "DT"),
-                "Triple Top" => (&TRIPLE_TOP, 1, 28, "TT"),
+                "Double Top" => (&DOUBLE_TOP_TREND, 1, 25, "DT"),
+                "Triple Top" => (&TRIPLE_TOP, 1, 30, "TT"),
                 _ => (&BULL_FLAG, 0, 30, "BF"),
             };
             restored.calculate(&path(anchors));
@@ -3417,20 +3838,36 @@ mod tests {
     /// confirmed by then and no others, and updating bar by bar equals a fresh calculation.
     #[test]
     fn prefixes_and_incremental_updates_agree_with_the_full_history() {
-        use PatternFamily::{Continuation, Reversal};
-        for (family, anchors) in [
-            (Continuation, BULL_FLAG.to_vec()),
-            (Continuation, [BULL_FLAG.as_slice(), &[160.0]].concat()),
-            (Continuation, RECTANGLE.to_vec()),
-            (Continuation, mirror(&ASCENDING)),
-            (Reversal, TRIPLE_TOP.to_vec()),
-            (Reversal, HEAD_AND_SHOULDERS.to_vec()),
-            (Reversal, mirror(&CUP)),
+        use PatternFamily::Continuation;
+        let flat = |at: usize, price| {
+            Bar::new(
+                Utc.timestamp_opt(at as i64 * 60, 0).unwrap(),
+                price,
+                price,
+                price,
+                price,
+                1.0,
+            )
+        };
+        let mut double_preview = path(&[110.0, 100.0, 120.0, 105.0, 119.0]);
+        double_preview.push(flat(21, 118.0));
+        double_preview.push(flat(22, 117.0));
+        let make_cont: fn() -> ChartPatterns = || ChartPatterns::new(Continuation);
+        let make_rev: fn() -> ChartPatterns = reversal;
+        let make_dt: fn() -> ChartPatterns = || ChartPatterns::only(FormationKind::DoubleTop);
+        for (make, bars) in [
+            (make_cont, path(&BULL_FLAG)),
+            (make_cont, path(&[BULL_FLAG.as_slice(), &[160.0]].concat())),
+            (make_cont, path(&RECTANGLE)),
+            (make_cont, path(&mirror(&ASCENDING))),
+            (make_rev, path(&TRIPLE_TOP)),
+            (make_rev, path(&HEAD_AND_SHOULDERS)),
+            (make_rev, path(&mirror(&CUP))),
+            (make_dt, double_preview.clone()),
         ] {
-            let bars = path(&anchors);
-            let full = found(&mut ChartPatterns::new(family), &bars);
+            let full = found(&mut make(), &bars);
             assert!(!full.is_empty());
-            let mut live = ChartPatterns::new(family);
+            let mut live = make();
             for k in 1..=bars.len() {
                 let confirmed = |formations: Vec<Formation>| -> Vec<Formation> {
                     formations
@@ -3438,7 +3875,7 @@ mod tests {
                         .filter(|f| f.confirmed_at.is_some())
                         .collect()
                 };
-                let replay = confirmed(found(&mut ChartPatterns::new(family), &bars[..k]));
+                let replay = confirmed(found(&mut make(), &bars[..k]));
                 let expected: Vec<_> = confirmed(full.clone())
                     .into_iter()
                     .filter(|f| f.confirmed_at.unwrap() < k)
@@ -3452,9 +3889,34 @@ mod tests {
                     .collect();
                 assert_eq!(replay, expected, "prefix {k}");
                 live.update(&bars[..k], k - 1);
-                let fresh = found(&mut ChartPatterns::new(family), &bars[..k]);
+                let fresh = found(&mut make(), &bars[..k]);
                 assert_eq!(live.formations(), fresh, "update at {k}");
             }
+        }
+
+        // Non-flag formations also preview In Progress with one stand-in point after the last
+        // confirmed pivot, suppressed when In Progress is off or Original calculation is on.
+        assert_eq!(
+            found(&mut make_dt(), &double_preview),
+            [Formation {
+                kind: FormationKind::DoubleTop,
+                status: FormationStatus::InProgress,
+                direction: Some(PatternDirection::Bearish),
+                anchors: vec![(10, 120.0), (15, 105.0), (20, 119.0)],
+                trend_start: Some((5, 100.0)),
+                boundaries: vec![[(10, 105.0), (22, 105.0)]],
+                confirmed_at: None,
+                target: None,
+                resolved_at: None,
+            }]
+        );
+        for (id, value) in [
+            ("in_progress", InputValue::Toggle(false)),
+            ("original_calculation", InputValue::Toggle(true)),
+        ] {
+            let mut study = make_dt();
+            study.set_input(id, value).unwrap();
+            assert_eq!(found(&mut study, &double_preview), [], "{id}");
         }
 
         // A flag in progress follows the bars after its fourth pivot as they arrive: its last
@@ -3472,16 +3934,6 @@ mod tests {
                 .collect()
         };
         let pivots = |tip| vec![(5, 100.0), (10, 130.0), (15, 122.0), (20, 127.0), tip];
-        let flat = |at: usize, price| {
-            Bar::new(
-                Utc.timestamp_opt(at as i64 * 60, 0).unwrap(),
-                price,
-                price,
-                price,
-                price,
-                1.0,
-            )
-        };
         let full = path(&BULL_FLAG);
         let mut bars = full[..26].to_vec();
         let mut live = continuation();
@@ -3592,6 +4044,7 @@ mod tests {
             (25, 119.0),
         ];
         let double = [(5, 120.0), (10, 105.0), (15, 119.0)];
+        let double_trend = [(5, 100.0), (10, 120.0), (15, 105.0), (20, 119.0)];
         let shoulders = [
             (5, 110.0),
             (10, 100.0),
@@ -3602,9 +4055,8 @@ mod tests {
         let cup = [(5, 120.0), (15, 100.0), (25, 119.0), (30, 114.0)];
         let rectangle = [(5, 110.0), (10, 100.0), (15, 110.5), (20, 100.5)];
         let wedge = [(5, 110.0), (10, 102.0), (15, 114.0), (20, 108.0)];
-        let reversal = || ChartPatterns::new(PatternFamily::Reversal);
         // A label, the study, its bars, the formation's name, the plot of its boundaries, its
-        // anchors and whether its last leg is in progress.
+        // price line points and whether its last leg is in progress.
         type Row<'a> = (
             &'static str,
             ChartPatterns,
@@ -3614,7 +4066,7 @@ mod tests {
             &'a [(usize, f64)],
             bool,
         );
-        let rows: [Row<'_>; 8] = [
+        let rows: [Row<'_>; 9] = [
             (
                 "confirmed flag",
                 continuation(),
@@ -3640,6 +4092,15 @@ mod tests {
                 "Double Top",
                 1,
                 &double,
+                false,
+            ),
+            (
+                "double top with trend",
+                ChartPatterns::only(FormationKind::DoubleTop),
+                path(&DOUBLE_TOP_TREND),
+                "Double Top",
+                1,
+                &double_trend,
                 false,
             ),
             (
@@ -3721,5 +4182,356 @@ mod tests {
                 .collect();
             assert_eq!(drawn, expected, "{label}");
         }
+    }
+
+    /// Each chart pattern study shows only the inputs its detection rule reads, opens with 5-bar
+    /// pivots, and combined studies show only their filters, switches and pattern toggles while
+    /// Each pattern's defaults is on.
+    #[test]
+    fn chart_pattern_studies_declare_only_the_inputs_their_rules_read() {
+        use crate::studies::IndicatorFactory;
+        let factory = IndicatorFactory::new();
+        let p = ["pattern_filter", "price_targets"];
+        let g = ["strength", "min_length", "max_length"];
+        let e = ["original_calculation"];
+        let join = |parts: &[&[&str]]| -> Vec<String> {
+            parts
+                .iter()
+                .flat_map(|part| part.iter().map(|&id| id.to_owned()))
+                .collect()
+        };
+        let toggles =
+            |n: usize| -> Vec<String> { (0..n).map(|k| format!("patterns[{k}]")).collect() };
+        let combined_shown = |n: usize| -> Vec<String> {
+            let mut ids = join(&[&p, &["pattern_defaults", "in_progress"]]);
+            ids.extend(toggles(n));
+            ids
+        };
+        let rows: Vec<(&[&str], Vec<String>)> = vec![
+            (
+                &["Bull Flag", "Bear Flag", "Bull Pennant", "Bear Pennant"],
+                join(&[
+                    &p,
+                    &g,
+                    &["pole", "deviation", "rollback", "in_progress"],
+                    &e,
+                ]),
+            ),
+            (
+                &[
+                    "Rectangle",
+                    "Ascending Triangle",
+                    "Descending Triangle",
+                    "Symmetrical Triangle",
+                ],
+                join(&[&p, &g, &["tolerance", "touches", "in_progress"], &e]),
+            ),
+            (
+                &["Double Top", "Double Bottom"],
+                join(&[
+                    &p,
+                    &g,
+                    &[
+                        "tolerance",
+                        "in_progress",
+                        "depth",
+                        "trend_height",
+                        "second_top",
+                    ],
+                    &e,
+                ]),
+            ),
+            (
+                &["Triple Top", "Triple Bottom"],
+                join(&[
+                    &p,
+                    &g,
+                    &[
+                        "in_progress",
+                        "depth",
+                        "tops_tolerance",
+                        "intermediate_tolerance",
+                    ],
+                    &e,
+                ]),
+            ),
+            (
+                &["Head and Shoulders", "Inverse Head and Shoulders"],
+                join(&[
+                    &p,
+                    &g,
+                    &["tolerance", "in_progress", "depth", "trend_height"],
+                    &e,
+                ]),
+            ),
+            (
+                &["Cup and Handle", "Inverted Cup and Handle"],
+                join(&[
+                    &p,
+                    &g,
+                    &["tolerance", "in_progress", "depth", "handle", "cup_trend"],
+                    &e,
+                ]),
+            ),
+            (&["Continuation Chart Patterns"], combined_shown(8)),
+            (&["Reversal Chart Patterns"], combined_shown(8)),
+            (&["All Chart Patterns"], combined_shown(18)),
+        ];
+        for (names, expected) in rows {
+            for &name in names {
+                let study = factory.create(name).unwrap();
+                let inputs = study.inputs();
+                let shown: Vec<_> = inputs
+                    .iter()
+                    .filter(|input| input.is_shown(&inputs))
+                    .map(|input| input.id.clone())
+                    .collect();
+                assert_eq!(shown, expected, "{name}");
+                let strength = inputs.iter().find(|input| input.id == "strength").unwrap();
+                assert_eq!(strength.value, InputValue::Length(5), "{name} strength");
+                assert_eq!(
+                    strength.default,
+                    InputValue::Length(5),
+                    "{name} strength default"
+                );
+            }
+        }
+        let bottom = factory.create("Double Bottom").unwrap();
+        assert_eq!(
+            bottom
+                .inputs()
+                .iter()
+                .find(|input| input.id == "second_top")
+                .unwrap()
+                .label,
+            "Second bottom"
+        );
+        let mut cup = factory.create("Cup and Handle").unwrap();
+        cup.set_input("cup_trend", InputValue::Toggle(true))
+            .unwrap();
+        let cup_inputs = cup.inputs();
+        let cup_shown: Vec<_> = cup_inputs
+            .iter()
+            .filter(|input| input.is_shown(&cup_inputs))
+            .map(|input| input.id.as_str())
+            .collect();
+        let trend_at = cup_shown.iter().position(|&id| id == "cup_trend").unwrap();
+        assert_eq!(cup_shown.get(trend_at + 1), Some(&"cup_rollback"));
+
+        let mut all = factory.create("All Chart Patterns").unwrap();
+        all.set_input("pattern_defaults", InputValue::Toggle(false))
+            .unwrap();
+        let all_inputs = all.inputs();
+        let all_shown: Vec<_> = all_inputs
+            .iter()
+            .filter(|input| input.is_shown(&all_inputs))
+            .map(|input| input.id.clone())
+            .collect();
+        let mut expected_all = join(&[
+            &p,
+            &["pattern_defaults"],
+            &g,
+            &[
+                "tolerance",
+                "touches",
+                "pole",
+                "deviation",
+                "rollback",
+                "in_progress",
+                "depth",
+                "handle",
+                "tops_tolerance",
+                "intermediate_tolerance",
+            ],
+            &e,
+        ]);
+        expected_all.extend(toggles(18));
+        assert_eq!(all_shown, expected_all);
+    }
+
+    /// Single non-flag studies default to 5-bar pivots, double tops/bottoms and head and shoulders
+    /// enforce Trend height, cups enforce Cup max rollback when enabled, and combined studies
+    /// detect each formation with its own study's defaults unless Each pattern's defaults is off.
+    #[test]
+    fn formations_follow_their_own_trend_rollback_and_pivot_rules() {
+        use FormationKind::*;
+        use PatternDirection::*;
+        let at_half = [113.0, 112.5, 120.0, 105.0, 119.0, 60.0];
+        let below_half = [113.0, 112.6, 120.0, 105.0, 119.0, 60.0];
+        let mut short_shoulders = SHOULDERS_TREND;
+        short_shoulders[1] = 100.5;
+        let mut deep_cup = CUP_TREND;
+        deep_cup[1] = 81.0;
+        let wide_tops = [110.0, 100.0, 120.0, 105.0, 117.6, 60.0];
+        type Row = (
+            &'static str,
+            ChartPatterns,
+            Vec<f64>,
+            Vec<(&'static str, InputValue)>,
+            FormationKind,
+            Vec<(PatternDirection, usize)>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "double top after a trend",
+                ChartPatterns::only(DoubleTop),
+                DOUBLE_TOP_TREND.to_vec(),
+                vec![],
+                DoubleTop,
+                vec![(Bearish, 25)],
+            ),
+            (
+                "trend at half the height",
+                ChartPatterns::only(DoubleTop),
+                at_half.to_vec(),
+                vec![],
+                DoubleTop,
+                vec![(Bearish, 25)],
+            ),
+            (
+                "trend below half",
+                ChartPatterns::only(DoubleTop),
+                below_half.to_vec(),
+                vec![],
+                DoubleTop,
+                vec![],
+            ),
+            (
+                "no trend before",
+                ChartPatterns::only(DoubleTop),
+                DOUBLE_TOP.to_vec(),
+                vec![],
+                DoubleTop,
+                vec![],
+            ),
+            (
+                "5-bar pivots, no trend rule",
+                ChartPatterns::only(DoubleTop),
+                DOUBLE_TOP.to_vec(),
+                vec![("trend_height", InputValue::Number(0.0))],
+                DoubleTop,
+                vec![(Bearish, 20)],
+            ),
+            (
+                "double bottom at half",
+                ChartPatterns::only(DoubleBottom),
+                mirror(&at_half),
+                vec![],
+                DoubleBottom,
+                vec![(Bullish, 25)],
+            ),
+            (
+                "double bottom below half",
+                ChartPatterns::only(DoubleBottom),
+                mirror(&below_half),
+                vec![],
+                DoubleBottom,
+                vec![],
+            ),
+            (
+                "shoulders after a trend",
+                ChartPatterns::only(HeadAndShoulders),
+                SHOULDERS_TREND.to_vec(),
+                vec![],
+                HeadAndShoulders,
+                vec![(Bearish, 35)],
+            ),
+            (
+                "shoulders, short trend",
+                ChartPatterns::only(HeadAndShoulders),
+                short_shoulders.to_vec(),
+                vec![],
+                HeadAndShoulders,
+                vec![],
+            ),
+            (
+                "inverse shoulders",
+                ChartPatterns::only(InverseHeadAndShoulders),
+                mirror(&SHOULDERS_TREND),
+                vec![],
+                InverseHeadAndShoulders,
+                vec![(Bullish, 35)],
+            ),
+            (
+                "cup, check off",
+                ChartPatterns::only(CupAndHandle),
+                CUP_TREND.to_vec(),
+                vec![],
+                CupAndHandle,
+                vec![(Bullish, 40)],
+            ),
+            (
+                "cup gives back half",
+                ChartPatterns::only(CupAndHandle),
+                CUP_TREND.to_vec(),
+                vec![("cup_trend", InputValue::Toggle(true))],
+                CupAndHandle,
+                vec![(Bullish, 40)],
+            ),
+            (
+                "cup gives back more",
+                ChartPatterns::only(CupAndHandle),
+                deep_cup.to_vec(),
+                vec![("cup_trend", InputValue::Toggle(true))],
+                CupAndHandle,
+                vec![],
+            ),
+            (
+                "cup without a trend",
+                ChartPatterns::only(CupAndHandle),
+                CUP.to_vec(),
+                vec![("cup_trend", InputValue::Toggle(true))],
+                CupAndHandle,
+                vec![],
+            ),
+            (
+                "all, own defaults",
+                ChartPatterns::all(),
+                wide_tops.to_vec(),
+                vec![],
+                DoubleTop,
+                vec![(Bearish, 25)],
+            ),
+            (
+                "family, own defaults",
+                ChartPatterns::new(PatternFamily::Reversal),
+                wide_tops.to_vec(),
+                vec![],
+                DoubleTop,
+                vec![(Bearish, 25)],
+            ),
+            (
+                "all, shared inputs",
+                ChartPatterns::all(),
+                wide_tops.to_vec(),
+                vec![("pattern_defaults", InputValue::Toggle(false))],
+                DoubleTop,
+                vec![],
+            ),
+        ];
+        for (label, mut study, anchors, inputs, kind, expected) in rows {
+            for (id, value) in inputs {
+                study.set_input(id, value).unwrap();
+            }
+            let got: Vec<_> = found(&mut study, &path(&anchors))
+                .into_iter()
+                .filter(|f| f.kind == kind && f.confirmed_at.is_some())
+                .map(|f| (f.direction.unwrap(), f.confirmed_at.unwrap()))
+                .collect();
+            assert_eq!(got, expected, "{label}");
+        }
+        let with_trend = found(
+            &mut ChartPatterns::only(DoubleTop),
+            &path(&DOUBLE_TOP_TREND),
+        );
+        assert_eq!(with_trend[0].trend_start, Some((5, 100.0)));
+        let mut without_trend = ChartPatterns::only(DoubleTop);
+        without_trend
+            .set_input("trend_height", InputValue::Number(0.0))
+            .unwrap();
+        assert_eq!(
+            found(&mut without_trend, &path(&DOUBLE_TOP))[0].trend_start,
+            None
+        );
     }
 }

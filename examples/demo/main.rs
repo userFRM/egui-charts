@@ -412,10 +412,10 @@ mod tests {
         assert_eq!(h.state().chart.indicator_inputs(id), Some("34 55 13"));
     }
 
-    /// Indicators adds the flag and triple studies, whose legend opens their settings with the
-    /// inputs and path styles of their current rules, in both themes and a narrow window: Cancel
-    /// and Reset inputs drop edits, and Apply brings the inputs and the path's visibility to the
-    /// chart.
+    /// Indicators adds the flag, triple and double top studies, whose legend opens their settings
+    /// with the inputs and path styles of their current rules, in both themes and a narrow window:
+    /// Cancel and Reset inputs drop edits, and Apply brings the inputs and the path's visibility
+    /// to the chart.
     #[test]
     fn chart_pattern_controls_are_reachable() {
         use eframe::App;
@@ -447,6 +447,14 @@ mod tests {
                     ),
                 ],
                 None,
+            ),
+            (
+                "Double Top",
+                [
+                    ("Trend height %", "trend_height", 70.0),
+                    ("Depth %", "depth", 4.0),
+                ],
+                Some(("In Progress", "in_progress")),
             ),
         ];
         for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {

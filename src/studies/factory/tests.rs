@@ -345,6 +345,7 @@ fn catalogue_studies_are_distinct_except_shared_formulas() {
         // rules on three bars a side, which earlier saves keep, do.
         if name == "Continuation Chart Patterns" {
             for (id, value) in [
+                ("pattern_defaults", InputValue::Toggle(false)),
                 ("original_calculation", InputValue::Toggle(true)),
                 ("strength", InputValue::Length(3)),
                 ("max_length", InputValue::Length(120)),

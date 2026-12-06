@@ -849,7 +849,11 @@ fn derived_caption(study: &dyn Indicator) -> String {
         .iter()
         // Drawing filters leave the calculation and its saved caption unchanged.
         .filter(|input| {
-            !pattern_filters || !matches!(input.id.as_str(), "pattern_filter" | "price_targets")
+            !pattern_filters
+                || !matches!(
+                    input.id.as_str(),
+                    "pattern_filter" | "price_targets" | "second_top"
+                )
         })
         // List sizes, painted widths and minutes after midnight mean nothing alone; the study's
         // source goes below. A profile's volume source and Klinger's volume method stay out, so
