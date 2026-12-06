@@ -19,7 +19,7 @@ use egui_charts::widget::{SeriesId, ShortcutRequest};
 
 #[derive(Default)]
 pub(super) struct State {
-    panel: AlertsPanel,
+    pub(super) panel: AlertsPanel,
     dialog: AlertDialog,
     evaluator: Option<AlertEvaluator>,
 }
@@ -139,40 +139,39 @@ impl Terminal {
                     self.emit(Action::AlertDialog(action));
                 }
             }
-            Region::Chart if self.services.alerts.is_some() => {
-                let chart = self.chart();
-                let settings = &self.studies.settings.alerts;
-                let series = chart.series_settings().alerts;
-                if settings.show_alerts && series.visible {
-                    let mapping = chart.get_chart_mapping();
-                    let decimals = chart
-                        .instrument()
-                        .and_then(egui_charts::scales::instrument_price_precision)
-                        .map(usize::from)
-                        .unwrap_or(2);
-                    let currency = chart
-                        .instrument()
-                        .and_then(|i| i.currency.as_deref())
-                        .unwrap_or("");
-                    if let Some(alert) = egui_charts::chart::render_alert_levels(
-                        ui,
-                        &mapping,
-                        self.alerts.panel.alerts().iter().filter(|alert| {
-                            alert.symbol == chart.symbol() && alert.watchlist.is_none()
-                        }),
-                        series.color.unwrap_or(settings.alert_color),
-                        settings.show_alert_labels && series.labels,
-                        settings.show_active_only,
-                        |price| format!("{price:.decimals$} {currency}"),
-                    ) {
-                        self.emit(Action::AlertDialog(AlertDialogAction::Create(Box::new(
-                            alert,
-                        ))));
-                    }
-                }
-            }
             _ => {}
         }
+    }
+
+    pub(super) fn show_chart_alert_levels(
+        ui: &mut egui::Ui,
+        chart: &egui_charts::Chart,
+        alerts: &[Alert],
+        settings: &egui_charts::widget::settings::AlertsSettings,
+    ) -> Option<Alert> {
+        let series = chart.series_settings().alerts;
+        if !(settings.show_alerts && series.visible) {
+            return None;
+        }
+        let decimals = chart
+            .instrument()
+            .and_then(egui_charts::scales::instrument_price_precision)
+            .map(usize::from)
+            .unwrap_or(2);
+        let currency = chart
+            .instrument()
+            .and_then(|i| i.currency.as_deref())
+            .unwrap_or("");
+        chart.show_alert_levels(
+            ui,
+            alerts
+                .iter()
+                .filter(|alert| alert.symbol == chart.symbol() && alert.watchlist.is_none()),
+            series.color.unwrap_or(settings.alert_color),
+            settings.show_alert_labels && series.labels,
+            settings.show_active_only,
+            |price| format!("{price:.decimals$} {currency}"),
+        )
     }
 
     fn prepare_alert_dialog(&mut self) {
@@ -1609,5 +1608,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn alert_levels_draw_volume_study_and_inactive_charts() {
+        use egui_charts::model::{AlertSource, Instrument};
+        use egui_charts::studies::{RSI, Volume};
+        use egui_charts::ui::top_toolbar::{LayoutAction, TopToolbarAction};
+        use egui_charts::widget::ChartLayoutMode;
+
+        let engine = Arc::new(AlertEngine::new());
+        let mut terminal = Terminal::new(Arc::new(Feed::default()))
+            .with_symbol("OTHER")
+            .with_alerts(engine.clone());
+        terminal.run(Action::TopToolbar(TopToolbarAction::Layout(
+            LayoutAction::SelectGrid(ChartLayoutMode::TwoVertical),
+        )));
+        frames(&mut terminal);
+        terminal.activate_slot(1);
+        terminal.run(Action::SymbolPicked(Box::new(Instrument::new("SECOND"))));
+        frames(&mut terminal);
+        terminal.activate_slot(0);
+        let vol_id = terminal
+            .chart_mut()
+            .add_indicator(Box::new(Volume::new(20)));
+        let rsi_id = terminal.chart_mut().add_indicator(Box::new(RSI::new(1)));
+        frames(&mut terminal);
+
+        let mut vol_alert = Alert::new("OTHER", AlertCondition::Above(1.0));
+        vol_alert.name = "VolAlert".into();
+        vol_alert.source = AlertSource::Volume;
+        let mut rsi_alert = Alert::new("OTHER", AlertCondition::Above(50.0));
+        rsi_alert.name = "RsiAlert".into();
+        rsi_alert.source = AlertSource::Study {
+            id: rsi_id.0.to_string(),
+            output: 0,
+        };
+        let slot1_range = terminal.charts[1].get_chart_mapping().price.range();
+        let slot1_mid = (slot1_range.min + slot1_range.max) / 2.0;
+        let mut price_alert = Alert::new("SECOND", AlertCondition::Crossing(slot1_mid));
+        price_alert.name = "Slot1Alert".into();
+
+        for alert in [vol_alert, rsi_alert, price_alert] {
+            terminal.run(Action::AlertDialog(AlertDialogAction::Create(Box::new(
+                alert,
+            ))));
+        }
+        frames(&mut terminal);
+        let shown = frame(&mut terminal, SIZE, vec![]);
+
+        let vol_label = format!(
+            "VolAlert  {}",
+            terminal
+                .chart()
+                .indicators()
+                .find(|(id, _)| *id == vol_id)
+                .unwrap()
+                .1
+                .format_value(1.0)
+        );
+        let rsi_label = format!(
+            "RsiAlert  {}",
+            terminal
+                .chart()
+                .indicators()
+                .find(|(id, _)| *id == rsi_id)
+                .unwrap()
+                .1
+                .format_value(50.0)
+        );
+        let slot1_decimals = terminal.charts[1]
+            .instrument()
+            .and_then(egui_charts::scales::instrument_price_precision)
+            .map(usize::from)
+            .unwrap_or(2);
+        let price_label = format!("Slot1Alert  {slot1_mid:.slot1_decimals$} ");
+
+        let vol_ok = shown.painted_text_at(&vol_label).is_some();
+        let rsi_ok = shown.painted_text_at(&rsi_label).is_some();
+        let price_ok = shown.painted_text_at(&price_label).is_some();
+        assert!(
+            vol_ok && rsi_ok && price_ok,
+            "expected all alert levels drawn: vol({vol_label:?})={vol_ok}, rsi({rsi_label:?})={rsi_ok}, price({price_label:?})={price_ok}"
+        );
     }
 }
