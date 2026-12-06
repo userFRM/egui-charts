@@ -1950,6 +1950,10 @@ mod tests {
                         (None, None, None, None)
                     );
                     assert!(config.show_box && config.show_poc && !config.show_values);
+                    assert!(
+                        !config.candle_sides,
+                        "older profile drawings keep aggressor sides"
+                    );
                 }
                 assert!(
                     !serde_json::to_string(&stored.drawing)

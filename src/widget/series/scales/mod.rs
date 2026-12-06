@@ -696,11 +696,79 @@ impl Chart {
             .unwrap_or(if bar.close >= reference { up } else { down })
     }
 
-    /// The colour of the Range element labelled by `source`, in forming colours while it is
-    /// in progress. A flat element falls, as painted; an explicit price line colour wins.
-    /// Other chart types and selections without a displayed valued element return `None`.
-    pub(in crate::widget) fn range_value_color(&self, source: PriceLineSource) -> Option<Color32> {
-        if self.chart_type != ChartType::Range || !self.state.shows_elements() {
+    /// Whether the newest valued source bar is still open: short of its range on a range
+    /// interval, or not yet completed by the replay cursor on any other interval.
+    fn newest_bar_open(&self) -> bool {
+        let Some(last) = self
+            .state
+            .data()
+            .bars
+            .iter()
+            .rfind(|bar| !bar.is_whitespace())
+        else {
+            return false;
+        };
+        if let Some(crate::model::Timeframe::Range(ticks)) = self.timeframe {
+            let Some(tick) = self
+                .instrument()
+                .and_then(|instrument| instrument.tick_size)
+                .filter(|size| size.is_finite() && *size > 0.0)
+            else {
+                return false;
+            };
+            (last.high / tick).round() - (last.low / tick).round() < ticks.get() as f64
+        } else {
+            !self.replay_newest_closed()
+        }
+    }
+
+    /// Whether the main series' newest displayed element is still in progress and drawn in its
+    /// chart type's forming colours: the newest Range bar, the Line Break line the newest open
+    /// bar made, or the newest Candles bar on a range interval.
+    pub(in crate::widget) fn newest_forming(&self) -> bool {
+        match self.chart_type {
+            ChartType::Range => {
+                self.state.shows_elements()
+                    && crate::chart::rendering::candles::price_based::range_forming(
+                        &self.execution_ranges,
+                        &self.state.data().bars,
+                        self.state.revision(),
+                        &self.chart_type_params,
+                    )
+            }
+            ChartType::LineBreak => {
+                self.state.shows_elements()
+                    && self.state.shown().last().is_some_and(|line| {
+                        self.state
+                            .data()
+                            .bars
+                            .iter()
+                            .rfind(|bar| !bar.is_whitespace())
+                            .is_some_and(|bar| line.time == bar.time)
+                    })
+                    && self.newest_bar_open()
+            }
+            ChartType::Candles => {
+                matches!(self.timeframe, Some(crate::model::Timeframe::Range(_)))
+                    && self.newest_bar_open()
+            }
+            _ => false,
+        }
+    }
+
+    /// The colour of the main series' element labelled by `source` where its chart type colours
+    /// it apart: in forming colours while it is the Range bar, Line Break line or range interval
+    /// candle in progress, and, on Range charts, also when complete, a flat bar falling as
+    /// painted. An explicit price line colour wins, then a bar's own colour. Other chart types,
+    /// completed Line Break lines and candles, and selections without a displayed valued
+    /// element return `None`.
+    pub(in crate::widget) fn forming_value_color(
+        &self,
+        source: PriceLineSource,
+    ) -> Option<Color32> {
+        let range = self.chart_type == ChartType::Range && self.state.shows_elements();
+        let forming = self.newest_forming();
+        if !range && !forming {
             return None;
         }
         let elements = self.state.shown();
@@ -712,26 +780,46 @@ impl Chart {
             + elements[from..to]
                 .iter()
                 .rposition(|bar| !bar.is_whitespace())?;
+        let forming = forming && elements[at + 1..].iter().all(|bar| bar.is_whitespace());
+        if !range && !forming {
+            return None;
+        }
         let (mut up, mut down) = self.main_body_colors();
-        if at + 1 == elements.len()
-            && crate::chart::rendering::candles::price_based::range_forming(
-                &self.execution_ranges,
-                &self.state.data().bars,
-                self.state.revision(),
-                &self.chart_type_params,
-            )
-        {
-            let style = &self.chart_type_params.styles.range;
+        if forming {
+            let styles = &self.chart_type_params.styles;
+            let (forming_up, forming_down) = match self.chart_type {
+                ChartType::Range => (styles.range.forming_up, styles.range.forming_down),
+                ChartType::LineBreak => {
+                    (styles.line_break.forming_up, styles.line_break.forming_down)
+                }
+                _ => (styles.candles.forming_up, styles.candles.forming_down),
+            };
             (up, down) = (
-                crate::model::or_candle(style.forming_up, up),
-                crate::model::or_candle(style.forming_down, down),
+                crate::model::or_candle(forming_up, up),
+                crate::model::or_candle(forming_down, down),
             );
         }
         let bar = &elements[at];
+        let rising = match self.chart_type {
+            ChartType::Range => bar.close > bar.open,
+            ChartType::Candles
+                if self
+                    .chart_type_params
+                    .styles
+                    .candles
+                    .color_by_previous_close =>
+            {
+                !bar.is_whitespace()
+                    && bar.close >= crate::chart::rendering::candles::prev_close(elements, at)
+            }
+            // Rising Line Break lines close above their open, the first flat line too.
+            _ => bar.close >= bar.open,
+        };
         Some(
             self.main_series_style
                 .price_line_color
-                .unwrap_or(if bar.close > bar.open { up } else { down }),
+                .or_else(|| bar.colors.as_ref().and_then(|own| own.color))
+                .unwrap_or(if rising { up } else { down }),
         )
     }
 
@@ -742,7 +830,8 @@ impl Chart {
     /// Uses the series' price scale, pane and formatter, as last drawn. Visible selection
     /// includes bars cut by a plot edge, as rendering does. On price-based main charts,
     /// loaded selection uses stored bars and visible selection uses displayed elements.
-    /// Range colours follow the displayed bar, using forming colours while it is in progress.
+    /// Range, Line Break and range interval Candles colours follow the displayed element, in
+    /// forming colours while it is in progress.
     /// Returns `None` for absent series, studies, a selection without values, or before the
     /// pane is drawn. A close the scale cannot place, such as zero or a negative price on a
     /// logarithmic scale, also returns `None`.
@@ -768,7 +857,7 @@ impl Chart {
             };
             (
                 bar,
-                self.range_value_color(source)
+                self.forming_value_color(source)
                     .unwrap_or_else(|| self.main_value_color(bars, at)),
                 index,
             )

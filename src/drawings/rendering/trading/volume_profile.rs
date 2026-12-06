@@ -1,8 +1,8 @@
 //! Volume tools: anchored VWAP and the fixed range and anchored volume profiles
 
 use crate::data::{
-    FootprintBarView, FootprintView, ProfilePlacement, ProfileSource, StudyDataRequest,
-    VolumeProfile, VolumeProfileConfig,
+    FootprintBar, FootprintBarView, FootprintView, ProfilePlacement, ProfileSource,
+    StudyDataRequest, VolumeProfile, VolumeProfileConfig,
 };
 use crate::drawings::domain::Drawing;
 use crate::drawings::domain::DrawingToolType;
@@ -500,7 +500,11 @@ impl Drawing {
         if let (Some(flow), Some(start), Some(end)) = (view.executions, bars.first(), bars.last())
             && flow.span_is_complete(start.time, end.time)
         {
-            let executed = flow.profile(start.time, end.time);
+            let executed = if config.candle_sides {
+                candle_sided_profile(flow, bars)
+            } else {
+                flow.profile(start.time, end.time)
+            };
             let levels = executed.levels.keys();
             let config = match (tick, levels.clone().next(), levels.clone().next_back()) {
                 (Some(_), Some(&low), Some(&high)) => {
@@ -580,7 +584,9 @@ impl Drawing {
     /// with its [source](VolumeProfile::source): executed volume, in the drawing's rows as the
     /// volume profile studies group executions, when [`ChartView::executions`] holds complete
     /// bars in the selected span, including prepared bars before a missing join, else the finer
-    /// bars of [`ChartView::finer`], else the bar estimate. An estimate from a single chart bar
+    /// bars of [`ChartView::finer`], else the bar estimate. With
+    /// [`VolumeProfileConfig::candle_sides`], executed volume is split by each bar's direction
+    /// instead of its aggressor side. An estimate from a single chart bar
     /// counts it as up volume only when it closes above its open, so a bar that closes at its open
     /// is down volume; over two or more bars an unchanged close is up. Rows set in ticks take the
     /// tick size of [`ChartView::instrument`], or the row count without one. A row count draws the
@@ -1046,6 +1052,37 @@ fn finer_inputs<'a>(view: &ChartView<'a>, first: usize, bars: &[Bar]) -> Option<
         timeframe,
         clock,
     })
+}
+
+/// [`FootprintView::profile`] of the span of `bars`, with each held bar's executions on the side
+/// of the chart bar that opens its slot, as the volume profile studies count them by candle
+/// direction. Executions in a slot that no bar of the span opens keep their aggressor sides.
+fn candle_sided_profile(flow: FootprintView<'_>, bars: &[Bar]) -> FootprintBar {
+    let open = |time| flow.clock().bar_open(time);
+    let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+        return FootprintBar::empty(DateTime::UNIX_EPOCH);
+    };
+    let (first, last) = (open(first.time), open(last.time));
+    let mut profile = FootprintBar::empty(first);
+    if first <= last {
+        let mut candles = bars.iter().peekable();
+        for bar in flow.complete_bars(first..=last) {
+            while candles
+                .next_if(|candle| open(candle.time) < bar.time)
+                .is_some()
+            {}
+            // Peeked, not taken: prepared and raw parts of one slot share its candle.
+            let sided = candles
+                .peek()
+                .filter(|candle| open(candle.time) == bar.time)
+                .and_then(|candle| VolumeProfile::candle_sided(bar, candle, bars.len() == 1));
+            match &sided {
+                Some(sided) => profile.absorb_grouped(sided, 1),
+                None => profile.absorb_grouped(bar, 1),
+            }
+        }
+    }
+    profile
 }
 
 /// Replaces chart bars by the suggested finer bars inside them, when any are held in the span.
@@ -2862,6 +2899,120 @@ mod tests {
             let profile = drawing.volume_profile_of(&view).unwrap();
             assert_eq!(profile.source(), source, "{tool:?} at {anchors:?}");
             assert_close(profile.volume().iter().sum(), total);
+        }
+    }
+
+    /// With candle sides enabled, both volume profile drawings classify complete executions by
+    /// their chart bar's direction instead of aggressor side (single-bar flat down, multi-bar
+    /// flat up, unknown aggressors included, totals kept) for Up / down and Delta, while
+    /// incomplete spans still fall back to the bar estimate.
+    #[test]
+    fn candle_sides_count_drawing_executions_by_bar_direction() {
+        use crate::data::{Footprint, ProfileDisplay, ProfileSource, VolumeProfileConfig};
+        use crate::drawings::ChartPoint;
+        use crate::model::{BarClock, OrderSide, Tick, Timeframe};
+        let at = |minutes: i64| DateTime::from_timestamp(minutes * 60, 0).unwrap();
+        let bars = [
+            Bar::new(at(0), 10.0, 11.0, 10.0, 11.0, 5.0),
+            Bar::new(at(1), 11.0, 11.0, 10.0, 10.0, 6.0),
+            Bar::new(at(2), 10.5, 11.0, 10.0, 10.5, 3.0),
+            Bar::new(at(3), 10.0, 11.0, 10.0, 11.0, 4.0),
+        ];
+        let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
+        for (bar, price, size, side) in [
+            (1, 11.0, 4.0, Some(OrderSide::Buy)),
+            (1, 10.0, 2.0, None),
+            (2, 11.0, 3.0, Some(OrderSide::Buy)),
+            (3, 11.0, 4.0, Some(OrderSide::Sell)),
+        ] {
+            flow.push(&Tick::new(bars[bar].time, price, size, side))
+                .unwrap();
+        }
+        let view = ChartView {
+            price_formatter: None,
+            thousands_sep: None,
+            time_formatter: None,
+            bar_seconds: 0,
+            instrument: None,
+            bars: &bars,
+            revision: 0,
+            bar_to_x: &|x| x,
+            bar_spacing: 1.0,
+            price_to_y: &|price| price as f32,
+            y_to_price: &f64::from,
+            time_axis: true,
+            executions: Some((&flow).into()),
+            timeframe: None,
+            finer: &[],
+        };
+        let executed = ProfileSource::Executions { complete: true };
+        let fixed = DrawingToolType::FixedRangeVolumeProfile;
+        let anchored = DrawingToolType::AnchoredVolumeProfile;
+        for display in [ProfileDisplay::UpDown, ProfileDisplay::Delta] {
+            for candle_sides in [false, true] {
+                for (tool, anchors, off, on, total, source) in [
+                    (
+                        fixed,
+                        [3.0, 3.0].as_slice(),
+                        (0.0, 4.0),
+                        (4.0, 0.0),
+                        4.0,
+                        executed,
+                    ),
+                    (
+                        fixed,
+                        [2.0, 2.0].as_slice(),
+                        (3.0, 0.0),
+                        (0.0, 3.0),
+                        3.0,
+                        executed,
+                    ),
+                    (
+                        fixed,
+                        [1.0, 2.0].as_slice(),
+                        (7.0, 0.0),
+                        (3.0, 6.0),
+                        9.0,
+                        executed,
+                    ),
+                    (
+                        anchored,
+                        [1.0].as_slice(),
+                        (7.0, 4.0),
+                        (7.0, 6.0),
+                        13.0,
+                        executed,
+                    ),
+                    (
+                        fixed,
+                        [0.0, 1.0].as_slice(),
+                        (5.0, 6.0),
+                        (5.0, 6.0),
+                        11.0,
+                        ProfileSource::Estimated,
+                    ),
+                ] {
+                    let mut config = VolumeProfileConfig::drawing_default();
+                    config.display = display;
+                    config.candle_sides = candle_sides;
+                    let mut drawing = Drawing::new(1, tool);
+                    drawing.volume_profile = Some(config);
+                    drawing.chart_points = anchors
+                        .iter()
+                        .map(|&bar| ChartPoint::new(bar, 10.5))
+                        .collect();
+                    let profile = drawing.volume_profile_of(&view).unwrap();
+                    let (want_up, want_down) = if candle_sides { on } else { off };
+                    assert_eq!(
+                        profile.source(),
+                        source,
+                        "{display:?} candle_sides={candle_sides} {tool:?} {anchors:?}"
+                    );
+                    assert_close(profile.up().iter().sum(), want_up);
+                    assert_close(profile.down().iter().sum(), want_down);
+                    assert_close(profile.volume().iter().sum(), total);
+                }
+            }
         }
     }
 

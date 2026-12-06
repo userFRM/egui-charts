@@ -37,7 +37,9 @@
 //!
 //! - MACD line: blue ([`palette::BLUE`](crate::studies::palette::BLUE))
 //! - Signal line: orange ([`palette::ORANGE`](crate::studies::palette::ORANGE))
-//! - Histogram: teal above zero and red below, with lighter tints toward zero.
+//! - Histogram: teal above zero and red below, with lighter tints where it falls above zero or
+//!   rises below it. Each of the four states has its own colour in the Style tab; a flat or
+//!   first column counts as falling.
 //!
 //! # Example
 //!
@@ -168,6 +170,14 @@ impl Indicator for MACD {
             return None;
         }
         histogram_color(&self.values, bar, &self.colors[2..])
+    }
+
+    fn plot_variants(&self, line: usize) -> Vec<crate::studies::PlotVariant> {
+        histogram_variants(line, &self.colors[3..])
+    }
+
+    fn plot_variant(&self, line: usize, bar: usize) -> Option<usize> {
+        histogram_variant(&self.values, line, bar)
     }
 
     fn value_format(&self) -> crate::scales::StudyFormat {
@@ -314,21 +324,63 @@ impl Indicator for MACD {
     }
 }
 
-/// Column colour of a histogram in output line 2 from `shades`: rising and easing above zero,
-/// then falling and recovering below it.
+/// Names of the histogram states after the one its plot colour paints (rising at or above
+/// zero), in the order of the shades that follow the plot colour.
+const HISTOGRAM_STATES: [&str; 3] = [
+    "Falling above zero",
+    "Falling below zero",
+    "Rising below zero",
+];
+
+/// The state of the histogram in output line 2 at `bar`: 0 rising at or above zero, 1 falling,
+/// level or first at or above zero, 2 falling, level or first below zero, 3 rising below zero.
+/// Bars without a value are skipped when finding the previous one.
+fn histogram_state(values: &IndicatorValues, bar: usize) -> Option<usize> {
+    let value = values.value(2, bar)?;
+    let previous = (0..bar).rev().find_map(|bar| values.value(2, bar));
+    Some(if value >= 0.0 {
+        usize::from(!previous.is_some_and(|p| value > p))
+    } else {
+        2 + usize::from(previous.is_some_and(|p| value > p))
+    })
+}
+
+/// Column colour of a histogram in output line 2 from `shades`, one per [`histogram_state`].
 pub(super) fn histogram_color(
     values: &IndicatorValues,
     bar: usize,
     shades: &[Color32],
 ) -> Option<Color32> {
-    let value = values.value(2, bar)?;
-    let previous = (0..bar).rev().find_map(|bar| values.value(2, bar));
-    let slot = if value >= 0.0 {
-        usize::from(!previous.is_some_and(|p| value > p))
-    } else {
-        2 + usize::from(previous.is_some_and(|p| value > p))
-    };
-    shades.get(slot).copied()
+    shades.get(histogram_state(values, bar)?).copied()
+}
+
+/// The states of histogram plot `line` beside its plot colour, coloured from `shades`, the
+/// three shades after the plot colour. Other plots have none.
+pub(super) fn histogram_variants(
+    line: usize,
+    shades: &[Color32],
+) -> Vec<crate::studies::PlotVariant> {
+    if line != 2 {
+        return Vec::new();
+    }
+    HISTOGRAM_STATES
+        .into_iter()
+        .zip(shades)
+        .map(|(name, &color)| crate::studies::PlotVariant::new(name, color))
+        .collect()
+}
+
+/// The [`histogram_variants`] state of plot `line` at `bar`, or `None` for its plot colour,
+/// another plot and a bar without a value.
+pub(super) fn histogram_variant(
+    values: &IndicatorValues,
+    line: usize,
+    bar: usize,
+) -> Option<usize> {
+    if line != 2 {
+        return None;
+    }
+    histogram_state(values, bar)?.checked_sub(1)
 }
 
 #[cfg(test)]
@@ -427,5 +479,126 @@ mod tests {
             configured.restore_settings(&snapshot).unwrap();
             assert_eq!(colours(&configured), colours(&legacy));
         }
+    }
+
+    /// Each histogram state has its own colour in the Style tab, saved with the study and its
+    /// templates and undone with it. Saves from before keep their look: the four shades under
+    /// the default plot colour, every column in an explicit one.
+    #[test]
+    fn histogram_states_offer_four_saved_colours() {
+        use crate::studies::{IndicatorFactory, StudyTemplate};
+        use std::collections::HashSet;
+        // Sines of different periods give every state in the closes and in the volumes.
+        let bars: Vec<Bar> = (0..300)
+            .map(|i| {
+                let x = f64::from(i);
+                let close = 100.0 + 10.0 * (x / 9.0).sin();
+                let volume = 1_000.0 + 500.0 * (x / 7.0).sin();
+                let time = chrono::DateTime::from_timestamp(i64::from(i) * 60, 0).unwrap();
+                Bar::new(time, close, close + 1.0, close - 1.0, close, volume)
+            })
+            .collect();
+        let defaults = [
+            palette::HISTOGRAM_TEAL,
+            palette::LIGHT_TEAL,
+            palette::HISTOGRAM_RED,
+            palette::LIGHT_RED,
+        ];
+        let states = [
+            ("Falling above zero", palette::LIGHT_TEAL),
+            ("Falling below zero", palette::HISTOGRAM_RED),
+            ("Rising below zero", palette::LIGHT_RED),
+        ];
+        let new = [
+            Color32::from_rgb(0, 0, 128),
+            Color32::from_rgb(1, 2, 3),
+            Color32::from_rgb(1, 2, 4),
+            Color32::from_rgb(1, 2, 5),
+        ];
+        let drawn = |study: &dyn Indicator| -> Vec<Color32> {
+            (0..bars.len())
+                .filter(|&bar| study.plot_value(2, bar).is_some())
+                .map(|bar| study.plot_color(2, bar).unwrap())
+                .collect()
+        };
+        let factory = IndicatorFactory::new();
+        for name in ["MACD", "PPO", "PVO"] {
+            let mut study = ConfiguredStudy::new(factory.create(name).unwrap());
+            study.calculate(&bars);
+            let offered: Vec<_> = study.settings().plot_variants[2]
+                .iter()
+                .map(|variant| (variant.name.clone(), variant.color))
+                .collect();
+            let wanted: Vec<_> = states.iter().map(|&(n, c)| (n.to_owned(), c)).collect();
+            assert_eq!(offered, wanted, "{name}");
+            let before = drawn(&study);
+            assert_eq!(
+                before.iter().copied().collect::<HashSet<_>>(),
+                defaults.into_iter().collect(),
+                "{name}"
+            );
+            // Each control recolours exactly the columns of its own state.
+            let recoloured: Vec<_> = before
+                .iter()
+                .map(|colour| new[defaults.iter().position(|d| d == colour).unwrap()])
+                .collect();
+            let opening = study.snapshot_settings();
+            let mut edited = study.settings();
+            edited.plots[2].color = new[0];
+            for (variant, &colour) in edited.plot_variants[2].iter_mut().zip(&new[1..]) {
+                variant.color = colour;
+            }
+            study.apply_settings(&[], edited).unwrap();
+            study.calculate(&bars);
+            assert_eq!(drawn(&study), recoloured, "{name}");
+            let mut restored = StudyTemplate::from_study(&study).create().unwrap();
+            restored.calculate(&bars);
+            assert_eq!(drawn(restored.as_ref()), recoloured, "{name} template");
+            let changed = study.snapshot_settings();
+            study.restore_settings(&opening).unwrap();
+            study.calculate(&bars);
+            assert_eq!(drawn(&study), before, "{name} undo");
+            study.restore_settings(&changed).unwrap();
+            study.calculate(&bars);
+            assert_eq!(drawn(&study), recoloured, "{name} redo");
+            // Older saves omitted the states or listed none for each plot.
+            for variants in [Vec::new(), vec![Vec::new(); 3]] {
+                for saved in [palette::HISTOGRAM_TEAL, Color32::BLACK] {
+                    let mut old = StudyTemplate::from_study(&ConfiguredStudy::new(
+                        factory.create(name).unwrap(),
+                    ));
+                    old.settings.plots[2].color = saved;
+                    old.settings.plots[2].width = 3.5;
+                    old.settings.plot_variants = variants.clone();
+                    let mut restored = old.create().unwrap();
+                    restored.calculate(&bars);
+                    let expected = if saved == palette::HISTOGRAM_TEAL {
+                        before.clone()
+                    } else {
+                        vec![saved; before.len()]
+                    };
+                    assert_eq!(drawn(restored.as_ref()), expected, "{name} saved before");
+                    let widths: Vec<_> = restored
+                        .plot_variants(2)
+                        .iter()
+                        .map(|variant| variant.width)
+                        .collect();
+                    assert_eq!(widths, [3.5; 3], "{name} saved width");
+                }
+            }
+        }
+        // Saved on origin/main 46b1b4b27 with the Histogram colour edited to purple at width 2.
+        let saved: StudyTemplate = serde_json::from_str(r#"{"name":"MACD","inputs":[["fast_period",{"Length":12}],["slow_period",{"Length":26}],["signal_period",{"Length":9}],["oscillator_average",{"Choice":0}],["signal_average",{"Choice":0}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}],["closes_only",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.MACD.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[255,109,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[156,39,176,255],"width":2.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[60,62,67,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#).unwrap();
+        let mut restored = saved.create().unwrap();
+        restored.calculate(&bars);
+        // The histogram starts on bar 33 with lengths 12, 26 and 9.
+        let purple = Color32::from_rgb(156, 39, 176);
+        assert_eq!(drawn(restored.as_ref()), vec![purple; bars.len() - 33]);
+        let widths: Vec<_> = restored
+            .plot_variants(2)
+            .iter()
+            .map(|variant| variant.width)
+            .collect();
+        assert_eq!(widths, [2.0; 3]);
     }
 }

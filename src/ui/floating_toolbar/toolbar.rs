@@ -86,6 +86,9 @@ pub struct FloatingSelectionToolbar {
     /// Shared line start and end styles, each mixed when `None`; hidden when the followed
     /// drawing draws no line ends
     line_ends: Option<(Option<ArrowStyle>, Option<ArrowStyle>)>,
+    /// Whether every selected drawing whose line ends the toolbar edits is a curve or double
+    /// curve, whose line end menus also offer Circle
+    circle_ends: bool,
     /// Symbol and id of the drawing the toolbar follows
     selected: Option<(String, usize)>,
     /// What the toolbar last stayed clear of the drawing's label or readout card for: the
@@ -128,6 +131,7 @@ impl FloatingSelectionToolbar {
             width: None,
             line_style: None,
             line_ends: None,
+            circle_ends: false,
             selected: None,
             placed_for: None,
             colour_drag: false,
@@ -362,6 +366,12 @@ impl FloatingSelectionToolbar {
                 shared(chart, ends, |d| d.arrow_end_style),
             )
         });
+        self.circle_ends = shared(chart, ends, |d| {
+            matches!(
+                d.tool_type,
+                DrawingToolType::Curve | DrawingToolType::DoubleCurve
+            )
+        }) == Some(true);
         // Refresh context without reopening the menu or resetting its dismiss state.
         if !self.menu.is_open() {
             self.menu.open_on(ui.ctx(), chart, self.position, id);
@@ -658,12 +668,14 @@ impl FloatingSelectionToolbar {
                                                 action =
                                                     Some(FloatingToolbarAction::ChangeStyle(style));
                                             }
+                                            let circle = self.circle_ends;
                                             if let Some((start, end)) = &mut self.line_ends {
                                                 if line_end_select(
                                                     ui,
                                                     "selection_line_start",
                                                     "Line start",
                                                     start,
+                                                    circle,
                                                 ) && let Some(style) = *start
                                                 {
                                                     action = Some(
@@ -677,6 +689,7 @@ impl FloatingSelectionToolbar {
                                                     "selection_line_end",
                                                     "Line end",
                                                     end,
+                                                    circle,
                                                 ) && let Some(style) = *end
                                                 {
                                                     action = Some(
@@ -828,14 +841,19 @@ impl FloatingSelectionToolbar {
 }
 
 /// A dropdown named for hover and screen readers. Keep a host-set marker selectable beside
-/// Plain and Arrow, as the properties dialog does, and report only a changed selection.
+/// Plain and Arrow, and Circle on curves, as the properties dialog does, and report only a
+/// changed selection.
 fn line_end_select(
     ui: &mut Ui,
     id_salt: &str,
     label: &str,
     value: &mut Option<ArrowStyle>,
+    circle: bool,
 ) -> bool {
     let mut choices = vec![ArrowStyle::None, ArrowStyle::Arrow];
+    if circle {
+        choices.push(ArrowStyle::Circle);
+    }
     if let Some(style) = *value
         && !choices.contains(&style)
     {
@@ -1718,6 +1736,121 @@ mod tests {
             );
             assert!(chart.undo(), "{property}");
             assert_eq!(styles(&chart), original, "{property}");
+        }
+    }
+
+    /// The toolbar offers a Circle line end only when every selected drawing with line ends is a
+    /// curve or double curve; a pick reaches all of them in one undo step.
+    #[test]
+    fn curve_selections_offer_circle_line_ends() {
+        use crate::drawings::Drawing;
+        use crate::ui_kit::color_picker::tests::click;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        for (tools, offered) in [
+            ([DrawingToolType::Curve, DrawingToolType::DoubleCurve], true),
+            ([DrawingToolType::Curve, DrawingToolType::TrendLine], false),
+        ] {
+            let mut chart = Chart::new(crate::model::BarData::new());
+            for (id, tool) in (1..).zip(tools) {
+                let anchors = match tool {
+                    DrawingToolType::Curve => 3,
+                    DrawingToolType::DoubleCurve => 4,
+                    _ => 2,
+                };
+                let mut drawing = Drawing::new(id, tool);
+                drawing.completed = true;
+                drawing.points = (0..anchors)
+                    .map(|i| Pos2::new(100.0 + i as f32 * 60.0, 150.0 * id as f32))
+                    .collect();
+                drawing.chart_points = (0..anchors)
+                    .map(|i| ChartPoint::new(1.0 + i as f32, 105.0))
+                    .collect();
+                chart.drawings_mut().drawings.push(drawing);
+            }
+            chart.drawings_mut().select_drawings([1, 2]);
+            let mut toolbar = FloatingSelectionToolbar::new();
+            let mut frame = |chart: &mut Chart, events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(800.0, 600.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        toolbar.show_and_apply(ui, chart);
+                    },
+                )
+            };
+            let line_end = |output: &egui::FullOutput| {
+                output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.role() == egui::accesskit::Role::ComboBox
+                            && node.label() == Some("Line end")
+                    })
+                    .map(|(_, node)| node.clone())
+                    .expect("the toolbar shows Line end")
+            };
+            let text_pos = |output: &egui::FullOutput, label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .rev()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.pos + text.galley.size() / 2.0)
+                        }
+                        _ => None,
+                    })
+            };
+            for _ in 0..2 {
+                frame(&mut chart, vec![]).drop_without_applying_deltas();
+            }
+            let output = frame(&mut chart, vec![]);
+            let rect = line_end(&output).bounds().unwrap();
+            output.drop_without_applying_deltas();
+            frame(
+                &mut chart,
+                click(egui::pos2(
+                    (rect.x0 + rect.x1) as f32 / 2.0,
+                    (rect.y0 + rect.y1) as f32 / 2.0,
+                )),
+            )
+            .drop_without_applying_deltas();
+            let output = frame(&mut chart, vec![]);
+            assert!(text_pos(&output, "Arrow").is_some(), "{tools:?}: menu open");
+            let circle = text_pos(&output, "Circle");
+            output.drop_without_applying_deltas();
+            assert_eq!(circle.is_some(), offered, "{tools:?}");
+            let Some(circle) = circle else {
+                continue;
+            };
+            frame(&mut chart, click(circle)).drop_without_applying_deltas();
+            let ends = |chart: &Chart| {
+                chart
+                    .drawings()
+                    .drawings
+                    .iter()
+                    .map(|d| (d.arrow_start_style, d.arrow_end_style))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ends(&chart), [(ArrowStyle::None, ArrowStyle::Circle); 2]);
+            let output = frame(&mut chart, vec![]);
+            assert_eq!(line_end(&output).value(), Some("Circle"));
+            output.drop_without_applying_deltas();
+            assert!(chart.undo());
+            assert!(!chart.can_undo());
+            assert_eq!(ends(&chart), [(ArrowStyle::None, ArrowStyle::None); 2]);
         }
     }
 

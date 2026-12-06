@@ -677,6 +677,24 @@ impl ExportDialog {
                     .response
                     .labelled_by(label.id);
                     ui.end_row();
+                    let label = ui.label(l10n::text(ui.ctx(), "Time format"));
+                    ui.horizontal(|ui| {
+                        for (format, name) in [
+                            (crate::widget::DataTimeFormat::Rfc3339, "ISO time"),
+                            (crate::widget::DataTimeFormat::UnixSeconds, "UNIX timestamp"),
+                        ] {
+                            changed |= ui
+                                .radio_value(
+                                    &mut data.time_format,
+                                    format,
+                                    l10n::text(ui.ctx(), name),
+                                )
+                                .changed();
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                    ui.end_row();
                     if changed {
                         self.reset_status();
                     }
@@ -1073,6 +1091,7 @@ mod tests {
             "Source time",
             "Display time",
             "Added series OHLC",
+            "UNIX timestamp",
         ] {
             click(&mut h, label);
         }
@@ -1088,6 +1107,10 @@ mod tests {
         );
         assert!(config.data.include_hidden_studies && !config.data.include_values_past_last_bar);
         assert_eq!(config.data.values, crate::widget::DataValues::Displayed);
+        assert_eq!(
+            config.data.time_format,
+            crate::widget::DataTimeFormat::UnixSeconds
+        );
         assert_eq!(h.state().0.config.scope, ExportScope::Layout);
         h.state_mut().0.mark_success();
         click(&mut h, "Cancel");
@@ -1095,6 +1118,12 @@ mod tests {
         h.run_steps(2);
         assert_eq!(
             h.get_by_role_and_label(Role::CheckBox, "Hidden studies")
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        assert_eq!(
+            h.get_by_role_and_label(Role::RadioButton, "UNIX timestamp")
                 .accesskit_node()
                 .toggled(),
             Some(egui::accesskit::Toggled::True)

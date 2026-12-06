@@ -10,7 +10,8 @@ use egui::Color32;
 // ============================================================================
 
 /// Backgrounds of supplied extended and overnight bars. Colours include opacity; absent phase
-/// colours use the shared extended-session colour, whose placeholder follows the theme.
+/// colours use the shared extended-session colour, whose placeholder follows the theme. Futures
+/// instruments use one electronic-hours fill instead of the phase fills.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -32,6 +33,12 @@ pub struct SessionBackgroundSettings {
     /// Overnight fill; new settings use #D500F9 at 8% opacity, and `PLACEHOLDER` follows the
     /// theme accent at 16% opacity.
     pub overnight_hours_color: Color32,
+    /// Fill of a futures instrument's electronic trading hours, before and after regular hours;
+    /// new settings use #2196F3 at 8% opacity, and `PLACEHOLDER` follows the theme accent at 8%.
+    pub electronic_hours_color: Color32,
+    /// Highlight a futures instrument's electronic trading hours while session highlighting is
+    /// enabled.
+    pub shade_electronic_hours: bool,
 }
 
 impl Default for SessionBackgroundSettings {
@@ -46,6 +53,8 @@ impl Default for SessionBackgroundSettings {
             shade_postmarket: config.shade_postmarket,
             shade_overnight: config.shade_overnight,
             overnight_hours_color: config.overnight_hours_color,
+            electronic_hours_color: config.electronic_hours_color,
+            shade_electronic_hours: config.shade_electronic_hours,
         }
     }
 }
@@ -63,7 +72,9 @@ pub struct CandleColorConfig {
     pub color_by_previous_close: bool,
     /// Whether candle bodies are filled.
     pub show_body: bool,
-    /// Whether candle borders are drawn.
+    /// Whether candle borders are drawn. On for new settings; settings saved without this field
+    /// keep the borderless candles they showed.
+    #[serde(default)]
     pub show_border: bool,
     /// Whether candle wicks are drawn.
     pub show_wick: bool,
@@ -88,7 +99,7 @@ impl CandleColorConfig {
         Self {
             color_by_previous_close: false,
             show_body: true,
-            show_border: false,
+            show_border: true,
             show_wick: true,
             body_up: chart.candle_up,
             body_down: chart.candle_down,
@@ -149,14 +160,20 @@ pub struct StatusLineOptions {
     /// Retain the compact change choice through settings, templates and layouts.
     #[serde(default)]
     pub(crate) compact_legend_day_change: bool,
-    /// Whether the study rows' backdrop is shown; off keeps its opacity.
+    /// Whether the legend's backdrop is shown; off keeps its opacity.
     pub show_indicator_background: bool,
-    /// Opacity of the study rows' backdrop, from 0 to 100 percent.
+    /// Opacity of the legend's backdrop, from 0 to 100 percent. 50 for new settings; settings
+    /// saved without this field keep 60.
+    #[serde(default = "saved_backdrop_opacity")]
     pub indicator_background_opacity: u8,
 }
 
 fn saved_legend_volume() -> bool {
     true
+}
+
+fn saved_backdrop_opacity() -> u8 {
+    60
 }
 
 impl Default for StatusLineOptions {
@@ -179,7 +196,7 @@ impl Default for StatusLineOptions {
             compact_legend: true,
             compact_legend_day_change: true,
             show_indicator_background: true,
-            indicator_background_opacity: 60,
+            indicator_background_opacity: 50,
         }
     }
 }

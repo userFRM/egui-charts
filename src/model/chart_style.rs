@@ -403,6 +403,24 @@ pub struct CandlesStyle {
     /// Colour each candle by its close against the previous close instead of its open: rising
     /// when the close is at or above the last close before it.
     pub color_by_previous_close: bool,
+    /// Body colour of the candle in progress on a range interval, the newest candle until its
+    /// high and low lie the interval's range apart, while it rises. [`Color32::PLACEHOLDER`]
+    /// draws it in the rising body colour of completed candles, as documents saved before this
+    /// colour are drawn. On other intervals every candle is drawn as completed.
+    #[serde(default = "candle_body_color")]
+    pub forming_up: Color32,
+    /// Body colour of the candle in progress on a range interval while it falls.
+    /// [`Color32::PLACEHOLDER`] draws it in the falling body colour of completed candles.
+    #[serde(default = "candle_body_color")]
+    pub forming_down: Color32,
+    /// Border colour of the rising candle in progress on a range interval, drawn while candle
+    /// borders are. [`Color32::PLACEHOLDER`] draws it as completed rising candles' border.
+    #[serde(default = "candle_body_color")]
+    pub forming_border_up: Color32,
+    /// Border colour of the falling candle in progress on a range interval.
+    /// [`Color32::PLACEHOLDER`] draws it as completed falling candles' border.
+    #[serde(default = "candle_body_color")]
+    pub forming_border_down: Color32,
 }
 
 impl Default for CandlesStyle {
@@ -411,6 +429,25 @@ impl Default for CandlesStyle {
             body_visible: true,
             wick_visible: true,
             color_by_previous_close: false,
+            // Light green and light red, apart from the completed candles on dark and light charts.
+            forming_up: Color32::from_rgb(169, 220, 195),
+            forming_down: Color32::from_rgb(245, 166, 174),
+            forming_border_up: Color32::from_rgb(169, 220, 195),
+            forming_border_down: Color32::from_rgb(245, 166, 174),
+        }
+    }
+}
+
+impl CandlesStyle {
+    /// How a Candles chart drew before it had forming candle colours: the candle in progress in
+    /// the completed candle colours.
+    fn saved_without_forming() -> Self {
+        Self {
+            forming_up: Color32::PLACEHOLDER,
+            forming_down: Color32::PLACEHOLDER,
+            forming_border_up: Color32::PLACEHOLDER,
+            forming_border_down: Color32::PLACEHOLDER,
+            ..Self::default()
         }
     }
 }
@@ -746,7 +783,9 @@ impl PointFigureStyle {
 
 /// The Line Break chart's line colours and borders. A border colour left `None` draws the border
 /// in its line's colour (`up_color` or `down_color`, or the candle body colour for
-/// [`Color32::PLACEHOLDER`]) at full opacity, as a chart that has not set it.
+/// [`Color32::PLACEHOLDER`]) at full opacity, as a chart that has not set it. The line the newest
+/// bar makes stays unconfirmed while that bar is in progress and is drawn in the forming colours;
+/// a newer bar confirms it, and a move back that no longer makes it withdraws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -765,6 +804,24 @@ pub struct LineBreakStyle {
     pub border_up: Option<Color32>,
     /// Border of falling lines.
     pub border_down: Option<Color32>,
+    /// Fill of the line the newest bar makes while that bar is in progress, when it rises.
+    /// [`Color32::PLACEHOLDER`] draws it as completed rising lines, as documents saved before
+    /// this colour are drawn.
+    #[serde(default = "candle_body_color")]
+    pub forming_up: Color32,
+    /// Fill of the line the newest bar makes while that bar is in progress, when it falls.
+    /// [`Color32::PLACEHOLDER`] draws it as completed falling lines, as documents saved before
+    /// this colour are drawn.
+    #[serde(default = "candle_body_color")]
+    pub forming_down: Color32,
+    /// Border of that line when it rises, drawn while `border_visible` is on.
+    /// [`Color32::PLACEHOLDER`] draws it as completed rising lines' border.
+    #[serde(default = "candle_body_color")]
+    pub forming_border_up: Color32,
+    /// Border of that line when it falls, drawn while `border_visible` is on.
+    /// [`Color32::PLACEHOLDER`] draws it as completed falling lines' border.
+    #[serde(default = "candle_body_color")]
+    pub forming_border_down: Color32,
 }
 
 impl Default for LineBreakStyle {
@@ -775,16 +832,26 @@ impl Default for LineBreakStyle {
             border_visible: true,
             border_up: None,
             border_down: None,
+            // Light green and light red, apart from the completed lines on dark and light charts.
+            forming_up: Color32::from_rgb(169, 220, 195),
+            forming_down: Color32::from_rgb(245, 166, 174),
+            forming_border_up: Color32::from_rgb(169, 220, 195),
+            forming_border_down: Color32::from_rgb(245, 166, 174),
         }
     }
 }
 
 impl LineBreakStyle {
-    /// How a Line Break chart drew before it had colours of its own: in the candle body colours.
+    /// How a Line Break chart drew before it had colours of its own and forming line colours:
+    /// completed and unconfirmed lines alike in the candle body colours.
     fn saved_without_colors() -> Self {
         Self {
             up_color: Color32::PLACEHOLDER,
             down_color: Color32::PLACEHOLDER,
+            forming_up: Color32::PLACEHOLDER,
+            forming_down: Color32::PLACEHOLDER,
+            forming_border_up: Color32::PLACEHOLDER,
+            forming_border_down: Color32::PLACEHOLDER,
             ..Self::default()
         }
     }
@@ -938,6 +1005,7 @@ impl RangeStyle {
 /// let mut styles = ChartTypeStyles::default();
 /// let mut candles = CandlesStyle::default();
 /// candles.wick_visible = false;
+/// candles.forming_up = egui::Color32::BLUE;
 /// styles.candles = candles;
 /// let mut heikin = HeikinStyle::default();
 /// heikin.color_by_previous_close = true;
@@ -973,6 +1041,7 @@ impl RangeStyle {
 /// let mut line_break = LineBreakStyle::default();
 /// line_break.border_visible = false;
 /// line_break.down_color = egui::Color32::RED;
+/// line_break.forming_down = egui::Color32::RED;
 /// styles.line_break = line_break;
 /// let mut bars = BarsStyle::default();
 /// bars.up_color = egui::Color32::BLUE;
@@ -1031,7 +1100,9 @@ pub struct ChartTypeStyles {
     /// they were drawn.
     #[serde(deserialize_with = "read_hlc_area")]
     pub hlc_area: HlcAreaStyle,
-    /// Candles chart.
+    /// Candles chart. Documents saved before its forming candle colours draw the candle in
+    /// progress in the completed candle colours, as they were drawn.
+    #[serde(default = "CandlesStyle::saved_without_forming")]
     pub candles: CandlesStyle,
     /// Hollow candles chart.
     pub hollow: HollowStyle,
@@ -1059,8 +1130,8 @@ pub struct ChartTypeStyles {
     /// were drawn.
     #[serde(default = "RenkoStyle::saved_without_colors")]
     pub renko: RenkoStyle,
-    /// Line Break chart. Documents saved before its colours draw in the candle body colours, as
-    /// they were drawn.
+    /// Line Break chart. Documents saved before its colours and forming line colours draw in the
+    /// candle body colours and draw the unconfirmed line as completed, as they were drawn.
     #[serde(default = "LineBreakStyle::saved_without_colors")]
     pub line_break: LineBreakStyle,
     /// Kagi chart. Documents saved before its colours draw in the candle body colours, as they
@@ -1189,6 +1260,7 @@ impl ChartTypeStyles {
     /// The styles of a document saved before chart types had styles of their own.
     pub(super) fn saved_without_styles() -> Self {
         Self {
+            candles: CandlesStyle::saved_without_forming(),
             volume_candles: VolumeCandlesStyle::saved_without_style(),
             heikin: HeikinStyle::saved_without_style(),
             baseline: BaselineStyle::saved_flat(),
@@ -1283,6 +1355,52 @@ mod tests {
             for key in ["above_fill_at_base", "below_fill_at_base"] {
                 assert!(baseline[key].is_null(), "{saved} {key}");
             }
+        }
+
+        // Candles and Line Break entries, styles and parameters saved before forming colours.
+        let candles_entry: CandlesStyle = serde_json::from_value(serde_json::json!({
+            "body_visible": true,
+            "wick_visible": true,
+            "color_by_previous_close": false
+        }))
+        .unwrap();
+        for (saved, candles) in [
+            ("entry", candles_entry),
+            ("styles", styles.candles),
+            ("parameters", params.styles.candles),
+        ] {
+            assert_eq!(
+                [
+                    candles.forming_up,
+                    candles.forming_down,
+                    candles.forming_border_up,
+                    candles.forming_border_down,
+                ],
+                [Color32::PLACEHOLDER; 4],
+                "candles {saved}"
+            );
+        }
+        let lb_entry: LineBreakStyle = serde_json::from_value(serde_json::json!({
+            "border_visible": true,
+            "border_up": null,
+            "border_down": null
+        }))
+        .unwrap();
+        for (saved, lb) in [
+            ("entry", lb_entry),
+            ("styles", styles.line_break),
+            ("parameters", params.styles.line_break),
+        ] {
+            assert_eq!(
+                [
+                    lb.forming_up,
+                    lb.forming_down,
+                    lb.forming_border_up,
+                    lb.forming_border_down,
+                ],
+                [Color32::PLACEHOLDER; 4],
+                "line_break {saved}"
+            );
         }
     }
 

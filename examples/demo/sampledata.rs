@@ -242,6 +242,18 @@ pub fn us_equity_session() -> egui_charts::model::Session {
         .with_extended_windows([window((4, 0), (9, 30)), window((16, 0), (20, 0))])
 }
 
+/// Futures hours of the demo contracts: regular hours as [`us_equity_session`], and electronic
+/// hours over the rest of the week, weekends included, since the synthetic market never closes.
+pub fn futures_session() -> egui_charts::model::Session {
+    use chrono::{NaiveTime, Weekday::*};
+    use egui_charts::model::SessionWindow;
+    let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+    us_equity_session().with_extended_windows([
+        SessionWindow::new([Mon, Tue, Wed, Thu, Fri, Sat, Sun], at(16, 0), at(9, 30)),
+        SessionWindow::new([Sat, Sun], at(9, 30), at(16, 0)),
+    ])
+}
+
 /// The exchange zone of [`us_equity_session`], which follows daylight saving.
 pub fn us_equity_zone() -> egui_charts::model::TimezoneId {
     egui_charts::model::TimezoneId::named("America/New_York").expect("America/New_York is known")
