@@ -2173,3 +2173,198 @@ fn sar_strategy_inputs_keep_each_edit_in_either_order() {
         }
     }
 }
+
+#[test]
+fn strategy_plots_follow_runs_and_continuations_and_leave_with_the_strategy() {
+    let time = |minute: usize| DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(minute as i64);
+    let source: Vec<_> = (0..7)
+        .map(|i| {
+            let p = i as f64;
+            Bar::new(time(i), 11. + p, 12. + p, 10. + p, 11. + p, 1.0)
+        })
+        .collect();
+    let assert_close = |found: &[(DateTime<Utc>, f64)], expected: &[(usize, f64)], label: &str| {
+        assert_eq!(found.len(), expected.len(), "{label}: {found:?}");
+        for (&(t, v), &(minute, ev)) in found.iter().zip(expected) {
+            assert_eq!(t, time(minute), "{label}");
+            assert!((v - ev).abs() < 1e-9, "{label} at {minute}: {v} vs {ev}");
+        }
+    };
+
+    let mut tester = StrategyTester::default();
+    tester.select_strategy("Parabolic SAR").unwrap();
+    let mut settings = tester.settings().clone();
+    settings.start_time = Some(time(2));
+    tester.set_settings(settings).unwrap();
+    let mut h =
+        Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .build_ui_state(
+                |ui,
+                 (tester, bars, actions): &mut (
+                    StrategyTester,
+                    Vec<Bar>,
+                    Vec<StrategyTesterAction>,
+                )| {
+                    actions.extend(tester.show(ui, "TEST", Timeframe::Min1, bars));
+                },
+                (tester, source[..6].to_vec(), Vec::new()),
+            );
+    let run_with_history =
+        |h: &mut Harness<'_, (StrategyTester, Vec<Bar>, Vec<StrategyTesterAction>)>,
+         history: &[Bar]| {
+            h.state_mut().2.clear();
+            h.get_by_role_and_label(Role::Button, "Run").click();
+            h.run();
+            let request = h
+                .state()
+                .2
+                .iter()
+                .find_map(|action| match action {
+                    StrategyTesterAction::RequestHistory(request) => Some(request.clone()),
+                    _ => None,
+                })
+                .expect("start_time requests history");
+            h.state_mut().2.clear();
+            h.state_mut()
+                .0
+                .set_history(&request, history.to_vec(), Vec::new())
+                .unwrap();
+            h.run();
+        };
+
+    run_with_history(&mut h, &source[..6]);
+    assert!(!h.state().0.is_stale());
+    let [
+        StrategyTesterAction::Signals {
+            symbol: sig_symbol,
+            timeframe: sig_tf,
+            signals,
+        },
+        StrategyTesterAction::Plots {
+            symbol,
+            timeframe,
+            plots,
+        },
+    ] = h.state().2.as_slice()
+    else {
+        panic!("expected Signals then Plots, got {:?}", h.state().2);
+    };
+    assert_eq!((sig_symbol.as_str(), *sig_tf), ("TEST", Timeframe::Min1));
+    assert!(signals.is_empty());
+    assert_eq!((symbol.as_str(), *timeframe), ("TEST", Timeframe::Min1));
+    assert_eq!(plots.len(), 2);
+    assert_eq!(
+        (plots[0].id.as_str(), plots[0].name.as_str()),
+        ("sar", "Current SAR")
+    );
+    assert_eq!(
+        (plots[1].id.as_str(), plots[1].name.as_str()),
+        ("forecast_sar", "Forecast SAR")
+    );
+    assert_close(
+        &plots[0].points,
+        &[(2, 10.), (3, 10.16), (4, 10.4504), (5, 10.894368)],
+        "initial current",
+    );
+    assert_close(
+        &plots[1].points,
+        &[(2, 10.16), (3, 10.4504), (4, 10.894368), (5, 11.5049312)],
+        "initial forecast",
+    );
+
+    // Appending bar 6 continues the run and refreshes both series.
+    h.state_mut().2.clear();
+    h.state_mut().1 = source.clone();
+    h.run();
+    assert!(!h.state().0.is_stale());
+    match h.state().2.last() {
+        Some(StrategyTesterAction::Plots {
+            symbol,
+            timeframe,
+            plots,
+        }) => {
+            assert_eq!((symbol.as_str(), *timeframe), ("TEST", Timeframe::Min1));
+            assert_close(
+                &plots[0].points,
+                &[
+                    (2, 10.),
+                    (3, 10.16),
+                    (4, 10.4504),
+                    (5, 10.894368),
+                    (6, 11.5049312),
+                ],
+                "continued current",
+            );
+            assert_close(
+                &plots[1].points,
+                &[
+                    (2, 10.16),
+                    (3, 10.4504),
+                    (4, 10.894368),
+                    (5, 11.5049312),
+                    (6, 12.284339456),
+                ],
+                "continued forecast",
+            );
+        }
+        other => panic!("expected continuation Plots, got {other:?}"),
+    }
+
+    // Idle frames and input edits keep the stale plots without emitting removals.
+    h.state_mut().2.clear();
+    h.run();
+    assert!(h.state().2.is_empty(), "idle frame emits nothing");
+    h.state_mut()
+        .0
+        .set_input("initial_af", InputValue::Number(0.04))
+        .unwrap();
+    h.run();
+    assert!(h.state().2.is_empty(), "input edit keeps stale plots");
+
+    // Replacing the strategy clears its plots once; a strategy without plots emits none.
+    h.state_mut()
+        .0
+        .select_strategy("Consecutive Up/Down")
+        .unwrap();
+    h.run();
+    assert_eq!(
+        h.state().2,
+        [StrategyTesterAction::Plots {
+            symbol: "TEST".into(),
+            timeframe: Timeframe::Min1,
+            plots: Vec::new(),
+        }]
+    );
+    h.state_mut().2.clear();
+    h.run();
+    assert!(h.state().2.is_empty(), "removal emits once");
+    run_with_history(&mut h, &source);
+    assert!(matches!(
+        h.state().2.as_slice(),
+        [StrategyTesterAction::Signals { .. }]
+    ));
+
+    // A host report (including clearing) removes the previous run's plots once.
+    h.state_mut().0.select_strategy("Parabolic SAR").unwrap();
+    h.run();
+    run_with_history(&mut h, &source);
+    assert!(matches!(
+        h.state().2.last(),
+        Some(StrategyTesterAction::Plots { plots, .. }) if plots.len() == 2
+    ));
+    h.state_mut().2.clear();
+    h.state_mut().0.set_report(None, &[]);
+    h.run();
+    assert_eq!(
+        h.state().2,
+        [StrategyTesterAction::Plots {
+            symbol: "TEST".into(),
+            timeframe: Timeframe::Min1,
+            plots: Vec::new(),
+        }]
+    );
+    h.state_mut().2.clear();
+    h.run();
+    assert!(h.state().2.is_empty(), "set_report removal emits once");
+}

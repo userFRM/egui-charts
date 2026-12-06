@@ -297,7 +297,7 @@ run within the same second get the same name.
 With `ui` and `strategies`, [`StrategyTester`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/strategy_report/struct.StrategyTester.html)
 keeps the engine and strategy of a completed Run. As `show` receives new closed bars, it
 continues the report to the same result as a fresh Run over the longer history and returns
-[`StrategyTesterAction::Signals`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/strategy_report/enum.StrategyTesterAction.html#variant.Signals) to replace the chart's fill markers. The report keeps its
+[`StrategyTesterAction::Signals`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/strategy_report/enum.StrategyTesterAction.html#variant.Signals) to replace the chart's fill markers. Runs of a strategy with [`Strategy::plots`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/strategies/trait.Strategy.html#method.plots) are followed by [`StrategyTesterAction::Plots`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/strategy_report/enum.StrategyTesterAction.html#variant.Plots), the series to draw beside those markers; an empty list removes them. The report keeps its
 open tab, buy-and-hold toggle, date range and selected entry when that entry remains;
 [`selected_trade`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/strategy_report/struct.StrategyTester.html#method.selected_trade) returns its index in the report's trades, so a chart highlight can
 follow it. A corrected processed chart bar rebuilds the run; a shorter history ends
