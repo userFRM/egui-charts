@@ -471,11 +471,13 @@ impl Candidate {
     }
 
     fn resolve(&self, close: f64, seq: usize, max_length: usize) -> Option<Outcome> {
-        if seq - self.anchors[0].position > max_length {
+        let upper = self.upper.at(seq);
+        let lower = self.lower.at(seq);
+        if seq - self.anchors[0].position > max_length || (self.from == 2 && upper <= lower) {
             Some(Outcome::Expire)
-        } else if close > self.upper.at(seq) {
+        } else if close > upper {
             Some(self.on_up)
-        } else if close < self.lower.at(seq) {
+        } else if close < lower {
             Some(self.on_down)
         } else {
             None
@@ -1433,7 +1435,7 @@ impl State {
 /// | Rising wedge | as the rectangle | neither boundary flat, both rise and the lower more steeply; confirms bearish below the lower boundary, fails above the upper |
 /// | Falling wedge | as the rectangle | neither boundary flat, both fall and the upper more steeply; confirms bullish above the upper boundary, fails below the lower |
 ///
-/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; fails below the cup's low |
+/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; an unbroken handle line reaching the cup's low drops the formation; fails below the cup's low |
 /// | Inverted cup and handle | mirror | confirms bearish below the handle's rising trend line or below the lower rim |
 /// | Double top | high, low, high | the tops differ by at most `tolerance` percent of the height from the higher top to the valley; at least `min_length` bars apart; the valley at least `depth` percent of that height below the tops' mean; the neckline is the valley's low; confirms bearish below it, fails above the higher top by more than `tolerance` percent of that height |
 /// | Double bottom | mirror | the neckline is the valley's high; confirms bullish above it |
@@ -2679,6 +2681,15 @@ mod tests {
     const HANDLED_CUP: [f64; 10] = [
         110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 114.0, 117.0, 113.0, 130.0,
     ];
+    const CROSSED_HANDLE_BELOW_BASE: [f64; 11] = [
+        110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 110.0, 111.0, 101.0, 100.6, 99.75,
+    ];
+    const CROSSED_HANDLE_ABOVE_BASE: [f64; 11] = [
+        110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 110.0, 111.0, 101.0, 100.6, 100.0,
+    ];
+    const REACHED_BASE_HANDLE: [f64; 11] = [
+        110.0, 120.0, 104.0, 100.0, 104.0, 120.0, 110.0, 112.0, 101.0, 100.5, 100.25,
+    ];
     const V_CUP: [f64; 8] = [110.0, 120.0, 110.0, 100.0, 109.5, 119.0, 114.0, 130.0];
     const NARROW_CUP: [f64; 7] = [110.0, 120.0, 101.0, 100.0, 119.0, 114.0, 130.0];
 
@@ -3271,6 +3282,12 @@ mod tests {
             ("inverted cup and handle", mirror(&CUP), InvertedCupAndHandle, Some((Bearish, 33))),
             ("cup broken along its handle's line", flat(&HANDLED_CUP), CupAndHandle, Some((Bullish, 41))),
             ("inverted cup broken along its handle's line", mirror(&HANDLED_CUP), InvertedCupAndHandle, Some((Bearish, 41))),
+            ("cup whose handle line crosses its base with a close below the base", flat(&CROSSED_HANDLE_BELOW_BASE), CupAndHandle, None),
+            ("inverted cup whose handle line crosses its base with a close above the base", mirror(&CROSSED_HANDLE_BELOW_BASE), InvertedCupAndHandle, None),
+            ("cup whose handle line crosses its base before a break", flat(&CROSSED_HANDLE_ABOVE_BASE), CupAndHandle, None),
+            ("inverted cup whose handle line crosses its base before a break", mirror(&CROSSED_HANDLE_ABOVE_BASE), InvertedCupAndHandle, None),
+            ("cup whose handle line reaches its base", flat(&REACHED_BASE_HANDLE), CupAndHandle, None),
+            ("inverted cup whose handle line reaches its base", mirror(&REACHED_BASE_HANDLE), InvertedCupAndHandle, None),
             ("a handle high above its rim leaves the rim", vec![110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 114.0, 119.5, 113.0, 130.0], CupAndHandle, Some((Bullish, 43))),
             ("cup with a handle longer than half the cup", vec![110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 117.0, 115.5, 114.0, 130.0], CupAndHandle, Some((Bullish, 43))),
             ("V-shaped cup", V_CUP.to_vec(), CupAndHandle, None),
@@ -3315,6 +3332,23 @@ mod tests {
                     expected.into_iter().collect::<Vec<_>>(),
                     "{label} (shift {shift})"
                 );
+                for formation in &formations {
+                    if formation.boundaries.len() == 2
+                        && matches!(formation.kind, CupAndHandle | InvertedCupAndHandle)
+                    {
+                        let base = formation.anchors[1].1;
+                        let handle_end = formation.boundaries[0][1].1;
+                        let valid = if formation.kind == CupAndHandle {
+                            handle_end > base
+                        } else {
+                            handle_end < base
+                        };
+                        assert!(
+                            valid,
+                            "{label} (shift {shift}): handle boundary {handle_end} crossed base {base}"
+                        );
+                    }
+                }
             }
         }
 
@@ -3365,6 +3399,90 @@ mod tests {
                 assert!((price - expected_price).abs() < 1e-9);
             }
         }
+
+        // Once a cup's unbroken handle line reaches or crosses the cup's base, the formation
+        // expires: still developing one bar before the crossing, gone on and after it, and
+        // unchanged when handle_line is off.
+        for (label, anchors, kind, last_developing_bar) in [
+            (
+                "crossed below base",
+                CROSSED_HANDLE_BELOW_BASE.to_vec(),
+                CupAndHandle,
+                48,
+            ),
+            (
+                "inverted crossed below base",
+                mirror(&CROSSED_HANDLE_BELOW_BASE),
+                InvertedCupAndHandle,
+                48,
+            ),
+            (
+                "crossed above base",
+                CROSSED_HANDLE_ABOVE_BASE.to_vec(),
+                CupAndHandle,
+                48,
+            ),
+            (
+                "inverted crossed above base",
+                mirror(&CROSSED_HANDLE_ABOVE_BASE),
+                InvertedCupAndHandle,
+                48,
+            ),
+            (
+                "reached base",
+                REACHED_BASE_HANDLE.to_vec(),
+                CupAndHandle,
+                49,
+            ),
+            (
+                "inverted reached base",
+                mirror(&REACHED_BASE_HANDLE),
+                InvertedCupAndHandle,
+                49,
+            ),
+        ] {
+            for shift in [0.0, 1000.0, -60.0] {
+                let shifted: Vec<f64> = anchors.iter().map(|a| a + shift).collect();
+                let bars = path(&shifted);
+                let before = found(
+                    &mut ChartPatterns::new(PatternFamily::Reversal),
+                    &bars[..=last_developing_bar],
+                );
+                let developing: Vec<_> = before.iter().filter(|f| f.kind == kind).collect();
+                assert_eq!(
+                    developing.len(),
+                    1,
+                    "{label} before crossing (shift {shift})"
+                );
+                assert_eq!(
+                    developing[0].status,
+                    FormationStatus::Developing,
+                    "{label} before crossing (shift {shift})"
+                );
+                assert_eq!(
+                    developing[0].boundaries.len(),
+                    2,
+                    "{label} before crossing (shift {shift})"
+                );
+                let after = found(&mut ChartPatterns::new(PatternFamily::Reversal), &bars);
+                assert!(
+                    after.iter().all(|f| f.kind != kind),
+                    "{label} after crossing retains no cup (shift {shift}): {after:?}"
+                );
+            }
+        }
+        let mut rim_only = ChartPatterns::new(PatternFamily::Reversal);
+        rim_only
+            .set_input("handle_line", InputValue::Toggle(false))
+            .unwrap();
+        let rim_formations = found(&mut rim_only, &path(&CROSSED_HANDLE_ABOVE_BASE));
+        let rim_cups: Vec<_> = rim_formations
+            .iter()
+            .filter(|f| f.kind == CupAndHandle)
+            .collect();
+        assert_eq!(rim_cups.len(), 1);
+        assert_eq!(rim_cups[0].status, FormationStatus::Developing);
+        assert_eq!(rim_cups[0].boundaries, [[(5, 120.0), (50, 120.0)]]);
 
         // With a minimum separation longer than the tops have, the same double top is not one.
         let apart = found(
