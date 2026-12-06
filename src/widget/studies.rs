@@ -857,9 +857,11 @@ fn derived_caption(study: &dyn Indicator) -> String {
         // restored studies keep their caption.
         .filter(|input| {
             input.is_shown(&inputs)
-                // Leave Time aggregation and the Original fork out to keep earlier captions.
-                && (!matches!(input.id.as_str(), "aggregation" | "fork_type")
-                    || input.value != InputValue::Choice(0))
+                // Leave Time aggregation, the Original fork and the tick rule out to keep earlier captions.
+                && (!matches!(
+                    input.id.as_str(),
+                    "aggregation" | "fork_type" | "classification"
+                ) || input.value != InputValue::Choice(0))
                 && !input.style
                 && !matches!(
                     input.id.as_str(),
@@ -2554,6 +2556,15 @@ mod tests {
             .set_input("aggregation", InputValue::Choice(1))
             .unwrap();
         assert_eq!(chart.indicator_inputs(cvd), Some("Session Ticks"));
+        chart
+            .indicator_mut(cvd)
+            .unwrap()
+            .set_input("classification", InputValue::Choice(1))
+            .unwrap();
+        assert_eq!(
+            chart.indicator_inputs(cvd),
+            Some("Session Ticks Quote rule")
+        );
         #[cfg(feature = "drawings")]
         {
             let fork = chart.add_indicator(factory.create("Auto Pitchfork").unwrap());

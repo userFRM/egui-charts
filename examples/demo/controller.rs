@@ -7781,11 +7781,11 @@ mod tests {
         assert!(
             !nodes
                 .iter()
-                .any(|(_, n)| n.label() == Some("Lower interval"))
+                .any(|(_, n)| n.role() == Role::ComboBox && n.label() == Some("Timeframe"))
         );
         click(&mut app, "Use custom timeframe");
         let nodes = draw(&ctx, &mut app, vec![]);
-        control(&nodes, "Lower interval");
+        control(&nodes, "Timeframe");
         click(&mut app, "Anchor period");
         let nodes = draw(&ctx, &mut app, vec![]);
         draw(
@@ -7804,13 +7804,20 @@ mod tests {
         control(&nodes, "Anchor interval (minutes)");
         click(&mut app, "Data aggregation");
         click(&mut app, "Ticks");
+        click(&mut app, "Trade side");
+        click(&mut app, "Quote rule");
         click(&mut app, "Apply");
         assert!(!app.indicator_settings.is_open());
         let study = app.chart.indicator_mut(cvd).unwrap();
         for (id, want) in [
+            (
+                "lower_interval",
+                InputValue::Timeframe(Some(Timeframe::Min1)),
+            ),
             ("custom_interval", InputValue::Toggle(true)),
             ("anchor", InputValue::Choice(7)),
             ("aggregation", InputValue::Choice(1)),
+            ("classification", InputValue::Choice(1)),
         ] {
             assert_eq!(
                 study.inputs().iter().find(|i| i.id == id).map(|i| &i.value),
@@ -16312,8 +16319,8 @@ mod tests {
         assert_eq!(config.indicator_backdrop_opacity, 0.5);
     }
 
-    /// The demo exposes the Columns close switch and the own-colour rows of Range, Renko and Line
-    /// Break.
+    /// The demo exposes the Columns close switch, the own-colour rows of Range, Renko and Line
+    /// Break, and the forming colours of candles and Line Break.
     #[test]
     fn chart_settings_columns_range_renko_and_line_break_rows_reach_the_demo_chart() {
         let ctx = egui::Context::default();
@@ -16323,11 +16330,29 @@ mod tests {
             true,
         );
         let size = egui::vec2(1440.0, 900.0);
+        let wheel = |app: &mut DemoApp, dy: f32| {
+            ui_frame(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(900.0, 450.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        source: egui::MouseWheelSource::Wheel,
+                        phase: egui::TouchPhase::Move,
+                        delta: egui::vec2(0.0, dy),
+                        modifiers: Default::default(),
+                    },
+                ],
+                |ui| app.show_dialogs(ui.ctx()),
+            )
+        };
         for kind in [
             ChartType::Columns,
             ChartType::Range,
             ChartType::Renko,
             ChartType::LineBreak,
+            ChartType::Candles,
         ] {
             app.state.chart_type = kind;
             app.chart.set_chart_type(kind);
@@ -16339,7 +16364,25 @@ mod tests {
             for _ in 0..5 {
                 labels = show(&mut app, vec![]);
             }
+            let require =
+                |app: &mut DemoApp, labels: &mut Vec<(String, egui::Rect)>, want: &str| {
+                    if labels.iter().any(|(text, _)| text == want) {
+                        return;
+                    }
+                    for _ in 0..6 {
+                        *labels = wheel(app, -100.0);
+                        if labels.iter().any(|(text, _)| text == want) {
+                            return;
+                        }
+                    }
+                    panic!("{kind:?}: {want} is offered");
+                };
             match kind {
+                ChartType::Candles => {
+                    for label in ["Forming candle", "Forming border"] {
+                        require(&mut app, &mut labels, label);
+                    }
+                }
                 ChartType::Range => {
                     for label in [
                         "Rising bar colour",
@@ -16347,26 +16390,22 @@ mod tests {
                         "Thin bars",
                         "Phantom bars",
                     ] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 ChartType::Renko => {
                     for label in ["Rising brick colour", "Falling brick colour"] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 ChartType::LineBreak => {
-                    for label in ["Rising line colour", "Falling line colour"] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                    for label in [
+                        "Rising line colour",
+                        "Falling line colour",
+                        "Forming line",
+                        "Forming border",
+                    ] {
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 _ => {
@@ -16379,6 +16418,7 @@ mod tests {
                     ui_click(&ctx, size, switch, |ui| app.show_dialogs(ui.ctx()));
                 }
             }
+            wheel(&mut app, 600.0);
             let ok = show(&mut app, vec![])
                 .into_iter()
                 .find(|(text, _)| text == "Ok")
@@ -18190,7 +18230,7 @@ mod tests {
                 tool,
                 Tool::FixedRangeVolumeProfile | Tool::AnchoredVolumeProfile
             ) {
-                for label in ["Histogram", "Width (%)"] {
+                for label in ["Executions by candle direction", "Histogram"] {
                     assert!(
                         texts.iter().any(|(text, _)| text == label),
                         "{tool:?}: {label}"
@@ -18206,7 +18246,12 @@ mod tests {
                     .unwrap()
                     .1
                     .center();
-                texts = scroll(&mut app, &ctx, point, -240.0);
+                texts = scroll(&mut app, &ctx, point, -80.0);
+                assert!(
+                    texts.iter().any(|(text, _)| text == "Width (%)"),
+                    "{tool:?}: Width (%)"
+                );
+                texts = scroll(&mut app, &ctx, point, -200.0);
                 Some(point)
             } else {
                 None
@@ -18490,6 +18535,163 @@ mod tests {
             2.0,
             "defaults belong to one tool"
         );
+    }
+
+    /// Image settings in the demo offer Name and Change picture and stage the host's picture
+    /// answer until the dialog applies it as one undoable step.
+    #[test]
+    fn image_settings_offer_name_and_change_picture_in_the_demo() {
+        use chrono::{TimeZone, Utc};
+        use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType as Tool, ImageConfig};
+        use egui_charts::ui::dialogs::PropertiesTab;
+
+        fn frame(
+            app: &mut DemoApp,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Rect)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_dialogs(ui.ctx()),
+            );
+            let texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.job.text.clone(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            texts
+        }
+        fn click(app: &mut DemoApp, ctx: &egui::Context, point: egui::Pos2) {
+            frame(app, ctx, vec![egui::Event::PointerMoved(point)]);
+            frame(
+                app,
+                ctx,
+                [true, false]
+                    .map(|pressed| egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .to_vec(),
+            );
+        }
+        fn enter(app: &mut DemoApp, ctx: &egui::Context) {
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        app.chart.set_data(
+            SeriesId::MAIN,
+            [0, 60, 180]
+                .map(|seconds| {
+                    Bar::new(
+                        Utc.timestamp_opt(seconds, 0).unwrap(),
+                        100.0,
+                        120.0,
+                        90.0,
+                        110.0,
+                        1.0,
+                    )
+                })
+                .to_vec(),
+        );
+        let mut picture = Drawing::new(7, Tool::Image);
+        picture.completed = true;
+        picture.chart_points = vec![ChartPoint::new(2.0, 100.0)];
+        picture.text = Some("test://a".into());
+        picture.label = Some("Logo".into());
+        let mut config = ImageConfig::default();
+        config.size = Some([64.0, 32.0]);
+        config.opacity = 128;
+        picture.image = Some(config);
+        app.chart.drawings_mut().drawings.push(picture);
+        app.open_drawing_props_for(7);
+        app.drawing_props.active_tab = PropertiesTab::Inputs;
+        frame(&mut app, &ctx, vec![]);
+        let texts = frame(&mut app, &ctx, vec![]);
+        for expected in ["Name", "Logo", "Change picture…"] {
+            assert!(
+                texts.iter().any(|(text, _)| text == expected),
+                "Missing {expected}: {texts:?}"
+            );
+        }
+        let change = texts
+            .iter()
+            .find(|(text, _)| text == "Change picture…")
+            .unwrap()
+            .1
+            .center();
+        click(&mut app, &ctx, change);
+        let requests: Vec<_> = app
+            .chart
+            .drain_events()
+            .filter_map(|event| match event {
+                egui_charts::widget::ChartEvent::ImageRequested(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].drawing == 7 && requests[0].file.is_none());
+        assert_eq!(
+            app.chart
+                .set_drawing_image(7, "test://b", egui::vec2(400.0, 200.0)),
+            Ok(())
+        );
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        enter(&mut app, &ctx);
+        let drawing = &app.chart.drawings().drawings[0];
+        assert_eq!(drawing.id, 7);
+        assert_eq!(drawing.text.as_deref(), Some("test://b"));
+        let actual = drawing.image.unwrap().size.unwrap();
+        for (actual, expected) in actual.into_iter().zip([240.0, 120.0]) {
+            assert!((actual - expected).abs() < 1e-3, "{actual:?}");
+        }
+        assert_eq!(drawing.label.as_deref(), Some("Logo"));
+        assert!(app.chart.undo());
+        let drawing = &app.chart.drawings().drawings[0];
+        assert_eq!(drawing.text.as_deref(), Some("test://a"));
+        assert_eq!(drawing.image.unwrap().size, Some([64.0, 32.0]));
+        assert!(!app.chart.can_undo());
     }
 
     /// The demo's Coordinates tab and the drawing properties steps the coordinate tests share.
@@ -20858,6 +21060,155 @@ mod tests {
             Some(egui::accesskit::Toggled::True)
         );
         assert!(notice.bottom() <= kind.rect().top(), "{notice:?}");
+    }
+
+    /// The account panel's Modify and the chart order label's Modify order both open a working
+    /// trailing stop in the order ticket, whose trailing distance the dialog it replaced could not
+    /// change; each confirmed change reaches the paper account as one modification of the same
+    /// working order.
+    #[test]
+    fn the_account_panels_modify_opens_the_ticket_for_a_trailing_stop() {
+        use egui::accesskit::Role;
+        use egui_charts::model::{
+            OrderId, OrderRequest, OrderSide, OrderType, TimeInForce, TrailDistance,
+        };
+        use egui_kittest::kittest::NodeT as _;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+        let symbol = app.chart.symbol().to_owned();
+        let bars = app.chart.bars(SeriesId::MAIN);
+        let last = bars.iter().rfind(|bar| !bar.is_whitespace()).unwrap().close;
+        let tick = app
+            .chart
+            .instrument()
+            .and_then(|instrument| instrument.tick_size)
+            .unwrap_or(0.01);
+        app.paper.set_price(&symbol, last);
+        let trailing = |ticks: f64| OrderType::TrailingStop {
+            distance: TrailDistance::Price(ticks * tick),
+            activation: None,
+        };
+        let mut request = OrderRequest::new(&symbol, OrderSide::Buy, 3.0, trailing(5.0));
+        request.time_in_force = TimeInForce::GoodTillCancelled;
+        let (answer, reply) = egui_charts::data::ReplyReader::<OrderId>::new();
+        egui_charts::services::Broker::place(&*app.paper, request, reply);
+        let id = answer
+            .take()
+            .expect("trailing reply")
+            .expect("working trailing stop");
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_label("Orders 1").click_accesskit();
+        h.run_steps(2);
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        h.get_by_role_and_label(Role::Button, "Modify order")
+            .click_accesskit();
+        h.run_steps(3);
+        let near = |text: Option<String>, ticks: f64| {
+            text.and_then(|text| text.parse::<f64>().ok())
+                .is_some_and(|value| (value - ticks * tick).abs() < tick / 2.0)
+        };
+        let edit_and_confirm =
+            |h: &mut Harness<'_, Box<DemoApp>>, from_ticks: f64, to_ticks: f64, pencil| {
+                h.get_by_label(&format!("Modifying order {}", id.0));
+                let distance = h
+                    .query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the trailing distance field");
+                distance.focus();
+                // A focused field keeps repainting for its cursor, so the frames are counted.
+                h.run_steps(2);
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+                h.query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the focused trailing distance field")
+                    .type_text(&format!("{}", to_ticks * tick));
+                h.run_steps(2);
+                assert!(
+                    h.query_all_by_role(Role::TextInput)
+                        .any(|node| near(node.value(), to_ticks)),
+                    "the updated trailing distance field"
+                );
+                h.query_all_by_role(Role::Button)
+                    .find(|node| {
+                        (node.accesskit_node().label())
+                            .is_some_and(|label| label.starts_with("Modify order "))
+                    })
+                    .expect("the ticket's Modify order button")
+                    .click_accesskit();
+                h.run_steps(3);
+                h.get_by_role_and_label(Role::Button, "Discard");
+                // The confirmation's button shares its name with the row's pencil.
+                h.query_all_by_role_and_label(Role::Button, "Modify order")
+                    .find(|node| node.rect() != pencil)
+                    .expect("the confirmation")
+                    .click_accesskit();
+                h.run_steps(3);
+                let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+                let working = saved["working"].as_array().unwrap();
+                assert_eq!(working.len(), 1, "{working:?}");
+                assert_eq!(working[0]["id"], serde_json::json!(id.0));
+                let changed: OrderType =
+                    serde_json::from_value(working[0]["request"]["order_type"].clone()).unwrap();
+                let OrderType::TrailingStop {
+                    distance: TrailDistance::Price(distance),
+                    activation: None,
+                } = changed
+                else {
+                    panic!("{changed:?}");
+                };
+                assert!((distance - to_ticks * tick).abs() < 1e-9, "{distance}");
+            };
+        edit_and_confirm(&mut h, 5.0, 8.0, pencil);
+
+        // Now modify the same working order through the chart order label's context menu.
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        let mapping = h.state().chart.get_chart_mapping();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Trailing stop" => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    mapping.rect.contains(rect.center()).then(|| rect.center())
+                }
+                _ => None,
+            })
+            .expect("the trailing stop label on the chart");
+        h.hover_at(label);
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: label,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(3);
+        // Pointer click closes the chart's context menu popup when triggering Modify order.
+        h.query_all_by_role_and_label(Role::Button, "Modify order")
+            .find(|node| node.rect() != pencil)
+            .expect("the chart menu's Modify order entry")
+            .click();
+        h.run_steps(3);
+        edit_and_confirm(&mut h, 8.0, 11.0, pencil);
     }
 
     /// A day picked in the dialog is a day on the chart's clock. New York is five hours behind
