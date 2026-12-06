@@ -7804,6 +7804,8 @@ mod tests {
         control(&nodes, "Anchor interval (minutes)");
         click(&mut app, "Data aggregation");
         click(&mut app, "Ticks");
+        click(&mut app, "Trade side");
+        click(&mut app, "Quote rule");
         click(&mut app, "Apply");
         assert!(!app.indicator_settings.is_open());
         let study = app.chart.indicator_mut(cvd).unwrap();
@@ -7815,6 +7817,7 @@ mod tests {
             ("custom_interval", InputValue::Toggle(true)),
             ("anchor", InputValue::Choice(7)),
             ("aggregation", InputValue::Choice(1)),
+            ("classification", InputValue::Choice(1)),
         ] {
             assert_eq!(
                 study.inputs().iter().find(|i| i.id == id).map(|i| &i.value),
