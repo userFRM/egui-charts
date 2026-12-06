@@ -7080,12 +7080,13 @@ mod tests {
         }
         assert!(!app.indicator_settings.is_open());
         let study = app.chart.indicator_mut(id).unwrap();
-        for id in ["candle_sides", "exact_opacity"] {
+        // New anchored profiles count by candle direction, so the click turned it off.
+        for (id, on) in [("candle_sides", false), ("exact_opacity", true)] {
             assert!(
                 study
                     .inputs()
                     .iter()
-                    .any(|i| i.id == id && i.value == InputValue::Toggle(true))
+                    .any(|i| i.id == id && i.value == InputValue::Toggle(on))
             );
         }
         assert_eq!(

@@ -1648,6 +1648,17 @@ impl StudyTemplate {
                     .push(("restart_yearly".to_owned(), InputValue::Toggle(false)));
                 changed = true;
             }
+            // Anchored profiles saved before candle direction became their default counted
+            // executions by aggressor side.
+            if matches!(study, "Vol Profile Anchored" | "Vol Profile Auto Anchored")
+                && declares("candle_sides")
+                && !has("candle_sides")
+            {
+                template
+                    .inputs
+                    .push(("candle_sides".to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
             if self.settings.plots.is_empty() {
                 let declared = crate::studies::VolProfileSession::default();
                 template.settings.plots = (0..3).map(|line| declared.plot_style(line)).collect();
@@ -4201,6 +4212,12 @@ mod tests {
                 "Vol Profile Anchored",
                 vec![("start_time", Number(-8e15))],
                 vec![("start_time", Text(String::new()))],
+            ),
+            // Saved before anchored profiles counted executions by candle direction.
+            (
+                "Vol Profile Auto Anchored",
+                vec![("anchor", Choice(1))],
+                vec![("anchor", Choice(1)), ("candle_sides", Toggle(false))],
             ),
             // Saved before the levels could extend past their profiles, and before sessions,
             // leaving out the bars outside them and rows in ticks could be chosen.

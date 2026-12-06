@@ -127,7 +127,8 @@ struct ProfileStudy {
     advertised_source: bool,
     /// Sum held executions where they exist; session profiles read candles unless Trades is chosen.
     trades: bool,
-    /// Count executions by candle direction instead of their aggressor side.
+    /// Count executions by candle direction instead of their aggressor side; on for new
+    /// anchored and auto anchored profiles.
     candle_sides: bool,
     /// Paint row colours at their selected opacity beneath price bars.
     exact_opacity: bool,
@@ -441,7 +442,7 @@ impl ProfileStudy {
             feed_source: true,
             advertised_source: true,
             trades: kind != Kind::Session,
-            candle_sides: false,
+            candle_sides: matches!(kind, Kind::Anchored | Kind::Auto),
             exact_opacity: false,
             adaptive: false,
             sessions: 0,
@@ -6401,7 +6402,8 @@ mod rendering_tests {
         study.feed_source = false;
         assert_eq!(study.advertised_source(), None);
     }
-    /// Candle classification retains totals and uses the single-bar flat-close rule.
+    /// Candle classification retains totals and uses the single-bar flat-close rule; new
+    /// anchored profiles count by candle direction, the others by aggressor side.
     #[test]
     fn candle_sides_count_executions_by_bar_direction() {
         use crate::model::{OrderSide, Tick};
@@ -6441,6 +6443,15 @@ mod rendering_tests {
                     (0.0, 0.0),
                     (0.0, 6.0),
                 ),
+                (
+                    vec![(10.0, 11.0), (10.0, 11.0)],
+                    vec![
+                        (0, 10.0, Some(OrderSide::Sell)),
+                        (1, 10.0, Some(OrderSide::Sell)),
+                    ],
+                    (0.0, 20.0),
+                    (20.0, 0.0),
+                ),
             ] {
                 let bars: Vec<_> = candles
                     .iter()
@@ -6450,11 +6461,12 @@ mod rendering_tests {
                     })
                     .collect();
                 let mut study = ProfileStudy::new(kind, 2);
+                let default = matches!(kind, Kind::Anchored | Kind::Auto);
                 assert!(
                     study
                         .inputs()
                         .iter()
-                        .any(|i| i.id == "candle_sides" && i.value == InputValue::Toggle(false))
+                        .any(|i| i.id == "candle_sides" && i.value == InputValue::Toggle(default))
                 );
                 study.flow.set_tick_size(Some(1.0));
                 for (i, volume, side) in trades {
@@ -6464,20 +6476,25 @@ mod rendering_tests {
                     );
                 }
                 study.view = 0..bars.len();
+                let sums = |study: &ProfileStudy| {
+                    let plot = &study.profiles(0..bars.len())[0];
+                    (
+                        plot.profile.up().iter().sum::<f64>(),
+                        plot.profile.down().iter().sum::<f64>(),
+                    )
+                };
+                study.calculate(&bars);
+                assert_eq!(
+                    sums(&study),
+                    if default { expected } else { aggressor },
+                    "{kind:?}, {candles:?}, default"
+                );
                 for (enabled, expected) in [(false, aggressor), (true, expected)] {
                     study
                         .set_input("candle_sides", InputValue::Toggle(enabled))
                         .unwrap();
                     study.calculate(&bars);
-                    let plot = &study.profiles(0..bars.len())[0];
-                    assert_eq!(
-                        (
-                            plot.profile.up().iter().sum::<f64>(),
-                            plot.profile.down().iter().sum::<f64>()
-                        ),
-                        expected,
-                        "{kind:?}, {candles:?}, {enabled}"
-                    );
+                    assert_eq!(sums(&study), expected, "{kind:?}, {candles:?}, {enabled}");
                 }
             }
         }
