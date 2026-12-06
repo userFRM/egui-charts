@@ -134,7 +134,8 @@ pub struct StudyZone {
     /// Lower price.
     pub bottom: f64,
     /// Output whose colour, stroke width, line pattern and visibility apply to this zone: its
-    /// edges in that colour and pattern, and its band at 15% opacity.
+    /// edges in that colour and pattern, and its band at 15% opacity. An output of width 0
+    /// fills the band in its colour as it is, without edges.
     pub plot: usize,
 }
 

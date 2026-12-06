@@ -268,6 +268,14 @@ pub(crate) fn paint_zones(
         else {
             continue;
         };
+        // A plot without width tints its zones: its colour fills them as it is, without edges. A
+        // tint of no height shows nothing.
+        if style.width <= 0.0 {
+            if rect.is_positive() {
+                painter.rect_filled(rect, 0.0, style.color);
+            }
+            continue;
+        }
         painter.rect_filled(rect, 0.0, style.color.gamma_multiply(0.15));
         let line = crate::studies::PlotStyle {
             plot_type: crate::studies::PlotType::Line,
@@ -732,6 +740,111 @@ mod tests {
                 (4..5, 5, 399.0, 499.0)
             ]
         );
+    }
+
+    /// Bars of 08:00 to 12:00 UTC on 15 January 2024 and one session 09:00 to 12:00 UTC over bars 1
+    /// to 3, x 99 to 399 at 100 pixels a bar: high 13 and low 8.5 at y 87 and 91.5, open 10 and
+    /// close 9 at y 90 and 91. In blue at alpha 64, premultiplied (0, 0, 64, 64), a new study
+    /// fills its box and the band between its open and close lines in that colour, without edges.
+    /// A study saved before strokes its box edges in the opaque colour (0, 0, 255, 255) over a fill
+    /// at 15% of it, (0, 0, 38, 38), and has no band.
+    #[test]
+    fn session_boxes_and_open_to_close_bands_are_tints() {
+        use crate::model::TimezoneId;
+        use crate::studies::{InputValue, TradingSessions};
+        use egui::Color32;
+        let start: chrono::DateTime<chrono::Utc> = "2024-01-15T08:00:00Z".parse().unwrap();
+        let bars: Vec<_> = [
+            (10.0, 11.0, 9.0, 10.0),
+            (10.0, 12.0, 9.5, 11.0),
+            (11.0, 13.0, 10.0, 12.5),
+            (12.5, 12.8, 8.5, 9.0),
+            (9.0, 10.0, 8.0, 9.5),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (open, high, low, close))| {
+            let time = start + chrono::TimeDelta::hours(i as i64);
+            crate::model::Bar::new(time, open, high, low, close, 1.0)
+        })
+        .collect();
+        let price = PriceMap::new(
+            PriceTransform::default(),
+            PriceRange::new(0.0, 100.0),
+            0.0,
+            100.0,
+            false,
+        );
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 100.0));
+        let coords = ChartMapping::new(rect, 100.0, 0, 5, 0.0, price);
+        let time = |hour| chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+        let opaque = Color32::from_rgb(0, 0, 255);
+        let tint = Color32::from_rgba_premultiplied(0, 0, 64, 64);
+        let faint = Color32::from_rgba_premultiplied(0, 0, 38, 38);
+        for (legacy, fills, edges) in [
+            (
+                false,
+                vec![
+                    ([99.0, 87.0, 399.0, 91.5], tint),
+                    ([99.0, 90.0, 399.0, 91.0], tint),
+                ],
+                vec![],
+            ),
+            (
+                true,
+                vec![([99.0, 87.0, 399.0, 91.5], faint)],
+                vec![([99.0, 87.0, 399.0], opaque), ([99.0, 91.5, 399.0], opaque)],
+            ),
+        ] {
+            let mut sessions = TradingSessions::new()
+                .with_session(0, "Test", time(9), time(12), TimezoneId::utc())
+                .with_shown(1, false)
+                .with_shown(2, false)
+                .with_lines(true, true, false);
+            sessions.set_colors(vec![Color32::from_rgba_unmultiplied(0, 0, 255, 64)]);
+            if legacy {
+                sessions
+                    .set_input("legacy_style", InputValue::Toggle(true))
+                    .unwrap();
+            }
+            sessions.calculate(&bars);
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                paint_zones(
+                    &ui.painter().with_clip_rect(rect),
+                    &sessions,
+                    &price,
+                    &coords,
+                );
+            });
+            // Coordinates to a hundredth of a pixel; the dashed open and close lines at y 90 and 91
+            // and their fills of no height are left out.
+            let at = |v: f32| (v * 100.0).round() / 100.0;
+            let mut painted_fills = Vec::new();
+            let mut painted_edges = Vec::new();
+            for shape in &output.shapes {
+                match &shape.shape {
+                    egui::Shape::Rect(fill) if fill.rect.height() > 0.0 => {
+                        let r = fill.rect;
+                        painted_fills.push((
+                            [r.left(), r.top(), r.right(), r.bottom()].map(at),
+                            fill.fill,
+                        ));
+                    }
+                    egui::Shape::LineSegment { points, stroke }
+                        if [87.0, 91.5].contains(&at(points[0].y)) =>
+                    {
+                        painted_edges.push((
+                            [points[0].x, points[0].y, points[1].x].map(at),
+                            stroke.color,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            output.drop_without_applying_deltas();
+            assert_eq!(painted_fills, fills, "legacy {legacy}");
+            assert_eq!(painted_edges, edges, "legacy {legacy}");
+        }
     }
 
     /// The swing high of 10 at bar 2 is never revisited, so its level runs from the centre of bar

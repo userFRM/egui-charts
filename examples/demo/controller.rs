@@ -6856,6 +6856,7 @@ mod tests {
         }
         for label in [
             "Statistics",
+            "Statistics in separate pane",
             "Statistics: Total volume",
             "Hours",
             "Regular hours",
@@ -6866,6 +6867,7 @@ mod tests {
         assert!(!app.series_settings.is_open);
         let params = app.chart.chart_type_params();
         assert!(params.tpo_statistics && params.tpo_statistics_rows.total_volume);
+        assert!(params.tpo_statistics_pane);
         assert_eq!(params.tpo_session, ProfileSession::Regular);
 
         // Numbers are typed through AccessKit's set value.
@@ -8326,11 +8328,17 @@ mod tests {
             Zero,
             Precision,
             Inputs(&'static [(&'static str, &'static str, f64)]),
+            Colour(&'static str),
         }
         let cases = [
             ("BBTrend", Change::Zero),
             ("Bull Bear Power", Change::Zero),
             ("SMI", Change::Precision),
+            ("BBTrend", Change::Precision),
+            (
+                "Mass Index",
+                Change::Inputs(&[("Length", "sum_period", 7.0)]),
+            ),
             (
                 "GK Vol",
                 Change::Inputs(&[("Market closed fraction", "closed_fraction", 0.25)]),
@@ -8339,6 +8347,7 @@ mod tests {
                 "Trend Strength Index",
                 Change::Inputs(&[("Length", "period", 7.0)]),
             ),
+            ("Trend Strength Index", Change::Colour("Bullish colour")),
             (
                 "PSAR",
                 Change::Inputs(&[
@@ -8349,7 +8358,18 @@ mod tests {
             ),
         ];
         for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
-            for (name, change) in &cases {
+            for (name, change, theme) in cases.iter().flat_map(|(name, change)| {
+                let themes = if *name == "Mass Index"
+                    || (*name == "BBTrend" && matches!(change, Change::Precision))
+                {
+                    vec![Theme::dark(), Theme::light()]
+                } else {
+                    vec![Theme::dark()]
+                };
+                themes.into_iter().map(move |theme| (name, change, theme))
+            }) {
+                let new_case = *name == "Mass Index"
+                    || (*name == "BBTrend" && matches!(change, Change::Precision));
                 let ctx = egui::Context::default();
                 let mut app = DemoApp::new_at(
                     &eframe::CreationContext::_new_kittest(ctx.clone()),
@@ -8357,10 +8377,45 @@ mod tests {
                     true,
                 );
                 app.chart.set_feed_paused(true);
+                app.theme = theme.clone();
+                app.chart.set_theme(&ctx, &app.theme);
                 settle(&mut app, &ctx);
                 let id = app
                     .chart
                     .add_indicator(IndicatorFactory::new().create(name).unwrap());
+                if new_case {
+                    let study = app.chart.indicator_mut(id).unwrap();
+                    if *name == "Mass Index" {
+                        assert_eq!(
+                            study
+                                .inputs()
+                                .iter()
+                                .find(|i| i.id == "sum_period")
+                                .unwrap()
+                                .value,
+                            InputValue::Length(10)
+                        );
+                    } else {
+                        assert_eq!(study.settings().precision, None);
+                    }
+                    for (key, color) in [
+                        ("Force Index", egui::Color32::from_rgb(242, 54, 69)),
+                        ("RCI", egui::Color32::from_rgb(33, 150, 243)),
+                    ] {
+                        let added = app
+                            .chart
+                            .add_indicator(IndicatorFactory::new().create(key).unwrap());
+                        draw_sized(&ctx, &mut app, size, vec![]);
+                        let study = app.chart.indicator_mut(added).unwrap();
+                        assert_eq!(study.plot_style(0).color, color);
+                        if key == "RCI" {
+                            assert_eq!(
+                                study.level_fill_color(),
+                                egui::Color32::from_rgba_premultiplied(3, 15, 25, 26)
+                            );
+                        }
+                    }
+                }
                 app.open_indicator_settings(id);
                 for _ in 0..3 {
                     draw_sized(&ctx, &mut app, size, vec![]);
@@ -8435,6 +8490,15 @@ mod tests {
                             );
                         }
                     }
+                    Change::Colour(label) => {
+                        act(&mut app, label, Action::Click, None);
+                        act(
+                            &mut app,
+                            "R",
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(255.0)),
+                        );
+                    }
                 }
                 act(&mut app, "Apply", Action::Click, None);
                 assert!(!app.indicator_settings.is_open(), "{name} {size:?}");
@@ -8451,7 +8515,7 @@ mod tests {
                     }
                     Change::Inputs(inputs) => {
                         for (_, id, value) in *inputs {
-                            let want = if *id == "period" {
+                            let want = if matches!(*id, "period" | "sum_period") {
                                 InputValue::Length(*value as usize)
                             } else {
                                 InputValue::Number(*value)
@@ -8462,6 +8526,19 @@ mod tests {
                                 "{name} {id}"
                             );
                         }
+                    }
+                    Change::Colour(_) => {
+                        // Full red over the up colour at 10% opacity, 26 of 255: its guide
+                        // takes it at full opacity, 16 * 255 / 26 = 156.9 and 13 * 255 / 26 = 127.5.
+                        let bullish = egui::Color32::from_rgba_premultiplied(26, 16, 13, 26);
+                        let input = study.inputs().into_iter().find(|i| i.id == "bullish_color");
+                        assert_eq!(input.unwrap().value, InputValue::Color(bullish));
+                        let settings = study.settings();
+                        assert_eq!(
+                            settings.levels[1].color,
+                            egui::Color32::from_rgb(255, 157, 128)
+                        );
+                        assert_eq!(settings.gradients[0].colors[0], bullish);
                     }
                 }
                 let title = study.name().to_owned();
@@ -16206,7 +16283,7 @@ mod tests {
         assert!(config.show_legend_volume);
         assert!(!config.compact_legend);
         assert!(!config.show_indicator_backdrop);
-        assert_eq!(config.indicator_backdrop_opacity, 0.6);
+        assert_eq!(config.indicator_backdrop_opacity, 0.5);
     }
 
     /// The demo exposes the Columns close switch and the own-colour rows of Range, Renko and Line
