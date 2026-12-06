@@ -384,6 +384,11 @@ impl StyleTab {
                     forecast_rows(ui, settings, card_pickers);
                 }
                 if settings.tool_type.supports_line_ends() && style.line_ends {
+                    // Curves also end in a circle, centred on the end as their renderer paints it.
+                    let circle = matches!(
+                        settings.tool_type,
+                        DrawingToolType::Curve | DrawingToolType::DoubleCurve
+                    );
                     for (label, style) in [
                         ("Line start", &mut settings.arrow_start_style),
                         ("Line end", &mut settings.arrow_end_style),
@@ -392,6 +397,9 @@ impl StyleTab {
                         ui.label_inputs_by(label.id, |ui| {
                             // Keep host-supplied endpoint styles selectable when reopening them.
                             let mut choices = vec![ArrowStyle::None, ArrowStyle::Arrow];
+                            if circle {
+                                choices.push(ArrowStyle::Circle);
+                            }
                             if !choices.contains(style) {
                                 choices.push(*style);
                             }
@@ -2209,6 +2217,97 @@ mod tests {
             handles(&h).last(),
             Some(&(HandlePos::Middle, Pos2::new(200.0, 200.0)))
         );
+    }
+
+    /// A curve's and a double curve's Line end also offer Circle, which previews on the chart,
+    /// is restored by Cancel and is kept by Ok as one undo step; a trend line offers no Circle.
+    #[test]
+    fn curves_offer_a_circle_line_end_that_previews_cancels_and_commits() {
+        use crate::drawings::ChartPoint;
+        use crate::ui::dialogs::{DrawingId, DrawingPropertiesDialog, PropertiesTab};
+        use egui_kittest::{Harness, kittest::Queryable};
+        type State = (Chart, DrawingPropertiesDialog);
+        for (tool, anchors, offered) in [
+            (
+                DrawingToolType::Curve,
+                &[(2.0, 100.0), (5.0, 150.0), (8.0, 120.0)][..],
+                true,
+            ),
+            (
+                DrawingToolType::DoubleCurve,
+                &[(2.0, 100.0), (4.0, 160.0), (6.0, 90.0), (8.0, 120.0)],
+                true,
+            ),
+            (
+                DrawingToolType::TrendLine,
+                &[(2.0, 100.0), (8.0, 120.0)],
+                false,
+            ),
+        ] {
+            let mut chart = crate::widget::test_frames::chart(&[90.0; 20], &[210.0; 20]);
+            let mut drawing = Drawing::new(7, tool);
+            drawing.completed = true;
+            drawing.chart_points = anchors
+                .iter()
+                .map(|&(bar, price)| ChartPoint::new(bar, price))
+                .collect();
+            drawing.points = anchors
+                .iter()
+                .map(|&(bar, price)| Pos2::new(bar * 40.0, 400.0 - price as f32))
+                .collect();
+            chart.drawings_mut().drawings.push(drawing);
+            chart.drawings_mut().select_drawings([7]);
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1440.0, 1000.0))
+                .with_accessibility_check(false)
+                .allow_missing_glyphs()
+                .build_ui_state(
+                    |ui, (chart, dialog): &mut State| {
+                        dialog.show_and_apply(ui.ctx(), chart);
+                    },
+                    (chart, DrawingPropertiesDialog::new()),
+                );
+            let pick_circle = |h: &mut Harness<'_, State>| {
+                let (chart, dialog) = h.state_mut();
+                dialog.open_for_chart(chart, DrawingId(7));
+                dialog.active_tab = PropertiesTab::Style;
+                h.run();
+                h.get_by_role_and_label(Role::ComboBox, "Line end").click();
+                h.run();
+                if h.query_by_label("Circle").is_none() {
+                    return false;
+                }
+                h.get_by_label("Circle").click();
+                h.run();
+                true
+            };
+            let ends = |h: &Harness<'_, State>| {
+                let drawing = &h.state().0.drawings().drawings[0];
+                (drawing.arrow_start_style, drawing.arrow_end_style)
+            };
+            assert_eq!(pick_circle(&mut h), offered, "{tool:?}");
+            if !offered {
+                continue;
+            }
+            assert_eq!(ends(&h), (ArrowStyle::None, ArrowStyle::Circle), "{tool:?}");
+            assert_eq!(
+                h.get_by_role_and_label(Role::ComboBox, "Line end").value(),
+                Some("Circle".to_owned()),
+                "{tool:?}"
+            );
+            h.get_by_role_and_label(Role::Button, "Cancel").click();
+            h.run();
+            assert_eq!(ends(&h), (ArrowStyle::None, ArrowStyle::None), "{tool:?}");
+            assert!(!h.state().0.can_undo(), "{tool:?}");
+            assert!(pick_circle(&mut h), "{tool:?}");
+            h.get_by_role_and_label(Role::Button, "Ok").click();
+            h.run();
+            assert_eq!(ends(&h), (ArrowStyle::None, ArrowStyle::Circle), "{tool:?}");
+            let chart = &mut h.state_mut().0;
+            assert!(chart.undo(), "{tool:?}");
+            assert!(!chart.can_undo(), "{tool:?}");
+            assert_eq!(ends(&h), (ArrowStyle::None, ArrowStyle::None), "{tool:?}");
+        }
     }
 
     /// Each switch of the regression trend's Style tab turns off its own line or the correlation

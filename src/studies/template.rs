@@ -469,12 +469,13 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 26] = [
+        const NARROWED: [(&str, &str, InputValue); 27] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
             ("LinReg Slope", "period", Length(1)),
             ("MFI", "period", Length(1)),
+            ("Mass Index", "sum_period", Length(1)),
             ("RCI", "smoothing_deviation", Number(0.0)),
             ("SuperTrend", "multiplier", Number(0.0)),
             ("Woodies CCI", "turbo_length", Length(1)),
@@ -774,9 +775,15 @@ impl StudyTemplate {
                     }
                 }
             }
-            // Sessions were only highlighted before they could be boxed and named, and drew solid
-            // open, close and average lines before those had styles.
-            "Trading Sessions" if !has("boxes") || !has("open_line_style") => {
+            // Sessions were only highlighted before they could be boxed and named, drew solid open,
+            // close and average lines before those had styles, and edged their boxes, with no band
+            // between the open and the close and a separate average line switch, before boxes were
+            // tints.
+            "Trading Sessions"
+                if !has("boxes")
+                    || !has("open_line_style")
+                    || (declares("legacy_style") && !has("legacy_style")) =>
+            {
                 if !has("boxes") {
                     for id in ["boxes", "name_labels"] {
                         template
@@ -788,6 +795,11 @@ impl StudyTemplate {
                     if !has(id) {
                         template.inputs.push((id.to_owned(), InputValue::Choice(0)));
                     }
+                }
+                if declares("legacy_style") && !has("legacy_style") {
+                    template
+                        .inputs
+                        .push(("legacy_style".to_owned(), InputValue::Toggle(true)));
                 }
             }
             // Older profiles keep their midpoint, volume shading, extreme single prints and layers.
@@ -1930,6 +1942,24 @@ impl StudyTemplate {
         {
             let exchange = template.inputs.remove(at);
             template.inputs.insert(0, exchange);
+            changed = true;
+        }
+        // Omitted sums retain the opening length used when these studies were saved.
+        if builtin_source
+            && study == "Mass Index"
+            && declares("ema_period")
+            && declares("sum_period")
+            && !has("sum_period")
+        {
+            template
+                .inputs
+                .push(("sum_period".to_owned(), InputValue::Length(25)));
+            changed = true;
+        }
+        // Earlier Automatic readings used two decimals, including saves that omitted precision.
+        if builtin_source && study == "BBTrend" && !template.settings.bbtrend_symbol_precision {
+            template.settings.precision.get_or_insert(2);
+            template.settings.bbtrend_symbol_precision = true;
             changed = true;
         }
         changed.then_some(template)
@@ -3970,6 +4000,8 @@ mod tests {
                 ],
             ),
             // Session lines were solid before they had styles; saved styles restore as saved.
+            // Sessions saved before boxes were tints keep their edges, no band and a separate
+            // average line switch.
             (
                 "Trading Sessions",
                 vec![("show [0]", Toggle(true))],
@@ -3979,12 +4011,17 @@ mod tests {
                     ("open_line_style", Choice(0)),
                     ("close_line_style", Choice(0)),
                     ("average_line_style", Choice(0)),
+                    ("legacy_style", Toggle(true)),
                 ],
             ),
             (
                 "Trading Sessions",
                 vec![("boxes", Toggle(true))],
-                vec![("boxes", Toggle(true)), ("name_labels", Toggle(true))],
+                vec![
+                    ("boxes", Toggle(true)),
+                    ("name_labels", Toggle(true)),
+                    ("legacy_style", Toggle(true)),
+                ],
             ),
             (
                 "Trading Sessions",
@@ -3998,7 +4035,19 @@ mod tests {
                     ("open_line_style", Choice(2)),
                     ("close_line_style", Choice(1)),
                     ("average_line_style", Choice(2)),
+                    ("legacy_style", Toggle(true)),
                 ],
+            ),
+            (
+                "Trading Sessions",
+                vec![
+                    ("boxes", Toggle(true)),
+                    ("open_line_style", Choice(1)),
+                    ("close_line_style", Choice(1)),
+                    ("average_line_style", Choice(2)),
+                    ("legacy_style", Toggle(false)),
+                ],
+                vec![("legacy_style", Toggle(false))],
             ),
             // Saved before the midpoint had a setting, when every profile drew it, and before the
             // volume profile had settings, when its rows were shaded by the TPO value area.
@@ -4423,13 +4472,15 @@ mod tests {
                 vec![("exchange", Choice(0))],
             ),
             // Saved on origin/main b6346e7a9 with every session line shown, before the lines had
-            // styles: they restore solid.
+            // styles and before boxes were tints: they restore solid, with edged boxes and the
+            // average line on its own switch.
             (
                 r#"{"name":"Trading Sessions","inputs":[["show [0]",{"Toggle":true}],["name [0]",{"Text":"Tokyo"}],["start [0]",{"TimeOfDay":"09:00"}],["end [0]",{"TimeOfDay":"15:00"}],["zone [0]",{"TimeZone":"Asia/Tokyo"}],["show [1]",{"Toggle":true}],["name [1]",{"Text":"London"}],["start [1]",{"TimeOfDay":"08:30"}],["end [1]",{"TimeOfDay":"16:30"}],["zone [1]",{"TimeZone":"Europe/London"}],["show [2]",{"Toggle":true}],["name [2]",{"Text":"New York"}],["start [2]",{"TimeOfDay":"09:30"}],["end [2]",{"TimeOfDay":"16:00"}],["zone [2]",{"TimeZone":"America/New_York"}],["boxes",{"Toggle":true}],["name_labels",{"Toggle":true}],["range_labels",{"Toggle":false}],["average_labels",{"Toggle":false}],["open_lines",{"Toggle":true}],["close_lines",{"Toggle":true}],["average_lines",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TradingSessions.html","plots":[{"color":[6,15,38,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[38,23,0,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true},{"color":[1,23,19,38],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":0,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,1,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
                 vec![
                     ("open_line_style", Choice(0)),
                     ("close_line_style", Choice(0)),
                     ("average_line_style", Choice(0)),
+                    ("legacy_style", Toggle(true)),
                 ],
             ),
             (
