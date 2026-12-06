@@ -1114,8 +1114,9 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
-    /// Price bands painted beneath this study's plots, stored per zone rather than per bar.
-    /// Empty by default.
+    /// Price bands painted beneath this study's plots, stored per zone rather than per bar,
+    /// edged in their plot's style and filled as [`zone_fill_variant`](Self::zone_fill_variant)
+    /// says. Empty by default.
     fn zones(&self) -> &[super::StudyZone] {
         &[]
     }
@@ -1125,6 +1126,15 @@ pub trait Indicator: Send + ConcreteStudy {
     /// to the centre of the last. Off by default.
     fn zones_cover_whole_bars(&self) -> bool {
         false
+    }
+
+    /// The [`plot_variants`](Self::plot_variants) state of `plot` whose colour fills the inside
+    /// of its [`zones`](Self::zones); the plot's own style still draws their top and bottom
+    /// edges and decides whether they show. `None`, the default, fills them with the plot colour
+    /// at 15% opacity.
+    fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
+        let _ = plot;
+        None
     }
 
     /// Text beside study values, in order of `bar`. The chart draws the labels near the visible
