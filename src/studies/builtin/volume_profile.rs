@@ -111,8 +111,11 @@ struct ProfileStudy {
     /// The open of the first bar of the last profile counted in bars or trading days, so that
     /// loading older bars leaves every period where it was; `None` until counted.
     period_start: Option<DateTime<Utc>>,
-    /// Start the periods again at the first bar of each trading year.
+    /// Start the periods again at the first bar of each trading year; minute and hour periods
+    /// end with the year and keep the bar calendar.
     restart: bool,
+    /// Minute and hour periods ignore `restart`, as studies saved before they restarted did.
+    legacy_clock_periods: bool,
     anchor: Anchor,
     /// The chart's earnings, dividend and split events, from `set_time_scale_events`.
     events: Vec<(EventKind, DateTime<Utc>)>,
@@ -433,6 +436,7 @@ impl ProfileStudy {
             period_count: 1,
             period_start: None,
             restart: true,
+            legacy_clock_periods: false,
             anchor: Anchor::Bars(AutoAnchor::Auto),
             events: Vec::new(),
             length: 14,
@@ -614,8 +618,25 @@ impl ProfileStudy {
                     InputValue::Toggle(self.restart),
                     InputKind::Toggle,
                 )
-                // Trading days, weeks, months, quarters and bars.
-                .shown_when("period", [0, 1, 2, 3, 7]),
+                // Trading days, weeks, months, quarters and bars, and minutes and hours unless
+                // saved before they restarted.
+                .shown_when(
+                    "period",
+                    if self.legacy_clock_periods {
+                        vec![0, 1, 2, 3, 7]
+                    } else {
+                        vec![0, 1, 2, 3, 7, 8, 9]
+                    },
+                ),
+            );
+            inputs.push(
+                StudyInput::new(
+                    "legacy_clock_periods",
+                    "Minute and hour periods span year ends",
+                    InputValue::Toggle(self.legacy_clock_periods),
+                    InputKind::Toggle,
+                )
+                .shown_when("period", Vec::new()),
             );
         }
         if self.kind == Kind::Auto {
@@ -1020,6 +1041,7 @@ impl ProfileStudy {
             ("period", InputValue::Choice(v)) => self.period = PERIOD_UNITS[v],
             ("period_count", InputValue::Length(v)) => self.period_count = v,
             ("restart_yearly", InputValue::Toggle(v)) => self.restart = v,
+            ("legacy_clock_periods", InputValue::Toggle(v)) => self.legacy_clock_periods = v,
             ("anchor", InputValue::Choice(v)) => self.anchor = ANCHORS[v].0,
             ("length", InputValue::Length(v)) => self.length = v,
             ("width", InputValue::Number(v)) => self.width = v / 100.0,
@@ -1865,7 +1887,15 @@ impl ProfileStudy {
                     let seconds = if unit == PeriodUnit::Minute { 60 } else { 3600 };
                     let length = NonZeroU64::new(seconds * self.period_count as u64).unwrap();
                     let clock = self.clock.for_timeframe(Timeframe::Custom(length));
-                    runs(data.iter().map(|bar| clock.bar_open(bar.time)))
+                    // Restarted, a period also ends with its trading year.
+                    let years =
+                        (self.restart && !self.legacy_clock_periods).then(|| self.days.of(data));
+                    runs(data.iter().enumerate().map(|(i, bar)| {
+                        (
+                            years.as_ref().map(|days| days[i].year()),
+                            clock.bar_open(bar.time),
+                        )
+                    }))
                 }
             },
             Kind::Auto => match self.anchor {
@@ -4417,8 +4447,9 @@ mod tests {
     /// calendar opens bars of that length, and trading days and bars from the first bar of the
     /// newest profile, so loading older bars leaves every period where it was. A new study
     /// counts trading days and bars from its first bar. Restarted each year in the exchange's time
-    /// zone, weeks and longer group from the period holding 1 January, and trading days and bars
-    /// from each year's first bar, the oldest year's as before.
+    /// zone, weeks and longer group from the period holding 1 January, trading days and bars
+    /// from each year's first bar, the oldest year's as before, and minutes and hours also end
+    /// with each trading year; studies saved before that keep minutes and hours across it.
     #[test]
     fn periodic_counts_keep_their_period_starts_when_older_bars_load() {
         let at = |time: &str| time.parse::<DateTime<Utc>>().unwrap();
@@ -4462,6 +4493,9 @@ mod tests {
                 .map(|minute| bar(at(start) + TimeDelta::minutes(minute)))
                 .collect()
         };
+        let year_end: Vec<_> = (0..80)
+            .map(|hour| bar(at("2025-12-30T00:00:00Z") + TimeDelta::hours(hour)))
+            .collect();
         let west = BarClock::new(Timeframe::Hour1)
             .with_timezone(TimezoneId::fixed_offset(-5 * 3600).unwrap());
         let exchange =
@@ -4605,6 +4639,21 @@ mod tests {
                 vec![0..30, 30..120, 120..220, 220..250],
                 vec![0..100, 100..120, 120..220, 220..250],
             ),
+            // 30 hours from the epoch open at 30 December 12:00, 31 December 18:00 and
+            // 2 January 00:00 UTC; restarted, 2026 starts its own profile at bar 48.
+            (
+                9,
+                30,
+                true,
+                year_end.clone(),
+                Timeframe::Hour1,
+                None,
+                None,
+                30,
+                vec![30..42, 42..48, 48..72, 72..80],
+                vec![0..12, 12..42, 42..48, 48..72, 72..80],
+                vec![0..12, 12..42, 42..48, 48..72, 72..80],
+            ),
         ] {
             let profiles = |study: &VolProfilePeriodic, shift| -> Vec<_> {
                 study
@@ -4639,6 +4688,29 @@ mod tests {
             new.calculate(&bars);
             assert_eq!(profiles(&new, 0), fresh, "{case}");
         }
+        let mut legacy = periodic(9, 30, true, Timeframe::Hour1, None, None);
+        let shown = |study: &VolProfilePeriodic| {
+            let inputs = study.inputs();
+            inputs
+                .iter()
+                .find(|i| i.id == "restart_yearly")
+                .unwrap()
+                .is_shown(&inputs)
+        };
+        assert!(shown(&legacy));
+        legacy
+            .set_input("legacy_clock_periods", InputValue::Toggle(true))
+            .unwrap();
+        assert!(!shown(&legacy));
+        legacy.calculate(&year_end);
+        assert_eq!(
+            legacy
+                .volume_profiles(0..80)
+                .into_iter()
+                .map(|p| p.bars)
+                .collect::<Vec<_>>(),
+            [0..12, 12..42, 42..72, 72..80]
+        );
     }
 
     #[test]

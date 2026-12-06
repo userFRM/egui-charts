@@ -1648,6 +1648,16 @@ impl StudyTemplate {
                     .push(("restart_yearly".to_owned(), InputValue::Toggle(false)));
                 changed = true;
             }
+            // Minute and hour periods saved before they restarted each year span year ends.
+            if study == "Vol Profile Periodic"
+                && declares("legacy_clock_periods")
+                && !has("legacy_clock_periods")
+            {
+                template
+                    .inputs
+                    .push(("legacy_clock_periods".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
             // Anchored profiles saved before candle direction became their default counted
             // executions by aggressor side.
             if matches!(study, "Vol Profile Anchored" | "Vol Profile Auto Anchored")
@@ -4491,7 +4501,7 @@ mod tests {
                 "Delta [100, ∞) lots"
             ]
         );
-        let periods = (0..7).map(|period| {
+        let periods = (0..10).map(|period| {
             (
                 "Vol Profile Periodic",
                 vec![("period", Choice(period))],
@@ -4502,6 +4512,7 @@ mod tests {
                     ("extend_val", Toggle(false)),
                     ("period_count", Length(1)),
                     ("restart_yearly", Toggle(false)),
+                    ("legacy_clock_periods", Toggle(true)),
                     ("row_ticks", Length(0)),
                 ],
             )
@@ -5074,6 +5085,28 @@ mod tests {
                 "older profile save: {id}"
             );
         }
+        let hourly = |from: chrono::DateTime<Utc>, count| -> Vec<_> {
+            (0..count)
+                .map(|hour| {
+                    let time = from + chrono::TimeDelta::hours(hour);
+                    Bar::new(time, 100.0, 110.0, 100.0, 105.0, 100.0)
+                })
+                .collect()
+        };
+        // Saved before minute and hour periods restarted each year: 30-hour profiles still
+        // span the year end.
+        let periodic: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile Periodic","inputs":[["row_count",{"Length":24}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["row_ticks",{"Length":0}],["whole_tick_rows",{"Toggle":true}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["advertised_source",{"Toggle":true}],["candle_sides",{"Toggle":false}],["exact_opacity",{"Toggle":false}],["period_count",{"Length":30}],["period",{"Choice":9}],["restart_yearly",{"Toggle":true}],["width",{"Number":30.0}],["extend_poc",{"Toggle":false}],["extend_vah",{"Toggle":false}],["extend_val",{"Toggle":false}],["show_rows",{"Toggle":true}],["up_color",{"Color":[0,81,91,110]}],["down_color",{"Color":[101,13,43,110]}],["va_up_color",{"Color":[0,120,136,163]}],["va_down_color",{"Color":[149,19,63,163]}],["show_poc",{"Toggle":true}],["poc_color",{"Color":[64,254,0,128]}],["show_vah",{"Toggle":false}],["vah_color",{"Color":[64,254,0,128]}],["show_val",{"Toggle":false}],["val_color",{"Color":[64,254,0,128]}],["placement",{"Choice":0}],["show_values",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfilePeriodic.html","plots":[{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,10,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let mut periodic = periodic.create().unwrap();
+        periodic.set_timeframe(Timeframe::Hour1);
+        periodic.calculate(&hourly("2025-12-30T00:00:00Z".parse().unwrap(), 80));
+        assert_eq!(
+            periodic
+                .volume_profiles(0..80)
+                .into_iter()
+                .map(|profile| profile.bars)
+                .collect::<Vec<_>>(),
+            [0..12, 12..42, 42..72, 72..80]
+        );
         let mut expected_settings = saved.settings.clone();
         expected_settings.plots = (0..3)
             .map(|line| crate::studies::VolProfileSession::default().plot_style(line))
