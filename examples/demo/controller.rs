@@ -473,8 +473,6 @@ pub struct DemoApp {
     /// A saved height that is not a finite number restores as 320 points, and one below the
     /// drag's 42 point minimum as 42.
     account_panel_height: f32,
-    // The account settings ask whether to reset the paper account.
-    paper_reset: bool,
     // The account of the running replay session, built from the replay bar's start menu. The
     // account above is not traded, priced or reset while it exists.
     pub(crate) replay_paper: Option<Arc<egui_charts::services::PaperAccount>>,
@@ -916,7 +914,6 @@ impl DemoApp {
                 .and_then(|storage| eframe::get_value::<f32>(storage, "account_panel_height"))
                 .filter(|height| height.is_finite())
                 .map_or(320.0, |height| height.max(42.0)),
-            paper_reset: false,
             replay_paper: None,
             replay_prompt: Default::default(),
             replay_move: None,
@@ -1238,11 +1235,12 @@ impl DemoApp {
             .state
             .set_display_timezone(&self.chart.display_timezone());
         let clock_changed = self.timeframe_toolbar.state.timezone != clock;
+        let futures_changed = follow_futures_choices(&self.chart, &self.live);
         // A bar reload must keep the session restored by history.
         let extended = self.chart.extended_hours();
         self.follow_chart_symbol(clock_changed);
         self.chart.set_extended_hours(extended);
-        self.follow_chart_session(false);
+        self.follow_chart_session(futures_changed);
     }
 
     /// Loads the bars of the symbol and interval the chart shows after it changed them itself.
@@ -1337,13 +1335,14 @@ impl DemoApp {
         self.watchlist.set_selected(spec.symbol);
         self.timeframe_toolbar.state.session_menu_open = false;
         self.state.symbol = spec.symbol.to_string();
-        for control in [
+        self.timeframe_toolbar.set_control_visible(
             egui_charts::ui::Control::Session,
+            DemoSymbol::session(spec.symbol).is_some(),
+        );
+        self.timeframe_toolbar.set_control_visible(
             egui_charts::ui::Control::DividendAdjustment,
-        ] {
-            self.timeframe_toolbar
-                .set_control_visible(control, DemoSymbol::has_hours(spec.symbol));
-        }
+            DemoSymbol::has_hours(spec.symbol),
+        );
         self.timeframe_toolbar
             .set_session(opening_session(spec.symbol));
         self.sync_depth_history();
@@ -1375,7 +1374,7 @@ impl DemoApp {
     fn follow_chart_session(&mut self, reload: bool) {
         let extended = self.chart.extended_hours();
         let changed = self.own_data.is_none()
-            && DemoSymbol::has_hours(&self.state.symbol)
+            && DemoSymbol::session(&self.state.symbol).is_some()
             && extended != (self.timeframe_toolbar.state.session_type != SessionType::RTH);
         if changed {
             self.timeframe_toolbar.set_session(if extended {
@@ -1819,11 +1818,6 @@ impl DemoApp {
     }
 
     fn apply_chart_settings(&mut self, state: ChartSettingsState) {
-        let futures = |chart: &Chart| {
-            let settings = ChartSettingsState::from_chart(chart);
-            (settings.back_adjust_futures, settings.settlement_as_close)
-        };
-        let futures_before = futures(&self.chart);
         let news_changed = state.events.show_news_notifications
             != self.chart.event_visibility().show_news_notifications;
         self.chart.begin_user_action();
@@ -1849,9 +1843,7 @@ impl DemoApp {
         let dividends_changed =
             state.adjust_for_dividends != self.timeframe_toolbar.state.adjust_for_dividends;
         self.timeframe_toolbar.state.adjust_for_dividends = state.adjust_for_dividends;
-        let futures_changed = futures(&self.chart) != futures_before;
-        // shortcut: the synthetic contracts have no settlement prices or rolls, so the reload
-        // serves the same bars; model both if the demo gains a continuous contract.
+        let futures_changed = follow_futures_choices(&self.chart, &self.live);
         self.follow_chart_session(dividends_changed || futures_changed);
     }
 
@@ -4089,6 +4081,29 @@ impl DemoApp {
         self.replay_paper.as_ref().unwrap_or(&self.paper)
     }
 
+    /// Starts the trading paper account again, empty, holding `initial_capital` in `currency`:
+    /// the same account when both are its own, else a new one on its settings in its place.
+    fn reset_paper(&mut self, currency: &str, initial_capital: f64) {
+        let old = self.active_paper().clone();
+        let account = if old.currency() == currency && old.initial_capital() == initial_capital {
+            old.reset();
+            old
+        } else {
+            let new = egui_charts::services::PaperAccount::new(currency, initial_capital);
+            new.set_settings(old.settings());
+            configure_paper(&new);
+            let new = Arc::new(new);
+            match &mut self.replay_paper {
+                Some(replay) => *replay = new.clone(),
+                None => self.paper = new.clone(),
+            }
+            // Live prices at once, so a market order needs no wait for the next frame.
+            self.feed_paper_prices();
+            new
+        };
+        self.trading.set_service(account);
+    }
+
     /// Connects the paper account and opens its panel, as its tile in the broker picker does.
     pub(crate) fn connect_paper(&mut self) {
         self.trading.set_service(self.active_paper().clone());
@@ -4112,20 +4127,6 @@ impl DemoApp {
                 self.notify("Host action: show how to open a broker account");
             }
             _ => {}
-        }
-        if self.paper_reset {
-            let result = egui_charts::ui_kit::modal::dialogs::ConfirmDialog::new(
-                "paper_reset",
-                "Reset paper account",
-                "Close every position, cancel every order and return the balance to its starting amount?",
-            )
-            .confirm_text("Reset")
-            .show(ui.ctx(), &mut self.paper_reset);
-            if result.is_confirmed() {
-                self.active_paper().reset();
-                self.trading.set_service(self.active_paper().clone());
-                self.paper_reset = false;
-            }
         }
         if !self.trading.has_broker() || self.account_panel == AccountPanelSize::Closed {
             return;
@@ -4172,7 +4173,19 @@ impl DemoApp {
             Some(AccountPanelAction::SelectSymbol(symbol)) => self.open_catalog_symbol(&symbol),
             Some(AccountPanelAction::Disconnect) => self.trading.disconnect(),
             Some(AccountPanelAction::ChangeBroker) => self.broker_picker.open(),
-            Some(AccountPanelAction::Settings) => self.paper_reset = true,
+            Some(AccountPanelAction::Settings) => {
+                let paper = self.active_paper().clone();
+                configure_paper(&paper);
+                self.trading.account_panel.open_paper_settings(&paper);
+            }
+            Some(AccountPanelAction::PaperSettings(settings)) => {
+                self.active_paper().set_settings(settings);
+            }
+            Some(AccountPanelAction::ResetPaper {
+                currency,
+                initial_capital,
+                ..
+            }) => self.reset_paper(&currency, initial_capital),
             Some(AccountPanelAction::Minimize) => {
                 self.account_panel = if self.account_panel == AccountPanelSize::Minimized {
                     AccountPanelSize::Normal
@@ -4321,7 +4334,8 @@ impl DemoApp {
                             self.apply_session();
                         }
                     }
-                    let hours = us_equity_session();
+                    let hours =
+                        DemoSymbol::session(&self.state.symbol).unwrap_or_else(us_equity_session);
                     let (regular, extended) = (&hours.windows[0], &hours.extended_windows);
                     ui.label(format!(
                         "Weekdays in New York time: regular {}–{}; extended {}–{}.",
@@ -5337,7 +5351,7 @@ impl DemoApp {
                     self.open_catalog_symbol(&symbol);
                 }
             }
-            A::ToggleSession if DemoSymbol::has_hours(&self.state.symbol) => {
+            A::ToggleSession if DemoSymbol::session(&self.state.symbol).is_some() => {
                 let session = if self.timeframe_toolbar.state.session_type == SessionType::RTH {
                     SessionType::ETH
                 } else {
@@ -5483,6 +5497,20 @@ impl DemoApp {
 // Free helpers.
 // ---------------------------------------------------------------------------
 
+/// Gives a paper account the demo's terms: each catalogue symbol's asset class, for leverage by
+/// class, and a per-contract commission that only futures and options pay.
+fn configure_paper(paper: &egui_charts::services::PaperAccount) {
+    use egui_charts::model::SymbolType;
+    for instrument in crate::sampledata::DemoSymbol::symbols() {
+        paper.set_symbol_type(&instrument.symbol, instrument.symbol_type);
+    }
+    let mut settings = paper.settings();
+    if settings.commission_per_unit_classes.is_none() {
+        settings.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
+        paper.set_settings(settings);
+    }
+}
+
 /// Default export destination, named from a path-safe symbol and the local time to the second,
 /// such as `SAMPLE_2026-11-20_06-50-12.png`. Native hosts save in the temporary directory;
 /// browsers download the file. A visitor's symbol must not carry a path into the file name.
@@ -5605,14 +5633,21 @@ fn size_by_atr(chart: &mut Chart) {
     chart.set_chart_type_params(params);
 }
 
-/// The session a symbol opens in: around the clock where its market never closes, otherwise
-/// the regular session.
+/// The session a symbol opens in: around the clock where its market never closes, electronic
+/// hours for futures, otherwise the regular session.
 fn opening_session(symbol: &str) -> SessionType {
-    if matches!(DemoSymbol::find(symbol).exchange, "Crypto" | "Forex") {
-        SessionType::Full24x7
-    } else {
-        SessionType::RTH
+    match DemoSymbol::find(symbol).exchange {
+        "Crypto" | "Forex" => SessionType::Full24x7,
+        "Futures" => SessionType::ETH,
+        _ => SessionType::RTH,
     }
+}
+
+/// Gives `live` the futures data choices of `chart`, back adjustment and settlement as close.
+/// Returns whether they changed, in which case the chart's history must be reloaded.
+fn follow_futures_choices(chart: &Chart, live: &LiveFeed) -> bool {
+    let settings = ChartSettingsState::from_chart(chart);
+    live.set_futures(settings.back_adjust_futures, settings.settlement_as_close)
 }
 
 /// Reloads `chart` from `live` in `session`, with prices adjusted for dividends or not, in the
@@ -5621,6 +5656,7 @@ fn load_view(chart: &mut Chart, live: &LiveFeed, session: SessionType, adjusted:
     live.set_view(session, adjusted);
     let cents = chart.conversion().is_some_and(|c| c.starts_with("cents"));
     live.set_price_unit(cents);
+    follow_futures_choices(chart, live);
     chart.set_conversion(replay::conversion(cents, adjusted));
     chart.reload_feed();
     chart.set_time_scale_events(Vec::new());
@@ -7080,12 +7116,13 @@ mod tests {
         }
         assert!(!app.indicator_settings.is_open());
         let study = app.chart.indicator_mut(id).unwrap();
-        for id in ["candle_sides", "exact_opacity"] {
+        // New anchored profiles count by candle direction, so the click turned it off.
+        for (id, on) in [("candle_sides", false), ("exact_opacity", true)] {
             assert!(
                 study
                     .inputs()
                     .iter()
-                    .any(|i| i.id == id && i.value == InputValue::Toggle(true))
+                    .any(|i| i.id == id && i.value == InputValue::Toggle(on))
             );
         }
         assert_eq!(
@@ -7781,11 +7818,11 @@ mod tests {
         assert!(
             !nodes
                 .iter()
-                .any(|(_, n)| n.label() == Some("Lower interval"))
+                .any(|(_, n)| n.role() == Role::ComboBox && n.label() == Some("Timeframe"))
         );
         click(&mut app, "Use custom timeframe");
         let nodes = draw(&ctx, &mut app, vec![]);
-        control(&nodes, "Lower interval");
+        control(&nodes, "Timeframe");
         click(&mut app, "Anchor period");
         let nodes = draw(&ctx, &mut app, vec![]);
         draw(
@@ -7804,13 +7841,20 @@ mod tests {
         control(&nodes, "Anchor interval (minutes)");
         click(&mut app, "Data aggregation");
         click(&mut app, "Ticks");
+        click(&mut app, "Trade side");
+        click(&mut app, "Quote rule");
         click(&mut app, "Apply");
         assert!(!app.indicator_settings.is_open());
         let study = app.chart.indicator_mut(cvd).unwrap();
         for (id, want) in [
+            (
+                "lower_interval",
+                InputValue::Timeframe(Some(Timeframe::Min1)),
+            ),
             ("custom_interval", InputValue::Toggle(true)),
             ("anchor", InputValue::Choice(7)),
             ("aggregation", InputValue::Choice(1)),
+            ("classification", InputValue::Choice(1)),
         ] {
             assert_eq!(
                 study.inputs().iter().find(|i| i.id == id).map(|i| &i.value),
@@ -8657,9 +8701,10 @@ mod tests {
         );
     }
 
-    /// The demo's settings preview, cancel, apply and undo the fork type and left extension of Auto
-    /// Pitchfork. Studies, template sets and layouts restore both, and those saved without them
-    /// keep an Original fork that does not reach back, whatever a host's defaults are.
+    /// The demo's settings preview, cancel, apply and undo the fork type, left extension and a
+    /// level's visibility of Auto Pitchfork. Studies, template sets and layouts restore them, and
+    /// those saved without them keep an Original fork with its former levels that does not reach
+    /// back, whatever a host's defaults are.
     #[test]
     fn auto_pitchfork_inputs_preview_apply_and_restore() {
         use eframe::App;
@@ -8673,16 +8718,22 @@ mod tests {
             let mut studies = app.chart.indicators();
             studies.find(|(_, study)| study.name() == NAME).unwrap()
         }
-        // The tool, left extension and last pivot of the only drawing. The rest never changes.
-        fn fork(study: &dyn Indicator) -> (Tool, bool, f64) {
+        // The tool, left extension, last pivot and whether level 0.25 is shown. The rest never
+        // changes.
+        fn fork(study: &dyn Indicator) -> (Tool, bool, f64, bool) {
             let [drawing] = study.drawings() else {
                 panic!("{:?}", study.drawings());
             };
             let config = drawing.pitchfork.as_ref().unwrap();
-            let levels = config.levels.iter().filter(|level| level.visible);
-            assert_eq!(
-                levels.map(|level| level.value).collect::<Vec<_>>(),
-                [0.0, 0.5, 1.0]
+            let levels: Vec<_> = config
+                .levels
+                .iter()
+                .filter(|level| level.visible)
+                .map(|level| level.value)
+                .collect();
+            assert!(
+                levels == [0.0, 0.5, 1.0] || levels == [0.0, 0.25, 0.5, 1.0],
+                "{levels:?}"
             );
             assert!(config.extend_lines);
             assert_eq!(config.background_opacity, 38);
@@ -8695,7 +8746,12 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [(3.0, 113.0), (5.0, 100.0), (9.0, last)]
             );
-            (drawing.tool_type, drawing.extend_left, last)
+            (
+                drawing.tool_type,
+                drawing.extend_left,
+                last,
+                levels.len() == 4,
+            )
         }
         // The values and defaults of the two inputs.
         fn inputs(study: &dyn Indicator) -> [(InputValue, InputValue); 2] {
@@ -8705,9 +8761,9 @@ mod tests {
                 (input.value, input.default)
             })
         }
-        let standard = (Tool::Pitchfork, false, 118.0);
-        let inside = (Tool::InsidePitchfork, true, 118.0);
-        let moved = (Tool::InsidePitchfork, true, 122.0);
+        let standard = (Tool::Pitchfork, false, 118.0, false);
+        let inside = (Tool::InsidePitchfork, true, 118.0, true);
+        let moved = (Tool::InsidePitchfork, true, 122.0, true);
         let pairs = |choice, left| {
             [
                 (InputValue::Choice(choice), InputValue::Choice(0)),
@@ -8790,19 +8846,21 @@ mod tests {
                     frame(app, request(Action::Click, *target));
                     frames(app);
                 };
-                // Chooses Inside with a left extension, which the chart previews until `close`.
+                // Chooses Inside with a left extension and shows level 0.25, which the chart
+                // previews until `close`.
                 let edit = |app: &mut DemoApp, close: &str| {
                     let id = study(app).0;
                     app.open_indicator_settings(id);
                     frames(app);
-                    for label in ["Type", "Inside", "Extend left"] {
+                    for label in ["Type", "Inside", "Extend left", "Style", "Level 1 visible"] {
                         click(app, label);
                     }
                     assert_eq!(fork(study(app).1), inside, "preview before {close}");
                     click(app, close);
                     assert!(!app.indicator_settings.is_open(), "{close}");
                 };
-                // A study, template set and layout as files, `older` ones without the two inputs.
+                // A study, template set and layout as files, `older` ones without the fork type,
+                // left extension or level style inputs.
                 let save = |app: &mut DemoApp, older: bool| {
                     let mut single = StudyTemplate::from_study(study(app).1);
                     let mut set = app.chart.study_template_set();
@@ -8815,7 +8873,7 @@ mod tests {
                         .chain([&mut single])
                     {
                         saved.inputs.retain(|(id, _)| {
-                            !older || !matches!(id.as_str(), "fork_type" | "fork_extend_left")
+                            !older || id == "fork_transparency" || !id.starts_with("fork_")
                         });
                     }
                     (
@@ -13598,6 +13656,128 @@ mod tests {
         }
     }
 
+    /// An image drawing turns from its rotation handle and from its Angle setting in the demo,
+    /// each committed as one undo step.
+    #[test]
+    fn image_turns_from_its_handle_and_settings() {
+        use eframe::App;
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use egui_charts::drawings::HandlePos;
+        use egui_charts::ui::dialogs::PropertiesTab;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        settle(&mut app, &ctx);
+        let id = app
+            .chart
+            .paste_image("test://none", egui::vec2(120.0, 60.0))
+            .unwrap();
+        let step = |app: &mut DemoApp, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            )
+            .drop_without_applying_deltas();
+        };
+        step(&mut app, vec![]);
+        let (rotate, center) = {
+            let drawing = app
+                .chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap();
+            let rotate = app
+                .chart
+                .drawings()
+                .get_handles(drawing)
+                .into_iter()
+                .find_map(|(h, p)| (h == HandlePos::Rotate).then_some(p))
+                .expect("image rotation handle");
+            (rotate, drawing.points[0] + egui::vec2(60.0, 30.0))
+        };
+        let target = center + egui::vec2(100.0, 0.0);
+        step(&mut app, vec![egui::Event::PointerMoved(rotate)]);
+        step(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: rotate,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        step(&mut app, vec![egui::Event::PointerMoved(target)]);
+        step(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let angle = |app: &DemoApp| {
+            app.chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap()
+                .image
+                .unwrap()
+                .angle
+        };
+        assert!((angle(&app) - 90.0).abs() < 1e-3, "got {}", angle(&app));
+        assert!(app.chart.undo());
+        assert_eq!(angle(&app), 0.0);
+        assert!(app.chart.redo());
+        assert!((angle(&app) - 90.0).abs() < 1e-3);
+
+        app.open_drawing_props_for(id);
+        app.drawing_props.active_tab = PropertiesTab::Inputs;
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let nodes = draw(&ctx, &mut app, vec![]);
+        let angle_node = control(&nodes, "Angle").0;
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: angle_node,
+                data: Some(ActionData::NumericValue(45.0)),
+            })],
+        );
+        let nodes = draw(&ctx, &mut app, vec![]);
+        let ok_node = control(&nodes, "Ok").0;
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: ok_node,
+                data: None,
+            })],
+        );
+        assert!(!app.drawing_props.is_open);
+        assert!((angle(&app) - 45.0).abs() < 1e-3, "got {}", angle(&app));
+        assert!(app.chart.undo());
+        assert!((angle(&app) - 90.0).abs() < 1e-3, "got {}", angle(&app));
+    }
+
     /// Native clipboard events paste the selected drawings without a session cache,
     /// and the pasted group is one undoable addition.
     #[test]
@@ -16026,6 +16206,8 @@ mod tests {
             ("SAMPLE", SessionType::RTH, SessionType::ETH),
             ("SAMPLE", SessionType::ETH, SessionType::RTH),
             ("STOCKA", SessionType::RTH, SessionType::ETH),
+            ("INDEXFZ2026", SessionType::ETH, SessionType::RTH),
+            ("INDEXFZ2026", SessionType::RTH, SessionType::ETH),
             ("TOKENA", SessionType::Full24x7, SessionType::Full24x7),
         ] {
             let ctx = egui::Context::default();
@@ -16372,8 +16554,8 @@ mod tests {
         assert_eq!(config.indicator_backdrop_opacity, 0.5);
     }
 
-    /// The demo exposes the Columns close switch and the own-colour rows of Range, Renko and Line
-    /// Break.
+    /// The demo exposes the Columns close switch, the own-colour rows of Range, Renko and Line
+    /// Break, and the forming colours of candles and Line Break.
     #[test]
     fn chart_settings_columns_range_renko_and_line_break_rows_reach_the_demo_chart() {
         let ctx = egui::Context::default();
@@ -16383,11 +16565,29 @@ mod tests {
             true,
         );
         let size = egui::vec2(1440.0, 900.0);
+        let wheel = |app: &mut DemoApp, dy: f32| {
+            ui_frame(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(900.0, 450.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        source: egui::MouseWheelSource::Wheel,
+                        phase: egui::TouchPhase::Move,
+                        delta: egui::vec2(0.0, dy),
+                        modifiers: Default::default(),
+                    },
+                ],
+                |ui| app.show_dialogs(ui.ctx()),
+            )
+        };
         for kind in [
             ChartType::Columns,
             ChartType::Range,
             ChartType::Renko,
             ChartType::LineBreak,
+            ChartType::Candles,
         ] {
             app.state.chart_type = kind;
             app.chart.set_chart_type(kind);
@@ -16399,7 +16599,25 @@ mod tests {
             for _ in 0..5 {
                 labels = show(&mut app, vec![]);
             }
+            let require =
+                |app: &mut DemoApp, labels: &mut Vec<(String, egui::Rect)>, want: &str| {
+                    if labels.iter().any(|(text, _)| text == want) {
+                        return;
+                    }
+                    for _ in 0..6 {
+                        *labels = wheel(app, -100.0);
+                        if labels.iter().any(|(text, _)| text == want) {
+                            return;
+                        }
+                    }
+                    panic!("{kind:?}: {want} is offered");
+                };
             match kind {
+                ChartType::Candles => {
+                    for label in ["Forming candle", "Forming border"] {
+                        require(&mut app, &mut labels, label);
+                    }
+                }
                 ChartType::Range => {
                     for label in [
                         "Rising bar colour",
@@ -16407,26 +16625,22 @@ mod tests {
                         "Thin bars",
                         "Phantom bars",
                     ] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 ChartType::Renko => {
                     for label in ["Rising brick colour", "Falling brick colour"] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 ChartType::LineBreak => {
-                    for label in ["Rising line colour", "Falling line colour"] {
-                        assert!(
-                            labels.iter().any(|(text, _)| text == label),
-                            "{label} is offered"
-                        );
+                    for label in [
+                        "Rising line colour",
+                        "Falling line colour",
+                        "Forming line",
+                        "Forming border",
+                    ] {
+                        require(&mut app, &mut labels, label);
                     }
                 }
                 _ => {
@@ -16439,6 +16653,7 @@ mod tests {
                     ui_click(&ctx, size, switch, |ui| app.show_dialogs(ui.ctx()));
                 }
             }
+            wheel(&mut app, 600.0);
             let ok = show(&mut app, vec![])
                 .into_iter()
                 .find(|(text, _)| text == "Ok")
@@ -16626,6 +16841,628 @@ mod tests {
             );
         }
         assert!(!ChartSettingsState::from_chart(&app.chart).settlement_as_close);
+    }
+
+    /// Settlement as close and back adjustment change the continuous contract's drawn and exported
+    /// daily prices and follow undo, layout restore and new layout charts, while back adjustment
+    /// leaves a dated contract unchanged.
+    #[test]
+    fn futures_choices_change_the_drawn_and_exported_prices() {
+        use chrono::{DateTime, Datelike, Utc, Weekday};
+        use egui_charts::model::BarClock;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.switch_symbol(crate::sampledata::CONTINUOUS_FUTURES);
+        app.switch_timeframe(Timeframe::Day1);
+        settle(&mut app, &ctx);
+        let bars = |app: &DemoApp| app.chart.bars(SeriesId::MAIN).to_vec();
+        let csv = |app: &DemoApp| app.chart.export_csv().unwrap();
+
+        let b0 = bars(&app);
+        let c0 = csv(&app);
+
+        let mut state = app.chart_settings_state();
+        state.settlement_as_close = false;
+        app.apply_chart_settings(state);
+        settle(&mut app, &ctx);
+        let b1 = bars(&app);
+        assert_eq!(b0.len(), b1.len());
+        for (settled, last) in b0.iter().zip(&b1) {
+            assert_eq!(
+                (
+                    settled.time,
+                    settled.open,
+                    settled.high,
+                    settled.low,
+                    settled.volume,
+                ),
+                (last.time, last.open, last.high, last.low, last.volume)
+            );
+        }
+        let minutes = app
+            .live
+            .snapshot(Timeframe::Min1, BarClock::new(Timeframe::Min1), true);
+        let minute_close = |stamp: &str| {
+            let at: DateTime<Utc> = stamp.parse().unwrap();
+            minutes
+                .iter()
+                .find(|bar| bar.time == at)
+                .unwrap_or_else(|| panic!("missing minute {stamp}"))
+                .close
+        };
+        let settled_at: DateTime<Utc> = "2026-11-17T21:00:00Z".parse().unwrap();
+        let tuesday = b0
+            .iter()
+            .rposition(|bar| bar.time <= settled_at)
+            .expect("Tuesday bar");
+        assert_eq!(b0[tuesday].close, minute_close("2026-11-17T20:59:00Z"));
+        assert_eq!(b1[tuesday].close, minute_close("2026-11-17T21:59:00Z"));
+        assert_ne!(b0[tuesday].close, b1[tuesday].close);
+        assert!(matches!(
+            b0[10].time.date_naive().weekday(),
+            Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri
+        ));
+        let expected_archive =
+            (((b1[10].open / 0.01).round() + 3.0 * (b1[10].close / 0.01).round()) / 4.0).round()
+                * 0.01;
+        assert!((b0[10].close - expected_archive).abs() < 1e-9);
+        assert_ne!(csv(&app), c0);
+
+        assert!(app.chart.undo());
+        app.sync_chart_history();
+        settle(&mut app, &ctx);
+        assert_eq!(bars(&app), b0);
+        assert_eq!(csv(&app), c0);
+
+        let mut state = app.chart_settings_state();
+        state.back_adjust_futures = true;
+        app.apply_chart_settings(state);
+        settle(&mut app, &ctx);
+        let b2 = bars(&app);
+        assert_eq!(b2.len(), b0.len());
+        let roll: DateTime<Utc> = "2026-11-16T23:00:00Z".parse().unwrap();
+        let (mut before_roll, mut after_roll) = (0usize, 0usize);
+        for (i, (raw, adj)) in b0.iter().zip(&b2).enumerate() {
+            assert_eq!((raw.time, raw.volume), (adj.time, adj.volume));
+            if b0.get(i + 1).is_some_and(|next| next.time <= roll) {
+                before_roll += 1;
+                for (r, a) in [
+                    (raw.open, adj.open),
+                    (raw.high, adj.high),
+                    (raw.low, adj.low),
+                    (raw.close, adj.close),
+                ] {
+                    assert!((a - (r + 20.0)).abs() < 1e-6, "bar {i}: raw={r} adj={a}");
+                }
+            } else if raw.time >= roll {
+                after_roll += 1;
+                assert_eq!(raw, adj);
+            }
+        }
+        assert!(before_roll > 0 && after_roll > 0);
+
+        let saved = app.capture_layout().unwrap();
+        let tab_name = app.layout_tabs[app.layout_tab].name.clone();
+        app.storage
+            .save_layout_groups(&tab_name, &app.layout_groups())
+            .unwrap();
+        assert!(app.chart.undo());
+        app.sync_chart_history();
+        settle(&mut app, &ctx);
+        assert_eq!(bars(&app), b0);
+        assert!(app.restore_layout(tab_name, saved, Ok(Vec::new())));
+        settle(&mut app, &ctx);
+        assert_eq!(bars(&app), b2);
+
+        app.ensure_chart_slots(ChartLayoutMode::TwoHorizontal);
+        assert_eq!(
+            app.extra_charts[0].chart.bars(SeriesId::MAIN),
+            b0.as_slice()
+        );
+        settle(&mut app, &ctx);
+        let extra = &app.extra_charts[0].chart;
+        let extra_settings = ChartSettingsState::from_chart(extra);
+        assert!(!extra_settings.back_adjust_futures && extra_settings.settlement_as_close);
+        let extra_bars = extra.bars(SeriesId::MAIN);
+        assert!(extra_bars.len() > 1 && extra_bars[0].time < roll);
+        assert_eq!(extra_bars, &b0[b0.len() - extra_bars.len()..]);
+
+        // Restoring a two-chart layout whose extra slot changes back_adjust_futures on INDEXF1!
+        // (keeping symbol, interval, session and conversion unchanged) must reload that extra
+        // chart's stream and multi-timeframe study cleanly across `settle`.
+        {
+            use egui_charts::studies::{PivotPoints, PivotTimeframe};
+
+            let first_pivot = |chart: &Chart| {
+                let bars = chart.bars(SeriesId::MAIN);
+                let (_, ind) = chart
+                    .indicators()
+                    .find(|(_, ind)| ind.name() == "Pivot Points Standard")
+                    .expect("PivotPoints study");
+                bars.iter()
+                    .enumerate()
+                    .find_map(|(i, bar)| {
+                        let value = ind.values().value(0, i)?;
+                        (bar.time < roll && value.is_finite()).then_some((bar.time, value))
+                    })
+                    .expect("pre-roll daily pivot")
+            };
+
+            app.activate_chart_slot(1);
+            app.switch_timeframe(Timeframe::Hour1);
+            app.chart.add_indicator(Box::new(
+                PivotPoints::new().with_timeframe(PivotTimeframe::Weekly),
+            ));
+            settle(&mut app, &ctx);
+            let (pivot_time, raw_pivot) = first_pivot(&app.chart);
+            let mut state = app.chart_settings_state();
+            state.back_adjust_futures = true;
+            app.apply_chart_settings(state);
+            settle(&mut app, &ctx);
+            let (adj_time, adj_pivot) = first_pivot(&app.chart);
+            assert_eq!(adj_time, pivot_time);
+            assert!((adj_pivot - (raw_pivot + 20.0)).abs() < 1e-6);
+
+            app.activate_chart_slot(0);
+            settle(&mut app, &ctx);
+            let saved_two = app.capture_layout().unwrap();
+            let tab_name = app.layout_tabs[app.layout_tab].name.clone();
+            app.storage
+                .save_layout_groups(&tab_name, &app.layout_groups())
+                .unwrap();
+
+            // Put slot 1 back to unadjusted raw prices and settle it while inactive.
+            app.activate_chart_slot(1);
+            let mut state = app.chart_settings_state();
+            state.back_adjust_futures = false;
+            app.apply_chart_settings(state);
+            settle(&mut app, &ctx);
+            assert!((first_pivot(&app.chart).1 - raw_pivot).abs() < 1e-6);
+            app.activate_chart_slot(0);
+            settle(&mut app, &ctx);
+
+            // Restore the two-chart layout: slot 1's extra chart switches back_adjust_futures on
+            // while symbol, interval, session and conversion stay unchanged.
+            assert!(app.restore_layout(tab_name, saved_two, Ok(Vec::new())));
+            settle(&mut app, &ctx);
+            let restored_extra = &app.extra_charts[0].chart;
+            assert!(ChartSettingsState::from_chart(restored_extra).back_adjust_futures);
+            let (restored_time, restored_pivot) = first_pivot(restored_extra);
+            assert_eq!(restored_time, pivot_time);
+            assert!(
+                (restored_pivot - (raw_pivot + 20.0)).abs() < 1e-6,
+                "extra chart study pivot must shift by +20.0 after restore_layout: raw={raw_pivot} restored={restored_pivot}"
+            );
+            app.ensure_chart_slots(ChartLayoutMode::Single);
+        }
+
+        app.switch_symbol("INDEXFZ2026");
+        settle(&mut app, &ctx);
+        let dated_adj = bars(&app);
+        assert!(ChartSettingsState::from_chart(&app.chart).back_adjust_futures);
+        let mut state = app.chart_settings_state();
+        state.back_adjust_futures = false;
+        app.apply_chart_settings(state);
+        settle(&mut app, &ctx);
+        assert_eq!(bars(&app), dated_adj);
+
+        // Evening electronic hours and Sunday evening: the completed daily bar takes its 16:00 NY
+        // settlement while the newly opened forming bar keeps its live last-trade close.
+        for (now, completed_open, settled_min, last_min, forming_open) in [
+            (
+                "2026-11-17T23:30:00Z",
+                "2026-11-17T00:00:00Z",
+                "2026-11-17T20:59:00Z",
+                "2026-11-17T21:59:00Z",
+                "2026-11-18T00:00:00Z",
+            ),
+            (
+                "2026-11-15T23:30:00Z",
+                "2026-11-13T00:00:00Z",
+                "2026-11-13T20:59:00Z",
+                "2026-11-13T21:59:00Z",
+                "2026-11-16T00:00:00Z",
+            ),
+        ] {
+            let mut evening = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                now.parse().unwrap(),
+                true,
+            );
+            evening.switch_symbol(crate::sampledata::CONTINUOUS_FUTURES);
+            evening.switch_timeframe(Timeframe::Day1);
+            settle(&mut evening, &ctx);
+            let settled = bars(&evening);
+            let mut state = evening.chart_settings_state();
+            state.settlement_as_close = false;
+            evening.apply_chart_settings(state);
+            settle(&mut evening, &ctx);
+            let last = bars(&evening);
+            let minutes =
+                evening
+                    .live
+                    .snapshot(Timeframe::Min1, BarClock::new(Timeframe::Min1), true);
+            let minute_close = |stamp: &str| {
+                let at: DateTime<Utc> = stamp.parse().unwrap();
+                minutes
+                    .iter()
+                    .find(|bar| bar.time == at)
+                    .unwrap_or_else(|| panic!("missing minute {stamp}"))
+                    .close
+            };
+            let completed_time: DateTime<Utc> = completed_open.parse().unwrap();
+            let forming_time: DateTime<Utc> = forming_open.parse().unwrap();
+            let completed = settled
+                .iter()
+                .position(|bar| bar.time == completed_time)
+                .unwrap_or_else(|| panic!("missing completed bar {completed_open} at {now}"));
+            let forming = settled
+                .iter()
+                .position(|bar| bar.time == forming_time)
+                .unwrap_or_else(|| panic!("missing forming bar {forming_open} at {now}"));
+            assert_eq!(settled[completed].close, minute_close(settled_min), "{now}");
+            assert_eq!(last[completed].close, minute_close(last_min), "{now}");
+            assert_ne!(settled[completed].close, last[completed].close, "{now}");
+            assert_eq!(settled[forming].close, last[forming].close, "{now}");
+        }
+
+        // Eastern display timezone (Asia/Tokyo, UTC+9): archive weekday bars stay one per trading
+        // date, completed bars match their own trading date's settlement, and Wednesday's forming
+        // bar keeps its live close.
+        let tokyo = egui_charts::model::TimezoneId::named("Asia/Tokyo").unwrap();
+        app.switch_symbol(crate::sampledata::CONTINUOUS_FUTURES);
+        apply_timezone(&mut app.chart, &mut app.timeframe_toolbar, "Asia/Tokyo");
+        settle(&mut app, &ctx);
+        let tokyo_settled = bars(&app);
+        let tokyo_settled_snapshot = app.live.snapshot(
+            Timeframe::Day1,
+            app.chart.bar_clock(),
+            app.chart.extended_hours(),
+        );
+        assert_eq!(tokyo_settled_snapshot.len(), tokyo_settled.len());
+        assert_eq!(tokyo_settled_snapshot, tokyo_settled);
+        let mut state = app.chart_settings_state();
+        state.settlement_as_close = false;
+        app.apply_chart_settings(state);
+        settle(&mut app, &ctx);
+        let tokyo_last = bars(&app);
+        assert_eq!(tokyo_settled.len(), b0.len());
+        assert_eq!(tokyo_last.len(), b1.len());
+        for (tok, utc) in tokyo_settled.iter().zip(&b0) {
+            let local = tok.time.with_timezone(&tokyo);
+            assert_eq!(local.time(), chrono::NaiveTime::MIN);
+            assert_eq!(local.date_naive(), utc.time.date_naive());
+        }
+        assert_eq!(
+            (
+                tokyo_last[10].open,
+                tokyo_last[10].high,
+                tokyo_last[10].low,
+                tokyo_last[10].close,
+                tokyo_last[10].volume,
+            ),
+            (
+                b1[10].open,
+                b1[10].high,
+                b1[10].low,
+                b1[10].close,
+                b1[10].volume
+            )
+        );
+        assert!((tokyo_settled[10].close - expected_archive).abs() < 1e-9);
+        let tokyo_tue = tokyo_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-16T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Tuesday JST bar");
+        let tokyo_wed = tokyo_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-17T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Wednesday JST bar");
+        assert_eq!(
+            tokyo_settled[tokyo_tue].close,
+            minute_close("2026-11-17T20:59:00Z")
+        );
+        assert_eq!(
+            tokyo_last[tokyo_tue].close,
+            minute_close("2026-11-17T21:59:00Z")
+        );
+        assert_eq!(tokyo_settled[tokyo_wed].close, tokyo_last[tokyo_wed].close);
+
+        // Evening electronic hours in Asia/Tokyo (2026-11-17T23:30:00Z = Tue 18:30 EST,
+        // Wed 08:30 JST): bootstrap must replace Tuesday's bar with its settled history bar so
+        // Tuesday keeps its 20:59Z settlement close and uninflated volume while Wednesday keeps
+        // its live close.
+        let mut tokyo_evening = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-17T23:30:00Z".parse().unwrap(),
+            true,
+        );
+        tokyo_evening.switch_symbol(crate::sampledata::CONTINUOUS_FUTURES);
+        tokyo_evening.switch_timeframe(Timeframe::Day1);
+        apply_timezone(
+            &mut tokyo_evening.chart,
+            &mut tokyo_evening.timeframe_toolbar,
+            "Asia/Tokyo",
+        );
+        settle(&mut tokyo_evening, &ctx);
+        let tokyo_evening_settled = bars(&tokyo_evening);
+        let tokyo_evening_snapshot = tokyo_evening.live.snapshot(
+            Timeframe::Day1,
+            tokyo_evening.chart.bar_clock(),
+            tokyo_evening.chart.extended_hours(),
+        );
+        let mut state = tokyo_evening.chart_settings_state();
+        state.settlement_as_close = false;
+        tokyo_evening.apply_chart_settings(state);
+        settle(&mut tokyo_evening, &ctx);
+        let tokyo_evening_last = bars(&tokyo_evening);
+        let tokyo_evening_minutes =
+            tokyo_evening
+                .live
+                .snapshot(Timeframe::Min1, BarClock::new(Timeframe::Min1), true);
+        let tokyo_evening_minute_close = |stamp: &str| {
+            let at: DateTime<Utc> = stamp.parse().unwrap();
+            tokyo_evening_minutes
+                .iter()
+                .find(|bar| bar.time == at)
+                .unwrap_or_else(|| panic!("missing minute {stamp}"))
+                .close
+        };
+        let tokyo_evening_tue = tokyo_evening_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-16T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Tuesday JST evening bar");
+        let tokyo_evening_wed = tokyo_evening_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-17T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Wednesday JST evening bar");
+        assert_eq!(tokyo_evening_settled.len(), tokyo_evening_snapshot.len());
+        assert_eq!(tokyo_evening_settled, tokyo_evening_snapshot);
+        assert_eq!(
+            tokyo_evening_settled[tokyo_evening_tue].close,
+            tokyo_evening_minute_close("2026-11-17T20:59:00Z")
+        );
+        assert_eq!(
+            tokyo_evening_last[tokyo_evening_tue].close,
+            tokyo_evening_minute_close("2026-11-17T21:59:00Z")
+        );
+        assert_ne!(
+            tokyo_evening_settled[tokyo_evening_tue].close,
+            tokyo_evening_last[tokyo_evening_tue].close
+        );
+        assert_eq!(
+            tokyo_evening_settled[tokyo_evening_tue].volume,
+            tokyo_evening_last[tokyo_evening_tue].volume
+        );
+        assert_eq!(
+            tokyo_evening_settled[tokyo_evening_wed].close,
+            tokyo_evening_last[tokyo_evening_wed].close
+        );
+
+        // At 18:00:00 EST before Wednesday's first trade, snapshot_before opens Wednesday's empty
+        // forming bar on UTC and New York daily session clocks just as history_page does.
+        let open_at: DateTime<Utc> = "2026-11-17T23:00:00Z".parse().unwrap();
+        let utc_clock = BarClock::new(Timeframe::Day1).with_session(
+            crate::sampledata::us_equity_zone(),
+            crate::sampledata::futures_session(),
+            true,
+        );
+        let ny_clock = utc_clock
+            .clone()
+            .with_timezone(crate::sampledata::us_equity_zone());
+        for (clock, expected_open) in [
+            (utc_clock, "2026-11-18T00:00:00Z"),
+            (ny_clock, "2026-11-18T05:00:00Z"),
+        ] {
+            let before_first_trade =
+                tokyo_evening
+                    .live
+                    .snapshot_before(Timeframe::Day1, clock, true, Some(open_at));
+            let forming = before_first_trade.last().expect("forming Wednesday bar");
+            assert_eq!(
+                forming.time,
+                expected_open.parse::<DateTime<Utc>>().unwrap()
+            );
+            assert_eq!(forming.volume, 0.0);
+        }
+    }
+
+    /// `INDEXFZ2026` paints electronic trading hours shading on intraday charts, shows its
+    /// futures session button and menu text in the bottom toolbar, updates shading and session
+    /// state through the Chart settings Symbol tab controls and restores both on undo.
+    #[test]
+    fn futures_session_controls_shade_electronic_hours_and_follow_undo() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let size = egui::vec2(1440.0, 900.0);
+        let app_texts = |app: &mut DemoApp| {
+            ui_frame(&ctx, size, vec![], |ui| {
+                eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest())
+            })
+        };
+        let scroll_to = |app: &mut DemoApp, label: &str| -> Option<egui::Pos2> {
+            let wheel = |dy: f32| {
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: Default::default(),
+                }]
+            };
+            let show = |app: &mut DemoApp, events| -> Vec<(String, egui::Rect)> {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.show_dialogs(ui.ctx()),
+                );
+                let texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => {
+                            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                            shape
+                                .clip_rect
+                                .contains_rect(rect)
+                                .then(|| (text.galley.text().to_owned(), rect))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                output.drop_without_applying_deltas();
+                texts
+            };
+            show(
+                app,
+                vec![egui::Event::PointerMoved(egui::pos2(900.0, 450.0))],
+            );
+            show(app, wheel(5000.0));
+            for _ in 0..20 {
+                for _ in 0..10 {
+                    show(app, vec![]);
+                }
+                if let Some((_, rect)) = show(app, vec![])
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                {
+                    return Some(rect.center());
+                }
+                show(app, wheel(-150.0));
+            }
+            None
+        };
+        let electronic_rects = |app: &mut DemoApp| -> usize {
+            settle(app, &ctx);
+            let fill = app.chart.config().electronic_hours_color;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let plot = app.chart.get_rendered_price_rect();
+            let count = output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect)
+                            if rect.fill == fill && plot.intersects(rect.rect)
+                    )
+                })
+                .count();
+            output.drop_without_applying_deltas();
+            count
+        };
+
+        app.switch_symbol("INDEXFZ2026");
+        app.switch_timeframe(Timeframe::Min5);
+        assert!(
+            electronic_rects(&mut app) > 0,
+            "INDEXFZ2026 intraday chart must paint electronic trading hours shading"
+        );
+        assert_eq!(app.timeframe_toolbar.state.session_type, SessionType::ETH);
+        assert!(app.chart.extended_hours());
+        assert_eq!(app.live.view(true).0, SessionType::ETH);
+        assert_eq!(
+            app.chart.instrument().and_then(|i| i.symbol_type),
+            Some(egui_charts::model::SymbolType::Futures)
+        );
+
+        // Bottom toolbar shows Session ("ETH") for futures and hides DividendAdjustment ("ADJ"),
+        // both after switch_symbol and after refresh_active_chart.
+        let texts = app_texts(&mut app);
+        let eth_btn = texts
+            .iter()
+            .find(|(text, _)| text == "ETH")
+            .expect("futures chart must show Session button in bottom toolbar")
+            .1
+            .center();
+        assert!(
+            !texts.iter().any(|(text, _)| text == "ADJ"),
+            "futures chart must hide dividend adjustment button"
+        );
+        app.refresh_active_chart();
+        let refreshed = app_texts(&mut app);
+        assert!(
+            refreshed.iter().any(|(text, _)| text == "ETH"),
+            "refresh_active_chart must keep Session button visible for futures"
+        );
+        assert!(!refreshed.iter().any(|(text, _)| text == "ADJ"));
+
+        // Clicking the bottom toolbar Session button shows the futures hours description.
+        ui_click(&ctx, size, eth_btn, |ui| {
+            eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(app.timeframe_toolbar.state.session_menu_open);
+        let menu_texts = app_texts(&mut app);
+        assert!(
+            menu_texts.iter().any(|(text, _)| {
+                text == "Weekdays in New York time: regular 09:30\u{2013}16:15; extended 18:00\u{2013}17:00."
+            }),
+            "session menu must display futures regular and electronic hours"
+        );
+        app.timeframe_toolbar.state.session_menu_open = false;
+
+        // Symbol tab: toggling Electronic trading hours off clears shading; undo restores it.
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Pre-market").is_none());
+        let shading_toggle =
+            scroll_to(&mut app, "Electronic trading hours").expect("Electronic trading hours row");
+        ui_click(&ctx, size, shading_toggle, |ui| app.show_dialogs(ui.ctx()));
+        let ok = scroll_to(&mut app, "Ok").expect("Ok button");
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        assert!(!app.settings_dialog.is_open);
+        assert!(!app.chart.config().shade_electronic_hours);
+        assert_eq!(electronic_rects(&mut app), 0);
+
+        assert!(app.chart.undo());
+        app.sync_chart_history();
+        assert!(app.chart.config().shade_electronic_hours);
+        assert!(electronic_rects(&mut app) > 0);
+
+        // Symbol tab: switching Session from Extended to Regular updates chart, toolbar and feed
+        // together and removes electronic shading; undo restores ETH and shading.
+        app.open_chart_settings_dialog();
+        let session_combo =
+            scroll_to(&mut app, "Extended trading hours").expect("Session combo box");
+        ui_click(&ctx, size, session_combo, |ui| app.show_dialogs(ui.ctx()));
+        let rth_choice = ui_frame(&ctx, size, vec![], |ui| app.show_dialogs(ui.ctx()))
+            .into_iter()
+            .find(|(text, _)| text == "Regular trading hours")
+            .expect("Regular trading hours menu item")
+            .1
+            .center();
+        ui_click(&ctx, size, rth_choice, |ui| app.show_dialogs(ui.ctx()));
+        let ok = scroll_to(&mut app, "Ok").expect("Ok button");
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        assert!(!app.settings_dialog.is_open);
+        assert!(!app.chart.extended_hours());
+        assert_eq!(app.timeframe_toolbar.state.session_type, SessionType::RTH);
+        assert_eq!(app.live.view(false).0, SessionType::RTH);
+        assert_eq!(electronic_rects(&mut app), 0);
+
+        assert!(app.chart.undo());
+        app.sync_chart_history();
+        assert!(app.chart.extended_hours());
+        assert_eq!(app.timeframe_toolbar.state.session_type, SessionType::ETH);
+        assert_eq!(app.live.view(true).0, SessionType::ETH);
+        assert!(electronic_rects(&mut app) > 0);
     }
 
     /// The demo opens the footprint colouring rows, hides side shade pickers when unused,
@@ -18250,7 +19087,7 @@ mod tests {
                 tool,
                 Tool::FixedRangeVolumeProfile | Tool::AnchoredVolumeProfile
             ) {
-                for label in ["Histogram", "Width (%)"] {
+                for label in ["Executions by candle direction", "Histogram"] {
                     assert!(
                         texts.iter().any(|(text, _)| text == label),
                         "{tool:?}: {label}"
@@ -18266,7 +19103,12 @@ mod tests {
                     .unwrap()
                     .1
                     .center();
-                texts = scroll(&mut app, &ctx, point, -240.0);
+                texts = scroll(&mut app, &ctx, point, -80.0);
+                assert!(
+                    texts.iter().any(|(text, _)| text == "Width (%)"),
+                    "{tool:?}: Width (%)"
+                );
+                texts = scroll(&mut app, &ctx, point, -200.0);
                 Some(point)
             } else {
                 None
@@ -18550,6 +19392,163 @@ mod tests {
             2.0,
             "defaults belong to one tool"
         );
+    }
+
+    /// Image settings in the demo offer Name and Change picture and stage the host's picture
+    /// answer until the dialog applies it as one undoable step.
+    #[test]
+    fn image_settings_offer_name_and_change_picture_in_the_demo() {
+        use chrono::{TimeZone, Utc};
+        use egui_charts::drawings::{ChartPoint, Drawing, DrawingToolType as Tool, ImageConfig};
+        use egui_charts::ui::dialogs::PropertiesTab;
+
+        fn frame(
+            app: &mut DemoApp,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Rect)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_dialogs(ui.ctx()),
+            );
+            let texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.job.text.clone(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            texts
+        }
+        fn click(app: &mut DemoApp, ctx: &egui::Context, point: egui::Pos2) {
+            frame(app, ctx, vec![egui::Event::PointerMoved(point)]);
+            frame(
+                app,
+                ctx,
+                [true, false]
+                    .map(|pressed| egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .to_vec(),
+            );
+        }
+        fn enter(app: &mut DemoApp, ctx: &egui::Context) {
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        app.chart.set_feed_paused(true);
+        app.chart.set_data(
+            SeriesId::MAIN,
+            [0, 60, 180]
+                .map(|seconds| {
+                    Bar::new(
+                        Utc.timestamp_opt(seconds, 0).unwrap(),
+                        100.0,
+                        120.0,
+                        90.0,
+                        110.0,
+                        1.0,
+                    )
+                })
+                .to_vec(),
+        );
+        let mut picture = Drawing::new(7, Tool::Image);
+        picture.completed = true;
+        picture.chart_points = vec![ChartPoint::new(2.0, 100.0)];
+        picture.text = Some("test://a".into());
+        picture.label = Some("Logo".into());
+        let mut config = ImageConfig::default();
+        config.size = Some([64.0, 32.0]);
+        config.opacity = 128;
+        picture.image = Some(config);
+        app.chart.drawings_mut().drawings.push(picture);
+        app.open_drawing_props_for(7);
+        app.drawing_props.active_tab = PropertiesTab::Inputs;
+        frame(&mut app, &ctx, vec![]);
+        let texts = frame(&mut app, &ctx, vec![]);
+        for expected in ["Name", "Logo", "Change picture…"] {
+            assert!(
+                texts.iter().any(|(text, _)| text == expected),
+                "Missing {expected}: {texts:?}"
+            );
+        }
+        let change = texts
+            .iter()
+            .find(|(text, _)| text == "Change picture…")
+            .unwrap()
+            .1
+            .center();
+        click(&mut app, &ctx, change);
+        let requests: Vec<_> = app
+            .chart
+            .drain_events()
+            .filter_map(|event| match event {
+                egui_charts::widget::ChartEvent::ImageRequested(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].drawing == 7 && requests[0].file.is_none());
+        assert_eq!(
+            app.chart
+                .set_drawing_image(7, "test://b", egui::vec2(400.0, 200.0)),
+            Ok(())
+        );
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        enter(&mut app, &ctx);
+        let drawing = &app.chart.drawings().drawings[0];
+        assert_eq!(drawing.id, 7);
+        assert_eq!(drawing.text.as_deref(), Some("test://b"));
+        let actual = drawing.image.unwrap().size.unwrap();
+        for (actual, expected) in actual.into_iter().zip([240.0, 120.0]) {
+            assert!((actual - expected).abs() < 1e-3, "{actual:?}");
+        }
+        assert_eq!(drawing.label.as_deref(), Some("Logo"));
+        assert!(app.chart.undo());
+        let drawing = &app.chart.drawings().drawings[0];
+        assert_eq!(drawing.text.as_deref(), Some("test://a"));
+        assert_eq!(drawing.image.unwrap().size, Some([64.0, 32.0]));
+        assert!(!app.chart.can_undo());
     }
 
     /// The demo's Coordinates tab and the drawing properties steps the coordinate tests share.
@@ -20920,6 +21919,155 @@ mod tests {
         assert!(notice.bottom() <= kind.rect().top(), "{notice:?}");
     }
 
+    /// The account panel's Modify and the chart order label's Modify order both open a working
+    /// trailing stop in the order ticket, whose trailing distance the dialog it replaced could not
+    /// change; each confirmed change reaches the paper account as one modification of the same
+    /// working order.
+    #[test]
+    fn the_account_panels_modify_opens_the_ticket_for_a_trailing_stop() {
+        use egui::accesskit::Role;
+        use egui_charts::model::{
+            OrderId, OrderRequest, OrderSide, OrderType, TimeInForce, TrailDistance,
+        };
+        use egui_kittest::kittest::NodeT as _;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+        let symbol = app.chart.symbol().to_owned();
+        let bars = app.chart.bars(SeriesId::MAIN);
+        let last = bars.iter().rfind(|bar| !bar.is_whitespace()).unwrap().close;
+        let tick = app
+            .chart
+            .instrument()
+            .and_then(|instrument| instrument.tick_size)
+            .unwrap_or(0.01);
+        app.paper.set_price(&symbol, last);
+        let trailing = |ticks: f64| OrderType::TrailingStop {
+            distance: TrailDistance::Price(ticks * tick),
+            activation: None,
+        };
+        let mut request = OrderRequest::new(&symbol, OrderSide::Buy, 3.0, trailing(5.0));
+        request.time_in_force = TimeInForce::GoodTillCancelled;
+        let (answer, reply) = egui_charts::data::ReplyReader::<OrderId>::new();
+        egui_charts::services::Broker::place(&*app.paper, request, reply);
+        let id = answer
+            .take()
+            .expect("trailing reply")
+            .expect("working trailing stop");
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_label("Orders 1").click_accesskit();
+        h.run_steps(2);
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        h.get_by_role_and_label(Role::Button, "Modify order")
+            .click_accesskit();
+        h.run_steps(3);
+        let near = |text: Option<String>, ticks: f64| {
+            text.and_then(|text| text.parse::<f64>().ok())
+                .is_some_and(|value| (value - ticks * tick).abs() < tick / 2.0)
+        };
+        let edit_and_confirm =
+            |h: &mut Harness<'_, Box<DemoApp>>, from_ticks: f64, to_ticks: f64, pencil| {
+                h.get_by_label(&format!("Modifying order {}", id.0));
+                let distance = h
+                    .query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the trailing distance field");
+                distance.focus();
+                // A focused field keeps repainting for its cursor, so the frames are counted.
+                h.run_steps(2);
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+                h.query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the focused trailing distance field")
+                    .type_text(&format!("{}", to_ticks * tick));
+                h.run_steps(2);
+                assert!(
+                    h.query_all_by_role(Role::TextInput)
+                        .any(|node| near(node.value(), to_ticks)),
+                    "the updated trailing distance field"
+                );
+                h.query_all_by_role(Role::Button)
+                    .find(|node| {
+                        (node.accesskit_node().label())
+                            .is_some_and(|label| label.starts_with("Modify order "))
+                    })
+                    .expect("the ticket's Modify order button")
+                    .click_accesskit();
+                h.run_steps(3);
+                h.get_by_role_and_label(Role::Button, "Discard");
+                // The confirmation's button shares its name with the row's pencil.
+                h.query_all_by_role_and_label(Role::Button, "Modify order")
+                    .find(|node| node.rect() != pencil)
+                    .expect("the confirmation")
+                    .click_accesskit();
+                h.run_steps(3);
+                let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+                let working = saved["working"].as_array().unwrap();
+                assert_eq!(working.len(), 1, "{working:?}");
+                assert_eq!(working[0]["id"], serde_json::json!(id.0));
+                let changed: OrderType =
+                    serde_json::from_value(working[0]["request"]["order_type"].clone()).unwrap();
+                let OrderType::TrailingStop {
+                    distance: TrailDistance::Price(distance),
+                    activation: None,
+                } = changed
+                else {
+                    panic!("{changed:?}");
+                };
+                assert!((distance - to_ticks * tick).abs() < 1e-9, "{distance}");
+            };
+        edit_and_confirm(&mut h, 5.0, 8.0, pencil);
+
+        // Now modify the same working order through the chart order label's context menu.
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        let mapping = h.state().chart.get_chart_mapping();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Trailing stop" => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    mapping.rect.contains(rect.center()).then(|| rect.center())
+                }
+                _ => None,
+            })
+            .expect("the trailing stop label on the chart");
+        h.hover_at(label);
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: label,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(3);
+        // Pointer click closes the chart's context menu popup when triggering Modify order.
+        h.query_all_by_role_and_label(Role::Button, "Modify order")
+            .find(|node| node.rect() != pencil)
+            .expect("the chart menu's Modify order entry")
+            .click();
+        h.run_steps(3);
+        edit_and_confirm(&mut h, 8.0, 11.0, pencil);
+    }
+
     /// A day picked in the dialog is a day on the chart's clock. New York is five hours behind
     /// UTC in November, so its 10 November starts at 05:00 UTC, and the days 9 and 10 November
     /// run from 05:00 UTC on the 9th to 05:00 UTC on the 11th.
@@ -22465,5 +23613,132 @@ mod tests {
                 "chart {idx} price marker did not move to {expected:?}: {painted:?}"
             );
         }
+    }
+
+    /// Account settings apply leverage and scoped commissions to later orders, and Reset keeps
+    /// the same account on unchanged terms or replaces it, still configured, on a new currency.
+    #[test]
+    fn account_settings_charge_orders_and_reset_keeps_or_changes_the_currency() {
+        use egui_charts::model::{
+            OrderId, OrderRequest, OrderSide, OrderType, SymbolType, TimeInForce,
+        };
+        use egui_charts::services::{Broker, PaperAccount, PaperAccountSettings};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+
+        // 1. Configure leverage and commissions through Account settings.
+        h.get_by_label("Account settings").click();
+        h.run_steps(3);
+        for (label, value) in [
+            ("Futures", 20.0),
+            ("Commission", 0.5),
+            ("Per order", 1.0),
+            ("Per contract", 2.5),
+        ] {
+            h.get_by_role_and_label(egui::Role::SpinButton, label)
+                .set_value_accesskit(value);
+            h.run_steps(1);
+        }
+        h.get_by_label("Ok").click();
+        h.run_steps(3);
+
+        let mut expected = PaperAccountSettings::default();
+        expected.leverage = 10.0;
+        expected.leverage_by_class = vec![(SymbolType::Futures, 20.0)];
+        expected.commission = 0.005;
+        expected.commission_per_order = 1.0;
+        expected.commission_per_unit = 2.5;
+        expected.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
+        assert_eq!(h.state().paper.settings(), expected);
+
+        let buy_market = |paper: &PaperAccount, symbol: &str, quantity: f64| {
+            let mut request =
+                OrderRequest::new(symbol, OrderSide::Buy, quantity, OrderType::Market);
+            request.time_in_force = TimeInForce::GoodTillCancelled;
+            let (answer, reply) = egui_charts::data::ReplyReader::<OrderId>::new();
+            Broker::place(paper, request, reply);
+            answer.take().expect("order reply").expect("market fill");
+        };
+
+        // 2. Orders pay percentage, per-order, and futures-only per-contract commissions, and
+        // hold margin at the class or default leverage.
+        let paper = h.state().paper.clone();
+        paper.set_price("INDEXFZ2026", 5000.0);
+        paper.set_price("STOCKA", 100.0);
+        buy_market(&paper, "INDEXFZ2026", 2.0);
+        buy_market(&paper, "STOCKA", 10.0);
+
+        let saved = serde_json::to_value(paper.save()).unwrap();
+        assert_eq!(saved["balance"], 99_938.0);
+        let margin = |symbol: &str| {
+            saved["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["symbol"] == symbol)
+                .unwrap()["margin"]
+                .as_f64()
+        };
+        assert_eq!(margin("INDEXFZ2026"), Some(500.0));
+        assert_eq!(margin("STOCKA"), Some(100.0));
+
+        // 3. Reset with the same terms resets the existing account in place.
+        h.get_by_label("Account settings").click();
+        h.run_steps(3);
+        h.get_by_label("Reset account…").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::Role::Button, "Reset").click();
+        h.run_steps(3);
+        assert!(Arc::ptr_eq(&h.state().paper, &paper));
+        let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+        assert_eq!(saved["balance"], 100_000.0);
+        assert!(saved["positions"].as_array().unwrap().is_empty());
+        assert_eq!(h.state().paper.settings(), expected);
+
+        // 4. Reset with new terms replaces the account, keeps its terms and reconnects the panel.
+        h.get_by_label("Account settings").click();
+        h.run_steps(3);
+        h.get_by_label("Reset account…").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::Role::SpinButton, "Initial capital")
+            .set_value_accesskit(50_000.0);
+        h.run_steps(1);
+        h.get_by_role_and_label(egui::Role::TextInput, "Currency")
+            .set_text_value_accesskit("eur ");
+        h.run_steps(1);
+        h.get_by_role_and_label(egui::Role::Button, "Reset").click();
+        h.run_steps(3);
+
+        assert!(!Arc::ptr_eq(&h.state().paper, &paper));
+        assert_eq!(h.state().paper.currency(), "EUR");
+        assert_eq!(h.state().paper.initial_capital(), 50_000.0);
+        assert_eq!(h.state().paper.settings(), expected);
+        let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+        assert_eq!(saved["balance"], 50_000.0);
+        h.get_by_label("Paper 1 EUR");
+
+        let replacement = h.state().paper.clone();
+        replacement.set_price("INDEXFZ2026", 5000.0);
+        buy_market(&replacement, "INDEXFZ2026", 2.0);
+        let saved = serde_json::to_value(replacement.save()).unwrap();
+        assert_eq!(saved["balance"], 49_944.0);
     }
 }

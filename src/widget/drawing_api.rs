@@ -482,7 +482,10 @@ impl Chart {
     /// image loaders resolve, and `size` is its pixel size, which gives the frame its
     /// proportions, scaled down to fit 240 x 180 points. Closes this drawing's text editor.
     /// Unknown, locked and non-image drawings, an empty address and a size that is not
-    /// positive and finite change nothing. Each frame side is at least one point.
+    /// positive and finite change nothing. Each frame side is at least one point. When the
+    /// image's settings asked for the picture with Change picture and are still open, the picture
+    /// waits in them instead: they preview it, Ok applies it with their other edits as one
+    /// undoable step and Cancel drops it.
     pub fn set_drawing_image(
         &mut self,
         id: usize,
@@ -503,6 +506,14 @@ impl Chart {
         }
         let uri = uri.into();
         let frame = image_frame(&uri, size)?;
+        // The drawing's settings asked for it: the picture waits there for Ok or Cancel.
+        #[cfg(feature = "ui")]
+        if let Some(pending) = &mut self.host_events.picture_change
+            && pending.drawing == id
+        {
+            pending.answer = Some((uri, frame.into()));
+            return Ok(());
+        }
         self.user_action(|chart| {
             let manager = chart.drawings_mut();
             if manager
@@ -517,6 +528,45 @@ impl Chart {
                 drawing.image.get_or_insert_with(Default::default).size = Some(frame.into());
             })
         })
+    }
+
+    /// Asks the host for a new picture for image drawing `id`, as Change picture in its settings
+    /// does. The answer waits for [`Self::take_picture_change`] instead of changing the drawing.
+    #[cfg(feature = "ui")]
+    pub(crate) fn request_picture_change(&mut self, id: usize) {
+        self.host_events.picture_change = Some(super::events::PictureChange {
+            drawing: id,
+            answer: None,
+        });
+        self.push_event(crate::widget::ChartEvent::ImageRequested(
+            crate::widget::ImageRequest {
+                drawing: id,
+                file: None,
+            },
+        ));
+    }
+
+    /// The picture the host gave for the change requested for `open`, the drawing whose settings
+    /// are open, as its address and frame size. A change requested for another drawing, or with
+    /// no settings open, ends here, so later answers set the picture as usual.
+    #[cfg(feature = "ui")]
+    pub(crate) fn take_picture_change(
+        &mut self,
+        open: Option<usize>,
+    ) -> Option<(String, [f32; 2])> {
+        match &mut self.host_events.picture_change {
+            Some(pending) if Some(pending.drawing) == open => {
+                let answer = pending.answer.take();
+                if answer.is_some() {
+                    self.host_events.picture_change = None;
+                }
+                answer
+            }
+            _ => {
+                self.host_events.picture_change = None;
+                None
+            }
+        }
     }
 
     /// Places a picture as a new image drawing and returns its id: the host's answer to a
