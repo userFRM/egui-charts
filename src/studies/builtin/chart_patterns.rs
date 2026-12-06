@@ -1755,10 +1755,10 @@ impl ChartPatterns {
         };
         if kinds.len() > 1 && self.pattern_defaults {
             rules.swing.strength = Config::of(self.scope).strength;
+            rules.swing.original_calculation = false;
             for (slot, &kind) in kinds.iter().enumerate() {
                 rules.kinds[slot] = Config {
                     in_progress: c.in_progress,
-                    original_calculation: c.original_calculation,
                     recent: c.recent,
                     ..Config::of(Scope::One(kind))
                 };
@@ -2288,7 +2288,7 @@ impl Indicator for ChartPatterns {
             use FormationStatus::*;
             self.drawings.clear();
             self.drawing_plots.clear();
-            let original = self.config.original_calculation;
+            let original = rules.swing.original_calculation;
             let formations: Vec<_> = self
                 .formations()
                 .into_iter()
@@ -3561,6 +3561,37 @@ mod tests {
                 bars[46].low
             );
         }
+        // In a combined study, enabling Each pattern's defaults hides Original calculation and
+        // restores overlap preference while keeping the stored setting if turned off again.
+        let mut combined = ChartPatterns::all().with_patterns(|label| label == "Rectangle");
+        for (id, value) in [
+            ("pattern_defaults", InputValue::Toggle(false)),
+            ("original_calculation", InputValue::Toggle(true)),
+            ("pattern_defaults", InputValue::Toggle(true)),
+        ] {
+            combined.set_input(id, value).unwrap();
+        }
+        combined.calculate(&reached);
+        let combined_targets: Vec<_> = drawn(&combined)
+            .into_iter()
+            .filter(|(plot, _, _)| *plot == 3)
+            .filter_map(|(_, text, _)| text)
+            .collect();
+        assert_eq!(combined_targets, [target("122.30", "Awaiting")]);
+        assert_eq!(combined.formations().len(), 2);
+        combined
+            .set_input("pattern_defaults", InputValue::Toggle(false))
+            .unwrap();
+        combined.calculate(&reached);
+        let shared_targets: Vec<_> = drawn(&combined)
+            .into_iter()
+            .filter(|(plot, _, _)| *plot == 3)
+            .filter_map(|(_, text, _)| text)
+            .collect();
+        assert_eq!(
+            shared_targets,
+            [target("117.25", "Reached"), target("122.30", "Awaiting")]
+        );
     }
 
     fn reversal_cases() -> Vec<Case> {
@@ -4014,6 +4045,35 @@ mod tests {
             study.set_input(id, value).unwrap();
             assert_eq!(found(&mut study, &double_preview), [], "{id}");
         }
+        // In a combined study, enabling Each pattern's defaults hides Original calculation and
+        // stops applying its stored state so In Progress previews still appear.
+        let mut combined_preview = ChartPatterns::all();
+        for (id, value) in [
+            ("pattern_defaults", InputValue::Toggle(false)),
+            ("original_calculation", InputValue::Toggle(true)),
+            ("pattern_defaults", InputValue::Toggle(true)),
+            ("in_progress", InputValue::Toggle(true)),
+        ] {
+            combined_preview.set_input(id, value).unwrap();
+        }
+        let double_in_all: Vec<_> = found(&mut combined_preview, &double_preview)
+            .into_iter()
+            .filter(|f| f.kind == FormationKind::DoubleTop)
+            .collect();
+        assert_eq!(
+            double_in_all,
+            [Formation {
+                kind: FormationKind::DoubleTop,
+                status: FormationStatus::InProgress,
+                direction: Some(PatternDirection::Bearish),
+                anchors: vec![(10, 120.0), (15, 105.0), (20, 119.0)],
+                trend_start: Some((5, 100.0)),
+                boundaries: vec![[(10, 105.0), (22, 105.0)]],
+                confirmed_at: None,
+                target: None,
+                resolved_at: None,
+            }]
+        );
 
         // A flag in progress follows the bars after its fourth pivot as they arrive: its last
         // point is the lowest low since then, moves when the last bar does, goes when no low
@@ -4641,6 +4701,32 @@ mod tests {
                 vec![("pattern_defaults", InputValue::Toggle(false))],
                 DoubleTop,
                 vec![],
+            ),
+            (
+                "all, own defaults ignore stored original calculation",
+                ChartPatterns::all(),
+                vec![100.0, 120.0, 105.0, 119.5, 112.0, 119.0, 60.0],
+                vec![
+                    ("pattern_defaults", InputValue::Toggle(false)),
+                    ("original_calculation", InputValue::Toggle(true)),
+                    ("pattern_defaults", InputValue::Toggle(true)),
+                    ("in_progress", InputValue::Toggle(true)),
+                ],
+                TripleTop,
+                vec![],
+            ),
+            (
+                "all, turning pattern defaults back off restores stored original calculation",
+                ChartPatterns::all(),
+                vec![100.0, 120.0, 105.0, 119.5, 112.0, 119.0, 60.0],
+                vec![
+                    ("pattern_defaults", InputValue::Toggle(false)),
+                    ("original_calculation", InputValue::Toggle(true)),
+                    ("pattern_defaults", InputValue::Toggle(true)),
+                    ("pattern_defaults", InputValue::Toggle(false)),
+                ],
+                TripleTop,
+                vec![(Bearish, 30)],
             ),
         ];
         for (label, mut study, anchors, inputs, kind, expected) in rows {

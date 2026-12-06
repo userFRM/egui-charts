@@ -3292,7 +3292,7 @@ mod tests {
             ("triple top", triple_top.clone(), [&original[..], &triples, &[("max_length", Length(200))]].concat(), &["handle"], &triple, TripleTop, 28, "3 10 200 3 3"),
             ("triple top without inputs", without(&triple_top, &triple_inputs), [&original[..], &triples, &[("min_length", Length(10)), ("max_length", Length(200)), ("tolerance", Number(3.0)), ("depth", Number(3.0))]].concat(), &["handle"], &triple, TripleTop, 28, "3 10 200 3 3"),
             ("current double top", double_top, vec![("original_calculation", Toggle(false)), ("strength", Length(3)), ("trend_height", Number(0.0)), ("in_progress", Toggle(false)), ("recent", Toggle(false))], &["handle"], &double, DoubleTop, 18, "3 10 200 3 3"),
-            ("every formation", all, [&original[..], &flags, &triples, &[("pattern_defaults", Toggle(false)), ("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &[], &triple, TripleTop, 28, "3 8 200 2 2 5 3 50"),
+            ("every formation", all.clone(), [&original[..], &flags, &triples, &[("pattern_defaults", Toggle(false)), ("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &[], &triple, TripleTop, 28, "3 8 200 2 2 5 3 50"),
         ];
         let hidden = |pattern| PlotStyle {
             color: Color32::from_rgb(120, 123, 134),
@@ -3375,6 +3375,51 @@ mod tests {
                 );
             }
         }
+
+        // Enabling Each pattern's defaults and In Progress on a restored combined save ignores its
+        // hidden Original calculation state so previews appear and triple-top valley bounds apply.
+        let mut upgraded_all = all.create().unwrap();
+        upgraded_all
+            .set_input("pattern_defaults", Toggle(true))
+            .unwrap();
+        upgraded_all.set_input("in_progress", Toggle(true)).unwrap();
+        let upgraded_inputs = upgraded_all.inputs();
+        assert!(
+            !upgraded_inputs
+                .iter()
+                .find(|input| input.id == "original_calculation")
+                .unwrap()
+                .is_shown(&upgraded_inputs)
+        );
+        let mut double_preview = path(&[110.0, 100.0, 120.0, 105.0, 119.0]);
+        for (bar, price) in [(21, 118.0), (22, 117.0)] {
+            double_preview.push(Bar::new(
+                Utc.timestamp_opt(bar * 60, 0).unwrap(),
+                price,
+                price,
+                price,
+                price,
+                1.0,
+            ));
+        }
+        assert!(
+            formations(&mut upgraded_all, &double_preview)
+                .iter()
+                .any(|f| f.kind == DoubleTop && f.status == FormationStatus::InProgress)
+        );
+        assert!(
+            formations(&mut upgraded_all, &triple)
+                .iter()
+                .all(|f| !(f.kind == TripleTop && f.confirmed_at.is_some()))
+        );
+        upgraded_all
+            .set_input("pattern_defaults", Toggle(false))
+            .unwrap();
+        assert!(
+            formations(&mut upgraded_all, &triple)
+                .iter()
+                .any(|f| (f.kind, f.confirmed_at) == (TripleTop, Some(28)))
+        );
 
         // A host that registers the detector under its own name restores it the same way.
         let mut host = IndicatorFactory::new();
