@@ -191,6 +191,9 @@ impl StoredDrawing {
         }) {
             return Some("image.size".into());
         }
+        if d.image.is_some_and(|c| !c.angle.is_finite()) {
+            return Some("image.angle".into());
+        }
         if d.table.as_ref().is_some_and(|table| !table.is_valid()) {
             return Some("table".into());
         }
@@ -1615,6 +1618,7 @@ mod tests {
                 drawing.image = Some(crate::drawings::ImageConfig {
                     size: Some([240.0, 135.0]),
                     opacity: 128,
+                    angle: 30.5,
                 });
             }
             drawing.bars_pattern = Some(crate::drawings::BarsPatternConfig {
@@ -1861,6 +1865,8 @@ mod tests {
             r#"{"version":10,"symbol":"SAMPLE","timeframe":null,"drawings":[{"id":"0","points":[{"ts_ms":0,"price":100.0},{"ts_ms":600000,"price":200.0},{"ts_ms":1200000,"price":50.0}],"drawing":{"label":null,"pane":null,"selectable":true,"saveable":true,"listed":true,"user_edit_enabled":true,"group":null,"folder":[],"custom_tool":null,"custom_settings":null,"tool_type":"Pitchfork","screen_anchor":null,"color":[242,54,69,255],"stroke_width":2.0,"text":null,"post":null,"line_style":"Solid","fill_color":null,"locked":false,"visible":true,"font_size":14.0,"font_weight":"Normal","italic":false,"text_color":null,"background":true,"border":true,"border_color":null,"text_wrap":false,"text_wrap_width":200.0,"text_follows_zoom":false,"text_zoom_spacing":null,"note_text_style":null,"extend_left":false,"extend_right":false,"arrow_start_style":"None","arrow_end_style":"None","timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"price_axis_label":true,"time_axis_label":true,"line_measurements":{"persistent":false,"price_change":false,"percent_change":false,"pip_change":false,"bar_count":false,"elapsed_time":false,"length":false,"inclination":false,"midpoint":false,"price_labels":false,"position":"Right","text_horizontal_align":"Center","text_vertical_align":"Bottom","text_orientation":"Vertical","across_panes":false},"range_settings":{"price_change":true,"percent_change":true,"pip_change":true,"bar_count":true,"elapsed_time":true,"volume":true,"text_color":null,"font_size":12.0,"background":true,"background_color":null,"border":true,"border_color":null,"border_width":null,"border_style":null,"extend_top":false,"extend_bottom":false},"position_size":null,"position_sizing":{"point_value":1.0,"lot_size":1.0,"quantity_step":0.0,"leverage":1.0},"position_readout":{"persistent":false,"condensed":false,"account_currency":null,"conversion_rate":null,"quantity_decimals":null},"position_target_color":null,"position_stop_color":null,"position_style":{"line_color":null,"line_width":1.0,"text_color":null,"font_size":12.0,"label_background":true,"label_color":null,"fill":true,"border":false,"border_color":[102,123,139,255]},"marker":{"show_text":true,"glyph":"🙂","show_glyph":false,"glyph_color":null},"fib_config":null,"volume_profile":null,"regression_trend":null,"vwap":null,"gann":null,"ghost_feed":null,"channel_midline":false,"anchor_price_style":null,"middle_line":{"color":null,"width":1.0,"line_style":"Dashed"},"theme_shade":true,"image":null,"glyph_angle":0.0,"closed":false,"pitchfork":{"levels":[{"value":0.0,"visible":true,"color":[242,54,69,255],"line_style":"Solid","width":null},{"value":0.25,"visible":false,"color":[255,183,77,255],"line_style":"Solid","width":null},{"value":0.382,"visible":false,"color":[129,199,132,255],"line_style":"Solid","width":null},{"value":0.5,"visible":true,"color":[8,153,129,255],"line_style":"Solid","width":null},{"value":0.618,"visible":false,"color":[8,153,129,255],"line_style":"Solid","width":null},{"value":0.75,"visible":false,"color":[0,188,212,255],"line_style":"Solid","width":null},{"value":1.0,"visible":true,"color":[41,98,255,255],"line_style":"Solid","width":null},{"value":1.5,"visible":false,"color":[156,39,176,255],"line_style":"Solid","width":null},{"value":1.75,"visible":false,"color":[233,30,99,255],"line_style":"Solid","width":null},{"value":2.0,"visible":false,"color":[247,124,128,255],"line_style":"Solid","width":null}],"show_background":true,"background_opacity":51},"elliott_degree":"Minor","elliott_show_wave":true,"bars_pattern":null,"projection":null,"z_order":0},"created_at":1795124995927,"modified_at":1795124995927,"notes":null}],"metadata":{"created_at":1795124995927,"modified_at":1795124995927,"app_version":null}}"#,
             // A forecast saved on main before its card settings, with a shared translucent fill.
             r#"{"version":10,"symbol":"LEGACY","drawings":[{"id":"7","points":[{"ts_ms":1704067200000,"price":1.1},{"ts_ms":1704326400000,"price":1.10055}],"drawing":{"label":null,"pane":null,"selectable":true,"saveable":true,"listed":true,"user_edit_enabled":true,"group":null,"folder":[],"custom_tool":null,"custom_settings":null,"tool_type":"Forecast","screen_anchor":null,"color":[41,98,255,255],"stroke_width":2.0,"text":null,"post":null,"line_style":"Solid","fill_color":[12,34,56,80],"locked":false,"visible":true,"font_size":14.0,"font_weight":"Normal","italic":false,"text_color":null,"background":true,"border":true,"border_color":null,"text_wrap":false,"text_wrap_width":200.0,"text_follows_zoom":false,"text_zoom_spacing":null,"note_text_style":null,"extend_left":false,"extend_right":false,"arrow_start_style":"None","arrow_end_style":"None","timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"price_axis_label":true,"time_axis_label":true,"line_measurements":{"persistent":false,"price_change":false,"percent_change":false,"pip_change":false,"bar_count":false,"elapsed_time":false,"length":false,"inclination":false,"midpoint":false,"price_labels":false,"position":"Right","text_horizontal_align":"Center","text_vertical_align":"Bottom","text_orientation":"Vertical","across_panes":false},"range_settings":{"price_change":true,"percent_change":true,"pip_change":true,"bar_count":true,"elapsed_time":true,"volume":true,"text_color":null,"font_size":12.0,"background":true,"background_color":null,"border":true,"border_color":null,"border_width":null,"border_style":null,"extend_top":false,"extend_bottom":false},"position_size":null,"position_sizing":{"point_value":1.0,"lot_size":1.0,"quantity_step":0.0,"leverage":1.0},"position_readout":{"persistent":false,"condensed":false,"account_currency":null,"conversion_rate":null,"quantity_decimals":null},"position_target_color":null,"position_stop_color":null,"position_style":{"line_color":null,"line_width":1.0,"text_color":null,"font_size":12.0,"label_background":true,"label_color":null,"fill":true,"border":false,"border_color":[102,123,139,255]},"marker":{"show_text":true,"glyph":"🙂","show_glyph":false,"glyph_color":null},"fib_config":null,"volume_profile":null,"regression_trend":null,"vwap":null,"gann":null,"ghost_feed":null,"channel_midline":false,"anchor_price_style":null,"middle_line":{"color":null,"width":1.0,"line_style":"Dashed"},"theme_shade":true,"image":null,"glyph_angle":0.0,"closed":false,"pitchfork":null,"elliott_degree":"Minor","elliott_show_wave":true,"bars_pattern":null,"projection":null,"z_order":0},"created_at":1704067200000,"modified_at":1704067200000}],"metadata":{"created_at":1704067200000,"modified_at":1704067200000,"app_version":null}}"#,
+            // An image saved on main before ImageConfig::angle, even with a stray glyph_angle.
+            r#"{"version":11,"symbol":"LEGACY","timeframe":null,"drawings":[{"id":"7","points":[{"ts_ms":1704067200000,"price":100.0}],"drawing":{"label":null,"pane":null,"selectable":true,"saveable":true,"listed":true,"user_edit_enabled":true,"group":null,"folder":[],"custom_tool":null,"custom_settings":null,"tool_type":"Image","screen_anchor":null,"color":[41,98,255,255],"stroke_width":2.0,"text":"https://example.invalid/pic.png","post":null,"line_style":"Solid","fill_color":null,"locked":false,"visible":true,"font_size":14.0,"font_weight":"Normal","italic":false,"text_color":null,"background":true,"border":true,"border_color":null,"text_wrap":false,"text_wrap_width":200.0,"text_follows_zoom":false,"text_zoom_spacing":null,"note_text_style":null,"extend_left":false,"extend_right":false,"arrow_start_style":"None","arrow_end_style":"None","timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"price_axis_label":true,"time_axis_label":true,"line_measurements":{"persistent":false,"price_change":false,"percent_change":false,"pip_change":false,"bar_count":false,"elapsed_time":false,"length":false,"inclination":false,"midpoint":false,"price_labels":false,"position":"Right","text_horizontal_align":"Center","text_vertical_align":"Bottom","text_orientation":"Vertical","across_panes":false},"range_settings":{"price_change":true,"percent_change":true,"pip_change":true,"bar_count":true,"elapsed_time":true,"volume":true,"text_color":null,"font_size":12.0,"background":true,"background_color":null,"border":true,"border_color":null,"border_width":null,"border_style":null,"extend_top":false,"extend_bottom":false},"position_size":null,"position_sizing":{"point_value":1.0,"lot_size":1.0,"quantity_step":0.0,"leverage":1.0},"position_readout":{"persistent":false,"condensed":false,"account_currency":null,"conversion_rate":null,"quantity_decimals":null},"position_target_color":null,"position_stop_color":null,"position_style":{"line_color":null,"line_width":1.0,"text_color":null,"font_size":12.0,"label_background":true,"label_color":null,"fill":true,"border":false,"border_color":[102,123,139,255]},"marker":{"show_text":true,"glyph":"🙂","show_glyph":false,"glyph_color":null},"fib_config":null,"volume_profile":null,"regression_trend":null,"vwap":null,"gann":null,"ghost_feed":null,"channel_midline":false,"anchor_price_style":null,"middle_line":{"color":null,"width":1.0,"line_style":"Dashed"},"theme_shade":true,"image":{"size":[240.0,135.0],"opacity":128},"glyph_angle":45.0,"closed":false,"pitchfork":null,"elliott_degree":"Minor","elliott_show_wave":true,"bars_pattern":null,"projection":null,"forecast":null,"z_order":0},"created_at":1704067200000,"modified_at":1704067200000,"notes":null}],"metadata":{"created_at":1704067200000,"modified_at":1704067200000,"app_version":null}}"#,
         ] {
             let (storage, skipped) = DrawingStorage::from_json(saved).unwrap();
             assert!(skipped.is_empty(), "{skipped:?}");
@@ -1876,6 +1882,17 @@ mod tests {
                     assert_eq!(style.failure_background, style.start_background);
                     assert_eq!((style.start_border, style.target_border), (None, None));
                     assert_eq!(style.transparency, 0);
+                }
+                if restored.tool_type == DrawingToolType::Image {
+                    assert_eq!(
+                        restored.image,
+                        Some(crate::drawings::ImageConfig {
+                            size: Some([240.0, 135.0]),
+                            opacity: 128,
+                            angle: 0.0,
+                        })
+                    );
+                    assert_eq!(restored.image_radians(), 0.0);
                 }
                 if let Some(config) = &restored.gann {
                     assert_eq!(restored.tool_type, DrawingToolType::GannBox);
@@ -3313,7 +3330,7 @@ mod tests {
             &mut storage.drawings[0]
         }
         type Spoil = fn(&mut DrawingStorage);
-        let cases: [(Spoil, &str); 47] = [
+        let cases: [(Spoil, &str); 48] = [
             (
                 |s| {
                     first(s)
@@ -3323,6 +3340,16 @@ mod tests {
                         .size = Some([f32::NAN, 1.0])
                 },
                 "invalid image.size",
+            ),
+            (
+                |s| {
+                    first(s)
+                        .drawing
+                        .image
+                        .get_or_insert_with(Default::default)
+                        .angle = f32::INFINITY
+                },
+                "invalid image.angle",
             ),
             (
                 |s| {
