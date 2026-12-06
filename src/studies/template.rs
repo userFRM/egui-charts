@@ -1773,16 +1773,19 @@ impl StudyTemplate {
             changed = true;
         }
         // A single candlestick pattern study saved while it drew the bullish, bearish and
-        // neutral lines of All Candlestick Patterns, and took the trend rule whatever its rule
-        // reads, keeps the style of its side's line and drops a rule it now ignores.
+        // neutral lines of All Candlestick Patterns, and took a trend rule or body average its
+        // rule no longer reads, keeps the style of its side's line and drops those inputs.
         if let Some(line) = crate::studies::CandlestickPatterns::pattern_line(study) {
-            if has("trend") && !declares("trend") {
-                template.inputs.retain(|(id, _)| id != "trend");
-                changed = true;
+            use crate::studies::CandlestickPatterns;
+            // A saved trend rule or body average the pattern's rule no longer reads is dropped.
+            for id in ["trend", CandlestickPatterns::BODY_AVERAGE_ID] {
+                if has(id) && !declares(id) {
+                    template.inputs.retain(|(saved, _)| saved != id);
+                    changed = true;
+                }
             }
             // Earlier single patterns used the 14-candle seed, candle-edge marks and an
             // immediate full-formation Background.
-            use crate::studies::CandlestickPatterns;
             for (id, earlier) in [
                 (CandlestickPatterns::BODY_AVERAGE_ID, InputValue::Choice(1)),
                 (
