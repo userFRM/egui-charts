@@ -766,9 +766,9 @@ impl Chart {
         &self,
         source: PriceLineSource,
     ) -> Option<Color32> {
-        let range = self.chart_type == ChartType::Range;
+        let range = self.chart_type == ChartType::Range && self.state.shows_elements();
         let forming = self.newest_forming();
-        if !(range && self.state.shows_elements()) && !forming {
+        if !range && !forming {
             return None;
         }
         let elements = self.state.shown();
