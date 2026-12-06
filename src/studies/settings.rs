@@ -5548,7 +5548,16 @@ mod tests {
                 .iter()
                 .map(|l| (l.value, l.color, l.pattern, l.visible))
                 .collect::<Vec<_>>(),
-            [(None, palette::MUTED, LineStyle::Dashed, true); 3]
+            [
+                (None, palette::MUTED, LineStyle::Dashed, true),
+                (None, palette::MUTED, LineStyle::Dashed, true),
+                (
+                    None,
+                    palette::MUTED.gamma_multiply_u8(128),
+                    LineStyle::Dashed,
+                    true
+                ),
+            ]
         );
         assert!(declared.fill_between_levels);
         assert_eq!(
