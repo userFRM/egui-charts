@@ -4446,7 +4446,43 @@ impl DemoApp {
                 if self.layout.shortcuts() != self.shortcuts.as_ref() {
                     self.layout.set_shortcuts(self.shortcuts.clone());
                 }
-                let rect = self.layout.show(ui, &mut charts).rect;
+                // Every chart of the layout draws its symbol's levels; a drag saves once per frame.
+                let show_levels = self.own_data.is_none() && self.settings_state.alerts.show_alerts;
+                let chart_wide = &self.settings_state.alerts;
+                let alerts = self.alerts.alerts();
+                let mut changed = None;
+                let rect = self
+                    .layout
+                    .show_with(ui, &mut charts, |ui, _, chart| {
+                        let response = chart.show(ui);
+                        let series = chart.series_settings().alerts;
+                        if show_levels && series.visible {
+                            let decimals = chart
+                                .instrument()
+                                .and_then(egui_charts::scales::instrument_price_precision)
+                                .map(usize::from)
+                                .unwrap_or(2);
+                            let currency = chart
+                                .instrument()
+                                .and_then(|i| i.currency.as_deref())
+                                .unwrap_or("");
+                            let symbol = chart.symbol();
+                            if let Some(alert) = chart.show_alert_levels(
+                                ui,
+                                alerts
+                                    .iter()
+                                    .filter(|a| a.symbol == symbol && a.watchlist.is_none()),
+                                series.color.unwrap_or(chart_wide.alert_color),
+                                chart_wide.show_alert_labels && series.labels,
+                                chart_wide.show_active_only,
+                                |price| format!("{price:.decimals$} {currency}"),
+                            ) {
+                                changed = Some(alert);
+                            }
+                        }
+                        response
+                    })
+                    .rect;
                 let visible = self.layout.visible_chart_rects(rect, charts.len());
                 self.export_dialog.set_chart_size(
                     visible
@@ -4469,39 +4505,10 @@ impl DemoApp {
                 for request in self.layout.take_tab_requests() {
                     self.apply_tab_request(request);
                 }
-                self.highlight_strategy_trade(ui);
-                let mapping = self.chart.get_chart_mapping();
-                if self.own_data.is_none() {
-                    let series = self.chart.series_settings().alerts;
-                    let chart_wide = &self.settings_state.alerts;
-                    if chart_wide.show_alerts && series.visible {
-                        let color = series.color.unwrap_or(chart_wide.alert_color);
-                        let decimals = self
-                            .chart
-                            .instrument()
-                            .and_then(egui_charts::scales::instrument_price_precision)
-                            .map(usize::from)
-                            .unwrap_or(2);
-                        let currency = self
-                            .chart
-                            .instrument()
-                            .and_then(|i| i.currency.as_deref())
-                            .unwrap_or("");
-                        if let Some(alert) = egui_charts::chart::render_alert_levels(
-                            ui,
-                            &mapping,
-                            self.alerts.alerts().iter().filter(|a| {
-                                a.symbol == self.chart.symbol() && a.watchlist.is_none()
-                            }),
-                            color,
-                            chart_wide.show_alert_labels && series.labels,
-                            chart_wide.show_active_only,
-                            |price| format!("{price:.decimals$} {currency}"),
-                        ) {
-                            self.alerts.save(alert);
-                        }
-                    }
+                if let Some(alert) = changed {
+                    self.alerts.save(alert);
                 }
+                self.highlight_strategy_trade(ui);
                 if !self.keyboard_dialog_open() {
                     self.handle_keyboard(ui.ctx());
                 }
@@ -20831,6 +20838,155 @@ mod tests {
         assert!(notice.bottom() <= kind.rect().top(), "{notice:?}");
     }
 
+    /// The account panel's Modify and the chart order label's Modify order both open a working
+    /// trailing stop in the order ticket, whose trailing distance the dialog it replaced could not
+    /// change; each confirmed change reaches the paper account as one modification of the same
+    /// working order.
+    #[test]
+    fn the_account_panels_modify_opens_the_ticket_for_a_trailing_stop() {
+        use egui::accesskit::Role;
+        use egui_charts::model::{
+            OrderId, OrderRequest, OrderSide, OrderType, TimeInForce, TrailDistance,
+        };
+        use egui_kittest::kittest::NodeT as _;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+        let symbol = app.chart.symbol().to_owned();
+        let bars = app.chart.bars(SeriesId::MAIN);
+        let last = bars.iter().rfind(|bar| !bar.is_whitespace()).unwrap().close;
+        let tick = app
+            .chart
+            .instrument()
+            .and_then(|instrument| instrument.tick_size)
+            .unwrap_or(0.01);
+        app.paper.set_price(&symbol, last);
+        let trailing = |ticks: f64| OrderType::TrailingStop {
+            distance: TrailDistance::Price(ticks * tick),
+            activation: None,
+        };
+        let mut request = OrderRequest::new(&symbol, OrderSide::Buy, 3.0, trailing(5.0));
+        request.time_in_force = TimeInForce::GoodTillCancelled;
+        let (answer, reply) = egui_charts::data::ReplyReader::<OrderId>::new();
+        egui_charts::services::Broker::place(&*app.paper, request, reply);
+        let id = answer
+            .take()
+            .expect("trailing reply")
+            .expect("working trailing stop");
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_label("Orders 1").click_accesskit();
+        h.run_steps(2);
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        h.get_by_role_and_label(Role::Button, "Modify order")
+            .click_accesskit();
+        h.run_steps(3);
+        let near = |text: Option<String>, ticks: f64| {
+            text.and_then(|text| text.parse::<f64>().ok())
+                .is_some_and(|value| (value - ticks * tick).abs() < tick / 2.0)
+        };
+        let edit_and_confirm =
+            |h: &mut Harness<'_, Box<DemoApp>>, from_ticks: f64, to_ticks: f64, pencil| {
+                h.get_by_label(&format!("Modifying order {}", id.0));
+                let distance = h
+                    .query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the trailing distance field");
+                distance.focus();
+                // A focused field keeps repainting for its cursor, so the frames are counted.
+                h.run_steps(2);
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+                h.query_all_by_role(Role::TextInput)
+                    .find(|node| near(node.value(), from_ticks))
+                    .expect("the focused trailing distance field")
+                    .type_text(&format!("{}", to_ticks * tick));
+                h.run_steps(2);
+                assert!(
+                    h.query_all_by_role(Role::TextInput)
+                        .any(|node| near(node.value(), to_ticks)),
+                    "the updated trailing distance field"
+                );
+                h.query_all_by_role(Role::Button)
+                    .find(|node| {
+                        (node.accesskit_node().label())
+                            .is_some_and(|label| label.starts_with("Modify order "))
+                    })
+                    .expect("the ticket's Modify order button")
+                    .click_accesskit();
+                h.run_steps(3);
+                h.get_by_role_and_label(Role::Button, "Discard");
+                // The confirmation's button shares its name with the row's pencil.
+                h.query_all_by_role_and_label(Role::Button, "Modify order")
+                    .find(|node| node.rect() != pencil)
+                    .expect("the confirmation")
+                    .click_accesskit();
+                h.run_steps(3);
+                let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+                let working = saved["working"].as_array().unwrap();
+                assert_eq!(working.len(), 1, "{working:?}");
+                assert_eq!(working[0]["id"], serde_json::json!(id.0));
+                let changed: OrderType =
+                    serde_json::from_value(working[0]["request"]["order_type"].clone()).unwrap();
+                let OrderType::TrailingStop {
+                    distance: TrailDistance::Price(distance),
+                    activation: None,
+                } = changed
+                else {
+                    panic!("{changed:?}");
+                };
+                assert!((distance - to_ticks * tick).abs() < 1e-9, "{distance}");
+            };
+        edit_and_confirm(&mut h, 5.0, 8.0, pencil);
+
+        // Now modify the same working order through the chart order label's context menu.
+        let pencil = h.get_by_role_and_label(Role::Button, "Modify order").rect();
+        let mapping = h.state().chart.get_chart_mapping();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Trailing stop" => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    mapping.rect.contains(rect.center()).then(|| rect.center())
+                }
+                _ => None,
+            })
+            .expect("the trailing stop label on the chart");
+        h.hover_at(label);
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: label,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(3);
+        // Pointer click closes the chart's context menu popup when triggering Modify order.
+        h.query_all_by_role_and_label(Role::Button, "Modify order")
+            .find(|node| node.rect() != pencil)
+            .expect("the chart menu's Modify order entry")
+            .click();
+        h.run_steps(3);
+        edit_and_confirm(&mut h, 8.0, 11.0, pencil);
+    }
+
     /// A day picked in the dialog is a day on the chart's clock. New York is five hours behind
     /// UTC in November, so its 10 November starts at 05:00 UTC, and the days 9 and 10 November
     /// run from 05:00 UTC on the 9th to 05:00 UTC on the 11th.
@@ -22197,5 +22353,184 @@ mod tests {
                 .map(|i| &i.value),
             Some(&InputValue::Toggle(false))
         );
+    }
+
+    #[test]
+    fn every_chart_of_a_layout_draws_and_drags_its_alert_levels() {
+        const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
+        fn run_chart_frame(
+            app: &mut DemoApp,
+            ctx: &egui::Context,
+            time: f64,
+            events: Vec<egui::Event>,
+        ) -> Vec<egui::Shape> {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_chart(ui, app.theme.chart.bg),
+            );
+            fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, out)),
+                    shape => out.push(shape),
+                }
+            }
+            let mut shapes = Vec::new();
+            for clipped in std::mem::take(&mut output.shapes) {
+                flatten(clipped.shape, &mut shapes);
+            }
+            output.drop_without_applying_deltas();
+            shapes
+        }
+        fn markers(shapes: &[egui::Shape], color: egui::Color32) -> Vec<egui::Pos2> {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Circle(circle) if circle.radius == 6.0 && circle.fill == color => {
+                        Some(circle.center)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        app.ensure_chart_slots(ChartLayoutMode::TwoHorizontal);
+        settle(&mut app, &ctx);
+        let color = egui::Color32::from_rgb(1, 2, 3);
+        app.settings_state.alerts.alert_color = color;
+
+        let (last_close, last_volume) = {
+            let bars = app.chart.bars(SeriesId::MAIN);
+            let close = bars.last().expect("last bar").close;
+            let volume = bars
+                .iter()
+                .rev()
+                .find(|bar| bar.volume > 0.0)
+                .expect("bar with volume")
+                .volume;
+            (close, volume)
+        };
+        let mut price_alert = Alert::new(app.chart.symbol(), AlertCondition::Above(last_close));
+        price_alert.id = Some(egui_charts::model::AlertId("price".into()));
+        let mut volume_alert = Alert::new(app.chart.symbol(), AlertCondition::Above(last_volume));
+        volume_alert.id = Some(egui_charts::model::AlertId("volume".into()));
+        volume_alert.source = AlertSource::Volume;
+        app.alert_host = Arc::new(crate::panel_alerts::DemoAlerts::new(
+            vec![price_alert, volume_alert],
+            Vec::new(),
+            |_| {},
+        ));
+        app.alerts.set_service(app.alert_host.clone());
+        app.alerts.poll(&ctx, &mut app.toasts);
+
+        let mut time = ctx.input(|input| input.time) + 0.1;
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            time += 0.05;
+            shapes = run_chart_frame(&mut app, &ctx, time, vec![]);
+        }
+        let painted = markers(&shapes, color);
+        assert_eq!(painted.len(), 4, "expected 4 markers: {painted:?}");
+
+        let mut other_price_marker = None;
+        for (idx, chart) in [&app.chart, &*app.extra_charts[0].chart]
+            .into_iter()
+            .enumerate()
+        {
+            let mapping = chart.get_chart_mapping();
+            let plot = mapping.rect;
+            let want_x = plot.right() - 12.0;
+            let want_price = egui::pos2(want_x, mapping.price_to_y(last_close));
+            let price_hit = painted
+                .iter()
+                .copied()
+                .find(|m| (*m - want_price).length() < 0.5)
+                .unwrap_or_else(|| {
+                    panic!("chart {idx} missing price marker at {want_price:?} in {painted:?}")
+                });
+            if idx == 1 {
+                other_price_marker = Some(price_hit);
+            }
+            let baseline = plot.bottom() - chart.config().volume_baseline_inset;
+            let band = chart.config().volume_height_fraction * (baseline - plot.top());
+            assert!(
+                painted.iter().any(|m| {
+                    (m.x - want_x).abs() < 0.5
+                        && m.y >= baseline - band - 0.5
+                        && m.y < baseline - 0.5
+                }),
+                "chart {idx} missing volume marker in band [{}, {}] at x={want_x}: {painted:?}",
+                baseline - band,
+                baseline
+            );
+        }
+
+        let start = other_price_marker.expect("other chart price marker");
+        let end = start - egui::vec2(0.0, 30.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [
+            vec![egui::Event::PointerMoved(start)],
+            vec![button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![button(end, false)],
+            vec![],
+        ];
+        for events in steps {
+            time += 0.05;
+            run_chart_frame(&mut app, &ctx, time, events);
+        }
+        app.alerts.poll(&ctx, &mut app.toasts);
+        let alerts = app.alerts.alerts();
+        assert_eq!(alerts.len(), 2, "expected 2 alerts: {alerts:?}");
+        let moved_price = alerts
+            .iter()
+            .find(|a| a.source == AlertSource::Price)
+            .and_then(|a| match a.condition {
+                AlertCondition::Above(v) => Some(v),
+                _ => None,
+            })
+            .expect("price alert");
+        assert!(
+            moved_price > last_close,
+            "dragging up must raise the price level: {moved_price} <= {last_close}"
+        );
+        let kept_volume = alerts
+            .iter()
+            .find(|a| a.source == AlertSource::Volume)
+            .expect("volume alert");
+        assert_eq!(kept_volume.condition, AlertCondition::Above(last_volume));
+
+        for _ in 0..3 {
+            time += 0.05;
+            shapes = run_chart_frame(&mut app, &ctx, time, vec![]);
+        }
+        let painted = markers(&shapes, color);
+        for (idx, chart) in [&app.chart, &*app.extra_charts[0].chart]
+            .into_iter()
+            .enumerate()
+        {
+            let mapping = chart.get_chart_mapping();
+            let expected = egui::pos2(mapping.rect.right() - 12.0, mapping.price_to_y(moved_price));
+            assert!(
+                painted.iter().any(|m| (*m - expected).length() < 0.5),
+                "chart {idx} price marker did not move to {expected:?}: {painted:?}"
+            );
+        }
     }
 }

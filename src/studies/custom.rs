@@ -430,6 +430,8 @@ pub struct CustomIndicator {
     chart_clock: Option<crate::model::BarClock>,
     /// Execution sources and their revisions when the resumed calculation last read them.
     flow_revisions: Vec<(crate::data::OrderFlowInput, u64)>,
+    /// The text a host rebuilds this study from; see [`with_definition`](Self::with_definition).
+    definition: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for CustomIndicator {
@@ -481,6 +483,7 @@ impl CustomIndicator {
             chart_events: Vec::new(),
             chart_clock: None,
             flow_revisions: Vec::new(),
+            definition: None,
         }
     }
 
@@ -696,6 +699,14 @@ impl CustomIndicator {
         self.line_names = names;
         self
     }
+
+    /// Set the text a host rebuilds this study from, such as the source of the script that
+    /// defines it, which [`Indicator::definition`] reports and alerts save with the study. The
+    /// host rebuilds it with the constructor it passes to `IndicatorFactory::set_definitions`.
+    pub fn with_definition(mut self, definition: impl Into<Arc<str>>) -> Self {
+        self.definition = Some(definition.into());
+        self
+    }
 }
 
 /// Study outputs must be supplied by the chart, rather than stored as custom input values.
@@ -781,6 +792,10 @@ impl CustomIndicator {
 }
 
 impl Indicator for CustomIndicator {
+    fn definition(&self) -> Option<&str> {
+        self.definition.as_deref()
+    }
+
     fn inputs(&self) -> Vec<super::StudyInput> {
         self.inputs.clone()
     }
