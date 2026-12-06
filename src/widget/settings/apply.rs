@@ -7,7 +7,6 @@ use super::{
 use crate::{
     Chart,
     config::{BackgroundStyle, ChartConfig, NavigationButtons},
-    model::CandlesStyle,
     scales::{PriceScaleMode, TimezoneMode},
     theme::Theme,
 };
@@ -989,11 +988,10 @@ impl ChartSettingsState {
                 chart.apply_chart_type_params(params);
             }
         } else if self.chart_type != crate::model::ChartType::Bars {
-            let candles = CandlesStyle {
-                body_visible: self.candle_colors.show_body,
-                wick_visible: self.candle_colors.show_wick,
-                color_by_previous_close: self.candle_colors.color_by_previous_close,
-            };
+            let mut candles = chart.chart_type_params().styles.candles;
+            candles.body_visible = self.candle_colors.show_body;
+            candles.wick_visible = self.candle_colors.show_wick;
+            candles.color_by_previous_close = self.candle_colors.color_by_previous_close;
             if chart.chart_type_params().styles.candles != candles {
                 let mut params = chart.chart_type_params().clone();
                 params.styles.candles = candles;
