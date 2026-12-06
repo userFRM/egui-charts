@@ -635,6 +635,7 @@ fn former_guides(study: &dyn Indicator, saved: usize) -> Option<(Guides, Option<
             ],
             None,
         ),
+        ("Advance/Decline", 1) => (vec![], vec![(1.0, GRAY, "Equality")], None),
         _ => return None,
     };
     (study.pane().levels == current).then_some((former, fill))
@@ -742,7 +743,8 @@ pub struct StudySettings {
     /// Oscillator saved with its zero guide alone, or with none, keeps that guide and adds those
     /// at 90 and -90 hidden.
     /// A Connors RSI or a Correlation Coefficient with three levels keeps the guides it
-    /// opened with before: 70, 50 and 30 with the band between 70 and 30, or 1, -1 and 0.
+    /// opened with before: 70, 50 and 30 with the band between 70 and 30, or 1, -1 and 0, and an
+    /// Advance/Decline with one level keeps its equality guide at 1.
     #[serde(default)]
     pub levels: Vec<LevelStyle>,
     /// Whether the band between the boundary levels is filled.
