@@ -4446,7 +4446,43 @@ impl DemoApp {
                 if self.layout.shortcuts() != self.shortcuts.as_ref() {
                     self.layout.set_shortcuts(self.shortcuts.clone());
                 }
-                let rect = self.layout.show(ui, &mut charts).rect;
+                // Every chart of the layout draws its symbol's levels; a drag saves once per frame.
+                let show_levels = self.own_data.is_none() && self.settings_state.alerts.show_alerts;
+                let chart_wide = &self.settings_state.alerts;
+                let alerts = self.alerts.alerts();
+                let mut changed = None;
+                let rect = self
+                    .layout
+                    .show_with(ui, &mut charts, |ui, _, chart| {
+                        let response = chart.show(ui);
+                        let series = chart.series_settings().alerts;
+                        if show_levels && series.visible {
+                            let decimals = chart
+                                .instrument()
+                                .and_then(egui_charts::scales::instrument_price_precision)
+                                .map(usize::from)
+                                .unwrap_or(2);
+                            let currency = chart
+                                .instrument()
+                                .and_then(|i| i.currency.as_deref())
+                                .unwrap_or("");
+                            let symbol = chart.symbol();
+                            if let Some(alert) = chart.show_alert_levels(
+                                ui,
+                                alerts
+                                    .iter()
+                                    .filter(|a| a.symbol == symbol && a.watchlist.is_none()),
+                                series.color.unwrap_or(chart_wide.alert_color),
+                                chart_wide.show_alert_labels && series.labels,
+                                chart_wide.show_active_only,
+                                |price| format!("{price:.decimals$} {currency}"),
+                            ) {
+                                changed = Some(alert);
+                            }
+                        }
+                        response
+                    })
+                    .rect;
                 let visible = self.layout.visible_chart_rects(rect, charts.len());
                 self.export_dialog.set_chart_size(
                     visible
@@ -4469,39 +4505,10 @@ impl DemoApp {
                 for request in self.layout.take_tab_requests() {
                     self.apply_tab_request(request);
                 }
-                self.highlight_strategy_trade(ui);
-                let mapping = self.chart.get_chart_mapping();
-                if self.own_data.is_none() {
-                    let series = self.chart.series_settings().alerts;
-                    let chart_wide = &self.settings_state.alerts;
-                    if chart_wide.show_alerts && series.visible {
-                        let color = series.color.unwrap_or(chart_wide.alert_color);
-                        let decimals = self
-                            .chart
-                            .instrument()
-                            .and_then(egui_charts::scales::instrument_price_precision)
-                            .map(usize::from)
-                            .unwrap_or(2);
-                        let currency = self
-                            .chart
-                            .instrument()
-                            .and_then(|i| i.currency.as_deref())
-                            .unwrap_or("");
-                        if let Some(alert) = egui_charts::chart::render_alert_levels(
-                            ui,
-                            &mapping,
-                            self.alerts.alerts().iter().filter(|a| {
-                                a.symbol == self.chart.symbol() && a.watchlist.is_none()
-                            }),
-                            color,
-                            chart_wide.show_alert_labels && series.labels,
-                            chart_wide.show_active_only,
-                            |price| format!("{price:.decimals$} {currency}"),
-                        ) {
-                            self.alerts.save(alert);
-                        }
-                    }
+                if let Some(alert) = changed {
+                    self.alerts.save(alert);
                 }
+                self.highlight_strategy_trade(ui);
                 if !self.keyboard_dialog_open() {
                     self.handle_keyboard(ui.ctx());
                 }
@@ -22346,5 +22353,184 @@ mod tests {
                 .map(|i| &i.value),
             Some(&InputValue::Toggle(false))
         );
+    }
+
+    #[test]
+    fn every_chart_of_a_layout_draws_and_drags_its_alert_levels() {
+        const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
+        fn run_chart_frame(
+            app: &mut DemoApp,
+            ctx: &egui::Context,
+            time: f64,
+            events: Vec<egui::Event>,
+        ) -> Vec<egui::Shape> {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_chart(ui, app.theme.chart.bg),
+            );
+            fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, out)),
+                    shape => out.push(shape),
+                }
+            }
+            let mut shapes = Vec::new();
+            for clipped in std::mem::take(&mut output.shapes) {
+                flatten(clipped.shape, &mut shapes);
+            }
+            output.drop_without_applying_deltas();
+            shapes
+        }
+        fn markers(shapes: &[egui::Shape], color: egui::Color32) -> Vec<egui::Pos2> {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Circle(circle) if circle.radius == 6.0 && circle.fill == color => {
+                        Some(circle.center)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        app.ensure_chart_slots(ChartLayoutMode::TwoHorizontal);
+        settle(&mut app, &ctx);
+        let color = egui::Color32::from_rgb(1, 2, 3);
+        app.settings_state.alerts.alert_color = color;
+
+        let (last_close, last_volume) = {
+            let bars = app.chart.bars(SeriesId::MAIN);
+            let close = bars.last().expect("last bar").close;
+            let volume = bars
+                .iter()
+                .rev()
+                .find(|bar| bar.volume > 0.0)
+                .expect("bar with volume")
+                .volume;
+            (close, volume)
+        };
+        let mut price_alert = Alert::new(app.chart.symbol(), AlertCondition::Above(last_close));
+        price_alert.id = Some(egui_charts::model::AlertId("price".into()));
+        let mut volume_alert = Alert::new(app.chart.symbol(), AlertCondition::Above(last_volume));
+        volume_alert.id = Some(egui_charts::model::AlertId("volume".into()));
+        volume_alert.source = AlertSource::Volume;
+        app.alert_host = Arc::new(crate::panel_alerts::DemoAlerts::new(
+            vec![price_alert, volume_alert],
+            Vec::new(),
+            |_| {},
+        ));
+        app.alerts.set_service(app.alert_host.clone());
+        app.alerts.poll(&ctx, &mut app.toasts);
+
+        let mut time = ctx.input(|input| input.time) + 0.1;
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            time += 0.05;
+            shapes = run_chart_frame(&mut app, &ctx, time, vec![]);
+        }
+        let painted = markers(&shapes, color);
+        assert_eq!(painted.len(), 4, "expected 4 markers: {painted:?}");
+
+        let mut other_price_marker = None;
+        for (idx, chart) in [&app.chart, &*app.extra_charts[0].chart]
+            .into_iter()
+            .enumerate()
+        {
+            let mapping = chart.get_chart_mapping();
+            let plot = mapping.rect;
+            let want_x = plot.right() - 12.0;
+            let want_price = egui::pos2(want_x, mapping.price_to_y(last_close));
+            let price_hit = painted
+                .iter()
+                .copied()
+                .find(|m| (*m - want_price).length() < 0.5)
+                .unwrap_or_else(|| {
+                    panic!("chart {idx} missing price marker at {want_price:?} in {painted:?}")
+                });
+            if idx == 1 {
+                other_price_marker = Some(price_hit);
+            }
+            let baseline = plot.bottom() - chart.config().volume_baseline_inset;
+            let band = chart.config().volume_height_fraction * (baseline - plot.top());
+            assert!(
+                painted.iter().any(|m| {
+                    (m.x - want_x).abs() < 0.5
+                        && m.y >= baseline - band - 0.5
+                        && m.y < baseline - 0.5
+                }),
+                "chart {idx} missing volume marker in band [{}, {}] at x={want_x}: {painted:?}",
+                baseline - band,
+                baseline
+            );
+        }
+
+        let start = other_price_marker.expect("other chart price marker");
+        let end = start - egui::vec2(0.0, 30.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [
+            vec![egui::Event::PointerMoved(start)],
+            vec![button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![button(end, false)],
+            vec![],
+        ];
+        for events in steps {
+            time += 0.05;
+            run_chart_frame(&mut app, &ctx, time, events);
+        }
+        app.alerts.poll(&ctx, &mut app.toasts);
+        let alerts = app.alerts.alerts();
+        assert_eq!(alerts.len(), 2, "expected 2 alerts: {alerts:?}");
+        let moved_price = alerts
+            .iter()
+            .find(|a| a.source == AlertSource::Price)
+            .and_then(|a| match a.condition {
+                AlertCondition::Above(v) => Some(v),
+                _ => None,
+            })
+            .expect("price alert");
+        assert!(
+            moved_price > last_close,
+            "dragging up must raise the price level: {moved_price} <= {last_close}"
+        );
+        let kept_volume = alerts
+            .iter()
+            .find(|a| a.source == AlertSource::Volume)
+            .expect("volume alert");
+        assert_eq!(kept_volume.condition, AlertCondition::Above(last_volume));
+
+        for _ in 0..3 {
+            time += 0.05;
+            shapes = run_chart_frame(&mut app, &ctx, time, vec![]);
+        }
+        let painted = markers(&shapes, color);
+        for (idx, chart) in [&app.chart, &*app.extra_charts[0].chart]
+            .into_iter()
+            .enumerate()
+        {
+            let mapping = chart.get_chart_mapping();
+            let expected = egui::pos2(mapping.rect.right() - 12.0, mapping.price_to_y(moved_price));
+            assert!(
+                painted.iter().any(|m| (*m - expected).length() < 0.5),
+                "chart {idx} price marker did not move to {expected:?}: {painted:?}"
+            );
+        }
     }
 }
