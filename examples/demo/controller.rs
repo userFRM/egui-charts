@@ -16865,6 +16865,13 @@ mod tests {
         apply_timezone(&mut app.chart, &mut app.timeframe_toolbar, "Asia/Tokyo");
         settle(&mut app, &ctx);
         let tokyo_settled = bars(&app);
+        let tokyo_settled_snapshot = app.live.snapshot(
+            Timeframe::Day1,
+            app.chart.bar_clock(),
+            app.chart.extended_hours(),
+        );
+        assert_eq!(tokyo_settled_snapshot.len(), tokyo_settled.len());
+        assert_eq!(tokyo_settled_snapshot, tokyo_settled);
         let mut state = app.chart_settings_state();
         state.settlement_as_close = false;
         app.apply_chart_settings(state);
@@ -16911,6 +16918,104 @@ mod tests {
             minute_close("2026-11-17T21:59:00Z")
         );
         assert_eq!(tokyo_settled[tokyo_wed].close, tokyo_last[tokyo_wed].close);
+
+        // Evening electronic hours in Asia/Tokyo (2026-11-17T23:30:00Z = Tue 18:30 EST,
+        // Wed 08:30 JST): bootstrap must replace Tuesday's bar with its settled history bar so
+        // Tuesday keeps its 20:59Z settlement close and uninflated volume while Wednesday keeps
+        // its live close.
+        let mut tokyo_evening = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-17T23:30:00Z".parse().unwrap(),
+            true,
+        );
+        tokyo_evening.switch_symbol(crate::sampledata::CONTINUOUS_FUTURES);
+        tokyo_evening.switch_timeframe(Timeframe::Day1);
+        apply_timezone(
+            &mut tokyo_evening.chart,
+            &mut tokyo_evening.timeframe_toolbar,
+            "Asia/Tokyo",
+        );
+        settle(&mut tokyo_evening, &ctx);
+        let tokyo_evening_settled = bars(&tokyo_evening);
+        let tokyo_evening_snapshot = tokyo_evening.live.snapshot(
+            Timeframe::Day1,
+            tokyo_evening.chart.bar_clock(),
+            tokyo_evening.chart.extended_hours(),
+        );
+        let mut state = tokyo_evening.chart_settings_state();
+        state.settlement_as_close = false;
+        tokyo_evening.apply_chart_settings(state);
+        settle(&mut tokyo_evening, &ctx);
+        let tokyo_evening_last = bars(&tokyo_evening);
+        let tokyo_evening_minutes =
+            tokyo_evening
+                .live
+                .snapshot(Timeframe::Min1, BarClock::new(Timeframe::Min1), true);
+        let tokyo_evening_minute_close = |stamp: &str| {
+            let at: DateTime<Utc> = stamp.parse().unwrap();
+            tokyo_evening_minutes
+                .iter()
+                .find(|bar| bar.time == at)
+                .unwrap_or_else(|| panic!("missing minute {stamp}"))
+                .close
+        };
+        let tokyo_evening_tue = tokyo_evening_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-16T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Tuesday JST evening bar");
+        let tokyo_evening_wed = tokyo_evening_settled
+            .iter()
+            .position(|bar| bar.time == "2026-11-17T15:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            .expect("Wednesday JST evening bar");
+        assert_eq!(tokyo_evening_settled.len(), tokyo_evening_snapshot.len());
+        assert_eq!(tokyo_evening_settled, tokyo_evening_snapshot);
+        assert_eq!(
+            tokyo_evening_settled[tokyo_evening_tue].close,
+            tokyo_evening_minute_close("2026-11-17T20:59:00Z")
+        );
+        assert_eq!(
+            tokyo_evening_last[tokyo_evening_tue].close,
+            tokyo_evening_minute_close("2026-11-17T21:59:00Z")
+        );
+        assert_ne!(
+            tokyo_evening_settled[tokyo_evening_tue].close,
+            tokyo_evening_last[tokyo_evening_tue].close
+        );
+        assert_eq!(
+            tokyo_evening_settled[tokyo_evening_tue].volume,
+            tokyo_evening_last[tokyo_evening_tue].volume
+        );
+        assert_eq!(
+            tokyo_evening_settled[tokyo_evening_wed].close,
+            tokyo_evening_last[tokyo_evening_wed].close
+        );
+
+        // At 18:00:00 EST before Wednesday's first trade, snapshot_before opens Wednesday's empty
+        // forming bar on UTC and New York daily session clocks just as history_page does.
+        let open_at: DateTime<Utc> = "2026-11-17T23:00:00Z".parse().unwrap();
+        let utc_clock = BarClock::new(Timeframe::Day1).with_session(
+            crate::sampledata::us_equity_zone(),
+            crate::sampledata::futures_session(),
+            true,
+        );
+        let ny_clock = utc_clock
+            .clone()
+            .with_timezone(crate::sampledata::us_equity_zone());
+        for (clock, expected_open) in [
+            (utc_clock, "2026-11-18T00:00:00Z"),
+            (ny_clock, "2026-11-18T05:00:00Z"),
+        ] {
+            let before_first_trade =
+                tokyo_evening
+                    .live
+                    .snapshot_before(Timeframe::Day1, clock, true, Some(open_at));
+            let forming = before_first_trade.last().expect("forming Wednesday bar");
+            assert_eq!(
+                forming.time,
+                expected_open.parse::<DateTime<Utc>>().unwrap()
+            );
+            assert_eq!(forming.volume, 0.0);
+        }
     }
 
     /// `INDEXFZ2026` paints electronic trading hours shading on intraday charts, shows its

@@ -468,7 +468,7 @@ impl LiveFeed {
             open: if timeframe.is_trade_based() {
                 sim.trades.back().map_or(sim.now, |trade| trade.ts)
             } else {
-                clock.bar_open(sim.now)
+                sim.instant_bar_open(&clock, timeframe, sim.now)
             },
             empty: chart.bars(id).is_empty(),
         }
@@ -545,7 +545,7 @@ impl LiveFeed {
                 .expect("generated executions")
             }
         };
-        let open = clock.bar_open(now);
+        let open = sim.instant_bar_open(&clock, timeframe, now);
         if sim.initializing.is_none()
             && timeframe.duration_ms() > 0
             && sim
@@ -833,7 +833,10 @@ impl LiveFeed {
                 sub.conversion.as_deref(),
                 Some("adjusted" | "cents-adjusted")
             );
-            let retained_from = sim.trades.front().map(|trade| sub.clock.bar_open(trade.ts));
+            let retained_from = sim
+                .trades
+                .front()
+                .map(|trade| sim.instant_bar_open(&sub.clock, sub.timeframe, trade.ts));
             if start == 0 {
                 if let Some(last) = sim.shown_ticks(sim.now, sub.extended_hours) {
                     let market = Market::new(&sim.symbol, sim.tick_size, last, sim.random);
@@ -854,6 +857,7 @@ impl LiveFeed {
                     false,
                 ) {
                     // Rebuild overlapping archive prefixes after delivering their executions.
+                    // `bar.time` is already a bar open on `sub.clock`, as is `from`.
                     if bar.time >= since
                         && retained_from.is_none_or(|from| sub.clock.bar_open(bar.time) < from)
                     {
@@ -909,7 +913,10 @@ impl LiveFeed {
                         sim.now + TimeDelta::nanoseconds(1),
                         sim.session(sub.extended_hours),
                     )
-                    .is_some_and(|(newest, _)| sub.clock.same_bar(last, newest))
+                    .is_some_and(|(newest, _)| {
+                        sim.instant_bar_open(&sub.clock, sub.timeframe, last)
+                            == sim.instant_bar_open(&sub.clock, sub.timeframe, newest)
+                    })
                 && let Some(bar) = sim
                     .history_bars(
                         sub.timeframe,
@@ -945,12 +952,12 @@ impl LiveFeed {
             {
                 return None;
             }
-            let open = sub.clock.bar_open(sim.now);
+            let open = sim.instant_bar_open(&sub.clock, sub.timeframe, sim.now);
             sim.newest(
                 sim.now + TimeDelta::nanoseconds(1),
                 sim.session(sub.extended_hours),
             )
-            .is_some_and(|(time, _)| sub.clock.bar_open(time) < open)
+            .is_some_and(|(time, _)| sim.instant_bar_open(&sub.clock, sub.timeframe, time) < open)
             .then_some(open)
         });
         let trade_id = sim.id;
@@ -1065,6 +1072,27 @@ impl Simulation {
         self.comparison_snapshot = None;
     }
 
+    /// Open time of the bar that an instant at `time` joins on `clock`: on a daily or longer
+    /// clock with a session, the bar of its trading date in the symbol's hours; otherwise
+    /// `clock.bar_open(time)`.
+    fn instant_bar_open(
+        &self,
+        clock: &BarClock,
+        timeframe: Timeframe,
+        time: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        if clock.has_session()
+            && timeframe.duration_ms() >= Timeframe::Day1.duration_ms()
+            && let (Some(hours), Some(session)) = (self.hours, DemoSymbol::session(&self.symbol))
+        {
+            let date = hours.trading_date(time);
+            let offset = crate::sampledata::session_clock_offset(clock, &session);
+            clock.bar_open(date.and_hms_opt(12, 0, 0).unwrap().and_utc() - offset)
+        } else {
+            clock.bar_open(time)
+        }
+    }
+
     fn history_page(&self, request: &HistoryRequest) -> HistoryPage {
         let recent = request.before.is_none() && self.initializing.is_none();
         let mut bars = self.history_bars(
@@ -1077,18 +1105,7 @@ impl Simulation {
             ),
             recent,
         );
-        let open = if request.clock.has_session()
-            && request.timeframe.duration_ms() >= Timeframe::Day1.duration_ms()
-            && let (Some(hours), Some(session)) = (self.hours, DemoSymbol::session(&self.symbol))
-        {
-            let date = hours.trading_date(self.now);
-            let offset = crate::sampledata::session_clock_offset(&request.clock, &session);
-            request
-                .clock
-                .bar_open(date.and_hms_opt(12, 0, 0).unwrap().and_utc() - offset)
-        } else {
-            request.clock.bar_open(self.now)
-        };
+        let open = self.instant_bar_open(&request.clock, request.timeframe, self.now);
         if recent
             && request.timeframe.duration_ms() > 0
             && (!request.clock.has_session()
@@ -4273,5 +4290,91 @@ mod tests {
         let adj_days = lower.snapshot(Timeframe::Day1, clock, true);
         assert!(raw_days[10].time < roll);
         assert!((adj_days[10].close - (raw_days[10].close + 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn daily_session_bar_opens_follow_trading_dates() {
+        let ctx = egui::Context::default();
+
+        // 1. comparison_snapshot uses the trading-date bar open on daily session clocks rather
+        // than display-timezone midnight: Wednesday 10:30 EST (Thu 00:30 JST) stays on Wednesday
+        // in Asia/Tokyo, and Tuesday 18:00 EST opens Wednesday on UTC.
+        let wed_now: DateTime<Utc> = "2026-11-18T15:30:00Z".parse().unwrap();
+        let tokyo_feed = Arc::new(ready_feed(CONTINUOUS_FUTURES, wed_now));
+        tokyo_feed.set_view(SessionType::ETH, false);
+        let mut tokyo_options = egui_charts::config::ChartOptions::default();
+        tokyo_options.time_scale.timezone =
+            egui_charts::config::TimezoneMode::Timezone("Asia/Tokyo".parse().unwrap());
+        let mut tokyo_chart = ChartBuilder::new()
+            .with_feed(tokyo_feed.clone())
+            .with_symbol(CONTINUOUS_FUTURES)
+            .with_timeframe(Timeframe::Day1)
+            .with_chart_options(tokyo_options)
+            .with_initial_bars(32)
+            .build();
+        tokyo_chart.set_extended_hours(true);
+        load_chart(&tokyo_feed, &mut tokyo_chart, &ctx);
+        assert_eq!(
+            tokyo_feed
+                .comparison_snapshot(&tokyo_chart, SeriesId::MAIN)
+                .open,
+            "2026-11-17T15:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+
+        let open_at: DateTime<Utc> = "2026-11-17T23:00:00Z".parse().unwrap();
+        let open_feed = Arc::new(ready_feed(CONTINUOUS_FUTURES, open_at));
+        open_feed.set_view(SessionType::ETH, false);
+        open_feed.set_paused(true);
+        let mut utc_chart = ChartBuilder::new()
+            .with_feed(open_feed.clone())
+            .with_symbol(CONTINUOUS_FUTURES)
+            .with_timeframe(Timeframe::Day1)
+            .with_initial_bars(32)
+            .build();
+        utc_chart.set_extended_hours(true);
+        load_chart(&open_feed, &mut utc_chart, &ctx);
+        let wed_utc: DateTime<Utc> = "2026-11-18T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            open_feed
+                .comparison_snapshot(&utc_chart, SeriesId::MAIN)
+                .open,
+            wed_utc
+        );
+
+        // 2. Live advance across 18:00 EST on a UTC daily session chart replaces the empty
+        // forming Wednesday candle's carried Tuesday settlement open with Wednesday's first trade.
+        let before = utc_chart
+            .bars(SeriesId::MAIN)
+            .last()
+            .expect("empty Wednesday forming bar")
+            .clone();
+        assert_eq!(before.time, wed_utc);
+        assert_eq!(before.volume, 0.0);
+
+        let after_at = open_at + TimeDelta::seconds(4);
+        open_feed.set_paused(false);
+        open_feed.advance(after_at);
+        open_feed.set_paused(true);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            utc_chart.show(ui);
+        })
+        .drop_without_applying_deltas();
+        let live_wed = utc_chart
+            .bars(SeriesId::MAIN)
+            .last()
+            .expect("live Wednesday bar")
+            .clone();
+        let expected_wed = open_feed
+            .snapshot(
+                Timeframe::Day1,
+                utc_chart.bar_clock(),
+                utc_chart.extended_hours(),
+            )
+            .pop()
+            .expect("snapshot Wednesday bar");
+        assert_eq!(live_wed.time, wed_utc);
+        assert!(live_wed.volume > 0.0);
+        assert_ne!(before.open, expected_wed.open);
+        assert_eq!(live_wed, expected_wed);
     }
 }
