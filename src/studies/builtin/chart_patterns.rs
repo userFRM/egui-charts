@@ -29,6 +29,8 @@ const MAX_PIVOTS: usize = 16;
 const MAX_PENDING: usize = 8;
 /// Confirmed formations kept; the oldest is dropped first.
 const MAX_CONFIRMED: usize = 64;
+/// Source bars a formation's first anchor lies among, with Latest 600 bars only.
+const HISTORY: usize = 600;
 /// A cup spans at least this many bars, whatever the minimum length.
 const MIN_CUP: usize = 20;
 
@@ -341,6 +343,9 @@ struct Config {
     /// gives back at most `cup_rollback` percent between that rim and its extreme.
     cup_trend: bool,
     cup_rollback: f64,
+    /// Whether only formations whose first anchor lies among the latest `HISTORY` source bars are
+    /// kept, without a limit on their count.
+    recent: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, nothing is in progress and every intersecting formation is drawn.
     original_calculation: bool,
@@ -382,6 +387,7 @@ impl Config {
             trend_height,
             cup_trend: false,
             cup_rollback: 50.0,
+            recent: true,
             original_calculation: false,
         }
     }
@@ -390,7 +396,7 @@ impl Config {
 /// The rules a study finds each of its formations with, and the swings they share.
 #[derive(Clone, Copy, Debug)]
 struct Rules {
-    /// The pivots, the bars kept, the original calculation and In Progress.
+    /// The pivots, the bars kept, the age limit, the original calculation and In Progress.
     swing: Config,
     /// Per slot of the scope's kinds, the rules that formation is found with.
     kinds: [Config; 18],
@@ -1172,6 +1178,19 @@ struct Events {
     found: bool,
     failed: bool,
     reached: bool,
+    /// A close confirmed a formation in either direction.
+    breakout: bool,
+}
+
+fn mark_value(marks: [u32; 2], bar: &Bar) -> IndicatorValue {
+    if marks == [0, 0] {
+        return IndicatorValue::None;
+    }
+    IndicatorValue::Multiple(vec![
+        if marks[0] != 0 { bar.low } else { f64::NAN },
+        if marks[1] != 0 { bar.high } else { f64::NAN },
+        f64::NAN,
+    ])
 }
 
 /// The detectors' state after a bar: the bars of the latest pivot test, the pivots,
@@ -1194,11 +1213,31 @@ struct State {
 }
 
 impl State {
-    fn advance(&mut self, rules: &Rules, scope: Scope, enabled: &[bool; 18], bar: &Bar) -> Events {
+    fn advance(
+        &mut self,
+        rules: &Rules,
+        scope: Scope,
+        enabled: &[bool; 18],
+        bar: &Bar,
+        aged: &mut Vec<usize>,
+    ) -> Events {
         // Every family keeps its share of developing and confirmed formations.
         let share = if scope == Scope::All { 2 } else { 1 };
         let index = self.index;
         self.index += 1;
+        if rules.swing.recent {
+            // A formation is kept while its first anchor lies among the latest HISTORY source bars.
+            let cutoff = self.index.saturating_sub(HISTORY);
+            self.confirmed.retain(|t| {
+                let keep = t.formation.anchors[0].0 >= cutoff;
+                if !keep {
+                    aged.extend(t.formation.confirmed_at);
+                }
+                keep
+            });
+            self.failed.retain(|f| f.anchors[0].0 >= cutoff);
+            self.pending.retain(|c| c.anchors[0].index >= cutoff);
+        }
         let mut events = Events::default();
         if ![bar.open, bar.high, bar.low, bar.close]
             .iter()
@@ -1270,7 +1309,7 @@ impl State {
                     );
                     formation.resolved_at = Some(index);
                     self.failed.push(formation);
-                    if self.failed.len() > share * MAX_CONFIRMED {
+                    if !rules.swing.recent && self.failed.len() > share * MAX_CONFIRMED {
                         self.failed.remove(0);
                     }
                 }
@@ -1302,7 +1341,7 @@ impl State {
                         formation,
                         fail: candidate.fail[direction as usize],
                     });
-                    if self.confirmed.len() > share * MAX_CONFIRMED {
+                    if !rules.swing.recent && self.confirmed.len() > share * MAX_CONFIRMED {
                         self.confirmed.remove(0);
                     }
                     let slot = scope
@@ -1311,6 +1350,7 @@ impl State {
                         .position(|&k| k == candidate.kind)
                         .unwrap();
                     events.marks[direction as usize] |= 1 << slot;
+                    events.breakout = true;
                 }
             }
         }
@@ -1318,6 +1358,7 @@ impl State {
     }
 
     fn detect(&mut self, rules: &Rules, scope: Scope, enabled: &[bool; 18], limit: usize) -> bool {
+        let cutoff = self.index.saturating_sub(HISTORY);
         let mut detected = false;
         for (slot, candidate) in candidates(
             rules,
@@ -1331,7 +1372,9 @@ impl State {
                 candidate.anchors[0].position,
                 candidate.anchors.last().unwrap().position,
             );
-            if self.used[slot].is_some_and(|used| first <= used) {
+            if self.used[slot].is_some_and(|used| first <= used)
+                || (rules.swing.recent && candidate.anchors[0].index < cutoff)
+            {
                 continue;
             }
             self.used[slot] = Some(last);
@@ -1355,6 +1398,7 @@ impl State {
         let (Some(first), Some(last)) = (self.bars.front(), self.bars.back()) else {
             return formations;
         };
+        let cutoff = self.index.saturating_sub(HISTORY);
         // The two readings point opposite ways, so each flag or pennant kind is read at most once.
         for known in [4, 3] {
             let Some(pivots) = last_pivots(&self.swings.pivots, known) else {
@@ -1403,6 +1447,7 @@ impl State {
                     || kind.expected() != Some(direction)
                     || !enabled[slot]
                     || self.used[slot].is_some_and(|used| points[0].position <= used)
+                    || (rules.swing.recent && points[0].index < cutoff)
                 {
                     continue;
                 }
@@ -1464,6 +1509,7 @@ impl State {
                         || !config.in_progress
                         || config.original_calculation
                         || self.used[slot].is_some_and(|used| candidate.anchors[0].position <= used)
+                        || (rules.swing.recent && candidate.anchors[0].index < cutoff)
                     {
                         continue;
                     }
@@ -1555,7 +1601,8 @@ impl State {
 /// then reported. A triple top or bottom follows the double top or bottom of its first two tops.
 /// Each pivot belongs to at most one formation of a kind. At most 16 pivots, 8 developing
 /// formations, 64 that broke out and 64 that failed before breakout are kept, twice as many
-/// formations for every formation at once.
+/// for every formation at once, unless Latest 600 bars only is on, which keeps every formation
+/// whose first anchor lies among the latest 600 source bars and drops the rest with their marks.
 /// Wedges here follow these shared pivot, length and tolerance rules; the standalone
 /// [`RisingWedge`](crate::studies::RisingWedge) and [`FallingWedge`](crate::studies::FallingWedge)
 /// studies use their own touch and convergence rules and can find different wedges.
@@ -1701,6 +1748,7 @@ impl ChartPatterns {
                 rules.kinds[slot] = Config {
                     in_progress: c.in_progress,
                     original_calculation: c.original_calculation,
+                    recent: c.recent,
                     ..Config::of(Scope::One(kind))
                 };
             }
@@ -2066,6 +2114,7 @@ impl Indicator for ChartPatterns {
             c.original_calculation,
             d.original_calculation,
         )));
+        inputs.push(toggle("recent", "Latest 600 bars only", c.recent, d.recent));
         // A study of one formation has no toggle to switch it off.
         if combined {
             inputs.extend(kinds.iter().enumerate().map(|(k, kind)| {
@@ -2111,6 +2160,7 @@ impl Indicator for ChartPatterns {
             ("cup_rollback", InputValue::Number(v)) => self.config.cup_rollback = v,
             ("second_top", InputValue::Choice(v)) => self.second_top = v,
             ("pattern_defaults", InputValue::Toggle(on)) => self.pattern_defaults = on,
+            ("recent", InputValue::Toggle(on)) => self.config.recent = on,
             ("cup_trend", InputValue::Toggle(on)) => self.config.cup_trend = on,
             ("in_progress", InputValue::Toggle(on)) => self.config.in_progress = on,
             ("original_calculation", InputValue::Toggle(on)) => {
@@ -2196,20 +2246,31 @@ impl Indicator for ChartPatterns {
         };
         self.found.truncate(start);
         let (rules, scope, enabled) = (self.rules(), self.scope, self.enabled);
+        let mut aged = Vec::new();
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
-                let events = state.advance(&rules, scope, &enabled, bar);
+                let events = state.advance(&rules, scope, &enabled, bar, &mut aged);
                 self.found.push(events);
-                let marks = events.marks;
-                if marks == [0, 0] {
-                    return IndicatorValue::None;
-                }
-                IndicatorValue::Multiple(vec![
-                    if marks[0] != 0 { bar.low } else { f64::NAN },
-                    if marks[1] != 0 { bar.high } else { f64::NAN },
-                    f64::NAN,
-                ])
+                mark_value(events.marks, bar)
             });
+        aged.sort_unstable();
+        aged.dedup();
+        let state = self.stepper.state();
+        for bar in aged {
+            // The formations still kept that broke out on this bar mark it.
+            let mut marks = [0u32; 2];
+            for f in state
+                .confirmed
+                .iter()
+                .map(|t| &t.formation)
+                .filter(|f| f.confirmed_at == Some(bar))
+            {
+                let slot = scope.kinds().iter().position(|&k| k == f.kind).unwrap();
+                marks[f.direction.unwrap() as usize] |= 1 << slot;
+            }
+            self.found[bar].marks = marks;
+            self.values.set(bar, mark_value(marks, &data[bar]));
+        }
         #[cfg(feature = "drawings")]
         {
             use crate::drawings::{ChartPoint, Drawing, DrawingToolType, LineTextHorizontalAlign};
@@ -2480,7 +2541,7 @@ impl Indicator for ChartPatterns {
             0 => Some(events.found),
             1 => Some(events.failed),
             2 => Some(events.reached),
-            3 => Some(events.marks != [0, 0]),
+            3 => Some(events.breakout),
             _ => None,
         }
     }
@@ -3779,6 +3840,7 @@ mod tests {
                     "trend_height",
                     "second_top",
                     "original_calculation",
+                    "recent",
                 ] as &[&str],
             ),
             (
@@ -3789,6 +3851,7 @@ mod tests {
                     "rollback",
                     "in_progress",
                     "original_calculation",
+                    "recent",
                 ],
             ),
             (
@@ -3800,6 +3863,7 @@ mod tests {
                     "tops_tolerance",
                     "intermediate_tolerance",
                     "original_calculation",
+                    "recent",
                 ],
             ),
         ] {
@@ -4193,7 +4257,7 @@ mod tests {
         let factory = IndicatorFactory::new();
         let p = ["pattern_filter", "price_targets"];
         let g = ["strength", "min_length", "max_length"];
-        let e = ["original_calculation"];
+        let e = ["original_calculation", "recent"];
         let join = |parts: &[&[&str]]| -> Vec<String> {
             parts
                 .iter()
@@ -4203,7 +4267,7 @@ mod tests {
         let toggles =
             |n: usize| -> Vec<String> { (0..n).map(|k| format!("patterns[{k}]")).collect() };
         let combined_shown = |n: usize| -> Vec<String> {
-            let mut ids = join(&[&p, &["pattern_defaults", "in_progress"]]);
+            let mut ids = join(&[&p, &["pattern_defaults", "in_progress", "recent"]]);
             ids.extend(toggles(n));
             ids
         };
@@ -4533,5 +4597,67 @@ mod tests {
             found(&mut without_trend, &path(&DOUBLE_TOP))[0].trend_start,
             None
         );
+    }
+
+    /// Formations whose first anchor is older than 600 source bars are dropped together with their
+    /// confirmation marks, equally after a full calculation, streaming updates and last-bar rewinds.
+    #[test]
+    fn formations_older_than_600_bars_drop_with_their_marks() {
+        let mut bars = path(&DOUBLE_TOP_TREND);
+        while bars.len() < 611 {
+            let i = bars.len() as i64;
+            bars.push(Bar::new(
+                Utc.timestamp_opt(i * 60, 0).unwrap(),
+                60.0,
+                60.0,
+                60.0,
+                60.0,
+                1.0,
+            ));
+        }
+        let mut at_610 = ChartPatterns::only(FormationKind::DoubleTop);
+        at_610.calculate(&bars[..610]);
+        assert_eq!(at_610.formations().len(), 1);
+        assert_eq!(at_610.values().value(1, 25), Some(60.0));
+        assert_eq!(at_610.plot_text(1, 25).as_deref(), Some("DT"));
+
+        let mut at_611 = ChartPatterns::only(FormationKind::DoubleTop);
+        at_611.calculate(&bars[..611]);
+        assert!(at_611.formations().is_empty());
+        assert_eq!(at_611.values().value(1, 25), None);
+        assert_eq!(at_611.plot_text(1, 25), None);
+
+        let mut stepped = at_610;
+        stepped.update(&bars[..611], 610);
+        assert_eq!(stepped.formations(), at_611.formations());
+        assert_eq!(
+            format!("{:?}", stepped.values()),
+            format!("{:?}", at_611.values())
+        );
+        assert_eq!(stepped.plot_text(1, 25), None);
+
+        let mut live = ChartPatterns::only(FormationKind::DoubleTop);
+        live.calculate(&bars[..600]);
+        for n in 601..=611 {
+            live.update(&bars[..n], n - 1);
+        }
+        for _ in 0..2 {
+            live.update(&bars[..611], 610);
+        }
+        assert_eq!(live.formations(), at_611.formations());
+        assert_eq!(
+            format!("{:?}", live.values()),
+            format!("{:?}", at_611.values())
+        );
+        assert_eq!(live.plot_text(1, 25), None);
+
+        let mut unlimited = ChartPatterns::only(FormationKind::DoubleTop);
+        unlimited
+            .set_input("recent", InputValue::Toggle(false))
+            .unwrap();
+        unlimited.calculate(&bars[..611]);
+        assert_eq!(unlimited.formations().len(), 1);
+        assert_eq!(unlimited.values().value(1, 25), Some(60.0));
+        assert_eq!(unlimited.plot_text(1, 25).as_deref(), Some("DT"));
     }
 }

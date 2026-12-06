@@ -1892,29 +1892,33 @@ impl StudyTemplate {
                 declares(id) || !matches!(id.as_str(), "touches" | "pole" | "handle" | "tolerance")
             });
             changed |= template.inputs.len() != listed;
-            // Saves from before per-pattern defaults keep one shared set of inputs in a combined
-            // study, no trend rule, previews of flags and pennants only and their pivot default.
-            let current = matches!(
-                value("original_calculation"),
-                Some(InputValue::Toggle(false))
-            );
-            for (id, value, when) in [
-                ("pattern_defaults", InputValue::Toggle(false), true),
-                ("trend_height", InputValue::Number(0.0), true),
-                (
-                    "in_progress",
-                    InputValue::Toggle(false),
-                    current && !declares("rollback"),
-                ),
-                (
-                    "strength",
-                    InputValue::Length(if declares("rollback") { 5 } else { 3 }),
-                    current,
-                ),
-            ] {
-                if when && declares(id) && !has(id) {
-                    template.inputs.push((id.to_owned(), value));
-                    changed = true;
+            // Saves from before the 600-bar limit keep every formation, one shared set of inputs
+            // in a combined study, no trend rule, previews of flags and pennants only and their
+            // pivot default.
+            if !has("recent") {
+                let current = matches!(
+                    value("original_calculation"),
+                    Some(InputValue::Toggle(false))
+                );
+                for (id, value, when) in [
+                    ("recent", InputValue::Toggle(false), true),
+                    ("pattern_defaults", InputValue::Toggle(false), true),
+                    ("trend_height", InputValue::Number(0.0), true),
+                    (
+                        "in_progress",
+                        InputValue::Toggle(false),
+                        current && !declares("rollback"),
+                    ),
+                    (
+                        "strength",
+                        InputValue::Length(if declares("rollback") { 5 } else { 3 }),
+                        current,
+                    ),
+                ] {
+                    if when && declares(id) && !has(id) {
+                        template.inputs.push((id.to_owned(), value));
+                        changed = true;
+                    }
                 }
             }
             if (3..6).contains(&template.settings.plots.len()) {
@@ -3170,6 +3174,7 @@ mod tests {
         let original = [
             ("original_calculation", Toggle(true)),
             ("strength", Length(3)),
+            ("recent", Toggle(false)),
         ];
         let flags = [
             ("deviation", Number(10.0)),
@@ -3218,7 +3223,7 @@ mod tests {
             ("flag with fresh styles", fresh_styles, [&original[..], &flags, &[("max_length", Length(150))]].concat(), &["touches", "tolerance"], &flag, BullFlag, 28, "3 8 150 6"),
             ("triple top", triple_top.clone(), [&original[..], &triples, &[("max_length", Length(200))]].concat(), &["handle"], &triple, TripleTop, 28, "3 10 200 3 3"),
             ("triple top without inputs", without(&triple_top, &triple_inputs), [&original[..], &triples, &[("min_length", Length(10)), ("max_length", Length(200)), ("tolerance", Number(3.0)), ("depth", Number(3.0))]].concat(), &["handle"], &triple, TripleTop, 28, "3 10 200 3 3"),
-            ("current double top", double_top, vec![("original_calculation", Toggle(false)), ("strength", Length(3)), ("trend_height", Number(0.0)), ("in_progress", Toggle(false))], &["handle"], &double, DoubleTop, 18, "3 10 200 3 3"),
+            ("current double top", double_top, vec![("original_calculation", Toggle(false)), ("strength", Length(3)), ("trend_height", Number(0.0)), ("in_progress", Toggle(false)), ("recent", Toggle(false))], &["handle"], &double, DoubleTop, 18, "3 10 200 3 3"),
             ("every formation", all, [&original[..], &flags, &triples, &[("pattern_defaults", Toggle(false)), ("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &[], &triple, TripleTop, 28, "3 8 200 2 2 5 3 50"),
         ];
         let hidden = |pattern| PlotStyle {
