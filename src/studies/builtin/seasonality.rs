@@ -32,13 +32,16 @@
 //! A new study shows the heatmap in a pane of its own and keeps the Expected and Previous close
 //! lines and the boxes on the price chart; moved to the price pane, it draws everything there.
 //!
-//! Month and Average cells use the change's sign colour, increasing in opacity up to the
-//! cutoff. Positive cells use their distance from 50%; standard deviations have no sign tint.
+//! Month and Average cells use the change's sign colour, from 10% opacity at no change to 50% at
+//! the cutoff and beyond. Positive cells take the same ramp by their distance from 50%, in the
+//! Positive colour from 50% up and the Negative colour below it. Standard deviation cells are
+//! grey at 20% opacity. Older saved studies keep cells that run from transparent at no change to
+//! opaque at the cutoff, with untinted standard deviations.
 //!
 //! # Inputs
 //! Starting year defaults to 2015. Ignored months accepts comma-separated YYYY-MM entries,
 //! excluded from averages, deviations, percentages and projections and shown as Skipped.
-//! Positive colour and Negative colour, `#089981` and `#F23645` by default, set rising and
+//! Positive colour and Negative colour, `#089981` and `#F23745` by default, set rising and
 //! falling cells, price line segments and monthly boxes. Older saved historical bands keep
 //! their own Style tab colours.
 //! Colour intensity cutoff (%) defaults to 10. Show averages, Show standard deviation and
@@ -110,6 +113,9 @@ pub struct Seasonality {
     negative_color: Color32,
     /// The change, in percent, from which a cell or box takes its full colour.
     color_cutoff: f64,
+    /// Cells from transparent to opaque at the cutoff and untinted deviations, as saved
+    /// before the 10% to 50% ramp.
+    original_cells: bool,
     show_averages: bool,
     show_std_dev: bool,
     show_positive: bool,
@@ -172,8 +178,9 @@ impl Seasonality {
             projection_texts: Vec::new(),
             colors: [palette::UP, gray, gray, gray, gray],
             positive_color: palette::UP,
-            negative_color: palette::DOWN,
+            negative_color: Color32::from_rgb(242, 55, 69),
             color_cutoff: 10.0,
+            original_cells: false,
             show_averages: true,
             show_std_dev: true,
             show_positive: true,
@@ -299,6 +306,7 @@ impl Indicator for Seasonality {
         positive_color: color("Positive colour"),
         negative_color: color("Negative colour"),
         color_cutoff: number("Colour intensity cutoff (%)", 0.01, f64::MAX),
+        original_cells: toggle("Original cell colours") if original_cells in Vec::new(),
         show_averages: toggle("Show averages"),
         show_std_dev: toggle("Show standard deviation"),
         show_positive: toggle("Show percent positive"),
@@ -442,12 +450,18 @@ impl Indicator for Seasonality {
             .map(|&year| (year, [None; 12]))
             .collect();
         let fill = |value: f64, full: f64| {
+            let reached = (value.abs() / full).min(1.0);
+            let opacity = if self.original_cells {
+                reached
+            } else {
+                0.1 + 0.4 * reached
+            };
             (if value < 0.0 {
                 self.negative_color
             } else {
                 self.positive_color
             })
-            .gamma_multiply((value.abs() / full).min(1.0) as f32)
+            .gamma_multiply(opacity as f32)
         };
         let mut summaries = [Vec::new(), Vec::new(), Vec::new()];
         let mut summary_colors = [Vec::new(), Vec::new(), Vec::new()];
@@ -484,7 +498,8 @@ impl Indicator for Seasonality {
                 summary_colors[index].push(match (index, value) {
                     (_, None) => EMPTY_FILL,
                     (0, Some(value)) => fill(value, self.color_cutoff),
-                    (1, Some(_)) => Color32::TRANSPARENT,
+                    (1, Some(_)) if self.original_cells => Color32::TRANSPARENT,
+                    (1, Some(_)) => LABEL_FILL,
                     (_, Some(value)) => fill(value - 50.0, 50.0),
                 });
             }
@@ -755,7 +770,7 @@ mod tests {
         use crate::widget::{Chart, PaneId, test_frames};
 
         let mut close = 100.0;
-        let bars = (0..39)
+        let bars: Vec<Bar> = (0..39)
             .map(|i| {
                 let month = i % 12 + 1;
                 close *= if month % 2 == 1 { 1.06 } else { 0.97 };
@@ -770,7 +785,7 @@ mod tests {
                 )
             })
             .collect();
-        let mut chart = Chart::new(BarData::from_bars(bars));
+        let mut chart = Chart::new(BarData::from_bars(bars.clone()));
         let id = chart.add_indicator(Box::new(Seasonality::new()));
         let ctx = egui::Context::default();
         test_frames::shapes(&ctx, &mut chart, 0.0, Vec::new());
@@ -821,6 +836,16 @@ mod tests {
         );
         // Four years and three summary rows: 22 * (7 + 2) + 40.
         assert!((chart.pane_height(pane).unwrap() - 238.0).abs() < 0.5);
+        // A table fitted to its rows needs no more pane than that.
+        let mut fitted = Chart::new(BarData::from_bars(bars));
+        let mut fitted_study = Seasonality::new();
+        fitted_study
+            .set_input("table_height", InputValue::Number(0.0))
+            .unwrap();
+        let fitted_id = fitted.add_indicator(Box::new(fitted_study));
+        test_frames::shapes(&egui::Context::default(), &mut fitted, 0.0, Vec::new());
+        let fitted_pane = fitted.series_pane(fitted_id).unwrap();
+        assert!((fitted.pane_height(fitted_pane).unwrap() - 238.0).abs() < 0.5);
         assert_eq!(study.scale(), StudyScale::None);
         let mut options = chart.chart_options().clone();
         options.crosshair.mode = crate::config::CrosshairMode::Magnet;
@@ -900,7 +925,8 @@ mod tests {
     }
 
     /// User colours reach the cells, falling line and remaining-month box through settings,
-    /// and a template round trip retains them.
+    /// and a template round trip retains them. Cells run from 10% to 50% of their colour, while
+    /// saved studies keep theirs.
     #[test]
     fn seasonality_cells_take_the_change_colours_through_settings_and_templates() {
         let bars = heatmap_bars();
@@ -910,15 +936,17 @@ mod tests {
         let fills = &table.cell_colors;
         assert_eq!(fills.len(), table.rows.len());
         assert!(fills.iter().all(|row| row.len() == table.columns.len()));
-        assert_eq!(fills[1][1].to_array(), [8, 153, 129, 255]);
-        assert_eq!(fills[2][1].to_array(), [73, 16, 21, 77]);
-        assert_eq!(
-            fills[0][0],
-            Color32::from_rgba_unmultiplied(120, 123, 134, 51)
-        );
+        // January 2021 rose 12%, past the cutoff: half the positive colour. January 2022 fell
+        // 3%, three tenths of the cutoff: 0.1 + 0.4 * 0.3 = 22% of the negative colour.
+        assert_eq!(fills[1][1].to_array(), [4, 77, 65, 128]);
+        assert_eq!(fills[2][1].to_array(), [53, 12, 15, 56]);
+        // Both Marches rose, so 100% positive, 50 from 50%: half the positive colour.
+        assert_eq!(fills[6][3].to_array(), [4, 77, 65, 128]);
+        let grey = Color32::from_rgba_unmultiplied(120, 123, 134, 51);
+        assert_eq!(fills[0][0], grey);
         let empty = Color32::from_rgba_unmultiplied(120, 123, 134, 128);
         assert_eq!(fills[0][1], empty);
-        assert_eq!(fills[5][3], Color32::TRANSPARENT);
+        assert_eq!(fills[5][3], grey);
 
         assert_eq!(
             (table.position, table.width, table.height),
@@ -927,6 +955,10 @@ mod tests {
         for (id, value) in [
             ("start_year", InputValue::Integer(2015)),
             ("positive_color", InputValue::Color(palette::UP)),
+            (
+                "negative_color",
+                InputValue::Color(Color32::from_rgb(242, 55, 69)),
+            ),
         ] {
             assert_eq!(
                 study
@@ -967,8 +999,9 @@ mod tests {
             );
             study.calculate(&bars);
             let table = study.table().unwrap();
-            assert_eq!(table.cell_colors[2][1].to_array(), [12, 29, 77, 77]);
-            assert_eq!(table.cell_colors[3][1], Color32::GOLD);
+            // January 2022 fell 3%, January 2023 rose 30%.
+            assert_eq!(table.cell_colors[2][1].to_array(), [9, 22, 56, 56]);
+            assert_eq!(table.cell_colors[3][1].to_array(), [128, 108, 0, 128]);
             assert_eq!(table.cell_colors[1][1], empty);
             assert_eq!(table.rows[1][1], StudyCell::Text("Skipped".into()));
             assert_eq!(study.plot_color(0, 4), Some(Color32::GOLD));
@@ -993,6 +1026,11 @@ mod tests {
             let mut restored = saved.create().unwrap();
             for _ in 0..2 {
                 restored.calculate(&bars[..8]);
+                // Saved cells keep their ramp: both Januaries rose 1%, a tenth of the cutoff,
+                // and their zero deviation has no tint.
+                let cells = &restored.table().unwrap().cell_colors;
+                assert_eq!(cells[3][1].to_array(), [1, 15, 13, 26]);
+                assert_eq!(cells[4][1], Color32::TRANSPARENT);
                 assert_eq!(restored.projections().len(), 1);
                 assert_eq!(restored.projections()[0].bars.start, 7.0);
                 assert_eq!(
@@ -1125,7 +1163,7 @@ mod tests {
             jan_sd: Some(16.522711641858304),
             mar_sd: Some(std::f64::consts::SQRT_2),
             skipped: false,
-            negative: [73, 16, 21, 77],
+            negative: [53, 12, 15, 56],
             projection: [2, 43, 36, 71],
         };
         let bars = heatmap_bars();
@@ -1169,7 +1207,7 @@ mod tests {
             },
             Case {
                 input: Some(("color_cutoff", InputValue::Number(30.0))),
-                negative: [24, 5, 7, 26],
+                negative: [34, 8, 10, 36],
                 projection: [1, 25, 21, 41],
                 ..defaults()
             },
@@ -1212,7 +1250,8 @@ mod tests {
             if case.skipped {
                 assert_eq!(table.rows[3][1], StudyCell::Text("Skipped".into()));
                 assert_eq!(table.rows[6][1], StudyCell::Percent(Some(50.0)));
-                assert_eq!(table.cell_colors[6][1], Color32::TRANSPARENT);
+                // No distance from 50%: a tenth of the positive colour.
+                assert_eq!(table.cell_colors[6][1].to_array(), [1, 15, 13, 26]);
             } else {
                 let StudyCell::Percent(Some(change)) = table.rows[3][1] else {
                     panic!("January change")

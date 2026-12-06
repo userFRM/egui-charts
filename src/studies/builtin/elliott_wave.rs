@@ -20,11 +20,15 @@
 //! Wave 3 is not the shortest of 1, 3 and 5: not (W3 < W1 and W3 < W5)
 //! ```
 //!
+//! With swings sized by percent, wave lengths are compared as moves relative to the start of each
+//! wave, so wave 3 must not be the shortest of waves 1, 3 and 5 in percent. A study saved before
+//! keeps comparing price differences until Swing size is changed away from Percent.
+//!
 //! Zigzag corrections run against the impulses. Four pivots `Q0` to `Q3` starting at a low form a
 //! rising correction, starting at a high a falling one, which mirrors it. For the rising one:
 //!
 //! ```text
-//! Wave b is shorter than wave a:            Q2 > Q0
+//! Wave b stays above the start of wave a:   Q2 > Q0
 //! Wave b retraces wave a:                   Q2 < Q1
 //! Wave c passes the end of wave a:          Q3 > Q1
 //! ```
@@ -39,16 +43,19 @@
 //! (`P1`), where wave 4 would overlap wave 1, or when a later pivot breaks a rule. An impulse that
 //! reaches `P5` is confirmed on the bar that confirms `P5`, and a correction, which never
 //! develops, on the bar that confirms `Q3`. Either consumes its pivots, except the last, so the
-//! next construction needs new pivots. Confirmed constructions never change.
+//! next construction needs new pivots. Confirmed constructions never change. Only constructions
+//! whose start lies within the latest 600 bars are found, listed and drawn; older ones age out,
+//! while the values they left on their bars remain. A study saved before this limit keeps
+//! constructions of any age.
 //!
 //! The outputs are the price of the latest developing anchor, the price of the last anchor of a
 //! confirmed bullish and of a confirmed bearish construction, and the signed wave number, positive
 //! for a bullish construction and 3 for a correction, which is hidden. Each is on the bar that
 //! confirms the pivot, drawn displaced to the pivot's own bar when swings are sized by bar count.
-//! The table lists the developing construction and the last `history` confirmed ones with their
-//! direction, wave reached, confirmation time and the price of every anchor: the start, then the
-//! end of each wave, labelled 1 to 5 in an impulse and a to c in a correction. Bars with a
-//! non-finite high, low or close are skipped.
+//! The table lists the developing construction and the last `history` confirmed ones within that
+//! limit with their direction, wave reached, confirmation time and the price of every anchor: the
+//! start, then the end of each wave, labelled 1 to 5 in an impulse and a to c in a correction.
+//! Bars with a non-finite high, low or close are skipped.
 //!
 //! Each shown construction is drawn as legs joining its anchors, the end of each wave labelled as
 //! in the table and the start of the construction not labelled, in the style of its plot:
@@ -75,6 +82,14 @@
 //! The defaults are Invert pattern off, swings of 5 bars on each side of a pivot, a swing move of
 //! 5, 5 confirmed constructions listed per level, the developing wave and main waves shown, and
 //! no projections or drawings.
+//!
+//! # Alerts
+//!
+//! The alert conditions hold on the bar of their event alone, at either wave level. New pattern:
+//! a construction is shown that was not shown before, on its first developing bar, or on its
+//! confirming bar when it never developed or the developing wave is hidden. Potential wave: the
+//! developing construction gains or moves its latest anchor, the bar of its Developing Anchor
+//! value; never while the developing wave is hidden. Formed wave: a construction is confirmed.
 
 use super::swings::{Swing, Swings};
 use crate::model::Bar;
@@ -118,6 +133,11 @@ pub struct ElliottWave {
     /// While the pattern is not inverted, search impulses in both directions and no corrections,
     /// as studies saved before corrections were found did.
     legacy_impulses: bool,
+    /// List and draw constructions of any age, as studies saved before the age limit did.
+    keep_aged: bool,
+    /// With swings sized by percent, compare wave lengths in price, as studies saved before
+    /// percentage wave lengths did.
+    price_lengths: bool,
     swing_mode: SwingMode,
     left: usize,
     right: usize,
@@ -129,6 +149,9 @@ pub struct ElliottWave {
     /// Also search main waves, on swings `MAIN_SCALE` times as large.
     main_waves: bool,
     values: IndicatorValues,
+    /// Per bar, whether a new pattern, a potential wave and a formed wave appeared on it, in the
+    /// order of `alert_conditions`.
+    events: Vec<[bool; 3]>,
     /// Time-axis indices of usable bars, so anchor plots stay on their pivots across gaps.
     usable_indices: Vec<usize>,
     stepper: Stepper<State>,
@@ -172,6 +195,23 @@ impl Construction {
 /// side of a pivot, or the swing move.
 const MAIN_SCALE: usize = 3;
 
+/// Constructions are found and listed only while their start lies within the latest `MAX_AGE`
+/// bars.
+const MAX_AGE: usize = 600;
+
+/// What each level searches for and keeps, from the study's inputs.
+#[derive(Clone, Copy, Debug)]
+struct Search {
+    /// The direction of the impulses searched; see `construct`.
+    rising: Option<bool>,
+    /// Compare wave lengths as percentage moves.
+    percent: bool,
+    history: usize,
+    show_developing: bool,
+    /// Keep constructions of any age.
+    keep_aged: bool,
+}
+
 /// The swings and constructions of one wave level.
 #[derive(Clone, Debug, Default)]
 struct Level {
@@ -182,34 +222,65 @@ struct Level {
 
 impl Level {
     /// Find, confirm or invalidate this level's constructions on `bar`, after its swings
-    /// `changed` or not, keeping the last `history` confirmed ones. Returns the row of values.
+    /// `changed` or not, keeping the last `history` confirmed ones and ageing out old ones, and
+    /// raise the `events` of `alert_conditions` that happen. Returns the row of values.
     fn step(
         &mut self,
         bar: &Bar,
         changed: bool,
-        rising: Option<bool>,
-        history: usize,
-        show_developing: bool,
+        search: Search,
+        events: &mut [bool; 3],
     ) -> [f64; 4] {
+        // Constructions starting before the latest MAX_AGE bars age out; confirmed ones start in
+        // order, the oldest at the back.
+        let oldest = if search.keep_aged {
+            0
+        } else {
+            (self.swings.position + self.swings.skipped).saturating_sub(MAX_AGE)
+        };
+        while self
+            .confirmed
+            .back()
+            .is_some_and(|construction| construction.anchors[0].index < oldest)
+        {
+            self.confirmed.pop_back();
+        }
+        if self
+            .developing
+            .as_ref()
+            .is_some_and(|construction| construction.anchors[0].index < oldest)
+        {
+            self.developing = None;
+        }
         let mut row = [f64::NAN; 4];
         if changed {
-            self.developing = construct(&self.swings.pivots, rising);
+            let start = |construction: &Construction| {
+                (construction.anchors[0].index, construction.anchors[0].high)
+            };
+            let before = self.developing.as_ref().map(start);
+            self.developing = construct(&self.swings.pivots, search.rising, search.percent, oldest);
             if let Some(mut construction) = self.developing.take() {
+                let new = before != Some(start(&construction));
                 let sign = if construction.bullish() { 1.0 } else { -1.0 };
                 let last = construction.anchors[construction.wave()].price;
                 let wave = sign * construction.wave() as f64;
                 if construction.complete() {
+                    // Without the developing wave, only confirmed constructions are shown.
+                    events[0] |= new || !search.show_developing;
+                    events[2] = true;
                     row[3] = wave;
                     row[if construction.bullish() { 1 } else { 2 }] = last;
                     construction.confirmed = Some(bar.time);
                     self.confirmed.push_front(construction);
-                    self.confirmed.truncate(history);
+                    self.confirmed.truncate(search.history);
                     // The last pivot starts the next construction.
                     while self.swings.pivots.len() > 1 {
                         self.swings.pivots.pop_front();
                     }
                 } else {
-                    if show_developing {
+                    if search.show_developing {
+                        events[0] |= new;
+                        events[1] = true;
                         row[0] = last;
                         row[3] = wave;
                     }
@@ -237,9 +308,16 @@ struct State {
 }
 
 /// The longest impulse of at least three waves that ends at the newest pivot, else an a-b-c
-/// correction ending there. `rising` is the direction of the impulses searched, with corrections
-/// in the other one; `None` searches impulses in both directions and no corrections.
-fn construct(pivots: &VecDeque<Swing>, rising: Option<bool>) -> Option<Construction> {
+/// correction ending there, starting at a time-axis index of at least `oldest`. `rising` is the
+/// direction of the impulses searched, with corrections in the other one; `None` searches
+/// impulses in both directions and no corrections. With `percent`, wave lengths are compared as
+/// moves relative to the start of each wave.
+fn construct(
+    pivots: &VecDeque<Swing>,
+    rising: Option<bool>,
+    percent: bool,
+    oldest: usize,
+) -> Option<Construction> {
     let last = |count: usize| -> Option<Vec<Swing>> {
         Some(
             pivots
@@ -250,18 +328,28 @@ fn construct(pivots: &VecDeque<Swing>, rising: Option<bool>) -> Option<Construct
     };
     let impulse = (3..=5).rev().find_map(|waves| {
         let anchors = last(waves + 1)?;
-        // A rising impulse starts at a low.
-        if rising.is_some_and(|rising| rising == anchors[0].high) {
+        // A rising impulse starts at a low, and an impulse that started too long ago is not
+        // found again.
+        if rising.is_some_and(|rising| rising == anchors[0].high) || anchors[0].index < oldest {
             return None;
         }
         // Prices as seen by a bullish impulse, negated for a bearish one.
         let sign = if anchors[0].high { -1.0 } else { 1.0 };
         let p = |n: usize| sign * anchors[n].price;
         let wave = |n: usize| p(n) - p(n - 1);
+        // Wave `a` is at least as long as wave `b`: in price, or with `percent` as moves relative
+        // to each wave's start, compared cross-multiplied so a start at 0 needs no division.
+        let at_least = |a: usize, b: usize| {
+            if percent {
+                wave(a) * anchors[b - 1].price.abs() >= wave(b) * anchors[a - 1].price.abs()
+            } else {
+                wave(a) >= wave(b)
+            }
+        };
         let valid = p(2) > p(0)
             && p(3) > p(1)
             && (waves < 4 || p(4) > p(1))
-            && (waves < 5 || wave(3) >= wave(1) || wave(3) >= wave(5));
+            && (waves < 5 || at_least(3, 1) || at_least(3, 5));
         valid.then_some(Construction {
             anchors,
             correction: false,
@@ -271,13 +359,13 @@ fn construct(pivots: &VecDeque<Swing>, rising: Option<bool>) -> Option<Construct
     impulse.or_else(|| {
         let anchors = last(4)?;
         // A correction against rising impulses starts at a high.
-        if rising? != anchors[0].high {
+        if rising? != anchors[0].high || anchors[0].index < oldest {
             return None;
         }
         // Prices as seen by a rising correction, negated for a falling one.
         let sign = if anchors[0].high { -1.0 } else { 1.0 };
         let p = |n: usize| sign * anchors[n].price;
-        // Wave b retraces wave a, stays shorter, and wave c passes the end of wave a.
+        // Wave b retraces wave a without passing its start, and wave c passes the end of wave a.
         (p(2) > p(0) && p(2) < p(1) && p(3) > p(1)).then_some(Construction {
             anchors,
             correction: true,
@@ -329,6 +417,8 @@ impl ElliottWave {
         Self {
             invert: false,
             legacy_impulses: false,
+            keep_aged: false,
+            price_lengths: false,
             swing_mode: SwingMode::Bars,
             left: left.max(1),
             right: right.max(1),
@@ -339,6 +429,7 @@ impl ElliottWave {
             as_drawings: false,
             main_waves: true,
             values: IndicatorValues::new(),
+            events: Vec::new(),
             usable_indices: Vec::new(),
             stepper: Stepper::default(),
             table: StudyTable {
@@ -513,6 +604,8 @@ impl Default for ElliottWave {
 impl Indicator for ElliottWave {
     crate::studies::inputs::study_inputs!(self;
         legacy_impulses: toggle("Impulses in both directions") if swing_mode in Vec::new(),
+        keep_aged: toggle("Keep constructions of any age") if swing_mode in Vec::new(),
+        price_lengths: toggle("Wave lengths in price") if swing_mode in Vec::new(),
         invert: toggle("Invert pattern"),
         swing_mode: choice("Swing size", [SwingMode::Bars, SwingMode::Price, SwingMode::Percent]),
         left: length("Pivot bars left", 1, usize::MAX) if swing_mode in [0],
@@ -530,6 +623,12 @@ impl Indicator for ElliottWave {
         // the pattern off again, which leaves the flag as restored.
         if changed == "invert" && self.invert {
             self.legacy_impulses = false;
+        }
+        // Leaving Percent ends the price lengths of a study saved before percentage lengths. The
+        // flag is listed before Swing size and acts only in Percent, so Cancel and undo, which
+        // restore it before turning Percent back on, keep it.
+        if changed == "swing_mode" && self.swing_mode != SwingMode::Percent {
+            self.price_lengths = false;
         }
     });
 
@@ -558,42 +657,60 @@ impl Indicator for ElliottWave {
         );
         let mut stepper = std::mem::take(&mut self.stepper);
         let mut values = std::mem::take(&mut self.values);
-        let (swing_mode, swing_move, rising) = (self.swing_mode, self.swing_move, self.rising());
+        let mut events = std::mem::take(&mut self.events);
+        let (swing_mode, swing_move) = (self.swing_mode, self.swing_move);
+        let search = Search {
+            rising: self.rising(),
+            percent: swing_mode == SwingMode::Percent && !self.price_lengths,
+            history: self.history,
+            show_developing: self.show_developing,
+            keep_aged: self.keep_aged,
+        };
         let levels = self.levels();
         stepper.run(data, from, &mut values, |state, bar| {
-            if !usable(bar) {
+            let mut flags = [false; 3];
+            let value = if usable(bar) {
+                let mut row = [f64::NAN; 4];
+                for (n, level) in state.levels[..levels].iter_mut().enumerate() {
+                    let scale = if n == 0 { 1 } else { MAIN_SCALE };
+                    let size = swing_move * scale as f64;
+                    let changed = match swing_mode {
+                        SwingMode::Bars => level.swings.push(
+                            bar,
+                            self.left.saturating_mul(scale),
+                            self.right.saturating_mul(scale),
+                            6,
+                        ),
+                        SwingMode::Price => level.swings.push_move(bar, |_| size, 6),
+                        // Of the absolute price, so mirrored bars find the mirrored impulse.
+                        SwingMode::Percent => {
+                            level
+                                .swings
+                                .push_move(bar, |price| price.abs() * size / 100.0, 6)
+                        }
+                    };
+                    let stepped = level.step(bar, changed, search, &mut flags);
+                    // The values follow the sub-waves.
+                    if n == 0 {
+                        row = stepped;
+                    }
+                }
+                IndicatorValue::Multiple(row.to_vec())
+            } else {
                 for level in &mut state.levels {
                     level.swings.skip();
                 }
-                return IndicatorValue::None;
-            }
-            let mut row = [f64::NAN; 4];
-            for (n, level) in state.levels[..levels].iter_mut().enumerate() {
-                let scale = if n == 0 { 1 } else { MAIN_SCALE };
-                let size = swing_move * scale as f64;
-                let changed = match swing_mode {
-                    SwingMode::Bars => level.swings.push(
-                        bar,
-                        self.left.saturating_mul(scale),
-                        self.right.saturating_mul(scale),
-                        6,
-                    ),
-                    SwingMode::Price => level.swings.push_move(bar, |_| size, 6),
-                    // Of the absolute price, so mirrored bars find the mirrored impulse.
-                    SwingMode::Percent => {
-                        level
-                            .swings
-                            .push_move(bar, |price| price.abs() * size / 100.0, 6)
-                    }
-                };
-                let stepped = level.step(bar, changed, rising, self.history, self.show_developing);
-                // The values follow the sub-waves.
-                if n == 0 {
-                    row = stepped;
-                }
-            }
-            IndicatorValue::Multiple(row.to_vec())
+                IndicatorValue::None
+            };
+            // The bar's time-axis index, which level 0 counts on every bar, usable or not.
+            let swings = &state.levels[0].swings;
+            events.truncate(swings.position + swings.skipped - 1);
+            events.push(flags);
+            value
         });
+        // A calculation on no bars steps none.
+        events.truncate(values.len());
+        self.events = events;
         let state = stepper.state();
         let time = |time: DateTime<Utc>| time.format("%Y-%m-%d %H:%M").to_string();
         let describe = |main: bool, construction: &Construction| {
@@ -639,7 +756,7 @@ impl Indicator for ElliottWave {
             })
             .collect();
         // Studies saved before corrections were found keep their headings.
-        let (heading, none) = if rising.is_some() {
+        let (heading, none) = if search.rising.is_some() {
             ("Pattern", "No pattern")
         } else {
             ("Impulse", "No impulse")
@@ -660,6 +777,17 @@ impl Indicator for ElliottWave {
 
     fn table(&self) -> Option<&StudyTable> {
         Some(&self.table)
+    }
+
+    // Each holds on the bar of its event alone, at either wave level.
+    fn alert_conditions(&self) -> Vec<String> {
+        ["New pattern", "Potential wave", "Formed wave"]
+            .map(str::to_owned)
+            .into()
+    }
+
+    fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
+        self.events.get(bar)?.get(condition).copied()
     }
 
     /// The nominal bar-count displacement; the bar mapping also accounts for skipped bars.
@@ -800,6 +928,20 @@ mod tests {
         105.0, 100.0, 105.0, 110.0, 107.0, 104.0, 115.0, 125.0, 120.0, 115.0, 122.0, 130.0, 128.0,
     ];
 
+    /// `IMPULSE`, then the swings 120, 126 and 110 of a correction.
+    const CORRECTED: [f64; 19] = [
+        105.0, 100.0, 105.0, 110.0, 107.0, 104.0, 115.0, 125.0, 120.0, 115.0, 122.0, 130.0, 128.0,
+        120.0, 123.0, 126.0, 120.0, 110.0, 114.0,
+    ];
+
+    /// A sub-wave impulse inside a main wave impulse, with swings sized by a move of 2 and 6.
+    const IMPULSES: [f64; 11] = [
+        100.0, 110.0, 106.0, 122.0, 118.0, 130.0, 115.0, 175.0, 150.0, 190.0, 180.0,
+    ];
+
+    /// Saved on origin/main at 46b1b4b27 with swings sized by 1.5 percent.
+    const SAVED_PERCENT: &str = r#"{"name":"Elliott Wave","inputs":[["legacy_impulses",{"Toggle":false}],["invert",{"Toggle":false}],["swing_mode",{"Choice":2}],["left",{"Length":5}],["right",{"Length":5}],["swing_move",{"Number":1.5}],["history",{"Length":5}],["show_developing",{"Toggle":true}],["projections",{"Toggle":false}],["as_drawings",{"Toggle":false}],["main_waves",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ElliottWave.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Dashed","plot_type":"Circles","visible":true},{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+
     fn run(closes: &[f64]) -> (Vec<Bar>, ElliottWave) {
         run_with(closes, false)
     }
@@ -824,6 +966,20 @@ mod tests {
 
     fn column(study: &ElliottWave, line: usize, len: usize) -> Vec<Option<f64>> {
         (0..len).map(|at| study.values().value(line, at)).collect()
+    }
+
+    /// Updates `study` bar by bar as a live feed does: each new last bar first arrives with its
+    /// high, low and close doubled, then as it closed. `at_end` sees the study after each bar.
+    fn stream(study: &mut ElliottWave, bars: &[Bar], mut at_end: impl FnMut(&ElliottWave, usize)) {
+        study.calculate(&[]);
+        for end in 1..=bars.len() {
+            let mut revised = bars[..end].to_vec();
+            let last = &mut revised[end - 1];
+            (last.high, last.low, last.close) = (2.0 * last.high, 2.0 * last.low, 2.0 * last.close);
+            study.update(&revised, end - 1);
+            study.update(&bars[..end], end - 1);
+            at_end(study, end);
+        }
     }
 
     /// Pivots by hand with one bar on each side: low 100 (bar 1), high 110 (3), low 104 (5), high 125
@@ -901,10 +1057,7 @@ mod tests {
             &'static [(bool, &'static str, &'static str, &'static str)],
         );
         let zigzag: &[f64] = &[140.0, 150.0, 135.0, 145.0, 125.0, 130.0];
-        let corrected: &[f64] = &[
-            105.0, 100.0, 105.0, 110.0, 107.0, 104.0, 115.0, 125.0, 120.0, 115.0, 122.0, 130.0,
-            128.0, 120.0, 123.0, 126.0, 120.0, 110.0, 114.0,
-        ];
+        let corrected: &[f64] = &CORRECTED;
         let rows: [Row; 6] = [
             (
                 &[140.0, 150.0, 135.0, 145.0, 125.0, f64::NAN, 130.0],
@@ -1335,6 +1488,320 @@ mod tests {
         }
     }
 
+    /// Pivots by hand with a swing move of 0.9, in price or percent: low 100, high 110, low 109,
+    /// high 119.5, low 118 and high 130.5 on bars 0 to 5, confirmed one bar later; main waves find
+    /// the 100 low alone. In price, waves 1, 3 and 5 are 10, 10.5 and 12.5 long, so the impulse is
+    /// confirmed on bar 6. In percent of each wave's start they are 10%, 9.63% (10.5 of 109) and
+    /// 10.59% (12.5 of 118): wave 3 is the shortest, and the longest valid impulse is 109, 119.5,
+    /// 118, 130.5, developing at wave 3. A study saved with Percent before percentage lengths keeps
+    /// comparing prices until Swing size leaves Percent, and Cancel brings that back. Negated
+    /// prices with Invert pattern give the mirrored results.
+    #[test]
+    fn percent_swings_compare_percentage_wave_lengths() {
+        use crate::studies::StudyTemplate;
+        use InputValue::{Choice, Number, Toggle};
+        let saved = || -> StudyTemplate { serde_json::from_str(SAVED_PERCENT).unwrap() };
+        let closes = [100.0, 110.0, 109.0, 119.5, 118.0, 130.5, 129.0];
+        // Swing size, restored from the save, and on bar 6 the developing anchor, the confirmed
+        // price and the wave.
+        for (mode, restored, developing, confirmed, wave) in [
+            (1, false, None, Some(130.5), 5.0),
+            (2, false, Some(130.5), None, 3.0),
+            (2, true, None, Some(130.5), 5.0),
+        ] {
+            for sign in [1.0, -1.0] {
+                let signed: Vec<_> = closes.iter().map(|c| sign * c).collect();
+                let (bars, study) = run_with(&signed, sign < 0.0);
+                let mut study: Box<dyn Indicator> = if restored {
+                    saved().create().unwrap()
+                } else {
+                    Box::new(study)
+                };
+                for (id, value) in [
+                    ("invert", Toggle(sign < 0.0)),
+                    ("swing_mode", Choice(mode)),
+                    ("swing_move", Number(0.9)),
+                ] {
+                    study.set_input(id, value).unwrap();
+                }
+                study.calculate(&bars);
+                super::super::assert_replay_matches_batch(study.as_ref(), &bars);
+                let (line, other) = if sign > 0.0 { (1, 2) } else { (2, 1) };
+                let at = |line: usize| study.values().value(line, 6);
+                assert_eq!(
+                    [at(0), at(line), at(other), at(3)],
+                    [
+                        developing.map(|price| sign * price),
+                        confirmed.map(|price| sign * price),
+                        None,
+                        Some(sign * wave)
+                    ],
+                    "mode {mode} restored {restored} sign {sign}"
+                );
+            }
+        }
+        let (bars, _) = run(&closes);
+        let mut study = saved().create().unwrap();
+        study.set_input("swing_move", Number(0.9)).unwrap();
+        let confirmed = |study: &mut Box<dyn Indicator>| {
+            study.calculate(&bars);
+            study.values().value(1, 6)
+        };
+        // Settings apply every input, the hidden flag as it stood first.
+        let with_mode = |study: &dyn Indicator, mode: usize| -> Vec<(String, InputValue)> {
+            let inputs = study.inputs().into_iter();
+            inputs
+                .map(|input| match input.id.as_str() {
+                    "swing_mode" => (input.id, Choice(mode)),
+                    _ => (input.id, input.value),
+                })
+                .collect()
+        };
+        let before = study.snapshot_settings();
+        let settings = study.settings();
+        let by_bars = with_mode(study.as_ref(), 0);
+        study.apply_settings(&by_bars, settings.clone()).unwrap();
+        let by_percent = with_mode(study.as_ref(), 2);
+        study.apply_settings(&by_percent, settings).unwrap();
+        assert_eq!(confirmed(&mut study), None, "Percent left and chosen again");
+        study.restore_settings(&before).unwrap();
+        assert_eq!(confirmed(&mut study), Some(130.5), "cancelled");
+    }
+
+    /// `IMPULSES` sized by 1.5% (main waves 4.5%), then closes at 180 that change no swing, up to
+    /// 607 bars. Up to 600 bars every construction stays listed, as on the first 11 bars: the main
+    /// and the sub-wave impulses start on bar 0 and the developing sub-wave impulse on bar 6. From
+    /// 601 bars on, bar 0 lies before the latest 600, so the two impulses starting there leave
+    /// the table, labels and drawings; from 607 bars on the developing one does too. The values
+    /// they left on their bars stay, a live feed gives the same results and a study saved before
+    /// the age limit keeps every construction.
+    ///
+    /// Pivots that wait past 600 bars before gaining a fourth pivot (`[100, 110, 106, ..., 106,
+    /// 122, 118]` sized by a price move of 2, 605 bars) also find nothing on bar 604, neither as a
+    /// developing impulse nor, with Invert pattern on, as a confirmed correction; with `keep_aged`
+    /// on, both are found.
+    #[test]
+    fn constructions_age_out_after_600_bars() {
+        use crate::studies::StudyTemplate;
+        let mut closes = IMPULSES.to_vec();
+        closes.resize(607, 180.0);
+        let (bars, mut study) = run(&closes);
+        study
+            .set_input("swing_mode", InputValue::Choice(2))
+            .unwrap();
+        study
+            .set_input("swing_move", InputValue::Number(1.5))
+            .unwrap();
+        let fresh = |end: usize| {
+            let mut fresh = study.clone();
+            fresh.calculate(&bars[..end]);
+            fresh
+        };
+        let patterns = |study: &ElliottWave| -> Vec<String> {
+            let rows = &study.table().unwrap().rows;
+            rows.iter()
+                .map(|row| {
+                    let StudyCell::Text(text) = &row[0] else {
+                        panic!()
+                    };
+                    text.clone()
+                })
+                .collect()
+        };
+        let first = fresh(11);
+        assert_eq!(patterns(&first).len(), 3);
+        fn shown_labels(study: &ElliottWave) -> Vec<(usize, f64, &str, usize)> {
+            let labels = study.labels().iter();
+            labels
+                .map(|l| (l.bar, l.price, l.text.as_str(), l.plot))
+                .collect()
+        }
+        let mut streamed = study.clone();
+        stream(&mut streamed, &bars, |streamed, end| {
+            if ![600, 601, 606, 607].contains(&end) {
+                return;
+            }
+            let fresh = fresh(end);
+            assert_eq!(streamed.table(), fresh.table(), "{end} streamed");
+            assert_eq!(streamed.labels(), fresh.labels(), "{end} streamed");
+            match end {
+                600 => {
+                    assert_eq!(fresh.table(), first.table());
+                    assert_eq!(fresh.labels(), first.labels());
+                }
+                607 => {
+                    assert_eq!(patterns(&fresh), ["No pattern"]);
+                    assert!(fresh.labels().is_empty());
+                    #[cfg(feature = "drawings")]
+                    assert!(fresh.drawings().is_empty());
+                }
+                _ => {
+                    assert_eq!(patterns(&fresh), ["Sub-waves: Bullish, wave 3"], "{end}");
+                    assert_eq!(
+                        shown_labels(&fresh),
+                        [(7, 175.0, "1", 0), (8, 150.0, "2", 0), (9, 190.0, "3", 0)],
+                        "{end}"
+                    );
+                    #[cfg(feature = "drawings")]
+                    assert_eq!(fresh.drawings().len(), 3, "{end}");
+                }
+            }
+            assert_eq!(fresh.values().value(1, 6), Some(130.0));
+            assert_eq!(fresh.values().value(0, 10), Some(190.0));
+        });
+        let saved: StudyTemplate = serde_json::from_str(SAVED_PERCENT).unwrap();
+        let mut restored = saved.create().unwrap();
+        restored.calculate(&bars);
+        assert_eq!(restored.table(), first.table(), "saved before the limit");
+        assert_eq!(restored.labels(), first.labels(), "saved before the limit");
+        // Pivots staying unconsumed past 600 bars must not construct a pattern when a new pivot
+        // arrives: L100 (bar 0), H110 (1), L106 (2) and H122 (603), confirmed on bar 604 (oldest
+        // 5). Invert pattern turns the same pivots from a developing impulse into a correction.
+        let mut late = vec![100.0, 110.0];
+        late.resize(603, 106.0);
+        late.extend([122.0, 118.0]);
+        for (invert, line, pattern, kept_labels) in [
+            (
+                false,
+                0,
+                "Sub-waves: Bullish, wave 3",
+                [(1, 110.0, "1", 0), (2, 106.0, "2", 0), (603, 122.0, "3", 0)],
+            ),
+            (
+                true,
+                1,
+                "Sub-waves: Bullish, wave c",
+                [(1, 110.0, "a", 1), (2, 106.0, "b", 1), (603, 122.0, "c", 1)],
+            ),
+        ] {
+            let (bars, mut study) = run_with(&late, invert);
+            study
+                .set_input("swing_mode", InputValue::Choice(1))
+                .unwrap();
+            study
+                .set_input("swing_move", InputValue::Number(2.0))
+                .unwrap();
+            study.calculate(&bars);
+            let mut streamed = study.clone();
+            stream(&mut streamed, &bars, |_, _| {});
+            for (kind, got) in [("fresh", &study), ("streamed", &streamed)] {
+                let case = format!("late invert {invert} {kind}");
+                assert_eq!(patterns(got), ["No pattern"], "{case}");
+                assert!(got.labels().is_empty(), "{case}");
+                #[cfg(feature = "drawings")]
+                assert!(got.drawings().is_empty(), "{case}");
+                assert_eq!(got.values().value(line, 604), None, "{case}");
+                assert_eq!(got.alert_condition(0, 604), Some(false), "{case}");
+            }
+            study
+                .set_input("keep_aged", InputValue::Toggle(true))
+                .unwrap();
+            study.calculate(&bars);
+            assert_eq!(
+                patterns(&study),
+                [pattern],
+                "late keep_aged invert {invert}"
+            );
+            assert_eq!(
+                shown_labels(&study),
+                kept_labels,
+                "late keep_aged invert {invert}"
+            );
+            assert_eq!(
+                study.values().value(line, 604),
+                Some(122.0),
+                "late keep_aged invert {invert}"
+            );
+            assert_eq!(
+                study.alert_condition(0, 604),
+                Some(true),
+                "late keep_aged invert {invert}"
+            );
+        }
+    }
+
+    /// Events by hand. `IMPULSE`: wave 3 develops on bar 8 and wave 4 on bar 10, and the impulse
+    /// is confirmed on bar 12; with the developing wave hidden it is first shown when confirmed.
+    /// `CORRECTED` adds a correction, which never develops, confirmed on bar 18. `IMPULSES` sized
+    /// by a price move of 2: sub-waves develop on bars 4 and 5, are confirmed on bar 6 and develop
+    /// again from bar 10; main waves, by a move of 6, develop on bars 8 and 9 and are confirmed on
+    /// bar 10. Negated prices with Invert pattern raise the same events, and so does a live feed.
+    #[test]
+    fn alert_conditions_mark_new_potential_and_formed_waves() {
+        use InputValue::{Choice, Number, Toggle};
+        // Closes, the price move sizing the swings, else 1 bar each side, the developing wave
+        // and main waves shown, and the bars of New pattern, Potential wave and Formed wave.
+        type Row = (
+            &'static [f64],
+            Option<f64>,
+            [bool; 2],
+            [&'static [usize]; 3],
+        );
+        let rows: [Row; 5] = [
+            (&IMPULSE, None, [true, true], [&[8], &[8, 10], &[12]]),
+            (&IMPULSE, None, [false, true], [&[12], &[], &[12]]),
+            (
+                &CORRECTED,
+                None,
+                [true, true],
+                [&[8, 18], &[8, 10], &[12, 18]],
+            ),
+            (
+                &IMPULSES,
+                Some(2.0),
+                [true, true],
+                [&[4, 8, 10], &[4, 5, 8, 9, 10], &[6, 10]],
+            ),
+            (
+                &IMPULSES,
+                Some(2.0),
+                [true, false],
+                [&[4, 10], &[4, 5, 10], &[6]],
+            ),
+        ];
+        for (row, (closes, swing_move, [developing, main], expected)) in
+            rows.into_iter().enumerate()
+        {
+            for sign in [1.0, -1.0] {
+                let case = format!("row {row} sign {sign}");
+                let signed: Vec<_> = closes.iter().map(|c| sign * c).collect();
+                let (bars, mut study) = run_with(&signed, sign < 0.0);
+                if let Some(size) = swing_move {
+                    study.set_input("swing_mode", Choice(1)).unwrap();
+                    study.set_input("swing_move", Number(size)).unwrap();
+                }
+                study
+                    .set_input("show_developing", Toggle(developing))
+                    .unwrap();
+                study.set_input("main_waves", Toggle(main)).unwrap();
+                study.calculate(&bars);
+                assert_eq!(
+                    study.alert_conditions(),
+                    ["New pattern", "Potential wave", "Formed wave"]
+                );
+                for (condition, want) in expected.iter().enumerate() {
+                    let holds: Vec<_> = (0..bars.len())
+                        .filter(|&bar| study.alert_condition(condition, bar).unwrap())
+                        .collect();
+                    assert_eq!(holds, *want, "{case} condition {condition}");
+                }
+                assert_eq!(study.alert_condition(3, 0), None);
+                assert_eq!(study.alert_condition(0, bars.len()), None);
+                let mut streamed = study.clone();
+                stream(&mut streamed, &bars, |_, _| ());
+                for condition in 0..3 {
+                    for bar in 0..=bars.len() {
+                        assert_eq!(
+                            streamed.alert_condition(condition, bar),
+                            study.alert_condition(condition, bar),
+                            "{case} streamed condition {condition} bar {bar}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Hand geometry with one bar on each side. The confirmed impulse is numbered 1 to 5 at its
     /// pivots, its start unlabelled; up to bar 10 the same anchors to wave 4 are developing.
     /// Projected wave 5 is 115 + min(10, 21) = 125, two bars (as wave 1 took) after bar 9. Up to
@@ -1672,9 +2139,7 @@ mod tests {
         type Labels = &'static [(usize, f64, &'static str, bool, usize)];
         type Table = &'static [(&'static str, &'static str, &'static str)];
         type Row = (&'static [f64], f64, Labels, Table);
-        let impulses: &[f64] = &[
-            100.0, 110.0, 106.0, 122.0, 118.0, 130.0, 115.0, 175.0, 150.0, 190.0, 180.0,
-        ];
+        let impulses: &[f64] = &IMPULSES;
         let correction: &[f64] = &[140.0, 150.0, 135.0, 145.0, 125.0, 132.0];
         let rows: [Row; 3] = [
             (

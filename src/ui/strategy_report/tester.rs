@@ -22,7 +22,7 @@ use crate::{
     data::StudyDataRequest,
     localization as l10n,
     model::{Bar, BarClock, Signal, StrategyReport, Timeframe},
-    strategies::{Backtest, BacktestSettings, OrderSize, Strategy, StrategyFactory},
+    strategies::{Backtest, BacktestSettings, Strategy, StrategyFactory, StrategyProperties},
     studies::{InputValue, StudyInput},
     theme::ThemeExt,
     ui_kit::tab_bar::{TabBar, TabLabel},
@@ -312,11 +312,20 @@ fn skip(skipped: &mut Vec<(&'static str, usize)>, reason: &'static str) {
     }
 }
 
-/// The account and execution settings, bar detail and finer-fill choice restored by Undo and
-/// Redo.
+/// What the selected strategy declared that the form accepts, and the settings before those
+/// values were applied.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Declared {
+    properties: StrategyProperties,
+    replaced: BacktestSettings,
+}
+
+/// The account and execution settings, declared properties, bar detail and finer-fill choice
+/// restored by Undo and Redo.
 #[derive(Clone, Debug, PartialEq)]
 struct SettingsStep {
     settings: BacktestSettings,
+    declared: Declared,
     lower: bool,
     lower_timeframe: Timeframe,
     bar_detail: BarDetail,
@@ -353,6 +362,7 @@ pub struct StrategyTester {
     name: String,
     inputs: Vec<StudyInput>,
     settings: BacktestSettings,
+    declared: Declared,
     instrument_currency: Option<String>,
     bar_clock: Option<BarClock>,
     undo_settings: Vec<SettingsStep>,
@@ -392,6 +402,7 @@ impl std::fmt::Debug for StrategyTester {
             .field("name", &self.name)
             .field("inputs", &self.inputs)
             .field("settings", &self.settings)
+            .field("declared", &self.declared)
             .field("instrument_currency", &self.instrument_currency)
             .field("bar_clock", &self.bar_clock)
             .field("undo_settings", &self.undo_settings)
@@ -439,12 +450,11 @@ impl StrategyTester {
         let inputs = strategy
             .as_ref()
             .map_or_else(Vec::new, |strategy| strategy.study_inputs());
-        let settings = BacktestSettings {
-            order_size: strategy
-                .as_deref()
-                .map_or(BacktestSettings::default().order_size, strategy_order_size),
-            ..Default::default()
-        };
+        let (settings, declared) = strategy
+            .as_deref()
+            .map_or_else(Default::default, |strategy| {
+                select_properties(&BacktestSettings::default(), &Declared::default(), strategy)
+            });
         let ranges = inputs.iter().filter_map(Range::new).collect();
         Self {
             factory: Arc::new(factory),
@@ -452,6 +462,7 @@ impl StrategyTester {
             inputs,
             ranges,
             settings,
+            declared,
             instrument_currency: None,
             bar_clock: None,
             undo_settings: Vec::new(),
@@ -540,18 +551,22 @@ impl StrategyTester {
     }
 
     /// Select a strategy and restore its declared defaults: its inputs and its
-    /// [order size](Strategy::default_order_size), or the default size when none is declared
-    /// or the declaration is invalid. The size changes as one settings step, which
-    /// [`Self::undo_settings`] reverts; other settings are kept. Unknown names leave the form
-    /// intact. A host restoring saved settings selects the strategy first.
+    /// [properties](Strategy::default_properties). Each declared property the form accepts
+    /// replaces the current setting; an undeclared order size, or one the form refuses, is the
+    /// default size. A property the previous strategy declared that still has that value returns
+    /// to the value it replaced; one the user has changed since stays. Other settings are kept.
+    /// The settings change as one step, which [`Self::undo_settings`] reverts. Unknown names
+    /// leave the form intact. A host restoring saved settings selects the strategy first.
     pub fn select_strategy(&mut self, name: &str) -> Result<(), &'static str> {
         let strategy = self.factory.create(name).ok_or("Unknown strategy")?;
-        let order_size = strategy_order_size(strategy.as_ref());
-        if self.settings.order_size != order_size {
+        let (settings, declared) =
+            select_properties(&self.settings, &self.declared, strategy.as_ref());
+        if self.settings != settings {
             self.undo_settings.push(self.settings_step());
             self.redo_settings.clear();
-            self.settings.order_size = order_size;
+            self.settings = settings;
         }
+        self.declared = declared;
         self.name = name.into();
         self.inputs = strategy.study_inputs();
         self.ranges = self.inputs.iter().filter_map(Range::new).collect();
@@ -664,6 +679,7 @@ impl StrategyTester {
     fn settings_step(&self) -> SettingsStep {
         SettingsStep {
             settings: self.settings.clone(),
+            declared: self.declared.clone(),
             lower: self.lower,
             lower_timeframe: self.lower_timeframe,
             bar_detail: self.bar_detail,
@@ -674,6 +690,7 @@ impl StrategyTester {
     fn restore_settings(&mut self, step: SettingsStep) -> SettingsStep {
         let current = SettingsStep {
             settings: std::mem::replace(&mut self.settings, step.settings),
+            declared: std::mem::replace(&mut self.declared, step.declared),
             lower: std::mem::replace(&mut self.lower, step.lower),
             lower_timeframe: std::mem::replace(&mut self.lower_timeframe, step.lower_timeframe),
             bar_detail: std::mem::replace(&mut self.bar_detail, step.bar_detail),
@@ -1573,20 +1590,105 @@ impl StrategyTester {
     }
 }
 
-/// The order size `strategy` declares, or the default one when it declares none or one the
-/// settings refuse.
-fn strategy_order_size(strategy: &dyn Strategy) -> OrderSize {
-    let default = BacktestSettings::default();
-    strategy
-        .default_order_size()
-        .filter(|&order_size| {
-            super::properties::validate(&BacktestSettings {
-                order_size,
-                ..default.clone()
-            })
-            .is_ok()
-        })
-        .unwrap_or(default.order_size)
+/// The properties `strategy` declares, without the values the settings form refuses.
+fn accepted_properties(strategy: &dyn Strategy) -> StrategyProperties {
+    fn valid(edit: impl FnOnce(&mut BacktestSettings)) -> bool {
+        let mut settings = BacktestSettings::default();
+        edit(&mut settings);
+        super::properties::validate(&settings).is_ok()
+    }
+    let StrategyProperties {
+        initial_capital,
+        currency,
+        order_size,
+        pyramiding,
+        commission,
+        slippage,
+        long_funding,
+        short_funding,
+    } = strategy.default_properties();
+    StrategyProperties {
+        initial_capital: initial_capital
+            .filter(|&value| valid(|settings| settings.initial_capital = value)),
+        currency,
+        order_size: order_size.filter(|&value| valid(|settings| settings.order_size = value)),
+        pyramiding,
+        commission: commission.filter(|&value| valid(|settings| settings.commission = value)),
+        slippage: slippage.filter(|&value| valid(|settings| settings.slippage = value)),
+        long_funding: long_funding
+            .filter(|&value| valid(|settings| settings.long_funding = Some(value))),
+        short_funding: short_funding
+            .filter(|&value| valid(|settings| settings.short_funding = Some(value))),
+    }
+}
+
+/// `settings` after selecting `strategy`: the properties `previous` applied that still hold
+/// their applied value return to the value they replaced, then `strategy`'s accepted properties
+/// apply, and the order size falls back to the default size when it declares none.
+fn select_properties(
+    settings: &BacktestSettings,
+    previous: &Declared,
+    strategy: &dyn Strategy,
+) -> (BacktestSettings, Declared) {
+    fn back<T: PartialEq + Clone>(current: &mut T, applied: Option<T>, replaced: &T) {
+        if applied.as_ref() == Some(current) {
+            *current = replaced.clone();
+        }
+    }
+
+    let mut next = settings.clone();
+    let StrategyProperties {
+        initial_capital,
+        currency,
+        order_size: _,
+        pyramiding,
+        commission,
+        slippage,
+        long_funding,
+        short_funding,
+    } = previous.properties.clone();
+    back(
+        &mut next.initial_capital,
+        initial_capital,
+        &previous.replaced.initial_capital,
+    );
+    back(
+        &mut next.currency,
+        currency.map(Some),
+        &previous.replaced.currency,
+    );
+    back(
+        &mut next.pyramiding,
+        pyramiding,
+        &previous.replaced.pyramiding,
+    );
+    back(
+        &mut next.commission,
+        commission,
+        &previous.replaced.commission,
+    );
+    back(&mut next.slippage, slippage, &previous.replaced.slippage);
+    back(
+        &mut next.long_funding,
+        long_funding.map(Some),
+        &previous.replaced.long_funding,
+    );
+    back(
+        &mut next.short_funding,
+        short_funding.map(Some),
+        &previous.replaced.short_funding,
+    );
+
+    let declared = Declared {
+        properties: accepted_properties(strategy),
+        replaced: next.clone(),
+    };
+    declared.properties.apply(&mut next);
+    next.order_size = declared
+        .properties
+        .order_size
+        .unwrap_or(BacktestSettings::default().order_size);
+    (next, declared)
 }
 
 /// The finer interval [`BarDetail::High`] fills `chart` bars on, or `None` without one.
