@@ -473,8 +473,6 @@ pub struct DemoApp {
     /// A saved height that is not a finite number restores as 320 points, and one below the
     /// drag's 42 point minimum as 42.
     account_panel_height: f32,
-    // The account settings ask whether to reset the paper account.
-    paper_reset: bool,
     // The account of the running replay session, built from the replay bar's start menu. The
     // account above is not traded, priced or reset while it exists.
     pub(crate) replay_paper: Option<Arc<egui_charts::services::PaperAccount>>,
@@ -916,7 +914,6 @@ impl DemoApp {
                 .and_then(|storage| eframe::get_value::<f32>(storage, "account_panel_height"))
                 .filter(|height| height.is_finite())
                 .map_or(320.0, |height| height.max(42.0)),
-            paper_reset: false,
             replay_paper: None,
             replay_prompt: Default::default(),
             replay_move: None,
@@ -4084,6 +4081,29 @@ impl DemoApp {
         self.replay_paper.as_ref().unwrap_or(&self.paper)
     }
 
+    /// Starts the trading paper account again, empty, holding `initial_capital` in `currency`:
+    /// the same account when both are its own, else a new one on its settings in its place.
+    fn reset_paper(&mut self, currency: &str, initial_capital: f64) {
+        let old = self.active_paper().clone();
+        let account = if old.currency() == currency && old.initial_capital() == initial_capital {
+            old.reset();
+            old
+        } else {
+            let new = egui_charts::services::PaperAccount::new(currency, initial_capital);
+            new.set_settings(old.settings());
+            configure_paper(&new);
+            let new = Arc::new(new);
+            match &mut self.replay_paper {
+                Some(replay) => *replay = new.clone(),
+                None => self.paper = new.clone(),
+            }
+            // Live prices at once, so a market order needs no wait for the next frame.
+            self.feed_paper_prices();
+            new
+        };
+        self.trading.set_service(account);
+    }
+
     /// Connects the paper account and opens its panel, as its tile in the broker picker does.
     pub(crate) fn connect_paper(&mut self) {
         self.trading.set_service(self.active_paper().clone());
@@ -4107,20 +4127,6 @@ impl DemoApp {
                 self.notify("Host action: show how to open a broker account");
             }
             _ => {}
-        }
-        if self.paper_reset {
-            let result = egui_charts::ui_kit::modal::dialogs::ConfirmDialog::new(
-                "paper_reset",
-                "Reset paper account",
-                "Close every position, cancel every order and return the balance to its starting amount?",
-            )
-            .confirm_text("Reset")
-            .show(ui.ctx(), &mut self.paper_reset);
-            if result.is_confirmed() {
-                self.active_paper().reset();
-                self.trading.set_service(self.active_paper().clone());
-                self.paper_reset = false;
-            }
         }
         if !self.trading.has_broker() || self.account_panel == AccountPanelSize::Closed {
             return;
@@ -4167,7 +4173,19 @@ impl DemoApp {
             Some(AccountPanelAction::SelectSymbol(symbol)) => self.open_catalog_symbol(&symbol),
             Some(AccountPanelAction::Disconnect) => self.trading.disconnect(),
             Some(AccountPanelAction::ChangeBroker) => self.broker_picker.open(),
-            Some(AccountPanelAction::Settings) => self.paper_reset = true,
+            Some(AccountPanelAction::Settings) => {
+                let paper = self.active_paper().clone();
+                configure_paper(&paper);
+                self.trading.account_panel.open_paper_settings(&paper);
+            }
+            Some(AccountPanelAction::PaperSettings(settings)) => {
+                self.active_paper().set_settings(settings);
+            }
+            Some(AccountPanelAction::ResetPaper {
+                currency,
+                initial_capital,
+                ..
+            }) => self.reset_paper(&currency, initial_capital),
             Some(AccountPanelAction::Minimize) => {
                 self.account_panel = if self.account_panel == AccountPanelSize::Minimized {
                     AccountPanelSize::Normal
@@ -5478,6 +5496,20 @@ impl DemoApp {
 // ---------------------------------------------------------------------------
 // Free helpers.
 // ---------------------------------------------------------------------------
+
+/// Gives a paper account the demo's terms: each catalogue symbol's asset class, for leverage by
+/// class, and a per-contract commission that only futures and options pay.
+fn configure_paper(paper: &egui_charts::services::PaperAccount) {
+    use egui_charts::model::SymbolType;
+    for instrument in crate::sampledata::DemoSymbol::symbols() {
+        paper.set_symbol_type(&instrument.symbol, instrument.symbol_type);
+    }
+    let mut settings = paper.settings();
+    if settings.commission_per_unit_classes.is_none() {
+        settings.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
+        paper.set_settings(settings);
+    }
+}
 
 /// Default export destination, named from a path-safe symbol and the local time to the second,
 /// such as `SAMPLE_2026-11-20_06-50-12.png`. Native hosts save in the temporary directory;
@@ -7084,12 +7116,13 @@ mod tests {
         }
         assert!(!app.indicator_settings.is_open());
         let study = app.chart.indicator_mut(id).unwrap();
-        for id in ["candle_sides", "exact_opacity"] {
+        // New anchored profiles count by candle direction, so the click turned it off.
+        for (id, on) in [("candle_sides", false), ("exact_opacity", true)] {
             assert!(
                 study
                     .inputs()
                     .iter()
-                    .any(|i| i.id == id && i.value == InputValue::Toggle(true))
+                    .any(|i| i.id == id && i.value == InputValue::Toggle(on))
             );
         }
         assert_eq!(
@@ -23484,5 +23517,132 @@ mod tests {
                 "chart {idx} price marker did not move to {expected:?}: {painted:?}"
             );
         }
+    }
+
+    /// Account settings apply leverage and scoped commissions to later orders, and Reset keeps
+    /// the same account on unchanged terms or replaces it, still configured, on a new currency.
+    #[test]
+    fn account_settings_charge_orders_and_reset_keeps_or_changes_the_currency() {
+        use egui_charts::model::{
+            OrderId, OrderRequest, OrderSide, OrderType, SymbolType, TimeInForce,
+        };
+        use egui_charts::services::{Broker, PaperAccount, PaperAccountSettings};
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+
+        // 1. Configure leverage and commissions through Account settings.
+        h.get_by_label("Account settings").click();
+        h.run_steps(3);
+        for (label, value) in [
+            ("Futures", 20.0),
+            ("Commission", 0.5),
+            ("Per order", 1.0),
+            ("Per contract", 2.5),
+        ] {
+            h.get_by_role_and_label(egui::Role::SpinButton, label)
+                .set_value_accesskit(value);
+            h.run_steps(1);
+        }
+        h.get_by_label("Ok").click();
+        h.run_steps(3);
+
+        let mut expected = PaperAccountSettings::default();
+        expected.leverage = 10.0;
+        expected.leverage_by_class = vec![(SymbolType::Futures, 20.0)];
+        expected.commission = 0.005;
+        expected.commission_per_order = 1.0;
+        expected.commission_per_unit = 2.5;
+        expected.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
+        assert_eq!(h.state().paper.settings(), expected);
+
+        let buy_market = |paper: &PaperAccount, symbol: &str, quantity: f64| {
+            let mut request =
+                OrderRequest::new(symbol, OrderSide::Buy, quantity, OrderType::Market);
+            request.time_in_force = TimeInForce::GoodTillCancelled;
+            let (answer, reply) = egui_charts::data::ReplyReader::<OrderId>::new();
+            Broker::place(paper, request, reply);
+            answer.take().expect("order reply").expect("market fill");
+        };
+
+        // 2. Orders pay percentage, per-order, and futures-only per-contract commissions, and
+        // hold margin at the class or default leverage.
+        let paper = h.state().paper.clone();
+        paper.set_price("INDEXFZ2026", 5000.0);
+        paper.set_price("STOCKA", 100.0);
+        buy_market(&paper, "INDEXFZ2026", 2.0);
+        buy_market(&paper, "STOCKA", 10.0);
+
+        let saved = serde_json::to_value(paper.save()).unwrap();
+        assert_eq!(saved["balance"], 99_938.0);
+        let margin = |symbol: &str| {
+            saved["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["symbol"] == symbol)
+                .unwrap()["margin"]
+                .as_f64()
+        };
+        assert_eq!(margin("INDEXFZ2026"), Some(500.0));
+        assert_eq!(margin("STOCKA"), Some(100.0));
+
+        // 3. Reset with the same terms resets the existing account in place.
+        h.get_by_label("Account settings").click();
+        h.run_steps(3);
+        h.get_by_label("Reset account…").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::Role::Button, "Reset").click();
+        h.run_steps(3);
+        assert!(Arc::ptr_eq(&h.state().paper, &paper));
+        let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+        assert_eq!(saved["balance"], 100_000.0);
+        assert!(saved["positions"].as_array().unwrap().is_empty());
+        assert_eq!(h.state().paper.settings(), expected);
+
+        // 4. Reset with new terms replaces the account, keeps its terms and reconnects the panel.
+        h.get_by_label("Account settings").click();
+        h.run_steps(3);
+        h.get_by_label("Reset account…").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::Role::SpinButton, "Initial capital")
+            .set_value_accesskit(50_000.0);
+        h.run_steps(1);
+        h.get_by_role_and_label(egui::Role::TextInput, "Currency")
+            .set_text_value_accesskit("eur ");
+        h.run_steps(1);
+        h.get_by_role_and_label(egui::Role::Button, "Reset").click();
+        h.run_steps(3);
+
+        assert!(!Arc::ptr_eq(&h.state().paper, &paper));
+        assert_eq!(h.state().paper.currency(), "EUR");
+        assert_eq!(h.state().paper.initial_capital(), 50_000.0);
+        assert_eq!(h.state().paper.settings(), expected);
+        let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+        assert_eq!(saved["balance"], 50_000.0);
+        h.get_by_label("Paper 1 EUR");
+
+        let replacement = h.state().paper.clone();
+        replacement.set_price("INDEXFZ2026", 5000.0);
+        buy_market(&replacement, "INDEXFZ2026", 2.0);
+        let saved = serde_json::to_value(replacement.save()).unwrap();
+        assert_eq!(saved["balance"], 49_944.0);
     }
 }
