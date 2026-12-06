@@ -26,7 +26,7 @@ pub(crate) mod utils {
 }
 
 pub(crate) use gann::ratio_label as gann_ratio_label;
-pub(crate) use media::UnpaintedPicture;
+pub(crate) use media::{UnpaintedPicture, turned};
 pub(crate) use outline::Outline;
 pub(crate) use trading::anchored_vwap_through;
 pub use traits::DrawingRenderer;
@@ -515,7 +515,9 @@ impl Drawing {
             );
         }
         if self.tool_type == T::Image {
-            return self.image_frame().map(|frame| frame.expand(PAINT_MARGIN));
+            return self
+                .image_corners()
+                .map(|corners| Rect::from_points(&corners).expand(PAINT_MARGIN));
         }
         let hull = self.bounding_rect()?;
         // Room for the drawing's text: one and a half ems per character covers the widest glyph
@@ -947,6 +949,7 @@ mod tests {
                 if tool == DrawingToolType::Image {
                     drawing.image = Some(crate::drawings::ImageConfig {
                         size: Some([1500.0, 800.0]),
+                        angle: if i == 1 { 30.0 } else { 0.0 },
                         ..Default::default()
                     });
                 }

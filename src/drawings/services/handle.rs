@@ -17,7 +17,7 @@ use crate::styles::typography::font_size;
 use crate::theme::ThemeExt;
 use egui::{Color32, Pos2};
 
-/// Gap in points between the glyph top edge and its rotation handle.
+/// Gap in points between a glyph's or image's top edge and its rotation handle.
 const GLYPH_ROTATE_GAP: f32 = 20.0;
 
 /// Configuration for selection handle appearance and hit testing.
@@ -95,7 +95,9 @@ impl HandleService {
     /// - **Single-point tools** (HorizontalLine, VerticalLine): One Start handle
     /// - **Glyphs**: Four resize corners and a rotation handle beyond the top edge, all rotated
     ///   with the glyph, and a Middle move handle at its centre
-    /// - **Image**: One bottom-right corner that resizes with locked proportions
+    /// - **Image**: The bottom-right corner, which resizes with locked proportions while the
+    ///   opposite corner stays in place, and a rotation handle beyond the top edge, both turned
+    ///   with the picture
     /// - **Brushes**: One Middle handle on the stroke, which moves it whole
     /// - **Three-anchor channels**: Four indexed handles, one at each line end
     /// - **Bars pattern**: Start and End at the ends of its copy
@@ -213,8 +215,17 @@ impl HandleService {
                 handles.push((HandlePos::End, Pos2::new(c.x + (b.x - a.x).abs(), c.y)));
             }
             DrawingToolType::Image => {
-                if let Some(frame) = drawing.image_frame() {
-                    handles.push((HandlePos::BottomRight, frame.max));
+                if let (Some(frame), Some([.., bottom_right, _])) =
+                    (drawing.image_frame(), drawing.image_corners())
+                {
+                    handles.push((HandlePos::BottomRight, bottom_right));
+                    let above = Pos2::new(frame.center().x, frame.min.y - GLYPH_ROTATE_GAP);
+                    let turned = crate::drawings::rendering::turned(
+                        above,
+                        frame.center(),
+                        drawing.image_radians(),
+                    );
+                    handles.push((HandlePos::Rotate, turned));
                 }
             }
             DrawingToolType::Table => {
@@ -311,12 +322,37 @@ impl HandleService {
             return;
         }
         match drawing.tool_type {
+            DrawingToolType::Image if handle == HandlePos::Rotate => {
+                if let Some(frame) = drawing.image_frame() {
+                    let to = new_pos - frame.center();
+                    // Within a point of the centre the pointer has no useful direction.
+                    if to.length_sq() >= 1.0 {
+                        // Up is zero; (sin a, -cos a) points toward the pointer on screen.
+                        drawing
+                            .image
+                            .get_or_insert_with(Default::default)
+                            .set_angle(to.x.atan2(-to.y).to_degrees());
+                    }
+                }
+            }
             DrawingToolType::Image => {
                 let Some(frame) = drawing.image_frame() else {
                     return;
                 };
-                let (origin, size) = (frame.min, frame.size());
-                let scale = ((new_pos.x - origin.x) / size.x).max((new_pos.y - origin.y) / size.y);
+                let (size, radians) = (frame.size(), drawing.image_radians());
+                // From the anchor to the turned top-left corner, which the drag keeps in place.
+                let corner = |size: egui::Vec2| {
+                    let half = size / 2.0;
+                    half - (crate::drawings::rendering::turned(
+                        Pos2::ZERO + half,
+                        Pos2::ZERO,
+                        radians,
+                    ) - Pos2::ZERO)
+                };
+                let origin = frame.min + corner(size);
+                // The pointer in the turned frame's axes.
+                let to = crate::drawings::rendering::turned(new_pos, origin, -radians) - origin;
+                let scale = (to.x / size.x).max(to.y / size.y);
                 // Never below 16 points a side, unless the picture is already smaller.
                 let low = (16.0 / size.min_elem()).min(1.0);
                 let high = MAX_IMAGE_SIDE / size.max_elem();
@@ -326,8 +362,17 @@ impl HandleService {
                     1.0
                 };
                 // Rounding the scale must not put a side above the stored limit.
-                drawing.image.get_or_insert_with(Default::default).size =
-                    Some((size * scale).min(egui::Vec2::splat(MAX_IMAGE_SIDE)).into());
+                let resized = (size * scale).min(egui::Vec2::splat(MAX_IMAGE_SIDE));
+                drawing.image.get_or_insert_with(Default::default).size = Some(resized.into());
+                let shift = corner(size) - corner(resized);
+                if shift != egui::Vec2::ZERO
+                    && let (Some(point), Some(anchor)) =
+                        (drawing.points.first_mut(), drawing.chart_points.first_mut())
+                {
+                    anchor.bar_idx += x_to_bar(point.x + shift.x) - x_to_bar(point.x);
+                    anchor.price = translate_price(anchor.price, point.y, point.y + shift.y);
+                    *point += shift;
+                }
             }
             // The copy's ends move in time: the start moves the left source anchor with the
             // copy's anchor, the end the right source anchor, so the source gains or loses
@@ -947,13 +992,19 @@ mod tests {
             (
                 DrawingToolType::Image,
                 vec![pos2(100.0, 200.0)],
-                vec![(BottomRight, pos2(220.0, 290.0))],
+                vec![
+                    (BottomRight, pos2(220.0, 290.0)),
+                    (Rotate, pos2(160.0, 180.0)),
+                ],
                 None,
             ),
             (
                 DrawingToolType::Image,
                 vec![pos2(100.0, 200.0)],
-                vec![(BottomRight, pos2(300.0, 300.0))],
+                vec![
+                    (BottomRight, pos2(300.0, 300.0)),
+                    (Rotate, pos2(200.0, 180.0)),
+                ],
                 Some([200.0, 100.0]),
             ),
         ];
@@ -1152,6 +1203,7 @@ mod tests {
             drawing.image = size.map(|size| ImageConfig {
                 size: Some(size),
                 opacity: 128,
+                ..Default::default()
             });
             let before = drawing.clone();
             manager.drawings.push(drawing);
@@ -1184,6 +1236,182 @@ mod tests {
                 assert!(!manager.undo());
             }
         }
+        // A turned picture keeps its opposite corner in place as the bottom-right corner drags.
+        let mut manager = DrawingManager::new();
+        let mut drawing = create_test_drawing(DrawingToolType::Image, vec![pos2(100.0, 100.0)]);
+        drawing.image = Some(ImageConfig {
+            size: Some([200.0, 100.0]),
+            opacity: 128,
+            angle: 90.0,
+        });
+        let before = drawing.clone();
+        manager.drawings.push(drawing);
+        manager.options.magnet_mode = true;
+        manager.options.strong_magnet = true;
+        manager.snap_targets = vec![pos2(0.0, 0.0)];
+        manager.start_drag_handle(1, HandlePos::BottomRight);
+        manager.update_drag_handle(pos2(100.0, 450.0), x_to_bar, y_to_price, |p, from, to| {
+            p + f64::from(from - to)
+        });
+        let drawing = &manager.drawings[0];
+        let actual = drawing.image.unwrap();
+        for (actual, expected) in actual.size.unwrap().into_iter().zip([400.0, 200.0]) {
+            assert!((actual - expected).abs() < 1e-3, "{actual} != {expected}");
+        }
+        assert_eq!(actual.opacity, 128);
+        assert_eq!(actual.angle, 90.0);
+        assert!(drawing.points[0].distance(pos2(-50.0, 150.0)) < 1e-3);
+        assert!((drawing.chart_points[0].bar_idx - -5.0).abs() < 1e-3);
+        assert!((drawing.chart_points[0].price - 850.0).abs() < 1e-3);
+        assert!(drawing.image_corners().unwrap()[0].distance(pos2(250.0, 50.0)) < 1e-3);
+        let bottom_right = HandleService::get_handles(drawing)
+            .into_iter()
+            .find_map(|(h, p)| (h == HandlePos::BottomRight).then_some(p))
+            .unwrap();
+        assert!(bottom_right.distance(pos2(50.0, 450.0)) < 1e-3);
+        assert!(
+            crate::drawings::persistence::drawing_to_stored(drawing, |bar| bar as i64 * 60_000)
+                .invalid_field()
+                .is_none()
+        );
+        manager.end_drag_handle();
+        assert!(manager.undo());
+        assert_eq!(manager.drawings[0].image, before.image);
+        assert_eq!(manager.drawings[0].points, before.points);
+        assert_eq!(manager.drawings[0].chart_points, before.chart_points);
+        assert!(!manager.undo());
+    }
+
+    /// Rotation follows the pointer past a magnet, keeps the anchor, size and opacity, turns
+    /// the handles, frame and painted hit area together, and undoes the gesture in one step.
+    #[test]
+    fn image_rotation_turns_its_handles_frame_and_hit_area() {
+        use crate::drawings::services::{hit_test, hit_test_painted};
+        use crate::drawings::{DrawingManager, ImageConfig};
+
+        let mut manager = DrawingManager::new();
+        let mut drawing = create_test_drawing(DrawingToolType::Image, vec![pos2(100.0, 100.0)]);
+        drawing.image = Some(ImageConfig {
+            size: Some([200.0, 100.0]),
+            opacity: 128,
+            angle: 0.0,
+        });
+        let anchors = drawing.chart_points.clone();
+        manager.drawings.push(drawing);
+        manager.options.magnet_mode = true;
+        manager.options.strong_magnet = true;
+        manager.snap_targets = vec![pos2(0.0, 0.0)];
+        let ctx = egui::Context::default();
+        let paint = |drawing: &Drawing| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+                let painter = egui::Painter::new(
+                    ctx.clone(),
+                    egui::LayerId::background(),
+                    egui::Rect::EVERYTHING,
+                );
+                drawing.render_image(&painter);
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            shapes
+        };
+        assert_eq!(
+            HandleService::hit_test_handle(&manager.drawings[0], pos2(200.0, 80.0), 8.0),
+            Some(HandlePos::Rotate)
+        );
+        let upright = paint(&manager.drawings[0]);
+        assert!(hit_test_painted(pos2(290.0, 150.0), &upright));
+        assert!(!hit_test_painted(pos2(200.0, 240.0), &upright));
+        assert_eq!(
+            hit_test(pos2(100.0, 100.0), &manager.drawings, "1D"),
+            Some(1)
+        );
+        assert_eq!(
+            hit_test(pos2(290.0, 150.0), &manager.drawings, "1D"),
+            Some(1)
+        );
+        assert_eq!(hit_test(pos2(200.0, 240.0), &manager.drawings, "1D"), None);
+        manager.start_drag_handle(1, HandlePos::Rotate);
+        for pointer in [pos2(300.0, 150.0), pos2(200.5, 150.5)] {
+            manager.update_drag_handle(pointer, x_to_bar, y_to_price, |p, from, to| {
+                p + f64::from(from - to)
+            });
+            assert!((manager.drawings[0].image.unwrap().angle - 90.0).abs() < 1e-3);
+        }
+        let drawing = &manager.drawings[0];
+        let image = drawing.image.unwrap();
+        assert_eq!(image.size, Some([200.0, 100.0]));
+        assert_eq!(image.opacity, 128);
+        assert_eq!(drawing.points, [pos2(100.0, 100.0)]);
+        assert_eq!(drawing.chart_points, anchors);
+        let expected = [
+            (HandlePos::BottomRight, pos2(150.0, 250.0)),
+            (HandlePos::Rotate, pos2(270.0, 150.0)),
+        ];
+        let handles = HandleService::get_handles(drawing);
+        assert_eq!(handles.len(), expected.len());
+        for ((handle, point), (want_handle, want_point)) in handles.into_iter().zip(expected) {
+            assert_eq!(handle, want_handle);
+            assert!(point.distance(want_point) < 1e-3, "{handle:?}: {point:?}");
+        }
+        assert_eq!(
+            HandleService::hit_test_handle(drawing, pos2(270.0, 150.0), 8.0),
+            Some(HandlePos::Rotate)
+        );
+        let rotated = paint(drawing);
+        assert!(hit_test_painted(pos2(200.0, 240.0), &rotated));
+        assert!(!hit_test_painted(pos2(290.0, 150.0), &rotated));
+        assert!(!hit_test_painted(pos2(100.0, 100.0), &rotated));
+        assert_eq!(
+            hit_test(pos2(200.0, 240.0), std::slice::from_ref(drawing), "1D"),
+            Some(1)
+        );
+        assert_eq!(
+            hit_test(pos2(290.0, 150.0), std::slice::from_ref(drawing), "1D"),
+            None
+        );
+        assert_eq!(
+            hit_test(pos2(100.0, 100.0), std::slice::from_ref(drawing), "1D"),
+            None
+        );
+        // A patterned border turns with the frame too, rather than staying upright.
+        let mut dashed = drawing.clone();
+        dashed.line_style = crate::model::LineStyle::Dashed;
+        let dashed_shapes = {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+                let rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 500.0));
+                let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), rect);
+                let view = crate::drawings::rendering::ChartView {
+                    price_formatter: None,
+                    thousands_sep: None,
+                    time_formatter: None,
+                    bar_seconds: 0,
+                    instrument: None,
+                    bars: &[],
+                    revision: 0,
+                    bar_to_x: &|bar| bar * 10.0,
+                    bar_spacing: 10.0,
+                    price_to_y: &|price| 1000.0 - price as f32,
+                    y_to_price: &y_to_price,
+                    time_axis: true,
+                    executions: None,
+                    timeframe: None,
+                    finer: &[],
+                };
+                dashed.render(&painter, rect, &view);
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            shapes
+        };
+        assert!(hit_test_painted(pos2(200.0, 250.0), &dashed_shapes));
+        assert!(!hit_test_painted(pos2(300.0, 150.0), &dashed_shapes));
+        manager.end_drag_handle();
+        assert!(manager.undo());
+        assert_eq!(manager.drawings[0].image.unwrap().angle, 0.0);
+        assert!(!manager.undo(), "one undo for the whole rotation");
+        assert!(manager.redo());
+        assert!((manager.drawings[0].image.unwrap().angle - 90.0).abs() < 1e-3);
     }
 
     /// Corner drags keep the centre fixed, clamp to loadable sizes and undo as one gesture.

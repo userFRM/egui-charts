@@ -289,12 +289,13 @@ impl DrawingPropertiesDialog {
                 drawing.projection = old.projection;
                 drawing.table = old.table;
                 drawing.forecast = old.forecast;
-                // A previewed picture brings its frame back; otherwise only the opacity was
-                // previewed and a corner drag may have resized the frame since.
+                // A previewed picture brings its frame back; otherwise only the opacity and angle
+                // were previewed and a corner drag may have resized the frame since.
                 if picture_previewed {
                     drawing.image = old.image;
                 } else if let Some(image) = &mut drawing.image {
                     image.opacity = old.image.map_or(255, |c| c.opacity);
+                    image.angle = old.image.map_or(0.0, |c| c.angle);
                 }
                 drawing.position_size = old.position_size;
                 drawing.position_sizing = old.position_sizing;
@@ -1495,9 +1496,9 @@ mod tests {
         }
     }
 
-    /// Name, picture and opacity edits of an image preview, Cancel restores them, Ok commits them
-    /// as one undo step on the same drawing, and a picture answer after the dialog closes is an
-    /// ordinary one.
+    /// Name, picture, opacity and angle edits of an image preview, Cancel restores them, Ok
+    /// commits them as one undo step on the same drawing, a frame resized without a picture change
+    /// survives, and a picture answer after the dialog closes is an ordinary one.
     #[test]
     fn image_settings_preview_restore_or_commit_once() {
         let send_key = |dialog: &mut DrawingPropertiesDialog,
@@ -1540,6 +1541,7 @@ mod tests {
             picture.image = Some(crate::drawings::ImageConfig {
                 size: Some([64.0, 32.0]),
                 opacity: 128,
+                angle: 15.0,
             });
             let stored_id = picture.stored_id.clone();
             chart.drawings_mut().drawings.push(picture);
@@ -1586,10 +1588,13 @@ mod tests {
             assert_eq!(preview.text.as_deref(), Some("test://b"), "{finish}");
             assert_size(preview.image.unwrap().size, [240.0, 120.0], finish);
             assert_eq!(preview.image.unwrap().opacity, 128, "{finish}");
+            assert_eq!(preview.image.unwrap().angle, 15.0, "{finish}");
             assert_eq!(preview.label.as_deref(), Some("Logo 2"), "{finish}");
             assert!(!chart.can_undo(), "{finish}");
             let settings = &mut dialog.props.tool_settings.as_mut().unwrap().settings;
-            settings.image.get_or_insert_with(Default::default).opacity = 64;
+            let staged = settings.image.get_or_insert_with(Default::default);
+            staged.opacity = 64;
+            staged.angle = 30.0;
             frame(&mut dialog, &mut chart, &ctx, vec![]);
             // Leave an unanswered picture request pending when closing so staging must end on close.
             click(&mut dialog, &mut chart, &ctx, "Change picture…");
@@ -1600,6 +1605,7 @@ mod tests {
                 assert_eq!(drawing.text.as_deref(), Some("test://a"));
                 assert_eq!(drawing.image.unwrap().size, Some([64.0, 32.0]));
                 assert_eq!(drawing.image.unwrap().opacity, 128);
+                assert_eq!(drawing.image.unwrap().angle, 15.0);
                 assert_eq!(drawing.label.as_deref(), Some("Logo"));
                 assert!(!chart.can_undo());
             } else {
@@ -1610,12 +1616,14 @@ mod tests {
                 assert_eq!(drawing.text.as_deref(), Some("test://b"));
                 assert_size(drawing.image.unwrap().size, [240.0, 120.0], finish);
                 assert_eq!(drawing.image.unwrap().opacity, 64);
+                assert_eq!(drawing.image.unwrap().angle, 30.0);
                 assert_eq!(drawing.label.as_deref(), Some("Logo 2"));
                 assert!(chart.undo());
                 let drawing = &chart.drawings().drawings[0];
                 assert_eq!(drawing.text.as_deref(), Some("test://a"));
                 assert_eq!(drawing.image.unwrap().size, Some([64.0, 32.0]));
                 assert_eq!(drawing.image.unwrap().opacity, 128);
+                assert_eq!(drawing.image.unwrap().angle, 15.0);
                 assert_eq!(drawing.label.as_deref(), Some("Logo"));
                 assert!(!chart.can_undo());
             }
@@ -1633,7 +1641,7 @@ mod tests {
             assert!(chart.can_undo(), "{finish}");
         }
         // Without a picture change, a frame resized while the dialog is open survives Cancel and
-        // an opacity-only Ok.
+        // an opacity and angle Ok.
         for finish in ["Ok", "Cancel"] {
             let ctx = Context::default();
             let mut chart = Chart::new(BarData::new());
@@ -1648,15 +1656,20 @@ mod tests {
                 .get_or_insert_with(Default::default)
                 .size = Some([200.0, 100.0]);
             let settings = &mut dialog.props.tool_settings.as_mut().unwrap().settings;
-            settings.image.get_or_insert_with(Default::default).opacity = 64;
+            let staged = settings.image.get_or_insert_with(Default::default);
+            staged.opacity = 64;
+            staged.angle = 30.0;
             frame(&mut dialog, &mut chart, &ctx, vec![]);
             frame(&mut dialog, &mut chart, &ctx, vec![]);
-            assert_eq!(chart.drawings().drawings[0].image.unwrap().opacity, 64);
+            let preview = chart.drawings().drawings[0].image.unwrap();
+            assert_eq!(preview.opacity, 64);
+            assert_eq!(preview.angle, 30.0);
             click(&mut dialog, &mut chart, &ctx, finish);
             let image = chart.drawings().drawings[0].image.unwrap();
             assert_eq!(image.size, Some([200.0, 100.0]), "{finish}");
             if finish == "Ok" {
                 assert_eq!(image.opacity, 64);
+                assert_eq!(image.angle, 30.0);
                 assert!(chart.undo());
             }
             assert_eq!(
@@ -1666,6 +1679,11 @@ mod tests {
                 255,
                 "{finish}"
             );
+            assert_eq!(
+                chart.drawings().drawings[0].image.map_or(0.0, |c| c.angle),
+                0.0,
+                "{finish}"
+            );
             assert!(!chart.can_undo(), "{finish}");
         }
         // In a multi-selection of images, only the opened image takes the edited name and picture,
@@ -1673,9 +1691,9 @@ mod tests {
         {
             let ctx = Context::default();
             let mut chart = Chart::new(BarData::new());
-            for (id, uri, label, size, opacity) in [
-                (7, "test://a", "Logo", [64.0, 32.0], 128),
-                (8, "test://peer", "Peer", [80.0, 40.0], 200),
+            for (id, uri, label, size, opacity, angle) in [
+                (7, "test://a", "Logo", [64.0, 32.0], 128, 15.0),
+                (8, "test://peer", "Peer", [80.0, 40.0], 200, 45.0),
             ] {
                 let mut picture = Drawing::new(id, Tool::Image);
                 picture.chart_points = vec![ChartPoint::new(2.0, 100.0)];
@@ -1684,6 +1702,7 @@ mod tests {
                 picture.image = Some(crate::drawings::ImageConfig {
                     size: Some(size),
                     opacity,
+                    angle,
                 });
                 chart.drawings_mut().drawings.push(picture);
             }
@@ -1716,10 +1735,12 @@ mod tests {
             assert_eq!(drawings[0].text.as_deref(), Some("test://b"));
             assert_size(drawings[0].image.unwrap().size, [240.0, 120.0], "opened");
             assert_eq!(drawings[0].image.unwrap().opacity, 64);
+            assert_eq!(drawings[0].image.unwrap().angle, 15.0);
             assert_eq!(drawings[1].label.as_deref(), Some("Peer"));
             assert_eq!(drawings[1].text.as_deref(), Some("test://peer"));
             assert_eq!(drawings[1].image.unwrap().size, Some([80.0, 40.0]));
             assert_eq!(drawings[1].image.unwrap().opacity, 64);
+            assert_eq!(drawings[1].image.unwrap().angle, 45.0);
         }
     }
 
