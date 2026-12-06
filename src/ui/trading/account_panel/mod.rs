@@ -1784,19 +1784,20 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
         harness.get_by_label("Ok").click();
         harness.run();
 
-        let mut expected = crate::services::PaperAccountSettings::default();
-        expected.leverage = 10.0;
-        expected.leverage_by_class = vec![
-            (crate::model::SymbolType::Stock, 2.0),
-            (crate::model::SymbolType::Futures, 20.0),
-        ];
-        expected.commission = 0.005;
-        expected.commission_per_order = 1.0;
-        expected.commission_per_unit = 2.5;
-        expected.commission_per_unit_classes = Some(vec![
-            crate::model::SymbolType::Futures,
-            crate::model::SymbolType::Option,
-        ]);
+        let expected = crate::services::PaperAccountSettings {
+            leverage: 10.0,
+            leverage_by_class: vec![
+                (crate::model::SymbolType::Stock, 2.0),
+                (crate::model::SymbolType::Futures, 20.0),
+            ],
+            commission: 0.005,
+            commission_per_order: 1.0,
+            commission_per_unit: 2.5,
+            commission_per_unit_classes: Some(vec![
+                crate::model::SymbolType::Futures,
+                crate::model::SymbolType::Option,
+            ]),
+        };
         assert_eq!(
             harness.state().1,
             Some(AccountPanelAction::PaperSettings(expected))

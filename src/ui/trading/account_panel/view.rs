@@ -1358,9 +1358,7 @@ impl AccountPanel {
                     }
                 }
             });
-        let Some(response) = response else {
-            return None;
-        };
+        let response = response?;
         if response.close_requested {
             self.paper = None;
             return None;
