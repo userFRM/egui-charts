@@ -5548,6 +5548,7 @@ mod tests {
         let mut inputs = template.inputs.clone();
         inputs.push(("custom_interval".to_owned(), InputValue::Toggle(false)));
         inputs.push(("aggregation".to_owned(), InputValue::Choice(0)));
+        inputs.push(("classification".to_owned(), InputValue::Choice(0)));
         assert!(older.order_flow_inputs().is_empty());
         assert_eq!(older.data_requests()[0].timeframe, Some(Timeframe::Min1));
         assert_eq!(restored.inputs, inputs);
