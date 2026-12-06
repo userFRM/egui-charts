@@ -218,7 +218,8 @@ impl super::DemoApp {
         if self.chart.bar_clock().has_session() {
             clock = clock.with_session(
                 crate::sampledata::us_equity_zone(),
-                crate::sampledata::us_equity_session(),
+                crate::sampledata::DemoSymbol::session(self.chart.symbol())
+                    .unwrap_or_else(crate::sampledata::us_equity_session),
                 self.chart.extended_hours(),
             );
         }
