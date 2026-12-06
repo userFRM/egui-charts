@@ -517,25 +517,34 @@ impl Chart {
         alert: &Alert,
         id: &str,
     ) -> Option<(SeriesId, &dyn crate::studies::Indicator)> {
-        let saved = alert
-            .inputs
-            .as_deref()
-            .and_then(|inputs| inputs.studies.iter().find(|s| s.id.to_string() == id));
-        let Some(saved) = saved else {
-            let (idx, &sid) = self
-                .study_ids
-                .iter()
-                .enumerate()
-                .find(|(_, sid)| sid.0.to_string() == id)?;
-            let study = self.rendered_studies().indicators().get(idx)?.as_ref();
-            return Some((sid, study));
-        };
-        let by_id = |target: usize| {
-            let idx = self.study_ids.iter().position(|sid| sid.0 == target)?;
+        let target = id.parse::<usize>().ok().filter(|n| n.to_string() == id)?;
+        self.alert_level_study_by_id(alert, target, &mut Vec::new())
+    }
+
+    fn alert_level_study_by_id(
+        &self,
+        alert: &Alert,
+        target: usize,
+        visiting: &mut Vec<usize>,
+    ) -> Option<(SeriesId, &dyn crate::studies::Indicator)> {
+        if visiting.contains(&target) {
+            return None;
+        }
+        let by_id = |id: usize| {
+            let idx = self.study_ids.iter().position(|sid| sid.0 == id)?;
             let study = self.rendered_studies().indicators().get(idx)?.as_ref();
             Some((self.study_ids[idx], study))
         };
-        let direct = by_id(saved.id).filter(|&(_, study)| self.matches_alert_study(saved, study));
+        let Some(saved) = alert
+            .inputs
+            .as_deref()
+            .and_then(|inputs| inputs.studies.iter().find(|s| s.id == target))
+        else {
+            return by_id(target);
+        };
+        visiting.push(target);
+        let direct = by_id(saved.id)
+            .filter(|&(_, study)| self.matches_alert_study(alert, saved, study, visiting));
         #[cfg(feature = "drawings")]
         let matched = {
             let restored = self
@@ -543,7 +552,7 @@ impl Chart {
                 .get(&saved.id)
                 .copied()
                 .and_then(by_id)
-                .filter(|&(_, study)| self.matches_alert_study(saved, study));
+                .filter(|&(_, study)| self.matches_alert_study(alert, saved, study, visiting));
             match (direct, restored) {
                 (Some((direct_id, direct_study)), Some((restored_id, restored_study)))
                     if direct_id != restored_id =>
@@ -554,12 +563,13 @@ impl Chart {
                         .map_or(&[][..], |inputs| inputs.studies.as_slice());
                     let (mut direct_matches, mut restored_matches) = (0usize, 0usize);
                     for other in studies {
-                        if other.id == saved.id {
+                        if other.id == saved.id || visiting.contains(&other.id) {
                             continue;
                         }
-                        if by_id(other.id)
-                            .is_some_and(|(_, study)| self.matches_alert_study(other, study))
-                        {
+                        visiting.push(other.id);
+                        if by_id(other.id).is_some_and(|(_, study)| {
+                            self.matches_alert_study(alert, other, study, visiting)
+                        }) {
                             direct_matches += 1;
                         }
                         if self
@@ -567,10 +577,13 @@ impl Chart {
                             .get(&other.id)
                             .copied()
                             .and_then(by_id)
-                            .is_some_and(|(_, study)| self.matches_alert_study(other, study))
+                            .is_some_and(|(_, study)| {
+                                self.matches_alert_study(alert, other, study, visiting)
+                            })
                         {
                             restored_matches += 1;
                         }
+                        visiting.pop();
                     }
                     if restored_matches > direct_matches {
                         Some((restored_id, restored_study))
@@ -583,22 +596,28 @@ impl Chart {
         };
         #[cfg(not(feature = "drawings"))]
         let matched = direct;
-        matched.or_else(|| {
+        let result = matched.or_else(|| {
             let mut found = self
                 .study_ids
                 .iter()
                 .zip(self.rendered_studies().indicators())
-                .filter(|&(_, study)| self.matches_alert_study(saved, study.as_ref()))
+                .filter(|&(_, study)| {
+                    self.matches_alert_study(alert, saved, study.as_ref(), visiting)
+                })
                 .map(|(&sid, study)| (sid, study.as_ref()));
             let first = found.next()?;
             found.next().is_none().then_some(first)
-        })
+        });
+        visiting.pop();
+        result
     }
 
     fn matches_alert_study(
         &self,
+        alert: &Alert,
         saved: &crate::model::AlertStudy,
         study: &(dyn crate::studies::Indicator + 'static),
+        visiting: &mut Vec<usize>,
     ) -> bool {
         // A study whose outputs cannot follow another symbol or interval was stored with
         // the inputs it no longer lists.
@@ -634,9 +653,10 @@ impl Chart {
         };
         study.registered_name() == name
             && stored_inputs.iter().all(|(id, value)| {
-                inputs
-                    .iter()
-                    .any(|input| input.id == *id && self.alert_input_matches(&input.value, value))
+                inputs.iter().any(|input| {
+                    input.id == *id
+                        && self.alert_input_matches(alert, &input.value, value, visiting)
+                })
             })
             && inputs.iter().all(|input| {
                 stored_inputs.iter().any(|(id, _)| *id == input.id) || input.value == input.default
@@ -645,13 +665,11 @@ impl Chart {
 
     fn alert_input_matches(
         &self,
+        alert: &Alert,
         live: &crate::model::InputValue,
         saved: &crate::model::InputValue,
+        visiting: &mut Vec<usize>,
     ) -> bool {
-        if live == saved {
-            return true;
-        }
-        #[cfg(feature = "drawings")]
         if let (
             crate::model::InputValue::Source(crate::model::StudySource::Study {
                 id: live_id,
@@ -663,11 +681,28 @@ impl Chart {
             }),
         ) = (live, saved)
         {
-            return live_plot == saved_plot && self.restored_studies.get(saved_id) == Some(live_id);
+            if visiting.contains(saved_id) {
+                return false;
+            }
+            let Some((resolved_id, parent_study)) =
+                self.alert_level_study_by_id(alert, *saved_id, visiting)
+            else {
+                return false;
+            };
+            if resolved_id.0 != *live_id {
+                return false;
+            }
+            #[cfg(feature = "studies")]
+            return *live_plot == *saved_plot
+                || *live_plot
+                    == crate::studies::StudyTemplate::upgraded_output(parent_study, *saved_plot);
+            #[cfg(not(feature = "studies"))]
+            {
+                let _ = parent_study;
+                return *live_plot == *saved_plot;
+            }
         }
-        #[cfg(not(feature = "drawings"))]
-        let _ = self;
-        false
+        live == saved
     }
 
     fn study_alert_level_pane<'a>(
@@ -3097,7 +3132,7 @@ mod tests {
 
     #[test]
     fn study_alert_levels_match_study_identity_across_charts_and_restores() {
-        use crate::model::{AlertCondition, AlertId, AlertInputs, AlertStudy};
+        use crate::model::{AlertCondition, AlertId, AlertInputs, AlertStudy, StudySource};
         use crate::studies::{Envelopes, RSI, RankCorrelationIndex, SMA, Stochastic};
 
         let make_chart = || {
@@ -3396,6 +3431,147 @@ mod tests {
             env_markers.len(),
             1,
             "upgraded MA Channel alert must match Envelopes ({env_id:?}): {env_markers:?}"
+        );
+
+        // Chained study-on-study alerts must resolve the parent study by identity rather than raw
+        // SeriesId: reject a same-id SMA on Stochastic, and match an SMA on RSI whose parent and
+        // child ids differ without restored_studies.
+        let mut chained_src = make_chart();
+        let src_rsi = chained_src.add_indicator(Box::new(RSI::new(14)));
+        let src_sma = chained_src.add_indicator(Box::new(SMA::new(9)));
+        chained_src
+            .set_indicator_source(
+                src_sma,
+                StudySource::Study {
+                    id: src_rsi.0,
+                    plot: 0,
+                },
+            )
+            .unwrap();
+        assert!(chained_src.move_indicator_to_pane(src_sma, src_rsi));
+        chained_src.sync_panes();
+
+        let mut chained_alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        chained_alert.source = AlertSource::Study {
+            id: src_sma.0.to_string(),
+            output: 0,
+        };
+        chained_src.prepare_alert(&mut chained_alert);
+        chained_alert.id = Some(AlertId("sma-on-rsi".into()));
+        let src_markers = render(&mut chained_src, &chained_alert);
+        assert_eq!(
+            src_markers.len(),
+            1,
+            "source chart SMA(RSI) must draw: {src_markers:?}"
+        );
+
+        let mut chained_stoch = make_chart();
+        let stoch_parent = chained_stoch.add_indicator(Box::new(Stochastic::default()));
+        let stoch_sma = chained_stoch.add_indicator(Box::new(SMA::new(9)));
+        assert_eq!(stoch_parent, src_rsi);
+        assert_eq!(stoch_sma, src_sma);
+        chained_stoch
+            .set_indicator_source(
+                stoch_sma,
+                StudySource::Study {
+                    id: stoch_parent.0,
+                    plot: 0,
+                },
+            )
+            .unwrap();
+        assert!(chained_stoch.move_indicator_to_pane(stoch_sma, stoch_parent));
+        chained_stoch.sync_panes();
+        let stoch_markers = render(&mut chained_stoch, &chained_alert);
+        assert!(
+            stoch_markers.is_empty(),
+            "SMA(RSI) alert must not draw on SMA(Stochastic) at same SeriesIds: {stoch_markers:?}"
+        );
+
+        let mut chained_gapped = make_chart();
+        let temp = chained_gapped.add_indicator(Box::new(SMA::new(5)));
+        assert!(chained_gapped.remove_series(temp));
+        let gapped_rsi = chained_gapped.add_indicator(Box::new(RSI::new(14)));
+        let gapped_sma = chained_gapped.add_indicator(Box::new(SMA::new(9)));
+        assert_ne!(gapped_rsi, src_rsi);
+        assert_ne!(gapped_sma, src_sma);
+        chained_gapped
+            .set_indicator_source(
+                gapped_sma,
+                StudySource::Study {
+                    id: gapped_rsi.0,
+                    plot: 0,
+                },
+            )
+            .unwrap();
+        assert!(chained_gapped.move_indicator_to_pane(gapped_sma, gapped_rsi));
+        chained_gapped.sync_panes();
+
+        let mut gapped_chained_alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        gapped_chained_alert.source = AlertSource::Study {
+            id: gapped_sma.0.to_string(),
+            output: 0,
+        };
+        chained_gapped.prepare_alert(&mut gapped_chained_alert);
+        gapped_chained_alert.id = Some(AlertId("gapped-sma-on-rsi".into()));
+
+        assert!(chained_src.restored_studies.is_empty());
+        let shifted_chained_markers = render(&mut chained_src, &gapped_chained_alert);
+        assert_eq!(
+            shifted_chained_markers.len(),
+            1,
+            "SMA(RSI) alert must draw when parent and child SeriesIds differ without restored_studies: {shifted_chained_markers:?}"
+        );
+        let src_sma_entry = chained_src
+            .get_rendered_indicator_panes()
+            .iter()
+            .find(|entry| chained_src.study_ids.get(entry.indicator_idx) == Some(&src_sma))
+            .expect("source chart SMA(RSI) pane");
+        assert!(
+            src_sma_entry
+                .chart_rect
+                .contains(shifted_chained_markers[0])
+        );
+
+        // Malformed cyclic study sources in alert inputs must terminate cleanly and draw nothing.
+        let mut cyclic_alert = Alert::new("SYM", AlertCondition::Above(50.0));
+        cyclic_alert.id = Some(AlertId("cyclic".into()));
+        cyclic_alert.source = AlertSource::Study {
+            id: src_sma.0.to_string(),
+            output: 0,
+        };
+        let mut cyclic_inputs = AlertInputs::default();
+        cyclic_inputs.studies.push(AlertStudy::new(
+            src_sma.0,
+            "SMA",
+            vec![
+                ("period".into(), InputValue::Length(9)),
+                (
+                    "source".into(),
+                    InputValue::Source(StudySource::Study {
+                        id: src_rsi.0,
+                        plot: 0,
+                    }),
+                ),
+            ],
+        ));
+        cyclic_inputs.studies.push(AlertStudy::new(
+            src_rsi.0,
+            "SMA",
+            vec![
+                ("period".into(), InputValue::Length(9)),
+                (
+                    "source".into(),
+                    InputValue::Source(StudySource::Study {
+                        id: src_sma.0,
+                        plot: 0,
+                    }),
+                ),
+            ],
+        ));
+        cyclic_alert.inputs = Some(Box::new(cyclic_inputs));
+        assert!(
+            render(&mut chained_src, &cyclic_alert).is_empty(),
+            "malformed cyclic study alert inputs must draw nothing"
         );
     }
 }
