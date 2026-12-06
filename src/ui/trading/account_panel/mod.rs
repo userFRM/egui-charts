@@ -282,8 +282,8 @@ pub enum AccountPanelAction {
 /// a broker that reports that it is connecting or disconnected, until it reports that it is live.
 /// Below are the positions, working orders, finished orders, closed positions, balance changes
 /// and trading journal the broker pushes, each with a column chooser and an export. Order History
-/// also lists individual executions. A position offers close, and an order offers edit and cancel
-/// on hover; each waits for the user's confirmation like the chart's lines. The broker menu asks
+/// also lists individual executions. A position offers close, and an order offers modify, in the
+/// order ticket, and cancel on hover; each waits for the user's confirmation like the chart's lines. The broker menu asks
 /// the host to open its broker picker or disconnect. Clicking a symbol asks the host to show it.
 /// Each history keeps the most recent 1,000 entries; active orders are retained independently.
 /// Scrolling to the end of a history asks
@@ -317,10 +317,10 @@ pub struct AccountPanel {
     closed_paged: usize,
     /// Paging through the broker's older history, by kind, since the stream started.
     paging: HashMap<HistoryKind, Paging>,
-    /// The order whose edit dialog is open, and its changed request.
-    pub(super) editing: Option<(Order, OrderRequest)>,
-    /// The pass that last drew the edit dialog, which the chart and the account panel share.
-    pub(super) editor_pass: Option<u64>,
+    /// The working order an Edit action opens in the order ticket's modify mode, the request
+    /// to open it with, and the chart's symbol when the action was chosen. It waits while the
+    /// chart still shows that symbol and is dropped once the chart shows a third one.
+    pub(super) editing: Option<(Order, OrderRequest, String)>,
     /// The paper account settings dialog while open.
     paper: Option<PaperDialog>,
 }
@@ -601,7 +601,7 @@ impl AccountPanel {
             && self
                 .editing
                 .as_ref()
-                .is_some_and(|(old, _)| old.id == order.id && changed(old, order))
+                .is_some_and(|(old, _, _)| old.id == order.id && changed(old, order))
         {
             self.editing = None;
         }
@@ -1198,280 +1198,6 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
         }
     }
 
-    /// Each number field of the Modify order dialog is named after its label or check box, with
-    /// the accessibility check on, for an order with one take profit and for one with
-    /// take-profit levels, every label translated once. A regression leaves a field unnamed,
-    /// names it after another label, or skips or repeats a translation.
-    #[test]
-    fn the_modify_order_dialog_names_its_fields() {
-        use crate::model::TakeProfitLevel;
-        type Row = (
-            OrderType,
-            Vec<TakeProfitLevel>,
-            Option<f64>,
-            &'static [&'static str],
-        );
-        let mut stopped = TakeProfitLevel::new(110.0, 1.0);
-        stopped.stop_loss = Some(85.0);
-        let rows: [Row; 2] = [
-            (
-                OrderType::Limit(100.0),
-                vec![],
-                Some(110.0),
-                &[
-                    "[Quantity]",
-                    "[Limit price]",
-                    "[Take profit]",
-                    "[Stop loss]",
-                ],
-            ),
-            (
-                OrderType::StopLimit {
-                    stop: 101.0,
-                    limit: 100.0,
-                },
-                vec![stopped, TakeProfitLevel::new(120.0, 1.0)],
-                None,
-                &[
-                    "[Quantity]",
-                    "[Stop price]",
-                    "[Limit price]",
-                    "[Take profit 1]",
-                    "[Take profit 1 quantity]",
-                    "[Stop loss 1]",
-                    "[Take profit 2]",
-                    "[Take profit 2 quantity]",
-                    "[Stop loss]",
-                ],
-            ),
-        ];
-        for (order_type, levels, take_profit, names) in rows {
-            let mut request = OrderRequest::new("SYM", OrderSide::Buy, 2.0, order_type);
-            request.take_profit = take_profit;
-            request.take_profit_levels = levels;
-            request.stop_loss = Some(90.0);
-            let order = Order::new(OrderId::new("9"), request, OrderStatus::Working);
-            let mut trading = Trading::default();
-            trading.set_service(Arc::new(Recorder {
-                brackets: true,
-                ..Recorder::default()
-            }));
-            trading.poll(&egui::Context::default(), &mut Toasts::new());
-            trading.account_panel.editing = Some((order.clone(), order.request));
-            let mut harness = Harness::builder()
-                .with_size(egui::vec2(1000.0, 600.0))
-                .with_context_setup(|ctx| {
-                    egui_extras::install_image_loaders(ctx);
-                    crate::localization::set_translator(ctx, |english| {
-                        Some(format!("[{english}]"))
-                    });
-                })
-                .build_ui_state(
-                    |ui, trading: &mut Trading| {
-                        trading.show_account_panel(ui, "SYM");
-                    },
-                    trading,
-                );
-            harness.run();
-            for name in names {
-                harness.get_by_role_and_label(egui::Role::SpinButton, name);
-            }
-        }
-    }
-
-    /// Editing a level rounds to the quantity step, updates the total and reaches the broker.
-    /// Below-minimum levels and above-maximum totals explain why saving is disabled.
-    #[test]
-    fn the_modify_order_dialog_edits_level_quantities_and_says_why_it_refuses() {
-        use crate::model::{TakeProfitLevel, TradingRules};
-        let mut request = OrderRequest::new(
-            "SYM",
-            OrderSide::Buy,
-            4000.0,
-            OrderType::StopLimit {
-                stop: 101.0,
-                limit: 100.0,
-            },
-        );
-        request.take_profit_levels = vec![
-            TakeProfitLevel::new(110.0, 2000.0),
-            TakeProfitLevel::new(120.0, 2000.0),
-        ];
-        request.stop_loss = Some(90.0);
-        let order = Order::new(OrderId::new("9"), request, OrderStatus::Working);
-        let broker = Arc::new(Recorder {
-            brackets: true,
-            ..Recorder::default()
-        });
-        let mut trading = Trading::default();
-        trading.set_service(broker.clone());
-        let ctx = egui::Context::default();
-        trading.poll(&ctx, &mut Toasts::new());
-        trading.load_rules("SYM");
-        // Steps and limits whose grouped text differs from `f64::to_string`.
-        let mut rules = TradingRules::new("SYM");
-        rules.quantity_step = 1000.0;
-        rules.min_quantity = 1000.0;
-        rules.max_quantity = Some(20000.0);
-        for (_, reply) in std::mem::take(&mut *broker.rules.lock().unwrap()) {
-            reply.send(Ok(rules.clone()));
-        }
-        trading.poll(&ctx, &mut Toasts::new());
-        trading.account_panel.editing = Some((order.clone(), order.request.clone()));
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(1000.0, 600.0))
-            .with_context_setup(|ctx| {
-                egui_extras::install_image_loaders(ctx);
-                crate::localization::set_translator(ctx, |english| Some(format!("[{english}]")));
-            })
-            .build_ui_state(
-                |ui, trading: &mut Trading| {
-                    trading.show_account_panel(ui, "SYM");
-                },
-                trading,
-            );
-        harness.run();
-        let level = "[Take profit 2 quantity]";
-        // Filled, whether the order has levels, the field, its value, the total and the reason.
-        for (filled, levels, field, value, total, reason) in [
-            (0.0, true, level, 2800.0, 5000.0, None),
-            (
-                0.0,
-                true,
-                level,
-                400.0,
-                2000.0,
-                Some("[Each take-profit level needs at least the minimum quantity of 1,000]"),
-            ),
-            (
-                0.0,
-                true,
-                level,
-                60000.0,
-                62000.0,
-                Some("[The quantity is above the maximum of 20,000]"),
-            ),
-            (
-                3000.0,
-                true,
-                level,
-                400.0,
-                2000.0,
-                Some("[The quantity is below the 3,000 already filled]"),
-            ),
-            (
-                0.0,
-                false,
-                "[Quantity]",
-                1500.0,
-                1500.0,
-                Some("[Enter quantities in steps of 1,000]"),
-            ),
-        ] {
-            let mut edited = order.clone();
-            edited.filled = filled;
-            if !levels {
-                edited.request.take_profit_levels.clear();
-            }
-            harness.state_mut().account_panel.editing = Some((edited.clone(), edited.request));
-            harness.run();
-            harness
-                .get_by_role_and_label(egui::Role::SpinButton, field)
-                .set_value_accesskit(value);
-            harness.run();
-            let edited = &harness.state().account_panel.editing.as_ref().unwrap().1;
-            assert_eq!(edited.quantity, total);
-            if levels {
-                assert_eq!(edited.take_profit_levels[1].quantity, total - 2000.0);
-            }
-            if let Some(reason) = reason {
-                harness.get_by_label(reason);
-            }
-            harness
-                .get_by_role_and_label(egui::Role::Button, "[Modify order]")
-                .click();
-            harness.run();
-            let modified = broker.modified.lock().unwrap();
-            assert_eq!(modified.len(), 1);
-            let mut expected = order.request.clone();
-            expected.quantity = 5000.0;
-            expected.take_profit_levels[1].quantity = 3000.0;
-            assert_eq!(modified[0], (order.id.clone(), expected));
-        }
-    }
-
-    /// The Modify order dialog shows a position exit's quantity without letting it change, says
-    /// why, checks no quantity rule against it and offers no exits of its own, so moving its price
-    /// still saves. A regression lets the user resize an exit the broker refuses to resize, leaves
-    /// the greyed-out quantity unexplained, or blocks the price change with a quantity problem the
-    /// user cannot fix.
-    #[test]
-    fn the_modify_order_dialog_keeps_a_position_exits_quantity() {
-        use crate::model::{PositionBracket, TradingRules};
-        use egui_kittest::kittest::NodeT;
-        let mut request = OrderRequest::new("SYM", OrderSide::Sell, 500.0, OrderType::Stop(95.0));
-        request.position_bracket = Some(PositionBracket::StopLoss);
-        let order = Order::new(OrderId::new("9"), request, OrderStatus::Working);
-        let broker = Arc::new(Recorder {
-            brackets: true,
-            ..Recorder::default()
-        });
-        let mut trading = Trading::default();
-        trading.set_service(broker.clone());
-        let ctx = egui::Context::default();
-        trading.poll(&ctx, &mut Toasts::new());
-        trading.load_rules("SYM");
-        // 500 is below the minimum and off the step.
-        let mut rules = TradingRules::new("SYM");
-        rules.quantity_step = 1000.0;
-        rules.min_quantity = 1000.0;
-        for (_, reply) in std::mem::take(&mut *broker.rules.lock().unwrap()) {
-            reply.send(Ok(rules.clone()));
-        }
-        trading.poll(&ctx, &mut Toasts::new());
-        trading.account_panel.editing = Some((order.clone(), order.request.clone()));
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(1000.0, 600.0))
-            .with_context_setup(|ctx| {
-                egui_extras::install_image_loaders(ctx);
-                crate::localization::set_translator(ctx, |english| Some(format!("[{english}]")));
-            })
-            .build_ui_state(
-                |ui, trading: &mut Trading| {
-                    trading.show_account_panel(ui, "SYM");
-                },
-                trading,
-            );
-        harness.run();
-        let quantity = harness.get_by_role_and_label(egui::Role::SpinButton, "[Quantity]");
-        assert!(quantity.accesskit_node().is_disabled());
-        harness.get_by_label(
-            "[A position exit keeps its quantity. Cancel it and place a new exit to change it.]",
-        );
-        for absent in [
-            "[Take profit]",
-            "[Stop loss]",
-            "[Enter quantities in steps of 1,000]",
-            "[The quantity is below the minimum of 1,000]",
-        ] {
-            assert!(harness.query_by_label(absent).is_none(), "{absent}");
-        }
-        harness
-            .get_by_role_and_label(egui::Role::SpinButton, "[Stop price]")
-            .set_value_accesskit(96.0);
-        harness.run();
-        harness
-            .get_by_role_and_label(egui::Role::Button, "[Modify order]")
-            .click();
-        harness.run();
-        let mut expected = order.request.clone();
-        expected.order_type = OrderType::Stop(96.0);
-        assert_eq!(
-            *broker.modified.lock().unwrap(),
-            [(order.id.clone(), expected)]
-        );
-    }
-
     /// While the host names no broker and before the broker reports the account, the broker and
     /// account menus show only their chevrons; the accessibility check still finds each named
     /// after what it chooses. A regression leaves them unnamed.
@@ -1563,7 +1289,7 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
                 Default::default(),
             )),
         ] {
-            panel.editing = Some((order.clone(), order.request.clone()));
+            panel.editing = Some((order.clone(), order.request.clone(), "SYM".to_owned()));
             panel.record(&event);
             assert!(panel.editing.is_none());
         }
@@ -1573,12 +1299,12 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
             activation: None,
         };
         trailing.trailing_stop = Some(98.0);
-        panel.editing = Some((trailing.clone(), trailing.request.clone()));
+        panel.editing = Some((trailing.clone(), trailing.request.clone(), "SYM".to_owned()));
         trailing.trailing_stop = Some(99.0);
         panel.record(&AccountEvent::Order(trailing));
         assert!(
             panel.editing.is_some(),
-            "a moving trailing stop keeps the dialog"
+            "a moving trailing stop keeps the waiting edit"
         );
         panel.clear();
         assert!(panel.fills.executions.is_empty());

@@ -15,13 +15,10 @@ use crate::chart::TradingLineAction;
 use crate::icons::icons;
 use crate::model::{Order, OrderSide, OrderType};
 use crate::painting::symbol_mark::paint_symbol_mark;
-use crate::scales::{decimals, to_step};
 use crate::theme::ThemeExt;
 use crate::tokens::DESIGN_TOKENS;
 use crate::ui::connection_status::{show_connection_status, show_connection_status_with_label};
 use crate::ui::top_toolbar::buttons::rule_color;
-use crate::ui::trading::format::Numbers;
-use crate::ui::trading::ticket::{limit_text, order_quantity, round_down};
 use crate::ui::trading::widgets::{grouped, semibold, side_color};
 use crate::ui_kit::buttons::ButtonSize;
 use crate::ui_kit::dialog::DialogFooter;
@@ -33,6 +30,9 @@ impl Trading {
     /// Shows the account panel in `ui`, such as a bottom panel of the terminal, for a chart
     /// showing `chart_symbol`. Returns what the user asked of the host; cancelling, changing and
     /// closing go to the broker after the user confirms them in [`show`](Self::show).
+    /// Modify opens the order in the ticket that [`show_ticket`](Self::show_ticket) draws; for an
+    /// order of another symbol it first returns [`AccountPanelAction::SelectSymbol`], and the
+    /// ticket opens once the chart shows that symbol.
     pub fn show_account_panel(
         &mut self,
         ui: &mut Ui,
@@ -939,223 +939,17 @@ impl Trading {
                 self.ask(TradingLineAction::Cancel(order.clone()), false);
             }
             Some((RowAction::Order(order), true)) => {
-                self.edit_order(order.clone(), order.request.clone());
+                if order.request.symbol != chart_symbol {
+                    action = Some(AccountPanelAction::SelectSymbol(
+                        order.request.symbol.clone(),
+                    ));
+                }
+                self.edit_order(ui.ctx(), order.clone(), order.request.clone(), chart_symbol);
             }
             None => {}
         }
-        self.show_order_editor(ui.ctx(), chart_symbol);
         let paper = self.account_panel.show_paper_settings(ui.ctx());
         action.or(paper)
-    }
-
-    /// The edit dialog of a working order: its quantity, prices and brackets. Saving sends the
-    /// change to the broker; the dialog is the user's confirmation.
-    pub(in crate::ui::trading) fn show_order_editor(
-        &mut self,
-        ctx: &egui::Context,
-        chart_symbol: &str,
-    ) {
-        let Some(symbol) =
-            (self.account_panel.editing.as_ref()).map(|(order, _)| order.request.symbol.clone())
-        else {
-            return;
-        };
-        // The chart and the account panel both draw the dialog; it shows once a pass.
-        let pass = ctx.cumulative_pass_nr();
-        if self.account_panel.editor_pass == Some(pass) {
-            return;
-        }
-        self.account_panel.editor_pass = Some(pass);
-        let price_decimals = self.numbers(&symbol, chart_symbol).decimals;
-        let brackets = self.capabilities().brackets;
-        let level_stops = self.capabilities().take_profit_level_stops;
-        let rules_ready = self.rules_ready && self.rules.symbol == symbol;
-        let step = self.rules.quantity_step;
-        let numbers = Numbers {
-            symbol: &symbol,
-            decimals: price_decimals,
-            formatter: self.formatter.as_deref(),
-        };
-        let Some((order, request)) = &mut self.account_panel.editing else {
-            return;
-        };
-        let mut open = true;
-        let mut save = false;
-        egui::Window::new(l10n::format_text(
-            ctx,
-            "Modify order {0}",
-            &[("0", order.id.to_string())],
-        ))
-        .id(egui::Id::unique("account_panel_modify"))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            egui::Grid::new("account_panel_modify_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    let price = |ui: &mut Ui, name: &str, value: &mut f64| {
-                        let label = ui.label(name);
-                        ui.add(
-                            egui::DragValue::new(value)
-                                .range(0.0..=f64::MAX)
-                                .max_decimals(price_decimals)
-                                .speed(10f64.powi(-(price_decimals as i32))),
-                        )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                    };
-                    let quantity = ui.label(l10n::text(ctx, "Quantity"));
-                    // With levels it is their sum; a position exit's broker sizes it.
-                    ui.add_enabled(
-                        request.take_profit_levels.is_empty() && request.position_bracket.is_none(),
-                        egui::DragValue::new(&mut request.quantity).range(0.0..=f64::MAX),
-                    )
-                    .labelled_by(quantity.id);
-                    ui.end_row();
-                    match &mut request.order_type {
-                        OrderType::Limit(limit) => {
-                            price(ui, &l10n::text(ctx, "Limit price"), limit)
-                        }
-                        OrderType::Stop(stop) => price(ui, &l10n::text(ctx, "Stop price"), stop),
-                        OrderType::StopLimit { stop, limit } => {
-                            price(ui, &l10n::text(ctx, "Stop price"), stop);
-                            price(ui, &l10n::text(ctx, "Limit price"), limit);
-                        }
-                        _ => {}
-                    }
-                    // A trailing stop and a position exit take no exits.
-                    let trailing = matches!(request.order_type, OrderType::TrailingStop { .. });
-                    if brackets && !trailing && request.position_bracket.is_none() {
-                        let reference = match request.order_type {
-                            OrderType::Limit(p) | OrderType::Stop(p) => p,
-                            OrderType::StopLimit { limit, .. } => limit,
-                            _ => 0.0,
-                        };
-                        let bracket_field =
-                            |ui: &mut Ui, label: String, bracket: &mut Option<f64>| {
-                                let mut on = bracket.is_some();
-                                let toggle = ui.checkbox(&mut on, label);
-                                if on {
-                                    let value = bracket.get_or_insert(reference);
-                                    ui.add(
-                                        egui::DragValue::new(value)
-                                            .range(0.0..=f64::MAX)
-                                            .max_decimals(price_decimals)
-                                            .speed(10f64.powi(-(price_decimals as i32))),
-                                    )
-                                    .labelled_by(toggle.id);
-                                } else {
-                                    *bracket = None;
-                                }
-                                ui.end_row();
-                            };
-                        for (index, level) in request.take_profit_levels.iter_mut().enumerate() {
-                            let n = [("0", (index + 1).to_string())];
-                            price(
-                                ui,
-                                &l10n::format_text(ctx, "Take profit {0}", &n),
-                                &mut level.price,
-                            );
-                            let label =
-                                ui.label(l10n::format_text(ctx, "Take profit {0} quantity", &n));
-                            let response = ui
-                                .add(
-                                    egui::DragValue::new(&mut level.quantity)
-                                        .range(0.0..=f64::MAX)
-                                        .speed(step),
-                                )
-                                .labelled_by(label.id);
-                            if response.changed() && rules_ready {
-                                level.quantity = to_step(level.quantity, step, f64::round);
-                            }
-                            ui.end_row();
-                            if level_stops {
-                                let label = l10n::format_text(ctx, "Stop loss {0}", &n);
-                                bracket_field(ui, label, &mut level.stop_loss);
-                            }
-                        }
-                        let single = (request.take_profit_levels.is_empty())
-                            .then_some(("Take profit", &mut request.take_profit));
-                        for (label, bracket) in single
-                            .into_iter()
-                            .chain([("Stop loss", &mut request.stop_loss)])
-                        {
-                            bracket_field(ui, l10n::text(ctx, label), bracket);
-                        }
-                    }
-                });
-            if !request.take_profit_levels.is_empty() {
-                // Add at the levels' decimals, without snapping an unchanged order to new rules.
-                let levels = &request.take_profit_levels;
-                let places = levels.iter().map(|level| decimals(level.quantity)).max();
-                let scale = 10f64.powi(places.unwrap_or(0) as i32);
-                let sum: f64 = levels.iter().map(|level| level.quantity).sum();
-                request.quantity = (sum * scale).round() / scale;
-            }
-            ui.add_space(8.0);
-            let rules = &self.rules;
-            let step_text = || {
-                let step = [("step", limit_text(&numbers, step, decimals(step)))];
-                l10n::format_text(ctx, "Enter quantities in steps of {step}", &step)
-            };
-            // A position exit's quantity is the broker's, so no quantity rule applies.
-            let problem = if !rules_ready || request.position_bracket.is_some() {
-                None
-            } else {
-                match order_quantity(request.quantity, rules) {
-                    Err(limit) => Some(limit.message(ctx, &numbers, decimals(step))),
-                    Ok(quantity) if quantity != request.quantity => Some(step_text()),
-                    Ok(_) if request.quantity < order.filled => {
-                        let filled =
-                            [("filled", limit_text(&numbers, order.filled, decimals(step)))];
-                        let key = "The quantity is below the {filled} already filled";
-                        Some(l10n::format_text(ctx, key, &filled))
-                    }
-                    Ok(_) => request.take_profit_levels.iter().find_map(|level| {
-                        if level.quantity < rules.min_quantity {
-                            let minimum = [(
-                                "minimum",
-                                limit_text(&numbers, rules.min_quantity, decimals(step)),
-                            )];
-                            let key = "Each take-profit level needs at least the minimum \
-                                quantity of {minimum}";
-                            Some(l10n::format_text(ctx, key, &minimum))
-                        } else if round_down(level.quantity, step) != level.quantity {
-                            Some(step_text())
-                        } else {
-                            None
-                        }
-                    }),
-                }
-            };
-            let valid = rules_ready && problem.is_none() && request != &order.request;
-            let theme = ui.active_theme();
-            if request.position_bracket.is_some() {
-                let key = "A position exit keeps its quantity. Cancel it and place a new exit \
-                    to change it.";
-                ui.colored_label(theme.ui.text_muted, l10n::text(ctx, key));
-            }
-            if !rules_ready {
-                let waiting = l10n::text(ctx, "Waiting for the symbol's trading rules");
-                ui.colored_label(theme.ui.text_muted, waiting);
-            } else if let Some(problem) = problem {
-                ui.colored_label(theme.ui.error, problem);
-            }
-            save = ui
-                .add_enabled(
-                    valid,
-                    egui::Button::new(l10n::text(ui.ctx(), "Modify order")),
-                )
-                .clicked();
-        });
-        if save {
-            let (order, request) = self.account_panel.editing.take().expect("editing");
-            self.execute(Some(TradingLineAction::Modify(order, request)));
-        } else if !open {
-            self.account_panel.editing = None;
-        }
     }
 }
 
