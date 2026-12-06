@@ -683,8 +683,8 @@ fn channel(config: &Config, pivots: &VecDeque<Swing>) -> Option<Candidate> {
         upper.at(first) - lower.at(first),
         upper.at(last) - lower.at(last),
     );
-    if start <= 0.0 || end <= 0.0 || (!config.by_price() && !(start.is_finite() && end.is_finite()))
-    {
+    let bounded = config.by_price() || (start.is_finite() && end.is_finite());
+    if start <= 0.0 || end <= 0.0 || !bounded {
         return None;
     }
     let on_line = |pivots: &[Swing], line: Line| {
@@ -3961,8 +3961,7 @@ mod tests {
     /// templates restore with the height rule and handle line on.
     #[test]
     fn saves_before_height_measures_keep_the_price_rule_and_the_rim() {
-        use crate::studies::{ConfiguredStudy, StudyTemplate};
-        use FormationKind::{CupAndHandle, DoubleTop};
+        use crate::studies::StudyTemplate;
         use InputValue::Toggle;
 
         let value = |study: &dyn Indicator, id: &str| {
@@ -3972,15 +3971,15 @@ mod tests {
                 .find(|input| input.id == id)
                 .map(|input| input.value)
         };
-        let formations = |study: &mut Box<dyn Indicator>, bars: &[Bar]| {
+        let marked = |study: &mut dyn Indicator, bars: &[Bar], line: usize, tag: &str| {
             study.calculate(bars);
-            let study = study.as_ref();
-            study
-                .concrete::<ConfiguredStudy>()
-                .map_or(study, ConfiguredStudy::declared_study)
-                .concrete::<ChartPatterns>()
-                .unwrap()
-                .formations()
+            (0..bars.len())
+                .filter(|&bar| {
+                    study
+                        .plot_text(line, bar)
+                        .is_some_and(|text| text.lines().any(|entry| entry == tag))
+                })
+                .collect::<Vec<_>>()
         };
 
         // Literal save captured on origin/main 67cca2e98 before height-relative tolerances.
@@ -3995,17 +3994,10 @@ mod tests {
         );
         assert_eq!(value(restored.as_ref(), "handle_line"), Some(Toggle(false)));
         let shifted_double: Vec<f64> = DOUBLE_TOP.iter().map(|a| a + 1000.0).collect();
-        assert!(
-            formations(&mut restored, &path(&shifted_double))
-                .iter()
-                .all(|f| f.kind != DoubleTop)
-        );
-        let old_cup: Vec<_> = formations(&mut restored, &path(&HANDLED_CUP))
-            .into_iter()
-            .filter(|f| f.kind == CupAndHandle && f.confirmed_at.is_some())
-            .map(|f| f.confirmed_at.unwrap())
-            .collect();
-        assert_eq!(old_cup, [43]);
+        let shifted_bars = path(&shifted_double);
+        let cup_bars = path(&HANDLED_CUP);
+        assert!(marked(restored.as_mut(), &shifted_bars, 1, "DT").is_empty());
+        assert_eq!(marked(restored.as_mut(), &cup_bars, 0, "CH"), [43]);
 
         let fresh = StudyTemplate::from_study(&ChartPatterns::new(PatternFamily::Reversal));
         let mut restored_fresh = fresh.create().unwrap();
@@ -4017,17 +4009,10 @@ mod tests {
             value(restored_fresh.as_ref(), "handle_line"),
             Some(Toggle(true))
         );
-        let confirmed: Vec<_> = formations(&mut restored_fresh, &path(&shifted_double))
-            .into_iter()
-            .filter(|f| f.kind == DoubleTop && f.confirmed_at.is_some())
-            .map(|f| f.confirmed_at.unwrap())
-            .collect();
-        assert_eq!(confirmed, [18]);
-        let fresh_cup: Vec<_> = formations(&mut restored_fresh, &path(&HANDLED_CUP))
-            .into_iter()
-            .filter(|f| f.kind == CupAndHandle && f.confirmed_at.is_some())
-            .map(|f| f.confirmed_at.unwrap())
-            .collect();
-        assert_eq!(fresh_cup, [41]);
+        assert_eq!(
+            marked(restored_fresh.as_mut(), &shifted_bars, 1, "DT"),
+            [18]
+        );
+        assert_eq!(marked(restored_fresh.as_mut(), &cup_bars, 0, "CH"), [41]);
     }
 }
