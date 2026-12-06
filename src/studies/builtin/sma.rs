@@ -101,12 +101,16 @@ impl Indicator for SMA {
         ))
     }
 
+    fn offset_range(&self) -> std::ops::RangeInclusive<i32> {
+        -500..=500
+    }
+
     crate::studies::inputs::study_inputs!(self;
         period: length("Period", 1, usize::MAX),
         smoothing: choice("Smoothing", SmoothingType::ALL),
         smoothing_length: length("Smoothing length", 1, usize::MAX)
             if smoothing in SmoothingType::WITH_LENGTH,
-        smoothing_deviation: number("Band deviation", 0.0, f64::MAX)
+        smoothing_deviation: number("Band deviation", 0.001, 50.0, 0.5)
             if smoothing in SmoothingType::WITH_BANDS
     ; changed => {
         if changed == "smoothing" {

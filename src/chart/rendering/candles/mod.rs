@@ -166,6 +166,7 @@ pub fn render_chart_type(
                 params.chart_rect_min_x(),
                 &idx_to_coord,
                 &params.type_params.styles.candles,
+                ctx.range_forming,
             );
         }
         ChartType::Heikin => {
@@ -453,6 +454,7 @@ pub fn render_chart_type(
                 params.bullish_color(),
                 params.bearish_color(),
                 x_of,
+                ctx.range_forming,
             );
         }
         ChartType::PointAndFigure => {

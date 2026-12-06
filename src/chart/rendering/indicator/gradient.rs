@@ -50,6 +50,12 @@ pub(super) fn paint(
                 ((value - start) / (end - start)).clamp(0.0, 1.0) as f32,
             )
         };
+        let (low_stop, high_stop) = (start.min(end), start.max(end));
+        let bands = [
+            (None, Some(low_stop)),
+            (Some(low_stop), Some(high_stop)),
+            (Some(high_stop), None),
+        ];
         for bar in bars.start..bars.end.saturating_sub(1) {
             let Some((a, b)) = study
                 .plot_value(fill.plot, bar)
@@ -65,6 +71,22 @@ pub(super) fn paint(
                 f64::from(coords.idx_to_x(bar + 1)),
             );
             let base = fill.baseline;
+            // A band the segment does not reach, or an outer band whose single colour is
+            // transparent, draws nothing; skipping it saves clipping most bars of a ramp.
+            let (lowest, highest) = (a.min(b).min(base), a.max(b).max(base));
+            let drawn = |&(low, high): &(Option<f64>, Option<f64>)| {
+                low.is_none_or(|low| highest > low)
+                    && high.is_none_or(|high| lowest < high)
+                    && match (low, high) {
+                        (None, Some(edge)) | (Some(edge), None) => {
+                            color(edge) != Color32::TRANSPARENT
+                        }
+                        _ => true,
+                    }
+            };
+            if !bands.iter().any(drawn) {
+                continue;
+            }
             // Split a baseline crossing before clipping: a crossing quad is not convex.
             let polygons = if (a < base && b > base) || (a > base && b < base) {
                 let cross = x + (base - a) / (b - a) * (next_x - x);
@@ -76,11 +98,7 @@ pub(super) fn paint(
                 vec![vec![[x, a], [next_x, b], [next_x, base], [x, base]]]
             };
             for side in polygons {
-                for (low, high) in [
-                    (None, Some(start.min(end))),
-                    (Some(start.min(end)), Some(start.max(end))),
-                    (Some(start.max(end)), None),
-                ] {
+                for (low, high) in bands.into_iter().filter(drawn) {
                     let mut points = side.clone();
                     if let Some(low) = low {
                         points = clip(&points, low, true);

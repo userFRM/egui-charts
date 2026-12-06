@@ -1556,3 +1556,135 @@ fn change_markers_mark_rises_and_falls_of_the_close() {
         "an expired mark is not painted"
     );
 }
+
+/// On a range interval, the newest candle draws in its forming body and border colours and gives
+/// its last value that fill while high - low is short of the range; reaching the range, switching
+/// to a time interval, or clearing the instrument tick size draws it in completed colours.
+#[test]
+fn range_interval_candle_in_progress_is_drawn_apart_until_its_range_completes() {
+    use crate::model::{BarData, ChartType, Instrument, PriceLineSource, Timeframe};
+    use crate::widget::test_frames::{frame, shapes};
+    use chrono::{DateTime, TimeDelta};
+    use egui::{Color32, Shape};
+
+    let (fu, fd) = (Color32::from_rgb(7, 8, 9), Color32::from_rgb(10, 11, 12));
+    let (bu, bd) = (Color32::from_rgb(13, 14, 15), Color32::from_rgb(16, 17, 18));
+    let bar = |minute: i64, open: f64, high: f64, low: f64, close: f64| {
+        Bar::new(
+            DateTime::UNIX_EPOCH + TimeDelta::minutes(minute),
+            open,
+            high,
+            low,
+            close,
+            1.0,
+        )
+    };
+    let mut chart = Chart::new(BarData::from_bars(vec![
+        bar(0, 100.0, 101.0, 100.0, 101.0),
+        bar(1, 101.0, 101.5, 100.75, 101.25),
+    ]));
+    chart.set_instrument(Some(Instrument::new("R").with_tick_size(0.25)));
+    chart.set_timeframe(Timeframe::Range(4.try_into().unwrap()));
+    chart.set_chart_type(ChartType::Candles);
+    chart.config_mut().show_volume = false;
+    chart.config_mut().candle_border_width = 1.0;
+    chart
+        .series_style_mut(SeriesId::MAIN)
+        .unwrap()
+        .price_line_visible = false;
+    let mut params = chart.chart_type_params().clone();
+    let style = &mut params.styles.candles;
+    [
+        style.forming_up,
+        style.forming_down,
+        style.forming_border_up,
+        style.forming_border_down,
+    ] = [fu, fd, bu, bd];
+    chart.set_chart_type_params(params);
+    let u = chart.config().bullish_color;
+    let ctx = egui::Context::default();
+
+    let inspect = |chart: &mut Chart, time: f64| {
+        frame(&ctx, chart, time, vec![]);
+        frame(&ctx, chart, time + 0.1, vec![]);
+        let painted = shapes(&ctx, chart, time + 0.2, vec![]);
+        let map = chart.get_chart_mapping();
+        let plot = chart.get_rendered_price_rect();
+        let (mut fills, mut borders) = (Vec::new(), Vec::new());
+        for i in 0..chart.bars(SeriesId::MAIN).len() {
+            let x = map.idx_to_x(i);
+            fills.push(painted.iter().find_map(|shape| match shape {
+                Shape::Rect(r)
+                    if r.fill != Color32::TRANSPARENT
+                        && (r.rect.center().x - x).abs() < 0.5
+                        && plot.contains(r.rect.center()) =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            }));
+            borders.push(painted.iter().find_map(|shape| match shape {
+                Shape::Rect(r)
+                    if r.stroke.width > 0.0
+                        && (r.rect.center().x - x).abs() < 0.5
+                        && plot.contains(r.rect.center()) =>
+                {
+                    Some(r.stroke.color)
+                }
+                _ => None,
+            }));
+        }
+        (fills, borders)
+    };
+    let check_last = |chart: &Chart, expected: Color32, step: &str| {
+        for source in [PriceLineSource::LastBar, PriceLineSource::LastVisible] {
+            assert_eq!(
+                chart
+                    .series_last_value(SeriesId::MAIN, source)
+                    .unwrap()
+                    .color,
+                expected,
+                "{step} {source:?}"
+            );
+        }
+    };
+
+    // S1: b0 spans 4 ticks (complete), b1 spans 3 < 4 ticks (in progress, rising).
+    let (fills, borders) = inspect(&mut chart, 0.0);
+    assert_eq!(fills, [Some(u), Some(fu)], "S1 fills");
+    assert_eq!(borders[1], Some(bu), "S1 border");
+    check_last(&chart, fu, "S1");
+
+    // S2: b1 reaches 4 ticks (101.75 - 100.75 = 1.0) and switches to completed colours.
+    chart.update(SeriesId::MAIN, bar(1, 101.0, 101.75, 100.75, 101.5));
+    let (fills, _) = inspect(&mut chart, 1.0);
+    assert_eq!(fills, [Some(u), Some(u)], "S2 fills");
+    check_last(&chart, u, "S2");
+
+    // S3: b2 opens and falls across 2 ticks (in progress, falling).
+    chart.update(SeriesId::MAIN, bar(2, 101.5, 101.5, 101.0, 101.0));
+    let (fills, borders) = inspect(&mut chart, 2.0);
+    assert_eq!(fills, [Some(u), Some(u), Some(fd)], "S3 fills");
+    assert_eq!(borders[2], Some(bd), "S3 border");
+    check_last(&chart, fd, "S3");
+
+    // S4: b2 flattens to 0 ticks (in progress, flat rises so painter and label agree).
+    chart.update(SeriesId::MAIN, bar(2, 101.5, 101.5, 101.5, 101.5));
+    let (fills, borders) = inspect(&mut chart, 3.0);
+    assert_eq!(fills[2], Some(fu), "S4 fill");
+    assert_eq!(borders[2], Some(bu), "S4 border");
+    check_last(&chart, fu, "S4");
+
+    // S5: switching to a time interval draws the newest candle completed.
+    chart.set_timeframe(Timeframe::Min1);
+    let (fills, _) = inspect(&mut chart, 4.0);
+    assert_eq!(fills[2], Some(u), "S5 fill");
+    check_last(&chart, u, "S5");
+
+    // S6: back on a range interval without an instrument tick size draws completed.
+    chart.set_timeframe(Timeframe::Range(4.try_into().unwrap()));
+    chart.set_instrument(None);
+    let (fills, _) = inspect(&mut chart, 5.0);
+    assert_eq!(fills[2], Some(u), "S6 fill");
+    check_last(&chart, u, "S6");
+}
