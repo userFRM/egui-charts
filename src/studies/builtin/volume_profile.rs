@@ -435,7 +435,7 @@ impl ProfileStudy {
             restart: true,
             anchor: Anchor::Bars(AutoAnchor::Auto),
             events: Vec::new(),
-            length: 100,
+            length: 14,
             interval: Timeframe::Min1,
             clock: BarClock::new(Timeframe::Min1),
             source: None,
@@ -6401,6 +6401,42 @@ mod rendering_tests {
         study.interval = Timeframe::Hour1;
         study.feed_source = false;
         assert_eq!(study.advertised_source(), None);
+    }
+    /// A new auto anchored profile finds its extreme in the last 14 bars.
+    #[test]
+    fn auto_anchored_extremes_look_back_fourteen_bars_by_default() {
+        // An old high of 20 at bar 2; the other highs rise from 10 to 13.9.
+        let bars: Vec<_> = (0..40)
+            .map(|i| {
+                let high = if i == 2 { 20.0 } else { 10.0 + 0.1 * i as f64 };
+                Bar::new(
+                    DateTime::UNIX_EPOCH + TimeDelta::hours(i),
+                    9.0,
+                    high,
+                    8.0,
+                    9.0,
+                    1.0,
+                )
+            })
+            .collect();
+        for (length, expected) in [(None, 39..40), (Some(100), 2..40)] {
+            let mut study = VolProfileAutoAnchored::default();
+            // Highest high
+            study.set_input("anchor", InputValue::Choice(1)).unwrap();
+            if let Some(length) = length {
+                study
+                    .set_input("length", InputValue::Length(length))
+                    .unwrap();
+            }
+            study.set_timeframe(Timeframe::Hour1);
+            study.calculate(&bars);
+            let ranges: Vec<_> = study
+                .volume_profiles(0..40)
+                .into_iter()
+                .map(|p| p.bars)
+                .collect();
+            assert_eq!(ranges, [expected], "{length:?}");
+        }
     }
     /// Candle classification retains totals and uses the single-bar flat-close rule; new
     /// anchored profiles count by candle direction, the others by aggressor side.

@@ -1659,6 +1659,13 @@ impl StudyTemplate {
                     .push(("candle_sides".to_owned(), InputValue::Toggle(false)));
                 changed = true;
             }
+            // Auto anchored profiles saved without a lookback looked back 100 bars.
+            if study == "Vol Profile Auto Anchored" && declares("length") && !has("length") {
+                template
+                    .inputs
+                    .push(("length".to_owned(), InputValue::Length(100)));
+                changed = true;
+            }
             if self.settings.plots.is_empty() {
                 let declared = crate::studies::VolProfileSession::default();
                 template.settings.plots = (0..3).map(|line| declared.plot_style(line)).collect();
@@ -4213,11 +4220,16 @@ mod tests {
                 vec![("start_time", Number(-8e15))],
                 vec![("start_time", Text(String::new()))],
             ),
-            // Saved before anchored profiles counted executions by candle direction.
+            // Saved before anchored profiles counted executions by candle direction, and
+            // without the lookback, then 100 bars.
             (
                 "Vol Profile Auto Anchored",
                 vec![("anchor", Choice(1))],
-                vec![("anchor", Choice(1)), ("candle_sides", Toggle(false))],
+                vec![
+                    ("anchor", Choice(1)),
+                    ("length", Length(100)),
+                    ("candle_sides", Toggle(false)),
+                ],
             ),
             // Saved before the levels could extend past their profiles, and before sessions,
             // leaving out the bars outside them and rows in ticks could be chosen.
