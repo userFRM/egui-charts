@@ -23,13 +23,13 @@
 //!
 //! | Abbr. | Pattern | Side | Rule (`b` the bar, `p1`, `p2`, ... the bars before it) |
 //! |---|---|---|---|
-//! | AB | Abandoned Baby | bearish | `p2` long white in an uptrend, `p1` a doji body whose low gaps above `p2`'s high, `b` black whose high gaps below `p1`'s low |
-//! | AB | Abandoned Baby | bullish | mirror: `p2` long black in a downtrend, `p1` doji body gapping below, `b` white gapping above |
+//! | AB | Abandoned Baby | bearish | `p2` white in an uptrend, `p1` a doji body whose low gaps above `p2`'s high, `b` black whose high gaps below `p1`'s low |
+//! | AB | Abandoned Baby | bullish | mirror: `p2` black in a downtrend, `p1` doji body gapping below, `b` white gapping above |
 //! | DCC | Dark Cloud Cover | bearish | `p1` long white in an uptrend; `b` black, opening at or above `p1`'s high, closing below the middle of `p1`'s body and above its open |
 //! | D | Doji | neutral | a doji that is neither a dragonfly nor a gravestone doji |
 //! | DS | Doji Star | bearish | `b` in an uptrend; `p1` long white; `b` a doji body gapping above `p1`'s body |
 //! | DS | Doji Star | bullish | `b` in a downtrend; `p1` long black; `b` a doji body gapping below `p1`'s body |
-//! | DTG | Downside Tasuki Gap | bearish | `b` in a downtrend; `p2` long black; `p1` small black, its body gapping below `p2`'s; `b` white, opening inside `p1`'s body and closing inside the gap |
+//! | DTG | Downside Tasuki Gap | bearish | `b` in a downtrend; `p2` long black; `p1` small black, its body gapping below `p2`'s; `b` white, from any open, closing inside the gap between the two bodies or on either edge |
 //! | DD | Dragonfly Doji | bullish | in a downtrend: a doji body with an upper shadow no longer than the body |
 //! | BE | Engulfing | bearish | `b` long black in an uptrend; `p1` small white; `b`'s body covers `p1`'s, extending past at least one end |
 //! | BE | Engulfing | bullish | `b` long white in a downtrend; `p1` small black; `b`'s body covers `p1`'s, extending past at least one end |
@@ -66,7 +66,7 @@
 //! | 3S | Tri-Star | bullish | three dojis, `p2` in a downtrend, `p1`'s body gapping below both neighbours' bodies |
 //! | TB | Tweezer Bottom | bullish | `p1` long black in a downtrend; `b` white with a low equal to `p1`'s, not a doji body unless it has both shadows |
 //! | TT | Tweezer Top | bearish | `p1` long white in an uptrend; `b` black with a high equal to `p1`'s, not a doji body unless it has both shadows |
-//! | UTG | Upside Tasuki Gap | bullish | `b` in an uptrend; `p2` long white; `p1` small white, its body gapping above `p2`'s; `b` black, opening inside `p1`'s body and closing inside the gap |
+//! | UTG | Upside Tasuki Gap | bullish | `b` in an uptrend; `p2` long white; `p1` small white, its body gapping above `p2`'s; `b` black, from any open, closing inside the gap between the two bodies or on either edge |
 //!
 //! # Outputs
 //!
@@ -98,7 +98,8 @@
 //! A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
 //! offers Body average: From the first candle (the default) or From the first 14 candles.
-//! Studies saved before the choice retain the 14-candle seed. Single-study marks, labels and
+//! Studies saved before the choice retain the 14-candle seed. Abandoned Baby, whose rule reads
+//! no body average, restores a saved Body average without it. Single-study marks, labels and
 //! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
 //! candles give ATR(30). Wait for ATR(30) before labelling, on for new single studies, keeps
 //! earlier detections unlabelled without delaying detection, alerts or Background. Turning it
@@ -224,7 +225,9 @@ const MARK_ATR: usize = 30;
 const MARK_OFFSET: f64 = 0.6;
 
 /// Patterns whose rules do not read the body average.
-const AVERAGE_FREE: [&str; 11] = [
+const AVERAGE_FREE: [&str; 13] = [
+    "Abandoned Baby - Bearish",
+    "Abandoned Baby - Bullish",
     "Doji",
     "Dragonfly Doji - Bullish",
     "Falling Window - Bearish",
@@ -1085,12 +1088,10 @@ mod tests {
     const CASES: [Case; 44] = [
         ("Abandoned Baby - Bearish", 1, "AB",
             &[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)],
-            &[&[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.5, 100.0, 100.5)],
-              &[(102.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)]]),
+            &[&[(100.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.5, 100.0, 100.5)]]),
         ("Abandoned Baby - Bullish", 0, "AB",
             &[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)],
-            &[&[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.0, 102.0)],
-              &[(100.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)]]),
+            &[&[(102.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.0, 102.0)]]),
         ("Dark Cloud Cover - Bearish", 1, "DCC",
             &[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.0, 101.25)],
             &[&[(100.0, 103.5, 99.5, 103.0), (104.0, 104.5, 101.5, 101.75)]]),
@@ -1104,10 +1105,7 @@ mod tests {
         ("Downside Tasuki Gap - Bearish", 1, "DTG",
             &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 99.75)],
             &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.5, 98.75, 100.25)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (98.75, 99.75, 98.5, 99.75)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.75, 100.0, 99.5, 99.875)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 99.0, 99.5)],
-              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 99.0, 100.0)]]),
+              &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (100.0, 100.25, 99.5, 99.75)]]),
         ("Dragonfly Doji - Bullish", 0, "DD",
             &[(100.0, 100.0625, 96.0, 100.0625)], &[&[(100.0, 100.5, 96.0, 100.0625)]]),
         ("Engulfing - Bearish", 1, "BE",
@@ -1201,10 +1199,7 @@ mod tests {
         ("Upside Tasuki Gap - Bullish", 0, "UTG",
             &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 104.0, 104.25)],
             &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.25, 103.5, 103.75)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (105.5, 105.75, 104.0, 104.25)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5)],
-              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 104.0)]]),
+              &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.0, 104.5, 103.75, 104.25)]]),
     ];
 
     const LABEL_CASES: [(&str, &str); 10] = [
@@ -1515,8 +1510,6 @@ mod tests {
             ("Harami Cross - Bearish", &[white, (100.,104.5,99.5,104.), (102.,103.,101.,102.0625)]),
             ("Harami Cross - Bullish", &[black, (104.,104.5,99.5,100.), (102.,103.,101.,102.0625)]),
             ("Kicking - Bearish", &[(99.,100.25,98.75,100.), (105.,108.,105.,108.), (104.,104.,101.,101.)]),
-            ("Abandoned Baby - Bearish", &[white, (100.,103.,99.5,102.5), (104.,105.,103.5,104.0625), (103.,103.25,100.,100.5)]),
-            ("Abandoned Baby - Bullish", &[black, (102.5,103.,99.5,100.), (98.5,99.,97.5,98.5625), (99.5,102.5,99.25,102.)]),
         ];
         #[rustfmt::skip]
         let later: &[(&str, &[Ohlc])] = &[
@@ -1593,20 +1586,6 @@ mod tests {
                         assert!(
                             (0..data.len()).all(|i| study.values().value(1, i).is_none()),
                             "{name}"
-                        );
-                    }
-                }
-                if name.starts_with("Abandoned Baby") {
-                    for trend in [0, 1] {
-                        let mut study = factory.create(name).unwrap();
-                        study.set_input("trend", InputValue::Choice(trend)).unwrap();
-                        study
-                            .set_input("atr_ready", InputValue::Toggle(false))
-                            .unwrap();
-                        study.calculate(&data);
-                        assert!(
-                            (0..data.len()).all(|i| study.alert_condition(0, i) == Some(false)),
-                            "{name}: SMA readiness"
                         );
                     }
                 }
@@ -1938,8 +1917,44 @@ mod tests {
         }
     }
 
+    /// Formations a rule accepts besides its row in `CASES`, each with near misses: Tasuki
+    /// third candles closing on either gap edge or opening outside the second body, and
+    /// Abandoned Babies after a short first candle.
+    #[rustfmt::skip]
+    const MORE_HITS: [Case; 10] = [
+        ("Abandoned Baby - Bearish", 1, "AB",
+            &[(102.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)],
+            &[&[(102.0, 103.0, 99.5, 102.5), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.5, 100.0, 100.5)],
+              &[(102.5, 103.0, 99.5, 102.0), (104.0, 105.0, 103.5, 104.0625), (103.0, 103.25, 100.0, 100.5)]]),
+        ("Abandoned Baby - Bullish", 0, "AB",
+            &[(100.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)],
+            &[&[(100.5, 103.0, 99.5, 100.0), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.0, 102.0)],
+              &[(100.0, 103.0, 99.5, 100.5), (98.5, 99.0, 97.5, 98.5625), (99.5, 102.5, 99.25, 102.0)]]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (98.75, 100.0, 98.5, 99.75)], &[]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 98.75, 99.5)],
+            &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 99.75, 98.75, 99.375)]]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 100.0)],
+            &[&[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.25, 100.25, 98.75, 100.0625)]]),
+        ("Downside Tasuki Gap - Bearish", 1, "DTG",
+            &[(104.0, 104.25, 99.75, 100.0), (99.5, 99.75, 98.75, 99.0), (99.75, 100.0, 99.5, 99.875)], &[]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (105.5, 105.75, 104.0, 104.25)], &[]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5)],
+            &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 104.5, 104.5625)]]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 104.0)],
+            &[&[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.75, 105.0, 103.75, 103.9375)]]),
+        ("Upside Tasuki Gap - Bullish", 0, "UTG",
+            &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)], &[]),
+    ];
+
     /// Each pattern's own study, after bars of body 1 that set the body average and without
     /// a trend filter, marks its abbreviation on its own line and rejects each near miss.
+    /// `MORE_HITS` adds further formations each rule accepts.
     #[test]
     fn patterns_match_their_definitions() {
         let flat = walk((0..14).map(|i| 100.0 + f64::from(i % 2)));
@@ -1950,7 +1965,7 @@ mod tests {
         // marked after either history.
         let falling = walk((90..150).rev().map(f64::from));
         let rising = walk((40..100).map(f64::from));
-        for (label, line, abbr, hit, miss) in CASES {
+        for (label, line, abbr, hit, miss) in CASES.into_iter().chain(MORE_HITS) {
             let index = PATTERNS
                 .iter()
                 .position(|pattern| pattern.label == label)
@@ -2052,6 +2067,38 @@ mod tests {
                     text(none, history, hit, label, line).as_deref(),
                     Some(abbr),
                     "{label} without trend detection"
+                );
+            }
+        }
+
+        // Abandoned Baby reads no body average, so a 3-bar history detects it in both the
+        // 14-candle-seed combined study and the single study without trend detection, while
+        // SMA trend rules still wait for their averages.
+        for (label, _, _, hit, _) in &MORE_HITS[..2] {
+            let index = PATTERNS
+                .iter()
+                .position(|pattern| pattern.label == *label)
+                .unwrap();
+            let short: Vec<_> = hit.iter().copied().map(candle).collect();
+            let mut combined = CandlestickPatterns::new(none);
+            combined.calculate(&short);
+            assert_eq!(
+                combined.alert_condition(index, short.len() - 1),
+                Some(true),
+                "{label}: combined before 14 bodies"
+            );
+            for (trend, expected) in [
+                (PatternTrend::NoDetection, true),
+                (PatternTrend::Sma50, false),
+                (PatternTrend::Sma50Sma200, false),
+            ] {
+                let mut single = CandlestickPatterns::only(index);
+                single.trend = trend;
+                single.calculate(&short);
+                assert_eq!(
+                    single.alert_condition(0, short.len() - 1),
+                    Some(expected),
+                    "{label}: short history {trend:?}"
                 );
             }
         }
@@ -2735,6 +2782,49 @@ mod tests {
         data.push(Bar::whitespace(Utc::now()));
         let data = with(data, &[(104.0, 104.5, 101.0, 101.25)]);
         assert_eq!(marks(&mut restored, &data, 0).as_deref(), Some("DCC"));
+
+        // In the form origin/main febd7e8b6 saves, when Abandoned Baby offered Body average.
+        let abandoned = r#"{"name":"Abandoned Baby - Bearish","inputs":[["trend",{"Choice":2}],["recent_labels",{"Toggle":true}],["atr_ready",{"Toggle":true}],["body_average",{"Choice":1}],["label_offset",{"Toggle":true}],["consecutive_candles",{"Toggle":true}],["background_reveal",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[25,6,7,26],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[15,3,4,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let template: StudyTemplate = serde_json::from_str(abandoned).unwrap();
+        let mut restored = template.create().unwrap();
+        let ids: Vec<String> = restored
+            .inputs()
+            .into_iter()
+            .map(|input| input.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "trend",
+                "recent_labels",
+                "atr_ready",
+                "label_offset",
+                "consecutive_candles",
+                "background_reveal",
+                "calculation_symbol",
+                "calculation_timeframe",
+                "wait_for_close",
+            ]
+        );
+        assert!(matches!(
+            restored.set_input("body_average", InputValue::Choice(1)),
+            Err(StudyError::UnknownInput(_))
+        ));
+        assert_eq!(restored.settings(), template.settings);
+        let data = with(
+            flat.clone(),
+            &[
+                (102.0, 103.0, 99.5, 102.5),
+                (104.0, 105.0, 103.5, 104.0625),
+                (103.0, 103.25, 100.0, 100.5),
+            ],
+        );
+        restored.calculate(&data);
+        assert_eq!(
+            restored.alert_condition(0, data.len() - 1),
+            Some(true),
+            "short first candle"
+        );
     }
 
     /// Each pattern's own study offers the trend rule only when its rule reads the trend and
@@ -2764,6 +2854,8 @@ mod tests {
             "Three White Soldiers - Bullish",
         ];
         let average_free = [
+            "Abandoned Baby - Bearish",
+            "Abandoned Baby - Bullish",
             "Doji",
             "Dragonfly Doji - Bullish",
             "Falling Window - Bearish",

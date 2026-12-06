@@ -204,6 +204,39 @@ pub fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
     Some(start..end)
 }
 
+/// The study of the script `source` saved under `name`, compiled against `factory` as
+/// [`Script::compile`] compiles, or `None` when the text no longer compiles. A study built from a
+/// [`Script`] carries its source as its [`definition`](egui_charts::studies::Indicator::definition),
+/// which an alert saves; pass this function to
+/// [`IndicatorFactory::set_definitions`] so that such an alert rebuilds the script it was created
+/// with after the host registers an edited script under the same name, also after a restart.
+/// Studies rebuilt here run with the default [`Limits`]; a host that sets other limits passes its
+/// own closure that compiles with them.
+///
+/// ```
+/// use egui_charts::studies::{Indicator, IndicatorFactory};
+///
+/// let mut factory = IndicatorFactory::new();
+/// factory.set_definitions(egui_charts_scripting::defined_study);
+/// let source = "plot(\"Close\", close);";
+/// let study = egui_charts_scripting::Script::compile("Close", source, &factory)?.study();
+/// assert_eq!(study.definition(), Some(source));
+/// let rebuilt = factory.create_defined("Close", source).unwrap();
+/// assert_eq!(
+///     (rebuilt.definition(), rebuilt.registered_name()),
+///     (Some(source), "Close")
+/// );
+/// # Ok::<(), egui_charts_scripting::ScriptError>(())
+/// ```
+pub fn defined_study(
+    name: &str,
+    source: &str,
+    factory: &IndicatorFactory,
+) -> Option<Box<dyn egui_charts::studies::Indicator>> {
+    let script = Script::compile(name, source, factory).ok()?;
+    Some(Box::new(script.study()))
+}
+
 impl std::fmt::Display for ScriptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.line > 0 {
