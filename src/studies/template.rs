@@ -530,8 +530,10 @@ impl StudyTemplate {
             })
             .cloned()
             .collect();
-        crate::studies::inputs::restoring(saved, || {
-            study.apply_settings(&inputs, settings.clone())
+        super::settings::as_saved(|| {
+            crate::studies::inputs::restoring(saved, || {
+                study.apply_settings(&inputs, settings.clone())
+            })
         })?;
         // Technical Ratings shaded its columns in fixed colours before its rating colours did. A
         // study saved then keeps them where those colours differ. Its save lists its basis, or the
@@ -748,6 +750,36 @@ impl StudyTemplate {
                 template.settings.fills = vec![crate::studies::FillStyle::new(
                     crate::studies::palette::LIGHT_BLUE.gamma_multiply_u8(13),
                 )];
+            }
+            // Intraday Pivot Points drew the eleven levels of one source period before it drew the
+            // pivots of three periods together; a study saved then keeps its single period, and one
+            // saved before levels were labelled keeps them unlabelled.
+            "Intraday Pivot Points"
+                if builtin_source
+                    && declares("single_period")
+                    && !has("single_period")
+                    && !["look_back", "period_one", "period_two", "period_three"]
+                        .into_iter()
+                        .any(&has)
+                    && ([
+                        "method",
+                        "minutes",
+                        "show_labels",
+                        "show_prices",
+                        "label_side",
+                    ]
+                    .into_iter()
+                    .any(&has)
+                        || self.settings.plots.len() == 11) =>
+            {
+                template
+                    .inputs
+                    .push(("single_period".to_owned(), InputValue::Toggle(true)));
+                if !has("show_labels") {
+                    template
+                        .inputs
+                        .push(("show_labels".to_owned(), InputValue::Toggle(false)));
+                }
             }
             // Pivot levels had no labels before they could be labelled. Pivot Points Standard and
             // Projected Pivot Points named their levels alone and read the chart's own bars before
@@ -4504,6 +4536,24 @@ mod tests {
                     ("period", Length(20000)),
                     ("smoothing", Length(5000)),
                     ("signal_period", Length(5000)),
+                ],
+            ),
+            // Saved on origin/main 46b1b4b27 before the three periods were drawn together, and the
+            // same save without the label inputs, from before levels were labelled: both keep their
+            // single period and eleven levels.
+            (
+                r#"{"name":"Intraday Pivot Points","inputs":[["method",{"Choice":0}],["minutes",{"Length":60}],["show_labels",{"Toggle":true}],["show_prices",{"Toggle":false}],["label_side",{"Choice":0}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.IntradayPivotPoints.html","plots":[{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,9,0,16],"untagged_plots":[0,1,2,3,4,5,6,7,8,9,10],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("single_period", Toggle(true)),
+                    ("minutes", Length(60)),
+                    ("show_labels", Toggle(true)),
+                ],
+            ),
+            (
+                r#"{"name":"Intraday Pivot Points","inputs":[["method",{"Choice":0}],["minutes",{"Length":60}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.IntradayPivotPoints.html","plots":[{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[251,140,0,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,9,0,16],"untagged_plots":[0,1,2,3,4,5,6,7,8,9,10],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                vec![
+                    ("single_period", Toggle(true)),
+                    ("show_labels", Toggle(false)),
                 ],
             ),
             // Saved on origin/main febd7e8b6 before Klinger's Method input existed.
