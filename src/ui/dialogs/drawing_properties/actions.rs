@@ -58,6 +58,10 @@ pub struct DrawingProps {
     pub extend_right: bool,
     /// Text label
     pub label: String,
+    /// Object-tree name of the drawing whose dialog was opened, as its settings edit it. `None`
+    /// leaves every name as it is; empty or blank text clears the name, so the drawing is listed
+    /// under its tool's name. Only that drawing takes it.
+    pub name: Option<String>,
     /// Font size
     pub font_size: f32,
     /// The intervals the drawing shows on
@@ -83,6 +87,7 @@ impl Default for DrawingProps {
             extend_left: false,
             extend_right: false,
             label: String::new(),
+            name: None,
             font_size: 12.0,
             timeframe_visibility: TimeframeVisibility::all(),
         }
@@ -128,6 +133,7 @@ impl DrawingProps {
             font_size: drawing.font_size,
             timeframe_visibility: drawing.timeframe_visibility.clone(),
             label,
+            name: Some(drawing.label.clone().unwrap_or_default()),
             ..Self::default()
         }
     }
@@ -183,7 +189,8 @@ impl DrawingProps {
     /// Validate and apply one undoable edit to the selected drawings that accept user edits.
     /// A value that differs from drawing `id`'s, which these properties were read from, was
     /// edited, and only edited values change the drawings: text only those that show text, tool
-    /// inputs and a fork's Style choice only drawings of the same tool, coordinates only `id`.
+    /// inputs and a fork's Style choice only drawings of the same tool, coordinates, name and a
+    /// changed picture only `id`.
     /// A loaded `template` first gives every selected drawing of its tool that accepts user
     /// edits all of its values. A fork's colour edit, from its Inputs tab or the Color row,
     /// recolours every level of each selected fork.
@@ -421,6 +428,14 @@ impl DrawingProps {
                 && (drawing.id == id.0 || drawing.tool_type.supports_text())
             {
                 drawing.text = (!self.label.is_empty()).then(|| self.label.clone());
+                // A changed picture takes the frame its answer gave it; opacity stays.
+                if drawing.tool_type == DrawingToolType::Image
+                    && let Some(size) = (self.tool_settings.as_ref())
+                        .and_then(|template| template.settings.image)
+                        .and_then(|image| image.size)
+                {
+                    drawing.image.get_or_insert_with(Default::default).size = Some(size);
+                }
             }
             if fill != target.fill_color32()
                 && drawing.fill_color32() != fill
@@ -630,6 +645,14 @@ impl DrawingProps {
             {
                 drawing.chart_points = points.clone();
                 drawing.screen_anchor = None;
+            }
+            if drawing.id == id.0
+                && let Some(name) = &self.name
+            {
+                let name = (!name.trim().is_empty()).then(|| name.clone());
+                if name != target.label {
+                    drawing.label = name;
+                }
             }
             edits.push(drawing);
         }
