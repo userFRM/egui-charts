@@ -1053,7 +1053,6 @@ mod tests {
         ];
 
         let mut last_study = None;
-        let mut r6_ticks = Vec::new();
         for (name, spec, expected) in rows {
             let mut study = CumulativeVolumeDelta::new();
             study.set_bar_clock(&clock);
@@ -1086,7 +1085,6 @@ mod tests {
             study.calculate(&chart);
             assert_eq!(candle(&study), expected, "{name}");
             if name == "R6 price-change carry" {
-                r6_ticks = ticks;
                 last_study = Some(study);
             }
         }
@@ -1171,8 +1169,8 @@ mod tests {
         {
             let input = study.order_flow_inputs()[0].clone();
             let mut held = crate::data::trades::Trades::new(100);
-            for trade in &r6_ticks {
-                held.push(trade.clone());
+            for (i, &(price, size, side, bid, ask)) in rows[5].1.iter().enumerate() {
+                held.push(make_tick((i as i64) * 10, price, size, side, bid, ask));
             }
             input.replace_trades(&clock, &held, &chart, None);
             study.calculate(&chart);
