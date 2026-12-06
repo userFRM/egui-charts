@@ -136,6 +136,7 @@ impl Chart {
                         .into_iter()
                         .map(|input| (input.id, input.value))
                         .collect(),
+                    definition: study.definition().map(str::to_owned),
                 })
                 .collect(),
             footprint: Some(crate::model::FootprintAlertRule::from_chart(
