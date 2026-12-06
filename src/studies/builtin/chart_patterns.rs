@@ -347,7 +347,8 @@ struct Config {
     /// kept, without a limit on their count.
     recent: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
-    /// above, nothing is in progress and every intersecting formation is drawn.
+    /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
+    /// progress and every intersecting formation is drawn.
     original_calculation: bool,
 }
 
@@ -838,7 +839,7 @@ fn multiple(
     {
         return None;
     }
-    let trend = if !triple && config.trend_height > 0.0 {
+    let trend = if !triple && !config.original_calculation && config.trend_height > 0.0 {
         let (start, rise) = trend_before(pivots, 3, if top { 1.0 } else { -1.0 })?;
         if rise
             .partial_cmp(&(height * (config.trend_height / 100.0)))
@@ -930,7 +931,7 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
     }
     let neckline = Line::through(&first, &second);
     let height = side * (head.price - neckline.at(head.position));
-    let trend = if config.trend_height > 0.0 {
+    let trend = if !config.original_calculation && config.trend_height > 0.0 {
         let (start, rise) = trend_before(pivots, 5, side)?;
         if rise
             .partial_cmp(&(height * (config.trend_height / 100.0)))
@@ -1025,7 +1026,7 @@ fn cup(
     if 2 * near_base < duration - 1 {
         return None;
     }
-    let trend = if config.cup_trend {
+    let trend = if !config.original_calculation && config.cup_trend {
         let (start, rise) = trend_before(pivots, 4, side)?;
         let fall = side * (left.price - base.price);
         if fall
@@ -1633,8 +1634,9 @@ impl State {
 /// first. With `original_calculation` on, as studies saved before these inputs restore, both lows
 /// (highs) of a flag or pennant stay above (below) its pole's middle in place of the deviation and
 /// rollback rules, a triple's tops differ by at most `tolerance` percent and it fails above the
-/// higher top (below the lower bottom) by more than that, as for a double, nothing is in progress
-/// and intersecting formations are all drawn.
+/// higher top (below the lower bottom) by more than that, as for a double, the preceding trend,
+/// cup rollback and Second top rules are skipped, nothing is in progress and intersecting
+/// formations are all drawn.
 ///
 /// # Outputs
 ///
@@ -2286,18 +2288,21 @@ impl Indicator for ChartPatterns {
             use FormationStatus::*;
             self.drawings.clear();
             self.drawing_plots.clear();
+            let original = self.config.original_calculation;
             let formations: Vec<_> = self
                 .formations()
                 .into_iter()
                 .filter(|f| {
-                    !matches!(
-                        f.kind,
-                        FormationKind::DoubleTop | FormationKind::DoubleBottom
-                    ) || match self.second_top {
-                        1 => f.anchors[2].1 >= f.anchors[0].1,
-                        2 => f.anchors[2].1 <= f.anchors[0].1,
-                        _ => true,
-                    }
+                    original
+                        || !matches!(
+                            f.kind,
+                            FormationKind::DoubleTop | FormationKind::DoubleBottom
+                        )
+                        || match self.second_top {
+                            1 => f.anchors[2].1 >= f.anchors[0].1,
+                            2 => f.anchors[2].1 <= f.anchors[0].1,
+                            _ => true,
+                        }
                 })
                 .collect();
             let awaiting = |f: &Formation| matches!(f.status, Developing | Awaiting | InProgress);
@@ -2317,7 +2322,6 @@ impl Indicator for ChartPatterns {
                 InProgress => None,
             };
             let span = |f: &Formation| (f.anchors[0].0, f.boundaries[0][1].0);
-            let original = self.config.original_calculation;
             let outranked = |f: &Formation| {
                 let (Some(own), (start, end)) = (rank(f), span(f)) else {
                     return false;
@@ -3408,6 +3412,25 @@ mod tests {
                 );
             }
         }
+        // With Original calculation on, Second top is hidden and no longer filters drawings.
+        let mut original_double = ChartPatterns::only(FormationKind::DoubleTop);
+        original_double
+            .set_input("second_top", InputValue::Choice(1))
+            .unwrap();
+        original_double
+            .set_input("original_calculation", InputValue::Toggle(true))
+            .unwrap();
+        original_double.calculate(&path(&DOUBLE_TOP_TREND));
+        assert!(
+            original_double
+                .drawings()
+                .iter()
+                .any(|d| d.label.as_deref() == Some("Double Top")),
+            "original calculation bypasses Second top filter"
+        );
+        let original_formations = original_double.formations();
+        assert_eq!(original_formations.len(), 1);
+        assert_eq!(original_formations[0].trend_start, None);
     }
 
     /// Of two intersecting formations of one kind, one awaiting its target is drawn over a
@@ -4486,6 +4509,14 @@ mod tests {
                 vec![(Bearish, 20)],
             ),
             (
+                "double top, original calculation",
+                ChartPatterns::only(DoubleTop),
+                DOUBLE_TOP.to_vec(),
+                vec![("original_calculation", InputValue::Toggle(true))],
+                DoubleTop,
+                vec![(Bearish, 20)],
+            ),
+            (
                 "double bottom at half",
                 ChartPatterns::only(DoubleBottom),
                 mirror(&at_half),
@@ -4526,6 +4557,14 @@ mod tests {
                 vec![(Bullish, 35)],
             ),
             (
+                "shoulders, original calculation",
+                ChartPatterns::only(HeadAndShoulders),
+                HEAD_AND_SHOULDERS.to_vec(),
+                vec![("original_calculation", InputValue::Toggle(true))],
+                HeadAndShoulders,
+                vec![(Bearish, 30)],
+            ),
+            (
                 "cup, check off",
                 ChartPatterns::only(CupAndHandle),
                 CUP_TREND.to_vec(),
@@ -4556,6 +4595,28 @@ mod tests {
                 vec![("cup_trend", InputValue::Toggle(true))],
                 CupAndHandle,
                 vec![],
+            ),
+            (
+                "cup without a trend, original calculation",
+                ChartPatterns::only(CupAndHandle),
+                CUP.to_vec(),
+                vec![
+                    ("cup_trend", InputValue::Toggle(true)),
+                    ("original_calculation", InputValue::Toggle(true)),
+                ],
+                CupAndHandle,
+                vec![(Bullish, 35)],
+            ),
+            (
+                "cup gives back more, original calculation",
+                ChartPatterns::only(CupAndHandle),
+                deep_cup.to_vec(),
+                vec![
+                    ("cup_trend", InputValue::Toggle(true)),
+                    ("original_calculation", InputValue::Toggle(true)),
+                ],
+                CupAndHandle,
+                vec![(Bullish, 40)],
             ),
             (
                 "all, own defaults",
@@ -4606,6 +4667,43 @@ mod tests {
             found(&mut without_trend, &path(&DOUBLE_TOP))[0].trend_start,
             None
         );
+        for (label, kind, anchors, inputs) in [
+            (
+                "double top, original calculation",
+                DoubleTop,
+                DOUBLE_TOP.as_slice(),
+                vec![],
+            ),
+            (
+                "shoulders, original calculation",
+                HeadAndShoulders,
+                HEAD_AND_SHOULDERS.as_slice(),
+                vec![],
+            ),
+            (
+                "cup without a trend, original calculation",
+                CupAndHandle,
+                CUP.as_slice(),
+                vec![("cup_trend", InputValue::Toggle(true))],
+            ),
+            (
+                "cup gives back more, original calculation",
+                CupAndHandle,
+                deep_cup.as_slice(),
+                vec![("cup_trend", InputValue::Toggle(true))],
+            ),
+        ] {
+            let mut study = ChartPatterns::only(kind);
+            for (id, value) in inputs {
+                study.set_input(id, value).unwrap();
+            }
+            study
+                .set_input("original_calculation", InputValue::Toggle(true))
+                .unwrap();
+            let formations = found(&mut study, &path(anchors));
+            assert_eq!(formations.len(), 1, "{label}");
+            assert_eq!(formations[0].trend_start, None, "{label}");
+        }
     }
 
     /// Formations whose first anchor is older than 600 source bars are dropped together with their
