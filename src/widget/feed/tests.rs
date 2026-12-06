@@ -9803,68 +9803,104 @@ fn profile_drawings_read_shared_prepared_rows() {
             let estimated = vec![1.0, 1.0, 1.0, 1.0];
             for kind in [ChartType::VolumeFootprint, ChartType::Candles] {
                 chart.set_chart_type(kind);
-                chart.drawings_mut().drawings[0].tool_type =
-                    DrawingToolType::FixedRangeVolumeProfile;
-                for (first, last, source, volume, up, down) in [
-                    (
-                        0.0,
-                        1.0,
-                        executed,
-                        vec![2.0, 3.0],
-                        vec![2.0, 0.0],
-                        vec![0.0, 3.0],
-                    ),
-                    if gap {
+                for candle_sides in [false, true] {
+                    let drawing = &mut chart.drawings_mut().drawings[0];
+                    drawing.tool_type = DrawingToolType::FixedRangeVolumeProfile;
+                    drawing.volume_profile.as_mut().unwrap().candle_sides = candle_sides;
+                    for (first, last, source, volume, up, down) in [
                         (
                             0.0,
-                            3.0,
-                            ProfileSource::Estimated,
-                            estimated.clone(),
-                            estimated.clone(),
-                            vec![0.0; 4],
-                        )
-                    } else {
-                        (
-                            0.0,
-                            3.0,
+                            1.0,
                             executed,
-                            vec![2.0, 3.0, 12.0],
-                            vec![2.0, 0.0, 7.0],
-                            vec![0.0, 3.0, 0.0],
-                        )
-                    },
-                    (1.0, 1.0, executed, vec![3.0], vec![0.0], vec![3.0]),
-                ] {
-                    chart.drawings_mut().drawings[0].chart_points =
-                        vec![ChartPoint::new(first, 100.0), ChartPoint::new(last, 100.0)];
-                    *captured.lock().unwrap() = None;
+                            vec![2.0, 3.0],
+                            if candle_sides {
+                                vec![2.0, 3.0]
+                            } else {
+                                vec![2.0, 0.0]
+                            },
+                            if candle_sides {
+                                vec![0.0, 0.0]
+                            } else {
+                                vec![0.0, 3.0]
+                            },
+                        ),
+                        if gap {
+                            (
+                                0.0,
+                                3.0,
+                                ProfileSource::Estimated,
+                                estimated.clone(),
+                                estimated.clone(),
+                                vec![0.0; 4],
+                            )
+                        } else {
+                            (
+                                0.0,
+                                3.0,
+                                executed,
+                                vec![2.0, 3.0, 12.0],
+                                if candle_sides {
+                                    vec![2.0, 3.0, 12.0]
+                                } else {
+                                    vec![2.0, 0.0, 7.0]
+                                },
+                                if candle_sides {
+                                    vec![0.0, 0.0, 0.0]
+                                } else {
+                                    vec![0.0, 3.0, 0.0]
+                                },
+                            )
+                        },
+                        (1.0, 1.0, executed, vec![3.0], vec![0.0], vec![3.0]),
+                    ] {
+                        chart.drawings_mut().drawings[0].chart_points =
+                            vec![ChartPoint::new(first, 100.0), ChartPoint::new(last, 100.0)];
+                        *captured.lock().unwrap() = None;
+                        frames.run(&mut chart);
+                        let got = captured
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("drawing callback ran");
+                        assert_eq!(
+                            got.source(),
+                            source,
+                            "shared={shared} gap={gap} {kind:?} candle_sides={candle_sides} {first}..={last}"
+                        );
+                        assert_eq!(got.volume(), volume);
+                        assert_eq!(got.up(), up);
+                        assert_eq!(got.down(), down);
+                    }
+                    let drawing = &mut chart.drawings_mut().drawings[0];
+                    drawing.tool_type = DrawingToolType::AnchoredVolumeProfile;
+                    drawing.chart_points = vec![ChartPoint::new(1.0, 100.0)];
                     frames.run(&mut chart);
-                    let got = captured
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("drawing callback ran");
-                    assert_eq!(
-                        got.source(),
-                        source,
-                        "shared={shared} gap={gap} {kind:?} {first}..={last}"
-                    );
-                    assert_eq!(got.volume(), volume);
-                    assert_eq!(got.up(), up);
-                    assert_eq!(got.down(), down);
+                    let got = captured.lock().unwrap().take().unwrap();
+                    if gap {
+                        assert_eq!(got.source(), ProfileSource::Estimated);
+                        assert_eq!(got.volume(), estimated);
+                    } else {
+                        assert_eq!(got.source(), executed);
+                        assert_eq!(got.volume(), [3.0, 12.0]);
+                        assert_eq!(
+                            got.up(),
+                            if candle_sides {
+                                [3.0, 12.0]
+                            } else {
+                                [0.0, 7.0]
+                            }
+                        );
+                        assert_eq!(
+                            got.down(),
+                            if candle_sides { [0.0, 0.0] } else { [3.0, 0.0] }
+                        );
+                    }
                 }
-                let drawing = &mut chart.drawings_mut().drawings[0];
-                drawing.tool_type = DrawingToolType::AnchoredVolumeProfile;
-                drawing.chart_points = vec![ChartPoint::new(1.0, 100.0)];
-                frames.run(&mut chart);
-                let got = captured.lock().unwrap().take().unwrap();
-                if gap {
-                    assert_eq!(got.source(), ProfileSource::Estimated);
-                    assert_eq!(got.volume(), estimated);
-                } else {
-                    assert_eq!(got.source(), executed);
-                    assert_eq!(got.volume(), [3.0, 12.0]);
-                }
+                chart.drawings_mut().drawings[0]
+                    .volume_profile
+                    .as_mut()
+                    .unwrap()
+                    .candle_sides = false;
             }
             let mut frozen = chart.export_snapshot(&frames.ctx, &Default::default());
             feed.sink()
