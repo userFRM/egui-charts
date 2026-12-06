@@ -94,7 +94,7 @@ const SAMPLES: &[(&str, &str, &str)] = &[
     (
         "options-volume",
         "Options volume profile",
-        "Synthetic call and put volume by strike.",
+        "Synthetic option chain: volume, open interest and gamma by strike at each expiration.",
     ),
     (
         "targets",
@@ -537,27 +537,19 @@ impl DemoApp {
                 return;
             }
             "options-volume" => {
-                let expiry = chrono::Utc::now().date_naive() + chrono::TimeDelta::days(30);
-                let query = egui_charts::data::OptionsVolumeQuery::new(
-                    self.chart.symbol(),
-                    expiry..=expiry,
-                );
-                let price = self
-                    .chart
-                    .state()
-                    .shown()
-                    .last()
-                    .map_or(100.0, |bar| bar.close);
-                let row_size = 10_f64.powf((price.abs().max(1.0) * 0.002).log10().floor());
-                let repaint = ctx.clone();
-                let viewport = ctx.viewport_id();
-                if let Some(profile) = egui_charts::studies::OptionsVolumeProfile::new(
-                    self.live.as_ref(),
-                    query,
-                    row_size,
-                    move || repaint.request_repaint_of(viewport),
-                ) {
-                    self.chart.add_indicator(Box::new(profile));
+                // As choosing it in the study browser does, with the browser's defaults.
+                if let Some(IndicatorDialogAction::AddIndicator(study)) =
+                    self.indicator_dialog.add("Options Volume Profile")
+                {
+                    // New profiles show from the daily interval up; a shorter one would hide it.
+                    let shown = study
+                        .settings()
+                        .timeframe_visibility
+                        .is_visible_on(&self.state.timeframe.as_str());
+                    if !shown {
+                        self.switch_timeframe(egui_charts::model::Timeframe::Day1);
+                    }
+                    self.chart.add_indicator(study);
                 }
                 return;
             }
@@ -2159,5 +2151,82 @@ mod tests {
         );
         app.execute_search_command(&ctx, "samples");
         assert!(draw(&mut app).0.is_empty());
+    }
+
+    #[test]
+    fn options_volume_row_adds_the_chain_profile_on_a_daily_or_longer_interval() {
+        use egui_charts::model::Timeframe;
+        use egui_charts::studies::{InputKind, InputValue};
+        use egui_charts::widget::SeriesId;
+
+        for (before, after) in [
+            (Timeframe::Min5, Timeframe::Day1),
+            (Timeframe::Week1, Timeframe::Week1),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            app.live.set_paused(true);
+            frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+
+            app.switch_timeframe(before);
+            app.execute_search_command(&ctx, "options-volume");
+            for _ in 0..2 {
+                frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+            }
+            assert_eq!(app.state.timeframe, after, "{before:?}");
+
+            let matches: Vec<_> = app
+                .chart
+                .indicators()
+                .filter(|(_, study)| study.name() == "Options Volume Profile")
+                .collect();
+            assert_eq!(matches.len(), 1, "{before:?}");
+            let (id, study) = matches[0];
+            let inputs = study.inputs();
+            assert!(
+                inputs.iter().any(|input| input.id == "layout"),
+                "{before:?}: missing layout input"
+            );
+            let measure = inputs
+                .iter()
+                .find(|input| input.id == "measure")
+                .unwrap_or_else(|| panic!("{before:?}: missing measure input"));
+            let InputKind::Choice(choices) = &measure.kind else {
+                panic!(
+                    "{before:?}: expected Choice measure input, got {:?}",
+                    measure.kind
+                );
+            };
+            assert_eq!(
+                choices,
+                &["Volume", "Open interest", "Gamma exposure"],
+                "{before:?}"
+            );
+            assert!(
+                inputs.iter().any(|input| input.id == "max_pain"),
+                "{before:?}: missing max_pain input"
+            );
+            let bars = app.chart.bars(SeriesId::MAIN).len();
+            assert!(
+                !study.volume_profiles(0..bars + 1_000).is_empty(),
+                "{before:?}: expected volume profiles"
+            );
+            app.chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input("measure", InputValue::Choice(2))
+                .unwrap();
+            let gamma_inputs = app
+                .chart
+                .indicators()
+                .find(|(candidate, _)| *candidate == id)
+                .unwrap()
+                .1
+                .inputs();
+            assert!(
+                gamma_inputs.iter().any(|input| input.id == "zero_gamma"),
+                "{before:?}: missing zero_gamma input"
+            );
+        }
     }
 }

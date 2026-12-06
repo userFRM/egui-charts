@@ -1,13 +1,15 @@
 //! Synthetic executions delivered through the same feed contract as host market data.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDate, TimeDelta, Utc, Weekday};
 use egui_charts::data::{
     CalendarEvent, CalendarQuery, Datafeed, DepthColumn, DepthHistory, DepthPage, DepthRequest,
     FeedError, FeedStatus, Footprint, FootprintPage, FootprintRequest, HistoryPage, HistoryRequest,
     HotlistEntry, HotlistQuery, MetricPage, MetricPoint, MetricRequest, MetricSeries,
-    MetricSubscription, NewsQuery, NewsStory, OptionsVolume, OptionsVolumeQuery, OptionsVolumeSink,
-    OrderFilter, Reply, ScreenerQuery, ScreenerRow, Subscription, SubscriptionId, SymbolDetails,
-    TradePage, TradeRequest, aggregate_trades, resample,
+    MetricSubscription, NewsQuery, NewsStory, OptionChain, OptionChainQuery, OptionChainSink,
+    OptionExposure, OptionExposureHandle, OptionExposureKind, OptionExposureQuery,
+    OptionExposureSink, OptionKind, OptionQuote, OptionsVolume, OptionsVolumeQuery,
+    OptionsVolumeSink, OrderFilter, Reply, ScreenerQuery, ScreenerRow, Subscription,
+    SubscriptionId, SymbolDetails, TradePage, TradeRequest, aggregate_trades, resample,
 };
 use egui_charts::model::{
     Bar, BarClock, DataStatus, ExtendedHoursQuote, ExtendedSession, FeedService, Instrument,
@@ -15,8 +17,10 @@ use egui_charts::model::{
 };
 use egui_charts::model::{Direction, Signal, SignalId, SignalShape};
 use egui_charts::services::{Events, SignalEvent, Signals};
+use egui_charts::studies::{IndicatorFactory, OptionsVolumeProfile};
 use egui_charts::widget::{Chart, SeriesId};
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::market::Market;
@@ -138,6 +142,10 @@ struct Simulation {
     streams: Vec<LiveFeed>,
     signals: Vec<Events<SignalEvent>>,
     options: Vec<(OptionsVolumeQuery, OptionsVolumeSink)>,
+    /// Live option chain subscriptions, refreshed with the options volume.
+    chains: Vec<(OptionChainQuery, OptionChainSink)>,
+    /// Live gamma exposure subscriptions, refreshed with the chains.
+    exposures: Vec<(OptionExposureQuery, OptionExposureSink)>,
     metrics: Vec<MetricSubscription>,
     /// The order book of the subscription, around the last price it was shown.
     market: Option<Market>,
@@ -194,6 +202,8 @@ impl LiveFeed {
             streams: Vec::new(),
             signals: Vec::new(),
             options: Vec::new(),
+            chains: Vec::new(),
+            exposures: Vec::new(),
             metrics: Vec::new(),
             market: None,
             capture: super::replay::Capture::new(),
@@ -267,6 +277,8 @@ impl LiveFeed {
                 streams: Vec::new(),
                 signals: Vec::new(),
                 options: Vec::new(),
+                chains: Vec::new(),
+                exposures: Vec::new(),
                 metrics: Vec::new(),
                 market: None,
                 capture: super::replay::Capture::new(),
@@ -341,6 +353,8 @@ impl LiveFeed {
             let adjusted = sim.adjusted;
             let cents = sim.cents;
             let options = std::mem::take(&mut sim.options);
+            let chains = std::mem::take(&mut sim.chains);
+            let exposures = std::mem::take(&mut sim.exposures);
             let source = sim
                 .streams
                 .iter()
@@ -367,10 +381,13 @@ impl LiveFeed {
             sim.adjusted = adjusted;
             sim.set_price_unit(cents);
             sim.options = options;
+            sim.chains = chains;
+            sim.exposures = exposures;
             sim.streams = streams;
             for (query, sink) in &sim.options {
                 sink.push(sim.options_volume(query));
             }
+            sim.push_option_chains();
         }
     }
 
@@ -947,6 +964,7 @@ impl LiveFeed {
             for (query, sink) in &sim.options {
                 sink.push(sim.options_volume(query));
             }
+            sim.push_option_chains();
         }
         if second_changed && let Some(sub) = &sim.subscription {
             sub.sink.set_server_time(now);
@@ -1015,6 +1033,7 @@ impl Simulation {
         self.orders = None;
         self.capture = super::replay::Capture::new();
         self.comparison_snapshot = None;
+        self.push_option_chains();
     }
 
     fn history_page(&self, request: &HistoryRequest) -> HistoryPage {
@@ -1506,6 +1525,120 @@ impl Simulation {
             .collect()
     }
 
+    /// The listed contracts of `symbol` expiring in `expiries`, priced at the last trade, or none
+    /// for a symbol the feed does not show. Open interest is a daily figure around the listed
+    /// strikes; volume grows with every execution; prices, implied volatility and gamma follow
+    /// the price.
+    fn option_quotes(
+        &self,
+        symbol: &str,
+        expiries: &RangeInclusive<NaiveDate>,
+    ) -> Vec<OptionQuote> {
+        if symbol != self.symbol {
+            return Vec::new();
+        }
+        let price = self.price_ticks as f64 * self.tick_size;
+        let today = self.now.date_naive();
+        let step = strike_spacing(price);
+        let center_index = (price / (10.0 * step)).round() as i64 * 10;
+        let center = center_index as f64 * step;
+        let inv_sqrt_tau = 1.0 / std::f64::consts::TAU.sqrt();
+        let mut rows = Vec::new();
+        for expiry in option_expiries(today) {
+            if !expiries.contains(&expiry) {
+                continue;
+            }
+            let days = (expiry - today).num_days().max(0);
+            let years = (days as f64 + 0.5) / 365.0;
+            let sqrt_years = years.sqrt();
+            let monthly = if (15..=21).contains(&expiry.day()) && expiry.weekday() == Weekday::Fri {
+                3.0
+            } else {
+                1.0
+            };
+            let date_tag = expiry.format("%y%m%d");
+            for n in center_index - 30..=center_index + 30 {
+                let strike = n as f64 * step;
+                let x = (strike / price).ln();
+                let iv = 0.22 + 0.5 * x * x - 0.1 * x;
+                let v = iv * sqrt_years;
+                let d1 = (-x + v * v / 2.0) / v;
+                let d2 = d1 - v;
+                let call = (price * normal_cdf(d1) - strike * normal_cdf(d2)).max(0.0);
+                let put = (call - price + strike).max(0.0);
+                let gamma = (-d1 * d1 / 2.0).exp() * inv_sqrt_tau / (price * v);
+                let shape = (-((strike / center).ln() / 0.12).powi(2)).exp();
+                let round = if n % 5 == 0 { 2.0 } else { 1.0 };
+                let jitter = 0.8
+                    + 0.4
+                        * ((n as f64 * 12.9898 + expiry.num_days_from_ce() as f64 * 78.233).sin()
+                            * 43_758.545_3)
+                            .fract()
+                            .abs();
+                for (kind, code, mid) in
+                    [(OptionKind::Call, 'C', call), (OptionKind::Put, 'P', put)]
+                {
+                    let spread = (mid * 0.02).max(self.tick_size);
+                    let bid =
+                        ((mid - spread / 2.0) / self.tick_size).floor().max(0.0) * self.tick_size;
+                    let ask = ((mid + spread / 2.0) / self.tick_size).ceil() * self.tick_size;
+                    let side = match kind {
+                        OptionKind::Call if strike > center => 1.3,
+                        OptionKind::Put if strike < center => 1.3,
+                        _ => 0.8,
+                    };
+                    let open_interest = (4_000.0 * shape * side * round * monthly * jitter).round();
+                    let volume = (open_interest * 0.25 * (1.0 + self.id as f64 / 2_000.0)
+                        / (1.0 + days as f64 / 7.0))
+                        .round();
+                    let mut quote = OptionQuote::new(
+                        format!("{symbol}-{date_tag}-{code}{strike}"),
+                        expiry,
+                        strike,
+                        kind,
+                        self.now,
+                    );
+                    quote.multiplier = Some(100.0);
+                    quote.bid = Some(bid);
+                    quote.ask = Some(ask);
+                    quote.volume = Some(volume);
+                    quote.open_interest = Some(open_interest);
+                    quote.implied_volatility = Some(iv);
+                    quote.gamma = Some(gamma);
+                    quote.underlying_price = Some(price);
+                    rows.push(quote);
+                }
+            }
+        }
+        rows
+    }
+
+    /// Pushes every live chain and gamma exposure snapshot again, dropping subscriptions no
+    /// consumer holds.
+    fn push_option_chains(&mut self) {
+        self.chains.retain(|(_, sink)| sink.is_active());
+        for (query, sink) in &self.chains {
+            // A refused snapshot shows as the chain's error.
+            let _ = sink.push(self.option_quotes(&query.symbol, &query.expiries));
+        }
+        self.exposures.retain(|(_, sink)| sink.is_active());
+        for (query, sink) in &self.exposures {
+            self.push_exposure(query, sink);
+        }
+    }
+
+    /// Gamma exposure of the chain in `query`, with the demo model's zero-gamma level 2% below
+    /// the price on the strike grid. Nothing is pushed while the chain is empty.
+    fn push_exposure(&self, query: &OptionExposureQuery, sink: &OptionExposureSink) {
+        let quotes = self.option_quotes(&query.symbol, &query.expiries);
+        if let Ok(Some(mut exposure)) = OptionExposure::gamma(&quotes) {
+            let price = self.price_ticks as f64 * self.tick_size;
+            let step = strike_spacing(price);
+            exposure.zero_gamma = Some((price * 0.98 / step).round() * step);
+            let _ = sink.push(exposure);
+        }
+    }
+
     fn session(&self, extended_hours: bool) -> SessionType {
         if self.continuous {
             SessionType::Full24x7
@@ -1943,11 +2076,85 @@ fn open_interest(time: DateTime<Utc>) -> MetricPoint {
     )
 }
 
+/// The expiries the demo lists on `today` (UTC) for every symbol: Mondays, Wednesdays and Fridays
+/// of the next 14 days, Fridays of the next 56 days and the third Friday of this month and the
+/// next six, from `today` on, ascending without duplicates.
+fn option_expiries(today: NaiveDate) -> Vec<NaiveDate> {
+    let mut dates: Vec<NaiveDate> = (0..56)
+        .map(|offset| today + TimeDelta::days(offset))
+        .filter(|date| match date.weekday() {
+            Weekday::Mon | Weekday::Wed => *date < today + TimeDelta::days(14),
+            Weekday::Fri => true,
+            _ => false,
+        })
+        .collect();
+    let first = today.with_day(1).expect("first of the month");
+    dates.extend((0..=6).filter_map(|months| {
+        let month = first.checked_add_months(Months::new(months))?;
+        NaiveDate::from_weekday_of_month_opt(month.year(), month.month(), Weekday::Fri, 3)
+            .filter(|date| *date >= today)
+    }));
+    dates.sort_unstable();
+    dates.dedup();
+    dates
+}
+
+/// The listed strike spacing for `price`: 1, 2 or 5 times a power of ten, between 0.4% and 1%
+/// of the price.
+fn strike_spacing(price: f64) -> f64 {
+    let unit = 10_f64.powf((price * 0.01).log10().floor());
+    let ratio = price * 0.01 / unit;
+    unit * if ratio < 2.0 {
+        1.0
+    } else if ratio < 5.0 {
+        2.0
+    } else {
+        5.0
+    }
+}
+
+/// The standard normal distribution function, accurate to 1.5e-7 (Abramowitz and Stegun 7.1.26).
+fn normal_cdf(z: f64) -> f64 {
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let erf = 1.0 - poly * (-x * x).exp();
+    0.5 * (1.0 + erf.copysign(z))
+}
+
 impl Datafeed for LiveFeed {
     fn options_volume(&self, query: OptionsVolumeQuery, sink: OptionsVolumeSink) {
         let mut sim = self.state();
         sink.push(sim.options_volume(&query));
         sim.options.push((query, sink));
+    }
+
+    fn option_expiries(&self, _: &str, reply: Reply<Vec<NaiveDate>>) {
+        reply.send(Ok(option_expiries(self.state().now.date_naive())));
+    }
+
+    fn option_chain(&self, query: OptionChainQuery, sink: OptionChainSink) {
+        // The synthetic chain is live only.
+        if query.as_of.is_some() {
+            sink.report_error(FeedError::NotSupported);
+            return;
+        }
+        let mut sim = self.state();
+        let _ = sink.push(sim.option_quotes(&query.symbol, &query.expiries));
+        sim.chains.push((query, sink));
+    }
+
+    fn option_exposure(&self, query: OptionExposureQuery, sink: OptionExposureSink) {
+        if query.as_of.is_some() || query.kind != OptionExposureKind::Gamma {
+            sink.report_error(FeedError::NotSupported);
+            return;
+        }
+        let mut sim = self.state();
+        sim.push_exposure(&query, &sink);
+        sim.exposures.push((query, sink));
     }
 
     fn metrics(&self, symbol: &str, reply: Reply<Vec<MetricSeries>>) {
@@ -2266,6 +2473,42 @@ impl Datafeed for LiveFeed {
         .with_url("https://github.com/userFRM/egui-charts/blob/main/examples/demo/sampledata.rs")
         .with_category(kind)));
     }
+}
+
+/// Registers the chain Options Volume Profile on Profiles. Each study it creates reads the live
+/// chain and gamma exposure of the symbol `live` shows at that moment, over every listed expiry.
+pub(super) fn register_options_profile(factory: &mut IndicatorFactory, live: &Arc<LiveFeed>) {
+    let live = Arc::clone(live);
+    factory.register_in(
+        IndicatorFactory::PROFILES,
+        "Options Volume Profile",
+        move || {
+            let (symbol, dates) = {
+                let sim = live.state();
+                (sim.symbol.clone(), option_expiries(sim.now.date_naive()))
+            };
+            let listed = dates[0]..=*dates.last().expect("listed expiry");
+            // The frame loop pushes snapshots before the chart draws and repaints at least every
+            // second, so the subscriptions need no wake of their own.
+            let chain = OptionChain::new(
+                &*live,
+                OptionChainQuery::new(&symbol, listed.clone()),
+                || {},
+            )
+            .expect("demo symbol and listed expiries");
+            let exposure = OptionExposureHandle::new(
+                &*live,
+                OptionExposureQuery::new(&symbol, listed, OptionExposureKind::Gamma),
+                || {},
+            )
+            .expect("demo symbol and listed expiries");
+            Box::new(
+                OptionsVolumeProfile::from_chain(chain, symbol, dates)
+                    .and_then(|profile| profile.with_exposure(exposure))
+                    .expect("gamma exposure over the listed expiries"),
+            )
+        },
+    );
 }
 
 #[cfg(test)]
@@ -3884,5 +4127,126 @@ mod tests {
         assert!(scroll_to(&mut app, "Pre-market").is_some());
         assert!(scroll_to(&mut app, "Electronic trading hours").is_none());
         app.settings_dialog.close();
+    }
+
+    #[test]
+    fn the_synthetic_chain_lists_each_expiry_and_refreshes_with_trades() {
+        use chrono::NaiveDate;
+        use egui_charts::data::{
+            OptionChain, OptionChainQuery, OptionExposureHandle, OptionExposureKind,
+            OptionExposureQuery, OptionKind, ReplyReader,
+        };
+
+        let now = "2026-10-23T19:07:05Z".parse().unwrap();
+        let feed = ready_feed("SAMPLE", now);
+        let dates = [
+            "2026-10-23",
+            "2026-10-26",
+            "2026-10-28",
+            "2026-10-30",
+            "2026-11-02",
+            "2026-11-04",
+            "2026-11-06",
+            "2026-11-13",
+            "2026-11-20",
+            "2026-11-27",
+            "2026-12-04",
+            "2026-12-11",
+            "2026-12-18",
+            "2027-01-15",
+            "2027-02-19",
+            "2027-03-19",
+            "2027-04-16",
+        ]
+        .map(|date| date.parse::<NaiveDate>().unwrap());
+
+        let (listed, reply) = ReplyReader::new();
+        feed.option_expiries("SAMPLE", reply);
+        assert_eq!(listed.take(), Some(Ok(dates.to_vec())));
+
+        let range = dates[0]..=dates[16];
+        let chain =
+            OptionChain::new(&feed, OptionChainQuery::new("SAMPLE", range.clone()), || {}).unwrap();
+        assert_eq!(chain.error(), None);
+        let rows = chain.rows();
+        assert_eq!(rows.len(), 2_074);
+        let mut seen_expiries: Vec<NaiveDate> = rows.iter().map(|row| row.expiry).collect();
+        seen_expiries.sort_unstable();
+        seen_expiries.dedup();
+        assert_eq!(seen_expiries, dates);
+        for date in dates {
+            let calls: Vec<f64> = rows
+                .iter()
+                .filter(|row| row.expiry == date && row.kind == OptionKind::Call)
+                .map(|row| row.strike)
+                .collect();
+            let puts: Vec<f64> = rows
+                .iter()
+                .filter(|row| row.expiry == date && row.kind == OptionKind::Put)
+                .map(|row| row.strike)
+                .collect();
+            assert_eq!(calls.len(), 61, "{date}");
+            assert_eq!(calls, puts, "{date}");
+        }
+        let price = {
+            let sim = feed.state();
+            sim.price_ticks as f64 * sim.tick_size
+        };
+        for row in rows.iter() {
+            assert!(row.volume.is_some(), "{}", row.symbol);
+            assert!(row.open_interest.is_some(), "{}", row.symbol);
+            assert!(row.implied_volatility.is_some(), "{}", row.symbol);
+            assert!(row.gamma.is_some(), "{}", row.symbol);
+            assert_eq!(row.multiplier, Some(100.0), "{}", row.symbol);
+            assert!(row.bid.unwrap() <= row.ask.unwrap(), "{}", row.symbol);
+            assert_eq!(row.underlying_price, Some(price), "{}", row.symbol);
+        }
+
+        let exposure = OptionExposureHandle::new(
+            &feed,
+            OptionExposureQuery::new("SAMPLE", range.clone(), OptionExposureKind::Gamma),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(exposure.error(), None);
+        assert!(
+            exposure
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.zero_gamma.is_some() && !snapshot.rows.is_empty())
+        );
+
+        let mut historical_chain = OptionChainQuery::new("SAMPLE", range.clone());
+        historical_chain.as_of = Some(now);
+        assert_eq!(
+            OptionChain::new(&feed, historical_chain, || {})
+                .unwrap()
+                .error(),
+            Some(FeedError::NotSupported)
+        );
+        assert_eq!(
+            OptionExposureHandle::new(
+                &feed,
+                OptionExposureQuery::new("SAMPLE", range, OptionExposureKind::Delta),
+                || {},
+            )
+            .unwrap()
+            .error(),
+            Some(FeedError::NotSupported)
+        );
+
+        let before_id = feed.state().id;
+        let before_volume: f64 = rows.iter().map(|row| row.volume.unwrap()).sum();
+        feed.advance(now + TimeDelta::seconds(60));
+        assert!(feed.state().id > before_id);
+        let after_volume: f64 = chain.rows().iter().map(|row| row.volume.unwrap()).sum();
+        assert!(
+            after_volume > before_volume,
+            "volume must refresh with executions: {after_volume} <= {before_volume}"
+        );
+
+        feed.set_symbol("STOCKA");
+        assert!(chain.rows().is_empty());
+        feed.set_symbol("SAMPLE");
+        assert_eq!(chain.rows().len(), 2_074);
     }
 }
