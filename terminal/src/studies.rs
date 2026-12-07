@@ -29,7 +29,6 @@ use egui_charts_scripting::Script;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-#[derive(Default)]
 pub(super) struct State {
     pub(super) indicators: IndicatorDialog,
     indicator_settings: IndicatorSettingsDialog,
@@ -46,6 +45,32 @@ pub(super) struct State {
     recorded: Option<String>,
     /// The zone offset entry beside the open study's zone choices.
     zone_entry: Option<ZoneEntry>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            indicators: IndicatorDialog::new()
+                .with_factory(with_script_definitions(IndicatorFactory::new())),
+            indicator_settings: Default::default(),
+            settings_dialog: Default::default(),
+            settings: Default::default(),
+            symbol_search: Default::default(),
+            shortcuts: Default::default(),
+            script_editor: None,
+            script_open: false,
+            scripts: Default::default(),
+            recorded: None,
+            zone_entry: None,
+        }
+    }
+}
+
+/// `factory` rebuilding a script saved with an alert from the source it was saved with, so the
+/// alert keeps that version after the Script editor applies another under the same title.
+fn with_script_definitions(mut factory: IndicatorFactory) -> IndicatorFactory {
+    factory.set_definitions(egui_charts_scripting::defined_study);
+    factory
 }
 
 /// The offset a user types beside session zone choices.
@@ -81,9 +106,12 @@ impl Terminal {
     ///
     /// Studies registered in [`IndicatorFactory::PERSONAL`] appear under My scripts, those
     /// in [`IndicatorFactory::COMMUNITY`] under Community, and other studies under Built-ins.
+    /// The terminal passes [`egui_charts_scripting::defined_study`] to
+    /// [`IndicatorFactory::set_definitions`] of `factory`, so that alerts on scripts keep the
+    /// version they were created with.
     pub fn with_indicator_factory(mut self, factory: IndicatorFactory) -> Self {
-        self.studies.indicators =
-            std::mem::take(&mut self.studies.indicators).with_factory(factory);
+        self.studies.indicators = std::mem::take(&mut self.studies.indicators)
+            .with_factory(with_script_definitions(factory));
         self
     }
 
@@ -1210,6 +1238,71 @@ mod tests {
         assert!(terminal.chart_mut().undo());
         wait_for(&mut terminal, id, 11.0);
         wait_for(&mut terminal, chained, 110.0);
+    }
+
+    #[test]
+    fn script_alerts_keep_the_version_they_were_created_with() {
+        use egui_charts::model::{Alert, AlertCondition, AlertSource, AlertStatus, Timeframe};
+        use egui_charts::services::AlertEngine;
+        use egui_charts::ui::dialogs::AlertDialogAction;
+
+        let title = "Alert level";
+        let storage = Arc::new(MemoryStorage::default());
+        let make = |engine: Arc<AlertEngine>| {
+            let mut terminal = Terminal::new(Arc::new(TestFeed))
+                .with_symbol("AAPL")
+                .with_storage(storage.clone())
+                .with_alerts(engine);
+            for _ in 0..4 {
+                frame(&mut terminal, SIZE, vec![]);
+            }
+            terminal
+        };
+        let triggered = |terminal: &mut Terminal, engine: &AlertEngine| {
+            (0..20).any(|_| {
+                frame(terminal, SIZE, vec![]);
+                engine.alerts()[0].status == AlertStatus::Triggered
+            })
+        };
+
+        let engine = Arc::new(AlertEngine::new());
+        let mut terminal = make(engine.clone());
+        apply_editor_script(&mut terminal, title, "plot(\"Value\", 10.0);");
+        let (id, _) = terminal
+            .chart()
+            .indicators()
+            .find(|(_, study)| study.registered_name() == title)
+            .unwrap();
+        // Paused until the edit, so that it can only trigger on what the evaluator runs afterwards.
+        let mut alert = Alert::new("BTCUSD", AlertCondition::Above(5.0));
+        alert.timeframe = Some(Timeframe::Day1);
+        alert.source = AlertSource::Study {
+            id: id.0.to_string(),
+            output: 0,
+        };
+        alert.status = AlertStatus::Disabled;
+        terminal.run(Action::AlertDialog(AlertDialogAction::Create(Box::new(
+            alert,
+        ))));
+        apply_editor_script(&mut terminal, title, "plot(\"Value\", 1.0);");
+        assert!(terminal.flush_storage());
+        let mut saved = engine.alerts()[0].clone();
+        saved.status = AlertStatus::Active;
+
+        terminal.run(Action::AlertDialog(AlertDialogAction::Create(Box::new(
+            saved.clone(),
+        ))));
+        assert!(
+            triggered(&mut terminal, &engine),
+            "the alert calculates the script it was created with"
+        );
+
+        let engine = Arc::new(AlertEngine::new().with_alerts(vec![saved]));
+        let mut restarted = make(engine.clone());
+        assert!(
+            triggered(&mut restarted, &engine),
+            "a restarted terminal rebuilds the script the alert was created with"
+        );
     }
 
     #[test]

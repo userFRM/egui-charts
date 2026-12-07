@@ -40,6 +40,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - SVG snapshots retain Baseline fills and built-in drawings after repeated frames. ([#4762](https://github.com/userFRM/egui-charts/issues/4762))
 
+- Terminal alerts on a script study keep calculating the version of the script they were created with, also after a restart, when the Script editor applies an edited script under the same title. Before, they ran the latest script of that title. `Terminal::with_indicator_factory` gives the host's factory the same script rebuilding.
+
 ### Changed
 
 - `VolProfileSession` and `VolProfileSessionHd` have a Volume source input. The default, Candles, builds each session from finer candles where the host supplies them, otherwise from the chart's bars, so every profile covers its session's full price range; a candle's volume is up when it closes at or above its open. Trades keeps the earlier execution source, including its partial coverage note. Their profiles report `ProfileSource::Candles` and carry no source note. Migration: Saved `VolProfileSession` and `VolProfileSessionHd` studies keep reading executions: the study template upgrade sets their Volume source to Trades. Newly added studies read candles. Set Volume source to Candles to adopt the new default.
