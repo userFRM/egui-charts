@@ -84,6 +84,8 @@ pub struct Trading {
     /// restate the account and raise no notification.
     restating: bool,
     account: Option<Account>,
+    /// Effective permissions from the latest account or permissions report on this stream.
+    capabilities: Option<Capabilities>,
     account_id: String,
     orders: Vec<Order>,
     positions: Vec<Position>,
@@ -155,6 +157,7 @@ impl std::fmt::Debug for Trading {
             .field("connection", &self.connection)
             .field("restating", &self.restating)
             .field("account", &self.account)
+            .field("capabilities", &self.capabilities)
             .field("account_id", &self.account_id)
             .field("orders", &self.orders)
             .field("positions", &self.positions)
@@ -318,6 +321,7 @@ impl Default for Trading {
             connection: None,
             restating: false,
             account: None,
+            capabilities: None,
             account_id: String::new(),
             orders: Vec::new(),
             positions: Vec::new(),
@@ -497,6 +501,7 @@ impl Trading {
         self.quoted = None;
         self.protecting = None;
         self.account = None;
+        self.capabilities = None;
         self.connection = None;
         self.orders.clear();
         self.positions.clear();
@@ -516,10 +521,7 @@ impl Trading {
     /// The order types and features the account accepts; none before the broker reports them.
     /// A read-only account has no effective order permissions, including cancellation.
     pub fn capabilities(&self) -> Capabilities {
-        self.account
-            .as_ref()
-            .map(|account| account.capabilities)
-            .unwrap_or_default()
+        self.capabilities.unwrap_or_default()
     }
 
     /// Refresh the Hide menu's position, order and execution checks from [`display`](Self::display).
@@ -702,7 +704,7 @@ impl Trading {
         let Some(service) = &self.service else {
             return;
         };
-        if self.account.is_none() || !self.is_connected() {
+        if self.capabilities.is_none() || !self.is_connected() {
             return;
         }
         let key = self.request_key + 2;
@@ -733,6 +735,7 @@ mod tests {
     pub(super) struct Recorder {
         pub(super) account: &'static str,
         pub(super) state: Vec<AccountEvent>,
+        pub(super) state_only: bool,
         pub(super) brackets: bool,
         pub(super) partial_close: bool,
         pub(super) without_position_exits: bool,
@@ -763,11 +766,13 @@ mod tests {
                 take_profit_level_stops: self.brackets,
                 ..Capabilities::default()
             };
-            events.push(AccountEvent::Account(Account::new(
-                "USD",
-                0.0,
-                capabilities,
-            )));
+            if !self.state_only {
+                events.push(AccountEvent::Account(Account::new(
+                    "USD",
+                    0.0,
+                    capabilities,
+                )));
+            }
             self.state
                 .iter()
                 .for_each(|event| events.push(event.clone()));

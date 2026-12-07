@@ -12,6 +12,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
 
+- Brokers can report `AccountEvent::Capabilities` before a cash balance is known. A read-only account keeps its working orders visible without offering trading actions.
+
 - The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
 
 ### Fixed
