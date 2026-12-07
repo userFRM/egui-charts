@@ -10,7 +10,7 @@ use crate::tokens::DESIGN_TOKENS;
 use egui::{Color32, Pos2, Rect, Stroke};
 
 impl Drawing {
-    /// Standard and Schiff pitchforks and the pitchfan
+    /// Every pitchfork and the pitchfan
     pub(crate) fn render_pitchfork(&self, painter: &egui::Painter, chart_rect: Rect) {
         let color = Color32::from_rgba_unmultiplied(
             self.color[0],
@@ -30,52 +30,6 @@ impl Drawing {
                         Stroke::new(stroke::HAIRLINE, color),
                     );
                 }
-            }
-            return;
-        }
-
-        self.draw_fork(painter, chart_rect);
-    }
-
-    pub(crate) fn render_modified_schiff_pitchfork(
-        &self,
-        painter: &egui::Painter,
-        chart_rect: Rect,
-    ) {
-        // Modified Schiff moves the anchor point to midway between p0 and p1
-        if self.points.len() < 3 {
-            for &p in &self.points {
-                painter.circle_filled(
-                    p,
-                    DESIGN_TOKENS.rounding.sm,
-                    Color32::from_rgba_unmultiplied(
-                        self.color[0],
-                        self.color[1],
-                        self.color[2],
-                        self.color[3],
-                    ),
-                );
-            }
-            return;
-        }
-
-        self.draw_fork(painter, chart_rect);
-    }
-
-    pub(crate) fn render_inside_pitchfork(&self, painter: &egui::Painter, chart_rect: Rect) {
-        // Inside starts its tines at the second and third anchors.
-        if self.points.len() < 3 {
-            for &p in &self.points {
-                painter.circle_filled(
-                    p,
-                    DESIGN_TOKENS.rounding.sm,
-                    Color32::from_rgba_unmultiplied(
-                        self.color[0],
-                        self.color[1],
-                        self.color[2],
-                        self.color[3],
-                    ),
-                );
             }
             return;
         }
