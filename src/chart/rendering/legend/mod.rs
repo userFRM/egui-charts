@@ -631,7 +631,7 @@ impl<'a> Legend<'a> {
                         .paint_at(ui, more.shrink(2.0));
                     egui::Popup::menu(&more_response).show(|ui| {
                         if ui.button(l10n::text(ui.ctx(), "Copy symbol")).clicked() {
-                            ui.ctx().copy_text(self.symbol.to_owned());
+                            ui.ctx().copy_text(self.ticker().to_owned());
                             ui.close();
                         }
                         if ui.button(l10n::text(ui.ctx(), "Copy values")).clicked() {
@@ -1017,13 +1017,25 @@ impl<'a> Legend<'a> {
         )
     }
 
+    /// The ticker the title falls back to and Copy symbol copies: the chart's symbol, else the
+    /// instrument's.
+    fn ticker(&self) -> &'a str {
+        if self.symbol.is_empty() {
+            self.instrument
+                .map_or("", |instrument| instrument.symbol.as_str())
+        } else {
+            self.symbol
+        }
+    }
+
     fn title(&self) -> String {
         let instrument = self.instrument;
         [
             if self.title_as_description {
                 instrument
                     .and_then(|i| i.description.as_deref())
-                    .unwrap_or(self.symbol)
+                    .filter(|description| !description.is_empty())
+                    .unwrap_or(self.ticker())
             } else {
                 instrument.map_or(self.symbol, |i| i.symbol.as_str())
             },
@@ -1938,6 +1950,92 @@ mod tests {
                 frame(vec![enter(false)]);
                 assert_eq!(action, Some(expected), "visible: {series_visible}");
             }
+        }
+    }
+
+    /// A legend without a symbol titles the series and copies its ticker from the instrument;
+    /// a description still takes the title's place.
+    #[cfg(feature = "icons")]
+    #[test]
+    fn instrument_ticker_titles_and_copies_without_a_symbol() {
+        use egui::{Event, Key, OutputCommand, PointerButton};
+        let bar = Bar::new(
+            Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            100.0,
+            110.0,
+            90.0,
+            95.0,
+            1.0,
+        );
+        for (description, title) in [
+            (None, "ESM26 · CME"),
+            (Some("E-mini S&P 500"), "E-mini S&P 500 · CME"),
+        ] {
+            let mut instrument = Instrument::new("ESM26").with_exchange("CME");
+            instrument.description = description.map(str::to_owned);
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            // Whether the title is painted, the centre of the Copy symbol button and the
+            // commands of one frame.
+            let frame = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut legend = Legend::new("", "", &bar);
+                        legend.instrument = Some(&instrument);
+                        legend.show(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+                    },
+                );
+                let titled = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(text) if text.galley.text() == title)
+                });
+                let copy = output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .and_then(|update| {
+                        update
+                            .nodes
+                            .iter()
+                            .find(|(_, node)| node.label() == Some("Copy symbol"))
+                    })
+                    .and_then(|(_, node)| node.bounds())
+                    .map(|b| Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0));
+                let commands = std::mem::take(&mut output.platform_output.commands);
+                output.drop_without_applying_deltas();
+                (titled, copy, commands)
+            };
+            let key = |key, pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            assert!(frame(vec![]).0, "{title}");
+            // Tab stops: the title, the flag, then the more button, which Enter opens.
+            for _ in 0..3 {
+                frame(vec![key(Key::Tab, true)]);
+                frame(vec![key(Key::Tab, false)]);
+            }
+            frame(vec![key(Key::Enter, true)]);
+            let copy = frame(vec![key(Key::Enter, false)]).1.expect("Copy symbol");
+            let click = |pressed| Event::PointerButton {
+                pos: copy,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![Event::PointerMoved(copy)]);
+            frame(vec![click(true)]);
+            assert_eq!(
+                frame(vec![click(false)]).2,
+                [OutputCommand::CopyText("ESM26".into())],
+                "{title}"
+            );
         }
     }
 }
