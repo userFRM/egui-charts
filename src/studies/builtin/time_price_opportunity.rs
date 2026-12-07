@@ -60,6 +60,33 @@ type MadeFor = (usize, usize, Option<(usize, usize)>);
 /// are.
 type ProfileEdits<T> = (Option<MadeFor>, Vec<T>);
 
+fn profile_edits<T>(
+    text: &str,
+    parse: fn(&str) -> Option<Vec<T>>,
+    format: &str,
+) -> Result<ProfileEdits<T>, String> {
+    let (made_for, list) = if let Some((header, list)) = text.split_once('|') {
+        let mut fields = header.split(',').map(str::parse::<usize>);
+        let header = match (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
+            (Some(Ok(minutes)), Some(Ok(ticks)), None, None, None) => (minutes, ticks, None),
+            (Some(Ok(minutes)), Some(Ok(ticks)), Some(Ok(period)), Some(Ok(count)), None) => {
+                (minutes, ticks, Some((period, count)))
+            }
+            _ => return Err("use two or four whole numbers before |".into()),
+        };
+        (Some(header), list)
+    } else {
+        (None, text)
+    };
+    Ok((made_for, parse(list).ok_or(format)?))
+}
+
 /// Each session's TPO profile on the price pane, starting at the session's first bar, with its
 /// point of control, value area and initial balance.
 ///
@@ -164,6 +191,22 @@ impl TimePriceOpportunity {
             ),
             ("splits".into(), text(splits.iter().map(instant).collect())),
         ]
+    }
+
+    fn composites(text: &str) -> Result<ProfileEdits<RangeInclusive<DateTime<Utc>>>, String> {
+        profile_edits(
+            text,
+            Self::parse_composites,
+            "use ordered RFC 3339 start/end pairs separated by semicolons",
+        )
+    }
+
+    fn splits(text: &str) -> Result<ProfileEdits<DateTime<Utc>>, String> {
+        profile_edits(
+            text,
+            Self::parse_splits,
+            "use RFC 3339 timestamps separated by semicolons",
+        )
     }
 
     /// Ranges of a `composites` list, or `None` when one is not `<start>/<end>` in order.
@@ -931,13 +974,19 @@ impl Indicator for TimePriceOpportunity {
         for (id, value) in
             Self::profile_edit_inputs(Some(made_for), &self.config.composites, &self.config.splits)
         {
-            let label = if id == "composites" {
+            let merged = id == "composites";
+            let label = if merged {
                 "Merged profiles"
             } else {
                 "Profile splits"
             };
             inputs.push(
                 StudyInput::new(id, label, value, InputKind::Text)
+                    .with_text_validator(if merged {
+                        |text, _| Self::composites(text).map(drop)
+                    } else {
+                        |text, _| Self::splits(text).map(drop)
+                    })
                     .with_default(InputValue::Text(String::new()))
                     .shown_when("display", Vec::new()),
             );
@@ -1115,33 +1164,16 @@ impl Indicator for TimePriceOpportunity {
                 }
             }
             ("composites" | "splits", InputValue::Text(text)) => {
-                let rejected = || crate::studies::StudyError::rejected(&self.inputs(), id);
-                let (made_for, text) = match text.split_once('|') {
-                    Some((made_for, list)) => {
-                        let fields = made_for
-                            .split(',')
-                            .map(str::parse::<usize>)
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|_| rejected())?;
-                        let made_for = match fields.as_slice() {
-                            [minutes, ticks] => (*minutes, *ticks, None),
-                            [minutes, ticks, period, count] => {
-                                (*minutes, *ticks, Some((*period, *count)))
-                            }
-                            _ => return Err(rejected()),
-                        };
-                        (Some(made_for), list)
-                    }
-                    None => (None, text.as_str()),
+                let rejected = |reason| crate::studies::StudyError::InvalidInput {
+                    id: id.into(),
+                    reason,
                 };
                 if id == "composites" {
-                    self.composites =
-                        (made_for, Self::parse_composites(text).ok_or_else(rejected)?);
+                    self.composites = Self::composites(&text).map_err(rejected)?;
                 } else {
-                    let mut instants = Self::parse_splits(text).ok_or_else(rejected)?;
-                    instants.sort_unstable();
-                    instants.dedup();
-                    self.splits = (made_for, instants);
+                    self.splits = Self::splits(&text).map_err(rejected)?;
+                    self.splits.1.sort_unstable();
+                    self.splits.1.dedup();
                 }
             }
             _ => return Err(crate::studies::StudyError::rejected(&self.inputs(), id)),
