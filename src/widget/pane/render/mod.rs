@@ -479,23 +479,7 @@ impl Chart {
                 .iter()
                 .map(|at| {
                     let item = &self.price_series[*at];
-                    let close = match self.readout_index {
-                        Some(bar) => self.series_close_at(item, bar),
-                        None => crate::model::last_with_value(&item.bars).map(|bar| bar.close),
-                    };
-                    (
-                        item.id,
-                        crate::widget::series::SeriesLegend::new(
-                            item,
-                            close,
-                            self.series_label_formatter(
-                                item.id,
-                                crate::scales::PriceScaleMode::Normal,
-                            ),
-                            self.series_map(item, panel_rect).price_precision(),
-                            self.series_map(item, panel_rect).thousands_sep(),
-                        ),
-                    )
+                    (item.id, self.series_legend(item, panel_rect))
                 })
                 .collect();
             let pane_plot = Rect::from_x_y_ranges(plot.x_range(), panel_rect.y_range());

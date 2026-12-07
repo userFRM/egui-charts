@@ -4091,14 +4091,7 @@ impl Chart {
         );
         // Taken again after the status line's mutable use of the chart.
         let visible_data = self.state.visible_data();
-        let (legend_bottom, overlay_remove) = self.paint_secondary_legend(
-            ui,
-            shown.id,
-            &painter,
-            price_rect,
-            status_line.bottom + 4.0,
-            self.main_pane_series(),
-        );
+        let legend_bottom = status_line.bottom + 4.0;
         #[cfg(feature = "studies")]
         if let Some((step, tick, profiles, shown)) = &execution_profiles {
             for profile in &profiles[*shown..] {
@@ -4769,9 +4762,6 @@ impl Chart {
         }
         if let Some((id, action)) = status_line.series {
             self.apply_series_action(id, action);
-        }
-        if let Some(id) = overlay_remove {
-            self.user_action(|chart| chart.remove_series(id));
         }
         // The pane layout reads it to maximize or restore the price pane.
         self.price_plot_double_click = response.double_clicked()

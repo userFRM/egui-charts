@@ -1,5 +1,5 @@
 //! The main pane's status line: the symbol's title and marks, its quotes, the values of the
-//! bar the readout selects and the rows of the studies on the price pane.
+//! bar the readout selects and the rows of the studies and added series on the price pane.
 
 use super::Chart;
 use crate::chart::rendering::{self, SeriesAction, StudyAction};
@@ -31,7 +31,7 @@ pub(super) struct StatusLineFrame<'a> {
 pub(super) struct StatusLine {
     /// A study row's control.
     pub(super) study: Option<StudyAction>,
-    /// A title control, with the series it acts on.
+    /// A title or added series row control, with the series it acts on.
     pub(super) series: Option<(SeriesId, SeriesAction)>,
     /// The bottom of the status line's last row.
     pub(super) bottom: f32,
@@ -39,8 +39,8 @@ pub(super) struct StatusLine {
 
 impl Chart {
     /// Paints the main pane's status line: the symbol, its status and quotes, the bar the
-    /// readout selects with its studies' values. Without bars it shows every field that needs
-    /// none.
+    /// readout selects with its studies' values, and the added series' rows. Without bars it
+    /// shows every field that needs none.
     pub(super) fn show_status_line(
         &mut self,
         ui: &mut Ui,
@@ -163,6 +163,19 @@ impl Chart {
         legend.session_close = session_close;
         legend.bar_index = selected;
         legend.studies = self.rendered_studies().indicators();
+        // The added series in the price pane, hidden ones included so they can be shown again.
+        let main_pane = self.main_series_pane();
+        let series_rows: Vec<_> = self
+            .price_series
+            .iter()
+            .filter(|item| self.series_pane(item.id) == Some(main_pane))
+            .map(|item| {
+                let row: Box<dyn crate::studies::Indicator> =
+                    Box::new(self.series_legend(item, frame.price_rect));
+                (item.id, row)
+            })
+            .collect();
+        legend.series_rows = &series_rows;
         legend.show_volume =
             values && self.chart_type.supports_volume() && self.config.show_legend_volume;
         #[cfg(feature = "ui")]
@@ -170,7 +183,10 @@ impl Chart {
             legend.quantity = order_quantity.map(|quantity| (quantity, order_quantity_text));
             legend.presets = order_presets;
         }
-        let ((quote_action, study_settings, bottom, quantity, main_action, preset), panel) = ui
+        let (
+            (quote_action, study_settings, bottom, quantity, main_action, preset, series_row),
+            panel,
+        ) = ui
             .push_id(frame.id, |ui| {
                 let result = legend.show_with_colors(
                     ui,
@@ -241,7 +257,9 @@ impl Chart {
         let _ = preset;
         StatusLine {
             study: study_settings,
-            series: main_action.map(|action| (SeriesId::MAIN, action)),
+            series: main_action
+                .map(|action| (SeriesId::MAIN, action))
+                .or(series_row),
             bottom,
         }
     }

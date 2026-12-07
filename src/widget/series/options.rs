@@ -344,10 +344,10 @@ impl PriceSeries {
     }
 }
 
-/// A host series as a member of a pane below or above the price pane, which supplies the
-/// pane's legend row and its controls. The chart type renderer draws the bars, so the study
-/// holds no values to plot; its output reports the close at the crosshair, or the last close,
-/// at every bar.
+/// A host series' row in a legend, in a pane of its own or in the price pane's status line,
+/// which supplies the row's name, value and controls. The chart type renderer draws the bars, so
+/// the study holds no values to plot; its output reports the close at the crosshair, or the
+/// last close, at every bar.
 #[derive(Clone)]
 pub(in crate::widget) struct SeriesLegend {
     name: String,
@@ -359,6 +359,8 @@ pub(in crate::widget) struct SeriesLegend {
     precision: Option<usize>,
     /// Groups the thousands of built-in prices, from the series' price scale.
     thousands_sep: Option<char>,
+    /// Whether the series is shown: a hidden one keeps its row, without a value.
+    visible: bool,
 }
 
 impl SeriesLegend {
@@ -383,6 +385,7 @@ impl SeriesLegend {
             precision,
             thousands_sep,
             values: IndicatorValues::default(),
+            visible: item.visible,
         }
     }
 }
@@ -437,6 +440,10 @@ impl Indicator for SeriesLegend {
     }
 
     fn set_visible(&mut self, _visible: bool) {}
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
 
     fn clone_box(&self) -> Box<dyn Indicator> {
         Box::new(self.clone())
