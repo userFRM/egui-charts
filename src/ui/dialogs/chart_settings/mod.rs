@@ -82,6 +82,9 @@ pub struct SettingsDialog {
     price_targets_offered: bool,
     /// Whether regular/extended and overnight hours can be chosen.
     hours_offered: (bool, bool),
+    /// Whether the chart's instrument is futures, whose session backgrounds are one
+    /// electronic-hours fill.
+    futures_hours: bool,
     /// The axis font family the dialog was opened with, shown while the settings hold none.
     opened_font_family: Option<egui::FontFamily>,
     /// The precision the dialog was opened with, listed while the list lacks it.
@@ -115,7 +118,7 @@ struct ColorPickerStates {
     price_target_positive: ColorPickerState,
     price_target_negative: ColorPickerState,
     prev_close_line: ColorPickerState,
-    session_background: [ColorPickerState; 3],
+    session_background: [ColorPickerState; 4],
 }
 
 impl Default for SettingsDialog {
@@ -195,6 +198,7 @@ impl SettingsDialog {
             release_depth_history: false,
             price_targets_offered: true,
             hours_offered: (true, true),
+            futures_hours: false,
             opened_font_family: None,
             opened_precision: PrecisionMode::Default,
             loaded_margins: (0.0, 0.0),
@@ -241,6 +245,8 @@ impl SettingsDialog {
     /// Before the first call, everything is offered. Hidden controls retain their saved values.
     /// The Symbol tab omits Session for an instrument without trading hours and offers overnight
     /// hours with overnight windows or while chosen; no instrument offers regular and extended hours.
+    /// A futures instrument's Session backgrounds offer one electronic trading hours row in place
+    /// of the pre-market, post-market and overnight rows.
     pub fn set_feed_capabilities(
         &mut self,
         capabilities: Option<&crate::data::FeedCapabilities>,
@@ -273,6 +279,9 @@ impl SettingsDialog {
                 instrument.and_then(|instrument| instrument.session.as_ref()),
             ),
         );
+        self.futures_hours = instrument.is_some_and(|instrument| {
+            instrument.symbol_type == Some(crate::model::SymbolType::Futures)
+        });
         if !self.order_flow_layers.iter().any(|available| *available)
             && self.active_tab == SettingsTab::OrderFlow
         {
@@ -493,13 +502,17 @@ impl SettingsDialog {
     /// Trading and Alerts groups, dividend adjustment and the history needed for futures data
     /// choices apply on Ok only. Depth retention also applies on Ok, preserving held columns
     /// and live sampling while editing. Call every frame from opening until closing with the same
-    /// chart; after [`Self::close`] the next call restores it.
+    /// chart; after [`Self::close`] the next call restores it. The Symbol tab offers the session
+    /// backgrounds of `chart`'s instrument kind.
     pub fn show_preview_for_chart(
         &mut self,
         ctx: &Context,
         theme: &Theme,
         chart: &mut crate::widget::Chart,
     ) -> SettingsAction {
+        self.futures_hours = chart.instrument().is_some_and(|instrument| {
+            instrument.symbol_type == Some(crate::model::SymbolType::Futures)
+        });
         let action = self.show(ctx, theme);
         if !self.is_open {
             if self.previewed.take().is_some() {
@@ -1310,6 +1323,26 @@ mod tests {
                 assert_eq!(saved.crosshair.color, Color32::PLACEHOLDER);
                 settings.apply_to_chart(&mut chart).unwrap();
                 let actual = ChartSettingsState::from_chart(&chart);
+                // New charts and Reset draw candle borders and a half-opaque status line backdrop.
+                for (state, at) in [(&expected, "new chart"), (&actual, "reset")] {
+                    assert_eq!(
+                        (
+                            state.candle_colors.show_border,
+                            state.status_line.show_indicator_background,
+                            state.status_line.indicator_background_opacity,
+                        ),
+                        (true, true, 50),
+                        "{preset} {at}"
+                    );
+                }
+                assert_eq!(
+                    (
+                        chart.config().candle_border_width,
+                        chart.config().indicator_backdrop_opacity
+                    ),
+                    (1.0, 0.5),
+                    "{preset}"
+                );
                 assert_eq!(actual.conflation, expected.conflation, "{preset}");
                 let scales = &actual.scales_and_lines;
                 assert_eq!(
@@ -2999,6 +3032,7 @@ mod tests {
                 modifiers: Default::default(),
             });
             harness.run();
+            assert!(harness.query_by_label("Electronic trading hours").is_none());
             harness
                 .get_by_role_and_label(Role::ColorWell, "#FF00FF")
                 .click();
@@ -3056,6 +3090,169 @@ mod tests {
             };
             assert_eq!(settings.session_background, saved.session_background);
         }
+    }
+
+    /// A futures instrument gets one Electronic trading hours row through `show_preview_for_chart`,
+    /// without the stock phase rows; colour (keeping opacity) and switch reach saved settings and
+    /// the chart while Cancel keeps the chart, and checking the row lifts a saved master switch.
+    #[test]
+    fn futures_session_background_is_one_electronic_row() {
+        use crate::model::{Instrument, Session, SessionWindow, SymbolType};
+        use crate::widget::settings::SessionBackgroundSettings;
+        use chrono::{NaiveTime, Weekday::*};
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+        let weekdays = [Mon, Tue, Wed, Thu, Fri];
+        let futures_instrument = || {
+            Instrument::new("ESZ2026")
+                .with_symbol_type(SymbolType::Futures)
+                .with_session(
+                    Session::new([SessionWindow::new(weekdays, at(9, 30), at(16, 0))])
+                        .with_extended_windows([SessionWindow::new(
+                            weekdays,
+                            at(16, 0),
+                            at(9, 30),
+                        )]),
+                )
+        };
+        let default_color = Color32::from_rgba_unmultiplied(33, 150, 243, 20);
+        let scroll =
+            |harness: &mut Harness<'_, (SettingsDialog, crate::widget::Chart, SettingsAction)>| {
+                harness.hover_at(Pos2::new(900.0, 450.0));
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: Vec2::new(0.0, -250.0),
+                    modifiers: Default::default(),
+                });
+                harness.run();
+            };
+
+        for accept in [false, true] {
+            let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+            chart.set_chart_type(crate::model::ChartType::Line);
+            chart.set_instrument(Some(futures_instrument()));
+            assert_eq!(chart.config().electronic_hours_color, default_color);
+            assert!(chart.config().shade_electronic_hours);
+            let mut dialog = SettingsDialog::new();
+            dialog.set_control_visible(Control::Templates, false);
+            dialog.open(ChartSettingsState::from_chart(&chart));
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(1440.0, 900.0))
+                .allow_missing_glyphs()
+                .with_context_setup(|ctx| {
+                    egui_extras::install_image_loaders(ctx);
+                    crate::theme::apply_to_egui(ctx, &Theme::light());
+                })
+                .build_ui_state(
+                    move |ui, (dialog, chart, action): &mut (SettingsDialog, _, _)| {
+                        let next = dialog.show_preview_for_chart(ui.ctx(), &Theme::light(), chart);
+                        if !matches!(next, SettingsAction::None) {
+                            *action = next;
+                        }
+                    },
+                    (dialog, chart, SettingsAction::None),
+                );
+            harness.run();
+            scroll(&mut harness);
+            for absent in [
+                "Pre-market",
+                "Post-market",
+                "Overnight",
+                "Highlight extended sessions",
+            ] {
+                assert!(harness.query_by_label(absent).is_none(), "{absent}");
+            }
+            assert!(harness.query_by_label("Electronic trading hours").is_some());
+            let [r, g, b, _] = default_color.to_srgba_unmultiplied();
+            harness
+                .get_by_role_and_label(Role::ColorWell, &format!("#{r:02X}{g:02X}{b:02X}"))
+                .click();
+            harness.run();
+            harness
+                .get_by_role_and_label(Role::ColorWell, "#311B92")
+                .click();
+            harness.run();
+            harness.get_by_label("Electronic trading hours").click();
+            harness.run();
+            if !accept {
+                harness.get_by_label("Cancel").click();
+                harness.run();
+                assert!(matches!(harness.state().2, SettingsAction::Cancel));
+                assert_eq!(
+                    harness.state().1.config().electronic_hours_color,
+                    default_color
+                );
+                assert!(harness.state().1.config().shade_electronic_hours);
+                continue;
+            }
+            harness.get_by_label("Ok").click();
+            harness.run();
+            let SettingsAction::Apply(settings) = &harness.state().2 else {
+                panic!("Ok must accept");
+            };
+            let saved: ChartSettingsState =
+                serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+            let chosen = saved.session_background.as_ref().unwrap();
+            assert_eq!(
+                chosen.electronic_hours_color,
+                Color32::from_rgba_unmultiplied(49, 27, 146, 20)
+            );
+            assert!(!chosen.shade_electronic_hours);
+            assert!(chosen.show_extended_hours);
+            let defaults = SessionBackgroundSettings::default();
+            assert_eq!(chosen.extended_hours_color, defaults.extended_hours_color);
+            assert_eq!(chosen.premarket_color, defaults.premarket_color);
+            assert_eq!(chosen.postmarket_color, defaults.postmarket_color);
+            assert_eq!(chosen.shade_premarket, defaults.shade_premarket);
+            assert_eq!(chosen.shade_postmarket, defaults.shade_postmarket);
+            assert_eq!(chosen.shade_overnight, defaults.shade_overnight);
+            assert_eq!(chosen.overnight_hours_color, defaults.overnight_hours_color);
+            saved.apply_to_chart(&mut harness.state_mut().1).unwrap();
+            assert_eq!(
+                ChartSettingsState::from_chart(&harness.state().1).session_background,
+                Some(chosen.clone())
+            );
+        }
+
+        // A saved futures chart with the master switch off starts unchecked; checking lifts both.
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        chart.set_chart_type(crate::model::ChartType::Line);
+        chart.set_instrument(Some(futures_instrument()));
+        chart.config_mut().show_extended_hours = false;
+        let mut dialog = SettingsDialog::new();
+        dialog.set_control_visible(Control::Templates, false);
+        dialog.open(ChartSettingsState::from_chart(&chart));
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .with_context_setup(|ctx| {
+                egui_extras::install_image_loaders(ctx);
+                crate::theme::apply_to_egui(ctx, &Theme::light());
+            })
+            .build_ui_state(
+                move |ui, (dialog, chart, action): &mut (SettingsDialog, _, _)| {
+                    let next = dialog.show_preview_for_chart(ui.ctx(), &Theme::light(), chart);
+                    if !matches!(next, SettingsAction::None) {
+                        *action = next;
+                    }
+                },
+                (dialog, chart, SettingsAction::None),
+            );
+        harness.run();
+        scroll(&mut harness);
+        harness.get_by_label("Electronic trading hours").click();
+        harness.run();
+        harness.get_by_label("Ok").click();
+        harness.run();
+        let SettingsAction::Apply(settings) = &harness.state().2 else {
+            panic!("Ok must accept");
+        };
+        let chosen = settings.session_background.as_ref().unwrap();
+        assert!(chosen.show_extended_hours && chosen.shade_electronic_hours);
     }
 
     /// Choosing a thousands separator on the Scales and lines tab groups the digits of the last

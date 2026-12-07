@@ -180,13 +180,47 @@ impl SettingsDialog {
                         );
                     }
                     let label_width = Self::label_width(ui, theme);
+                    let mut bar_colors = if bars {
+                        let style = &self
+                            .settings
+                            .chart_type_params
+                            .as_ref()
+                            .expect("bars controls above ensure chart_type_params")
+                            .styles
+                            .bars;
+                        let shown = [
+                            crate::model::or_candle(
+                                style.up_color,
+                                self.settings.candle_colors.body_up,
+                            ),
+                            crate::model::or_candle(
+                                style.down_color,
+                                self.settings.candle_colors.body_down,
+                            ),
+                        ];
+                        if !self.color_picker_states.body_up.is_open {
+                            self.color_picker_states.body_up.sel_color = shown[0];
+                        }
+                        if !self.color_picker_states.body_down.is_open {
+                            self.color_picker_states.body_down.sel_color = shown[1];
+                        }
+                        shown
+                    } else {
+                        [Color32::TRANSPARENT; 2]
+                    };
+                    let mut bar_picked = [false; 2];
                     let colors = &mut self.settings.candle_colors;
                     let pickers = &mut self.color_picker_states;
+                    let [bar_up, bar_down] = &mut bar_colors;
                     for (label, shown, [up, down], [up_picker, down_picker], [up_id, down_id]) in [
                         (
                             if bars { "Up and down colors" } else { "Body" },
                             &mut colors.show_body,
-                            [&mut colors.body_up, &mut colors.body_down],
+                            if bars {
+                                [bar_up, bar_down]
+                            } else {
+                                [&mut colors.body_up, &mut colors.body_down]
+                            },
                             [&mut pickers.body_up, &mut pickers.body_down],
                             ["body_up", "body_down"],
                         ),
@@ -232,29 +266,104 @@ impl SettingsDialog {
                                 DESIGN_TOKENS.sizing.settings_dialog.button_height;
                             ui.add_enabled_ui(!candles || *shown, |ui| {
                                 ui.label_inputs_by(checkbox.id, |ui| {
-                                    for (color, picker, id) in
+                                    for (side, (color, picker, id)) in
                                         [(up, up_picker, up_id), (down, down_picker, down_id)]
+                                            .into_iter()
+                                            .enumerate()
                                     {
-                                        pick_color(ui, picker, id, color);
+                                        if pick_color(ui, picker, id, color) && bars {
+                                            bar_picked[side] = true;
+                                        }
                                     }
                                 });
                             });
                         });
                         ui.add_space(theme.spacing.sm);
                     }
-                    if bars {
-                        styled_checkbox(
-                            ui,
-                            &mut self
-                                .settings
-                                .chart_type_params
-                                .get_or_insert_with(Default::default)
-                                .styles
-                                .bars
-                                .thin_bars,
-                            "Thin bars",
-                            theme.ui.text,
+                    if kind == crate::model::ChartType::Candles {
+                        let style = self.settings.chart_type_params.as_ref().map_or_else(
+                            crate::model::CandlesStyle::default,
+                            |params| params.styles.candles,
                         );
+                        let colors = self.settings.candle_colors.clone();
+                        for (row, label, enabled, values, completed) in [
+                            (
+                                0,
+                                "Forming candle",
+                                colors.show_body,
+                                [style.forming_up, style.forming_down],
+                                [colors.body_up, colors.body_down],
+                            ),
+                            (
+                                1,
+                                "Forming border",
+                                colors.show_border,
+                                [style.forming_border_up, style.forming_border_down],
+                                [colors.border_up, colors.border_down],
+                            ),
+                        ] {
+                            ui.horizontal(|ui| {
+                                let label = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(label_width, CANDLE_ROW_HEIGHT),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(label_width);
+                                            ui.label(
+                                                RichText::new(l10n::text(ui.ctx(), label))
+                                                    .size(theme.text.title)
+                                                    .color(theme.ui.text),
+                                            )
+                                        },
+                                    )
+                                    .inner;
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.spacing_mut().interact_size.y =
+                                    DESIGN_TOKENS.sizing.settings_dialog.button_height;
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.label_inputs_by(label.id, |ui| {
+                                        for (side, (value, completed)) in
+                                            values.into_iter().zip(completed).enumerate()
+                                        {
+                                            let mut shown =
+                                                crate::model::or_candle(value, completed);
+                                            if crate::ui::dialogs::series_settings::SymbolTab::color_picker(
+                                                ui, &mut shown,
+                                            ) {
+                                                let target = &mut self
+                                                    .settings
+                                                    .chart_type_params
+                                                    .get_or_insert_with(Default::default)
+                                                    .styles
+                                                    .candles;
+                                                match (row, side) {
+                                                    (0, 0) => target.forming_up = shown,
+                                                    (0, _) => target.forming_down = shown,
+                                                    (_, 0) => target.forming_border_up = shown,
+                                                    _ => target.forming_border_down = shown,
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(theme.spacing.sm);
+                        }
+                    }
+                    if bars {
+                        let style = &mut self
+                            .settings
+                            .chart_type_params
+                            .get_or_insert_with(Default::default)
+                            .styles
+                            .bars;
+                        if bar_picked[0] {
+                            style.up_color = bar_colors[0];
+                        }
+                        if bar_picked[1] {
+                            style.down_color = bar_colors[1];
+                        }
+                        styled_checkbox(ui, &mut style.thin_bars, "Thin bars", theme.ui.text);
                     }
 
                     ui.add_space(ui.active_theme().spacing.xxl);
@@ -320,12 +429,6 @@ impl SettingsDialog {
                     let mut background =
                         self.settings.session_background.clone().unwrap_or_default();
                     let before = background.clone();
-                    styled_checkbox(
-                        ui,
-                        &mut background.show_extended_hours,
-                        "Highlight extended sessions",
-                        theme.ui.text,
-                    );
                     let fallback = |color, opacity| {
                         if color == Color32::PLACEHOLDER {
                             theme.ui.accent.linear_multiply(opacity)
@@ -333,29 +436,15 @@ impl SettingsDialog {
                             color
                         }
                     };
-                    let shared = background.extended_hours_color;
                     let label_width = Self::label_width(ui, theme);
-                    ui.add_enabled_ui(background.show_extended_hours, |ui| {
-                        for (index, label, mut color, shown) in [
-                            (
-                                0,
-                                "Pre-market",
-                                background.premarket_color.unwrap_or(shared),
-                                &mut background.shade_premarket,
-                            ),
-                            (
-                                1,
-                                "Post-market",
-                                background.postmarket_color.unwrap_or(shared),
-                                &mut background.shade_postmarket,
-                            ),
-                            (
-                                2,
-                                "Overnight",
-                                background.overnight_hours_color,
-                                &mut background.shade_overnight,
-                            ),
-                        ] {
+                    let pickers = &mut self.color_picker_states.session_background;
+                    let mut draw_row =
+                        |ui: &mut Ui,
+                         index: usize,
+                         label: &str,
+                         shown: &mut bool,
+                         color: &mut Color32| {
+                            let mut picked = false;
                             ui.horizontal(|ui| {
                                 let label = ui
                                     .allocate_ui_with_layout(
@@ -377,32 +466,79 @@ impl SettingsDialog {
                                         DESIGN_TOKENS.sizing.settings_dialog.button_height;
                                     ui.add_enabled_ui(*shown, |ui| {
                                         ui.label_inputs_by(label.id, |ui| {
-                                            let picker = &mut self
-                                                .color_picker_states
-                                                .session_background[index];
+                                            let picker = &mut pickers[index];
                                             picker.sel_color = fallback(
-                                                color,
+                                                *color,
                                                 if index == 2 { 0.16 } else { 0.08 },
                                             );
-                                            if pick_color(
+                                            picked = pick_color(
                                                 ui,
                                                 picker,
                                                 &format!("session_background_{index}"),
-                                                &mut color,
-                                            ) {
-                                                match index {
-                                                    0 => background.premarket_color = Some(color),
-                                                    1 => background.postmarket_color = Some(color),
-                                                    _ => background.overnight_hours_color = color,
-                                                }
-                                            }
+                                                color,
+                                            );
                                         });
                                     });
                                 });
                             });
                             ui.add_space(ui.active_theme().spacing.sm);
+                            picked
+                        };
+                    if self.futures_hours {
+                        let mut shown =
+                            background.show_extended_hours && background.shade_electronic_hours;
+                        let was = shown;
+                        let mut color = background.electronic_hours_color;
+                        if draw_row(ui, 3, "Electronic trading hours", &mut shown, &mut color) {
+                            background.electronic_hours_color = color;
                         }
-                    });
+                        if shown != was {
+                            if shown {
+                                background.show_extended_hours = true;
+                                background.shade_electronic_hours = true;
+                            } else {
+                                background.shade_electronic_hours = false;
+                            }
+                        }
+                    } else {
+                        styled_checkbox(
+                            ui,
+                            &mut background.show_extended_hours,
+                            "Highlight extended sessions",
+                            theme.ui.text,
+                        );
+                        let shared = background.extended_hours_color;
+                        ui.add_enabled_ui(background.show_extended_hours, |ui| {
+                            for (index, label, mut color, shown) in [
+                                (
+                                    0,
+                                    "Pre-market",
+                                    background.premarket_color.unwrap_or(shared),
+                                    &mut background.shade_premarket,
+                                ),
+                                (
+                                    1,
+                                    "Post-market",
+                                    background.postmarket_color.unwrap_or(shared),
+                                    &mut background.shade_postmarket,
+                                ),
+                                (
+                                    2,
+                                    "Overnight",
+                                    background.overnight_hours_color,
+                                    &mut background.shade_overnight,
+                                ),
+                            ] {
+                                if draw_row(ui, index, label, shown, &mut color) {
+                                    match index {
+                                        0 => background.premarket_color = Some(color),
+                                        1 => background.postmarket_color = Some(color),
+                                        _ => background.overnight_hours_color = color,
+                                    }
+                                }
+                            }
+                        });
+                    }
                     if background != before {
                         self.settings.session_background = Some(background);
                     }
@@ -1270,7 +1406,10 @@ mod tests {
                         let wick = painted.iter().any(|s| matches!(s, Shape::LineSegment { points, stroke }
                             if plot.contains(points[0]) && points[0].x == points[1].x && stroke.color == style.wick_up));
                         assert_eq!(body, style.show_body);
-                        assert_eq!(border, style.show_border && style.border_up != style.body_up);
+                        assert_eq!(
+                            border,
+                            style.show_border && (style.border_up != style.body_up || !style.show_body)
+                        );
                         assert_eq!(wick, style.show_wick);
                     };
                     let painted = crate::widget::test_frames::shapes(&ctx, &mut chart, 0.5, vec![]);
@@ -1733,8 +1872,13 @@ mod tests {
                     let ctx = Context::default();
                     crate::theme::apply_to_egui(&ctx, &theme);
                     let mut chart = chart_of(ChartType::Bars, &bars);
+                    let mut base = BarsStyle::default();
+                    (base.up_color, base.down_color) = (up, down);
+                    let mut initial = chart.chart_type_params().clone();
+                    initial.styles.bars = base.clone();
+                    chart.set_chart_type_params(initial);
                     edit(&ctx, &mut chart, &theme, &[label], accept);
-                    let mut expected = BarsStyle::default();
+                    let mut expected = base.clone();
                     if accept {
                         change(&mut expected);
                     }
@@ -1781,7 +1925,7 @@ mod tests {
                         )
                         .unwrap();
                         assert!(chart.undo());
-                        assert_eq!(chart.chart_type_params().styles.bars, BarsStyle::default());
+                        assert_eq!(chart.chart_type_params().styles.bars, base);
                         assert!(chart.redo());
                         chart.restore(&saved).unwrap();
                         assert_eq!(chart.chart_type_params().styles.bars, expected);
@@ -2307,7 +2451,7 @@ mod tests {
     /// Renko bricks and Line Break lines without border colours of their own are outlined in the
     /// rising and falling body colours at full opacity, and the Border row starts from them, so a
     /// palette colour picked after ticking Custom up is stored and painted opaque. Flat bars
-    /// closing at 100, 102 and 99 build Renko bricks of 1 from 100 up to 102 and from 101 down
+    /// closing at 100, 102, 99 and 99 build Renko bricks of 1 from 100 up to 102 and from 101 down
     /// to 99, two rising and two falling, and the Line Break lines 100 to 100, 100 to 102 and
     /// 100 to 99, two rising and one falling. Expected: the opaque default body colours #089981
     /// and #F23645, then opaque black on the rising elements.
@@ -2318,7 +2462,7 @@ mod tests {
         use egui_kittest::{Harness, kittest::Queryable};
 
         for (kind, rising, falling) in [(ChartType::Renko, 2, 2), (ChartType::LineBreak, 2, 1)] {
-            let bars = [100.0, 102.0, 99.0]
+            let bars = [100.0, 102.0, 99.0, 99.0]
                 .into_iter()
                 .enumerate()
                 .map(|(i, close)| {
@@ -2349,7 +2493,12 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
-            let (up, down) = (chart.config().bullish_color, chart.config().bearish_color);
+            let styles = &chart.chart_type_params().styles;
+            let (up, down) = if kind == ChartType::Renko {
+                (styles.renko.up_color, styles.renko.down_color)
+            } else {
+                (styles.line_break.up_color, styles.line_break.down_color)
+            };
             let expected = |top| [vec![Some(top); rising], vec![Some(down); falling]].concat();
             assert_eq!(borders(&mut chart, 0.0), expected(up), "{kind:?} unset");
 
@@ -2380,7 +2529,7 @@ mod tests {
                 .unwrap()
                 .click();
             harness.run();
-            // The rising Body well comes first, then the Border well that Custom up enabled.
+            // The rising colour well comes first, then the Border well that Custom up enabled.
             let [r, g, b, _] = up.to_srgba_unmultiplied();
             harness
                 .get_all_by_role_and_label(Role::ColorWell, &format!("#{r:02X}{g:02X}{b:02X}"))
@@ -2405,10 +2554,11 @@ mod tests {
         }
     }
 
-    /// Choosing a palette colour for an HLC area fill, a column colour, a Baseline fill at the
-    /// base or a TPO volume value area colour keeps its opacity, which has no control of its own,
-    /// and leaves the other colours alone; the TPO line's theme default is picked over opaque.
-    /// Expected: white at the seeded alpha, or opaque white.
+    /// Choosing a palette colour for an HLC area fill, a column colour, a Bars colour, a forming
+    /// candle colour, a Baseline fill at the base or a TPO volume value area colour keeps its
+    /// opacity, which has no control of its own, and leaves the candle and other colours alone;
+    /// the TPO line's theme default is picked over opaque. Expected: white at the seeded alpha,
+    /// or opaque white.
     #[test]
     fn palette_colour_keeps_the_fill_and_column_opacity() {
         use crate::model::{ChartTypeParams, HlcAreaStyle, LinePlotStyle};
@@ -2425,7 +2575,7 @@ mod tests {
             fn(&ChartTypeParams) -> Color32,
             [u8; 4],
         );
-        let rows: [Row; 5] = [
+        let rows: [Row; 7] = [
             (
                 ChartType::HlcArea,
                 |params| {
@@ -2456,6 +2606,17 @@ mod tests {
                 "#003264",
                 |params| params.styles.columns.up_color,
                 [255, 255, 255, 128],
+            ),
+            (
+                ChartType::Bars,
+                |params| {
+                    let styles = &mut params.styles;
+                    styles.bars.up_color = Color32::from_rgb(0, 50, 100);
+                    styles.bars.down_color = Color32::from_rgb(100, 50, 0);
+                },
+                "#003264",
+                |params| params.styles.bars.up_color,
+                [255, 255, 255, 255],
             ),
             (
                 ChartType::Baseline,
@@ -2493,6 +2654,16 @@ mod tests {
                 },
                 "#003264",
                 |params| params.tpo_volume.value_area_color.unwrap_or_default(),
+                [255, 255, 255, 128],
+            ),
+            (
+                ChartType::Candles,
+                |params| {
+                    params.styles.candles.forming_up =
+                        Color32::from_rgba_unmultiplied(0, 60, 120, 128);
+                },
+                "#003C78",
+                |params| params.styles.candles.forming_up,
                 [255, 255, 255, 128],
             ),
         ];
@@ -2544,6 +2715,26 @@ mod tests {
                 expected,
                 "{chart_type:?}"
             );
+            assert_eq!(
+                accepted.candle_colors,
+                ChartSettingsState::default().candle_colors,
+                "{chart_type:?}"
+            );
+            if chart_type == ChartType::Candles {
+                let mut chart = Chart::new(BarData::new());
+                chart.set_chart_type(ChartType::Candles);
+                accepted.apply_to_chart(&mut chart).unwrap();
+                assert_eq!(
+                    chart
+                        .chart_type_params()
+                        .styles
+                        .candles
+                        .forming_up
+                        .to_srgba_unmultiplied(),
+                    expected,
+                    "Candles forming_up applied to chart"
+                );
+            }
         }
     }
 

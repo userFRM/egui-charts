@@ -628,12 +628,24 @@ impl ExportDialog {
                     ui.label(l10n::text(ui.ctx(), "Include"));
                     ui.vertical(|ui| {
                         changed |= ui
-                            .checkbox(&mut data.include_time, l10n::text(ui.ctx(), "Time"))
+                            .checkbox(&mut data.include_time, l10n::text(ui.ctx(), "Source time"))
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut data.include_display_time,
+                                l10n::text(ui.ctx(), "Display time"),
+                            )
                             .changed();
                         changed |= ui
                             .checkbox(
                                 &mut data.include_main_series,
                                 l10n::text(ui.ctx(), "Main series"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut data.include_added_series_ohlc,
+                                l10n::text(ui.ctx(), "Added series OHLC"),
                             )
                             .changed();
                         changed |= ui
@@ -659,6 +671,24 @@ impl ExportDialog {
                         ] {
                             changed |= ui
                                 .radio_value(&mut data.values, values, l10n::text(ui.ctx(), name))
+                                .changed();
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                    ui.end_row();
+                    let label = ui.label(l10n::text(ui.ctx(), "Time format"));
+                    ui.horizontal(|ui| {
+                        for (format, name) in [
+                            (crate::widget::DataTimeFormat::Rfc3339, "ISO time"),
+                            (crate::widget::DataTimeFormat::UnixSeconds, "UNIX timestamp"),
+                        ] {
+                            changed |= ui
+                                .radio_value(
+                                    &mut data.time_format,
+                                    format,
+                                    l10n::text(ui.ctx(), name),
+                                )
                                 .changed();
                         }
                     })
@@ -704,7 +734,7 @@ impl ExportDialog {
             ui.label(
                 RichText::new(l10n::text(
                     ui.ctx(),
-                    "Exports the loaded bars and the chosen study values in the chart time zone.",
+                    "Exports the loaded bars and the chosen study values. Source time is in UTC, display time in the chart time zone.",
                 ))
                 .size(theme.text.small)
                 .color(theme.ui.text_secondary),
@@ -1054,16 +1084,33 @@ mod tests {
             .set_layout_size(Some(egui::vec2(1900.0, 1000.0)));
         h.run_steps(2);
         click(&mut h, "CSV");
-        for label in ["Hidden studies", "Main series", "As displayed"] {
+        for label in [
+            "Hidden studies",
+            "Main series",
+            "As displayed",
+            "Source time",
+            "Display time",
+            "Added series OHLC",
+            "UNIX timestamp",
+        ] {
             click(&mut h, label);
         }
         h.key_press(Key::Enter);
         h.run_steps(2);
         let config = h.state().1.as_ref().unwrap();
         assert_eq!(config.scope, ExportScope::Chart);
-        assert!(config.data.include_time && !config.data.include_main_series);
+        assert!(
+            !config.data.include_time
+                && config.data.include_display_time
+                && config.data.include_added_series_ohlc
+                && !config.data.include_main_series
+        );
         assert!(config.data.include_hidden_studies && !config.data.include_values_past_last_bar);
         assert_eq!(config.data.values, crate::widget::DataValues::Displayed);
+        assert_eq!(
+            config.data.time_format,
+            crate::widget::DataTimeFormat::UnixSeconds
+        );
         assert_eq!(h.state().0.config.scope, ExportScope::Layout);
         h.state_mut().0.mark_success();
         click(&mut h, "Cancel");
@@ -1071,6 +1118,12 @@ mod tests {
         h.run_steps(2);
         assert_eq!(
             h.get_by_role_and_label(Role::CheckBox, "Hidden studies")
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        assert_eq!(
+            h.get_by_role_and_label(Role::RadioButton, "UNIX timestamp")
                 .accesskit_node()
                 .toggled(),
             Some(egui::accesskit::Toggled::True)

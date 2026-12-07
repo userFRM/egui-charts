@@ -32,7 +32,8 @@ pub(crate) struct Compiled {
     pub orders: bool,
     engine: Engine,
     ast: AST,
-    source: String,
+    /// The script's text, which its studies carry as their definition.
+    pub source: Arc<str>,
 }
 
 /// Compile `source` in two passes: the first reads the declarations and reports syntax errors,
@@ -123,13 +124,19 @@ pub(crate) fn compile(
         spec: Arc::new(spec),
         engine,
         ast,
-        source: source.to_owned(),
+        source: source.into(),
     })
 }
 
 /// Whether `source`, which compiled into `ast`, calls an order function it does not define.
 fn places_orders(source: &str, ast: &AST) -> bool {
-    const ORDERS: [&str; 4] = ["entry", "exit_order", "exit_relative", "cancel"];
+    const ORDERS: [&str; 5] = [
+        "entry",
+        "exit_order",
+        "exit_relative",
+        "exit_trailing",
+        "cancel",
+    ];
     let tokens = syntax::tokens(source);
     tokens.windows(2).any(|pair| match pair {
         [

@@ -82,9 +82,16 @@ fn session_break_width() -> f32 {
     1.0
 }
 
-/// Older saved configurations shade the pre-market, the post-market and overnight windows.
+/// Older saved configurations shade the pre-market, the post-market, overnight windows and a
+/// futures instrument's electronic hours.
 fn shaded() -> bool {
     true
+}
+
+/// New charts shade a futures instrument's electronic trading hours in #2196F3 at 8% opacity,
+/// round(0.08 * 255) = 20; configurations saved without the field take it too.
+fn electronic_hours_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(33, 150, 243, 20)
 }
 
 /// Older saved configurations show the study rows' backdrop.
@@ -397,7 +404,8 @@ pub struct ChartConfig {
     pub candle_width: f32,
     /// Stroke width for candlestick wicks
     pub wick_width: f32,
-    /// Stroke width for candle borders (0 = no border)
+    /// Stroke width of candle borders, drawn inside the body; 0 draws none. 1 by default;
+    /// configurations saved with 0 keep borderless candles.
     pub candle_border_width: f32,
     /// Master visibility switch for horizontal and vertical grid lines
     pub show_grid: bool,
@@ -455,12 +463,12 @@ pub struct ChartConfig {
     /// New compact legends use the session change; older saved legends keep the bar change.
     #[serde(default)]
     pub(crate) compact_legend_day_change: bool,
-    /// Show the backdrop behind the legend's volume and study rows, in the price pane and in
-    /// study panes, at [`indicator_backdrop_opacity`](Self::indicator_backdrop_opacity). Turning
-    /// it off keeps the opacity. On by default and in configurations saved without this field.
+    /// Show the backdrop behind the legend's rows, in the price pane and in study panes, at
+    /// [`indicator_backdrop_opacity`](Self::indicator_backdrop_opacity). Turning it off keeps the
+    /// opacity. On by default and in configurations saved without this field.
     #[serde(default = "backdrop_shown")]
     pub show_indicator_backdrop: bool,
-    /// Opacity of the study rows' backdrop, from 0 to 1.
+    /// Opacity of the legend's backdrop, from 0 to 1. 0.5 by default.
     pub indicator_backdrop_opacity: f32,
     /// Show the host-supplied currency above the price ticks.
     pub show_currency: bool,
@@ -605,7 +613,8 @@ pub struct ChartConfig {
     pub session_break_width: f32,
     /// Session configuration (market hours)
     pub session_config: Option<SessionConfig>,
-    /// Shade bars identified as extended or overnight hours by the session metadata.
+    /// Shade bars identified as extended or overnight hours by the session metadata, in the
+    /// futures electronic-hours fill for futures instruments.
     pub show_extended_hours: bool,
     /// Fill of the pre-market and the post-market where they set no colour of their own.
     /// `PLACEHOLDER` uses the active theme accent at low opacity.
@@ -651,6 +660,21 @@ pub struct ChartConfig {
     /// Default: true
     #[serde(default = "shaded")]
     pub shade_overnight: bool,
+    /// Fill of a futures instrument's electronic trading hours: its extended and overnight
+    /// windows, before and after regular hours alike. Applies in place of the pre-market,
+    /// post-market and overnight fills to instruments whose
+    /// [`symbol_type`](crate::model::Instrument::symbol_type) is
+    /// [`SymbolType::Futures`](crate::model::SymbolType::Futures). `PLACEHOLDER` uses the active
+    /// theme accent at 8% opacity. Configurations saved without this field use the default.
+    /// Default: #2196F3 at 8% opacity
+    #[serde(default = "electronic_hours_color")]
+    pub electronic_hours_color: Color32,
+    /// Shade a futures instrument's electronic trading hours while
+    /// [`show_extended_hours`](Self::show_extended_hours) is on. Configurations saved without this
+    /// field shade them.
+    /// Default: true
+    #[serde(default = "shaded")]
+    pub shade_electronic_hours: bool,
     /// Whether to show the symbol watermark.
     pub show_watermark: bool,
     /// Text of the symbol watermark; `\n` starts another line. `None` shows the symbol and the
@@ -738,8 +762,8 @@ impl Default for ChartConfig {
             candle_width: 0.6,
             // Wick - thin crisp lines
             wick_width: 1.0,
-            // Candle border width (0 = filled candles, >0 = hollow with border)
-            candle_border_width: 0.0,
+            // One point candle borders, inside the body; 0 hides them.
+            candle_border_width: 1.0,
             show_grid: true,
             show_horizontal_grid: true,
             show_vertical_grid: true,
@@ -762,7 +786,7 @@ impl Default for ChartConfig {
             compact_legend: true,
             compact_legend_day_change: true,
             show_indicator_backdrop: true,
-            indicator_backdrop_opacity: 0.6,
+            indicator_backdrop_opacity: 0.5,
             show_currency: true,
             show_unit: true,
             currency_unit_on_hover: true,
@@ -829,6 +853,8 @@ impl Default for ChartConfig {
             // #D500F9 at 8% opacity: round(0.08 * 255) = 20.
             overnight_hours_color: Color32::from_rgba_unmultiplied(213, 0, 249, 20),
             shade_overnight: true,
+            electronic_hours_color: electronic_hours_color(),
+            shade_electronic_hours: true,
             // Watermark disabled by default
             show_watermark: false,
             watermark_text: None,
@@ -916,7 +942,7 @@ impl ChartConfig {
     /// The opacity of the legend rows' backdrop: `indicator_backdrop_opacity` while
     /// `show_indicator_backdrop` is on, else 0.
     pub(crate) fn indicator_backdrop(&self) -> f32 {
-        if self.show_indicator_backdrop {
+        if self.show_indicator_backdrop && !self.indicator_backdrop_opacity.is_nan() {
             self.indicator_backdrop_opacity
         } else {
             0.0
@@ -982,8 +1008,19 @@ mod tests {
                 restored.show_bid_ask_lines,
                 restored.session_break_width,
                 restored.shade_premarket && restored.shade_postmarket && restored.shade_overnight,
+                restored.shade_electronic_hours,
+                restored.electronic_hours_color,
             ),
-            (None, 1.0, LineStyle::Dotted, None, 1.0, true)
+            (
+                None,
+                1.0,
+                LineStyle::Dotted,
+                None,
+                1.0,
+                true,
+                true,
+                Color32::from_rgba_unmultiplied(33, 150, 243, 20),
+            )
         );
     }
 

@@ -7,27 +7,32 @@ use egui::{
 };
 
 use super::{
-    ACTIONS_WIDTH, AccountPanelAction, Cell, Column, HEADER_HEIGHT, ROW_HEIGHT, Row, RowAction,
-    TAB_HEIGHT, Tab, Trading, csv, kind, pnl_color, quantity_decimals, status, time,
+    ACTIONS_WIDTH, AccountPanel, AccountPanelAction, Cell, Column, HEADER_HEIGHT, PAPER_CLASSES,
+    ROW_HEIGHT, Row, RowAction, TAB_HEIGHT, Tab, Trading, csv, kind, pnl_color, quantity_decimals,
+    status, time,
 };
 use crate::chart::TradingLineAction;
 use crate::icons::icons;
 use crate::model::{Order, OrderSide, OrderType};
 use crate::painting::symbol_mark::paint_symbol_mark;
-use crate::scales::{decimals, to_step};
 use crate::theme::ThemeExt;
+use crate::tokens::DESIGN_TOKENS;
 use crate::ui::connection_status::{show_connection_status, show_connection_status_with_label};
 use crate::ui::top_toolbar::buttons::rule_color;
-use crate::ui::trading::format::Numbers;
-use crate::ui::trading::ticket::{limit_text, order_quantity, round_down};
 use crate::ui::trading::widgets::{grouped, semibold, side_color};
 use crate::ui_kit::buttons::ButtonSize;
+use crate::ui_kit::dialog::DialogFooter;
+use crate::ui_kit::form::FormGrid;
+use crate::ui_kit::modal::Modal;
 use crate::ui_kit::{EmptyState, IconButton};
 
 impl Trading {
     /// Shows the account panel in `ui`, such as a bottom panel of the terminal, for a chart
     /// showing `chart_symbol`. Returns what the user asked of the host; cancelling, changing and
     /// closing go to the broker after the user confirms them in [`show`](Self::show).
+    /// Modify opens the order in the ticket that [`show_ticket`](Self::show_ticket) draws; for an
+    /// order of another symbol it first returns [`AccountPanelAction::SelectSymbol`], and the
+    /// ticket opens once the chart shows that symbol.
     pub fn show_account_panel(
         &mut self,
         ui: &mut Ui,
@@ -131,7 +136,8 @@ impl Trading {
         });
 
         if ui.available_height() < HEADER_HEIGHT {
-            return action;
+            let paper = self.account_panel.show_paper_settings(ui.ctx());
+            return action.or(paper);
         }
         // Keep selectors and every summary figure reachable in narrow panels.
         egui::ScrollArea::horizontal()
@@ -934,221 +940,289 @@ impl Trading {
                 self.ask(TradingLineAction::Cancel(order.clone()), false);
             }
             Some((RowAction::Order(order), true)) => {
-                self.edit_order(order.clone(), order.request.clone());
+                if order.request.symbol != chart_symbol {
+                    action = Some(AccountPanelAction::SelectSymbol(
+                        order.request.symbol.clone(),
+                    ));
+                }
+                self.edit_order(ui.ctx(), order.clone(), order.request.clone(), chart_symbol);
             }
             None => {}
         }
-        self.show_order_editor(ui.ctx(), chart_symbol);
-        action
+        let paper = self.account_panel.show_paper_settings(ui.ctx());
+        action.or(paper)
     }
+}
 
-    /// The edit dialog of a working order: its quantity, prices and brackets. Saving sends the
-    /// change to the broker; the dialog is the user's confirmation.
-    pub(in crate::ui::trading) fn show_order_editor(
-        &mut self,
-        ctx: &egui::Context,
-        chart_symbol: &str,
-    ) {
-        let Some(symbol) =
-            (self.account_panel.editing.as_ref()).map(|(order, _)| order.request.symbol.clone())
-        else {
-            return;
+impl AccountPanel {
+    /// The paper account's settings dialog and its Reset account form, while open.
+    fn show_paper_settings(&mut self, ctx: &egui::Context) -> Option<AccountPanelAction> {
+        let Some(dialog) = &mut self.paper else {
+            return None;
         };
-        // The chart and the account panel both draw the dialog; it shows once a pass.
-        let pass = ctx.cumulative_pass_nr();
-        if self.account_panel.editor_pass == Some(pass) {
-            return;
+        let title = if dialog.reset.is_some() {
+            "Reset paper account"
+        } else {
+            "Account settings"
+        };
+        enum Outcome {
+            Keep,
+            Close,
+            OpenReset,
+            Back,
+            Apply,
+            Reset {
+                currency: String,
+                initial_capital: f64,
+            },
         }
-        self.account_panel.editor_pass = Some(pass);
-        let price_decimals = self.numbers(&symbol, chart_symbol).decimals;
-        let brackets = self.capabilities().brackets;
-        let level_stops = self.capabilities().take_profit_level_stops;
-        let rules_ready = self.rules_ready && self.rules.symbol == symbol;
-        let step = self.rules.quantity_step;
-        let numbers = Numbers {
-            symbol: &symbol,
-            decimals: price_decimals,
-            formatter: self.formatter.as_deref(),
-        };
-        let Some((order, request)) = &mut self.account_panel.editing else {
-            return;
-        };
         let mut open = true;
-        let mut save = false;
-        egui::Window::new(l10n::format_text(
-            ctx,
-            "Modify order {0}",
-            &[("0", order.id.to_string())],
-        ))
-        .id(egui::Id::unique("account_panel_modify"))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            egui::Grid::new("account_panel_modify_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    let price = |ui: &mut Ui, name: &str, value: &mut f64| {
-                        let label = ui.label(name);
-                        ui.add(
-                            egui::DragValue::new(value)
-                                .range(0.0..=f64::MAX)
-                                .max_decimals(price_decimals)
-                                .speed(10f64.powi(-(price_decimals as i32))),
-                        )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                    };
-                    let quantity = ui.label(l10n::text(ctx, "Quantity"));
-                    // With levels it is their sum; a position exit's broker sizes it.
-                    ui.add_enabled(
-                        request.take_profit_levels.is_empty() && request.position_bracket.is_none(),
-                        egui::DragValue::new(&mut request.quantity).range(0.0..=f64::MAX),
-                    )
-                    .labelled_by(quantity.id);
-                    ui.end_row();
-                    match &mut request.order_type {
-                        OrderType::Limit(limit) => {
-                            price(ui, &l10n::text(ctx, "Limit price"), limit)
-                        }
-                        OrderType::Stop(stop) => price(ui, &l10n::text(ctx, "Stop price"), stop),
-                        OrderType::StopLimit { stop, limit } => {
-                            price(ui, &l10n::text(ctx, "Stop price"), stop);
-                            price(ui, &l10n::text(ctx, "Limit price"), limit);
-                        }
-                        _ => {}
-                    }
-                    // A trailing stop and a position exit take no exits.
-                    let trailing = matches!(request.order_type, OrderType::TrailingStop { .. });
-                    if brackets && !trailing && request.position_bracket.is_none() {
-                        let reference = match request.order_type {
-                            OrderType::Limit(p) | OrderType::Stop(p) => p,
-                            OrderType::StopLimit { limit, .. } => limit,
-                            _ => 0.0,
-                        };
-                        let bracket_field =
-                            |ui: &mut Ui, label: String, bracket: &mut Option<f64>| {
-                                let mut on = bracket.is_some();
-                                let toggle = ui.checkbox(&mut on, label);
-                                if on {
-                                    let value = bracket.get_or_insert(reference);
-                                    ui.add(
-                                        egui::DragValue::new(value)
-                                            .range(0.0..=f64::MAX)
-                                            .max_decimals(price_decimals)
-                                            .speed(10f64.powi(-(price_decimals as i32))),
-                                    )
-                                    .labelled_by(toggle.id);
-                                } else {
-                                    *bracket = None;
-                                }
-                                ui.end_row();
-                            };
-                        for (index, level) in request.take_profit_levels.iter_mut().enumerate() {
-                            let n = [("0", (index + 1).to_string())];
-                            price(
-                                ui,
-                                &l10n::format_text(ctx, "Take profit {0}", &n),
-                                &mut level.price,
-                            );
-                            let label =
-                                ui.label(l10n::format_text(ctx, "Take profit {0} quantity", &n));
-                            let response = ui
-                                .add(
-                                    egui::DragValue::new(&mut level.quantity)
-                                        .range(0.0..=f64::MAX)
-                                        .speed(step),
+        let response = Modal::new("account_panel_paper_settings", title)
+            .width(DESIGN_TOKENS.sizing.dialog.default_width)
+            .show(ctx, &mut open, |ui| {
+                let theme = ui.active_theme();
+                // Reserve room for `DialogFooter`: two `spacing.lg` gaps, the separator,
+                // vertical item spacing and the button row.
+                let footer_height = 2.0 * (theme.spacing.lg + ui.spacing().item_spacing.y)
+                    + DESIGN_TOKENS
+                        .sizing
+                        .settings_dialog
+                        .button_height
+                        .max(ui.spacing().interact_size.y)
+                    + 6.0;
+                let body_max_height = (ui.available_height() - footer_height).max(0.0);
+                if let Some((text, capital)) = &mut dialog.reset {
+                    egui::ScrollArea::vertical()
+                        .id_salt("paper_reset_body")
+                        .auto_shrink([false, true])
+                        .min_scrolled_height(0.0)
+                        .max_height(body_max_height)
+                        .show(ui, |ui| {
+                            ui.label(l10n::text(
+                                ctx,
+                                "Close every position, cancel every order and start the account again with:",
+                            ));
+                            ui.add_space(theme.spacing.md);
+                            FormGrid::new("paper_reset").show(ui, |ui| {
+                                let label = ui.label(l10n::text(ctx, "Initial capital"));
+                                ui.add(
+                                    egui::DragValue::new(capital)
+                                        .range(1.0..=1.0e12)
+                                        .speed(100.0)
+                                        .max_decimals(2),
                                 )
                                 .labelled_by(label.id);
-                            if response.changed() && rules_ready {
-                                level.quantity = to_step(level.quantity, step, f64::round);
-                            }
-                            ui.end_row();
-                            if level_stops {
-                                let label = l10n::format_text(ctx, "Stop loss {0}", &n);
-                                bracket_field(ui, label, &mut level.stop_loss);
-                            }
-                        }
-                        let single = (request.take_profit_levels.is_empty())
-                            .then_some(("Take profit", &mut request.take_profit));
-                        for (label, bracket) in single
-                            .into_iter()
-                            .chain([("Stop loss", &mut request.stop_loss)])
-                        {
-                            bracket_field(ui, l10n::text(ctx, label), bracket);
-                        }
-                    }
-                });
-            if !request.take_profit_levels.is_empty() {
-                // Add at the levels' decimals, without snapping an unchanged order to new rules.
-                let levels = &request.take_profit_levels;
-                let places = levels.iter().map(|level| decimals(level.quantity)).max();
-                let scale = 10f64.powi(places.unwrap_or(0) as i32);
-                let sum: f64 = levels.iter().map(|level| level.quantity).sum();
-                request.quantity = (sum * scale).round() / scale;
-            }
-            ui.add_space(8.0);
-            let rules = &self.rules;
-            let step_text = || {
-                let step = [("step", limit_text(&numbers, step, decimals(step)))];
-                l10n::format_text(ctx, "Enter quantities in steps of {step}", &step)
-            };
-            // A position exit's quantity is the broker's, so no quantity rule applies.
-            let problem = if !rules_ready || request.position_bracket.is_some() {
-                None
-            } else {
-                match order_quantity(request.quantity, rules) {
-                    Err(limit) => Some(limit.message(ctx, &numbers, decimals(step))),
-                    Ok(quantity) if quantity != request.quantity => Some(step_text()),
-                    Ok(_) if request.quantity < order.filled => {
-                        let filled =
-                            [("filled", limit_text(&numbers, order.filled, decimals(step)))];
-                        let key = "The quantity is below the {filled} already filled";
-                        Some(l10n::format_text(ctx, key, &filled))
-                    }
-                    Ok(_) => request.take_profit_levels.iter().find_map(|level| {
-                        if level.quantity < rules.min_quantity {
-                            let minimum = [(
-                                "minimum",
-                                limit_text(&numbers, rules.min_quantity, decimals(step)),
-                            )];
-                            let key = "Each take-profit level needs at least the minimum \
-                                quantity of {minimum}";
-                            Some(l10n::format_text(ctx, key, &minimum))
-                        } else if round_down(level.quantity, step) != level.quantity {
-                            Some(step_text())
+                                ui.end_row();
+                                let label = ui.label(l10n::text(ctx, "Currency"));
+                                ui.add(
+                                    egui::TextEdit::singleline(text)
+                                        .char_limit(8)
+                                        .desired_width(64.0),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                            });
+                        });
+                    let (confirm, cancel) = DialogFooter::new("Reset")
+                        .danger()
+                        .secondary("Cancel")
+                        .show(ui);
+                    if confirm {
+                        let currency = text.trim().to_uppercase();
+                        let currency = if currency.is_empty() {
+                            dialog.currency.clone()
                         } else {
-                            None
+                            currency
+                        };
+                        let initial_capital = if capital.is_finite() {
+                            capital.clamp(1.0, 1.0e12)
+                        } else {
+                            1.0
+                        };
+                        Outcome::Reset {
+                            currency,
+                            initial_capital,
                         }
-                    }),
+                    } else if cancel {
+                        Outcome::Back
+                    } else {
+                        Outcome::Keep
+                    }
+                } else {
+                    let heading = |ui: &mut Ui, label: &str| {
+                        ui.label(
+                            RichText::new(l10n::text(ui.ctx(), label).to_uppercase())
+                                .size(theme.text.small)
+                                .color(crate::ui_kit::section::menu_heading_color(&theme)),
+                        );
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("paper_settings_body")
+                        .auto_shrink([false, true])
+                        .min_scrolled_height(0.0)
+                        .max_height(body_max_height)
+                        .show(ui, |ui| {
+                            heading(ui, "Leverage");
+                            FormGrid::new("paper_leverage").show(ui, |ui| {
+                                let label = ui.label(l10n::text(ctx, "Default"));
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.settings.leverage)
+                                        .range(1.0..=1000.0)
+                                        .speed(0.1)
+                                        .max_decimals(2)
+                                        .suffix(":1"),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                                for (class, name) in PAPER_CLASSES {
+                                    let entry = dialog
+                                        .settings
+                                        .leverage_by_class
+                                        .iter()
+                                        .position(|(c, _)| *c == class);
+                                    let mut value = entry.map_or(dialog.settings.leverage, |i| {
+                                        dialog.settings.leverage_by_class[i].1
+                                    });
+                                    let label = ui.label(l10n::text(ctx, name));
+                                    let changed = ui
+                                        .add(
+                                            egui::DragValue::new(&mut value)
+                                                .range(1.0..=1000.0)
+                                                .speed(0.1)
+                                                .max_decimals(2)
+                                                .suffix(":1"),
+                                        )
+                                        .labelled_by(label.id)
+                                        .changed();
+                                    // Written back only when edited, so untouched classes follow Default.
+                                    if changed {
+                                        match entry {
+                                            Some(i) => {
+                                                dialog.settings.leverage_by_class[i].1 = value;
+                                            }
+                                            None => {
+                                                dialog
+                                                    .settings
+                                                    .leverage_by_class
+                                                    .push((class, value));
+                                            }
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                            ui.add_space(theme.spacing.lg);
+                            heading(ui, "Commission");
+                            FormGrid::new("paper_commission").show(ui, |ui| {
+                                let label = ui.label(l10n::text(ctx, "Commission"));
+                                let mut percent = dialog.settings.commission * 100.0;
+                                let changed = ui
+                                    .add(
+                                        egui::DragValue::new(&mut percent)
+                                            .range(0.0..=100.0)
+                                            .speed(0.01)
+                                            .max_decimals(4)
+                                            .suffix("%"),
+                                    )
+                                    .labelled_by(label.id)
+                                    .changed();
+                                // Written back only when edited, so an untouched rate never drifts.
+                                if changed {
+                                    dialog.settings.commission = percent / 100.0;
+                                }
+                                ui.end_row();
+                                let unit = if dialog.currency.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" {}", dialog.currency)
+                                };
+                                let label = ui.label(l10n::text(ctx, "Per order"));
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.settings.commission_per_order)
+                                        .range(0.0..=1.0e9)
+                                        .speed(0.01)
+                                        .max_decimals(2)
+                                        .suffix(unit.as_str()),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                                let per_unit = if dialog.settings.commission_per_unit_classes.is_some()
+                                {
+                                    "Per contract"
+                                } else {
+                                    "Per unit"
+                                };
+                                let label = ui.label(l10n::text(ctx, per_unit));
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.settings.commission_per_unit)
+                                        .range(0.0..=1.0e9)
+                                        .speed(0.01)
+                                        .max_decimals(2)
+                                        .suffix(unit.as_str()),
+                                )
+                                .labelled_by(label.id);
+                                ui.end_row();
+                            });
+                        });
+                    let mut open_reset = false;
+                    let (ok, cancel) = DialogFooter::new("Ok").secondary("Cancel").show_with_left(
+                        ui,
+                        |ui| {
+                            open_reset =
+                                ui.button(l10n::text(ui.ctx(), "Reset account…")).clicked();
+                        },
+                    );
+                    if open_reset {
+                        Outcome::OpenReset
+                    } else if ok {
+                        Outcome::Apply
+                    } else if cancel {
+                        Outcome::Close
+                    } else {
+                        Outcome::Keep
+                    }
                 }
-            };
-            let valid = rules_ready && problem.is_none() && request != &order.request;
-            let theme = ui.active_theme();
-            if request.position_bracket.is_some() {
-                let key = "A position exit keeps its quantity. Cancel it and place a new exit \
-                    to change it.";
-                ui.colored_label(theme.ui.text_muted, l10n::text(ctx, key));
+            });
+        let response = response?;
+        if response.close_requested {
+            self.paper = None;
+            return None;
+        }
+        match response.inner {
+            Outcome::Keep => None,
+            Outcome::Close => {
+                self.paper = None;
+                None
             }
-            if !rules_ready {
-                let waiting = l10n::text(ctx, "Waiting for the symbol's trading rules");
-                ui.colored_label(theme.ui.text_muted, waiting);
-            } else if let Some(problem) = problem {
-                ui.colored_label(theme.ui.error, problem);
+            Outcome::OpenReset => {
+                if let Some(dialog) = &mut self.paper {
+                    dialog.reset = Some((
+                        dialog.currency.clone(),
+                        dialog.initial_capital.clamp(1.0, 1.0e12),
+                    ));
+                }
+                None
             }
-            save = ui
-                .add_enabled(
-                    valid,
-                    egui::Button::new(l10n::text(ui.ctx(), "Modify order")),
-                )
-                .clicked();
-        });
-        if save {
-            let (order, request) = self.account_panel.editing.take().expect("editing");
-            self.execute(Some(TradingLineAction::Modify(order, request)));
-        } else if !open {
-            self.account_panel.editing = None;
+            Outcome::Back => {
+                if let Some(dialog) = &mut self.paper {
+                    dialog.reset = None;
+                }
+                None
+            }
+            Outcome::Apply => self
+                .paper
+                .take()
+                .map(|dialog| AccountPanelAction::PaperSettings(dialog.settings)),
+            Outcome::Reset {
+                currency,
+                initial_capital,
+            } => {
+                self.paper = None;
+                Some(AccountPanelAction::ResetPaper {
+                    currency,
+                    initial_capital,
+                })
+            }
         }
     }
 }

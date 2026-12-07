@@ -237,9 +237,10 @@ impl DrawingToolType {
 
     /// Whether the renderer paints the drawing's colour, so the Style tab and the floating
     /// toolbar offer it. Post and idea cards follow the theme, a sticker's art and the ghost
-    /// feed's candles keep their own colours, pitchforks, the pitchfan, Gann squares and fans,
-    /// the Fib channel and the Fib speed resistance fan draw each level in its own colour, and a
-    /// position draws in its target and stop colours.
+    /// feed's candles keep their own colours, the pitchfan, Gann squares and fans, the Fib channel
+    /// and the Fib speed resistance fan draw each level in its own colour, and a position draws in
+    /// its target and stop colours. Pitchforks draw each level in its own colour too and take one
+    /// colour for all of them from their shared colour control.
     pub fn supports_color(&self) -> bool {
         !self.is_cursor()
             && !matches!(
@@ -261,6 +262,20 @@ impl DrawingToolType {
                     | Self::LongPos
                     | Self::ShortPos
             )
+    }
+
+    /// Whether one colour control recolours every level line, construction leg and band of the
+    /// drawing at once, beside each level's own colour: the four pitchforks, which
+    /// [`Self::supports_color`] leaves out because their levels paint in their own colours.
+    #[cfg(feature = "ui")]
+    pub(crate) fn has_shared_level_color(&self) -> bool {
+        matches!(
+            self,
+            Self::Pitchfork
+                | Self::SchiffPitchfork
+                | Self::ModifiedSchiffPitchfork
+                | Self::InsidePitchfork
+        )
     }
 
     /// Whether the drawing paints lines in the common width or style. Cursors, solid marks,

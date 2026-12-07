@@ -416,6 +416,7 @@ impl Chart {
             if pane_id == main_pane {
                 continue;
             }
+            let mut pane_alt_click = false;
             #[cfg(feature = "drawings")]
             let eraser_mode = self.drawings.eraser_mode;
             #[cfg(not(feature = "drawings"))]
@@ -1131,6 +1132,41 @@ impl Chart {
                     if self.pane_collapse_click(ui.ctx()) {
                         pane_response.flags.remove(egui::response::Flags::CLICKED);
                     }
+                    // A non-main pane's own click response sits above `pane_plots`, so Alt clicks
+                    // on its plot column are resolved here for `ChartLayout` in both feature sets.
+                    let alt_click_hit = !collapsed
+                        && !control_clicked
+                        && self.layout_alt_click.is_some()
+                        && !self.zoom_mode_active
+                        && pane_response.clicked_by(egui::PointerButton::Primary)
+                        && pane_response
+                            .interact_pointer_pos()
+                            .is_some_and(|pos| chart_rect.contains(pos));
+                    #[cfg(feature = "drawings")]
+                    let row_alt_click = alt_click_hit
+                        && (self.cursor_modes.alt_clicked(&pane_response)
+                            || (!marking
+                                && !drawing_tool_active
+                                && self.drawings.dragging_handle.is_none()
+                                && self.drawings.text_editor.is_none()
+                                && self.drawings.curr_drawing.is_none()
+                                && ui.input(|i| {
+                                    i.pointer.primary_pressed()
+                                        && i.modifiers.alt
+                                        && !i.modifiers.ctrl
+                                        && !i.modifiers.command
+                                })));
+                    #[cfg(not(feature = "drawings"))]
+                    let row_alt_click = alt_click_hit
+                        && ui.input(|i| {
+                            i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command
+                        });
+                    if row_alt_click {
+                        self.layout_alt_click = Some(true);
+                        #[cfg(feature = "drawings")]
+                        self.cursor_modes.move_pointer(None);
+                        pane_alt_click = true;
+                    }
                     let mut pane_coords = coords.to_mapping(chart_rect, y_min, y_max);
                     pane_coords.price = member_map;
                     // Primitives are hit tested at the pointer, before the chart state is
@@ -1262,6 +1298,7 @@ impl Chart {
                         && !drawing_tool_active
                         && !eraser_mode
                         && !marking
+                        && !pane_alt_click
                         && let Some(click_pos) = pane_response.interact_pointer_pos()
                     {
                         // A title takes precedence over any plot beneath it, including later rows.
@@ -1566,20 +1603,32 @@ impl Chart {
                     drawing_tool_active
                         || eraser_mode
                         || marking
+                        || pane_alt_click
                         || self.drawings.curr_drawing.is_some()
                         || self.drawings.dragging_handle.is_some()
                         || self.drawings.text_editor.is_some(),
                     self.drawings.selected_ids().collect::<Vec<_>>(),
                 );
                 #[cfg(not(feature = "drawings"))]
-                let drawing_gesture = false;
+                let drawing_gesture = pane_alt_click;
                 #[cfg(feature = "drawings")]
                 let drawing_hit = {
                     let history = self.history.start_drawing_action(&mut self.drawings);
                     let mut drawings = std::mem::take(&mut self.drawings);
                     let mut cursors = std::mem::take(&mut self.cursor_modes);
                     // A mark owns the primary gesture, as on the price pane.
-                    let drawing_response = cursors.drawing_response(&pane_response);
+                    let mut drawing_response = cursors.drawing_response(&pane_response);
+                    if pane_alt_click {
+                        use egui::response::Flags;
+                        drawing_response.flags.remove(
+                            Flags::CLICKED
+                                | Flags::FAKE_PRIMARY_CLICKED
+                                | Flags::DRAG_STARTED
+                                | Flags::DRAGGED
+                                | Flags::DRAG_STOPPED
+                                | Flags::IS_POINTER_BUTTON_DOWN_ON,
+                        );
+                    }
                     let timescale = self.state.time_scale().clone();
                     let painter = ui.painter().clone();
                     // Sampled once: inferred spacing sorts the gaps of the bars in view.
@@ -1693,7 +1742,7 @@ impl Chart {
                 if pane_response.double_clicked() && drawing_hit.is_none() && !drawing_gesture {
                     pending_pane_maximize = Some(pane_id);
                 }
-                if pane_response.clicked() && drawing_hit.is_some() && !marking {
+                if pane_response.clicked() && drawing_hit.is_some() && !marking && !pane_alt_click {
                     pending_pane_selection = None;
                     self.selection.deselect();
                 }

@@ -71,6 +71,26 @@ impl TimezoneId {
             fixed,
         }
     }
+
+    /// Seconds east of UTC at `_utc` without cloning the zone's name.
+    #[inline]
+    pub(crate) fn utc_offset_seconds(&self, _utc: NaiveDateTime) -> i32 {
+        match self.zone {
+            Zone::Fixed(offset) => offset.local_minus_utc(),
+            #[cfg(feature = "timezones")]
+            Zone::Named(zone) => zone.offset_from_utc_datetime(&_utc).fix().local_minus_utc(),
+        }
+    }
+
+    /// Constant seconds east of UTC for fixed-offset zones, or `None` for IANA zones.
+    #[inline]
+    pub(crate) fn fixed_offset_seconds(&self) -> Option<i32> {
+        match self.zone {
+            Zone::Fixed(offset) => Some(offset.local_minus_utc()),
+            #[cfg(feature = "timezones")]
+            Zone::Named(_) => None,
+        }
+    }
 }
 
 impl Default for TimezoneId {
