@@ -135,14 +135,29 @@ pub fn handle_active_tool<F1, F2>(
         }
 
         DrawingInteractionMode::ContinuousDraw => {
-            if ui.input(|i| i.pointer.primary_pressed()) && response.is_pointer_button_down_on() {
-                if let Some(pos) = primary_press_pos(ui).filter(|p| price_rect.contains(*p)) {
+            let (pressed, released, down) = ui.input(|i| {
+                let p = &i.pointer;
+                (p.primary_pressed(), p.primary_released(), p.primary_down())
+            });
+            // egui reports no press as down on the chart in a frame that also has a release.
+            let pressed_again = released && down;
+            let mut started = false;
+            if pressed && (response.is_pointer_button_down_on() || released) {
+                // The stroke in progress ended at the release before this press, which can
+                // release the tool.
+                if pressed_again {
+                    finish_stroke(drawing_manager);
+                }
+                if (!pressed_again || drawing_manager.active_tool.is_some())
+                    && let Some(pos) = primary_press_pos(ui).filter(|p| price_rect.contains(*p))
+                {
                     drawing_manager.start_drawing_with_coords(
                         active_tool,
                         pos,
                         x_to_bar,
                         y_to_price,
                     );
+                    started = true;
                     if let Some(current) = pointer_pos.filter(|current| *current != pos) {
                         drawing_manager.add_point_with_coords(
                             price_rect.clamp(current),
@@ -151,19 +166,15 @@ pub fn handle_active_tool<F1, F2>(
                         );
                     }
                 }
-            } else if (response.dragged() || ui.input(|i| i.pointer.primary_released()))
+            } else if (response.dragged() || released)
                 && drawing_manager.curr_drawing.is_some()
+                && let Some(pos) = pointer_pos
             {
-                if let Some(pos) = pointer_pos {
-                    drawing_manager.add_point_with_coords(
-                        price_rect.clamp(pos),
-                        x_to_bar,
-                        y_to_price,
-                    );
-                }
-                if ui.input(|i| i.pointer.primary_released()) {
-                    drawing_manager.complete_curr_drawing();
-                }
+                drawing_manager.add_point_with_coords(price_rect.clamp(pos), x_to_bar, y_to_price);
+            }
+            // A stroke started by a press after this frame's release goes on.
+            if released && !(started && down) {
+                finish_stroke(drawing_manager);
             }
         }
 
@@ -201,6 +212,23 @@ pub fn handle_active_tool<F1, F2>(
             .is_some_and(|pos| price_rect.contains(pos)))
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+}
+
+/// Completes the freehand stroke in progress, or drops one that never left its first point:
+/// it would paint nothing and could not be selected.
+fn finish_stroke(drawing_manager: &mut DrawingManager) {
+    let Some(stroke) = &drawing_manager.curr_drawing else {
+        return;
+    };
+    if stroke
+        .chart_points
+        .iter()
+        .any(|p| *p != stroke.chart_points[0])
+    {
+        drawing_manager.complete_curr_drawing();
+    } else {
+        drawing_manager.cancel_curr_drawing();
     }
 }
 
@@ -478,6 +506,108 @@ mod tests {
                     manager.drawings[0].chart_points.last(),
                     Some(&ChartPoint::new(150.0, 300.0))
                 );
+            }
+        }
+    }
+
+    /// A freehand click that never moves adds no drawing and keeps the tool. A press, movement
+    /// and release delivered in one frame draw a stroke that can be selected, and a press in the
+    /// frame of the previous stroke's release keeps that stroke and starts the next one.
+    #[test]
+    fn a_freehand_click_adds_nothing_and_a_one_frame_stroke_draws() {
+        let (from, to) = (Pos2::new(50.0, 50.0), Pos2::new(150.0, 120.0));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for tool in [DrawingToolType::Brush, DrawingToolType::Highlighter] {
+            for (row, stay) in [
+                (
+                    vec![vec![button(from, true)], vec![button(from, false)]],
+                    vec![],
+                ),
+                (
+                    vec![vec![
+                        button(from, true),
+                        Event::PointerMoved(to),
+                        button(to, false),
+                    ]],
+                    vec![vec![
+                        ChartPoint::new(50.0, 50.0),
+                        ChartPoint::new(150.0, 120.0),
+                    ]],
+                ),
+                (
+                    vec![
+                        vec![button(from, true)],
+                        vec![Event::PointerMoved(Pos2::new(100.0, 100.0))],
+                        vec![button(Pos2::new(100.0, 100.0), false), button(to, true)],
+                        vec![Event::PointerMoved(Pos2::new(200.0, 200.0))],
+                        vec![button(Pos2::new(200.0, 200.0), false)],
+                    ],
+                    vec![
+                        vec![ChartPoint::new(50.0, 50.0), ChartPoint::new(100.0, 100.0)],
+                        vec![ChartPoint::new(150.0, 120.0), ChartPoint::new(200.0, 200.0)],
+                    ],
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .flat_map(|row| [(row.clone(), false), (row, true)])
+            {
+                let (row, (frames, mut strokes)) = (row.0, row.1);
+                let ctx = Context::default();
+                let chart = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+                let mut manager = DrawingManager::new();
+                assert!(manager.set_active_tool(Some(tool)));
+                manager.stay_in_drawing_mode = stay;
+                if !stay {
+                    strokes.truncate(1);
+                }
+                for events in std::iter::once(vec![Event::PointerMoved(from)]).chain(frames) {
+                    let input = RawInput {
+                        screen_rect: Some(chart),
+                        events,
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| {
+                        let response =
+                            ui.interact(chart, Id::NULL.with("chart"), Sense::click_and_drag());
+                        handle_active_tool(
+                            ui,
+                            &mut manager,
+                            &response,
+                            chart,
+                            &|x| x,
+                            &|y| f64::from(y),
+                            tool,
+                        );
+                    })
+                    .drop_without_applying_deltas();
+                }
+                assert!(manager.curr_drawing.is_none(), "{tool:?}");
+                let drawn: Vec<_> = manager
+                    .drawings
+                    .iter()
+                    .map(|d| vec![d.chart_points[0], *d.chart_points.last().unwrap()])
+                    .collect();
+                assert_eq!(drawn, strokes, "{tool:?}, row {row}, stay {stay}");
+                let tool_kept = stay || strokes.is_empty();
+                assert_eq!(
+                    manager.active_tool,
+                    tool_kept.then_some(tool),
+                    "{tool:?}, row {row}"
+                );
+                if row == 1 {
+                    let id = manager.drawings[0].id;
+                    assert_eq!(
+                        manager.hit_test(Pos2::new(100.0, 85.0)),
+                        Some(id),
+                        "{tool:?}"
+                    );
+                }
             }
         }
     }
