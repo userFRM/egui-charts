@@ -2329,8 +2329,8 @@ mod tests {
         };
         let candle = |&(o, h, l, c): &Ohlc| Bar::new(Utc::now(), o, h, l, c, 1.0);
         // A candle that neither completes nor continues any of the formations below, wherever it
-        // falls in them; a doji would complete Tri-Star and Rising Window.
-        let plain = candle(&(99.75, 101.75, 98.75, 100.75));
+        // falls in them.
+        let plain = candle(&(100.75, 101.75, 98.75, 100.75));
         let nan_open = Bar {
             open: f64::NAN,
             ..plain.clone()
