@@ -119,6 +119,32 @@ pub fn hit_test(point: Pos2, drawings: &[Drawing], timeframe: &str) -> Option<us
                     return Some(drawing.id);
                 }
             }
+            // Along the curve the renderer draws; its cards are hit through the paint.
+            DrawingToolType::Forecast => {
+                let reach = Rect::from_points(&drawing.points)
+                    .union(Rect::from_pos(point))
+                    .expand(2.0 * hit_distance);
+                let tolerance = hit_distance.max(drawing.stroke_width / 2.0);
+                if drawing.forecast_connector(reach, 1.0).is_some_and(|curve| {
+                    curve
+                        .windows(2)
+                        .any(|p| point_to_segment_distance(point, p[0], p[1]) <= tolerance)
+                }) {
+                    return Some(drawing.id);
+                }
+            }
+            // Inside the turned image frame, or within hit distance of its edges.
+            DrawingToolType::Image => {
+                if let Some(corners) = drawing.image_corners()
+                    && (convex_contains(&corners, point)
+                        || (0..4).any(|i| {
+                            point_to_segment_distance(point, corners[i], corners[(i + 1) % 4])
+                                <= hit_distance
+                        }))
+                {
+                    return Some(drawing.id);
+                }
+            }
             _ => {
                 // Lines that run to the chart's edge are cut at a box around the anchors and
                 // the point, which holds every part of a line within reach of the point.
@@ -227,12 +253,14 @@ fn hit_shape(point: Pos2, shape: &egui::Shape) -> bool {
             )
         }
         Shape::Rect(r) => {
+            // A turned rectangle is hit over its own turned outline.
             let corners = [
                 r.rect.left_top(),
                 r.rect.right_top(),
                 r.rect.right_bottom(),
                 r.rect.left_bottom(),
-            ];
+            ]
+            .map(|p| crate::drawings::rendering::turned(p, r.rect.center(), r.angle));
             path(
                 &corners,
                 true,
@@ -635,7 +663,10 @@ mod tests {
     /// through (500, 300) and (0, 50). A head and shoulders on a neckline at y = 300 fills its
     /// head above it, which holds (300, 200), and not the gap between shoulder and head at
     /// (200, 200). The triangle pattern's boundaries y = x / 4 and y = 200 - x / 4 meet at
-    /// (400, 100), so its fill holds (300, 100) beyond the anchors.
+    /// (400, 100), so its fill holds (300, 100) beyond the anchors. A forecast from (200, 300)
+    /// to a target at (600, 200) follows the quarter ellipse around (200, 200) with radii 400
+    /// and 100 through (440, 280), where cos t = 0.6, and one to (600, 400) mirrors it through
+    /// (440, 320); the middle (400, 250) of the straight line misses the curve by 36 px.
     #[test]
     fn drawings_are_hit_along_what_they_draw() {
         use DrawingToolType as T;
@@ -819,6 +850,24 @@ mod tests {
                 (100.0, 50.0),
                 None,
                 vec![(0.0, 0.0), (200.0, 100.0)],
+            ),
+            (
+                T::Forecast,
+                (440.0, 280.0),
+                Some(7),
+                vec![(200.0, 300.0), (600.0, 200.0)],
+            ),
+            (
+                T::Forecast,
+                (440.0, 320.0),
+                Some(7),
+                vec![(200.0, 300.0), (600.0, 400.0)],
+            ),
+            (
+                T::Forecast,
+                (400.0, 250.0),
+                None,
+                vec![(200.0, 300.0), (600.0, 200.0)],
             ),
         ];
         let mut wrong = Vec::new();

@@ -92,6 +92,67 @@ impl Chart {
         Ok(self.add_indicator(indicator))
     }
 
+    /// Replaces an editable study's calculation while keeping its id, pane, price scale and
+    /// visibility settings.
+    /// The replacement must not read another study's output, and must provide the plots
+    /// other studies read from `id`. Refusal leaves the chart unchanged. Within a
+    /// [`user_action`](Self::user_action), undo and redo restore the two calculations.
+    pub fn try_replace_indicator(
+        &mut self,
+        id: SeriesId,
+        indicator: Box<dyn Indicator>,
+    ) -> Result<(), String> {
+        let at = self
+            .study_ids
+            .iter()
+            .position(|candidate| *candidate == id)
+            .ok_or_else(|| StudyError::UnknownStudyId(id.0).to_string())?;
+        let previous = &self.studies.indicators()[at];
+        if !previous.user_edit_enabled() {
+            return Err(format!("The study {} is read-only.", previous.name()));
+        }
+        if self
+            .study_limit
+            .is_some_and(|limit| self.study_ids.len() > limit)
+        {
+            return Err("Study limit reached".to_owned());
+        }
+        if reads_study(indicator.as_ref()) {
+            return Err("The replacement cannot read another study's output.".to_owned());
+        }
+        if self.indicators().any(|(_, study)| {
+            matches!(study.source(), Some(StudySource::Study { id: source, plot })
+                if source == id.0 && plot >= indicator.line_count())
+        }) {
+            return Err("The replacement removes a plot another study reads.".to_owned());
+        }
+        let (overlay, scale) = (previous.is_overlay(), previous.scale());
+        let previous = previous.snapshot_settings();
+        let visible = previous.global_visibility();
+        let mut indicator = self.configure_indicator(indicator);
+        if (indicator.is_overlay() != overlay && !indicator.set_overlay(overlay))
+            || (indicator.scale() != scale && !indicator.set_scale(scale))
+        {
+            return Err("The replacement cannot use the study's pane and scale.".to_owned());
+        }
+        let mut settings = indicator.settings();
+        if settings.hidden_intervals != previous.settings.hidden_intervals
+            || settings.timeframe_visibility != previous.settings.timeframe_visibility
+        {
+            settings.hidden_intervals = previous.settings.hidden_intervals;
+            settings.timeframe_visibility = previous.settings.timeframe_visibility;
+            indicator
+                .apply_settings(&[], settings)
+                .map_err(|error| error.to_string())?;
+        }
+        indicator.set_visible(visible);
+        self.record_study(id);
+        let previous = std::mem::replace(&mut self.studies.indicators_mut()[at], indicator);
+        self.retain_replaced_study(id, previous);
+        self.edit_study(at);
+        Ok(())
+    }
+
     /// `indicator` set to this chart's interval, instrument and events, not yet computed.
     pub(super) fn configure_indicator(
         &self,
@@ -144,13 +205,34 @@ impl Chart {
                 source.map_or(&[], Vec::as_slice),
             );
         } else {
+            let requests = indicator.data_requests();
             let sources = self.study_data.data(
-                indicator.data_requests(),
+                requests.clone(),
                 &self.symbol,
                 self.timeframe,
                 self.replay_time(),
             );
             indicator.update_data(&self.state.data().bars, 0, &sources);
+            let updated = indicator.data_requests();
+            if updated != requests {
+                let ends_changed = self.study_data.set_history_ends(
+                    indicator.as_mut(),
+                    &updated,
+                    self.feed.history_complete,
+                    &self.symbol,
+                    self.timeframe,
+                );
+                let sources =
+                    self.study_data
+                        .data(updated, &self.symbol, self.timeframe, self.replay_time());
+                if ends_changed
+                    || sources
+                        .iter()
+                        .any(|source| !requests.contains(&source.request))
+                {
+                    indicator.update_data(&self.state.data().bars, 0, &sources);
+                }
+            }
         }
         indicator
     }
@@ -378,13 +460,15 @@ impl Chart {
         true
     }
 
-    /// Hides or shows all studies without changing each study's [`Indicator::is_visible`].
-    /// The group flag gates painting, legends, fitting, hits, selection and readouts, except
+    /// Hides or shows all studies, including those whose user edits are off, without changing
+    /// each study's [`Indicator::is_visible`]. The group flag gates painting, legends, fitting,
+    /// hits, selection and readouts, except
     /// [`CursorDataPolicy::IncludeHidden`](super::CursorDataPolicy::IncludeHidden). Panes behave
     /// as when their studies are hidden individually. New studies join the hidden group;
     /// calculation, data requests and alerts continue. Hiding deselects a selected study.
     /// Inside [`Self::user_action`] this is one undo step. The flag is kept on restore but
-    /// is not saved in a chart snapshot.
+    /// is not saved in a chart snapshot. The drawing toolbar's Hide indicators uses
+    /// [`Self::set_editable_indicators_hidden`] instead.
     pub fn set_indicators_hidden(&mut self, hidden: bool) {
         self.indicators_hidden = hidden;
         self.readout_revision = crate::model::next_revision();
@@ -403,9 +487,41 @@ impl Chart {
         self.indicators_hidden
     }
 
+    /// Hides or shows, as a group, the studies whose user edits are on, as the drawing
+    /// toolbar's Hide indicators does. Studies whose edits are off stay shown, and each study
+    /// keeps its own [`Indicator::is_visible`]. A study follows its current permission, so
+    /// one added, loaded or unlocked while this is on is hidden too. Otherwise it behaves as
+    /// [`Self::set_indicators_hidden`], which hides every study: hiding deselects a hidden
+    /// study, inside [`Self::user_action`] this is one undo step, and the flag is kept on
+    /// restore but is not saved in a chart snapshot.
+    pub fn set_editable_indicators_hidden(&mut self, hidden: bool) {
+        self.editable_indicators_hidden = hidden;
+        self.readout_revision = crate::model::next_revision();
+        if let Some(ChartElementId::Indicator(id)) = self.selection.selected_id()
+            && hidden
+            && self.indicator_user_edit_enabled(id)
+        {
+            self.selection.deselect();
+        }
+    }
+
+    /// Whether [`Self::set_editable_indicators_hidden`] hides the studies whose user edits
+    /// are on.
+    pub fn editable_indicators_hidden(&self) -> bool {
+        self.editable_indicators_hidden
+    }
+
+    /// Whether [`Self::set_editable_indicators_hidden`] hides study `id`; other ids return
+    /// false.
+    pub(super) fn hides_editable_study(&self, id: SeriesId) -> bool {
+        self.editable_indicators_hidden && self.indicator_user_edit_enabled(id)
+    }
+
     /// Whether the study's own visibility and its group's visibility allow it to be shown.
     pub(super) fn shows_study(&self, study: &dyn Indicator) -> bool {
-        !self.indicators_hidden && study.is_visible()
+        let group_hidden = self.indicators_hidden
+            || (self.editable_indicators_hidden && study.user_edit_enabled());
+        !group_hidden && study.is_visible()
     }
 
     /// Whether an existing study permits user edits. Unknown ids return false.
@@ -453,7 +569,8 @@ impl Chart {
 
     /// The chart's studies with their ids, in the order they were added. Their values reflect the
     /// bars as of the last [`show`](Self::show), or of the call to
-    /// [`add_indicator`](Self::add_indicator). A study that is not updated incrementally can lag
+    /// [`add_indicator`](Self::add_indicator). Footprint readers reflect every drained update.
+    /// Other studies that are not updated incrementally can lag
     /// the bars by its wait between full recomputes, at least 0.25 s; after the bars changed from
     /// the first one on, as when `set_data` loads other bars or older bars are loaded in front, it
     /// has no values until it is recomputed. After a bar limit or
@@ -502,7 +619,8 @@ impl Chart {
     }
 
     /// Updates every study with a pending change, as of `now` in seconds. An incremental study
-    /// whose change starts at its last bar or later is updated at once. Any other change
+    /// whose change starts at its last bar or later is updated at once. Footprint readers also
+    /// update at once, including history joins and corrections. Any other change
     /// recomputes the study in full, for at most one study per call: of the studies whose change
     /// starts at the first bar or whose `next_refresh` has passed, the one whose `next_refresh`
     /// is earliest. Its next full recompute then waits, from the end of this one,
@@ -518,6 +636,7 @@ impl Chart {
         let bars = &self.state.data().bars;
         let events = held_events(&self.time_scale_events, self.frozen_source_events);
         let (replay, newest_closed) = (self.replay_time(), self.replay_newest_closed());
+        let mut updated_before = Vec::new();
         let mut requests = Vec::new();
         for (at, study) in self.studies.indicators_mut().iter_mut().enumerate() {
             let instrument_changed = study.set_instrument(instrument.as_ref());
@@ -553,12 +672,15 @@ impl Chart {
                 self.element_studies.dirty = true;
                 self.readout_revision = crate::model::next_revision();
             }
+            if pending(&self.pending_from, &self.stale, at).is_some() {
+                updated_before.push((at, declared.clone()));
+            }
             requests.extend(declared);
         }
         let sources =
             self.study_data
                 .data(requests, &self.symbol, self.timeframe, self.replay_time());
-        refresh_values(
+        let mut wait = refresh_values(
             self.studies.indicators_mut(),
             &self.study_ids,
             bars,
@@ -567,7 +689,38 @@ impl Chart {
             &mut self.next_refresh,
             now,
             &sources,
-        )
+        );
+        for (at, previous) in updated_before {
+            if self.pending_from[at].is_some() || self.stale[at] {
+                continue;
+            }
+            let study = &mut self.studies.indicators_mut()[at];
+            let updated = study.data_requests();
+            if updated != previous {
+                let ends_changed = self.study_data.set_history_ends(
+                    study.as_mut(),
+                    &updated,
+                    self.feed.history_complete,
+                    &self.symbol,
+                    self.timeframe,
+                );
+                let held = self
+                    .study_data
+                    .data(updated, &self.symbol, self.timeframe, replay);
+                if ends_changed
+                    || held
+                        .iter()
+                        .any(|source| !previous.contains(&source.request))
+                {
+                    self.pending_from[at] = Some(0);
+                    self.next_refresh[at] = f64::NEG_INFINITY;
+                    self.element_studies.dirty = true;
+                    self.readout_revision = crate::model::next_revision();
+                    wait = Some(0.0);
+                }
+            }
+        }
+        wait
     }
 
     pub(super) fn refresh_element_studies(&mut self, now: f64) -> Option<f64> {
@@ -605,6 +758,7 @@ impl Chart {
     pub(super) fn recalculate_studies(&mut self) {
         self.readout_revision = crate::model::next_revision();
         let (replay, newest_closed) = (self.replay_time(), self.replay_newest_closed());
+        let mut before = Vec::with_capacity(self.studies.indicators().len());
         let mut requests = Vec::new();
         for study in self.studies.indicators_mut() {
             self.study_data.set_replay_cut(
@@ -622,7 +776,8 @@ impl Chart {
                 &self.symbol,
                 self.timeframe,
             );
-            requests.extend(declared);
+            requests.extend(declared.iter().cloned());
+            before.push(declared);
         }
         let sources =
             self.study_data
@@ -633,6 +788,45 @@ impl Chart {
             &self.state.data().bars,
             &sources,
         );
+        let mut retry = false;
+        let mut updated_requests = Vec::new();
+        for (study, previous) in self.studies.indicators_mut().iter_mut().zip(&before) {
+            let updated = study.data_requests();
+            if updated != *previous {
+                let ends_changed = self.study_data.set_history_ends(
+                    study.as_mut(),
+                    &updated,
+                    self.feed.history_complete,
+                    &self.symbol,
+                    self.timeframe,
+                );
+                let held =
+                    self.study_data
+                        .data(updated.clone(), &self.symbol, self.timeframe, replay);
+                if ends_changed
+                    || held
+                        .iter()
+                        .any(|source| !previous.contains(&source.request))
+                {
+                    retry = true;
+                }
+            }
+            updated_requests.extend(updated);
+        }
+        if retry {
+            let sources = self.study_data.data(
+                updated_requests,
+                &self.symbol,
+                self.timeframe,
+                self.replay_time(),
+            );
+            calculate(
+                self.studies.indicators_mut(),
+                &self.study_ids,
+                &self.state.data().bars,
+                &sources,
+            );
+        }
     }
 
     /// Select a price source or another study's undisplaced output. Rejects missing plots and
@@ -744,19 +938,41 @@ fn derived_caption(study: &dyn Indicator) -> String {
     };
     let source = study.source();
     let inputs = study.inputs();
+    #[cfg(feature = "studies")]
+    let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs)
+        || matches!(study.name(), "Rising Wedge" | "Falling Wedge");
+    #[cfg(not(feature = "studies"))]
+    let pattern_filters = false;
     let mut caption: Vec<_> = inputs
         .iter()
+        // Drawing filters leave the calculation and its saved caption unchanged.
+        .filter(|input| {
+            !pattern_filters
+                || !matches!(
+                    input.id.as_str(),
+                    "pattern_filter" | "price_targets" | "second_top"
+                )
+        })
         // List sizes, painted widths and minutes after midnight mean nothing alone; the study's
-        // source goes below.
+        // source goes below. A profile's volume source and Klinger's volume method stay out, so
+        // restored studies keep their caption.
         .filter(|input| {
             input.is_shown(&inputs)
-                // Leave Time aggregation and the Original fork out to keep earlier captions.
-                && (!matches!(input.id.as_str(), "aggregation" | "fork_type")
-                    || input.value != InputValue::Choice(0))
+                // Leave Time aggregation, the Original fork and the tick rule out to keep earlier captions.
+                && (!matches!(
+                    input.id.as_str(),
+                    "aggregation" | "fork_type" | "classification"
+                ) || input.value != InputValue::Choice(0))
                 && !input.style
                 && !matches!(
                     input.id.as_str(),
-                    "band_count" | "body_average" | "event_count" | "width"
+                    "band_count"
+                        | "body_average"
+                        | "event_count"
+                        | "width"
+                        | "profile_width"
+                        | "volume_source"
+                        | "volume_method"
                 )
                 && !matches!(input.kind, InputKind::Length(0, 1439))
                 && (source.is_none() || input.id != "source")
@@ -911,9 +1127,14 @@ pub(super) fn refresh_values(
             continue;
         };
         let len = studies[at].values().len();
-        let incremental = running(studies[at].as_ref())
+        // Footprint readers must paint every drained fill, including history joins.
+        let immediate = studies[at]
+            .order_flow_inputs()
+            .iter()
+            .any(crate::data::OrderFlowInput::is_footprint)
+            || running(studies[at].as_ref())
             || studies[at].is_incremental() && len > 0 && from + 1 >= len && bars.len() >= len;
-        if !incremental {
+        if !immediate {
             if recomputed {
                 continue;
             }
@@ -934,10 +1155,14 @@ pub(super) fn refresh_values(
                         && !running(studies[at].as_ref())
                         && pending(pending_from, stale, at).is_some_and(|from| {
                             let len = studies[at].values().len();
-                            !(studies[at].is_incremental()
-                                && len > 0
-                                && from + 1 >= len
-                                && bars.len() >= len)
+                            !(studies[at]
+                                .order_flow_inputs()
+                                .iter()
+                                .any(crate::data::OrderFlowInput::is_footprint)
+                                || (studies[at].is_incremental()
+                                    && len > 0
+                                    && from + 1 >= len
+                                    && bars.len() >= len))
                                 && (pending_from[at] == Some(0) || now >= next_refresh[at])
                         })
                 })
@@ -962,7 +1187,7 @@ pub(super) fn refresh_values(
         super::studies::update(studies, ids, at, bars, from, sources);
         pending_from[at] = running(studies[at].as_ref()).then_some(bars.len());
         stale[at] = false;
-        if !incremental {
+        if !immediate {
             recomputed = true;
             let cost = started.elapsed().as_secs_f64();
             next_refresh[at] = now + cost + REFRESH_INTERVAL.max(4.0 * cost);
@@ -1046,68 +1271,123 @@ mod tests {
     use std::time::Instant;
 
     /// Group hiding covers main and study panes, keeps own settings, and is undoable (#3152).
+    /// The host's switch hides every study; the toolbar's leaves locked ones shown (#3568).
     #[test]
     fn hiding_all_studies_keeps_each_studys_own_visibility() {
         use crate::studies::{CustomIndicator, IndicatorValue};
-        use crate::widget::ChartElementId;
         use crate::widget::test_frames::{chart, frame, shapes};
-        use egui::{Color32, Shape, epaint::ColorMode};
+        use crate::widget::{ChartElementId, ImageExportOptions};
+        use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Shape, epaint::ColorMode};
         let ctx = egui::Context::default();
-        let mut chart = chart(&[10.0], &[20.0]);
-        let colors = [
-            Color32::from_rgb(1, 2, 3),
-            Color32::from_rgb(4, 5, 6),
-            Color32::from_rgb(7, 8, 9),
-        ];
-        let ids: Vec<_> = colors
-            .iter()
-            .enumerate()
-            .map(|(idx, color)| {
-                chart.add_indicator(Box::new(
-                    CustomIndicator::new(format!("Line {idx}"), |bars| {
-                        vec![IndicatorValue::Single(15.0); bars.len()]
-                    })
-                    .with_color(*color)
-                    .with_overlay(idx != 2),
-                ))
-            })
-            .collect();
-        chart.set_indicator_visible(ids[0], false);
-        let own = |chart: &Chart| {
-            chart
-                .indicators()
-                .filter(|(id, _)| ids.contains(id))
-                .map(|(_, study)| study.is_visible())
-                .collect::<Vec<_>>()
-        };
-        let painted = |chart: &mut Chart, time| {
-            let output = shapes(&ctx, chart, time, vec![]);
-            colors.map(|color| {
-                output.iter().any(|shape| match shape {
-                    Shape::Path(path) => path.stroke.color == ColorMode::Solid(color),
-                    _ => false,
+        for toolbar in [false, true] {
+            let t0 = if toolbar { 10.0 } else { 0.0 };
+            let mut chart = chart(&[10.0, 30.0], &[20.0, 40.0]);
+            let colors = [
+                Color32::from_rgb(1, 2, 3),
+                Color32::from_rgb(4, 5, 6),
+                Color32::from_rgb(7, 8, 9),
+                Color32::from_rgb(10, 11, 12),
+            ];
+            let values = [25.0, 25.0, 25.0, 100.0];
+            let ids: Vec<_> = colors
+                .iter()
+                .zip(values)
+                .enumerate()
+                .map(|(idx, (color, value))| {
+                    chart.add_indicator(Box::new(
+                        CustomIndicator::new(format!("Line {idx}"), move |bars| {
+                            vec![IndicatorValue::Single(value); bars.len()]
+                        })
+                        .with_color(*color)
+                        .with_overlay(idx != 2),
+                    ))
                 })
-            })
-        };
-        frame(&ctx, &mut chart, 0.0, vec![]);
-        assert_eq!(painted(&mut chart, 1.0), [false, true, true]);
-        chart
-            .selection
-            .select(ChartElementId::Indicator(ids[1]), None);
-        chart.user_action(|chart| chart.set_indicators_hidden(true));
-        assert_eq!(own(&chart), [false, true, true]);
-        assert_eq!(chart.selected_element(), None);
-        assert_eq!(painted(&mut chart, 2.0), [false; 3]);
-        assert!(!chart.is_series_visible(ids[1]));
-        assert!(chart.undo());
-        assert!(!chart.indicators_hidden());
-        assert_eq!(painted(&mut chart, 3.0), [false, true, true]);
-        assert!(chart.redo());
-        assert!(chart.indicators_hidden());
-        assert_eq!(painted(&mut chart, 4.0), [false; 3]);
-        chart.user_action(|chart| chart.set_indicators_hidden(false));
-        assert_eq!(own(&chart), [false, true, true]);
-        assert_eq!(painted(&mut chart, 5.0), [false, true, true]);
+                .collect();
+            chart.set_indicator_visible(ids[0], false);
+            assert!(chart.set_indicator_user_edit_enabled(ids[2], false));
+            let hide = |chart: &mut Chart, hidden: bool| {
+                if toolbar {
+                    chart.set_editable_indicators_hidden(hidden);
+                } else {
+                    chart.set_indicators_hidden(hidden);
+                }
+            };
+            let own = |chart: &Chart| {
+                chart
+                    .indicators()
+                    .filter(|(id, _)| ids.contains(id))
+                    .map(|(_, study)| study.is_visible())
+                    .collect::<Vec<_>>()
+            };
+            let painted = |chart: &mut Chart, time: f64| {
+                let output = shapes(&ctx, chart, t0 + time, vec![]);
+                colors.map(|color| {
+                    output.iter().any(|shape| match shape {
+                        Shape::Path(path) => path.stroke.color == ColorMode::Solid(color),
+                        _ => false,
+                    })
+                })
+            };
+            let click = |chart: &mut Chart, time: f64| {
+                let map = chart.get_chart_mapping();
+                let pos = Pos2::new(map.idx_to_x(90), map.price_to_y(25.0));
+                for (step, pressed) in [(0, None), (1, Some(true)), (2, Some(false)), (3, None)] {
+                    let mut events = vec![Event::PointerMoved(pos)];
+                    if let Some(pressed) = pressed {
+                        events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                    frame(&ctx, chart, t0 + time + 0.05 * step as f64, events);
+                }
+                chart.selected_element()
+            };
+            let hidden = [false, false, toolbar, false];
+            frame(&ctx, &mut chart, t0, vec![]);
+            assert_eq!(painted(&mut chart, 1.0), [false, true, true, true]);
+            let map = chart.get_chart_mapping();
+            assert!(map.rect.y_range().contains(map.price_to_y(100.0)));
+            chart
+                .selection
+                .select(ChartElementId::Indicator(ids[1]), None);
+            chart.user_action(|chart| hide(chart, true));
+            assert_eq!(own(&chart), [false, true, true, true]);
+            assert_eq!(chart.selected_element(), None);
+            assert_eq!(painted(&mut chart, 2.0), hidden);
+            assert!(!chart.is_series_visible(ids[1]));
+            assert_eq!(chart.is_series_visible(ids[2]), toolbar);
+            let map = chart.get_chart_mapping();
+            assert!(map.price_to_y(100.0) < map.rect.top());
+            assert_eq!(click(&mut chart, 3.0), None);
+            let snapshot = chart.export_snapshot(&ctx, &ImageExportOptions::default());
+            assert!(!snapshot.is_series_visible(ids[1]));
+            assert_eq!(snapshot.is_series_visible(ids[2]), toolbar);
+            assert!(chart.undo());
+            assert!(!chart.indicators_hidden() && !chart.editable_indicators_hidden());
+            assert_eq!(painted(&mut chart, 5.0), [false, true, true, true]);
+            assert!(chart.redo());
+            assert_eq!(chart.editable_indicators_hidden(), toolbar);
+            assert_eq!(chart.indicators_hidden(), !toolbar);
+            assert_eq!(painted(&mut chart, 6.0), hidden);
+            chart.user_action(|chart| hide(chart, false));
+            assert_eq!(own(&chart), [false, true, true, true]);
+            assert_eq!(painted(&mut chart, 7.0), [false, true, true, true]);
+            assert_eq!(
+                click(&mut chart, 8.0),
+                Some(ChartElementId::Indicator(ids[1]))
+            );
+            chart
+                .selection
+                .select(ChartElementId::Indicator(ids[2]), None);
+            hide(&mut chart, true);
+            assert_eq!(
+                chart.selected_element(),
+                toolbar.then_some(ChartElementId::Indicator(ids[2]))
+            );
+        }
     }
 
     /// SMA(1)(x) = x, including gaps and past values repainted as new swings arrive.
@@ -2277,15 +2557,16 @@ mod tests {
             ("Vol Profile Session", "24 70 Up / down Trading day"),
             ("Time Weighted Average Price", "Session"),
             ("Trend Strength Index", "14 close"),
-            ("Higher Interval Candles", "1D OHLC"),
+            ("Higher Interval Candles", "1M OHLC"),
             ("Accelerator Oscillator", "hl2"),
+            ("Rising Wedge", "5 5 2 10 100 5"),
             // Their body average start is left out.
             ("Hammer - Bullish", "SMA50"),
             ("Kicking - Bearish", ""),
             // Its legend names its moving average instead.
             ("Volume", ""),
             #[cfg(feature = "drawings")]
-            ("Auto Pitchfork", "ATR multiple 3 10 5 10 85"),
+            ("Auto Pitchfork", "Pivots 3 10 5 10 85"),
         ] {
             assert_eq!(caption(name), expected, "{name}");
         }
@@ -2300,6 +2581,63 @@ mod tests {
                     && !caption.split(' ').any(|item| item == "None"),
                 "{name}: {caption}"
             );
+        }
+        // A chain profile names its layout or expiry, measure, display, strike count and side,
+        // and its move method only while Expected move is on (#3568).
+        use crate::data::{
+            Datafeed, HistoryPage, HistoryRequest, OptionChain, OptionChainQuery, OptionChainSink,
+            OptionKind, OptionQuote, Reply,
+        };
+        struct Feed(chrono::NaiveDate);
+        impl Datafeed for Feed {
+            fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::default()));
+            }
+            fn option_chain(&self, _: OptionChainQuery, sink: OptionChainSink) {
+                let mut call = OptionQuote::new(
+                    "SAMPLE-C100",
+                    self.0,
+                    100.0,
+                    OptionKind::Call,
+                    chrono::Utc::now(),
+                );
+                call.volume = Some(20.0);
+                sink.push(vec![call]).unwrap();
+            }
+        }
+        let expiry = chrono::NaiveDate::from_ymd_opt(2099, 12, 18).unwrap();
+        let chain = OptionChain::new(
+            &Feed(expiry),
+            OptionChainQuery::new("SAMPLE", expiry..=expiry),
+            || {},
+        )
+        .unwrap();
+        let profile =
+            crate::studies::OptionsVolumeProfile::from_chain(chain, "SAMPLE", vec![expiry])
+                .unwrap();
+        let id = chart.add_indicator(Box::new(profile));
+        assert_eq!(
+            chart.indicator_inputs(id),
+            Some("At expiration 10 Each expiration Volume Split 10 Right")
+        );
+        for (input, value, expected) in [
+            (
+                "layout",
+                InputValue::Choice(0),
+                "Edge of plot Nearest Volume Split 10 Right",
+            ),
+            (
+                "expected_move",
+                InputValue::Toggle(true),
+                "Edge of plot Nearest Volume Split 10 Right ATM straddle",
+            ),
+        ] {
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input(input, value)
+                .unwrap();
+            assert_eq!(chart.indicator_inputs(id), Some(expected), "{input}");
         }
         let vwap = chart.add_indicator(factory.create("VWAP").unwrap());
         assert_eq!(chart.indicator_inputs(vwap), Some("Session 1"));
@@ -2319,6 +2657,15 @@ mod tests {
             .set_input("aggregation", InputValue::Choice(1))
             .unwrap();
         assert_eq!(chart.indicator_inputs(cvd), Some("Session Ticks"));
+        chart
+            .indicator_mut(cvd)
+            .unwrap()
+            .set_input("classification", InputValue::Choice(1))
+            .unwrap();
+        assert_eq!(
+            chart.indicator_inputs(cvd),
+            Some("Session Ticks Quote rule")
+        );
         #[cfg(feature = "drawings")]
         {
             let fork = chart.add_indicator(factory.create("Auto Pitchfork").unwrap());
@@ -2328,7 +2675,7 @@ mod tests {
             study.set_input("fork_type", InputValue::Choice(3)).unwrap();
             assert_eq!(
                 chart.indicator_inputs(fork),
-                Some("ATR multiple 3 10 5 10 Inside 85")
+                Some("Pivots 3 10 5 10 Inside 85")
             );
         }
     }

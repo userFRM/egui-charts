@@ -38,6 +38,12 @@ pub struct DrawingProps {
     /// to every selected drawing, as a Color pick does on other tools. Properties assembled by
     /// hand leave it `None`.
     pub color_row_text_pick: Option<[u8; 4]>,
+    /// The shared level colour last picked under Color in the Inputs tab of a pitchfork: RGB and
+    /// any custom opacity set by the control (`None` when each level kept its own opacity).
+    /// Applying recolours every selected fork with it, including when it equals the opened fork's
+    /// initial colour; loading a template or Reset to defaults clears it. Properties assembled by
+    /// hand leave it `None`.
+    pub fork_color_pick: Option<([u8; 3], Option<u8>)>,
     /// Line width (1-10)
     pub line_width: f32,
     /// Line style
@@ -52,6 +58,10 @@ pub struct DrawingProps {
     pub extend_right: bool,
     /// Text label
     pub label: String,
+    /// Object-tree name of the drawing whose dialog was opened, as its settings edit it. `None`
+    /// leaves every name as it is; empty or blank text clears the name, so the drawing is listed
+    /// under its tool's name. Only that drawing takes it.
+    pub name: Option<String>,
     /// Font size
     pub font_size: f32,
     /// The intervals the drawing shows on
@@ -69,6 +79,7 @@ impl Default for DrawingProps {
             save_as_default: false,
             color: crate::theme::Theme::default().ui.accent,
             color_row_text_pick: None,
+            fork_color_pick: None,
             line_width: 1.0,
             line_style: LineStyle::Solid,
             fill_color: None,
@@ -76,6 +87,7 @@ impl Default for DrawingProps {
             extend_left: false,
             extend_right: false,
             label: String::new(),
+            name: None,
             font_size: 12.0,
             timeframe_visibility: TimeframeVisibility::all(),
         }
@@ -121,6 +133,7 @@ impl DrawingProps {
             font_size: drawing.font_size,
             timeframe_visibility: drawing.timeframe_visibility.clone(),
             label,
+            name: Some(drawing.label.clone().unwrap_or_default()),
             ..Self::default()
         }
     }
@@ -136,17 +149,24 @@ impl DrawingProps {
         }
     }
 
-    /// Exact saved or picked RGB at the current opacity when it encodes the paint colour.
+    /// Exact saved or picked RGB at the current opacity when it encodes the paint colour, or a
+    /// pitchfork's shared colour from its tool settings, which its Inputs tab edits directly.
     pub(super) fn color_rgba(&self) -> [u8; 4] {
         self.tool_settings
             .as_ref()
             .map(|template| &template.settings)
-            .filter(|settings| self.paints(settings.color))
+            .filter(|settings| {
+                settings.tool_type.has_shared_level_color() || self.paints(settings.color)
+            })
             .map_or_else(
                 || self.color.to_srgba_unmultiplied(),
                 |settings| {
-                    let [r, g, b, _] = settings.color;
-                    [r, g, b, self.color.a()]
+                    if settings.tool_type.has_shared_level_color() {
+                        settings.color
+                    } else {
+                        let [r, g, b, _] = settings.color;
+                        [r, g, b, self.color.a()]
+                    }
                 },
             )
     }
@@ -169,9 +189,11 @@ impl DrawingProps {
     /// Validate and apply one undoable edit to the selected drawings that accept user edits.
     /// A value that differs from drawing `id`'s, which these properties were read from, was
     /// edited, and only edited values change the drawings: text only those that show text, tool
-    /// inputs and a fork's Style choice only drawings of the same tool, coordinates only `id`.
+    /// inputs and a fork's Style choice only drawings of the same tool, coordinates, name and a
+    /// changed picture only `id`.
     /// A loaded `template` first gives every selected drawing of its tool that accepts user
-    /// edits all of its values.
+    /// edits all of its values. A fork's colour edit, from its Inputs tab or the Color row,
+    /// recolours every level of each selected fork.
     /// Errors leave all live drawings unchanged.
     pub fn apply_to_chart(&self, id: DrawingId, chart: &mut Chart) -> Result<(), &'static str> {
         let edits = self.edited_drawings(id, chart)?;
@@ -276,7 +298,31 @@ impl DrawingProps {
                 Color32::from_rgba_unmultiplied(r, g, b, a)
             })
         });
-        let [r, g, b, a] = self.color_rgba();
+        // The Inputs tab of a fork records its shared colour pick explicitly so picking the
+        // opened fork's initial colour or returning custom opacity to it still reaches every
+        // selected fork.
+        let fork_color = self
+            .fork_color_pick
+            .filter(|_| target.tool_type.has_shared_level_color());
+        let [r, g, b, a] = if target.tool_type.has_shared_level_color() {
+            // Keep `self.color` separate from `fork_color` so a fork's Inputs pick does not
+            // recolour non-fork drawings in the selection, while a direct edit of `props.color`
+            // still reaches every selected drawing.
+            if self.paints(target.color) {
+                let [r, g, b, _] = target.color;
+                [r, g, b, self.color.a()]
+            } else {
+                self.color.to_srgba_unmultiplied()
+            }
+        } else {
+            self.color_rgba()
+        };
+        let pitchfork_base = fork_color.map(|(hue, opacity)| {
+            let mut base = target.clone();
+            base.recolor_fork(Some(hue), opacity);
+            base
+        });
+        let pitchfork_target = pitchfork_base.as_ref().unwrap_or(&target);
         // Only a recorded Color-row pick propagates text colour through the whole selection.
         let text_pick = self
             .tool_settings
@@ -353,6 +399,18 @@ impl DrawingProps {
             {
                 drawing.text_color.as_mut().unwrap_or(&mut drawing.color)[3] = picked[3];
             }
+            // A colour edit reaches every line and band of a fork: the Inputs pick of an opened
+            // fork, or the Color row opened on another selected drawing.
+            if drawing.tool_type.has_shared_level_color() {
+                let (hue, opacity) = match fork_color {
+                    Some((hue, opacity)) => (Some(hue), opacity),
+                    None => (
+                        hue_edited.then_some([r, g, b]),
+                        (a != target.color[3]).then_some(a),
+                    ),
+                };
+                drawing.recolor_fork(hue, opacity);
+            }
             if self.line_width != target.stroke_width {
                 drawing.stroke_width = self.line_width;
             }
@@ -370,6 +428,14 @@ impl DrawingProps {
                 && (drawing.id == id.0 || drawing.tool_type.supports_text())
             {
                 drawing.text = (!self.label.is_empty()).then(|| self.label.clone());
+                // A changed picture takes the frame its answer gave it; opacity stays.
+                if drawing.tool_type == DrawingToolType::Image
+                    && let Some(size) = (self.tool_settings.as_ref())
+                        .and_then(|template| template.settings.image)
+                        .and_then(|image| image.size)
+                {
+                    drawing.image.get_or_insert_with(Default::default).size = Some(size);
+                }
             }
             if fill != target.fill_color32()
                 && drawing.fill_color32() != fill
@@ -469,6 +535,7 @@ impl DrawingProps {
                     elliott_degree,
                     elliott_show_wave,
                     smoothing,
+                    brush_smooth,
                 );
                 // Each config takes only its edited members, keeping the peer's other settings.
                 macro_rules! edited_config {
@@ -481,8 +548,16 @@ impl DrawingProps {
                         })+
                     };
                 }
+                if settings.pitchfork != pitchfork_target.pitchfork {
+                    drawing.pitchfork = settings.pitchfork.as_ref().map(|edited| {
+                        merged(
+                            &super::tabs::pitchfork_shown(&drawing),
+                            &super::tabs::pitchfork_shown(pitchfork_target),
+                            edited,
+                        )
+                    });
+                }
                 edited_config!(
-                    pitchfork => super::tabs::pitchfork_shown,
                     gann => |d: &Drawing| d.gann_config().clone(),
                     ghost_feed => |d: &Drawing| d.ghost_feed.unwrap_or_default(),
                     bars_pattern => |d: &Drawing| d.bars_pattern.unwrap_or_default(),
@@ -547,10 +622,16 @@ impl DrawingProps {
                     drawing.position_readout.conversion_rate =
                         settings.position_readout.conversion_rate;
                 }
-                // Only the image's opacity: each picture keeps its own frame size.
-                let opacity = settings.image.map_or(255, |c| c.opacity);
-                if opacity != target.image.map_or(255, |c| c.opacity) {
-                    drawing.image.get_or_insert_with(Default::default).opacity = opacity;
+                // Only the image's opacity and angle: each picture keeps its own frame size.
+                let (edited, original) = (
+                    settings.image.unwrap_or_default(),
+                    target.image.unwrap_or_default(),
+                );
+                if edited.opacity != original.opacity {
+                    drawing.image.get_or_insert_with(Default::default).opacity = edited.opacity;
+                }
+                if edited.angle.total_cmp(&original.angle).is_ne() {
+                    drawing.image.get_or_insert_with(Default::default).angle = edited.angle;
                 }
             }
             if drawing.id == id.0
@@ -564,6 +645,14 @@ impl DrawingProps {
             {
                 drawing.chart_points = points.clone();
                 drawing.screen_anchor = None;
+            }
+            if drawing.id == id.0
+                && let Some(name) = &self.name
+            {
+                let name = (!name.trim().is_empty()).then(|| name.clone());
+                if name != target.label {
+                    drawing.label = name;
+                }
             }
             edits.push(drawing);
         }
@@ -1262,7 +1351,7 @@ mod tests {
     #[test]
     fn selection_edits_change_only_the_edited_values() {
         use crate::drawings::{
-            DrawingToolType::{PriceLabel, Sticker},
+            DrawingToolType::{Pitchfork, PriceLabel, Sticker},
             FontWeight,
         };
         let mut alpha = Drawing::new(1, DrawingToolType::TextLabel);
@@ -1283,10 +1372,12 @@ mod tests {
         // save holds it.
         let mut label = Drawing::new(5, DrawingToolType::PriceLabel);
         label.border_color = Some(label.color);
-        let drawings = vec![alpha, beta, line, sticker, label];
+        let mut fork = Drawing::new(6, Pitchfork);
+        fork.pitchfork.as_mut().unwrap().levels[3].color[3] = 128;
+        let drawings = vec![alpha, beta, line, sticker, label, fork];
         let mut chart = Chart::new(crate::model::BarData::new());
         chart.drawings_mut().drawings = drawings.clone();
-        chart.drawings_mut().select_drawings([1, 2, 3, 4, 5]);
+        chart.drawings_mut().select_drawings([1, 2, 3, 4, 5, 6]);
         let opened = DrawingProps::from_drawing(&drawings[0], &chart);
         // Each case: the edit made in the dialog, then what it changes on each drawing.
         type Case = (&'static str, fn(&mut DrawingProps), fn(&mut Drawing));
@@ -1299,7 +1390,14 @@ mod tests {
                     let [r, g, b, _] = props.color_rgba();
                     props.color = Color32::from_rgba_unmultiplied(r, g, b, 84);
                 },
-                |d| d.color[3] = 84,
+                |d| {
+                    d.color[3] = 84;
+                    if let Some(config) = &mut d.pitchfork {
+                        for level in &mut config.levels {
+                            level.color[3] = 84;
+                        }
+                    }
+                },
             ),
             (
                 "colour",
@@ -1309,13 +1407,19 @@ mod tests {
                     if d.tool_type == PriceLabel {
                         d.border_color = Some([0, 0, 255, 255]);
                     }
+                    if let Some(config) = &mut d.pitchfork {
+                        d.theme_shade = false;
+                        for level in &mut config.levels {
+                            level.color[..3].copy_from_slice(&[0, 0, 255]);
+                        }
+                    }
                 },
             ),
             (
                 "text",
                 |props| props.label = "Gamma".into(),
                 |d| {
-                    if !matches!(d.tool_type, Sticker | PriceLabel) {
+                    if !matches!(d.tool_type, Sticker | PriceLabel | Pitchfork) {
                         d.text = Some("Gamma".into());
                     }
                 },
@@ -1324,7 +1428,7 @@ mod tests {
                 "text cleared",
                 |props| props.label.clear(),
                 |d| {
-                    if !matches!(d.tool_type, Sticker | PriceLabel) {
+                    if !matches!(d.tool_type, Sticker | PriceLabel | Pitchfork) {
                         d.text = None;
                     }
                 },
@@ -1449,14 +1553,17 @@ mod tests {
         );
         assert_eq!(tables[0].column_widths, [Some(90.0)]);
         assert_eq!(tables[1].column_widths, [None, Some(50.0)]);
-        // An image's opacity is independent of its frame and of the other selected pictures.
+        // An image's opacity and angle are independent of its frame and of the other selected pictures.
         for opacity in [None, Some(128)] {
             let mut chart = Chart::new(crate::model::BarData::new());
-            for (id, size, opacity) in [(1, [240.0, 120.0], 255), (2, [120.0, 240.0], 64)] {
+            for (id, size, opacity, angle) in
+                [(1, [240.0, 120.0], 255, 0.0), (2, [120.0, 240.0], 64, 45.0)]
+            {
                 let mut picture = Drawing::new(id, DrawingToolType::Image);
                 picture.image = Some(crate::drawings::ImageConfig {
                     size: Some(size),
                     opacity,
+                    angle,
                 });
                 chart.drawings_mut().drawings.push(picture);
             }
@@ -1470,24 +1577,33 @@ mod tests {
                 .size = Some([480.0, 240.0]);
             props.color = Color32::BLUE;
             if let Some(opacity) = opacity {
-                props
+                let image = props
                     .tool_settings
                     .as_mut()
                     .unwrap()
                     .settings
                     .image
                     .as_mut()
-                    .unwrap()
-                    .opacity = opacity;
+                    .unwrap();
+                image.opacity = opacity;
+                image.angle = 30.0;
             }
             let edits = props.edited_drawings(DrawingId(1), &chart).unwrap();
-            for (drawing, size, original_opacity) in [
-                (&edits[0], [480.0, 240.0], 255),
-                (&edits[1], [120.0, 240.0], 64),
+            for (drawing, size, original_opacity, original_angle) in [
+                (&edits[0], [480.0, 240.0], 255, 0.0),
+                (&edits[1], [120.0, 240.0], 64, 45.0),
             ] {
                 let config = drawing.image.unwrap();
                 assert_eq!(config.size, Some(size));
                 assert_eq!(config.opacity, opacity.unwrap_or(original_opacity));
+                assert_eq!(
+                    config.angle,
+                    if opacity.is_some() {
+                        30.0
+                    } else {
+                        original_angle
+                    }
+                );
             }
         }
         // Opened drawing, peer, dialog edit, and the peer's independently expected settings.
@@ -1670,6 +1786,18 @@ mod tests {
                 |d| {
                     let config = d.volume_profile.as_mut().unwrap();
                     *config = config.with_row_ticks(Some(4)).unwrap();
+                },
+            ),
+            (
+                "volume profile executions by candle direction",
+                DrawingToolType::FixedRangeVolumeProfile,
+                |d| d.volume_profile = crate::data::VolumeProfileConfig::new(24, 0.7),
+                |d| d.volume_profile = crate::data::VolumeProfileConfig::new(48, 0.8),
+                |d| d.volume_profile.as_mut().unwrap().candle_sides = true,
+                |d| {
+                    let mut config = crate::data::VolumeProfileConfig::new(48, 0.8).unwrap();
+                    config.candle_sides = true;
+                    d.volume_profile = Some(config);
                 },
             ),
             (

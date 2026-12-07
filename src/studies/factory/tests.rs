@@ -345,6 +345,7 @@ fn catalogue_studies_are_distinct_except_shared_formulas() {
         // rules on three bars a side, which earlier saves keep, do.
         if name == "Continuation Chart Patterns" {
             for (id, value) in [
+                ("pattern_defaults", InputValue::Toggle(false)),
                 ("original_calculation", InputValue::Toggle(true)),
                 ("strength", InputValue::Length(3)),
                 ("max_length", InputValue::Length(120)),
@@ -622,6 +623,17 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             ],
         ),
         (
+            "GK Vol",
+            "closed_fraction",
+            "Market closed fraction",
+            vec![
+                (Number(-0.001), false),
+                (Number(0.0), true),
+                (Number(0.999), true),
+                (Number(1.0), false),
+            ],
+        ),
+        (
             "Volatility Stop",
             "length",
             "Length",
@@ -721,7 +733,68 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             "SMA",
             "plot_offset",
             "Offset",
-            vec![(Integer(-600), true), (Integer(600), true)],
+            vec![
+                (Integer(-501), false),
+                (Integer(-500), true),
+                (Integer(500), true),
+                (Integer(501), false),
+            ],
+        ),
+        (
+            "EMA",
+            "plot_offset",
+            "Offset",
+            vec![
+                (Integer(-501), false),
+                (Integer(-500), true),
+                (Integer(500), true),
+                (Integer(501), false),
+            ],
+        ),
+        ("RSI", "period", "RSI Length", vec![]),
+        (
+            "SMA",
+            "smoothing_deviation",
+            "Band deviation",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
+        ),
+        (
+            "EMA",
+            "smoothing_deviation",
+            "Band deviation",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
+        ),
+        (
+            "RSI",
+            "smoothing_deviation",
+            "BB StdDev",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
+        ),
+        (
+            "Williams %R",
+            "smoothing_deviation",
+            "Band deviation",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
         ),
     ];
     let factory = IndicatorFactory::new();
@@ -745,7 +818,8 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
     for (name, min, max, rejected) in [
         ("VWAP", 0, i32::MAX, vec![-1]),
         ("VWMA", -500, 500, vec![-501, 501]),
-        ("SMA", i32::MIN, i32::MAX, vec![]),
+        ("SMA", -500, 500, vec![-501, 501]),
+        ("EMA", -500, 500, vec![-501, 501]),
     ] {
         let mut factory = IndicatorFactory::new();
         let template = StudyTemplate::from_study(factory.create(name).unwrap().as_ref());
@@ -1233,15 +1307,55 @@ fn catalogue_choices_read_in_words_and_restore() {
     );
 }
 
-/// Vortex keeps distinct four-decimal readings unless a study precision overrides them.
+/// Vortex keeps distinct four-decimal readings and Ease of Movement compact units, two
+/// decimals below a thousand and K, M and B from it, unless a study precision overrides them;
+/// instrument volume decimals do not reach Ease of Movement.
 #[test]
 fn catalogue_studies_read_in_their_usual_units() {
+    type Row = (
+        &'static str,
+        Option<u8>,
+        Option<usize>,
+        &'static [(f64, &'static str)],
+    );
+    const EOM: &[(f64, &str)] = &[
+        (0.53, "0.53"),
+        (523.456, "523.46"),
+        (-1428.57, "-1.43K"),
+        (999.996, "1.00K"),
+        (2_500_000.0, "2.50M"),
+    ];
+    let rows: [Row; 5] = [
+        ("Vortex", None, None, &[(1.0473, "1.0473")]),
+        ("Vortex", None, Some(2), &[(1.0473, "1.05")]),
+        ("EoM", None, None, EOM),
+        ("EoM", Some(8), None, EOM),
+        (
+            "EoM",
+            Some(8),
+            Some(3),
+            &[
+                (0.53, "0.530"),
+                (523.456, "523.456"),
+                (-1428.57, "-1.429K"),
+                (999.996, "999.996"),
+                (2_500_000.0, "2.500M"),
+            ],
+        ),
+    ];
     let factory = IndicatorFactory::new();
-    for (precision, expected) in [(None, "1.0473"), (Some(2), "1.05")] {
-        let mut study = ConfiguredStudy::new(factory.create("Vortex").unwrap());
+    for (name, volume_decimals, precision, values) in rows {
+        let mut study = ConfiguredStudy::new(factory.create(name).unwrap());
+        let mut instrument = crate::model::Instrument::new("COIN");
+        instrument.volume_decimals = volume_decimals;
+        study.set_instrument(Some(&instrument));
         let mut settings = study.settings();
         settings.precision = precision;
         study.apply_settings(&[], settings).unwrap();
-        assert_eq!(study.format_value(1.0473), expected);
+        for &(value, expected) in values {
+            let context = format!("{name}, {volume_decimals:?}, {precision:?}, {value}");
+            assert_eq!(study.format_value(value), expected, "{context}");
+            assert_eq!(study.format_plot_value(0, value), expected, "{context}");
+        }
     }
 }

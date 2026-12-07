@@ -524,18 +524,36 @@ struct PendingParts {
     rows: Vec<Option<([f64; 3], u64)>>,
 }
 
-/// Sides unknown executions by price changes: up buys, down sells and an unchanged price
-/// keeps the last change's side. Before the first price change the side stays unknown.
-#[derive(Clone, Copy, Debug, Default)]
+/// Sides executions without a supplied side. The tick rule uses price changes: up buys, down
+/// sells and an unchanged price keeps the last change's side; before the first price change the
+/// side stays unknown. The quote rule first takes the side the bid and ask the execution printed
+/// against imply ([`Tick::quote_side`]), then the tick rule, and buys before the first price
+/// change.
+#[derive(Clone, Copy, Debug)]
 struct TickRule {
     /// Price of the previous execution.
     price: Option<f64>,
     /// Whether the last price change was up; `None` before the first change.
     rising: Option<bool>,
+    /// The quote rule rather than the tick rule.
+    quotes: bool,
 }
 
 impl TickRule {
-    /// Keeps a supplied side, otherwise uses the tick rule; every price advances the rule.
+    fn new(quotes: bool) -> Self {
+        Self {
+            price: None,
+            rising: None,
+            quotes,
+        }
+    }
+
+    /// The same rule without earlier prices, as after a reset or for a rebuilt part.
+    fn restarted(self) -> Self {
+        Self::new(self.quotes)
+    }
+
+    /// Keeps a supplied side, otherwise applies the rule; every price advances it.
     fn classify(&mut self, trade: &Tick) -> Tick {
         if let Some(previous) = self.price
             && trade.price != previous
@@ -543,10 +561,18 @@ impl TickRule {
             self.rising = Some(trade.price > previous);
         }
         self.price = Some(trade.price);
-        let mut classified = trade.clone();
-        classified.side = trade.side.or(self
+        let ticked = self
             .rising
-            .map(|up| if up { OrderSide::Buy } else { OrderSide::Sell }));
+            .map(|up| if up { OrderSide::Buy } else { OrderSide::Sell });
+        let mut classified = trade.clone();
+        classified.side = if self.quotes {
+            (trade.side)
+                .or_else(|| trade.quote_side())
+                .or(ticked)
+                .or(Some(OrderSide::Buy))
+        } else {
+            trade.side.or(ticked)
+        };
         classified
     }
 }
@@ -554,7 +580,7 @@ impl TickRule {
 #[derive(Clone)]
 struct State {
     source: Source,
-    /// Sides unknown executions by the tick rule when set.
+    /// Sides unknown executions by the tick or quote rule when set.
     tick_rule: Option<TickRule>,
     /// Tick rule before each retained bar, so replay survives raw tape retention.
     #[cfg(all(feature = "studies", feature = "widget"))]
@@ -707,14 +733,14 @@ impl OrderFlowInput {
         self
     }
 
-    /// The same source, siding executions without a side by the tick rule (see [`TickRule`]).
-    /// Applies to the executions pushed after it.
+    /// The same source, siding executions without a side by the tick rule, or by the quote rule
+    /// when `quotes` (see [`TickRule`]). Applies to the executions pushed after it.
     #[cfg(feature = "studies")]
-    pub(crate) fn with_tick_rule(self) -> Self {
+    pub(crate) fn with_tick_rule(self, quotes: bool) -> Self {
         {
             let mut state = self.state();
-            if state.tick_rule.is_none() {
-                state.tick_rule = Some(TickRule::default());
+            if state.tick_rule.is_none_or(|rule| rule.quotes != quotes) {
+                state.tick_rule = Some(TickRule::new(quotes));
                 state.checkpoint_state_changed();
             }
         }
@@ -1262,9 +1288,26 @@ impl OrderFlowInput {
             _ => return,
         };
         let trade_based = clock.timeframe().is_some_and(|tf| tf.is_trade_based());
+        let mut retained = footprint
+            .then(|| prepared.and_then(FootprintState::prepared_snapshot))
+            .flatten();
         if footprint
             && !trade_based
-            && let Some(mut flow) = prepared.and_then(FootprintState::prepared_snapshot)
+            && let Some(own) = self
+                .state()
+                .footprint
+                .as_ref()
+                .and_then(FootprintState::prepared_snapshot)
+        {
+            if let Some(flow) = &mut retained {
+                flow.retain_frozen(&own);
+            } else {
+                retained = Some(own);
+            }
+        }
+        if footprint
+            && !trade_based
+            && let Some(mut flow) = retained
         {
             flow.live.rebuild_prepared(trades);
             flow.seal();
@@ -1406,6 +1449,13 @@ impl OrderFlowInput {
     }
 
     #[cfg(feature = "widget")]
+    pub(crate) fn freeze_footprint(&self, through: DateTime<Utc>) {
+        if let Some(flow) = &mut self.state().footprint {
+            flow.live.freeze_completed(through);
+        }
+    }
+
+    #[cfg(feature = "widget")]
     pub(crate) fn refresh_footprint_coverage(
         &self,
         trades: &super::trades::Trades,
@@ -1426,6 +1476,23 @@ impl OrderFlowInput {
                 let revision = state.revision;
                 state.changes.insert(open, revision);
             }
+        }
+    }
+
+    #[cfg(feature = "widget")]
+    pub(crate) fn discard_unpriced_footprints(
+        &self,
+        slots: &std::collections::BTreeSet<DateTime<Utc>>,
+    ) {
+        let mut state = self.state();
+        if let Some(open) = state
+            .footprint
+            .as_mut()
+            .and_then(|flow| flow.discard_unpriced(slots))
+        {
+            state.revision = state.revision.wrapping_add(1);
+            let revision = state.revision;
+            state.changes.insert(open, revision);
         }
     }
 
@@ -1624,7 +1691,7 @@ impl OrderFlowInput {
                 let mut part = State::new(state.source);
                 part.tick_size = tick_size;
                 part.basis = state.basis;
-                part.tick_rule = state.tick_rule.map(|_| TickRule::default());
+                part.tick_rule = state.tick_rule.map(TickRule::restarted);
                 // A row a nanosecond before the chart's oldest bar is a bar the chart dropped and
                 // the sink opened the oldest one right after it, so a fill at one instant may run
                 // from that bar into the oldest one.
@@ -1780,8 +1847,8 @@ impl OrderFlowInput {
                         let before = state.tick_rule_before.get(&open).copied();
                         #[cfg(not(feature = "studies"))]
                         let before = None::<TickRule>;
-                        if state.tick_rule.is_some() && before.is_none() {
-                            part.state().tick_rule = Some(TickRule::default());
+                        if let Some(rule) = state.tick_rule.filter(|_| before.is_none()) {
+                            part.state().tick_rule = Some(rule.restarted());
                             // Earlier held prices seed a bar this source has not seen.
                             for trade in trades
                                 .into_iter()
@@ -2252,7 +2319,7 @@ impl State {
             ..replay
         });
         *self = Self {
-            tick_rule: self.tick_rule.map(|_| TickRule::default()),
+            tick_rule: self.tick_rule.map(TickRule::restarted),
             filter: self.filter.take(),
             basis: self.basis,
             tick_size: self.tick_size,
@@ -2363,7 +2430,7 @@ impl State {
         #[cfg(feature = "widget")]
         if flow
             .live
-            .prepared_before()
+            .replay_before()
             .is_some_and(|before| trade.ts < before)
         {
             return;

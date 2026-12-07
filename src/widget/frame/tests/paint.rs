@@ -833,8 +833,8 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
     chart.config_mut().show_volume = false;
     chart.add_indicator(Box::new(crate::studies::SMA::new(1)));
     chart.add_indicator(Box::new(crate::studies::RSI::new(2)));
-    let row = chart.config().background_color.gamma_multiply(0.6);
-    assert_eq!(row.a(), 153);
+    let row = chart.config().background_color.gamma_multiply(0.5);
+    assert_eq!(row.a(), 128);
     let backed = |painted: &[Shape], label: &str| {
         let bounds = painted
             .iter()
@@ -869,8 +869,8 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
         ChartSettingsState::from_chart(&chart).status_line,
         settings.status_line
     );
-    assert_eq!(settings.status_line.indicator_background_opacity, 60);
-    assert_eq!(chart.config().indicator_backdrop_opacity, 0.6);
+    assert_eq!(settings.status_line.indicator_background_opacity, 50);
+    assert_eq!(chart.config().indicator_backdrop_opacity, 0.5);
     // Chart settings templates store this same settings type.
     let saved = serde_json::to_string(&settings).unwrap();
     assert_eq!(
@@ -900,6 +900,19 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
             .status_line
             .show_indicator_background
     );
+    let mut saved = serde_json::to_value(&settings).unwrap();
+    saved["status_line"]
+        .as_object_mut()
+        .unwrap()
+        .remove("indicator_background_opacity");
+    assert_eq!(
+        serde_json::from_value::<ChartSettingsState>(saved)
+            .unwrap()
+            .status_line
+            .indicator_background_opacity,
+        60,
+        "settings saved without the opacity keep 60 percent"
+    );
     let mut saved = serde_json::to_value(chart.config()).unwrap();
     saved
         .as_object_mut()
@@ -915,6 +928,9 @@ fn status_line_background_switch_hides_row_backdrops_and_keeps_opacity() {
     frame(&ctx, &mut chart, 0.4, vec![]);
     let painted = shapes(&ctx, &mut chart, 0.5, vec![]);
     assert!(backed(&painted, "SMA") && backed(&painted, "RSI"));
+    chart.config_mut().indicator_backdrop_opacity = f32::NAN;
+    let painted = shapes(&ctx, &mut chart, 0.6, vec![]);
+    assert!(!backed(&painted, "SMA") && !backed(&painted, "RSI"));
 }
 
 /// Narrow charts read the close against its previous trading session, with OHLC available.
@@ -3346,6 +3362,10 @@ fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
                         if study.inputs().iter().any(|input| input.id == "trend") {
                             study.set_input("trend", InputValue::Choice(2)).unwrap();
                         }
+                        // A short history, labelled before ATR(30) is ready.
+                        study
+                            .set_input("atr_ready", InputValue::Toggle(false))
+                            .unwrap();
                         if study
                             .inputs()
                             .iter()
@@ -3470,6 +3490,246 @@ fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Separate labels drawn by a study on one side of a candle stack outward without overlapping,
+/// while separated same-direction marks keep their labels beside their own marks, in both scale
+/// directions, with each label's tooltip reachable.
+#[cfg(feature = "studies")]
+#[test]
+fn combined_pattern_labels_on_one_side_do_not_overlap() {
+    use crate::model::{Bar, BarData};
+    use crate::studies::{
+        CandlestickPatterns, ConfiguredStudy, Indicator, LunarPhases, PatternTrend,
+    };
+    use crate::widget::Chart;
+    use chrono::{TimeZone, Utc};
+    use egui::Event;
+
+    let rows = [
+        (
+            "bullish",
+            true,
+            None,
+            [
+                (100.0, 101.0, 99.0, 100.0),
+                (98.0, 99.0, 97.0, 98.0),
+                (100.0, 101.0, 99.0, 100.0),
+            ],
+        ),
+        (
+            "bullish-wide",
+            true,
+            Some(10.0_f32),
+            [
+                (100.0, 101.0, 99.0, 100.0),
+                (98.0, 99.0, 97.0, 98.0),
+                (100.0, 101.0, 99.0, 100.0),
+            ],
+        ),
+        (
+            "bearish",
+            false,
+            None,
+            [
+                (100.0, 101.0, 99.0, 100.0),
+                (102.0, 103.0, 101.0, 102.0),
+                (100.0, 101.0, 99.0, 100.0),
+            ],
+        ),
+    ];
+    for (kind, same_side, bullish_width, formation) in rows {
+        let mut previous = 99.0_f64;
+        let mut bars: Vec<_> = (0..14)
+            .map(|i| {
+                let close = 100.0 + f64::from(i % 2);
+                let open = previous;
+                previous = close;
+                Bar::new(
+                    Utc.timestamp_opt(1_700_000_000 + i64::from(i) * 60, 0)
+                        .unwrap(),
+                    open,
+                    open.max(close) + 0.25,
+                    open.min(close) - 0.25,
+                    close,
+                    1.0,
+                )
+            })
+            .collect();
+        bars.extend(formation.iter().enumerate().map(|(i, &(o, h, l, c))| {
+            Bar::new(
+                Utc.timestamp_opt(1_700_000_000 + (14 + i as i64) * 60, 0)
+                    .unwrap(),
+                o,
+                h,
+                l,
+                c,
+                1.0,
+            )
+        }));
+        for inverted in [false, true] {
+            let ctx = egui::Context::default();
+            let mut chart = Chart::new(BarData::from_bars(bars.clone()));
+            chart.config_mut().show_volume = false;
+            chart.chart_options.tooltip.enabled = false;
+            chart.price_scale_mut().options_mut().invert_scale = inverted;
+            let study: Box<dyn Indicator> = if let Some(width) = bullish_width {
+                let mut configured = ConfiguredStudy::new(Box::new(CandlestickPatterns::new(
+                    PatternTrend::NoDetection,
+                )));
+                let mut settings = configured.settings();
+                settings.plots[0].width = width;
+                configured.apply_settings(&[], settings).unwrap();
+                Box::new(configured)
+            } else {
+                Box::new(CandlestickPatterns::new(PatternTrend::NoDetection))
+            };
+            chart.add_indicator(study);
+            chart.fit_content();
+            frame(&ctx, &mut chart, 0.0, vec![Event::PointerGone]);
+            frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
+            let painted = shapes(&ctx, &mut chart, 0.2, vec![Event::PointerGone]);
+            let map = chart.get_chart_mapping();
+            let x = map.idx_to_x(16);
+            let label = |wanted: &str| {
+                painted
+                    .iter()
+                    .find_map(|shape| match shape {
+                        Shape::Text(text) if text.galley.text() == wanted => {
+                            let rect = text.galley.rect.translate(text.pos.to_vec2());
+                            ((rect.center().x - x).abs() <= 1.0).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing label {wanted} at bar 16 ({kind}, inverted={inverted})")
+                    })
+            };
+            let rect_3s = label("3S");
+            let rect_d = label("D");
+            assert!(
+                !rect_3s.expand(2.0).intersects(rect_d.expand(2.0)),
+                "{kind} inverted={inverted}: {rect_3s:?} overlaps {rect_d:?}"
+            );
+            if same_side {
+                if inverted {
+                    assert!(
+                        rect_d.bottom() + 2.0 <= rect_3s.top() - 2.0 - 1.9,
+                        "{kind} inverted: D {rect_d:?} not stacked clear above 3S {rect_3s:?}"
+                    );
+                } else {
+                    assert!(
+                        rect_d.top() - 2.0 >= rect_3s.bottom() + 2.0 + 1.9,
+                        "{kind}: D {rect_d:?} not stacked clear below 3S {rect_3s:?}"
+                    );
+                }
+                for (step, (pos, want, forbid)) in [
+                    (rect_3s.center(), "Tri-Star - Bullish", "Doji"),
+                    (rect_d.center(), "Doji", "Tri-Star - Bullish"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    frame(
+                        &ctx,
+                        &mut chart,
+                        1.0 + step as f64,
+                        vec![Event::PointerGone],
+                    );
+                    let mut hovered = Vec::new();
+                    for tick in 1..=3 {
+                        let t = 1.0 + step as f64 + tick as f64 * 0.1;
+                        hovered = shapes(&ctx, &mut chart, t, vec![Event::PointerMoved(pos)]);
+                    }
+                    let texts: Vec<_> = hovered
+                        .iter()
+                        .filter_map(|shape| match shape {
+                            Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|t| t.starts_with(want) && !t.contains(forbid)),
+                        "{kind} inverted={inverted} hover {want}: {texts:?}"
+                    );
+                }
+            } else if inverted {
+                assert!(
+                    rect_3s.top() > map.price_to_y(101.0) && rect_d.bottom() < map.price_to_y(99.0),
+                    "{kind} inverted: 3S {rect_3s:?} D {rect_d:?}"
+                );
+            } else {
+                assert!(
+                    rect_3s.bottom() < map.price_to_y(101.0) && rect_d.top() > map.price_to_y(99.0),
+                    "{kind}: 3S {rect_3s:?} D {rect_d:?}"
+                );
+            }
+        }
+    }
+
+    // Two separated same-direction marks on one bar keep their labels beside their own marks.
+    let lunar_bars = vec![
+        Bar::new(
+            Utc.with_ymd_and_hms(2023, 12, 1, 0, 0, 0).unwrap(),
+            120.0,
+            200.0,
+            100.0,
+            150.0,
+            1.0,
+        ),
+        Bar::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+            120.0,
+            200.0,
+            100.0,
+            150.0,
+            1.0,
+        ),
+    ];
+    for inverted in [false, true] {
+        let ctx = egui::Context::default();
+        let mut chart = Chart::new(BarData::from_bars(lunar_bars.clone()));
+        chart.config_mut().show_volume = false;
+        chart.chart_options.tooltip.enabled = false;
+        chart.price_scale_mut().options_mut().invert_scale = inverted;
+        chart.add_indicator(Box::new(LunarPhases::new()));
+        chart.fit_content();
+        frame(&ctx, &mut chart, 0.0, vec![Event::PointerGone]);
+        frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
+        let painted = shapes(&ctx, &mut chart, 0.2, vec![Event::PointerGone]);
+        let map = chart.get_chart_mapping();
+        let x = map.idx_to_x(1);
+        let label = |wanted: &str| {
+            painted
+                .iter()
+                .find_map(|shape| match shape {
+                    Shape::Text(text) if text.galley.text() == wanted => {
+                        let rect = text.galley.rect.translate(text.pos.to_vec2());
+                        ((rect.center().x - x).abs() <= 1.0).then_some(rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing lunar label {wanted} at bar 1 (inverted={inverted})")
+                })
+        };
+        let rect_new = label("New");
+        let rect_full = label("Full");
+        assert!(
+            !rect_new.expand(2.0).intersects(rect_full.expand(2.0)),
+            "lunar inverted={inverted}: New {rect_new:?} overlaps Full {rect_full:?}"
+        );
+        for (wanted, rect, price) in [("New", rect_new, 100.0), ("Full", rect_full, 200.0)] {
+            let y_mark = map.price_to_y(price);
+            let above = y_mark - rect.bottom();
+            assert!(
+                0.0 < above && above < 30.0,
+                "lunar inverted={inverted}: {wanted} {rect:?} not just above y={y_mark} (above={above})"
+            );
         }
     }
 }
@@ -3649,6 +3909,7 @@ fn footprint_and_session_profile_write_the_instrument_volume_decimals() {
         for (id, value) in [
             ("show_values", InputValue::Toggle(true)),
             ("display", InputValue::Choice(0)),
+            ("volume_source", InputValue::Choice(1)),
         ] {
             crate::studies::Indicator::set_input(&mut profile, id, value).unwrap();
         }

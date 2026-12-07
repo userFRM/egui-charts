@@ -126,6 +126,7 @@ impl Chart {
             bar_limits: Default::default(),
             studies: IndicatorRegistry::new(),
             readout_revision: crate::model::next_revision(),
+            tpo_history_revision: crate::model::next_revision(),
             // Unique also among the charts of other runs, whose snapshots and drawings documents a
             // host may keep.
             #[cfg(feature = "drawings")]
@@ -145,6 +146,7 @@ impl Chart {
             price_target_colors: None,
             main_series_visible: true,
             indicators_hidden: false,
+            editable_indicators_hidden: false,
             main_series_present: true,
             main_series_scale: Default::default(),
             price_series: Vec::new(),

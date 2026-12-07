@@ -1,13 +1,17 @@
 //! A deterministic feed, in-memory storage and frame helpers for the terminal's tests.
 
 use super::{Action, Terminal};
-use chrono::{NaiveTime, TimeDelta, TimeZone, Utc, Weekday};
+use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc, Weekday};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
-use egui_charts::data::{Datafeed, HistoryPage, HistoryRequest, Reply};
-use egui_charts::model::{Bar, Instrument, Session, SessionWindow, TimezoneId};
+use egui_charts::data::{
+    Datafeed, FeedCapabilities, FeedError, HistoryPage, HistoryRequest, OptionChainQuery,
+    OptionChainSink, OptionKind, OptionQuote, Reply,
+};
+use egui_charts::model::{Bar, FeedService, Instrument, Session, SessionWindow, TimezoneId};
 use egui_charts::services::{Revision, SaveOutcome, Storage, StoreKind, Versioned};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A window size in which every top toolbar control fits.
 pub(super) const SIZE: Vec2 = Vec2::new(1440.0, 900.0);
@@ -19,6 +23,13 @@ pub(super) struct TestFeed;
 
 impl TestFeed {
     const BARS: i32 = 500;
+    const OPTION_SYMBOL: &str = "AAPL";
+    const OPTION_STRIKES: [f64; 5] = [170.0, 175.0, 180.0, 185.0, 190.0];
+
+    pub(super) fn option_dates() -> Vec<NaiveDate> {
+        let today = Utc::now().date_naive();
+        vec![today + TimeDelta::days(30), today + TimeDelta::days(60)]
+    }
 
     fn instrument(symbol: &str) -> Instrument {
         let weekdays = [
@@ -41,7 +52,8 @@ impl TestFeed {
                     weekdays,
                     time(9, 30),
                     time(16, 0),
-                )])),
+                )]))
+                .with_services([FeedService::OptionChain]),
             "EURUSD" => instrument
                 .with_exchange("FX")
                 .with_price_decimals(5)
@@ -49,12 +61,14 @@ impl TestFeed {
                     weekdays,
                     time(0, 0),
                     time(0, 0),
-                )])),
+                )]))
+                .with_services([]),
             "BTCUSD" => instrument
                 .with_exchange("Crypto")
                 .with_price_decimals(2)
-                .with_session(Session::new(Vec::new())),
-            _ => instrument,
+                .with_session(Session::new(Vec::new()))
+                .with_services([]),
+            _ => instrument.with_services([]),
         }
     }
 
@@ -68,8 +82,61 @@ impl TestFeed {
 }
 
 impl Datafeed for TestFeed {
+    fn capabilities(&self, reply: Reply<FeedCapabilities>) {
+        reply.send(Ok(
+            FeedCapabilities::new().with_services([FeedService::OptionChain])
+        ));
+    }
+
     fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
         reply.send(Ok(Self::instrument(symbol)));
+    }
+
+    fn option_expiries(&self, underlying: &str, reply: Reply<Vec<NaiveDate>>) {
+        if underlying == Self::OPTION_SYMBOL {
+            reply.send(Ok(Self::option_dates()));
+        } else {
+            reply.send(Err(FeedError::NotSupported));
+        }
+    }
+
+    fn option_chain(&self, query: OptionChainQuery, sink: OptionChainSink) {
+        if query.symbol != Self::OPTION_SYMBOL {
+            sink.report_error(FeedError::NotSupported);
+            return;
+        }
+        let time = query.as_of.unwrap_or_else(Utc::now);
+        let mut rows = Vec::new();
+        for expiry in Self::option_dates() {
+            if !query.expiries.contains(&expiry) {
+                continue;
+            }
+            for strike in Self::OPTION_STRIKES {
+                for kind in [OptionKind::Call, OptionKind::Put] {
+                    let side = match kind {
+                        OptionKind::Call => "C",
+                        _ => "P",
+                    };
+                    let mut row = OptionQuote::new(
+                        format!("{}-{expiry}-{strike}-{side}", query.symbol),
+                        expiry,
+                        strike,
+                        kind,
+                        time,
+                    );
+                    row.multiplier = Some(100.0);
+                    row.bid = Some(2.0);
+                    row.ask = Some(2.2);
+                    row.last = Some(2.1);
+                    row.volume = Some(1_000.0);
+                    row.open_interest = Some(5_000.0);
+                    row.implied_volatility = Some(0.25);
+                    row.underlying_price = Some(Self::base_price(Self::OPTION_SYMBOL));
+                    rows.push(row);
+                }
+            }
+        }
+        let _ = sink.push(rows);
     }
 
     fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
@@ -96,12 +163,31 @@ impl Datafeed for TestFeed {
     }
 }
 
+/// A history-only feed that resolves `AAPL` without the option-chain service, so a test can
+/// rebind a chart to [`TestFeed`] and observe the chooser follow the active feed.
+pub(super) struct PlainFeed;
+
+impl Datafeed for PlainFeed {
+    fn capabilities(&self, reply: Reply<FeedCapabilities>) {
+        reply.send(Ok(FeedCapabilities::new()));
+    }
+
+    fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
+        reply.send(Ok(TestFeed::instrument(symbol).with_services([])));
+    }
+
+    fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+        TestFeed.history(request, reply);
+    }
+}
+
 /// Documents held in memory with a revision each, answered at once unless held.
 #[derive(Default)]
 pub(super) struct MemoryStorage {
     documents: Mutex<HashMap<(StoreKind, String), Versioned>>,
     /// The writes made while held, applied and answered by [`MemoryStorage::release`].
     held: Mutex<Option<Vec<HeldWrite>>>,
+    reject_scripts_list: AtomicBool,
 }
 
 /// The arguments of a `save_versioned` call that [`MemoryStorage`] holds.
@@ -114,6 +200,10 @@ type HeldWrite = (
 );
 
 impl MemoryStorage {
+    pub(super) fn fail_next_script_list(&self) {
+        self.reject_scripts_list.store(true, Ordering::Relaxed);
+    }
+
     /// The document `name` of `kind`.
     pub(super) fn get(&self, kind: StoreKind, name: &str) -> Option<String> {
         let documents = self.documents.lock().unwrap();
@@ -136,6 +226,16 @@ impl MemoryStorage {
         }
     }
 
+    /// Fails the pending writes, simulating a host that cannot persist them.
+    pub(super) fn reject_held(&self) {
+        let held = self.held.lock().unwrap().take().unwrap_or_default();
+        for (_, _, _, _, reply) in held {
+            reply.send(Err(egui_charts::data::FeedError::Network(
+                "Write refused".into(),
+            )));
+        }
+    }
+
     /// Stores `document` as `name` of `kind` at the next revision, and returns that revision.
     fn put(&self, kind: StoreKind, name: &str, document: String) -> Revision {
         let mut documents = self.documents.lock().unwrap();
@@ -151,6 +251,11 @@ impl MemoryStorage {
 
 impl Storage for MemoryStorage {
     fn list(&self, kind: StoreKind, reply: Reply<Vec<String>>) {
+        if kind == StoreKind::Scripts && self.reject_scripts_list.swap(false, Ordering::Relaxed) {
+            return reply.send(Err(egui_charts::data::FeedError::Network(
+                "Scripts temporarily unavailable".into(),
+            )));
+        }
         let names = self
             .documents
             .lock()
@@ -215,12 +320,21 @@ pub(super) struct Frame {
     /// What [`Terminal::show`] returned.
     pub(super) actions: Vec<Action>,
     labels: Vec<(String, Pos2)>,
+    painted_labels: Vec<(String, Pos2)>,
+    pub(super) text_input: Option<Pos2>,
 }
 
 impl Frame {
     /// The centre of the first control or text labelled `label`.
     pub(super) fn text_at(&self, label: &str) -> Option<Pos2> {
         self.labels
+            .iter()
+            .find_map(|(text, pos)| (text == label).then_some(*pos))
+    }
+
+    /// The centre of text the frame painted, even when a window is not yet accessible.
+    pub(super) fn painted_text_at(&self, label: &str) -> Option<Pos2> {
+        self.painted_labels
             .iter()
             .find_map(|(text, pos)| (text == label).then_some(*pos))
     }
@@ -256,22 +370,47 @@ pub(super) fn frame_with(
     input(&mut raw);
     let mut actions = Vec::new();
     let output = ctx.run_ui(raw, |ui| actions = terminal.show(ui));
-    let labels = output
+    let mut labels = Vec::new();
+    let mut text_input = None;
+    for (_, node) in output
         .platform_output
         .accesskit_update
         .iter()
         .flat_map(|update| &update.nodes)
-        .filter_map(|(_, node)| {
-            let bounds = node.bounds()?;
-            let centre = Pos2::new(
-                ((bounds.x0 + bounds.x1) / 2.0) as f32,
-                ((bounds.y0 + bounds.y1) / 2.0) as f32,
-            );
-            Some((node.label()?.to_owned(), centre))
-        })
-        .collect();
+    {
+        let Some(bounds) = node.bounds() else {
+            continue;
+        };
+        let centre = Pos2::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        if node.role() == egui::accesskit::Role::TextInput {
+            text_input = Some(centre);
+        }
+        if let Some(label) = node.label() {
+            labels.push((label.to_owned(), centre));
+        }
+    }
+    let mut pending: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
+    let mut painted_labels = Vec::new();
+    while let Some(shape) = pending.pop() {
+        match shape {
+            egui::Shape::Vec(shapes) => pending.extend(shapes),
+            egui::Shape::Text(text) => painted_labels.push((
+                text.galley.text().to_owned(),
+                text.pos + text.galley.size() / 2.0,
+            )),
+            _ => {}
+        }
+    }
     output.drop_without_applying_deltas();
-    Frame { actions, labels }
+    Frame {
+        actions,
+        labels,
+        painted_labels,
+        text_input,
+    }
 }
 
 /// A press of `key` with `modifiers`.

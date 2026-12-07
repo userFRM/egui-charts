@@ -25,7 +25,9 @@
 //! chart symbol off, a listed chart symbol has a row of its own. The six plots keep the chart symbol's
 //! standard periods. A new study compares `AAPL, NASDAQ:AMZN, EURUSD, ES1!, BTCUSD` over
 //! `1W, 1M, 3M, 6M, 12M, YTD, 5Y` in a pane of its own, in a table at the middle centre, 100%
-//! of that pane wide and 95% high, with falling changes in `#F23745`.
+//! of that pane wide and 95% high, with falling changes in `#F23745`. The Timeframe list also
+//! accepts `D`, `W`, `M` and `Y` for one unit, labelled `1D`, `1W`, `1M` and `1Y`. Older saves
+//! keep requiring a count until Bare units mean one is enabled.
 //!
 //! A row is labelled with the description of its symbol's instrument when the host gives one,
 //! and with the ticker otherwise. Each change is written in its sign's colour, the Positive
@@ -127,6 +129,8 @@ pub struct Performance {
     include_chart_symbol: bool,
     /// The table's periods, separated by commas.
     periods: String,
+    /// Whether a unit without a count denotes one unit; older saves keep counted periods.
+    bare_periods: bool,
     positive_color: Color32,
     negative_color: Color32,
     /// The change, in percent, from which a cell takes its full colour.
@@ -200,6 +204,7 @@ impl Performance {
             symbols: "AAPL, NASDAQ:AMZN, EURUSD, ES1!, BTCUSD".into(),
             include_chart_symbol: true,
             periods: "1W, 1M, 3M, 6M, 12M, YTD, 5Y".into(),
+            bare_periods: true,
             positive_color: palette::UP,
             negative_color: Color32::from_rgb(242, 55, 69),
             color_cutoff: 10.0,
@@ -254,7 +259,7 @@ impl Performance {
     /// The oldest date a period starts from: the standard and listed periods before the chart
     /// symbol's latest close, and the listed periods before each compared symbol's own.
     fn oldest_start(&self) -> Option<NaiveDate> {
-        let listed = table_periods(&self.periods);
+        let listed = table_periods(&self.periods, self.bare_periods);
         let mut starts = Vec::new();
         if let Some(&Close { date, .. }) = self.history.last() {
             starts.extend(
@@ -287,7 +292,7 @@ impl Performance {
     /// measured from, or from the first close of a whole history, as its tooltip; a change without
     /// a value reads "No data".
     fn fill_table(&mut self) {
-        let periods = table_periods(&self.periods);
+        let periods = table_periods(&self.periods, self.bare_periods);
         let changes = |latest: Option<&Close>, histories: [&[Close]; 2], first: Option<Close>| {
             periods
                 .iter()
@@ -519,8 +524,9 @@ fn change(
 
 /// The periods of a list such as "1W, 3M, YTD, 2Y", in any case: a positive count of days (D),
 /// weeks (W), months (M) or years (Y), labelled by the count and the upper-case unit, or YTD.
-/// Entries it cannot read, and repeats of a label, are skipped.
-fn table_periods(list: &str) -> Vec<(String, Period)> {
+/// With `bare_periods`, an omitted count means one unit. Entries it cannot read, and repeats
+/// of a label, are skipped.
+fn table_periods(list: &str, bare_periods: bool) -> Vec<(String, Period)> {
     let mut periods: Vec<(String, Period)> = Vec::new();
     for entry in list.split(',') {
         let entry = entry.trim().to_ascii_uppercase();
@@ -528,10 +534,12 @@ fn table_periods(list: &str) -> Vec<(String, Period)> {
             Some((entry, Period::YearToDate))
         } else {
             entry.chars().next_back().and_then(|unit| {
-                let count = entry[..entry.len() - unit.len_utf8()]
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|count| *count > 0)?;
+                let count = &entry[..entry.len() - unit.len_utf8()];
+                let count = if count.is_empty() && bare_periods {
+                    1
+                } else {
+                    count.parse::<u32>().ok().filter(|count| *count > 0)?
+                };
                 let period = match unit {
                     'D' => Period::Days(count.into()),
                     'W' => Period::Days(u64::from(count) * 7),
@@ -561,13 +569,7 @@ pub(super) fn share(percent: f64) -> Option<f32> {
 pub(super) fn table_pane_height(table: &StudyTable) -> f32 {
     let rows = table.rows.len() + 1 + usize::from(!table.title.is_empty());
     let content = 2.0 * table.text_size.points() * rows as f32;
-    // Fitted tables use at most half the pane, so leave room for their full content.
-    let minimum = if table.height.is_none() {
-        2.0 * content
-    } else {
-        0.0
-    };
-    (content + 40.0).max(minimum).min(420.0)
+    (content + 40.0).min(420.0)
 }
 
 impl Indicator for Performance {
@@ -592,6 +594,7 @@ impl Indicator for Performance {
         symbols: text("Symbol list"),
         include_chart_symbol: toggle("Include chart symbol"),
         periods: text("Timeframe list"),
+        bare_periods: toggle("Bare units mean one"),
         positive_color: color("Positive colour"),
         negative_color: color("Negative colour"),
         color_cutoff: number("Colour intensity cutoff (%)", 0.01, f64::MAX),
@@ -988,6 +991,7 @@ mod tests {
         .unwrap();
         let mut study = saved.create().expect("saved Performance");
         assert_eq!(study.settings(), saved.settings);
+        assert!(study.inputs().iter().any(|input| input.id == "bare_periods" && input.value == InputValue::Toggle(false)));
         study.calculate(&bars);
         // March 24 -> March 22: 180/150-1 = 20%; February 29: 44%;
         // December 31 -> December 29: 80%; September 30 -> September 29: 125%.
@@ -1180,6 +1184,143 @@ mod tests {
             study.calculate(&bars[..end]);
             assert_eq!(study.values().value(4, end - 1), Some(change));
             assert_eq!(study.table().unwrap().cell_tooltips[0][1], "01 Jan 2025");
+        }
+    }
+
+    /// A new period list survives reopening; older saves keep skipping bare units until enabled.
+    #[test]
+    fn performance_period_lists_keep_their_saved_meaning() {
+        let bars = [
+            (2023, 9, 29, 80.0),
+            (2023, 12, 29, 100.0),
+            (2024, 2, 28, 120.0),
+            (2024, 2, 29, 125.0),
+            (2024, 3, 22, 150.0),
+            (2024, 3, 31, 180.0),
+        ]
+        .map(|(y, m, d, close)| {
+            Bar::new(
+                Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap(),
+                close,
+                close,
+                close,
+                close,
+                1.0,
+            )
+        });
+        let older: StudyTemplate = serde_json::from_str(r#"{"name":"Performance","inputs":[],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Performance.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let mut fresh = Performance::default();
+        fresh
+            .set_input("symbols", InputValue::Text(String::new()))
+            .unwrap();
+        let raw = " d , W,M,y,YTD ";
+        fresh
+            .set_input("periods", InputValue::Text(raw.into()))
+            .unwrap();
+        let mut cases = vec![(StudyTemplate::from_study(&fresh), true, raw)];
+        for (inputs, bare) in [
+            (
+                r#"[["original_calculation",{"Toggle":false}],["symbols",{"Text":""}],["periods",{"Text":"D,W,M,Y,YTD"}]]"#,
+                false,
+            ),
+            (
+                r#"[["original_calculation",{"Toggle":false}],["symbols",{"Text":""}],["bare_periods",{"Toggle":false}],["periods",{"Text":"D,W,M,Y,YTD"}]]"#,
+                false,
+            ),
+            (
+                r#"[["original_calculation",{"Toggle":false}],["symbols",{"Text":""}],["periods",{"Text":"D,W,M,Y,YTD"}],["bare_periods",{"Toggle":false}]]"#,
+                false,
+            ),
+            (
+                r#"[["original_calculation",{"Toggle":false}],["symbols",{"Text":""}],["bare_periods",{"Toggle":true}],["periods",{"Text":"D,W,M,Y,YTD"}]]"#,
+                true,
+            ),
+            (
+                r#"[["original_calculation",{"Toggle":false}],["symbols",{"Text":""}],["periods",{"Text":"D,W,M,Y,YTD"}],["bare_periods",{"Toggle":true}]]"#,
+                true,
+            ),
+        ] {
+            let mut saved = older.clone();
+            saved.inputs = serde_json::from_str(inputs).unwrap();
+            cases.push((saved, bare, "D,W,M,Y,YTD"));
+        }
+        for (saved, bare, raw) in cases {
+            let settings = saved.settings.clone();
+            let json = serde_json::to_string(&saved).unwrap();
+            let saved: StudyTemplate = serde_json::from_str(&json).unwrap();
+            let mut study = saved.create().unwrap();
+            let kept_inputs: Vec<_> = study
+                .inputs()
+                .into_iter()
+                .filter(|input| input.id != "bare_periods")
+                .map(|input| (input.id, input.value))
+                .collect();
+            // Check two save cycles, then opt into bare periods and save that choice too.
+            for (cycle, enabled) in [bare, bare, true, true].into_iter().enumerate() {
+                if cycle == 2 {
+                    study
+                        .set_input("bare_periods", InputValue::Toggle(true))
+                        .unwrap();
+                }
+                study.calculate(&bars);
+                let table = study.table().unwrap();
+                let (headings, changes, dates) = if enabled {
+                    // 180 against 150, 150, 125 and 100 gives 20, 20, 44 and 80%.
+                    (
+                        vec!["", "1D", "1W", "1M", "1Y", "YTD"],
+                        vec![Some(20.0), Some(20.0), Some(44.0), None, Some(80.0)],
+                        vec![
+                            "Chart",
+                            "22 Mar 2024",
+                            "22 Mar 2024",
+                            "29 Feb 2024",
+                            "",
+                            "29 Dec 2023",
+                        ],
+                    )
+                } else {
+                    (
+                        vec!["", "YTD"],
+                        vec![Some(80.0)],
+                        vec!["Chart", "29 Dec 2023"],
+                    )
+                };
+                assert_eq!(table.columns, headings);
+                assert_eq!(table.rows.len(), 1);
+                let cells: Vec<_> = changes
+                    .into_iter()
+                    .map(|change| match change {
+                        Some(change) => StudyCell::Percent(Some(change)),
+                        None => StudyCell::Text("No data".into()),
+                    })
+                    .collect();
+                assert_eq!(table.rows[0][1..], cells);
+                assert_eq!(table.cell_tooltips[0], dates);
+                assert_eq!(study.settings(), settings);
+                let captured = StudyTemplate::from_study(study.as_ref());
+                assert_eq!(
+                    captured
+                        .inputs
+                        .iter()
+                        .filter(|(id, _)| id != "bare_periods")
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    kept_inputs
+                );
+                assert!(
+                    captured
+                        .inputs
+                        .contains(&("bare_periods".into(), InputValue::Toggle(enabled)))
+                );
+                assert!(
+                    captured
+                        .inputs
+                        .contains(&("periods".into(), InputValue::Text(raw.into())))
+                );
+                let json = serde_json::to_string(&captured).unwrap();
+                let saved: StudyTemplate = serde_json::from_str(&json).unwrap();
+                study = saved.create().unwrap();
+            }
         }
     }
 
@@ -1652,6 +1793,94 @@ mod tests {
             study.data_start(&daily("MSFT")),
             Some(Utc.with_ymd_and_hms(2022, 3, 28, 0, 0, 0).unwrap())
         );
+        // Bare units use the same calendar anchors; canonical labels identify duplicates.
+        for (list, headings, expected) in [
+            (
+                "D,W,M,Y,YTD",
+                vec!["1D", "1W", "1M", "1Y", "YTD"],
+                vec![Some(-20.0), Some(25.0), Some(-50.0), Some(20.0), Some(50.0)],
+            ),
+            (
+                " d , w ,m, y, ytD ",
+                vec!["1D", "1W", "1M", "1Y", "YTD"],
+                vec![Some(-20.0), Some(25.0), Some(-50.0), Some(20.0), Some(50.0)],
+            ),
+            (
+                "1D,d,01w,w,1W,M,01m,1m,y,1y,12m,7D,ytd,YtD,5d",
+                vec!["1D", "1W", "1M", "1Y", "12M", "7D", "YTD", "5D"],
+                vec![
+                    Some(-20.0),
+                    Some(25.0),
+                    Some(-50.0),
+                    Some(20.0),
+                    Some(20.0),
+                    Some(25.0),
+                    Some(50.0),
+                    Some(-20.0),
+                ],
+            ),
+            ("M", vec!["1M"], vec![Some(-50.0)]),
+            ("", vec![], vec![]),
+            ("   ", vec![], vec![]),
+            (",,  ", vec![], vec![]),
+            (
+                "X,1X,DD,YTDX,0D,0W,0M,0Y,-1D,1.5D,1 D,NaN,inf,Infinity,4294967296D,357913942Y,é,Ｄ,D",
+                vec!["1D"],
+                vec![Some(-20.0)],
+            ),
+            ("X,1X,DD,é,Ｄ", vec![], vec![]),
+            (
+                "+1D,01D,D,4294967295D,4294967295W,4294967295M,357913941Y,357913942Y",
+                vec![
+                    "1D",
+                    "4294967295D",
+                    "4294967295W",
+                    "4294967295M",
+                    "357913941Y",
+                ],
+                vec![Some(-20.0), None, None, None, None],
+            ),
+        ] {
+            study
+                .set_input("periods", InputValue::Text(list.into()))
+                .unwrap();
+            study.update_data(&chart, 0, std::slice::from_ref(&source));
+            assert_eq!(columns(&study)[1..], headings, "{list}");
+            assert_eq!(rows(&study)[2].1, expected, "{list}");
+            assert_eq!(
+                study
+                    .inputs()
+                    .into_iter()
+                    .find(|input| input.id == "periods")
+                    .unwrap()
+                    .value,
+                InputValue::Text(list.into())
+            );
+            if list == "D,W,M,Y,YTD" {
+                // 60 against 75, 48, 120, 50 and 40 gives -20, 25, -50, 20 and 50%.
+                assert_eq!(
+                    study.table().unwrap().cell_tooltips[2],
+                    [
+                        "MSFT",
+                        "22 Mar 2024",
+                        "21 Mar 2024",
+                        "28 Feb 2024",
+                        "28 Mar 2023",
+                        "28 Dec 2023"
+                    ]
+                );
+                assert_eq!(
+                    study.data_start(&daily("MSFT")),
+                    Some(Utc.with_ymd_and_hms(2023, 3, 28, 0, 0, 0).unwrap())
+                );
+            }
+            if list.starts_with("+1D") {
+                assert_eq!(
+                    study.table().unwrap().cell_tooltips[2],
+                    ["MSFT", "22 Mar 2024", "", "", "", ""]
+                );
+            }
+        }
         study
             .set_input("include_chart_symbol", InputValue::Toggle(false))
             .unwrap();

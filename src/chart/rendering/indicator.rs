@@ -8,6 +8,7 @@ use crate::scales::PriceMap;
 use crate::studies::{
     CrossDirection, Indicator, IndicatorLineStyle, PlotStyle, PlotType, ShapeSide,
 };
+use crate::theme::ThemeExt;
 use crate::tokens::DESIGN_TOKENS;
 use egui::{Color32, Pos2, Stroke};
 
@@ -305,18 +306,31 @@ fn paint_fills(
     coords: &ChartMapping,
 ) {
     use crate::studies::FillBoundary;
+    let inverted = map.y_to_price(coords.rect.top()) < map.y_to_price(coords.rect.bottom());
+    // Between two levels an infinite one is the pane edge on its side.
+    let level_y = |level: f64| {
+        if level.is_infinite() {
+            if (level > 0.0) != inverted {
+                coords.rect.top()
+            } else {
+                coords.rect.bottom()
+            }
+        } else {
+            map.price_to_y(level)
+        }
+    };
     for fill in study.fills() {
         // Colour selection uses values so inverted price maps retain the same meaning.
-        let colors = if map.y_to_price(coords.rect.top()) < map.y_to_price(coords.rect.bottom()) {
+        let colors = if inverted {
             (fill.inverted_color.unwrap_or(fill.color), Some(fill.color))
         } else {
             (fill.color, fill.inverted_color)
         };
         if let (FillBoundary::Level(a), FillBoundary::Level(b)) = (fill.first, fill.second) {
-            if !a.is_finite() || !b.is_finite() {
+            if a.is_nan() || b.is_nan() {
                 continue;
             }
-            let (a, b) = (map.price_to_y(a), map.price_to_y(b));
+            let (a, b) = (level_y(a), level_y(b));
             if a.is_finite() && b.is_finite() {
                 paint_band(
                     painter,
@@ -544,13 +558,45 @@ impl IndicatorRenderer {
         }
         if layer == PlotLayer::Foreground {
             // Levels lie over every profile they cross.
-            for level in indicator.profile_levels(visible) {
+            for level in indicator.profile_levels(visible.clone()) {
                 crate::painting::volume_profile::paint_level(
                     &painter,
                     &level,
                     crate::chart::rendering::volume_profile::level_span(&level, coords),
                     &|price| price_scale.price_to_y(price),
                 );
+            }
+            let mut placed: Vec<egui::Rect> = Vec::new();
+            for (level, caption) in indicator.profile_level_labels(visible) {
+                let span = crate::chart::rendering::volume_profile::level_span(&level, coords);
+                let y = price_scale.price_to_y(level.price);
+                if !y.is_finite() {
+                    continue;
+                }
+                let color = if level.color == Color32::PLACEHOLDER.to_srgba_unmultiplied() {
+                    painter.ctx().active_theme().chart.axis_text
+                } else {
+                    let [r, g, b, a] = level.color;
+                    Color32::from_rgba_unmultiplied(r, g, b, a)
+                };
+                let galley = painter.layout_no_wrap(
+                    crate::localization::text(painter.ctx(), caption),
+                    egui::FontId::proportional(11.0),
+                    color,
+                );
+                let right = span.end.min(context.rect.right()) - 3.0;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(right - galley.size().x, y - galley.size().y - 2.0),
+                    galley.size(),
+                );
+                if rect.left() < span.start.max(context.rect.left())
+                    || !context.rect.contains_rect(rect)
+                    || placed.iter().any(|other| other.intersects(rect))
+                {
+                    continue;
+                }
+                placed.push(rect);
+                painter.galley(rect.min, galley, color);
             }
             paint_fills(
                 &painter,
@@ -579,6 +625,10 @@ impl IndicatorRenderer {
             context.rect.contains(pos) && ctx.layer_id_at(pos) == Some(context.painter.layer_id())
         });
         let mut tooltip_shown = false;
+        // Placed vertical (top, bottom) spans of marks and badges this study drew at a bar, per
+        // direction, so later labels shift past only the spans they would overlap.
+        let mut stacked: std::collections::HashMap<(usize, bool), Vec<(f32, f32)>> =
+            std::collections::HashMap::new();
 
         for line_idx in 0..line_count {
             // Replaced values remain available to readouts and scales.
@@ -951,13 +1001,30 @@ impl IndicatorRenderer {
                             egui::FontId::proportional(11.0),
                             foreground,
                         );
-                        let bounds =
+                        let mut bounds =
                             anchor.anchor_size(centre + egui::vec2(0.0, gap), galley.size());
+                        let down = gap > 0.0;
+                        let height = bounds.height();
+                        let spans = stacked.entry((display_bar, down)).or_default();
+                        // Keep a 2 px gap between this label's 2 px badge margin and any earlier
+                        // mark or badge span on the same bar and direction.
+                        while let Some(&(top, bottom)) = spans.iter().find(|&&(top, bottom)| {
+                            bounds.top() < bottom + 4.0 && bounds.bottom() > top - 4.0
+                        }) {
+                            if down {
+                                bounds.min.y = bottom + 4.0;
+                                bounds.max.y = bounds.min.y + height;
+                            } else {
+                                bounds.max.y = top - 4.0;
+                                bounds.min.y = bounds.max.y - height;
+                            }
+                        }
                         if let Some(background) = background {
                             painter.rect_filled(bounds.expand(2.0), 0.0, background);
                         }
                         painter.galley(bounds.min, galley, foreground);
                         target = target.union(bounds.expand(2.0));
+                        spans.push((target.top(), target.bottom()));
                     }
                     if !tooltip_shown
                         && hover.is_some_and(|pos| target.contains(pos))
@@ -2505,7 +2572,9 @@ mod tests {
         // the valley at 105 on bar 10; bar 18 closes at 83.6 once the second top is known.
         let bars = pattern_bars(&[100.0, 120.0, 105.0, 119.0, 60.0]);
         let bearish = Color32::from_rgb(200, 0, 120);
-        let mut study = ConfiguredStudy::new(Box::new(ChartPatterns::new(PatternFamily::Reversal)));
+        let mut study = ConfiguredStudy::new(Box::new(
+            ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 10.0, 2),
+        ));
         let mut settings = study.settings();
         settings.plots[1].color = bearish;
         study.apply_settings(&[], settings).unwrap();
@@ -2575,7 +2644,7 @@ mod tests {
     #[test]
     fn neutral_pattern_marks_sit_on_the_low_with_their_label_below() {
         use crate::studies::{
-            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, PatternTrend,
+            CandlestickPatterns, ConfiguredStudy, IndicatorFactory, InputValue, PatternTrend,
         };
 
         for (name, ohlc, abbr) in [
@@ -2610,7 +2679,12 @@ mod tests {
                 let study: Box<dyn Indicator> = if name == "All Candlestick Patterns" {
                     Box::new(CandlestickPatterns::new(PatternTrend::NoDetection))
                 } else {
-                    IndicatorFactory::new().create(name).unwrap()
+                    let mut study = IndicatorFactory::new().create(name).unwrap();
+                    // This short fixture measures candle-edge geometry before ATR(30) is ready.
+                    study
+                        .set_input("atr_ready", InputValue::Toggle(false))
+                        .unwrap();
+                    study
                 };
                 let mut study = ConfiguredStudy::new(study);
                 study.calculate(&bars);
@@ -2876,8 +2950,9 @@ mod tests {
             ),
         ] {
             let bars = pattern_bars(&anchors);
-            let mut study =
-                ConfiguredStudy::new(Box::new(ChartPatterns::new(PatternFamily::Reversal)));
+            let mut study = ConfiguredStudy::new(Box::new(
+                ChartPatterns::new(PatternFamily::Reversal).with_geometry(3, 10..=200, 10.0, 2),
+            ));
             let mut settings = study.settings();
             for (plot, color) in settings
                 .plots
@@ -2887,8 +2962,10 @@ mod tests {
                 plot.color = color;
             }
             settings.plots[2].width = 2.0;
-            // Without the path through the anchors, only the boundaries are drawn and measured.
-            settings.plots[3].visible = false;
+            // Exercise the boundary independently of its target and price line.
+            for style in &mut settings.plots[3..] {
+                style.visible = false;
+            }
             study.apply_settings(&[], settings.clone()).unwrap();
             study.calculate(&bars);
             let paint = |study: &dyn Indicator| {

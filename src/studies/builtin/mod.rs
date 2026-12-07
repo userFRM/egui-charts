@@ -445,7 +445,7 @@ pub use vroc::VolumeRateOfChange;
 // Re-exports - Trend/Volatility indicators (additional)
 pub use choppiness::ChoppinessIndex;
 pub use historical_volatility::HistoricalVolatility;
-pub use klinger::KlingerOscillator;
+pub use klinger::{KlingerMethod, KlingerOscillator};
 pub use schaff_trend::SchaffTrendCycle;
 pub use vortex::VortexIndicator;
 
@@ -589,7 +589,7 @@ fn over_finite_bars(
 
 mod trade_profile;
 #[cfg(feature = "widget")]
-pub(crate) use trade_profile::trade_profiles_with_rows_read;
+pub(crate) use trade_profile::trade_profiles_with_live;
 pub use trade_profile::{
     TradeProfile, TradeProfileRanges, trade_profiles, trade_profiles_with_rows,
 };

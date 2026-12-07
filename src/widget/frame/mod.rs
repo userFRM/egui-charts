@@ -59,8 +59,8 @@ impl Chart {
     /// pane, any other visible study (RSI, MACD) in a pane below it with its
     /// x-axis aligned to the main pane; [`Chart::get_rendered_indicator_panes`]
     /// returns their layout. A chart built with a feed first asks it for what it needs and
-    /// applies what it sent. Studies are then brought up to date: an incremental study at once,
-    /// and at most one study per frame in full, the one that has waited longest.
+    /// applies what it sent. Footprint readers and incremental studies are then brought up to
+    /// date at once, and at most one other study per frame in full, the one that waited longest.
     ///
     /// On price-based types the time scale and reported indices count elements, one OHLC bar
     /// per brick, line, column or range bar. Each carries the last contributing bar's time.
@@ -628,6 +628,33 @@ impl Chart {
                     Pos2::new(layout.price_rect.right(), bottom),
                 )
             });
+        // The TPO statistics strip takes the foot of the price pane, above the time axis.
+        let pane_height = layout.price_rect.height();
+        let tpo_strip = statistics_rect
+            .is_none()
+            .then(|| self.tpo_statistics_strip_height(pane_height, footprint.is_some()))
+            .flatten()
+            .map(|height| {
+                let foot = layout
+                    .price_rect
+                    .with_min_y(layout.price_rect.bottom() - height);
+                let id = response.id.with("tpo_statistics_strip");
+                let edge = self.tpo_statistics_strip_handle(ui, id, foot, pane_height);
+                // A drag this frame moved the edge.
+                let height = self
+                    .tpo_statistics_strip_height(pane_height, footprint.is_some())
+                    .unwrap_or(height);
+                layout.price_rect.max.y -= height;
+                if self.shows_volume() {
+                    layout.volume_rect =
+                        super::volume::overlay_rect(layout.price_rect, &self.config);
+                }
+                (foot.with_min_y(layout.price_rect.bottom()), edge)
+            });
+        // The strip's edge owns its whole gesture, also once the drag has moved the edge.
+        let tpo_strip_interaction = tpo_strip.as_ref().is_some_and(|(_, edge)| {
+            edge.is_pointer_button_down_on() || edge.drag_stopped() || edge.clicked()
+        });
         let chart_rect = layout.price_rect;
 
         self.handle_secondary_axes(ui, rect, chart_rect);
@@ -729,8 +756,7 @@ impl Chart {
             self.zoom_mode_active = false;
         }
         #[cfg(not(feature = "drawings"))]
-        let (is_drawing_interaction, drawing_gesture, edit_interaction, marking) =
-            (false, false, false, false);
+        let (is_drawing_interaction, drawing_gesture, edit_interaction) = (false, false, false);
         #[cfg(feature = "drawings")]
         if self.drawings.selection_area().is_some_and(|area| {
             area.pane
@@ -758,7 +784,6 @@ impl Chart {
         );
         // A mark owns its gesture, so a drag paints rather than pans or moves a drawing. A press
         // on another pane reaches that pane's plot, which time navigation reads below as well.
-        #[cfg(feature = "drawings")]
         let mark_response =
             shared_plot.map_or_else(|| response.clone(), |plot| response.union(plot.clone()));
         #[cfg(feature = "drawings")]
@@ -776,7 +801,8 @@ impl Chart {
                 && self.drawings.curr_drawing.is_none()
                 && !self.zoom_mode_active
                 && !navigation_interaction
-                && !realtime_interaction,
+                && !realtime_interaction
+                && !tpo_strip_interaction,
         );
         // Before the empty-chart return below, so that a trail keeps fading on every frame.
         #[cfg(feature = "drawings")]
@@ -790,10 +816,30 @@ impl Chart {
                 marking && ui.input(|input| input.pointer.primary_down()),
             );
             // The layout changes this chart's rect, so its Alt click must leave no mark there.
-            if self.layout_alt_click.is_some() && self.cursor_modes.alt_clicked(&mark_response) {
+            if self.layout_alt_click.is_some()
+                && mark_response.clicked_by(egui::PointerButton::Primary)
+                && self.cursor_modes.alt_clicked(&mark_response)
+            {
                 self.layout_alt_click = Some(true);
                 self.cursor_modes.move_pointer(None);
             }
+        }
+        // Without drawing support nothing marks the plot, but an Alt (Option) click on a grid
+        // chart's plot still maximizes or restores it and, like a mark, keeps the selection.
+        #[cfg(not(feature = "drawings"))]
+        let marking = self.layout_alt_click.is_some()
+            && !self.zoom_mode_active
+            && !navigation_interaction
+            && !realtime_interaction
+            && !tpo_strip_interaction
+            && mark_response.clicked_by(egui::PointerButton::Primary)
+            && mark_response
+                .interact_pointer_pos()
+                .is_some_and(|pos| hover_rect.contains(pos))
+            && ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command);
+        #[cfg(not(feature = "drawings"))]
+        if marking {
+            self.layout_alt_click = Some(true);
         }
         // The gestures that own the pointer wherever they began.
         #[cfg(feature = "drawings")]
@@ -863,6 +909,7 @@ impl Chart {
                 || eraser_mode
                 || navigation_interaction
                 || realtime_interaction
+                || tpo_strip_interaction
                 || (axis_interaction && !price_button_interaction)
                 || self.menu_open
                 || egui::Popup::is_any_open(ui.ctx())
@@ -888,7 +935,11 @@ impl Chart {
             response.flags.remove(readout_flags);
             shown.flags.remove(readout_flags);
         }
-        if navigation_interaction || realtime_interaction || axis_interaction {
+        if navigation_interaction
+            || realtime_interaction
+            || tpo_strip_interaction
+            || axis_interaction
+        {
             response = ui.interact(
                 Rect::NOTHING,
                 response.id.with("navigation_input"),
@@ -947,7 +998,11 @@ impl Chart {
             .study_ids
             .iter()
             .enumerate()
-            .filter(|(_, id)| !self.indicators_hidden && self.series_pane(**id) == Some(main_pane))
+            .filter(|(_, id)| {
+                !self.indicators_hidden
+                    && !self.hides_editable_study(**id)
+                    && self.series_pane(**id) == Some(main_pane)
+            })
             .map(|(idx, _)| idx)
             .collect();
 
@@ -1218,8 +1273,11 @@ impl Chart {
                     && self.chart_type == ChartType::SessionVolumeProfile
             });
         // A missing join does not invalidate complete profile rows before it.
-        let first_profile_bar =
-            session_flow.and_then(|flow| flow.complete_bars(..).next().map(|bar| bar.time));
+        let first_profile_bar = session_flow.and_then(|flow| {
+            flow.bars(..)
+                .find(|bar| flow.complete_at(bar.time) || flow.live_partial_at(bar.time))
+                .map(|bar| bar.time)
+        });
         #[cfg(feature = "studies")]
         let execution_profiles = session_flow
             .zip(first_profile_bar)
@@ -1237,7 +1295,7 @@ impl Chart {
                 let mapping = self.get_chart_mapping().with_rect(price_rect);
                 let bars = &self.state.data().bars;
                 let mut profiles =
-                    crate::studies::trade_profiles_with_rows_read(flow, &ranges, settings.rows);
+                    crate::studies::trade_profiles_with_live(flow, &ranges, settings.rows, true);
                 profiles.retain(|profile| {
                     let first = bars.partition_point(|b| b.time < profile.range.start);
                     let end = bars.partition_point(|b| b.time < profile.range.end);
@@ -1398,8 +1456,10 @@ impl Chart {
             .zip(&self.study_autoscale)
             .enumerate()
             .filter(|(idx, (study, autoscale))| {
+                let group_hidden = self.indicators_hidden
+                    || (self.editable_indicators_hidden && study.user_edit_enabled());
                 (study_indices.contains(idx)
-                    || (study.plots_on_price() && !study.is_overlay() && !self.indicators_hidden))
+                    || (study.plots_on_price() && !study.is_overlay() && !group_hidden))
                     && !self.config.scale_price_chart_only
                     && **autoscale
                     && !study.is_volume()
@@ -1433,7 +1493,11 @@ impl Chart {
             // The summary below the lowest ladder bar is drawn whole or not at all; bars left to
             // candles keep the range candles fit.
             let room = |flow: FootprintView<'_>, config: &FootprintConfig| {
-                if flow.complete_bars(..).next().is_some() && drawn_as_cells(config) {
+                if flow
+                    .bars(..)
+                    .any(|bar| flow.complete_at(bar.time) || flow.live_partial_at(bar.time))
+                    && drawn_as_cells(config)
+                {
                     crate::chart::overlays::summary_room(config)
                 } else {
                     0.0
@@ -1827,20 +1891,25 @@ impl Chart {
                     color
                 }
             };
-            let premarket = self
-                .config
-                .premarket_color
-                .unwrap_or(self.config.extended_hours_color);
-            let postmarket = self
-                .config
-                .postmarket_color
-                .unwrap_or(self.config.extended_hours_color);
-            rendering::render_extended_hours(
-                &session_ctx,
-                time_data,
-                &exchange_session,
-                &time_coords,
-                time_coords.start_idx,
+            let futures = self.instrument().is_some_and(|instrument| {
+                instrument.symbol_type == Some(crate::model::SymbolType::Futures)
+            });
+            // Futures name every hour outside regular hours electronic, on either side of them.
+            let fills = if futures {
+                let electronic = self
+                    .config
+                    .shade_electronic_hours
+                    .then(|| shade(self.config.electronic_hours_color, 0.08));
+                (electronic, electronic, electronic)
+            } else {
+                let premarket = self
+                    .config
+                    .premarket_color
+                    .unwrap_or(self.config.extended_hours_color);
+                let postmarket = self
+                    .config
+                    .postmarket_color
+                    .unwrap_or(self.config.extended_hours_color);
                 (
                     self.config.shade_premarket.then(|| shade(premarket, 0.08)),
                     self.config
@@ -1849,7 +1918,15 @@ impl Chart {
                     self.config
                         .shade_overnight
                         .then(|| shade(self.config.overnight_hours_color, 0.16)),
-                ),
+                )
+            };
+            rendering::render_extended_hours(
+                &session_ctx,
+                time_data,
+                &exchange_session,
+                &time_coords,
+                time_coords.start_idx,
+                fills,
             )
         } else {
             Vec::new()
@@ -1896,16 +1973,13 @@ impl Chart {
         } else {
             Vec::new()
         };
-        // The newest range bar is drawn apart while it is in view and still in progress.
-        let range_forming = self.chart_type == ChartType::Range
-            && self.state.shows_elements()
-            && start_idx + visible_data.len() == self.state.shown().len()
-            && rendering::candles::price_based::range_forming(
-                &self.execution_ranges,
-                &self.state.data().bars,
-                self.state.revision(),
-                &self.chart_type_params,
-            );
+        // The newest element is drawn apart while it is in view and still in progress.
+        let range_forming = self.newest_forming()
+            && self
+                .state
+                .shown()
+                .get(start_idx + visible_data.len()..)
+                .is_some_and(|rest| rest.iter().all(|bar| bar.is_whitespace()));
         let tpo_request = tpo_chart
             .as_ref()
             .and_then(|(_, config)| self.tpo_block_request(config));
@@ -2091,7 +2165,11 @@ impl Chart {
                     first_profile_bar
                 } else {
                     flow.bars(..)
-                        .find(|bar| flow.complete_at(bar.time) || flow.partial_at(bar.time))
+                        .find(|bar| {
+                            flow.complete_at(bar.time)
+                                || flow.partial_at(bar.time)
+                                || flow.live_partial_at(bar.time)
+                        })
                         .map(|bar| bar.time)
                 };
                 let candles = first.map_or(visible_data.len(), |first| {
@@ -2121,7 +2199,7 @@ impl Chart {
             .map(|at| last_from + at);
         let last = last_at.map(|at| &last_bars[at]);
         let last_color = last_at.map(|at| {
-            self.range_value_color(style.price_line_source)
+            self.forming_value_color(style.price_line_source)
                 .unwrap_or_else(|| self.main_value_color(last_bars, at))
         });
         let heikin_style = self.chart_type_params.styles.heikin.clone();
@@ -2264,7 +2342,9 @@ impl Chart {
             .iter()
             .copied()
             .filter(|id| {
-                !rendered.contains(id) && (*id != super::SeriesId::MAIN || self.main_series_visible)
+                !rendered.contains(id)
+                    && !self.hides_editable_study(*id)
+                    && (*id != super::SeriesId::MAIN || self.main_series_visible)
             })
             .collect();
         let last_bar = self.state.shown().len().saturating_sub(1);
@@ -2579,6 +2659,9 @@ impl Chart {
                         Some(_) => data.visible_data,
                         None => &visible_data[..candles],
                     };
+                    if candles < visible_data.len() {
+                        data.range_forming = false;
+                    }
                 }
                 // A host's footprint replaces any chart type, so what it leaves is always candles.
                 let series_type = if host.is_some() {
@@ -2614,7 +2697,9 @@ impl Chart {
                     let has_cells = |bar: &crate::model::Bar| {
                         flow.bar_at(bar.time).is_some_and(|source| {
                             flow.complete_at(source.time)
-                                || (!session_profiles && flow.partial_at(source.time))
+                                || (!session_profiles
+                                    && (flow.partial_at(source.time)
+                                        || flow.live_partial_at(source.time)))
                         })
                     };
                     let mut first = start_idx + candles;
@@ -2626,6 +2711,8 @@ impl Chart {
                             let data = rendering::CandleDataContext {
                                 visible_data: run,
                                 start_idx: first,
+                                range_forming: render_ctx.range_forming
+                                    && first + run.len() == start_idx + visible_data.len(),
                                 ..render_ctx
                             };
                             paint_series(&data, &render_params, None);
@@ -2786,6 +2873,42 @@ impl Chart {
             bubbles.render(&clipped_painter, visible_data, coords.bar_spacing, x, |p| {
                 price_map.price_to_y(p)
             });
+        }
+
+        if self.main_series_visible
+            && time_based
+            && host.is_none()
+            && self.replay.is_none()
+            && (self.chart_type_params.bar_volume_labels || self.chart_type_params.bar_delta_labels)
+            && self.chart_type != ChartType::VolumeFootprint
+            && self.chart_type != ChartType::SessionVolumeProfile
+            && let Some(flow) = self
+                .feed_link
+                .as_ref()
+                .and_then(|link| link.footprint.as_ref())
+        {
+            let config = FootprintConfig {
+                volume_decimals,
+                ..FootprintConfig::from_chart_params(
+                    &self.chart_type_params,
+                    [colors.bullish, colors.bearish, colors.text, colors.text],
+                    1,
+                )
+            };
+            crate::chart::overlays::render_bar_labels(
+                &clipped_painter,
+                &crate::chart::coords::ChartMapping {
+                    price: price_map,
+                    ..coords.clone()
+                },
+                &self.state.data().bars,
+                flow.view(),
+                &config,
+                [
+                    self.chart_type_params.bar_volume_labels,
+                    self.chart_type_params.bar_delta_labels,
+                ],
+            );
         }
 
         for id in front.iter().filter(|id| **id != super::SeriesId::MAIN) {
@@ -3931,6 +4054,15 @@ impl Chart {
             self.readout_index = crosshair_x
                 .and_then(|x| coords.local_idx_at_x(x, visible_data.len()))
                 .map(|index| start_idx + index);
+            if let Some((strip, edge)) = &tpo_strip {
+                self.paint_tpo_statistics_strip(
+                    &painter,
+                    *strip,
+                    price_rect,
+                    start_idx..end_idx,
+                    edge,
+                );
+            }
             let selected = self.readout_index.unwrap_or_else(|| {
                 // The last bar with a value, before any whitespace bars at the end.
                 let shown = self.state.shown();
@@ -4808,6 +4940,7 @@ impl Chart {
         // The pane layout reads it to maximize or restore the price pane.
         self.price_plot_double_click = response.double_clicked()
             && !drawing_gesture
+            && !marking
             && !eraser_mode
             && self.host_events.target.is_none()
             && response

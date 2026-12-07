@@ -150,7 +150,7 @@ impl IndicatorPane {
             fixed_axis_tags: Vec::new(),
             primitive_axis_labels: Vec::new(),
             axis_options,
-            legend_backdrop: 0.6,
+            legend_backdrop: 0.5,
             background: None,
             text_color: None,
             grid: None,

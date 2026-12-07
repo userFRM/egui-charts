@@ -1,9 +1,7 @@
 //! Bar boundaries in time.
 
 use super::{Timeframe, TimezoneId};
-use chrono::{
-    DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, Offset, TimeDelta, TimeZone, Utc,
-};
+use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -173,10 +171,13 @@ impl BarClock {
             }
         }
         let offset = self.offset_at(t);
-        let local = t
-            .naive_utc()
-            .checked_add_signed(TimeDelta::seconds(i64::from(offset)))
-            .unwrap_or(t.naive_utc());
+        let local = if offset == 0 {
+            t.naive_utc()
+        } else {
+            t.naive_utc()
+                .checked_add_signed(TimeDelta::seconds(i64::from(offset)))
+                .unwrap_or(t.naive_utc())
+        };
         if let Some(days) = days_per_bar(timeframe)
             && let Some(session) = &self.session
             && let Some(first) = session.trading_run(local.date(), days, 0)
@@ -248,12 +249,22 @@ impl BarClock {
 
     fn offset_at(&self, t: DateTime<Utc>) -> i32 {
         match &self.timezone {
-            Some(zone) => t.with_timezone(zone).offset().fix().local_minus_utc(),
+            Some(zone) => zone.utc_offset_seconds(t.naive_utc()),
             None => t.with_timezone(&chrono::Local).offset().local_minus_utc(),
         }
     }
 
     fn local_boundary(&self, local: chrono::NaiveDateTime, at: DateTime<Utc>) -> DateTime<Utc> {
+        if let Some(zone) = &self.timezone
+            && let Some(offset) = zone.fixed_offset_seconds()
+        {
+            if offset == 0 {
+                return local.and_utc();
+            }
+            if let Some(utc) = local.checked_sub_signed(TimeDelta::seconds(i64::from(offset))) {
+                return utc.and_utc();
+            }
+        }
         let time = match &self.timezone {
             Some(zone) => zone.from_local_datetime(&local).map(|time| time.to_utc()),
             None => chrono::Local
@@ -374,6 +385,56 @@ impl BarClock {
         (self.date_session())
             .and_then(|_| self.sessions().bar_session_close(open, timeframe, true))
             .or_else(|| self.next_open(open))
+    }
+
+    /// Bounds for volume profile history. Monthly feed bars may carry any stamp inside their
+    /// period, including a UTC trading-date label after the bar has opened in its calendar.
+    #[cfg(any(feature = "studies", feature = "drawings"))]
+    pub(crate) fn profile_bar_bounds(
+        &self,
+        timeframe: Timeframe,
+        stamp: DateTime<Utc>,
+    ) -> Range<DateTime<Utc>> {
+        let months = match timeframe {
+            Timeframe::Month1 => std::num::NonZeroU32::MIN,
+            Timeframe::Months(count) => count,
+            _ => {
+                let close = stamp
+                    .checked_add_signed(timeframe.duration())
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                return stamp..close;
+            }
+        };
+        let open = self.profile_bar_open(timeframe, stamp);
+        let close = self
+            .for_timeframe(Timeframe::Months(months))
+            .next_open(open)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        open..close
+    }
+
+    /// First instant of a profile bar, rather than the date label of a monthly bar.
+    #[cfg(any(feature = "studies", feature = "drawings"))]
+    pub(crate) fn profile_bar_open(
+        &self,
+        timeframe: Timeframe,
+        stamp: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        match timeframe {
+            Timeframe::Month1 | Timeframe::Months(_) => {
+                self.for_timeframe(timeframe).bar_open(stamp)
+            }
+            _ => stamp,
+        }
+    }
+
+    /// Identifies the time zone that determines monthly profile partitions in drawing caches.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn profile_calendar_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.timezone.hash(&mut hasher);
+        hasher.finish()
     }
 
     pub(crate) fn for_timeframe(&self, timeframe: Timeframe) -> Self {

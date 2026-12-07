@@ -41,6 +41,20 @@ use std::sync::Arc;
 /// Width of the category sidebar.
 const SIDEBAR_WIDTH: f32 = 200.0;
 
+/// The sidebar groups and their categories, in the order both layouts list them.
+const SECTIONS: [(&str, &[IndicatorCategory]); 3] = [
+    (
+        "PERSONAL",
+        &[
+            IndicatorCategory::Favorites,
+            IndicatorCategory::MyScripts,
+            IndicatorCategory::Premium,
+        ],
+    ),
+    ("BUILT-IN", &[IndicatorCategory::BuiltIns]),
+    ("COMMUNITY", &[IndicatorCategory::Community]),
+];
+
 /// Whether `theme` is the stock light preset, the only one with chooser-specific inks.
 fn is_default_light(theme: &Theme) -> bool {
     !theme.dark && theme.ui == Theme::light().ui
@@ -437,6 +451,23 @@ impl IndicatorDialog {
         &self.factory
     }
 
+    /// Registers a user-owned study, including the constructor needed to reopen a saved layout.
+    /// It appears under My scripts. A constructor already registered under `name` is replaced.
+    pub fn register_personal_study<F>(&mut self, name: &str, constructor: F)
+    where
+        F: Fn() -> Box<dyn Indicator> + Send + Sync + 'static,
+    {
+        if self
+            .factory
+            .register_in(IndicatorFactory::PERSONAL, name, constructor)
+            && let Some(info) = IndicatorInfo::from_registered(&self.factory, name)
+        {
+            self.indicators.retain(|existing| existing.id != name);
+            self.indicators.push(info);
+            self.indicators.sort_by_key(|info| info.name.to_lowercase());
+        }
+    }
+
     /// Set a custom dialog configuration; its `TRANSPARENT` colours follow the theme
     pub fn with_config(mut self, config: IndicatorDialogConfig) -> Self {
         self.config = config;
@@ -598,9 +629,9 @@ impl IndicatorDialog {
         ui.add_space(theme.spacing.lg);
 
         // Only destinations with studies are offered.
-        let offered: Vec<_> = IndicatorCategory::all()
+        let offered: Vec<_> = SECTIONS
             .iter()
-            .copied()
+            .flat_map(|(_, items)| items.iter().copied())
             .filter(|category| self.offers(*category))
             .collect();
         if !offered.contains(&self.sel_category) {
@@ -636,12 +667,7 @@ impl IndicatorDialog {
         SidebarLayout::new(SIDEBAR_WIDTH).show(
             ui,
             |ui| {
-                use IndicatorCategory as C;
-                for (heading, items) in [
-                    ("PERSONAL", &[C::Favorites, C::MyScripts][..]),
-                    ("BUILT-IN", &[C::BuiltIns]),
-                    ("COMMUNITY", &[C::Community]),
-                ] {
+                for (heading, items) in SECTIONS {
                     let items: Vec<_> = items.iter().filter(|c| offered.contains(c)).collect();
                     if items.is_empty() {
                         continue;
@@ -686,6 +712,7 @@ impl IndicatorDialog {
         match ind.category.as_str() {
             IndicatorFactory::PERSONAL => (C::MyScripts, T::Indicators),
             IndicatorFactory::COMMUNITY => (C::Community, T::Indicators),
+            IndicatorFactory::PREMIUM => (C::Premium, T::Indicators),
             IndicatorFactory::PROFILES => (C::BuiltIns, T::Profiles),
             IndicatorFactory::PATTERNS => (C::BuiltIns, T::Patterns),
             IndicatorFactory::ORDER_FLOW => (C::BuiltIns, T::OrderFlow),
@@ -763,10 +790,8 @@ impl IndicatorDialog {
         let (category, tab) = Self::destination(ind);
         match self.sel_category {
             IndicatorCategory::Favorites => self.favorites.contains(&ind.id),
-            IndicatorCategory::Premium => ind.is_premium,
             IndicatorCategory::BuiltIns => {
                 category == IndicatorCategory::BuiltIns
-                    && !ind.is_premium
                     && (!self.search.is_empty() || tab == self.active_tab)
             }
             selected => category == selected,
@@ -1679,7 +1704,7 @@ mod tests {
         use IndicatorTab::*;
         // (tab, category, search, studies listed, studies not listed). A search covers every
         // built-in page.
-        let cases: [(_, _, _, &[&str], &[&str]); 10] = [
+        let cases: [(_, _, _, &[&str], &[&str]); 11] = [
             (
                 Indicators,
                 BuiltIns,
@@ -1694,6 +1719,7 @@ mod tests {
                     "Host flow",
                     "My SMA",
                     "Shared SMA",
+                    "Paid SMA",
                 ],
             ),
             (
@@ -1760,14 +1786,21 @@ mod tests {
                 MyScripts,
                 "",
                 &["My SMA"],
-                &["Host SMA", "Shared SMA", "RSI"],
+                &["Host SMA", "Shared SMA", "Paid SMA", "RSI"],
             ),
             (
                 Indicators,
                 Community,
                 "",
                 &["Shared SMA"],
-                &["My SMA", "RSI"],
+                &["My SMA", "Paid SMA", "RSI"],
+            ),
+            (
+                Indicators,
+                Premium,
+                "",
+                &["Paid SMA"],
+                &["My SMA", "Shared SMA", "Host SMA", "RSI"],
             ),
         ];
         let factory = || {
@@ -1782,12 +1815,16 @@ mod tests {
             factory.register_in(IndicatorFactory::COMMUNITY, "Shared SMA", || {
                 Box::new(SMA::new(42))
             });
+            factory.register_in(IndicatorFactory::PREMIUM, "Paid SMA", || {
+                Box::new(SMA::new(42))
+            });
             factory
         };
-        // The user's scripts and community studies are offered only while a host supplies some.
+        // The user's scripts, premium and community studies are offered only while a host
+        // supplies some, and premium ones are listed under the user's scripts.
         let mut builtin = IndicatorDialog::new();
-        let hosted = IndicatorDialog::new().with_factory(factory());
-        for category in [MyScripts, Community] {
+        let mut hosted = IndicatorDialog::new().with_factory(factory());
+        for category in [MyScripts, Community, Premium] {
             assert!(
                 !builtin.offers(category) && hosted.offers(category),
                 "{category:?}"
@@ -1802,6 +1839,28 @@ mod tests {
             .clone();
         let name = study.name.clone();
         let ctx = egui::Context::default();
+        let screen = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            ..Default::default()
+        };
+        for (dialog, premium) in [(&mut hosted, true), (&mut builtin, false)] {
+            let output = ctx.run_ui(screen.clone(), |ui| {
+                dialog.draw_content(ui, &dialog.config.clone(), &Theme::dark());
+            });
+            let [mine, paid, builtins] = ["My scripts", "Premium", "BUILT-IN"].map(|label| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
+                    _ => None,
+                })
+            });
+            output.drop_without_applying_deltas();
+            if premium {
+                let [mine, paid, builtins] = [mine, paid, builtins].map(Option::unwrap);
+                assert!(mine < paid && paid < builtins, "{mine} {paid} {builtins}");
+            } else {
+                assert_eq!(paid, None);
+            }
+        }
         for tab in [Indicators, OrderFlow] {
             builtin.active_tab = tab;
             for ind in &builtin.indicators {
@@ -1901,6 +1960,7 @@ mod tests {
             (IndicatorFactory::ORDER_FLOW, BuiltIns, OrderFlow),
             (IndicatorFactory::PERSONAL, MyScripts, Indicators),
             (IndicatorFactory::COMMUNITY, Community, Indicators),
+            (IndicatorFactory::PREMIUM, Premium, Indicators),
         ] {
             for source in [
                 None,
@@ -1937,6 +1997,11 @@ mod tests {
                     dialog.matches(&ctx, &dialog.indicators[0]),
                     compatible,
                     "{category} / {source:?}"
+                );
+                assert_eq!(
+                    dialog.indicators[0].is_premium,
+                    category == IndicatorFactory::PREMIUM,
+                    "{category}"
                 );
             }
         }
@@ -2805,6 +2870,7 @@ mod options_profile_tests {
             .factory()
             .create("Options Volume Profile")
             .expect("declared option chains offer a profile");
+        study.set_input("layout", InputValue::Choice(0)).unwrap();
         let time = Utc::now();
         study.calculate(
             &(0..3)

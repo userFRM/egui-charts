@@ -71,7 +71,11 @@ impl Terminal {
             self.emit(Action::Compare(action));
         }
         let title = l10n::text(ui.ctx(), "Study templates");
-        if let Some(studies) = self.compare.study_templates.show(ui.ctx(), &title) {
+        if let Some(studies) =
+            self.compare
+                .study_templates
+                .show_for_chart(ui.ctx(), &title, &self.charts[self.active])
+        {
             self.load_study_template(&studies);
         }
         self.top_toolbar.indicator_templates = self
@@ -611,6 +615,81 @@ mod tests {
         assert!(terminal.chart().dividend_adjusted());
     }
 
+    fn name_template(terminal: &mut Terminal, name: &str) {
+        let field = frame(terminal, SIZE, vec![])
+            .text_input
+            .expect("the template name field is shown");
+        click(terminal, SIZE, field);
+        frame(terminal, SIZE, vec![egui::Event::Text(name.into())]);
+    }
+
+    #[test]
+    fn template_dialog_keeps_opted_in_chart_context() {
+        use egui_charts::model::Timeframe;
+
+        let storage = Arc::new(MemoryStorage::default());
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol("AAPL")
+            .with_timeframe(Timeframe::Hour1)
+            .with_storage(storage.clone());
+        settle(&mut terminal);
+
+        for (name, keep_symbol, keep_interval) in [
+            ("Normal", false, false),
+            ("Timed", false, true),
+            ("Symbol", true, false),
+            ("Full", true, true),
+        ] {
+            terminal.chart_mut().set_symbol("AAPL");
+            terminal.chart_mut().set_timeframe(Timeframe::Hour1);
+            terminal.run(Action::TopToolbar(TopToolbarAction::SaveIndicatorTemplate));
+            settle(&mut terminal);
+            let checkbox = |terminal: &mut Terminal, label| {
+                frame(terminal, SIZE, vec![]).text_at(label).expect(label)
+            };
+            let symbol = checkbox(&mut terminal, "Keep the symbol");
+            let interval = checkbox(&mut terminal, "Keep the interval");
+            name_template(&mut terminal, name);
+            if keep_symbol {
+                click(&mut terminal, SIZE, symbol);
+            }
+            if keep_interval {
+                click(&mut terminal, SIZE, interval);
+            }
+            let save = frame(&mut terminal, SIZE, vec![]).text_at("Save").unwrap();
+            click(&mut terminal, SIZE, save);
+            settle(&mut terminal);
+
+            let entry = storage
+                .get(StoreKind::StudyTemplates, name)
+                .expect("the named template was saved by the host");
+            let document: serde_json::Value = serde_json::from_str(&entry).unwrap();
+            let set: StudyTemplateSet =
+                serde_json::from_value(document["template"].clone()).unwrap();
+            assert_eq!(set.symbol.as_deref(), keep_symbol.then_some("AAPL"));
+            assert_eq!(set.interval, keep_interval.then_some(Timeframe::Hour1));
+
+            // Closing the save window makes the changing chart and its load action reachable.
+            terminal.compare.study_templates.is_open = false;
+            terminal.chart_mut().set_symbol("EURUSD");
+            terminal.chart_mut().set_timeframe(Timeframe::Min5);
+            terminal.run(Action::TopToolbar(
+                TopToolbarAction::ApplyIndicatorTemplate(name.into()),
+            ));
+            settle(&mut terminal);
+            let chart = terminal.chart();
+            assert_eq!(chart.symbol(), if keep_symbol { "AAPL" } else { "EURUSD" });
+            assert_eq!(
+                chart.timeframe(),
+                Some(if keep_interval {
+                    Timeframe::Hour1
+                } else {
+                    Timeframe::Min5
+                })
+            );
+        }
+    }
+
     /// Named templates survive a restart and replace studies as one undoable edit, keeping
     /// their inputs, sources and shared panes while leaving comparison series alone.
     #[test]
@@ -664,15 +743,7 @@ mod tests {
             );
             assert!(terminal.keyboard_dialog_open());
             frame(&mut terminal, SIZE, vec![]);
-            let save = frame(&mut terminal, SIZE, vec![])
-                .text_at("Save")
-                .expect("the save form is shown");
-            click(&mut terminal, SIZE, save + egui::vec2(50.0, -28.0));
-            frame(
-                &mut terminal,
-                SIZE,
-                vec![egui::Event::Text("Average".into())],
-            );
+            name_template(&mut terminal, "Average");
             let save = frame(&mut terminal, SIZE, vec![]).text_at("Save").unwrap();
             click(&mut terminal, SIZE, save);
             frame(&mut terminal, SIZE, vec![]);

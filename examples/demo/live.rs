@@ -1,30 +1,35 @@
 //! Synthetic executions delivered through the same feed contract as host market data.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDate, TimeDelta, Utc, Weekday};
 use egui_charts::data::{
     CalendarEvent, CalendarQuery, Datafeed, DepthColumn, DepthHistory, DepthPage, DepthRequest,
     FeedError, FeedStatus, Footprint, FootprintPage, FootprintRequest, HistoryPage, HistoryRequest,
     HotlistEntry, HotlistQuery, MetricPage, MetricPoint, MetricRequest, MetricSeries,
-    MetricSubscription, NewsQuery, NewsStory, OptionsVolume, OptionsVolumeQuery, OptionsVolumeSink,
-    OrderFilter, Reply, ScreenerQuery, ScreenerRow, Subscription, SubscriptionId, SymbolDetails,
-    TradePage, TradeRequest, aggregate_trades, resample,
+    MetricSubscription, NewsQuery, NewsStory, OptionChain, OptionChainQuery, OptionChainSink,
+    OptionExposure, OptionExposureHandle, OptionExposureKind, OptionExposureQuery,
+    OptionExposureSink, OptionKind, OptionQuote, OptionsVolume, OptionsVolumeQuery,
+    OptionsVolumeSink, OrderFilter, Reply, ScreenerQuery, ScreenerRow, Subscription,
+    SubscriptionId, SymbolDetails, TradePage, TradeRequest, aggregate_trades, resample,
 };
 use egui_charts::model::{
     Bar, BarClock, DataStatus, ExtendedHoursQuote, ExtendedSession, FeedService, Instrument,
-    Level1Quote, OrderSide, Quote, Tick, Timeframe,
+    Level1Quote, OrderSide, Quote, SymbolType, Tick, Timeframe,
 };
 use egui_charts::model::{Direction, Signal, SignalId, SignalShape};
 use egui_charts::services::{Events, SignalEvent, Signals};
+use egui_charts::studies::{IndicatorFactory, OptionsVolumeProfile};
 use egui_charts::widget::{Chart, SeriesId};
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::market::Market;
 use super::orders::Orders;
 use super::replay::book_snapshot;
 use crate::sampledata::{
-    DemoSymbol, SAMPLE_LOGO, dividend_date, dividend_factor, latest_open_end, session_bars,
-    us_equity_hours, us_equity_session, us_equity_zone,
+    CONTINUOUS_FUTURES, DemoSymbol, ROLL_TICKS, SAMPLE_LOGO, SETTLEMENT_TIME, dividend_date,
+    dividend_factor, latest_open_end, roll_date, session_bars, session_calendar_history,
+    us_equity_session, us_equity_zone,
 };
 use egui_charts::ui::timeframe_toolbar::SessionType;
 
@@ -133,11 +138,22 @@ struct Simulation {
     comparison_snapshot: Option<ComparisonSnapshot>,
     /// The ex-date and price factor stay fixed for the life of the feed.
     dividend: Option<(DateTime<Utc>, f64)>,
+    /// The trading hours of the symbol; `None` trades around the clock.
+    hours: Option<&'static egui_charts::model::ExchangeSessionProvider>,
+    /// The continuous contract's roll, fixed for the life of the feed.
+    roll: Option<DateTime<Utc>>,
+    /// The chart's futures data choices.
+    back_adjust: bool,
+    settlement_as_close: bool,
     subscription: Option<Subscription>,
     /// Each subscription has its own book; one idle stream per symbol preserves reload history.
     streams: Vec<LiveFeed>,
     signals: Vec<Events<SignalEvent>>,
     options: Vec<(OptionsVolumeQuery, OptionsVolumeSink)>,
+    /// Live option chain subscriptions, refreshed with the options volume.
+    chains: Vec<(OptionChainQuery, OptionChainSink)>,
+    /// Live gamma exposure subscriptions, refreshed with the chains.
+    exposures: Vec<(OptionExposureQuery, OptionExposureSink)>,
     metrics: Vec<MetricSubscription>,
     /// The order book of the subscription, around the last price it was shown.
     market: Option<Market>,
@@ -190,10 +206,16 @@ impl LiveFeed {
             comparison_snapshot: None,
             dividend: DemoSymbol::has_hours(symbol)
                 .then(|| (dividend_date(symbol, now), dividend_factor(symbol))),
+            hours: DemoSymbol::hours(symbol),
+            roll: (spec.symbol == CONTINUOUS_FUTURES).then(|| roll_date(now)),
+            back_adjust: false,
+            settlement_as_close: true,
             subscription: None,
             streams: Vec::new(),
             signals: Vec::new(),
             options: Vec::new(),
+            chains: Vec::new(),
+            exposures: Vec::new(),
             metrics: Vec::new(),
             market: None,
             capture: super::replay::Capture::new(),
@@ -263,10 +285,16 @@ impl LiveFeed {
                 adjusted: sim.adjusted,
                 comparison_snapshot: None,
                 dividend: sim.dividend,
+                hours: sim.hours,
+                roll: sim.roll,
+                back_adjust: sim.back_adjust,
+                settlement_as_close: sim.settlement_as_close,
                 subscription: None,
                 streams: Vec::new(),
                 signals: Vec::new(),
                 options: Vec::new(),
+                chains: Vec::new(),
+                exposures: Vec::new(),
                 metrics: Vec::new(),
                 market: None,
                 capture: super::replay::Capture::new(),
@@ -339,8 +367,12 @@ impl LiveFeed {
             let paused = sim.paused;
             let continuous = sim.continuous;
             let adjusted = sim.adjusted;
+            let back_adjust = sim.back_adjust;
+            let settlement_as_close = sim.settlement_as_close;
             let cents = sim.cents;
             let options = std::mem::take(&mut sim.options);
+            let chains = std::mem::take(&mut sim.chains);
+            let exposures = std::mem::take(&mut sim.exposures);
             let source = sim
                 .streams
                 .iter()
@@ -365,12 +397,17 @@ impl LiveFeed {
             sim.paused = paused;
             sim.continuous = continuous;
             sim.adjusted = adjusted;
+            sim.back_adjust = back_adjust;
+            sim.settlement_as_close = settlement_as_close;
             sim.set_price_unit(cents);
             sim.options = options;
+            sim.chains = chains;
+            sim.exposures = exposures;
             sim.streams = streams;
             for (query, sink) in &sim.options {
                 sink.push(sim.options_volume(query));
             }
+            sim.push_option_chains();
         }
     }
 
@@ -383,6 +420,20 @@ impl LiveFeed {
                 feed.set_view(session, adjusted);
             }
         }
+    }
+
+    /// Shows futures history back adjusted at the roll or not, and with settlements as the
+    /// close of daily and longer bars or not. Returns whether either choice changed.
+    pub(super) fn set_futures(&self, back_adjust: bool, settlement_as_close: bool) -> bool {
+        let mut sim = self.state();
+        let changed =
+            sim.back_adjust != back_adjust || sim.settlement_as_close != settlement_as_close;
+        sim.back_adjust = back_adjust;
+        sim.settlement_as_close = settlement_as_close;
+        for feed in &sim.streams {
+            feed.set_futures(back_adjust, settlement_as_close);
+        }
+        changed
     }
 
     /// Changes the synthetic source's price unit; sizes, times and integer tick positions stay put.
@@ -434,7 +485,7 @@ impl LiveFeed {
             open: if timeframe.is_trade_based() {
                 sim.trades.back().map_or(sim.now, |trade| trade.ts)
             } else {
-                clock.bar_open(sim.now)
+                sim.instant_bar_open(&clock, timeframe, sim.now)
             },
             empty: chart.bars(id).is_empty(),
         }
@@ -470,7 +521,14 @@ impl LiveFeed {
             if let Some(time) = before {
                 bars.retain(|bar| bar.time + TimeDelta::minutes(1) <= time);
             }
-            sim.resampled_history(&bars, timeframe, clock.clone(), sim.adjusted, before)
+            sim.resampled_history(
+                &bars,
+                timeframe,
+                clock.clone(),
+                extended_hours,
+                sim.adjusted,
+                before,
+            )
         } else {
             let trades: Vec<_> = sim
                 .trades
@@ -487,7 +545,14 @@ impl LiveFeed {
                 bars.extend(
                     aggregate_trades(&trades, Timeframe::Min1).expect("generated executions"),
                 );
-                sim.resampled_history(&bars, timeframe, clock.clone(), sim.adjusted, before)
+                sim.resampled_history(
+                    &bars,
+                    timeframe,
+                    clock.clone(),
+                    extended_hours,
+                    sim.adjusted,
+                    before,
+                )
             } else {
                 egui_charts::data::aggregate_trades_with_tick_size(
                     &trades,
@@ -497,7 +562,7 @@ impl LiveFeed {
                 .expect("generated executions")
             }
         };
-        let open = clock.bar_open(now);
+        let open = sim.instant_bar_open(&clock, timeframe, now);
         if sim.initializing.is_none()
             && timeframe.duration_ms() > 0
             && sim
@@ -523,6 +588,7 @@ impl LiveFeed {
             source.symbol == sim.symbol
                 && source.cents == sim.cents
                 && source.adjusted == sim.adjusted
+                && source.back_adjust == sim.back_adjust
         }) {
             feed.read_recording(events);
         } else {
@@ -549,10 +615,15 @@ impl LiveFeed {
             instrument.currency = None;
             instrument.unit = Some("US cents".into());
         }
-        if DemoSymbol::has_hours(&sim.symbol) && !sim.continuous {
+        if spec.exchange == "Futures" {
+            instrument = instrument.with_symbol_type(SymbolType::Futures);
+        }
+        if !sim.continuous
+            && let Some(session) = DemoSymbol::session(&sim.symbol)
+        {
             instrument = instrument
                 .with_time_zone(us_equity_zone())
-                .with_session(us_equity_session());
+                .with_session(session);
         }
         if sim.symbol == "SAMPLE" {
             instrument = instrument.with_logo(SAMPLE_LOGO);
@@ -779,7 +850,10 @@ impl LiveFeed {
                 sub.conversion.as_deref(),
                 Some("adjusted" | "cents-adjusted")
             );
-            let retained_from = sim.trades.front().map(|trade| sub.clock.bar_open(trade.ts));
+            let retained_from = sim
+                .trades
+                .front()
+                .map(|trade| sim.instant_bar_open(&sub.clock, sub.timeframe, trade.ts));
             if start == 0 {
                 if let Some(last) = sim.shown_ticks(sim.now, sub.extended_hours) {
                     let market = Market::new(&sim.symbol, sim.tick_size, last, sim.random);
@@ -800,6 +874,7 @@ impl LiveFeed {
                     false,
                 ) {
                     // Rebuild overlapping archive prefixes after delivering their executions.
+                    // `bar.time` is already a bar open on `sub.clock`, as is `from`.
                     if bar.time >= since
                         && retained_from.is_none_or(|from| sub.clock.bar_open(bar.time) < from)
                     {
@@ -855,7 +930,10 @@ impl LiveFeed {
                         sim.now + TimeDelta::nanoseconds(1),
                         sim.session(sub.extended_hours),
                     )
-                    .is_some_and(|(newest, _)| sub.clock.same_bar(last, newest))
+                    .is_some_and(|(newest, _)| {
+                        sim.instant_bar_open(&sub.clock, sub.timeframe, last)
+                            == sim.instant_bar_open(&sub.clock, sub.timeframe, newest)
+                    })
                 && let Some(bar) = sim
                     .history_bars(
                         sub.timeframe,
@@ -891,12 +969,12 @@ impl LiveFeed {
             {
                 return None;
             }
-            let open = sub.clock.bar_open(sim.now);
+            let open = sim.instant_bar_open(&sub.clock, sub.timeframe, sim.now);
             sim.newest(
                 sim.now + TimeDelta::nanoseconds(1),
                 sim.session(sub.extended_hours),
             )
-            .is_some_and(|(time, _)| sub.clock.bar_open(time) < open)
+            .is_some_and(|(time, _)| sim.instant_bar_open(&sub.clock, sub.timeframe, time) < open)
             .then_some(open)
         });
         let trade_id = sim.id;
@@ -941,6 +1019,7 @@ impl LiveFeed {
             for (query, sink) in &sim.options {
                 sink.push(sim.options_volume(query));
             }
+            sim.push_option_chains();
         }
         if second_changed && let Some(sub) = &sim.subscription {
             sub.sink.set_server_time(now);
@@ -1009,6 +1088,28 @@ impl Simulation {
         self.orders = None;
         self.capture = super::replay::Capture::new();
         self.comparison_snapshot = None;
+        self.push_option_chains();
+    }
+
+    /// Open time of the bar that an instant at `time` joins on `clock`: on a daily or longer
+    /// clock with a session, the bar of its trading date in the symbol's hours; otherwise
+    /// `clock.bar_open(time)`.
+    fn instant_bar_open(
+        &self,
+        clock: &BarClock,
+        timeframe: Timeframe,
+        time: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        if clock.has_session()
+            && timeframe.duration_ms() >= Timeframe::Day1.duration_ms()
+            && let (Some(hours), Some(session)) = (self.hours, DemoSymbol::session(&self.symbol))
+        {
+            let date = hours.trading_date(time);
+            let offset = crate::sampledata::session_clock_offset(clock, &session);
+            clock.bar_open(date.and_hms_opt(12, 0, 0).unwrap().and_utc() - offset)
+        } else {
+            clock.bar_open(time)
+        }
     }
 
     fn history_page(&self, request: &HistoryRequest) -> HistoryPage {
@@ -1023,12 +1124,13 @@ impl Simulation {
             ),
             recent,
         );
-        let open = request.clock.bar_open(self.now);
+        let open = self.instant_bar_open(&request.clock, request.timeframe, self.now);
         if recent
             && request.timeframe.duration_ms() > 0
             && (!request.clock.has_session()
-                || self.dividend.is_none()
-                || us_equity_hours().is_open(self.now, request.extended_hours))
+                || self
+                    .hours
+                    .is_none_or(|hours| hours.is_open(self.now, request.extended_hours)))
             && let Some(last) = bars.last()
             && last.time < open
         {
@@ -1386,14 +1488,14 @@ impl Simulation {
             if !recent || timeframe.duration_ms() <= 0 {
                 return Vec::new();
             }
-            let hours = us_equity_hours();
             let trades: Vec<_> = self
                 .trades
                 .iter()
                 .filter(|trade| {
-                    self.dividend.is_none()
-                        || session == SessionType::Full24x7
-                        || hours.is_open(trade.ts, extended_hours)
+                    session == SessionType::Full24x7
+                        || self
+                            .hours
+                            .is_none_or(|hours| hours.is_open(trade.ts, extended_hours))
                 })
                 .cloned()
                 .map(|mut trade| {
@@ -1403,6 +1505,7 @@ impl Simulation {
                     {
                         trade.price *= factor;
                     }
+                    trade.price += self.roll_offset(trade.ts);
                     trade
                 })
                 .collect();
@@ -1415,12 +1518,15 @@ impl Simulation {
             self.archived_end()
         };
         let source = &self.history[..end];
-        let shown = if let Some((dividend, _)) = self.dividend {
-            session_bars(&self.symbol, source, session, adjusted, dividend)
-        } else {
-            source.to_vec()
-        };
-        self.resampled_history(&shown, timeframe, clock, adjusted, None)
+        let mut shown = session_bars(
+            &self.symbol,
+            source,
+            session,
+            adjusted,
+            self.dividend.map(|(time, _)| time),
+        );
+        self.unroll(&mut shown);
+        self.resampled_history(&shown, timeframe, clock, extended_hours, adjusted, None)
     }
 
     fn resampled_history(
@@ -1428,13 +1534,14 @@ impl Simulation {
         minutes: &[Bar],
         timeframe: Timeframe,
         clock: BarClock,
+        extended_hours: bool,
         adjusted: bool,
         before: Option<DateTime<Utc>>,
     ) -> Vec<Bar> {
         if timeframe.duration_ms() < Timeframe::Day1.duration_ms() {
             return resample(minutes, Timeframe::Min1, clock).expect("nested minute history");
         }
-        let days: Vec<_> = self
+        let mut days: Vec<_> = self
             .daily_history
             .iter()
             .filter(|bar| {
@@ -1462,7 +1569,169 @@ impl Simulation {
                 bar
             })
             .collect();
-        crate::sampledata::calendar_history(&days, minutes, clock)
+        self.unroll(&mut days);
+        let session = DemoSymbol::session(&self.symbol).unwrap_or_else(us_equity_session);
+        let mut bars = session_calendar_history(&days, minutes, clock.clone(), &session);
+        if self.settlement_as_close && DemoSymbol::find(&self.symbol).exchange == "Futures" {
+            let now = before.map_or(self.now, |time| time.min(self.now));
+            let settlements = self.collect_settlements(&days, minutes, now);
+            self.apply_settlements(
+                &mut bars,
+                &settlements,
+                timeframe,
+                &clock,
+                extended_hours,
+                now,
+            );
+        }
+        bars
+    }
+
+    /// What the roll moves a price at `time` by: the expiring contract's prices sit
+    /// `ROLL_TICKS` lower without back adjustment.
+    fn roll_offset(&self, time: DateTime<Utc>) -> f64 {
+        match self.roll {
+            Some(roll) if !self.back_adjust && time < roll => -(ROLL_TICKS as f64) * self.tick_size,
+            _ => 0.0,
+        }
+    }
+
+    /// Moves the bars before the roll onto the expiring contract's level; `bars` are in time order.
+    fn unroll(&self, bars: &mut [Bar]) {
+        let Some(roll) = self.roll.filter(|_| !self.back_adjust) else {
+            return;
+        };
+        let offset = -(ROLL_TICKS as f64) * self.tick_size;
+        for bar in bars {
+            if bar.time >= roll {
+                break;
+            }
+            bar.open += offset;
+            bar.high += offset;
+            bar.low += offset;
+            bar.close += offset;
+        }
+    }
+
+    /// Collects the weekday 16:00 New York settlements from the daily archive and completed
+    /// 15:59 New York minutes up to `now`.
+    fn collect_settlements(
+        &self,
+        days: &[Bar],
+        minutes: &[Bar],
+        now: DateTime<Utc>,
+    ) -> Vec<(chrono::NaiveDate, DateTime<Utc>, f64)> {
+        use chrono::{Datelike, TimeZone, Weekday};
+
+        let zone = us_equity_zone();
+        let is_weekday = |day: chrono::NaiveDate| {
+            matches!(
+                day.weekday(),
+                Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri
+            )
+        };
+        let tick = self.tick_size;
+        let mut settlements: Vec<(chrono::NaiveDate, DateTime<Utc>, f64)> =
+            Vec::with_capacity(days.len() + 8);
+        for day in days {
+            let date = day.time.date_naive();
+            if !is_weekday(date) {
+                continue;
+            }
+            let at = zone
+                .from_local_datetime(&date.and_time(SETTLEMENT_TIME))
+                .single()
+                .expect("the settlement instant exists")
+                .to_utc();
+            let price = (((day.open / tick).round() + 3.0 * (day.close / tick).round()) / 4.0)
+                .round()
+                * tick;
+            settlements.push((date, at, price));
+        }
+        for minute in minutes {
+            let end = minute.time + TimeDelta::minutes(1);
+            if end > now {
+                break;
+            }
+            let local = end.with_timezone(&zone);
+            if is_weekday(local.date_naive()) && local.time() == SETTLEMENT_TIME {
+                settlements.push((local.date_naive(), end, minute.close));
+            }
+        }
+        settlements
+    }
+
+    /// Replaces the close of completed daily and longer futures bars with the last 16:00 New York
+    /// settlement in each bar's span, clamped to `[low, high]`.
+    fn apply_settlements(
+        &self,
+        bars: &mut [Bar],
+        settlements: &[(chrono::NaiveDate, DateTime<Utc>, f64)],
+        timeframe: Timeframe,
+        clock: &BarClock,
+        extended_hours: bool,
+        now: DateTime<Utc>,
+    ) {
+        if settlements.is_empty() {
+            return;
+        }
+        if clock.has_session()
+            && let (Some(hours), Some(session)) = (self.hours, DemoSymbol::session(&self.symbol))
+        {
+            let offset = crate::sampledata::session_clock_offset(clock, &session);
+            let utc_clock =
+                BarClock::new(timeframe).with_session(us_equity_zone(), session, extended_hours);
+            let mut next = 0;
+            let len = bars.len();
+            for (i, bar) in bars.iter_mut().enumerate() {
+                let mut settled = None;
+                while next < settlements.len() {
+                    let (date, _, price) = settlements[next];
+                    let slot =
+                        clock.bar_open(date.and_hms_opt(12, 0, 0).unwrap().and_utc() - offset);
+                    if slot < bar.time {
+                        next += 1;
+                        continue;
+                    }
+                    if slot > bar.time {
+                        break;
+                    }
+                    settled = Some((date, price));
+                    next += 1;
+                }
+                if let Some((date, price)) = settled {
+                    let completed = i + 2 < len || {
+                        let utc_open =
+                            utc_clock.bar_open(date.and_hms_opt(0, 0, 0).unwrap().and_utc());
+                        hours
+                            .bar_session_close(utc_open, timeframe, extended_hours)
+                            .is_some_and(|close| close <= now)
+                    };
+                    if completed {
+                        bar.close = price.clamp(bar.low, bar.high);
+                    }
+                }
+            }
+            return;
+        }
+        let mut next = 0;
+        for i in 0..bars.len() {
+            let start = bars[i].time;
+            let end = bars.get(i + 1).map(|bar| bar.time);
+            while next < settlements.len() && settlements[next].1 < start {
+                next += 1;
+            }
+            let mut settled = None;
+            while next < settlements.len() && end.is_none_or(|end| settlements[next].1 < end) {
+                settled = Some(settlements[next].2);
+                next += 1;
+            }
+            if let Some(price) = settled
+                && !clock.same_bar(start, now)
+            {
+                bars[i].close = price.clamp(bars[i].low, bars[i].high);
+            }
+        }
     }
 
     /// The displayed symbol's session, also when this is the host rather than its stream.
@@ -1500,6 +1769,120 @@ impl Simulation {
             .collect()
     }
 
+    /// The listed contracts of `symbol` expiring in `expiries`, priced at the last trade, or none
+    /// for a symbol the feed does not show. Open interest is a daily figure around the listed
+    /// strikes; volume grows with every execution; prices, implied volatility and gamma follow
+    /// the price.
+    fn option_quotes(
+        &self,
+        symbol: &str,
+        expiries: &RangeInclusive<NaiveDate>,
+    ) -> Vec<OptionQuote> {
+        if symbol != self.symbol {
+            return Vec::new();
+        }
+        let price = self.price_ticks as f64 * self.tick_size;
+        let today = self.now.date_naive();
+        let step = strike_spacing(price);
+        let center_index = (price / (10.0 * step)).round() as i64 * 10;
+        let center = center_index as f64 * step;
+        let inv_sqrt_tau = 1.0 / std::f64::consts::TAU.sqrt();
+        let mut rows = Vec::new();
+        for expiry in option_expiries(today) {
+            if !expiries.contains(&expiry) {
+                continue;
+            }
+            let days = (expiry - today).num_days().max(0);
+            let years = (days as f64 + 0.5) / 365.0;
+            let sqrt_years = years.sqrt();
+            let monthly = if (15..=21).contains(&expiry.day()) && expiry.weekday() == Weekday::Fri {
+                3.0
+            } else {
+                1.0
+            };
+            let date_tag = expiry.format("%y%m%d");
+            for n in center_index - 30..=center_index + 30 {
+                let strike = n as f64 * step;
+                let x = (strike / price).ln();
+                let iv = 0.22 + 0.5 * x * x - 0.1 * x;
+                let v = iv * sqrt_years;
+                let d1 = (-x + v * v / 2.0) / v;
+                let d2 = d1 - v;
+                let call = (price * normal_cdf(d1) - strike * normal_cdf(d2)).max(0.0);
+                let put = (call - price + strike).max(0.0);
+                let gamma = (-d1 * d1 / 2.0).exp() * inv_sqrt_tau / (price * v);
+                let shape = (-((strike / center).ln() / 0.12).powi(2)).exp();
+                let round = if n % 5 == 0 { 2.0 } else { 1.0 };
+                let jitter = 0.8
+                    + 0.4
+                        * ((n as f64 * 12.9898 + expiry.num_days_from_ce() as f64 * 78.233).sin()
+                            * 43_758.545_3)
+                            .fract()
+                            .abs();
+                for (kind, code, mid) in
+                    [(OptionKind::Call, 'C', call), (OptionKind::Put, 'P', put)]
+                {
+                    let spread = (mid * 0.02).max(self.tick_size);
+                    let bid =
+                        ((mid - spread / 2.0) / self.tick_size).floor().max(0.0) * self.tick_size;
+                    let ask = ((mid + spread / 2.0) / self.tick_size).ceil() * self.tick_size;
+                    let side = match kind {
+                        OptionKind::Call if strike > center => 1.3,
+                        OptionKind::Put if strike < center => 1.3,
+                        _ => 0.8,
+                    };
+                    let open_interest = (4_000.0 * shape * side * round * monthly * jitter).round();
+                    let volume = (open_interest * 0.25 * (1.0 + self.id as f64 / 2_000.0)
+                        / (1.0 + days as f64 / 7.0))
+                        .round();
+                    let mut quote = OptionQuote::new(
+                        format!("{symbol}-{date_tag}-{code}{strike}"),
+                        expiry,
+                        strike,
+                        kind,
+                        self.now,
+                    );
+                    quote.multiplier = Some(100.0);
+                    quote.bid = Some(bid);
+                    quote.ask = Some(ask);
+                    quote.volume = Some(volume);
+                    quote.open_interest = Some(open_interest);
+                    quote.implied_volatility = Some(iv);
+                    quote.gamma = Some(gamma);
+                    quote.underlying_price = Some(price);
+                    rows.push(quote);
+                }
+            }
+        }
+        rows
+    }
+
+    /// Pushes every live chain and gamma exposure snapshot again, dropping subscriptions no
+    /// consumer holds.
+    fn push_option_chains(&mut self) {
+        self.chains.retain(|(_, sink)| sink.is_active());
+        for (query, sink) in &self.chains {
+            // A refused snapshot shows as the chain's error.
+            let _ = sink.push(self.option_quotes(&query.symbol, &query.expiries));
+        }
+        self.exposures.retain(|(_, sink)| sink.is_active());
+        for (query, sink) in &self.exposures {
+            self.push_exposure(query, sink);
+        }
+    }
+
+    /// Gamma exposure of the chain in `query`, with the demo model's zero-gamma level 2% below
+    /// the price on the strike grid. Nothing is pushed while the chain is empty.
+    fn push_exposure(&self, query: &OptionExposureQuery, sink: &OptionExposureSink) {
+        let quotes = self.option_quotes(&query.symbol, &query.expiries);
+        if let Ok(Some(mut exposure)) = OptionExposure::gamma(&quotes) {
+            let price = self.price_ticks as f64 * self.tick_size;
+            let step = strike_spacing(price);
+            exposure.zero_gamma = Some((price * 0.98 / step).round() * step);
+            let _ = sink.push(exposure);
+        }
+    }
+
     fn session(&self, extended_hours: bool) -> SessionType {
         if self.continuous {
             SessionType::Full24x7
@@ -1518,31 +1901,33 @@ impl Simulation {
     }
 
     fn shown_history(&self, source: &[Bar], extended_hours: bool) -> Vec<Bar> {
-        let Some((dividend, _)) = self.dividend else {
-            return source.to_vec();
-        };
-        session_bars(
+        let mut bars = session_bars(
             &self.symbol,
             source,
             self.session(extended_hours),
             self.adjusted,
-            dividend,
-        )
+            self.dividend.map(|(time, _)| time),
+        );
+        self.unroll(&mut bars);
+        bars
     }
 
     /// The price at `time` on the chart's session and price basis, `None` outside the session.
     fn shown_price(&self, time: DateTime<Utc>, price: f64, extended_hours: bool) -> Option<f64> {
-        let Some((dividend, factor)) = self.dividend else {
-            return Some(price);
-        };
-        if !self.continuous && !us_equity_hours().is_open(time, extended_hours) {
+        if !self.continuous
+            && let Some(hours) = self.hours
+            && !hours.is_open(time, extended_hours)
+        {
             return None;
         }
-        Some(if self.adjusted && time < dividend {
-            price * factor
-        } else {
-            price
-        })
+        let mut price = price + self.roll_offset(time);
+        if self.adjusted
+            && let Some((dividend, factor)) = self.dividend
+            && time < dividend
+        {
+            price *= factor;
+        }
+        Some(price)
     }
 
     fn shown_trade(&self, trade: &Tick, extended_hours: bool) -> Option<Tick> {
@@ -1562,7 +1947,7 @@ impl Simulation {
         loop {
             let extended = session == SessionType::ETH;
             if session != SessionType::Full24x7 {
-                before = latest_open_end(before, extended);
+                before = latest_open_end(&self.symbol, before, extended);
             }
             let trades = self.trades.partition_point(|trade| trade.ts < before);
             let history = &self.history[..self.archived_end()];
@@ -1573,7 +1958,9 @@ impl Simulation {
                 .next_back()
                 .map(|trade| (trade.ts, trade.price))
                 .or_else(|| history[..bars].last().map(|bar| (bar.time, bar.close)))?;
-            if session == SessionType::Full24x7 || us_equity_hours().is_open(time, extended) {
+            if session == SessionType::Full24x7
+                || self.hours.is_none_or(|hours| hours.is_open(time, extended))
+            {
                 return Some((time, price));
             }
             before = time;
@@ -1586,7 +1973,7 @@ impl Simulation {
         before: DateTime<Utc>,
         extended_hours: bool,
     ) -> Option<(DateTime<Utc>, f64)> {
-        let session = if self.dividend.is_some() {
+        let session = if self.hours.is_some() {
             self.session(extended_hours)
         } else {
             SessionType::Full24x7
@@ -1668,9 +2055,14 @@ impl Simulation {
 
         if self.initializing.is_none()
             && let Some(sub) = &self.subscription
-            && let Some(shown) = self.shown_trade(&trade, sub.extended_hours)
+            && let Some(mut shown) = self.shown_trade(&trade, sub.extended_hours)
         {
             let price = (shown.price / self.tick_size).round() as i64;
+            // The book before this trade holds the quote it printed against.
+            if let Some(market) = &self.market {
+                let quote = market.quote(trade.ts);
+                shown = shown.with_bid_ask(quote.bid, quote.ask);
+            }
             if self.capture.needs_checkpoint(trade.ts)
                 && let Some(market) = &self.market
             {
@@ -1932,11 +2324,85 @@ fn open_interest(time: DateTime<Utc>) -> MetricPoint {
     )
 }
 
+/// The expiries the demo lists on `today` (UTC) for every symbol: Mondays, Wednesdays and Fridays
+/// of the next 14 days, Fridays of the next 56 days and the third Friday of this month and the
+/// next six, from `today` on, ascending without duplicates.
+fn option_expiries(today: NaiveDate) -> Vec<NaiveDate> {
+    let mut dates: Vec<NaiveDate> = (0..56)
+        .map(|offset| today + TimeDelta::days(offset))
+        .filter(|date| match date.weekday() {
+            Weekday::Mon | Weekday::Wed => *date < today + TimeDelta::days(14),
+            Weekday::Fri => true,
+            _ => false,
+        })
+        .collect();
+    let first = today.with_day(1).expect("first of the month");
+    dates.extend((0..=6).filter_map(|months| {
+        let month = first.checked_add_months(Months::new(months))?;
+        NaiveDate::from_weekday_of_month_opt(month.year(), month.month(), Weekday::Fri, 3)
+            .filter(|date| *date >= today)
+    }));
+    dates.sort_unstable();
+    dates.dedup();
+    dates
+}
+
+/// The listed strike spacing for `price`: 1, 2 or 5 times a power of ten, between 0.4% and 1%
+/// of the price.
+fn strike_spacing(price: f64) -> f64 {
+    let unit = 10_f64.powf((price * 0.01).log10().floor());
+    let ratio = price * 0.01 / unit;
+    unit * if ratio < 2.0 {
+        1.0
+    } else if ratio < 5.0 {
+        2.0
+    } else {
+        5.0
+    }
+}
+
+/// The standard normal distribution function, accurate to 1.5e-7 (Abramowitz and Stegun 7.1.26).
+fn normal_cdf(z: f64) -> f64 {
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let erf = 1.0 - poly * (-x * x).exp();
+    0.5 * (1.0 + erf.copysign(z))
+}
+
 impl Datafeed for LiveFeed {
     fn options_volume(&self, query: OptionsVolumeQuery, sink: OptionsVolumeSink) {
         let mut sim = self.state();
         sink.push(sim.options_volume(&query));
         sim.options.push((query, sink));
+    }
+
+    fn option_expiries(&self, _: &str, reply: Reply<Vec<NaiveDate>>) {
+        reply.send(Ok(option_expiries(self.state().now.date_naive())));
+    }
+
+    fn option_chain(&self, query: OptionChainQuery, sink: OptionChainSink) {
+        // The synthetic chain is live only.
+        if query.as_of.is_some() {
+            sink.report_error(FeedError::NotSupported);
+            return;
+        }
+        let mut sim = self.state();
+        let _ = sink.push(sim.option_quotes(&query.symbol, &query.expiries));
+        sim.chains.push((query, sink));
+    }
+
+    fn option_exposure(&self, query: OptionExposureQuery, sink: OptionExposureSink) {
+        if query.as_of.is_some() || query.kind != OptionExposureKind::Gamma {
+            sink.report_error(FeedError::NotSupported);
+            return;
+        }
+        let mut sim = self.state();
+        sim.push_exposure(&query, &sink);
+        sim.exposures.push((query, sink));
     }
 
     fn metrics(&self, symbol: &str, reply: Reply<Vec<MetricSeries>>) {
@@ -2036,7 +2502,9 @@ impl Datafeed for LiveFeed {
             feed.history(request, reply);
         } else if request.symbol != sim.symbol {
             let now = sim.now;
-            sim.streams.push(LiveFeed::new(&request.symbol, now));
+            let feed = LiveFeed::new(&request.symbol, now);
+            feed.set_futures(sim.back_adjust, sim.settlement_as_close);
+            sim.streams.push(feed);
             sim.streams.last().unwrap().history(request, reply);
         } else if sim.subscription.is_none()
             || (request.before.is_none() && sim.initializing.is_none())
@@ -2107,9 +2575,10 @@ impl Datafeed for LiveFeed {
     }
 
     fn subscribe(&self, subscription: Subscription) {
-        let feed = {
+        let (feed, back_adjust, settlement_as_close) = {
             let sim = self.state();
-            sim.streams
+            let feed = sim
+                .streams
                 .iter()
                 .find(|feed| feed.state().symbol == subscription.symbol)
                 .map(|feed| {
@@ -2117,7 +2586,8 @@ impl Datafeed for LiveFeed {
                     copy.state().history_requests =
                         std::mem::take(&mut feed.state().history_requests);
                     copy
-                })
+                });
+            (feed, sim.back_adjust, sim.settlement_as_close)
         };
         let feed = feed.unwrap_or_else(|| self.fork());
         feed.set_symbol(&subscription.symbol);
@@ -2141,6 +2611,7 @@ impl Datafeed for LiveFeed {
                 Some("adjusted" | "cents-adjusted")
             ),
         );
+        feed.set_futures(back_adjust, settlement_as_close);
         feed.set_paused(false);
         self.1
             .track(&feed.instrument())
@@ -2187,6 +2658,8 @@ impl Datafeed for LiveFeed {
         source.orders = None;
         source.continuous = sim.continuous;
         source.adjusted = sim.adjusted;
+        source.back_adjust = sim.back_adjust;
+        source.settlement_as_close = sim.settlement_as_close;
         drop(source);
         sim.streams.push(feed);
     }
@@ -2257,10 +2730,47 @@ impl Datafeed for LiveFeed {
     }
 }
 
+/// Registers the chain Options Volume Profile on Profiles. Each study it creates reads the live
+/// chain and gamma exposure of the symbol `live` shows at that moment, over every listed expiry.
+pub(super) fn register_options_profile(factory: &mut IndicatorFactory, live: &Arc<LiveFeed>) {
+    let live = Arc::clone(live);
+    factory.register_in(
+        IndicatorFactory::PROFILES,
+        "Options Volume Profile",
+        move || {
+            let (symbol, dates) = {
+                let sim = live.state();
+                (sim.symbol.clone(), option_expiries(sim.now.date_naive()))
+            };
+            let listed = dates[0]..=*dates.last().expect("listed expiry");
+            // The frame loop pushes snapshots before the chart draws and repaints at least every
+            // second, so the subscriptions need no wake of their own.
+            let chain = OptionChain::new(
+                &*live,
+                OptionChainQuery::new(&symbol, listed.clone()),
+                || {},
+            )
+            .expect("demo symbol and listed expiries");
+            let exposure = OptionExposureHandle::new(
+                &*live,
+                OptionExposureQuery::new(&symbol, listed, OptionExposureKind::Gamma),
+                || {},
+            )
+            .expect("demo symbol and listed expiries");
+            Box::new(
+                OptionsVolumeProfile::from_chain(chain, symbol, dates)
+                    .and_then(|profile| profile.with_exposure(exposure))
+                    .expect("gamma exposure over the listed expiries"),
+            )
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::feeds::DemoQuotes;
     use super::*;
+    use crate::sampledata::us_equity_hours;
     use egui_charts::ChartBuilder;
     use egui_charts::widget::SeriesId;
     use std::sync::Arc;
@@ -2634,6 +3144,17 @@ mod tests {
                     | egui_charts::data::MarketEvent::OrderSnapshot { .. }
             ));
             assert!(events[0].time > now, "expired chunks must be removed");
+            let trades: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.event {
+                    egui_charts::data::MarketEvent::Trade(trade) => Some(trade),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !trades.is_empty() && trades.iter().all(|t| t.bid.is_some() && t.ask.is_some()),
+                "{symbol} records the quote each trade printed against"
+            );
             assert!(events.last().unwrap().time - events[0].time <= TimeDelta::minutes(5));
             let mut encoded = egui_charts::data::RecordingWriter::new(Vec::new()).unwrap();
             for event in &events {
@@ -2806,16 +3327,52 @@ mod tests {
         }
     }
 
-    /// A trade after the regular close, at 17:30 New York time, is on the tape only with extended
-    /// hours: the window closes at 20:00, not at the regular close.
+    /// Each symbol with trading hours exposes its session on its instrument and shows trades only
+    /// inside regular or extended windows, excluding the futures daily pause and weekend closure.
     #[test]
-    fn a_post_market_trade_is_shown_only_with_extended_hours() {
-        let now = "2026-10-23T22:00:00Z".parse().unwrap();
-        let feed = ready_feed("SAMPLE", now);
-        feed.set_view(SessionType::RTH, false);
-        let trade = Tick::new("2026-10-23T21:30:00Z".parse().unwrap(), 100.0, 1.0, None);
-        assert!(feed.state().shown_trade(&trade, true).is_some());
-        assert!(feed.state().shown_trade(&trade, false).is_none());
+    fn trades_show_only_inside_their_symbols_hours() {
+        let now: DateTime<Utc> = "2026-10-23T22:00:00Z".parse().unwrap();
+        let sample = ready_feed("SAMPLE", now);
+        sample.set_view(SessionType::RTH, false);
+        let futures = ready_feed("INDEXFZ2026", now);
+        futures.set_view(SessionType::RTH, false);
+        for (symbol, feed) in [("SAMPLE", &sample), ("INDEXFZ2026", &futures)] {
+            assert!(feed.instrument().session.is_some(), "{symbol}");
+        }
+        // October 2026 is EDT (UTC-4).
+        for (symbol, feed, time, rth, eth) in [
+            ("SAMPLE", &sample, "2026-10-23T21:30:00Z", false, true),
+            ("INDEXFZ2026", &futures, "2026-10-23T20:00:00Z", true, true),
+            ("INDEXFZ2026", &futures, "2026-10-23T20:30:00Z", false, true),
+            (
+                "INDEXFZ2026",
+                &futures,
+                "2026-10-22T21:30:00Z",
+                false,
+                false,
+            ),
+            ("INDEXFZ2026", &futures, "2026-10-22T22:30:00Z", false, true),
+            (
+                "INDEXFZ2026",
+                &futures,
+                "2026-10-24T16:00:00Z",
+                false,
+                false,
+            ),
+            ("INDEXFZ2026", &futures, "2026-10-25T22:30:00Z", false, true),
+        ] {
+            let trade = Tick::new(time.parse().unwrap(), 100.0, 1.0, None);
+            assert_eq!(
+                feed.state().shown_trade(&trade, false).is_some(),
+                rth,
+                "{symbol} RTH at {time}"
+            );
+            assert_eq!(
+                feed.state().shown_trade(&trade, true).is_some(),
+                eth,
+                "{symbol} ETH at {time}"
+            );
+        }
     }
 
     /// Adjustment changes older OHLC prices in the live history, while later bars, timestamps
@@ -3766,5 +4323,422 @@ mod tests {
             }
             assert_eq!(positions, expected, "{name}");
         }
+    }
+
+    /// The demo's futures contracts open with one Electronic trading hours row, paint the
+    /// electronic band on intraday charts and drop it when unchecked, while stocks keep their
+    /// phase rows.
+    #[test]
+    fn futures_contracts_offer_one_electronic_background() {
+        use super::super::DemoApp;
+        use super::super::tests::{settle, ui_click, ui_frame};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let size = egui::vec2(1440.0, 900.0);
+        let scroll_to = |app: &mut DemoApp, label: &str| -> Option<egui::Pos2> {
+            let wheel = |dy: f32| {
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: Default::default(),
+                }]
+            };
+            let show = |app: &mut DemoApp, events| {
+                ui_frame(&ctx, size, events, |ui| app.show_dialogs(ui.ctx()))
+            };
+            show(
+                app,
+                vec![egui::Event::PointerMoved(egui::pos2(900.0, 450.0))],
+            );
+            show(app, wheel(5000.0));
+            for _ in 0..20 {
+                for _ in 0..10 {
+                    show(app, vec![]);
+                }
+                if let Some((_, rect)) = show(app, vec![])
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                {
+                    return Some(rect.center());
+                }
+                show(app, wheel(-150.0));
+            }
+            None
+        };
+        let electronic_rects = |app: &mut DemoApp| -> usize {
+            settle(app, &ctx);
+            let fill = app.chart.config().electronic_hours_color;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut *app, ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let plot = app.chart.get_rendered_price_rect();
+            let count = output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect)
+                            if rect.fill == fill && plot.intersects(rect.rect)
+                    )
+                })
+                .count();
+            output.drop_without_applying_deltas();
+            count
+        };
+
+        app.switch_symbol(ORDER_LEVEL_SYMBOL);
+        app.switch_timeframe(Timeframe::Min5);
+        assert!(
+            electronic_rects(&mut app) > 0,
+            "futures intraday chart must shade its electronic trading hours by default"
+        );
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Electronic trading hours").is_some());
+        assert!(scroll_to(&mut app, "Pre-market").is_none());
+        let toggle = scroll_to(&mut app, "Electronic trading hours").expect("futures row");
+        ui_click(&ctx, size, toggle, |ui| app.show_dialogs(ui.ctx()));
+        let ok = scroll_to(&mut app, "Ok").expect("Ok");
+        ui_click(&ctx, size, ok, |ui| app.show_dialogs(ui.ctx()));
+        assert!(!app.settings_dialog.is_open);
+        assert!(!app.chart.config().shade_electronic_hours);
+        assert_eq!(electronic_rects(&mut app), 0);
+
+        app.switch_symbol("STOCKA");
+        app.open_chart_settings_dialog();
+        assert!(scroll_to(&mut app, "Pre-market").is_some());
+        assert!(scroll_to(&mut app, "Electronic trading hours").is_none());
+        app.settings_dialog.close();
+    }
+
+    #[test]
+    fn the_synthetic_chain_lists_each_expiry_and_refreshes_with_trades() {
+        use chrono::NaiveDate;
+        use egui_charts::data::{
+            OptionChain, OptionChainQuery, OptionExposureHandle, OptionExposureKind,
+            OptionExposureQuery, OptionKind, ReplyReader,
+        };
+
+        let now = "2026-10-23T19:07:05Z".parse().unwrap();
+        let feed = ready_feed("SAMPLE", now);
+        let dates = [
+            "2026-10-23",
+            "2026-10-26",
+            "2026-10-28",
+            "2026-10-30",
+            "2026-11-02",
+            "2026-11-04",
+            "2026-11-06",
+            "2026-11-13",
+            "2026-11-20",
+            "2026-11-27",
+            "2026-12-04",
+            "2026-12-11",
+            "2026-12-18",
+            "2027-01-15",
+            "2027-02-19",
+            "2027-03-19",
+            "2027-04-16",
+        ]
+        .map(|date| date.parse::<NaiveDate>().unwrap());
+
+        let (listed, reply) = ReplyReader::new();
+        feed.option_expiries("SAMPLE", reply);
+        assert_eq!(listed.take(), Some(Ok(dates.to_vec())));
+
+        let range = dates[0]..=dates[16];
+        let chain =
+            OptionChain::new(&feed, OptionChainQuery::new("SAMPLE", range.clone()), || {}).unwrap();
+        assert_eq!(chain.error(), None);
+        let rows = chain.rows();
+        assert_eq!(rows.len(), 2_074);
+        let mut seen_expiries: Vec<NaiveDate> = rows.iter().map(|row| row.expiry).collect();
+        seen_expiries.sort_unstable();
+        seen_expiries.dedup();
+        assert_eq!(seen_expiries, dates);
+        for date in dates {
+            let calls: Vec<f64> = rows
+                .iter()
+                .filter(|row| row.expiry == date && row.kind == OptionKind::Call)
+                .map(|row| row.strike)
+                .collect();
+            let puts: Vec<f64> = rows
+                .iter()
+                .filter(|row| row.expiry == date && row.kind == OptionKind::Put)
+                .map(|row| row.strike)
+                .collect();
+            assert_eq!(calls.len(), 61, "{date}");
+            assert_eq!(calls, puts, "{date}");
+        }
+        let price = {
+            let sim = feed.state();
+            sim.price_ticks as f64 * sim.tick_size
+        };
+        for row in rows.iter() {
+            assert!(row.volume.is_some(), "{}", row.symbol);
+            assert!(row.open_interest.is_some(), "{}", row.symbol);
+            assert!(row.implied_volatility.is_some(), "{}", row.symbol);
+            assert!(row.gamma.is_some(), "{}", row.symbol);
+            assert_eq!(row.multiplier, Some(100.0), "{}", row.symbol);
+            assert!(row.bid.unwrap() <= row.ask.unwrap(), "{}", row.symbol);
+            assert_eq!(row.underlying_price, Some(price), "{}", row.symbol);
+        }
+
+        let exposure = OptionExposureHandle::new(
+            &feed,
+            OptionExposureQuery::new("SAMPLE", range.clone(), OptionExposureKind::Gamma),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(exposure.error(), None);
+        assert!(
+            exposure
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.zero_gamma.is_some() && !snapshot.rows.is_empty())
+        );
+
+        let mut historical_chain = OptionChainQuery::new("SAMPLE", range.clone());
+        historical_chain.as_of = Some(now);
+        assert_eq!(
+            OptionChain::new(&feed, historical_chain, || {})
+                .unwrap()
+                .error(),
+            Some(FeedError::NotSupported)
+        );
+        assert_eq!(
+            OptionExposureHandle::new(
+                &feed,
+                OptionExposureQuery::new("SAMPLE", range, OptionExposureKind::Delta),
+                || {},
+            )
+            .unwrap()
+            .error(),
+            Some(FeedError::NotSupported)
+        );
+
+        let before_id = feed.state().id;
+        let before_volume: f64 = rows.iter().map(|row| row.volume.unwrap()).sum();
+        feed.advance(now + TimeDelta::seconds(60));
+        assert!(feed.state().id > before_id);
+        let after_volume: f64 = chain.rows().iter().map(|row| row.volume.unwrap()).sum();
+        assert!(
+            after_volume > before_volume,
+            "volume must refresh with executions: {after_volume} <= {before_volume}"
+        );
+
+        feed.set_symbol("STOCKA");
+        assert!(chain.rows().is_empty());
+        feed.set_symbol("SAMPLE");
+        assert_eq!(chain.rows().len(), 2_074);
+    }
+
+    /// Toggling futures choices updates subscribed streams for multi-timeframe study history,
+    /// `read_recording` matches `back_adjust`, and continuous-futures generation ignores ticker case.
+    #[test]
+    fn futures_choices_update_subscribed_streams_recordings_and_lowercase_symbol() {
+        use egui_charts::studies::{PivotPoints, PivotTimeframe};
+
+        let now: DateTime<Utc> = "2026-11-18T15:30:00Z".parse().unwrap();
+        let roll: DateTime<Utc> = "2026-11-16T23:00:00Z".parse().unwrap();
+        let ctx = egui::Context::default();
+
+        // 1. Subscribed stream + multi-timeframe study (PivotPoints requesting Day1 on an Hour1
+        // INDEXF1! chart): toggling back_adjust_futures before reload_feed must update streams[0]
+        // so the study's archive daily bars before roll_date shift by +20.0.
+        let feed = Arc::new(ready_feed(CONTINUOUS_FUTURES, now));
+        feed.set_view(SessionType::ETH, false);
+        let mut chart = ChartBuilder::new()
+            .with_feed(feed.clone())
+            .with_symbol(CONTINUOUS_FUTURES)
+            .with_timeframe(Timeframe::Hour1)
+            .with_initial_bars(200)
+            .build();
+        chart.set_extended_hours(true);
+        let study_id = chart.add_indicator(Box::new(
+            PivotPoints::new().with_timeframe(PivotTimeframe::Weekly),
+        ));
+        let pump = |feed: &LiveFeed, chart: &mut Chart| {
+            load_chart(feed, chart, &ctx);
+            for _ in 0..4 {
+                super::super::tests::finish_feed(feed);
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    chart.show(ui);
+                })
+                .drop_without_applying_deltas();
+            }
+        };
+        pump(&feed, &mut chart);
+        let first_pivot = |chart: &Chart| {
+            let bars = chart.bars(SeriesId::MAIN);
+            let (_, ind) = chart
+                .indicators()
+                .find(|(id, _)| *id == study_id)
+                .expect("PivotPoints study");
+            bars.iter()
+                .enumerate()
+                .find_map(|(i, bar)| {
+                    let value = ind.values().value(0, i)?;
+                    (bar.time < roll && value.is_finite()).then_some((bar.time, value))
+                })
+                .expect("pre-roll daily pivot")
+        };
+        let (bar_time, raw_pivot) = first_pivot(&chart);
+        // Confirm the main stream is subscribed before toggling futures choices.
+        assert!(
+            feed.state()
+                .streams
+                .iter()
+                .any(|stream| stream.state().subscription.is_some()),
+            "expected an active subscribed child stream"
+        );
+        assert!(feed.set_futures(true, true));
+        chart.reload_feed();
+        pump(&feed, &mut chart);
+        let (adj_time, adj_pivot) = first_pivot(&chart);
+        assert_eq!(adj_time, bar_time);
+        assert!(
+            (adj_pivot - (raw_pivot + 20.0)).abs() < 1e-6,
+            "pre-roll daily study pivot must shift by +20.0: raw={raw_pivot} adj={adj_pivot}"
+        );
+
+        // 2. read_recording must require source.back_adjust == sim.back_adjust.
+        let rec_feed = ready_feed(CONTINUOUS_FUTURES, now);
+        let stream = rec_feed.fork();
+        stream.state().capture.push(
+            CONTINUOUS_FUTURES,
+            now,
+            egui_charts::data::MarketEvent::OrderSnapshot {
+                sequence: 0,
+                orders: Vec::new(),
+            },
+        );
+        stream.state().capture.push(
+            CONTINUOUS_FUTURES,
+            now,
+            egui_charts::data::MarketEvent::Trade(Tick::new(now, 5_100.0, 1.0, None)),
+        );
+        {
+            let mut sim = rec_feed.state();
+            sim.back_adjust = true;
+            sim.streams.push(stream);
+        }
+        let mut events = Vec::new();
+        rec_feed.read_recording(&mut events);
+        assert!(
+            events.is_empty(),
+            "read_recording must not read a child stream with a different back_adjust basis"
+        );
+        rec_feed.state().streams[0].state().back_adjust = true;
+        rec_feed.read_recording(&mut events);
+        assert_eq!(events.len(), 2);
+
+        // 3. LiveFeed::generate must recognise CONTINUOUS_FUTURES case-insensitively.
+        let lower = LiveFeed::generate("indexf1!", now);
+        assert!(
+            lower.state().roll.is_some(),
+            "lowercase indexf1! must still carry the continuous contract roll"
+        );
+        let clock = BarClock::new(Timeframe::Day1);
+        let raw_days = lower.snapshot(Timeframe::Day1, clock.clone(), true);
+        lower.set_futures(true, true);
+        let adj_days = lower.snapshot(Timeframe::Day1, clock, true);
+        assert!(raw_days[10].time < roll);
+        assert!((adj_days[10].close - (raw_days[10].close + 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn daily_session_bar_opens_follow_trading_dates() {
+        let ctx = egui::Context::default();
+
+        // 1. comparison_snapshot uses the trading-date bar open on daily session clocks rather
+        // than display-timezone midnight: Wednesday 10:30 EST (Thu 00:30 JST) stays on Wednesday
+        // in Asia/Tokyo, and Tuesday 18:00 EST opens Wednesday on UTC.
+        let wed_now: DateTime<Utc> = "2026-11-18T15:30:00Z".parse().unwrap();
+        let tokyo_feed = Arc::new(ready_feed(CONTINUOUS_FUTURES, wed_now));
+        tokyo_feed.set_view(SessionType::ETH, false);
+        let mut tokyo_options = egui_charts::config::ChartOptions::default();
+        tokyo_options.time_scale.timezone =
+            egui_charts::config::TimezoneMode::Timezone("Asia/Tokyo".parse().unwrap());
+        let mut tokyo_chart = ChartBuilder::new()
+            .with_feed(tokyo_feed.clone())
+            .with_symbol(CONTINUOUS_FUTURES)
+            .with_timeframe(Timeframe::Day1)
+            .with_chart_options(tokyo_options)
+            .with_initial_bars(32)
+            .build();
+        tokyo_chart.set_extended_hours(true);
+        load_chart(&tokyo_feed, &mut tokyo_chart, &ctx);
+        assert_eq!(
+            tokyo_feed
+                .comparison_snapshot(&tokyo_chart, SeriesId::MAIN)
+                .open,
+            "2026-11-17T15:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+
+        let open_at: DateTime<Utc> = "2026-11-17T23:00:00Z".parse().unwrap();
+        let open_feed = Arc::new(ready_feed(CONTINUOUS_FUTURES, open_at));
+        open_feed.set_view(SessionType::ETH, false);
+        open_feed.set_paused(true);
+        let mut utc_chart = ChartBuilder::new()
+            .with_feed(open_feed.clone())
+            .with_symbol(CONTINUOUS_FUTURES)
+            .with_timeframe(Timeframe::Day1)
+            .with_initial_bars(32)
+            .build();
+        utc_chart.set_extended_hours(true);
+        load_chart(&open_feed, &mut utc_chart, &ctx);
+        let wed_utc: DateTime<Utc> = "2026-11-18T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            open_feed
+                .comparison_snapshot(&utc_chart, SeriesId::MAIN)
+                .open,
+            wed_utc
+        );
+
+        // 2. Live advance across 18:00 EST on a UTC daily session chart replaces the empty
+        // forming Wednesday candle's carried Tuesday settlement open with Wednesday's first trade.
+        let before = utc_chart
+            .bars(SeriesId::MAIN)
+            .last()
+            .expect("empty Wednesday forming bar")
+            .clone();
+        assert_eq!(before.time, wed_utc);
+        assert_eq!(before.volume, 0.0);
+
+        let after_at = open_at + TimeDelta::seconds(4);
+        open_feed.set_paused(false);
+        open_feed.advance(after_at);
+        open_feed.set_paused(true);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            utc_chart.show(ui);
+        })
+        .drop_without_applying_deltas();
+        let live_wed = utc_chart
+            .bars(SeriesId::MAIN)
+            .last()
+            .expect("live Wednesday bar")
+            .clone();
+        let expected_wed = open_feed
+            .snapshot(
+                Timeframe::Day1,
+                utc_chart.bar_clock(),
+                utc_chart.extended_hours(),
+            )
+            .pop()
+            .expect("snapshot Wednesday bar");
+        assert_eq!(live_wed.time, wed_utc);
+        assert!(live_wed.volume > 0.0);
+        assert_ne!(before.open, expected_wed.open);
+        assert_eq!(live_wed, expected_wed);
     }
 }

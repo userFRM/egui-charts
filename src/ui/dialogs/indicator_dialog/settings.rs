@@ -67,6 +67,8 @@ pub struct IndicatorSettingsDialog {
     /// The plots that hold no values, offered without a plot type, scale tag or latest value
     /// line.
     valueless_plots: Vec<usize>,
+    /// Plot and variant pairs that only fill zones or candle bodies, offered only a colour.
+    fill_variants: Vec<(usize, usize)>,
     /// The plots offered only a visibility and a colour, which their study draws in a look of
     /// its own.
     color_only_plots: Vec<usize>,
@@ -88,6 +90,8 @@ pub struct IndicatorSettingsDialog {
     symbols: Vec<Instrument>,
     /// The id of the input the open search fills.
     symbol_target: Option<String>,
+    /// Where the dialog sat when last shown, after the modal kept it inside the window.
+    rect: Option<egui::Rect>,
     overlay: bool,
     price_scale: bool,
     original: Option<crate::studies::StudySettingsSnapshot>,
@@ -250,7 +254,8 @@ impl IndicatorSettingsDialog {
     }
 
     /// Reads the plot names and order, the plots without values, the plots offered only a
-    /// colour, the characters declared for the plots and the guide levels of `study`.
+    /// colour, the fill states, the characters declared for the plots and the guide levels of
+    /// `study`.
     fn read_plots(&mut self, study: &dyn Indicator) {
         self.line_names = study.line_names();
         self.plot_order = study.style_lines();
@@ -259,6 +264,14 @@ impl IndicatorSettingsDialog {
             .collect();
         self.color_only_plots = (0..study.line_count())
             .filter(|&line| study.plot_color_only(line))
+            .collect();
+        self.fill_variants = (0..study.line_count())
+            .filter_map(|line| {
+                study
+                    .zone_fill_variant(line)
+                    .or_else(|| study.candle_fill_variant(line))
+                    .map(|variant| (line, variant))
+            })
             .collect();
         self.plot_characters = (0..study.line_count())
             .map(|line| study.plot_character(line))
@@ -372,6 +385,23 @@ impl IndicatorSettingsDialog {
         true
     }
 
+    /// The screen rectangle of the dialog as last shown, for a host window that must not cover
+    /// it. The modal moves the dialog to fit small windows, so this is not where it was asked
+    /// to open. `None` while no edit is open.
+    pub fn rect(&self) -> Option<egui::Rect> {
+        self.edit.as_ref().and(self.rect)
+    }
+
+    /// Whether a picker opened from the dialog, such as the symbol search, is showing above it.
+    /// A host window beside the dialog must stay out of its way.
+    pub fn nested_dialog_open(&self) -> bool {
+        self.edit.is_some()
+            && self
+                .symbol_search
+                .as_ref()
+                .is_some_and(|search| search.is_open())
+    }
+
     /// Whether an edit is open.
     pub fn is_open(&self) -> bool {
         self.edit.is_some()
@@ -472,6 +502,7 @@ impl IndicatorSettingsDialog {
         let title = l10n::format_text(ctx, "{name} settings", &[("name", self.study.as_str())]);
         // The input whose row asked for the symbol search, and the symbol to search from.
         let mut search_for = None;
+        let mut shown = None;
         Modal::new("indicator_settings", title)
             .width(620.0)
             .height(560.0)
@@ -793,7 +824,12 @@ impl IndicatorSettingsDialog {
                                                         ui.color_edit_button_srgba(
                                                             &mut variant.color,
                                                         );
-                                                        width_picker(ui, &mut variant.width);
+                                                        if !self
+                                                            .fill_variants
+                                                            .contains(&(line, index))
+                                                        {
+                                                            width_picker(ui, &mut variant.width);
+                                                        }
                                                     });
                                                 });
                                             }
@@ -989,7 +1025,14 @@ impl IndicatorSettingsDialog {
                     .primary_enabled(valid)
                     .secondary("Cancel")
                     .show(ui);
+                let margin = crate::ui_kit::dialog::dialog_frame(ui.ctx()).total_margin();
+                let content = ui.min_rect();
+                shown = Some(egui::Rect::from_min_max(
+                    content.min - egui::vec2(margin.left, margin.top),
+                    content.max + egui::vec2(margin.right, margin.bottom),
+                ));
             });
+        self.rect = shown;
         // Shown after the settings, so it opens above them and takes their input until it closes.
         if let Some(search) = &mut self.symbol_search {
             if let Some((id, query)) = search_for {
@@ -3095,7 +3138,7 @@ mod tests {
             harness.run();
             for (label, shown) in [
                 ("Smoothing length", length_shown),
-                ("Band deviation", deviation_shown),
+                ("BB StdDev", deviation_shown),
             ] {
                 let found = harness.query_all_by_label(label).next().is_some();
                 assert_eq!(found, shown, "{label} under choice {choice}");
@@ -4040,8 +4083,8 @@ mod tests {
         assert!(study.apply_settings(&edit.inputs, edit.settings).is_ok());
     }
 
-    /// The Lower interval of a volume study on a five-minute chart reads Auto with the interval
-    /// it picks, one minute, rather than the chart interval it does not read.
+    /// The Timeframe of a volume study saved with Auto on a five-minute chart reads Auto with
+    /// the interval it picks, one minute, rather than the chart interval it does not read.
     #[test]
     fn unset_lower_interval_names_the_interval_it_reads() {
         use egui::accesskit::Role;
@@ -4052,6 +4095,12 @@ mod tests {
         let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
         chart.set_timeframe(Timeframe::Min5);
         let id = chart.add_indicator(Box::new(crate::studies::VolumeDelta::new()));
+        // A study saved with Auto.
+        chart
+            .indicator_mut(id)
+            .unwrap()
+            .set_input("lower_interval", InputValue::Timeframe(None))
+            .unwrap();
         let mut dialog = IndicatorSettingsDialog::default();
         assert!(dialog.open_for_chart(&chart, id));
         let mut harness = Harness::builder()
@@ -4063,7 +4112,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Use custom timeframe").click();
         harness.run();
-        let combo = harness.get_by_role_and_label(Role::ComboBox, "Lower interval");
+        let combo = harness.get_by_role_and_label(Role::ComboBox, "Timeframe");
         assert_eq!(
             combo.accesskit_node().value().as_deref(),
             Some("Auto (1min)")
@@ -4178,7 +4227,8 @@ mod tests {
     /// profile offer only their visibility, unticked on a new profile, and their colour.
     /// Developing of a chart pattern study, which only styles the boundaries of unconfirmed
     /// formations, is offered as a zone plot is, and each Analyst price forecast output only its
-    /// visibility and colour. Each study lists its plots in the order it sets for the Style tab:
+    /// visibility and colour. Gaps also offers a Fill colour, and no width, for each zone plot.
+    /// Each study lists its plots in the order it sets for the Style tab:
     /// Directional Movement lists the ADX before +DI and -DI.
     #[test]
     fn plots_offer_only_the_styles_they_use() {
@@ -4239,7 +4289,7 @@ mod tests {
                 &["Up gaps", "Down gaps"],
                 2,
                 0,
-                2,
+                4,
                 &[],
             ),
             (
@@ -4269,7 +4319,7 @@ mod tests {
                 3,
                 &[],
             ),
-            // Nine plot colours and six bar colours.
+            // Nine plot colours, six bar colours and the figure colour.
             (
                 Box::new(profile),
                 None,
@@ -4286,11 +4336,10 @@ mod tests {
                 ],
                 7,
                 7,
-                15,
+                16,
                 &["Call wall", "Put wall"],
             ),
-            // Developing only styles the boundaries of formations not yet confirmed, and the
-            // other two the paths through their anchors.
+            // Developing, Target and Price line only style drawings.
             (
                 Box::new(ChartPatterns::all()),
                 None,
@@ -4298,12 +4347,13 @@ mod tests {
                     "Bullish",
                     "Bearish",
                     "Developing",
-                    "Formation path",
+                    "Target",
+                    "Price line",
                     "In Progress leg",
                 ],
-                5,
+                6,
                 2,
-                5,
+                6,
                 &[],
             ),
             // The chart draws the targets dotted at a fixed width.

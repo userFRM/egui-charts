@@ -875,6 +875,16 @@ pub trait Indicator: Send + ConcreteStudy {
         false
     }
 
+    /// The text a host rebuilds this study from, such as the source of a script, or `None`, the
+    /// default, for a study the factory recreates from its
+    /// [`registered_name`](Self::registered_name) alone. An alert saves it with the study, and
+    /// `services::AlertEvaluator` rebuilds the study from it through
+    /// `IndicatorFactory::set_definitions`, so that the alert keeps calculating the version it was
+    /// created with after the host registers another study under the same name.
+    fn definition(&self) -> Option<&str> {
+        None
+    }
+
     /// Report `defaults`, values keyed by input id, as the [`default`](super::StudyInput::default)
     /// of the matching [`inputs`](Self::inputs) that accept them, so that resetting the inputs
     /// restores them. `IndicatorFactory` passes the inputs a study it creates under the host's
@@ -1104,8 +1114,9 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
-    /// Price bands painted beneath this study's plots, stored per zone rather than per bar.
-    /// Empty by default.
+    /// Price bands painted beneath this study's plots, stored per zone rather than per bar,
+    /// edged in their plot's style and filled as [`zone_fill_variant`](Self::zone_fill_variant)
+    /// says. Empty by default.
     fn zones(&self) -> &[super::StudyZone] {
         &[]
     }
@@ -1115,6 +1126,15 @@ pub trait Indicator: Send + ConcreteStudy {
     /// to the centre of the last. Off by default.
     fn zones_cover_whole_bars(&self) -> bool {
         false
+    }
+
+    /// The [`plot_variants`](Self::plot_variants) state of `plot` whose colour fills the inside
+    /// of its [`zones`](Self::zones); the plot's own style still draws their top and bottom
+    /// edges and decides whether they show. `None`, the default, fills them with the plot colour
+    /// at 15% opacity.
+    fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
+        let _ = plot;
+        None
     }
 
     /// Text beside study values, in order of `bar`. The chart draws the labels near the visible
@@ -1179,11 +1199,21 @@ pub trait Indicator: Send + ConcreteStudy {
         Vec::new()
     }
 
-    /// Levels of finished price-row profiles carried right past their own bars, each to the
-    /// first later bar that trades in its row of the profile, or on the line for the value area
-    /// high, or to the last bar: those whose bars intersect the half-open visible source-bar
-    /// range, including levels of profiles left of it. Empty by default.
+    /// Levels of finished price-row profiles carried past their own bars: those intersecting
+    /// the half-open visible source-bar range, including levels of profiles left of it. A study
+    /// chooses each span, such as the following session or through the first traded contact.
+    /// Empty by default.
     fn profile_levels(&self, visible: std::ops::Range<usize>) -> Vec<crate::data::ProfileLevel> {
+        let _ = visible;
+        Vec::new()
+    }
+
+    /// Optional captions for carried profile levels intersecting the visible source bars.
+    /// The chart fits each caption inside its line and omits captions that collide. Empty by default.
+    fn profile_level_labels(
+        &self,
+        visible: std::ops::Range<usize>,
+    ) -> Vec<(crate::data::ProfileLevel, String)> {
         let _ = visible;
         Vec::new()
     }
