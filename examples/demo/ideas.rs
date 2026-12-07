@@ -211,6 +211,7 @@ impl DemoApp {
     pub(super) fn handle_notification(&mut self, action: NotificationsAction) {
         match action {
             NotificationsAction::SelectSymbol(symbol) => self.open_catalog_symbol(&symbol),
+            NotificationsAction::OpenProfile(id) => self.profile_open = Some(id),
             NotificationsAction::OpenPost(id) => {
                 if let Some(post) = self.ideas.feed.iter().find(|post| post.id == id) {
                     self.ideas.panel.set_feed_kind(post.kind);
@@ -430,6 +431,71 @@ mod tests {
         }
         let image = h.get_by_role_and_label(Role::Image, "Attached chart");
         assert!(dialog.contains_rect(image.rect()));
+    }
+
+    /// Guards Open profile on a notification in the running demo: an unknown profile shows the
+    /// card's unavailable state and no other profile, and a chat author's profile opens their
+    /// card, whose Follow, Unfollow and Message reach the demo.
+    #[test]
+    fn open_profile_on_a_notification_opens_the_card() {
+        use egui::Role;
+        use egui_charts::services::ProfileId;
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+        let mut h = super::super::tests::calendar_news_harness(SidePanel::Notifications);
+        for (title, id) in [
+            ("Unknown followed you", "nobody"),
+            ("Ravi followed you", "ravi"),
+        ] {
+            let mut entry = Notification::new(Utc::now(), title);
+            entry.target = Some(NotificationTarget::Profile(ProfileId(id.into())));
+            h.state_mut().notification_host.publish(entry);
+        }
+        h.run_steps(5);
+        let open_profile = |h: &mut egui_kittest::Harness<'static, Box<DemoApp>>, title: &str| {
+            {
+                let mut node = h.get_by_label(title);
+                let open = loop {
+                    node = node.parent().expect("the entry has an Open profile button");
+                    if let Some(open) = node
+                        .query_all_by_role_and_label(Role::Button, "Open profile")
+                        .next()
+                    {
+                        break open;
+                    }
+                };
+                open.click_accesskit();
+            }
+            h.run_steps(5);
+        };
+        let bios = [
+            "Index futures, mostly around the open.",
+            "Swing trades in large caps.",
+            "Crypto ranges and their breakouts.",
+            "Hourly charts and patient entries.",
+        ];
+
+        open_profile(&mut h, "Unknown followed you");
+        assert_eq!(h.state().profile_open, Some(ProfileId("nobody".into())));
+        h.get_by_label("Profile unavailable");
+        for bio in bios {
+            assert!(h.query_by_label(bio).is_none(), "{bio}");
+        }
+
+        open_profile(&mut h, "Ravi followed you");
+        assert_eq!(h.state().profile_open, Some(ProfileId("ravi".into())));
+        assert!(h.query_by_label("Profile unavailable").is_none());
+        h.get_by_label("Swing trades in large caps.");
+        h.get_by_role_and_label(Role::Button, "Follow").click();
+        h.run_steps(5);
+        h.get_by_role_and_label(Role::Button, "Unfollow").click();
+        h.run_steps(5);
+        h.get_by_role_and_label(Role::Button, "Follow");
+        h.get_by_role_and_label(Role::Button, "Message").click();
+        h.run_steps(5);
+        assert!(h.state().open_panel == Some(SidePanel::Chats));
+        assert!(h.state().profile_open.is_none());
+        h.get_by_role_and_label(Role::Button, "Ravi");
     }
 
     /// Guards the demo's answers to the feed controls: a like and the Liked view, a short post
