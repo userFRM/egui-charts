@@ -1,6 +1,7 @@
 //! Chart data table dialog.
 //!
-//! Lists the loaded bars with their volume and the visible study plots, aligned by chart time.
+//! Lists the loaded bars, with the main series' prices and volume while it is shown, the visible
+//! added series and the visible study plots, aligned by chart time.
 //! Prices read as the status line and the data window write them, in the chart's price format,
 //! while Export CSV writes the shown columns, with the table's time and price choices, as plain
 //! numbers, as [`Chart::export_csv`] does. Source times read as RFC 3339 or UNIX seconds, as
@@ -56,11 +57,9 @@ struct Source {
     len: usize,
     replay: Option<DateTime<Utc>>,
     timezone: crate::scales::TimezoneMode,
-    format: (
-        Option<char>,
-        Vec<Option<crate::model::SeriesDisplayFormat>>,
-        Vec<usize>,
-    ),
+    format: crate::widget::TableFormat,
+    /// Whether the main series is present and shown, which lists its columns.
+    main_shown: bool,
     options: DataExportOptions,
 }
 
@@ -75,6 +74,7 @@ impl Source {
             replay: chart.replay_time(),
             timezone: chart.chart_options().time_scale.timezone.clone(),
             format: chart.data_table_format(),
+            main_shown: chart.is_series_visible(SeriesId::MAIN),
             options,
         }
     }
@@ -1248,6 +1248,102 @@ mod tests {
         chart.restore(&layout).unwrap();
         shown_rows(&ctx, &mut dialog, &chart);
         assert_eq!(shown(&dialog, &chart), ["Other"]);
+    }
+
+    /// The chart's table and an open table list the main series only while it is shown, list
+    /// the rows of a visible added series on a chart without main bars, and write the price
+    /// cells again when a formatter moves to another series or a new one replaces a dropped one.
+    #[test]
+    fn tables_follow_the_shown_main_series_and_price_formatters() {
+        use crate::scales::{CustomPriceFormatter, PriceFormatter};
+        use std::sync::Arc;
+        let t0 = DateTime::parse_from_rfc3339("2024-01-02T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let t1 = t0 + chrono::Duration::days(1);
+        let newest = "2024-01-03T00:00:00+00:00";
+        let main = vec![
+            Bar::new(t0, 10.0, 12.0, 9.0, 11.0, 100.0),
+            Bar::new(t1, 11.0, 13.0, 10.0, 12.5, 200.0),
+        ];
+        let added = vec![Bar::from_value(t0, 20.5), Bar::from_value(t1, 21.25)];
+        let dollars: Arc<dyn PriceFormatter> =
+            Arc::new(CustomPriceFormatter::new(|price| format!("${price}")));
+        // (case, the newest row of the open table after the change; two cells list no main
+        // series columns)
+        for (case, expected) in [
+            ("hidden", vec![newest, "21.25"]),
+            ("removed", vec![newest, "21.25"]),
+            ("no main bars", vec![newest, "", "", "", "", "", "21.25"]),
+            (
+                "moved formatter",
+                vec![newest, "$11", "$13", "$10", "$12.5", "200", "21.25"],
+            ),
+            (
+                "replaced formatter",
+                vec![newest, "€11", "€13", "€10", "€12.5", "200", "21.25"],
+            ),
+        ] {
+            let mut chart = Chart::new(BarData::from_bars(if case == "no main bars" {
+                Vec::new()
+            } else {
+                main.clone()
+            }));
+            let b = chart.add_series(crate::widget::SeriesOptions {
+                name: "B".into(),
+                ..Default::default()
+            });
+            if case != "no main bars" {
+                assert!(chart.set_data(b, added.clone()));
+            }
+            match case {
+                "moved formatter" => assert!(chart.set_series_formatter(b, Some(dollars.clone()))),
+                // Held by the chart alone, so replacing it frees it.
+                "replaced formatter" => assert!(chart.set_series_formatter(
+                    SeriesId::MAIN,
+                    Some(Arc::new(CustomPriceFormatter::new(|price| format!(
+                        "${price}"
+                    )))),
+                )),
+                _ => {}
+            }
+            let ctx = Context::default();
+            let mut dialog = DataTableDialog::new();
+            dialog.open();
+            shown_rows(&ctx, &mut dialog, &chart);
+            match case {
+                "hidden" => chart.set_main_series_visible(false),
+                "removed" => assert!(chart.remove_series(SeriesId::MAIN)),
+                "no main bars" => assert!(chart.set_data(b, added.clone())),
+                "moved formatter" => {
+                    assert!(chart.set_series_formatter(b, None));
+                    assert!(chart.set_series_formatter(SeriesId::MAIN, Some(dollars.clone())));
+                }
+                _ => {
+                    // A new formatter can take the address the dropped one had.
+                    assert!(chart.set_series_formatter(SeriesId::MAIN, None));
+                    assert!(chart.set_series_formatter(
+                        SeriesId::MAIN,
+                        Some(Arc::new(CustomPriceFormatter::new(|price| format!(
+                            "€{price}"
+                        )))),
+                    ));
+                }
+            }
+            shown_rows(&ctx, &mut dialog, &chart);
+            let headers: &[&str] = if expected.len() == 2 {
+                &["time", "B"]
+            } else {
+                &["time", "open", "high", "low", "close", "volume", "B"]
+            };
+            let table = &dialog.cached.as_ref().unwrap().1;
+            assert_eq!(table.headers, headers, "{case}");
+            assert_eq!(table.rows.len(), 2, "{case}");
+            assert_eq!(table.rows[0], expected, "{case}");
+            let listed = chart.data_table();
+            assert_eq!(listed.headers, headers, "{case}");
+            assert_eq!(listed.rows.len(), 2, "{case}");
+        }
     }
 
     /// The Columns menu chooses the source and display time columns, the source time format and
