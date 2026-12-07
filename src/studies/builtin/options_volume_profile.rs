@@ -16,6 +16,7 @@ use crate::studies::{
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use egui::Color32;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -203,6 +204,7 @@ pub struct OptionsVolumeProfile {
     waiting_inputs: RefCell<Vec<(String, InputValue)>>,
     expected_move: bool,
     move_iv: bool,
+    expiry_instants: BTreeMap<NaiveDate, DateTime<Utc>>,
     as_of: Option<DateTime<Utc>>,
     last_close: Option<f64>,
     symbol: String,
@@ -279,6 +281,7 @@ impl OptionsVolumeProfile {
             waiting_inputs: RefCell::default(),
             expected_move: false,
             move_iv: false,
+            expiry_instants: BTreeMap::new(),
             as_of: None,
             last_close: None,
             symbol,
@@ -351,7 +354,8 @@ impl OptionsVolumeProfile {
     /// A historical fallback bar has closed when its successor opens by the query's `as_of`;
     /// the last bar is eligible from its own opening time. Option last trades
     /// never replace missing bid/ask mids.
-    /// A date cutoff uses the last selected expiry. Dates end at the next UTC midnight.
+    /// A date cutoff uses the last selected expiry. Unless the host sets its exact UTC cutoff
+    /// with [`Self::with_expiry_instant`], that expiry ends at the next UTC midnight.
     /// Nearest-expiry selection and band ageing follow UTC time for live chains and the
     /// chain query's `as_of` instant for historical ones.
     /// Missing inputs or an expired date remove both bounds and their expiry/method label.
@@ -413,6 +417,7 @@ impl OptionsVolumeProfile {
             waiting_inputs: RefCell::default(),
             expected_move: false,
             move_iv: false,
+            expiry_instants: BTreeMap::new(),
             symbol,
             matching_symbol: true,
             config,
@@ -433,6 +438,24 @@ impl OptionsVolumeProfile {
             ],
             visible: true,
         })
+    }
+
+    /// Set the exact UTC cutoff of the expected move for one listed expiry. Call again for
+    /// another expiry or to replace its cutoff. This does not change how expiries are selected
+    /// or where their profiles are drawn. Unspecified dates still end at the next UTC midnight.
+    /// Returns `None` for a volume-only profile or a date not listed by the chain profile.
+    pub fn with_expiry_instant(
+        mut self,
+        expiry: NaiveDate,
+        instant: DateTime<Utc>,
+    ) -> Option<Self> {
+        let ProfileSource::Chain(_, dates) = &self.source else {
+            return None;
+        };
+        dates.binary_search(&expiry).ok()?;
+        self.expiry_instants.insert(expiry, instant);
+        self.cache.get_mut().move_time = None;
+        Some(self)
     }
 
     /// Prefer this shared gamma subscription over the chain's computed gamma once it answers.
@@ -601,12 +624,31 @@ impl OptionsVolumeProfile {
                     }
                     _ => dates.first().copied(),
                 };
-                if self.expected_move && (!same_rows || cache.move_time != Some(now.timestamp())) {
-                    cache.expected_move = move_expiry.and_then(|date| {
-                        expected_move(&rows, date, now, self.move_iv, self.last_close)
-                            .map(|band| (date, band))
+                if self.expected_move {
+                    let active = move_expiry.and_then(|date| {
+                        let end =
+                            self.expiry_instants.get(&date).copied().or_else(|| {
+                                Some(date.succ_opt()?.and_hms_opt(0, 0, 0)?.and_utc())
+                            })?;
+                        (now < end).then_some((date, end))
                     });
-                    cache.move_time = Some(now.timestamp());
+                    if let Some((date, end)) = active {
+                        if !same_rows || cache.move_time != Some(now.timestamp()) {
+                            cache.expected_move = expected_move(
+                                &rows,
+                                date,
+                                end - now,
+                                self.move_iv,
+                                self.last_close,
+                            )
+                            .map(|band| (date, band));
+                            cache.move_time = Some(now.timestamp());
+                        }
+                    } else {
+                        // The cutoff can fall inside the cached second, even without new quotes.
+                        cache.expected_move = None;
+                        cache.move_time = None;
+                    }
                 }
                 let supplied = self
                     .exposure
@@ -838,14 +880,10 @@ fn strike_window(
 fn expected_move(
     rows: &[OptionQuote],
     expiry: NaiveDate,
-    now: DateTime<Utc>,
+    remaining: chrono::TimeDelta,
     implied: bool,
     last_close: Option<f64>,
 ) -> Option<[f64; 2]> {
-    let end = expiry.succ_opt()?.and_hms_opt(0, 0, 0)?.and_utc();
-    if now >= end {
-        return None;
-    }
     let price = underlying_price(rows, expiry).or(last_close)?;
     let rows = || rows.iter().filter(|row| row.expiry == expiry);
     let strike = rows()
@@ -870,7 +908,7 @@ fn expected_move(
             (Some(a), Some(b)) => a * 0.5 + b * 0.5,
             (a, b) => a.or(b)?,
         };
-        let days = (end - now).num_milliseconds() as f64 / 86_400_000.0;
+        let days = remaining.as_seconds_f64() / 86_400.0;
         price * iv * (days / 365.0).sqrt()
     } else {
         let mid = |row: &OptionQuote| {
@@ -2023,6 +2061,87 @@ mod tests {
         }
         fn option_exposure(&self, _: OptionExposureQuery, sink: OptionExposureSink) {
             *self.1.lock().unwrap() = Some(sink);
+        }
+    }
+
+    #[test]
+    fn expected_move_ends_at_the_selected_cutoff_for_both_methods() {
+        use chrono::TimeDelta;
+
+        let expiry = NaiveDate::from_ymd_opt(2024, 4, 1).unwrap();
+        let next = expiry.succ_opt().unwrap();
+        let exact = expiry.and_hms_milli_opt(20, 0, 0, 500).unwrap().and_utc();
+        let midnight = next.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let next_end = next.and_hms_opt(16, 0, 0).unwrap().and_utc();
+        for cutoff in [exact, midnight] {
+            for remaining in [
+                TimeDelta::hours(1),
+                TimeDelta::nanoseconds(1),
+                TimeDelta::zero(),
+                -TimeDelta::nanoseconds(1),
+            ] {
+                let as_of = cutoff - remaining;
+                let feed = ChainFeed::default();
+                let mut query = OptionChainQuery::new("SAMPLE", expiry..=next);
+                query.as_of = Some(as_of);
+                let chain = OptionChain::new(&feed, query, || {}).unwrap();
+                let rows = [expiry, next].into_iter().flat_map(|date| {
+                    [OptionKind::Call, OptionKind::Put].map(move |kind| {
+                        let mut row =
+                            OptionQuote::new(format!("{date}-{kind:?}"), date, 100.0, kind, as_of);
+                        row.underlying_price = Some(100.0);
+                        row.bid = Some(1.0);
+                        row.ask = Some(3.0);
+                        row.implied_volatility = Some(0.20);
+                        row
+                    })
+                });
+                feed.0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .push(rows.collect())
+                    .unwrap();
+                let mut study = edge_profile(chain, "SAMPLE", vec![expiry, next])
+                    .unwrap()
+                    .with_expiry_instant(next, next_end)
+                    .unwrap();
+                if cutoff == exact {
+                    study = study.with_expiry_instant(expiry, exact).unwrap();
+                }
+                study.calculate(&[Bar::new(as_of, 100.0, 101.0, 99.0, 100.0, 1.0)]);
+                study
+                    .set_input("expected_move", InputValue::Toggle(true))
+                    .unwrap();
+                // Choosing the date explicitly keeps it selected even after midnight.
+                study.set_input("expiry", InputValue::Choice(1)).unwrap();
+                for method in [0, 1] {
+                    study
+                        .set_input("move_method", InputValue::Choice(method))
+                        .unwrap();
+                    let present = remaining > TimeDelta::zero();
+                    assert_eq!(!study.fills().is_empty(), present);
+                    assert_eq!(study.plot_label().is_some(), present);
+                    let width = if method == 0 {
+                        4.0 // Call midpoint + put midpoint, independent of remaining time.
+                    } else {
+                        20.0 * (remaining.as_seconds_f64() / 31_536_000.0).sqrt()
+                    };
+                    for (line, bound) in [(6, 100.0 - width), (7, 100.0 + width)] {
+                        let value = study.plot_value(line, 0);
+                        if present {
+                            assert!((value.unwrap() - bound).abs() < 1e-10);
+                        } else {
+                            assert_eq!(value, None);
+                        }
+                    }
+                }
+                // Through date uses the last selected expiry, never the nearer cutoff.
+                study.set_input("expiry", InputValue::Choice(3)).unwrap();
+                let width = 20.0 * ((next_end - as_of).as_seconds_f64() / 31_536_000.0).sqrt();
+                assert!((study.plot_value(7, 0).unwrap() - 100.0 - width).abs() < 1e-10);
+            }
         }
     }
 
