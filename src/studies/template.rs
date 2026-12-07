@@ -662,6 +662,18 @@ impl StudyTemplate {
                     .inputs
                     .push(("original_values".to_owned(), InputValue::Toggle(true)));
             }
+            // Gaps saved with a trail limit before the limit followed the usual rule keep their
+            // zones.
+            "Gaps"
+                if builtin_source
+                    && declares("original_calculation")
+                    && !has("original_calculation")
+                    && value("limit_trail") == Some(&InputValue::Toggle(true)) =>
+            {
+                template
+                    .inputs
+                    .push(("original_calculation".to_owned(), InputValue::Toggle(true)));
+            }
             // Before the switch existed, a chosen lower interval was always in use, including
             // in the input identity a drawing saved for its study pane. Volume Delta and its
             // cumulative form read Auto before a new study held one minute.
@@ -2022,6 +2034,41 @@ impl StudyTemplate {
                     changed = true;
                 }
             }
+            // A single formation's earlier saves drop the inputs its rule never read.
+            let listed = template.inputs.len();
+            template.inputs.retain(|(id, _)| {
+                declares(id) || !matches!(id.as_str(), "touches" | "pole" | "handle" | "tolerance")
+            });
+            changed |= template.inputs.len() != listed;
+            // Saves from before the 600-bar limit keep every formation, one shared set of inputs
+            // in a combined study, no trend rule, previews of flags and pennants only and their
+            // pivot default.
+            if !has("recent") {
+                let current = matches!(
+                    value("original_calculation"),
+                    Some(InputValue::Toggle(false))
+                );
+                for (id, value, when) in [
+                    ("recent", InputValue::Toggle(false), true),
+                    ("pattern_defaults", InputValue::Toggle(false), true),
+                    ("trend_height", InputValue::Number(0.0), true),
+                    (
+                        "in_progress",
+                        InputValue::Toggle(false),
+                        current && !declares("rollback"),
+                    ),
+                    (
+                        "strength",
+                        InputValue::Length(if declares("rollback") { 5 } else { 3 }),
+                        current,
+                    ),
+                ] {
+                    if when && declares(id) && !has(id) {
+                        template.inputs.push((id.to_owned(), value));
+                        changed = true;
+                    }
+                }
+            }
             if (3..6).contains(&template.settings.plots.len()) {
                 let declared = crate::studies::ChartPatterns::all();
                 for line in template.settings.plots.len()..6 {
@@ -3206,7 +3253,7 @@ mod tests {
         use crate::studies::{
             ChartPatterns, FormationKind, FormationStatus, PatternFamily, PlotStyle, PlotType,
         };
-        use FormationKind::{BullFlag, TripleTop};
+        use FormationKind::{BullFlag, DoubleTop, TripleTop};
         use InputValue::{Length, Number, Toggle};
         let path = |anchors: &[f64]| -> Vec<Bar> {
             let mut closes = vec![anchors[0]];
@@ -3230,9 +3277,10 @@ mod tests {
         };
         // With pivots of 3 bars the flag confirms on bar 28 and is not found a bar before its last
         // pivot is known; the triple top, its valleys 7 apart, confirms on bar 28 by the tops
-        // alone.
+        // alone; the double top confirms on bar 18 without a preceding trend.
         let flag = path(&[105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 135.0]);
         let triple = path(&[100.0, 120.0, 105.0, 119.5, 112.0, 119.0, 60.0]);
+        let double = path(&[100.0, 120.0, 105.0, 119.0, 60.0]);
         let formations = |study: &mut Box<dyn Indicator>, bars: &[Bar]| {
             study.calculate(bars);
             let study = study.as_ref();
@@ -3257,6 +3305,9 @@ mod tests {
         let triple_top = parse(
             r#"{"name":"Triple Top","inputs":[["strength",{"Length":3}],["min_length",{"Length":10}],["max_length",{"Length":200}],["tolerance",{"Number":3.0}],["depth",{"Number":3.0}],["handle",{"Number":40.0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[0,160,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false},{"color":[200,0,120,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[230,150,0,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
         );
+        let double_top = parse(
+            r#"{"name":"Double Top","inputs":[["pattern_filter",{"Choice":0}],["price_targets",{"Choice":0}],["strength",{"Length":3}],["min_length",{"Length":10}],["max_length",{"Length":200}],["tolerance",{"Number":3.0}],["depth",{"Number":3.0}],["handle",{"Number":50.0}],["original_calculation",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dashed","plot_type":"Line","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"Line","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"Line","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+        );
         let all = parse(
             r#"{"name":"All Chart Patterns","inputs":[["strength",{"Length":3}],["min_length",{"Length":8}],["max_length",{"Length":200}],["tolerance",{"Number":2.0}],["touches",{"Length":2}],["pole",{"Number":5.0}],["depth",{"Number":3.0}],["handle",{"Number":50.0}],["patterns[0]",{"Toggle":true}],["patterns[1]",{"Toggle":true}],["patterns[2]",{"Toggle":true}],["patterns[3]",{"Toggle":true}],["patterns[4]",{"Toggle":true}],["patterns[5]",{"Toggle":true}],["patterns[6]",{"Toggle":true}],["patterns[7]",{"Toggle":true}],["patterns[8]",{"Toggle":true}],["patterns[9]",{"Toggle":true}],["patterns[10]",{"Toggle":true}],["patterns[11]",{"Toggle":true}],["patterns[12]",{"Toggle":true}],["patterns[13]",{"Toggle":true}],["patterns[14]",{"Toggle":true}],["patterns[15]",{"Toggle":true}],["patterns[16]",{"Toggle":false}],["patterns[17]",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[0,160,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":false},{"color":[200,0,120,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[230,150,0,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
         );
@@ -3271,6 +3322,7 @@ mod tests {
         let original = [
             ("original_calculation", Toggle(true)),
             ("strength", Length(3)),
+            ("recent", Toggle(false)),
         ];
         let flags = [
             ("deviation", Number(10.0)),
@@ -3278,17 +3330,20 @@ mod tests {
             ("in_progress", Toggle(false)),
         ];
         let triples = [
+            ("in_progress", Toggle(false)),
             ("tops_tolerance", Number(10.0)),
             ("intermediate_tolerance", Number(10.0)),
         ];
-        // A label, the save, the inputs it restores with, the bars, the formation they confirm and
-        // the legend caption it had, without the inputs added since.
+        // A label, the save, the inputs it restores with, dropped inputs, the bars, the formation
+        // and bar they confirm on, and the legend caption it had without the inputs added since.
         type Row<'a> = (
             &'a str,
             StudyTemplate,
             Vec<(&'a str, InputValue)>,
+            &'a [&'a str],
             &'a [Bar],
             FormationKind,
+            usize,
             &'a str,
         );
         let flag_inputs = [
@@ -3308,15 +3363,16 @@ mod tests {
             "handle",
         ];
         #[rustfmt::skip]
-        let rows: [Row<'_>; 8] = [
-            ("flag", bull_flag.clone(), [&original[..], &flags, &[("max_length", Length(150)), ("pole", Number(6.0))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
-            ("flag without inputs", without(&bull_flag, &flag_inputs), [&original[..], &flags, &[("min_length", Length(8)), ("max_length", Length(120)), ("tolerance", Number(1.0)), ("touches", Length(2)), ("pole", Number(5.0))]].concat(), &flag, BullFlag, "3 8 120 1 2 5"),
-            ("flag without its strength", without(&bull_flag, &["strength"]), [&original[..], &[("max_length", Length(150))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
-            ("flag without its span", without(&bull_flag, &["max_length"]), [&original[..], &[("max_length", Length(120))]].concat(), &flag, BullFlag, "3 8 120 1 2 6"),
-            ("flag with fresh styles", fresh_styles, [&original[..], &flags, &[("max_length", Length(150))]].concat(), &flag, BullFlag, "3 8 150 1 2 6"),
-            ("triple top", triple_top.clone(), [&original[..], &triples, &[("max_length", Length(200)), ("handle", Number(40.0))]].concat(), &triple, TripleTop, "3 10 200 3 3 40"),
-            ("triple top without inputs", without(&triple_top, &triple_inputs), [&original[..], &triples, &[("min_length", Length(10)), ("max_length", Length(200)), ("tolerance", Number(3.0)), ("depth", Number(3.0)), ("handle", Number(50.0))]].concat(), &triple, TripleTop, "3 10 200 3 3 50"),
-            ("every formation", all, [&original[..], &flags, &triples, &[("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &triple, TripleTop, "3 8 200 2 2 5 3 50"),
+        let rows: [Row<'_>; 9] = [
+            ("flag", bull_flag.clone(), [&original[..], &flags, &[("max_length", Length(150)), ("pole", Number(6.0))]].concat(), &["touches", "tolerance"], &flag, BullFlag, 28, "3 8 150 6"),
+            ("flag without inputs", without(&bull_flag, &flag_inputs), [&original[..], &flags, &[("min_length", Length(8)), ("max_length", Length(120)), ("pole", Number(5.0))]].concat(), &["touches", "tolerance"], &flag, BullFlag, 28, "3 8 120 5"),
+            ("flag without its strength", without(&bull_flag, &["strength"]), [&original[..], &[("max_length", Length(150))]].concat(), &["touches", "tolerance"], &flag, BullFlag, 28, "3 8 150 6"),
+            ("flag without its span", without(&bull_flag, &["max_length"]), [&original[..], &[("max_length", Length(120))]].concat(), &["touches", "tolerance"], &flag, BullFlag, 28, "3 8 120 6"),
+            ("flag with fresh styles", fresh_styles, [&original[..], &flags, &[("max_length", Length(150))]].concat(), &["touches", "tolerance"], &flag, BullFlag, 28, "3 8 150 6"),
+            ("triple top", triple_top.clone(), [&original[..], &triples, &[("max_length", Length(200))]].concat(), &["handle"], &triple, TripleTop, 28, "3 10 200 3 3"),
+            ("triple top without inputs", without(&triple_top, &triple_inputs), [&original[..], &triples, &[("min_length", Length(10)), ("max_length", Length(200)), ("tolerance", Number(3.0)), ("depth", Number(3.0))]].concat(), &["handle"], &triple, TripleTop, 28, "3 10 200 3 3"),
+            ("current double top", double_top, vec![("original_calculation", Toggle(false)), ("strength", Length(3)), ("trend_height", Number(0.0)), ("in_progress", Toggle(false)), ("recent", Toggle(false))], &["handle"], &double, DoubleTop, 18, "3 10 200 3 3"),
+            ("every formation", all.clone(), [&original[..], &flags, &triples, &[("pattern_defaults", Toggle(false)), ("max_length", Length(200)), ("tolerance", Number(2.0)), ("patterns[16]", Toggle(false))]].concat(), &[], &triple, TripleTop, 28, "3 8 200 2 2 5 3 50"),
         ];
         let hidden = |pattern| PlotStyle {
             color: Color32::from_rgb(120, 123, 134),
@@ -3325,7 +3381,7 @@ mod tests {
             plot_type: PlotType::Line,
             visible: false,
         };
-        for (label, saved, inputs, bars, kind, caption) in rows {
+        for (label, saved, inputs, dropped, bars, kind, confirmed, caption) in rows {
             let mut restored = saved.create().unwrap();
             let mut again = StudyTemplate::from_study(restored.as_ref())
                 .create()
@@ -3342,6 +3398,9 @@ mod tests {
                         Some(expected),
                         "{label} {id}"
                     );
+                }
+                for id in dropped {
+                    assert_eq!(value(study.as_ref(), id), None, "{label} dropped {id}");
                 }
             }
             assert_eq!(again.settings(), restored.settings(), "{label}");
@@ -3365,10 +3424,10 @@ mod tests {
                 assert!(
                     found
                         .iter()
-                        .any(|f| (f.kind, f.confirmed_at) == (kind, Some(28))),
+                        .any(|f| (f.kind, f.confirmed_at) == (kind, Some(confirmed))),
                     "{label}"
                 );
-                let early = formations(study, &bars[..27]);
+                let early = formations(study, &bars[..confirmed - 1]);
                 assert!(
                     early
                         .iter()
@@ -3396,6 +3455,51 @@ mod tests {
                 );
             }
         }
+
+        // Enabling Each pattern's defaults and In Progress on a restored combined save ignores its
+        // hidden Original calculation state so previews appear and triple-top valley bounds apply.
+        let mut upgraded_all = all.create().unwrap();
+        upgraded_all
+            .set_input("pattern_defaults", Toggle(true))
+            .unwrap();
+        upgraded_all.set_input("in_progress", Toggle(true)).unwrap();
+        let upgraded_inputs = upgraded_all.inputs();
+        assert!(
+            !upgraded_inputs
+                .iter()
+                .find(|input| input.id == "original_calculation")
+                .unwrap()
+                .is_shown(&upgraded_inputs)
+        );
+        let mut double_preview = path(&[110.0, 100.0, 120.0, 105.0, 119.0]);
+        for (bar, price) in [(21, 118.0), (22, 117.0)] {
+            double_preview.push(Bar::new(
+                Utc.timestamp_opt(bar * 60, 0).unwrap(),
+                price,
+                price,
+                price,
+                price,
+                1.0,
+            ));
+        }
+        assert!(
+            formations(&mut upgraded_all, &double_preview)
+                .iter()
+                .any(|f| f.kind == DoubleTop && f.status == FormationStatus::InProgress)
+        );
+        assert!(
+            formations(&mut upgraded_all, &triple)
+                .iter()
+                .all(|f| !(f.kind == TripleTop && f.confirmed_at.is_some()))
+        );
+        upgraded_all
+            .set_input("pattern_defaults", Toggle(false))
+            .unwrap();
+        assert!(
+            formations(&mut upgraded_all, &triple)
+                .iter()
+                .any(|f| (f.kind, f.confirmed_at) == (TripleTop, Some(28)))
+        );
 
         // A host that registers the detector under its own name restores it the same way.
         let mut host = IndicatorFactory::new();
@@ -3965,6 +4069,23 @@ mod tests {
                 "BBW",
                 vec![("std_dev", Number(50.5))],
                 vec![("std_dev", Number(50.5)), ("original_values", Toggle(true))],
+            ),
+            (
+                "Gaps",
+                vec![
+                    ("close_partially", Toggle(true)),
+                    ("limit_trail", Toggle(true)),
+                    ("trail_length", Length(3)),
+                ],
+                vec![
+                    ("trail_length", Length(3)),
+                    ("original_calculation", Toggle(true)),
+                ],
+            ),
+            (
+                "Gaps",
+                vec![("close_partially", Toggle(true))],
+                vec![("original_calculation", Toggle(false))],
             ),
             (
                 "BB",
@@ -4917,6 +5038,27 @@ mod tests {
             assert_eq!(restored.settings(), saved.settings);
             assert_eq!(Some(restored.scale()), saved.scale);
         }
+
+        // Saved on origin/main cb4b12f34 before Gaps' Fill state and trail limit rule changed:
+        // restores with the hidden original_calculation flag on and its fills at 15% of the saved
+        // borders.
+        let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Gaps","inputs":[["close_partially",{"Toggle":true}],["max_gaps",{"Length":15}],["deviation",{"Number":30.0}],["limit_trail",{"Toggle":true}],["trail_length",{"Length":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Gaps.html","plots":[{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let restored = saved.create().unwrap();
+        let inputs = restored.inputs();
+        for (id, value) in [
+            ("trail_length", Length(3)),
+            ("original_calculation", Toggle(true)),
+        ] {
+            assert_eq!(
+                inputs
+                    .iter()
+                    .find(|input| input.id == id)
+                    .map(|input| &input.value),
+                Some(&value),
+                "Gaps {id}"
+            );
+        }
+        assert_eq!(Some(restored.scale()), saved.scale);
 
         // Saved on main 7c5548b22 before VWMA's offset range narrowed. Its saved value,
         // styles and input ids survive restoration unchanged.

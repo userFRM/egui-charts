@@ -3633,6 +3633,11 @@ impl DemoApp {
                 .find(|spec| spec.symbol.eq_ignore_ascii_case(&symbol))
             {
                 self.watchlist.set_description(&symbol, spec.company_name);
+                // The advanced view's Exchange, Type and Currency groups, under the list's
+                // spelling of the symbol.
+                let mut instrument = spec.instrument();
+                instrument.symbol = symbol;
+                self.watchlist.set_instrument(&instrument);
             }
         }
         self.watchlist.set_selected(&selected);
@@ -4004,7 +4009,8 @@ impl DemoApp {
         self.fullscreen_refusal = None;
     }
 
-    /// The card of the chat author the user asked for; Message opens a direct chat with them.
+    /// The card of the chat author or notification target the user asked for; Message opens a
+    /// direct chat with them.
     fn show_profile(&mut self, ctx: &egui::Context) {
         let Some(id) = self.profile_open.clone() else {
             return;
@@ -6353,6 +6359,149 @@ mod tests {
         );
     }
 
+    /// The advanced watchlist groups the catalogue's symbols under their exchange, type and
+    /// currency, also a symbol added later, and lists a symbol outside the catalogue under Other.
+    #[test]
+    fn advanced_watchlist_groups_symbols_by_their_catalogue_details() {
+        use eframe::App as _;
+        use egui::accesskit::Role;
+        use egui_charts::model::Watchlist;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            chrono::Utc::now(),
+            true,
+        );
+        app.watchlist = WatchlistPanel::new(vec![Watchlist::from_text(
+            "List",
+            "TOKENA,STOCKA,INDEXA,SAMPLE,UNLISTED",
+        )]);
+        app.open_panel = Some(SidePanel::Watchlist);
+        settle(&mut app, &ctx);
+        let frame = |app: &mut DemoApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            )
+        };
+        let click = |app: &mut DemoApp, role, label: &str| {
+            let output = frame(app, vec![]);
+            let bounds = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.role() == role && node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing control: {label}"));
+            let pos = egui::pos2(
+                (bounds.x0 + bounds.x1) as f32 * 0.5,
+                (bounds.y0 + bounds.y1) as f32 * 0.5,
+            );
+            output.drop_without_applying_deltas();
+            frame(app, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+            frame(
+                app,
+                [true, false]
+                    .map(|pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .to_vec(),
+            )
+            .drop_without_applying_deltas();
+        };
+        let symbols = ["TOKENA", "STOCKA", "INDEXA", "SAMPLE", "UNLISTED", "STOCKB"];
+        // The heading painted above each symbol of the Watchlist window, among `headings`. Headings
+        // are painted in capitals.
+        let groups = |app: &mut DemoApp, headings: &[&str]| {
+            frame(app, vec![]).drop_without_applying_deltas();
+            let output = frame(app, vec![]);
+            let window = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.role() == Role::Window && node.label() == Some("Watchlist"))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .map(|b| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+                .expect("the advanced view is open");
+            let mut texts: Vec<(String, egui::Pos2)> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if window.contains(text.pos) => {
+                        Some((text.galley.text().to_owned(), text.pos))
+                    }
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            texts.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x)));
+            let mut heading = None;
+            let mut groups = std::collections::BTreeMap::new();
+            for (text, _) in texts {
+                if headings.contains(&text.as_str()) {
+                    heading = Some(text);
+                } else if symbols.contains(&text.as_str()) {
+                    groups.insert(text, heading.clone().unwrap_or_default());
+                }
+            }
+            groups
+        };
+
+        click(&mut app, Role::Button, "Advanced view");
+        assert!(app.watchlist_wide);
+        app.watchlist.add_symbol("STOCKB");
+        for (grouping, expected) in [
+            (
+                "Exchange",
+                ["CRYPTO", "STOCKS", "INDEX", "SYNTHETIC", "OTHER", "STOCKS"],
+            ),
+            (
+                "Type",
+                ["CRYPTO", "STOCK", "INDEX", "FUND", "OTHER", "STOCK"],
+            ),
+            ("Currency", ["USD", "USD", "USD", "USD", "OTHER", "USD"]),
+        ] {
+            click(&mut app, Role::ComboBox, "Group by");
+            click(&mut app, Role::Button, grouping);
+            let shown = groups(&mut app, &expected);
+            let expected: std::collections::BTreeMap<String, String> = symbols
+                .iter()
+                .zip(expected)
+                .map(|(symbol, group)| (symbol.to_string(), group.to_string()))
+                .collect();
+            assert_eq!(shown, expected, "grouped by {grouping}");
+        }
+    }
+
     /// Notes open from the chart menu, a watchlist row's menu, Alt+N and All notes, each on its
     /// symbol with the field focused, while the chart keeps its symbol. A regression drops a
     /// route, leaves the field unfocused or types into another symbol's notes.
@@ -7886,6 +8035,7 @@ mod tests {
                     "52W High/Low",
                     "Performance",
                     "Higher Interval Candles",
+                    "Gaps",
                 ] {
                     let ctx = egui::Context::default();
                     ctx.enable_accesskit();
@@ -8031,19 +8181,43 @@ mod tests {
                     } else {
                         name
                     };
-                    let (_, texts) = frame(&mut app, vec![egui::Event::Text(row_label.into())]);
-                    let row = texts
+                    let (nodes, _) = frame(&mut app, vec![egui::Event::Text(row_label.into())]);
+                    let row = nodes
                         .iter()
-                        .find(|(text, _)| text == row_label)
+                        .find(|(_, node)| {
+                            node.role() == Role::ListBoxOption && node.label() == Some(row_label)
+                        })
                         .unwrap_or_else(|| panic!("missing browser row {row_label}"))
-                        .1;
+                        .0;
+                    frame(
+                        &mut app,
+                        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: Action::ScrollIntoView,
+                            target_tree: TreeId::ROOT,
+                            target_node: row,
+                            data: None,
+                        })],
+                    );
+                    frame(&mut app, vec![]);
+                    let (nodes, _) = frame(&mut app, vec![]);
+                    let bounds = nodes
+                        .iter()
+                        .find(|(node_id, _)| *node_id == row)
+                        .unwrap()
+                        .1
+                        .bounds()
+                        .unwrap();
+                    let center = egui::pos2(
+                        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                    );
                     for pressed in [true, false] {
                         frame(
                             &mut app,
                             vec![
-                                egui::Event::PointerMoved(row.center()),
+                                egui::Event::PointerMoved(center),
                                 egui::Event::PointerButton {
-                                    pos: row.center(),
+                                    pos: center,
                                     button: egui::PointerButton::Primary,
                                     pressed,
                                     modifiers: egui::Modifiers::NONE,
@@ -8098,6 +8272,58 @@ mod tests {
                     };
                     open_settings(&mut app);
                     let mut styles = None;
+                    let mut edit_first_fill = |app: &mut DemoApp| {
+                        // The Fill swatch of the first plot edits only that plot's inside.
+                        styles = Some(app.chart.indicator_mut(id).unwrap().settings());
+                        act(app, "Style", Action::Click, None);
+                        let (nodes, _) = frame(app, vec![]);
+                        let middle = |node: &egui::accesskit::Node| {
+                            let bounds = node.bounds().unwrap();
+                            (bounds.y0 + bounds.y1) / 2.0
+                        };
+                        let fill = &nodes
+                            .iter()
+                            .find(|(_, node)| {
+                                node.role() == Role::Label
+                                    && node.label().or(node.value()) == Some("Fill")
+                            })
+                            .expect("Fill row")
+                            .1;
+                        let well = nodes
+                            .iter()
+                            .filter(|(_, node)| node.role() == Role::ColorWell)
+                            .min_by(|(_, a), (_, b)| {
+                                let a = (middle(a) - middle(fill)).abs();
+                                a.total_cmp(&(middle(b) - middle(fill)).abs())
+                            })
+                            .expect("Fill swatch")
+                            .0;
+                        frame(
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action: Action::ScrollIntoView,
+                                target_tree: TreeId::ROOT,
+                                target_node: well,
+                                data: None,
+                            })],
+                        );
+                        frame(app, vec![]);
+                        frame(
+                            app,
+                            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                                action: Action::Click,
+                                target_tree: TreeId::ROOT,
+                                target_node: well,
+                                data: None,
+                            })],
+                        );
+                        act(
+                            app,
+                            "R",
+                            Action::SetValue,
+                            Some(ActionData::NumericValue(12.0)),
+                        );
+                    };
                     match name {
                         "Cumulative Volume Index" => {
                             act(&mut app, "Exchange", Action::Click, None);
@@ -8144,47 +8370,9 @@ mod tests {
                             act(&mut app, "True Range", Action::Click, None);
                             act(&mut app, "Display Heikin Ashi values", Action::Click, None);
                             act(&mut app, "Use daily-based values", Action::Click, None);
-                            // The Fill swatch of the Up plot edits only that plot's inside.
-                            styles = Some(app.chart.indicator_mut(id).unwrap().settings());
-                            act(&mut app, "Style", Action::Click, None);
-                            let (nodes, _) = frame(&mut app, vec![]);
-                            let middle = |node: &egui::accesskit::Node| {
-                                let bounds = node.bounds().unwrap();
-                                (bounds.y0 + bounds.y1) / 2.0
-                            };
-                            let fill = &nodes
-                                .iter()
-                                .find(|(_, node)| {
-                                    node.role() == Role::Label
-                                        && node.label().or(node.value()) == Some("Fill")
-                                })
-                                .expect("Fill row")
-                                .1;
-                            let well = nodes
-                                .iter()
-                                .filter(|(_, node)| node.role() == Role::ColorWell)
-                                .min_by(|(_, a), (_, b)| {
-                                    let a = (middle(a) - middle(fill)).abs();
-                                    a.total_cmp(&(middle(b) - middle(fill)).abs())
-                                })
-                                .expect("Fill swatch")
-                                .0;
-                            frame(
-                                &mut app,
-                                vec![egui::Event::AccessKitActionRequest(ActionRequest {
-                                    action: Action::Click,
-                                    target_tree: TreeId::ROOT,
-                                    target_node: well,
-                                    data: None,
-                                })],
-                            );
-                            act(
-                                &mut app,
-                                "R",
-                                Action::SetValue,
-                                Some(ActionData::NumericValue(12.0)),
-                            );
+                            edit_first_fill(&mut app);
                         }
+                        "Gaps" => edit_first_fill(&mut app),
                         _ => unreachable!(),
                     }
                     act(&mut app, "Apply", Action::Click, None);
@@ -8354,15 +8542,17 @@ mod tests {
                             assert_eq!(study.candles()[1].bar.close, 12.5);
                             assert_eq!(study.candle_box(0), Some([11.0, 10.0]));
                             assert_eq!(study.candle_box(1), Some([13.0, 10.5]));
-                            let before = styles.take().unwrap();
-                            let after = study.settings();
-                            assert_ne!(after.plot_variants[0], before.plot_variants[0]);
-                            assert_eq!(after.plot_variants[1], before.plot_variants[1]);
-                            for (after, before) in after.plots.iter().zip(&before.plots) {
-                                assert_eq!(after.color, before.color);
-                            }
                         }
+                        "Gaps" => {}
                         _ => unreachable!(),
+                    }
+                    if let Some(before) = styles.take() {
+                        let after = app.chart.indicator_mut(id).unwrap().settings();
+                        assert_ne!(after.plot_variants[0], before.plot_variants[0]);
+                        assert_eq!(after.plot_variants[1], before.plot_variants[1]);
+                        for (after, before) in after.plots.iter().zip(&before.plots) {
+                            assert_eq!(after.color, before.color);
+                        }
                     }
                 }
             }
@@ -8620,6 +8810,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// All Candlestick Patterns exposes family toggles in the demo settings dialog and applying
+    /// a family toggle updates both sides while keeping family inputs.
+    #[test]
+    fn candlestick_pattern_families_toggle_in_the_demo_dialog() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+
+        let size = egui::vec2(1440.0, 900.0);
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-03T15:00:00Z".parse().unwrap(),
+            true,
+        );
+        app.chart.set_feed_paused(true);
+        settle(&mut app, &ctx);
+        let id = app.chart.add_indicator(
+            IndicatorFactory::new()
+                .create("All Candlestick Patterns")
+                .unwrap(),
+        );
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw_sized(&ctx, &mut app, size, vec![]);
+        }
+        let act = |app: &mut DemoApp, label: &str| {
+            let nodes = draw_sized(&ctx, app, size, vec![]);
+            let target = control(&nodes, label).0;
+            draw_sized(
+                &ctx,
+                app,
+                size,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::ScrollIntoView,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                })],
+            );
+            draw_sized(&ctx, app, size, vec![]);
+            let nodes = draw_sized(&ctx, app, size, vec![]);
+            let node = control(&nodes, label);
+            let bounds = node.1.bounds().unwrap();
+            assert!(
+                bounds.x0 >= 0.0
+                    && bounds.x1 <= f64::from(size.x)
+                    && bounds.y0 >= 0.0
+                    && bounds.y1 <= f64::from(size.y),
+                "{label} outside {size:?}: {bounds:?}"
+            );
+            draw_sized(
+                &ctx,
+                app,
+                size,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: node.0,
+                    data: None,
+                })],
+            );
+        };
+        act(&mut app, "Engulfing");
+        act(&mut app, "Apply");
+        assert!(!app.indicator_settings.is_open());
+        settle(&mut app, &ctx);
+        let inputs = app.chart.indicator_mut(id).unwrap().inputs();
+        assert_eq!(
+            inputs
+                .iter()
+                .find(|input| input.id == "family_engulfing")
+                .unwrap()
+                .value,
+            InputValue::Toggle(false)
+        );
+        assert!(
+            inputs
+                .iter()
+                .all(|input| !input.id.starts_with("patterns ["))
+        );
     }
 
     /// The demo's settings preview, cancel, apply and undo the fork type, left extension and a
