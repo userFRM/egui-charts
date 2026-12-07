@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Study settings keep rejected text in the dialog and show why the field cannot be applied. Other edits stay staged, the chart keeps the last valid preview, and Cancel restores the opening settings.
+
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
 - Footprints show known live quantities from a mid-minute stream immediately, with a partial marker, live side totals and a dashed provisional POC. Session Volume Profile includes these known contributions with its partial note. Certified history replaces provisional rows without counting executions twice.
