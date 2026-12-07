@@ -453,6 +453,8 @@ pub struct ChartConfig {
     #[serde(default = "market_status_shown")]
     pub show_market_status: bool,
     /// Show the change of the last price from the previous session's close in the legend.
+    /// Below 600 points a compact legend that already shows the change from the previous
+    /// session's close shows no second change.
     pub show_last_day_change: bool,
     /// Below 600 points of legend width, show the close alone in place of open, high, low and
     /// close, followed by its change from the previous session's close on new charts. Off shows

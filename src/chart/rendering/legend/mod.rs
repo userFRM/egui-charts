@@ -178,7 +178,8 @@ pub struct Legend<'a> {
     /// Display study outputs.
     pub show_indicator_values: bool,
     /// The previous session's close and the last price, shown after the bar change as the
-    /// change between them.
+    /// change between them. A compact legend that measures its change from `session_close`
+    /// shows that change in its place.
     pub day_change: Option<(f64, f64)>,
     /// Below 600 points, show the close alone and measure the change from `session_close`.
     /// The chart sets it from `ChartConfig::compact_legend`; on in a standalone legend.
@@ -520,11 +521,11 @@ impl<'a> Legend<'a> {
                 bounds.width(),
             );
         }
-        let shown = (compact
+        // A compact legend already shows the change from the previous session's close.
+        let session_change = compact
             && self.session_close.is_some()
-            && (self.show_change || self.show_change_percent))
-            .then_some((reference, self.bar.close));
-        if let Some((reference, last)) = self.day_change.filter(|pair| Some(*pair) != shown) {
+            && (self.show_change || self.show_change_percent);
+        if let Some((reference, last)) = self.day_change.filter(|_| !session_change) {
             let (change, absolute, percent) = change_text(reference, last);
             layout.text(
                 format!("{absolute} ({percent})"),

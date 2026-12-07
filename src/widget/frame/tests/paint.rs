@@ -1108,6 +1108,28 @@ fn compact_legend_shows_the_close_and_day_change_unless_turned_off() {
     for text in ["C 102.75", "+2.38 (+2.37%)"] {
         assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
     }
+    // The readout's session change takes the place of Last day change, 103 - 100, on averaged
+    // candles and on an earlier bar alike, so one session change shows.
+    chart.config_mut().show_last_day_change = true;
+    for (chart_type, crosshair, change) in [
+        (crate::model::ChartType::Heikin, None, "+2.38 (+2.37%)"),
+        (
+            crate::model::ChartType::Candles,
+            Some((selected, 102.5)),
+            "+2.50 (+2.50%)",
+        ),
+    ] {
+        chart.set_chart_type(chart_type);
+        chart.set_crosshair_position(crosshair);
+        let texts = read(&mut chart, 450.0);
+        assert!(texts.iter().any(|shown| shown == change), "{texts:?}");
+        assert!(
+            !texts.iter().any(|shown| shown == "+3.00 (+3.00%)"),
+            "{change}: {texts:?}"
+        );
+    }
+    chart.set_crosshair_position(None);
+    chart.config_mut().show_last_day_change = false;
     chart.set_chart_type(crate::model::ChartType::Candles);
     let mut settings = crate::widget::settings::ChartSettingsState::from_chart(&chart);
     assert!(settings.status_line.compact_legend);
