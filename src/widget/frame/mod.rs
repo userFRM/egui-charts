@@ -3061,6 +3061,16 @@ impl Chart {
                 match element_at(click_pos) {
                     Some((id, bar_idx)) => {
                         self.selection.select(id, Some(bar_idx));
+                        // An added series reads the click on its own scale, where it was hit.
+                        let price = match id {
+                            super::ChartElementId::Series(series) => self
+                                .main_pane_series()
+                                .find(|item| item.id == series)
+                                .map_or(price, |item| {
+                                    self.series_map(item, price_rect).y_to_price(click_pos.y)
+                                }),
+                            super::ChartElementId::Indicator(_) => price,
+                        };
                         RightClickTarget::Element {
                             id,
                             bar_idx,
