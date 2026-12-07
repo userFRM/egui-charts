@@ -748,16 +748,16 @@ fn main_series_legend_actions_preserve_studies_and_comparisons() {
     let mut chart = chart(&[100.0], &[110.0]);
     let study = chart.add_indicator(Box::new(crate::studies::SMA::new(1)));
     let other = chart.add_series(SeriesOptions::default());
-    chart.apply_main_series_action(SeriesAction::ToggleVisibility);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::ToggleVisibility);
     assert!(!chart.is_main_series_visible());
-    chart.apply_main_series_action(SeriesAction::ToggleVisibility);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::ToggleVisibility);
     assert!(chart.is_main_series_visible());
-    chart.apply_main_series_action(SeriesAction::Settings);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::Settings);
     assert_eq!(
         chart.take_indicator_settings_request(),
         Some(SeriesId::MAIN)
     );
-    chart.apply_main_series_action(SeriesAction::Remove);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::Remove);
     assert!(!chart.main_series_present);
     assert!(chart.indicators().any(|(id, _)| id == study));
     assert!(chart.series_scale(other).is_some());
@@ -1215,6 +1215,46 @@ fn compact_legend_shows_the_close_and_day_change_unless_turned_off() {
             .unwrap()
             .status_line
             .compact_legend
+    );
+}
+
+/// Before the first bar the status line shows the fields that need none: the symbol's title,
+/// its data status, host statuses and the overlay studies, without bar values.
+#[cfg(feature = "studies")]
+#[test]
+fn chart_without_bars_shows_the_status_line() {
+    use crate::model::{BarData, DataStatus, Instrument, Timeframe};
+    use crate::widget::{Chart, LegendStatus};
+    let mut chart = Chart::new(BarData::from_bars(Vec::new()));
+    chart.set_symbol("ABC");
+    chart.set_timeframe(Timeframe::Day1);
+    chart.set_instrument(Some(
+        Instrument::new("ABC").with_data_status(DataStatus::Delayed),
+    ));
+    chart.set_legend_statuses(&[LegendStatus::new(
+        "Halted",
+        egui::Color32::WHITE,
+        egui::Color32::DARK_RED,
+    )]);
+    chart.add_indicator(Box::new(crate::studies::SMA::new(20)));
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut chart, 0.0, vec![]);
+    let texts: Vec<_> = shapes(&ctx, &mut chart, 0.1, vec![])
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    for text in ["ABC · 1D", "D", "Halted", "No data available", "SMA"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    // The close, the open and the changes need a bar.
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.starts_with("C ") || text.starts_with("O ") || text.contains('%')),
+        "{texts:?}"
     );
 }
 
