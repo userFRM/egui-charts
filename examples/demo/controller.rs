@@ -447,6 +447,7 @@ pub struct DemoApp {
     /// Live runs in the order they started, each under its own id.
     live_strategies: Vec<strategy_live::LiveStrategy>,
     strategy_trade: Option<usize>,
+    strategy_plots: strategy::StrategyPlots,
     strategy_session: SessionType,
     /// The symbol and tick size the tester's price increment last followed.
     strategy_instrument: Option<(String, Option<f64>)>,
@@ -853,6 +854,7 @@ impl DemoApp {
             strategy_open: false,
             live_strategies: Vec::new(),
             strategy_trade: None,
+            strategy_plots: strategy::StrategyPlots::default(),
             strategy_session: SessionType::Full24x7,
             strategy_instrument: None,
             object_tree: ObjectTreePanel::new(),
@@ -4544,6 +4546,7 @@ impl DemoApp {
                     self.alerts.save(alert);
                 }
                 self.highlight_strategy_trade(ui);
+                self.paint_strategy_plots(ui);
                 if !self.keyboard_dialog_open() {
                     self.handle_keyboard(ui.ctx());
                 }
