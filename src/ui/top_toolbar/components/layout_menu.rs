@@ -296,9 +296,15 @@ impl LayoutMenu {
                     self.revisions
                         .save(&*storage, name, document.clone(), &self.inbox, 0);
                 }
-                Request::Rename(_, name, document, _) => {
-                    self.revisions
-                        .save(&*storage, name, document.clone(), &self.inbox, 0);
+                Request::Rename(old, name, document, _) => {
+                    self.revisions.save_renamed_layout(
+                        &*storage,
+                        old,
+                        name,
+                        document.clone(),
+                        &self.inbox,
+                        0,
+                    );
                 }
                 Request::Delete(name) => {
                     storage.delete(StoreKind::Layouts, name, self.inbox.reply(0));
@@ -338,9 +344,9 @@ impl LayoutMenu {
         self.request(Request::Open(name.to_owned()));
     }
 
-    /// Renames the current layout to `name` by saving `layout`, the current layout, under it
-    /// and then deleting the old one. With [`set_sharing`](Self::set_sharing), the sharing of a
-    /// layout the service reports shared is first moved through [`Sharing::rename`]. The old
+    /// Renames the current layout to `name`. The destination write receives the source name
+    /// (see [`Storage::save_renamed_layout`]); deletion is separate. If the layout is shared,
+    /// the menu first asks [`Sharing::rename`] to move its sharing to the new name. The old
     /// layout is deleted only once the service no longer reports it shared, so a service that
     /// cannot move the sharing keeps the old layout, still shared.
     pub fn rename(&mut self, name: &str, layout: &SavedLayout) {
@@ -348,7 +354,9 @@ impl LayoutMenu {
             self.error = Some("Enter a layout name".into());
             return;
         }
-        let old = self.curr_layout.clone().unwrap_or_default();
+        let Some(old) = self.curr_layout.clone() else {
+            return self.save(name, layout);
+        };
         match layout.to_json() {
             Ok(document) => {
                 self.request(Request::Rename(old, name.to_owned(), document, self.edits));
@@ -512,15 +520,10 @@ impl LayoutMenu {
                         }
                     }
                     Request::Rename(old, name, document, edits) => {
-                        let Some(written) = self.revisions.saved(
-                            &*storage,
-                            &name,
-                            &document,
-                            answer,
-                            &self.inbox,
-                            0,
-                        ) else {
-                            self.pending = Some(Request::Rename(old, name, document, edits));
+                        let Some(written) = self.revisions.write_result(&name, answer) else {
+                            // Retry the rename itself: a plain store may also keep layout metadata.
+                            self.requests
+                                .push_front(Request::Rename(old, name, document, edits));
                             continue;
                         };
                         match written {
@@ -1310,6 +1313,9 @@ impl ListItemContent for MenuRow<'_> {
         response.clone()
     }
 }
+
+#[cfg(test)]
+mod rename_tests;
 
 #[cfg(test)]
 mod tests {
