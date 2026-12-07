@@ -1223,7 +1223,8 @@ impl StrategyTester {
                                     .zip(shown)
                                     .filter(|(_, shown)| *shown)
                                 {
-                                    edited |= super::inputs::show_input(ui, input, &[], &zones);
+                                    edited |=
+                                        super::inputs::show_input(ui, input, &[], &zones, None);
                                 }
                             });
                             if ui.button(l10n::text(ui.ctx(), "Reset inputs")).clicked() {
