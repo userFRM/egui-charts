@@ -14,6 +14,7 @@ use crate::ui::dialogs::symbol_search::SymbolSearchDialog;
 use crate::ui_kit::buttons::{ButtonSize, IconButton};
 use crate::ui_kit::{FormGrid, dialog::DialogFooter, modal::Modal};
 use crate::widget::SeriesId;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Tab {
@@ -52,6 +53,7 @@ impl StudyEdit {
 pub struct IndicatorSettingsDialog {
     edit: Option<StudyEdit>,
     inputs: Vec<StudyInput>,
+    text_errors: BTreeMap<String, String>,
     /// Inputs as staged that the previewed study no longer lists, for when it lists them again.
     withdrawn: Vec<StudyInput>,
     /// Ids of the inputs the study has listed right after a preview, before it ran again.
@@ -120,6 +122,27 @@ fn preview(study: &mut dyn Indicator, edit: &StudyEdit) -> Result<(), StudyError
             applied => return applied,
         }
     }
+}
+
+fn text_errors(inputs: &[StudyInput]) -> BTreeMap<String, String> {
+    inputs
+        .iter()
+        .filter_map(|input| {
+            input
+                .text_error(inputs)
+                .map(|reason| (input.id.clone(), reason))
+        })
+        .collect()
+}
+
+fn row_shown(input: &StudyInput, rows: &[StudyInput], errors: &BTreeMap<String, String>) -> bool {
+    // A changed choice must not hide the only way to correct a draft. Never expose a storage-only row.
+    input.is_shown(rows)
+        || (errors.contains_key(&input.id)
+            && input
+                .shown_when
+                .as_ref()
+                .is_some_and(|(_, choices)| !choices.is_empty()))
 }
 
 /// A line pattern picker named for screen readers.
@@ -240,6 +263,7 @@ impl IndicatorSettingsDialog {
             settings,
         });
         self.inputs = study.inputs();
+        self.text_errors = text_errors(&self.inputs);
         self.withdrawn.clear();
         self.listed.clear();
         self.offered.clear();
@@ -300,7 +324,9 @@ impl IndicatorSettingsDialog {
             }
             let gone =
                 |input: &mut StudyInput| self.listed.contains(&input.id) && !lists(&input.id);
+            let withdrawn = self.withdrawn.len();
             self.withdrawn.extend(self.inputs.extract_if(.., gone));
+            let mut rows_changed = self.withdrawn.len() != withdrawn;
             let mut offered = staged.to_vec();
             let mut at = 0;
             for input in &listed {
@@ -309,6 +335,7 @@ impl IndicatorSettingsDialog {
                     at = row;
                 } else if let Some(row) = self.withdrawn.iter().position(same) {
                     self.inputs.insert(at, self.withdrawn.remove(row));
+                    rows_changed = true;
                 } else if !self.listed.contains(&input.id)
                     // Apply would refuse a calculation input added here once a later edit
                     // withdraws it. Offset is 0 by then, which always applies.
@@ -316,6 +343,7 @@ impl IndicatorSettingsDialog {
                 {
                     offered.push((input.id.clone(), input.value.clone()));
                     self.inputs.insert(at, input.clone());
+                    rows_changed = true;
                 } else {
                     continue;
                 }
@@ -323,6 +351,9 @@ impl IndicatorSettingsDialog {
             }
             if offered.len() > staged.len() {
                 self.offered.push(offered);
+            }
+            if rows_changed {
+                self.text_errors = text_errors(&self.inputs);
             }
         }
         self.listed.extend(listed.into_iter().map(|input| input.id));
@@ -468,7 +499,19 @@ impl IndicatorSettingsDialog {
         pending.inputs = self
             .inputs
             .iter()
-            .map(|input| (input.id.clone(), input.value.clone()))
+            .filter_map(|input| {
+                if self.text_errors.contains_key(&input.id) {
+                    // Keep previewing the last accepted text while other edits take effect.
+                    return self
+                        .previewed
+                        .as_ref()?
+                        .inputs
+                        .iter()
+                        .find(|(id, _)| id == &input.id)
+                        .cloned();
+                }
+                Some((input.id.clone(), input.value.clone()))
+            })
             .collect();
         // The study holds the last preview. An input the edit unlists keeps what it held there.
         let mut changed = pending.clone();
@@ -479,8 +522,22 @@ impl IndicatorSettingsDialog {
         }
         if self.previewed.as_ref() != Some(&pending)
             && let Some(study) = chart.preview_indicator_mut(id)
-            && preview(study, &changed).is_ok()
         {
+            match preview(study, &changed) {
+                Ok(()) => {}
+                Err(StudyError::InvalidInput { id, reason })
+                    if self
+                        .inputs
+                        .iter()
+                        .any(|row| row.id == id && matches!(row.kind, InputKind::Text)) =>
+                {
+                    // A host can also reject text only in its setter.
+                    self.text_errors.insert(id, reason);
+                    ctx.request_repaint();
+                    return None;
+                }
+                Err(_) => return None,
+            }
             // Inputs can change the number of plots and the declared guide values.
             pending.settings = study.settings();
             self.edit.as_mut()?.settings = pending.settings.clone();
@@ -499,6 +556,7 @@ impl IndicatorSettingsDialog {
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
+        let mut inputs_changed = false;
         let title = l10n::format_text(ctx, "{name} settings", &[("name", self.study.as_str())]);
         // The input whose row asked for the symbol search, and the symbol to search from.
         let mut search_for = None;
@@ -539,6 +597,7 @@ impl IndicatorSettingsDialog {
                                     .clicked()
                             {
                                 let inputs = self.inputs.iter_mut().chain(&mut self.withdrawn);
+                                inputs_changed = true;
                                 for input in inputs.filter(|input| !input.style) {
                                     input.value = input.default.clone();
                                 }
@@ -552,7 +611,7 @@ impl IndicatorSettingsDialog {
                             let shown: Vec<_> = self
                                 .inputs
                                 .iter()
-                                .map(|input| input.is_shown(&self.inputs))
+                                .map(|input| row_shown(input, &self.inputs, &self.text_errors))
                                 .collect();
                             FormGrid::new("study_inputs").show(ui, |ui| {
                                 for (input, shown) in self.inputs.iter_mut().zip(shown) {
@@ -589,7 +648,8 @@ impl IndicatorSettingsDialog {
                                         }
                                         continue;
                                     }
-                                    if crate::ui::strategy_report::inputs::show_input(
+                                    let error = self.text_errors.get(&input.id).map(String::as_str);
+                                    let changed = crate::ui::strategy_report::inputs::show_input(
                                         ui,
                                         input,
                                         if input.id == "source" {
@@ -598,10 +658,14 @@ impl IndicatorSettingsDialog {
                                             &[]
                                         },
                                         zones,
-                                    ) && let (
-                                        InputKind::Choice(choices),
-                                        InputValue::Choice(choice),
-                                    ) = (&input.kind, &input.value)
+                                        error,
+                                    );
+                                    inputs_changed |= changed;
+                                    if changed
+                                        && let (
+                                            InputKind::Choice(choices),
+                                            InputValue::Choice(choice),
+                                        ) = (&input.kind, &input.value)
                                         && let Some(label) = choices.get(*choice)
                                     {
                                         choice_labels.push((input.id.clone(), label.clone()));
@@ -634,7 +698,9 @@ impl IndicatorSettingsDialog {
                             let shown: Vec<_> = self
                                 .inputs
                                 .iter()
-                                .map(|input| input.style && input.is_shown(&self.inputs))
+                                .map(|input| {
+                                    input.style && row_shown(input, &self.inputs, &self.text_errors)
+                                })
                                 .collect();
                             if shown.contains(&true) {
                                 FormGrid::new("study_style_inputs").show(ui, |ui| {
@@ -667,16 +733,20 @@ impl IndicatorSettingsDialog {
                                                 search_for = Some((input.id.clone(), query));
                                             }
                                         } else {
-                                            crate::ui::strategy_report::inputs::show_input(
-                                                ui,
-                                                input,
-                                                if input.id == "source" {
-                                                    self.sources.as_slice()
-                                                } else {
-                                                    &[]
-                                                },
-                                                zones,
-                                            );
+                                            let error =
+                                                self.text_errors.get(&input.id).map(String::as_str);
+                                            inputs_changed |=
+                                                crate::ui::strategy_report::inputs::show_input(
+                                                    ui,
+                                                    input,
+                                                    if input.id == "source" {
+                                                        self.sources.as_slice()
+                                                    } else {
+                                                        &[]
+                                                    },
+                                                    zones,
+                                                    error,
+                                                );
                                         }
                                     }
                                 });
@@ -1015,7 +1085,12 @@ impl IndicatorSettingsDialog {
                             }
                         }
                     });
-                let valid = self.inputs.iter().all(|input| input.accepts(&input.value))
+                if inputs_changed {
+                    self.text_errors = text_errors(&self.inputs);
+                    ctx.request_repaint();
+                }
+                let valid = self.text_errors.is_empty()
+                    && self.inputs.iter().all(|input| input.accepts(&input.value))
                     && edit
                         .settings
                         .levels
@@ -1049,6 +1124,7 @@ impl IndicatorSettingsDialog {
                 // A symbol the input refuses would disable Apply.
                 if input.accepts(&value) {
                     input.value = value;
+                    self.text_errors = text_errors(&self.inputs);
                 }
             }
         }
@@ -1070,6 +1146,9 @@ impl IndicatorSettingsDialog {
         None
     }
 }
+
+#[cfg(test)]
+mod text_tests;
 
 #[cfg(test)]
 mod tests {
