@@ -102,6 +102,18 @@ const EXPIRY_COLORS: [Color32; 6] = [
     palette::BROWN,
 ];
 
+fn through_date(text: &str) -> Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map_err(|_| "must be a date in YYYY-MM-DD format".into())
+}
+
+fn measure_label(text: &str, _: &[StudyInput]) -> Result<(), String> {
+    MEASURES
+        .contains(&text)
+        .then_some(())
+        .ok_or_else(|| "must name Volume, Open interest or Gamma exposure".into())
+}
+
 /// How an input the chain decides on is listed while it waits for the chain, or `None` for any
 /// other id. A measure that waits is listed among [`MEASURES`], whatever the chain then offers.
 fn waiting_input(id: &str, value: InputValue) -> Option<StudyInput> {
@@ -110,6 +122,7 @@ fn waiting_input(id: &str, value: InputValue) -> Option<StudyInput> {
         {
             return Some(
                 StudyInput::new(id, "Measure label", value, InputKind::Text)
+                    .with_text_validator(measure_label)
                     .with_default(InputValue::Text("Volume".into()))
                     .shown_when("measure", Vec::new()),
             );
@@ -1594,6 +1607,7 @@ impl Indicator for OptionsVolumeProfile {
                 InputValue::Text(self.through_date.to_string()),
                 InputKind::Text,
             )
+            .with_text_validator(|text, _| through_date(text).map(drop))
             .with_default(InputValue::Text(
                 dates.last().expect("listed expiry").to_string(),
             ))
@@ -1650,6 +1664,7 @@ impl Indicator for OptionsVolumeProfile {
                     InputValue::Text(label),
                     InputKind::Text,
                 )
+                .with_text_validator(measure_label)
                 .shown_when("measure", Vec::new()),
             );
         }
@@ -1930,8 +1945,11 @@ impl Indicator for OptionsVolumeProfile {
                 };
             }
             ("through_date", InputValue::Text(date)) => {
-                self.through_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-                    .map_err(|_| StudyError::invalid_input(id))?;
+                self.through_date =
+                    through_date(&date).map_err(|reason| StudyError::InvalidInput {
+                        id: id.into(),
+                        reason,
+                    })?;
             }
             ("volume_sides", InputValue::Choice(choice)) => self.sides[0] = choice,
             ("interest_sides", InputValue::Choice(choice)) => self.sides[1] = choice,

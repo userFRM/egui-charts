@@ -302,7 +302,7 @@ impl Indicator for Seasonality {
 
     crate::studies::inputs::study_inputs!(self;
         start_year: integer("Starting year", 0, 9999),
-        ignored_months: text("Ignored months"),
+        ignored_months: text("Ignored months", |text, _| ignored_months(text).map(drop)),
         positive_color: color("Positive colour"),
         negative_color: color("Negative colour"),
         color_cutoff: number("Colour intensity cutoff (%)", 0.01, f64::MAX),
