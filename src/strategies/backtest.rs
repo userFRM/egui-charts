@@ -389,6 +389,44 @@ impl StrategyProperties {
     }
 }
 
+/// A series a strategy computes for its decisions, such as a trailing stop, for a host to draw
+/// beside the run's fills: one point per bar on which it has a value, at the bar's open time,
+/// oldest first.
+///
+/// ```
+/// use egui_charts::strategies::StrategyPlot;
+///
+/// let time = chrono::DateTime::UNIX_EPOCH;
+/// let plot = StrategyPlot::new("stop", "Trailing stop", vec![(time, 99.5)]);
+/// assert_eq!(plot.points, [(time, 99.5)]);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct StrategyPlot {
+    /// Identifies the series within its strategy, the same in every run.
+    pub id: String,
+    /// Caption for the series, such as "Current SAR".
+    pub name: String,
+    /// Bar open times and values, oldest first, at most one per bar. Bars without a value have no
+    /// point.
+    pub points: Vec<(DateTime<Utc>, f64)>,
+}
+
+impl StrategyPlot {
+    /// The series `id`, captioned `name`, with these points.
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        points: Vec<(DateTime<Utc>, f64)>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            points,
+        }
+    }
+}
+
 /// A trading strategy that decides on closed bars and, when enabled, live ticks.
 ///
 /// # Example
@@ -546,6 +584,15 @@ pub trait Strategy {
     /// each bar.
     fn prepare_update(&mut self, bars: &[Bar]) {
         self.prepare(bars);
+    }
+
+    /// The series computed by the last [`prepare`](Self::prepare) or
+    /// [`prepare_update`](Self::prepare_update), on the bars it received, for a host to draw.
+    /// A point depends only on its bar and earlier ones, as calculations must. The strategy
+    /// tester keeps the points of the run's time range and sends them in
+    /// `StrategyTesterAction::Plots`. Returns none by default.
+    fn plots(&self) -> Vec<StrategyPlot> {
+        Vec::new()
     }
 
     /// Decides on the bar that just closed, the last of [`StrategyContext::bars`], by placing and
