@@ -7,8 +7,9 @@
 //! With an instrument tick size and Whole ticks per row, Row count picks whole tick rows too.
 //! While the source interval follows the chart, the study reads the interval the chart
 //! instrument suggests for the length and dates of each profile, or without suggestions the
-//! advertised interval nearest its detail, or for a fixed range profile the finest advertised
-//! interval that gives it fewer than 5,000 bars from its first open to its last close, through
+//! advertised interval nearest its detail, or for a fixed range, visible range or Session HD
+//! profile the finest advertised interval that gives the bars it spans, the sessions in view for
+//! Session HD, fewer than 5,000 bars from their first open to their last close, through
 //! Feed suggested interval and
 //! [`Instrument::profile_resolutions`](crate::model::Instrument::profile_resolutions).
 //! An instrument that lists no intervals offers its chart interval's detail in their place.
@@ -134,8 +135,8 @@ struct ProfileStudy {
     feed_source: bool,
     /// Advertised fallback, disabled when restoring studies saved before it existed.
     advertised_source: bool,
-    /// A fixed range profile picks its advertised interval by the chart interval, as studies
-    /// saved before the span rule did.
+    /// A fixed range, visible range or Session HD profile picks its advertised interval by the
+    /// chart interval, as studies saved before the span rule did.
     legacy_fallback: bool,
     /// Sum held executions where they exist; session profiles read candles unless Trades is chosen.
     trades: bool,
@@ -225,7 +226,8 @@ struct DevelopingRange {
     layout: VolumeProfileConfig,
 }
 
-/// A fixed range profile reads advertised intervals that give it fewer bars than this.
+/// Fixed range, visible range and Session HD profiles read advertised intervals that give the
+/// bars they span fewer bars than this.
 const FALLBACK_BARS: i64 = 5_000;
 
 /// Periodic profiles in view draw the newest whose rows total fewer than this; the newest
@@ -609,6 +611,8 @@ impl ProfileStudy {
                 InputValue::Toggle(self.extend_right),
                 InputKind::Toggle,
             ));
+        }
+        if matches!(self.kind, Kind::Fixed | Kind::Visible) || self.hd {
             inputs.push(
                 StudyInput::new(
                     "legacy_fallback",
@@ -1203,19 +1207,19 @@ impl ProfileStudy {
             .map(|(_, t)| t)
     }
 
-    /// The advertised interval the profile of chart bars `range` reads: for a fixed range
-    /// profile the finest shorter interval giving it fewer than `FALLBACK_BARS` bars over its
-    /// span, none when no interval does; for the other kinds, and fixed range profiles saved
-    /// before, the interval nearest the chart interval's detail.
-    fn fallback_of(&self, range: Option<&Range<usize>>) -> Option<Timeframe> {
-        if self.kind != Kind::Fixed || self.legacy_fallback {
+    /// The advertised interval the profiles read without suggestions: for a fixed range, visible
+    /// range or Session HD profile the finest shorter interval giving the bars of
+    /// `budget_range` fewer than `FALLBACK_BARS` bars, none when no interval does; for the other
+    /// kinds, and those saved before, the interval nearest the chart interval's detail.
+    fn fallback(&self) -> Option<Timeframe> {
+        if self.legacy_fallback || !(matches!(self.kind, Kind::Fixed | Kind::Visible) || self.hd) {
             return self.advertised_source();
         }
         if !self.falls_back() {
             return None;
         }
         // Fewer than the budget of bars `f` long over `span`: ceil(span / f) < budget.
-        let span = self.range_span(range?)?.num_milliseconds();
+        let span = self.range_span(&self.budget_range()?)?.num_milliseconds();
         self.candidates()
             .enumerate()
             .filter(|(_, t)| {
@@ -1224,6 +1228,19 @@ impl ProfileStudy {
             })
             .min_by_key(|(i, t)| (t.duration_ms(), *i))
             .map(|(_, t)| t)
+    }
+
+    /// The chart bars whose span the bar budget covers: a fixed range profile's range, the view
+    /// of a visible profile, and the sessions in view for Session HD.
+    fn budget_range(&self) -> Option<Range<usize>> {
+        if self.kind == Kind::Fixed {
+            return self.ranges.first().cloned();
+        }
+        let mut in_view = self.ranges_in(self.view.clone());
+        let first = in_view.next()?;
+        // Custom sessions sharing hours can overlap, so the last to end need not come last.
+        let end = in_view.fold(first.end, |end, range| end.max(range.end));
+        Some(first.start..end)
     }
 
     /// Whether the instrument's suggestions choose the interval of each profile by its dates.
@@ -1248,7 +1265,7 @@ impl ProfileStudy {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
-                .or_else(|| self.fallback_of(Some(range)));
+                .or_else(|| self.fallback());
         }
         let end = range.end.min(self.data.len());
         let first = self.data.get(range.start).filter(|_| range.start < end)?;
@@ -1287,7 +1304,7 @@ impl ProfileStudy {
             return self
                 .source
                 .filter(|source| self.shorter(*source))
-                .or_else(|| self.fallback_of(self.ranges.first()))
+                .or_else(|| self.fallback())
                 .into_iter()
                 .collect();
         }
@@ -2842,19 +2859,23 @@ macro_rules! profile_study {
                 self.profile.days.set(instrument) || changed
             }
             fn set_visible_range(&mut self, range: Range<usize>) -> bool {
-                if self.profile.view != range {
-                    let from = if self.profile.view.start == range.start {
-                        self.profile.view.end.min(range.end).saturating_sub(1)
-                    } else {
-                        0
-                    };
-                    self.profile.view = range;
-                    if self.profile.kind == Kind::Visible && !self.profile.edited {
-                        self.profile
-                            .refresh_developing(from.min(self.profile.data.len()));
-                    }
+                if self.profile.view == range {
+                    return false;
                 }
-                false
+                // A visible range or Session HD profile reads the interval that covers its view.
+                let follows = self.profile.kind == Kind::Visible || self.profile.hd;
+                let before = follows.then(|| self.profile.finer_intervals());
+                let from = if self.profile.view.start == range.start {
+                    self.profile.view.end.min(range.end).saturating_sub(1)
+                } else {
+                    0
+                };
+                self.profile.view = range;
+                if self.profile.kind == Kind::Visible && !self.profile.edited {
+                    self.profile
+                        .refresh_developing(from.min(self.profile.data.len()));
+                }
+                before.is_some_and(|before| before != self.profile.finer_intervals())
             }
             fn set_timeframe(&mut self, timeframe: Timeframe) {
                 self.profile.interval = timeframe;
@@ -6804,6 +6825,62 @@ mod rendering_tests {
             assert_eq!(requested, expected, "{interval:?} {instrument:?}");
         }
     }
+    /// Without suggestions a visible range profile reads the finest advertised interval giving
+    /// the bars in view fewer than 5,000 bars, chosen again as the view changes, which reports
+    /// a changed interval; explicit sources and studies saved before keep their interval.
+    #[test]
+    fn visible_profiles_read_the_finest_interval_covering_the_view() {
+        use Timeframe::{Day1, Hour1, Hour4, Min1, Min5, Min15, Min30};
+        let bars: Vec<_> = (0..400)
+            .map(|i| {
+                let time = DateTime::UNIX_EPOCH + TimeDelta::hours(i);
+                Bar::new(time, 10.0, 11.0, 9.0, 10.0, 1.0)
+            })
+            .collect();
+        let instrument = Instrument::new("X")
+            .with_supported_timeframes([Min1, Min5, Min15, Min30, Hour1, Hour4, Day1]);
+        let study = |inputs: &[(&str, InputValue)]| {
+            let mut study = VolProfileVisible::new(24);
+            study.set_timeframe(Hour1);
+            study.set_instrument(Some(&instrument));
+            for (id, value) in inputs {
+                study.set_input(id, value.clone()).unwrap();
+            }
+            study.calculate(&bars);
+            study
+        };
+        let requested = |study: &VolProfileVisible| -> Vec<_> {
+            study
+                .data_requests()
+                .into_iter()
+                .filter_map(|request| request.timeframe)
+                .collect()
+        };
+        let mut visible = study(&[]);
+        // 83 hours are 4,980 one-minute bars, 84 hours 5,040; 400 hours 4,800 five-minute bars.
+        for (view, changed, expected) in [
+            (0..3, true, Min1),
+            (0..83, false, Min1),
+            (0..84, true, Min5),
+            (0..400, false, Min5),
+            (397..400, true, Min1),
+        ] {
+            assert_eq!(visible.set_visible_range(view.clone()), changed, "{view:?}");
+            assert_eq!(requested(&visible), [expected], "{view:?}");
+        }
+        for (inputs, expected) in [
+            (
+                vec![("source_interval", InputValue::Timeframe(Some(Min15)))],
+                Min15,
+            ),
+            (vec![("legacy_fallback", InputValue::Toggle(true))], Min5),
+        ] {
+            let mut study = study(&inputs);
+            study.set_visible_range(0..3);
+            assert_eq!(requested(&study), [expected], "{inputs:?}");
+        }
+    }
+
     /// Without suggestions a fixed range profile reads the finest advertised interval giving it
     /// fewer than 5,000 bars from its first open to its calendar close; studies saved before
     /// keep the interval nearest the chart interval's detail.

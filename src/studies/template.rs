@@ -1747,9 +1747,14 @@ impl StudyTemplate {
                     .push(("advertised_source".to_owned(), InputValue::Toggle(false)));
                 changed = true;
             }
-            // Fixed range profiles saved before the span rule read advertised detail by the
-            // chart interval.
-            if study == "Vol Profile FR" && declares("legacy_fallback") && !has("legacy_fallback") {
+            // Fixed range, visible range and Session HD profiles saved before the span rule read
+            // advertised detail by the chart interval.
+            if matches!(
+                study,
+                "Vol Profile FR" | "Vol Profile VR" | "Vol Profile Session HD"
+            ) && declares("legacy_fallback")
+                && !has("legacy_fallback")
+            {
                 template
                     .inputs
                     .push(("legacy_fallback".to_owned(), InputValue::Toggle(true)));
@@ -4537,12 +4542,19 @@ mod tests {
                     ("legacy_level_rows", Toggle(true)),
                 ],
             ),
-            // Saved before extended levels ended at their price.
+            // Saved before the visible range and Session HD profiles read the interval covering
+            // the view, and before extended levels ended at their price.
+            (
+                "Vol Profile VR",
+                vec![("row_count", Length(24))],
+                vec![("row_count", Length(24)), ("legacy_fallback", Toggle(true))],
+            ),
             (
                 "Vol Profile Session HD",
                 vec![("sessions", Choice(0))],
                 vec![
                     ("sessions", Choice(0)),
+                    ("legacy_fallback", Toggle(true)),
                     ("legacy_level_rows", Toggle(true)),
                 ],
             ),

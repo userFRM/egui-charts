@@ -134,9 +134,11 @@ loads it back to the first bar of the span. A volume profile study asks for each
 profile resolution suggestions and Advertised interval fallback on selects from `supported_timeframes`, or `native_timeframes` when
 supported intervals are unspecified; an instrument that lists neither offers its chart interval's
 detail below in their place. It reads the coarsest time interval reaching the detail below,
-else the finest interval shorter than the chart's. A fixed range profile instead reads the finest
-such interval that gives it fewer than 5,000 bars from the open of its first bar to the close of
-its last, and the chart's bars when none does; fixed range studies saved earlier keep the rule
+else the finest interval shorter than the chart's. A fixed range profile, a visible range profile
+and Session Volume Profile HD instead read the finest such interval that gives them fewer than
+5,000 bars from the open of the first bar to the close of the last: the fixed range, the bars in
+view, and for Session HD the sessions in view, chosen again as the view changes; they read the
+chart's bars when no interval does. Studies of these three kinds saved earlier keep the rule
 above. Suggestions always take precedence, including
 their history dates. Explicit sources, trade-based charts and instruments advertising no shorter
 interval keep their existing source. Older saved studies restore with advertised fallback off,
