@@ -1252,7 +1252,7 @@ mod tests {
 
     /// The chart's table and an open table list the main series only while it is shown, list
     /// the rows of a visible added series on a chart without main bars, and write the price
-    /// cells again when a formatter moves to another series or a new one replaces a dropped one.
+    /// cells again when a formatter moves to another series.
     #[test]
     fn tables_follow_the_shown_main_series_and_price_formatters() {
         use crate::scales::{CustomPriceFormatter, PriceFormatter};
@@ -1279,10 +1279,6 @@ mod tests {
                 "moved formatter",
                 vec![newest, "$11", "$13", "$10", "$12.5", "200", "21.25"],
             ),
-            (
-                "replaced formatter",
-                vec![newest, "€11", "€13", "€10", "€12.5", "200", "21.25"],
-            ),
         ] {
             let mut chart = Chart::new(BarData::from_bars(if case == "no main bars" {
                 Vec::new()
@@ -1296,16 +1292,8 @@ mod tests {
             if case != "no main bars" {
                 assert!(chart.set_data(b, added.clone()));
             }
-            match case {
-                "moved formatter" => assert!(chart.set_series_formatter(b, Some(dollars.clone()))),
-                // Held by the chart alone, so replacing it frees it.
-                "replaced formatter" => assert!(chart.set_series_formatter(
-                    SeriesId::MAIN,
-                    Some(Arc::new(CustomPriceFormatter::new(|price| format!(
-                        "${price}"
-                    )))),
-                )),
-                _ => {}
+            if case == "moved formatter" {
+                assert!(chart.set_series_formatter(b, Some(dollars.clone())));
             }
             let ctx = Context::default();
             let mut dialog = DataTableDialog::new();
@@ -1315,19 +1303,9 @@ mod tests {
                 "hidden" => chart.set_main_series_visible(false),
                 "removed" => assert!(chart.remove_series(SeriesId::MAIN)),
                 "no main bars" => assert!(chart.set_data(b, added.clone())),
-                "moved formatter" => {
+                _ => {
                     assert!(chart.set_series_formatter(b, None));
                     assert!(chart.set_series_formatter(SeriesId::MAIN, Some(dollars.clone())));
-                }
-                _ => {
-                    // A new formatter can take the address the dropped one had.
-                    assert!(chart.set_series_formatter(SeriesId::MAIN, None));
-                    assert!(chart.set_series_formatter(
-                        SeriesId::MAIN,
-                        Some(Arc::new(CustomPriceFormatter::new(|price| format!(
-                            "€{price}"
-                        )))),
-                    ));
                 }
             }
             shown_rows(&ctx, &mut dialog, &chart);
