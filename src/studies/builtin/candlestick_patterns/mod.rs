@@ -7,9 +7,9 @@
 //!
 //! Each bar has a body from `min(open, close)` to `max(open, close)`, an upper shadow
 //! `high - max(open, close)`, a lower shadow `min(open, close) - low` and a range
-//! `high - low`. The body average is the EMA of the body over 14 bars. Body average starts it
-//! at the first candle's body, as new single studies do, or seeds it with the mean of the
-//! first 14 bodies, as All Candlestick Patterns does unless chosen otherwise. A body is long
+//! `high - low`. The body average is the EMA of the body over 14 bars. Body average seeds it
+//! with the mean of the first 14 bodies, as new studies do, or starts it at the first candle's
+//! body. A body is long
 //! above the average and small below it. A bar is white when its close is above its open and
 //! black when below. A doji body is at most 5% of a nonzero range; a doji has a doji body and
 //! shadows within twice each other's length. A shadow is present when it exceeds 5% of the
@@ -100,8 +100,8 @@
 //! while their detections, alerts and Background remain. Older saves keep all their labels.
 //! A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
-//! offers Body average: From the first candle (the default) or From the first 14 candles.
-//! Studies saved before the choice retain the 14-candle seed. Abandoned Baby, whose rule reads
+//! offers Body average: From the first 14 candles (the default) or From the first candle.
+//! Studies saved with a choice keep it; studies saved before the choice use the 14-candle seed. Abandoned Baby, whose rule reads
 //! no body average, restores a saved Body average without it. Single-study marks, labels and
 //! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
 //! candles give ATR(30). A candle after a bar without finite prices takes its own range as its
@@ -376,7 +376,6 @@ impl CandlestickPatterns {
         Self {
             only: Some(index),
             consecutive: true,
-            first_body: true,
             atr_marks: true,
             trailing_tint: true,
             recent_labels: true,
@@ -494,7 +493,7 @@ impl Indicator for CandlestickPatterns {
             .into_iter()
             .collect();
         // Choice 0 starts the EMA at the first candle's body, choice 1 at the mean of the first 14.
-        let body_average = |default: usize| {
+        let body_average = || {
             StudyInput::new(
                 Self::BODY_AVERAGE_ID,
                 "Body average",
@@ -504,7 +503,7 @@ impl Indicator for CandlestickPatterns {
                     "From the first 14 candles".into(),
                 ]),
             )
-            .with_default(InputValue::Choice(default))
+            .with_default(InputValue::Choice(1))
         };
         if let Some(k) = self.only {
             inputs.push(
@@ -526,7 +525,7 @@ impl Indicator for CandlestickPatterns {
                 .with_default(InputValue::Toggle(true)),
             );
             if !AVERAGE_FREE.contains(&PATTERNS[k].label) {
-                inputs.push(body_average(0));
+                inputs.push(body_average());
             }
             inputs.push(
                 StudyInput::new(
@@ -569,8 +568,7 @@ impl Indicator for CandlestickPatterns {
                 )
                 .with_default(InputValue::Choice(0)),
             );
-            // New and saved combined studies start from the 14-body mean, as the usual study does.
-            inputs.push(body_average(1));
+            inputs.push(body_average());
             if self.sided {
                 // These ids, including the space, are stored in existing charts and templates.
                 inputs.extend(PATTERNS.iter().zip(self.patterns).enumerate().map(
@@ -1582,7 +1580,7 @@ mod tests {
 
     /// Uneven opening bodies distinguish a first-body EMA from a 14-body mean seed.
     #[test]
-    fn single_pattern_body_averages_start_at_the_first_candle() {
+    fn single_pattern_body_averages_follow_their_seed() {
         use crate::studies::IndicatorFactory;
         let white = (100.0, 100.75, 99.75, 100.5);
         let black = (100.5, 100.75, 99.75, 100.0);
@@ -1630,11 +1628,9 @@ mod tests {
                     if study.inputs().iter().any(|i| i.id == "trend") {
                         study.set_input("trend", InputValue::Choice(2)).unwrap();
                     }
-                    if mean_seed {
-                        study
-                            .set_input("body_average", InputValue::Choice(1))
-                            .unwrap();
-                    }
+                    study
+                        .set_input("body_average", InputValue::Choice(usize::from(mean_seed)))
+                        .unwrap();
                     study
                         .set_input("atr_ready", InputValue::Toggle(false))
                         .unwrap();
@@ -1679,6 +1675,36 @@ mod tests {
                 }
             }
         }
+        // New studies seed from the first 14 bodies, so five candles form no long body; from the
+        // first candle, the averages 1, 1, 1.13, 1.25 and 1.35 leave the bodies of 2 long.
+        let crows: Vec<Bar> = [
+            (100., 101.25, 99.75, 101.),
+            (101., 101.25, 99.75, 100.),
+            (104., 104.5, 102., 102.),
+            (103., 103.5, 101., 101.),
+            (102., 102.5, 100., 100.),
+        ]
+        .into_iter()
+        .map(candle)
+        .collect();
+        let mut study = factory.create("Three Black Crows - Bearish").unwrap();
+        let seed = study
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == "body_average")
+            .unwrap();
+        assert_eq!(
+            (seed.value, seed.default),
+            (InputValue::Choice(1), InputValue::Choice(1))
+        );
+        study.calculate(&crows);
+        assert_eq!(study.alert_condition(0, 4), Some(false));
+        assert!((2..5).all(|bar| study.values().value(1, bar).is_none()));
+        study
+            .set_input("body_average", InputValue::Choice(0))
+            .unwrap();
+        study.calculate(&crows);
+        assert_eq!(study.alert_condition(0, 4), Some(true));
     }
 
     /// Price anchors include the current true range, seeded from 30 usable candles.
