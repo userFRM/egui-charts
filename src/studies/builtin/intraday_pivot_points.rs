@@ -24,9 +24,10 @@
 //!
 //! The default draws three lines, one per period, as zones of zero height. The single-period
 //! form has eleven lines, `[P, R1, S1, R2, S2, R3, S3, R4, S4, R5, S5]`, constant within a block.
-//! A line is not drawn across the change from one block to the next. Each level is labelled with
-//! its name, its price in parentheses, or both, beside its left or right end and centred on the
-//! level. Overlay indicator.
+//! A line is not drawn across the change from one block to the next. Each block labels each of its
+//! levels, whatever the level of the block before or after, with its name, its price in
+//! parentheses, or both, beside the left or right end of the level and centred on it. Overlay
+//! indicator.
 //!
 //! # Example
 //!
@@ -115,6 +116,8 @@ struct State {
     block: i64,
     current: Option<Bar>,
     levels: [f64; 11],
+    /// First bar of each block of the single-period form so far, in bar order.
+    starts: Vec<usize>,
     /// Bars stepped so far, the index of the bar being stepped.
     index: usize,
     sets: [Set; 3],
@@ -128,6 +131,7 @@ impl Default for State {
             block: 0,
             current: None,
             levels: [f64::NAN; 11],
+            starts: Vec::new(),
             index: 0,
             sets: Default::default(),
         }
@@ -356,6 +360,7 @@ impl Indicator for IntradayPivotPoints {
                             state.levels = PivotPoints::levels(method, current, bar.open);
                             state.block = block;
                             *current = bar.clone();
+                            state.starts.push(index);
                         } else {
                             current.high = current.high.max(bar.high);
                             current.low = current.low.min(bar.low);
@@ -368,6 +373,7 @@ impl Indicator for IntradayPivotPoints {
                         state.block = 0;
                         state.current = Some(bar.clone());
                         state.levels = [f64::NAN; 11];
+                        state.starts.push(index);
                     }
                 }
                 IndicatorValue::Multiple(state.levels.to_vec())
@@ -405,7 +411,10 @@ impl Indicator for IntradayPivotPoints {
             side: self.label_side,
             precision: self.label_precision.or(self.precision),
         };
-        refresh_level_labels(&mut self.labels, &self.values, from, options);
+        let starts = &self.stepper.state().starts;
+        refresh_level_labels(&mut self.labels, &self.values, from, options, |bar| {
+            starts.binary_search(&bar).is_ok()
+        });
     }
 
     fn is_incremental(&self) -> bool {
