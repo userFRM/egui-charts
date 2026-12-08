@@ -1307,9 +1307,9 @@ fn catalogue_choices_read_in_words_and_restore() {
     );
 }
 
-/// Vortex keeps distinct four-decimal readings and Ease of Movement compact units, two
-/// decimals below a thousand and K, M and B from it, unless a study precision overrides them;
-/// instrument volume decimals do not reach Ease of Movement.
+/// Vortex keeps distinct four-decimal readings and Ease of Movement and Accumulative Swing
+/// Index compact units, two decimals below a thousand and K, M and B from it, unless a study
+/// precision overrides them; instrument volume decimals do not reach either.
 #[test]
 fn catalogue_studies_read_in_their_usual_units() {
     type Row = (
@@ -1325,7 +1325,7 @@ fn catalogue_studies_read_in_their_usual_units() {
         (999.996, "1.00K"),
         (2_500_000.0, "2.50M"),
     ];
-    let rows: [Row; 5] = [
+    let rows: [Row; 8] = [
         ("Vortex", None, None, &[(1.0473, "1.0473")]),
         ("Vortex", None, Some(2), &[(1.0473, "1.05")]),
         ("EoM", None, None, EOM),
@@ -1341,6 +1341,21 @@ fn catalogue_studies_read_in_their_usual_units() {
                 (999.996, "999.996"),
                 (2_500_000.0, "2.500M"),
             ],
+        ),
+        (
+            "ASI",
+            None,
+            None,
+            &[(123_456.0, "123.46K"), (523.456, "523.46"), (0.53, "0.53")],
+        ),
+        // Saved before units, with the two decimals of the former format, and on a symbol with
+        // volume decimals: the same text as a new study.
+        ("ASI", Some(8), Some(2), EOM),
+        (
+            "ASI",
+            None,
+            Some(3),
+            &[(123_456.0, "123.456K"), (523.456, "523.456")],
         ),
     ];
     let factory = IndicatorFactory::new();

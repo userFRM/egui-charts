@@ -154,6 +154,12 @@ impl Indicator for AccumulationSwingIndex {
         false
     }
 
+    /// Readings from a thousand on are written in K, M and B units, smaller ones with two
+    /// decimals; a precision chosen in the Style tab sets the decimals of both.
+    fn value_format(&self) -> crate::scales::StudyFormat {
+        crate::scales::StudyFormat::Compact
+    }
+
     fn draws_only_plots(&self) -> bool {
         true
     }
