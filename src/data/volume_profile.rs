@@ -598,6 +598,8 @@ pub(crate) struct OptionWalls {
     pub strikes: [Option<f64>; 2],
     /// Call and put wall colours, unmultiplied RGBA.
     pub colors: [[u8; 4]; 2],
+    /// Call and put wall tags written beside their pennants, such as `CVW` and `PVW`.
+    pub tags: [&'static str; 2],
 }
 
 /// Volume traded at each price row of bars or host-supplied option strikes.

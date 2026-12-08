@@ -610,7 +610,9 @@ pub(crate) fn paint_profile_pass(
 /// and key, beside that expiration's put wall pennant at the same strike instead of over it.
 /// Exposure and mirrored bars grow from a zero line, so their walls' pennants stay inside the
 /// profile, pointing at their rows from the other side where their own have no room. Neither
-/// covers its own profile.
+/// covers its own profile. Beside each pennant its tag runs from the pennant's wide end back
+/// towards its row, past the pennant's band, and is left out of a profile without exposure where
+/// it would cover one of `taken`.
 fn paint_option_walls(
     painter: &egui::Painter,
     profile: &VolumeProfile,
@@ -699,11 +701,28 @@ fn paint_option_walls(
         }
         // Opaque, so that the small mark stands out from the rows' tones.
         let [r, g, b, _] = shown_color(painter, walls.colors[side]);
-        painter.add(egui::Shape::convex_polygon(
-            points,
-            Color32::from_rgb(r, g, b),
-            Stroke::NONE,
-        ));
+        let color = Color32::from_rgb(r, g, b);
+        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        // The tag beside the pennant, past its band and running from its wide end back towards
+        // its row, so that it stays inside the profile's span like the pennant.
+        let galley = painter.layout_no_wrap(
+            walls.tags[side].to_owned(),
+            egui::FontId::proportional(typography::XS),
+            color,
+        );
+        let size = galley.size();
+        let wide = tip + away * PENNANT_DEPTH;
+        let [from, to] = [wide, wide - away * size.x].map(x);
+        let top = if side == 0 {
+            y - PENNANT_HEIGHT - PENNANT_GAP - size.y
+        } else {
+            y + PENNANT_HEIGHT + PENNANT_GAP
+        };
+        let tag = Rect::from_min_size(Pos2::new(from.min(to), top), size);
+        // Text over a figure or key label reads as neither.
+        if profile.exposure.is_some() || !taken.iter().any(|rect| rect.intersects(tag)) {
+            painter.galley(tag.min, galley, color);
+        }
     }
 }
 

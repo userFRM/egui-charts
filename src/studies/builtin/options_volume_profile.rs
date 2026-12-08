@@ -53,6 +53,9 @@ struct CachedProfile {
 
 /// Every measure, in the order a chain that reports them all lists them.
 const MEASURES: [&str; 3] = ["Volume", "Open interest", "Gamma exposure"];
+/// The tags beside the call and put wall pennants of each of [`MEASURES`]: C or P, the
+/// measure's initials, W.
+const WALL_TAGS: [[&str; 2]; 3] = [["CVW", "PVW"], ["COIW", "POIW"], ["CGW", "PGW"]];
 const TURNOVER: &str = "Session volume (turnover)";
 
 /// The most listed strikes Strikes around price draws on each side of the price.
@@ -360,7 +363,8 @@ impl OptionsVolumeProfile {
     /// that point along their strikes' lines at their rows, the call wall's above the line and
     /// the put wall's below it: from before the rows' base and from past the row's bars, figures
     /// and key, or for gamma exposure and mirrored rows from either side of the bar inside the
-    /// profile. Groups at
+    /// profile. Each pennant carries its tag beside it, CVW and PVW for volume, COIW and POIW for
+    /// open interest and CGW and PGW for gamma exposure, in the wall's colour. Groups at
     /// least 40 points wide, a week at the default bar spacing, keep their pennants clear of each
     /// other's rows and figures. Each group labels its latest date on the time scale while
     /// Expiration labels is on. Groups mapping to one bar are combined; without chart bars no
@@ -892,6 +896,7 @@ impl OptionsVolumeProfile {
                     }
                 }
                 let walls = self.walls_drawn(&cache);
+                let tags = WALL_TAGS[self.drawn_measure(&cache)];
                 let wall_colors =
                     [3, 4].map(|line| self.plot_style(line).color.to_srgba_unmultiplied());
                 cache.groups = groups
@@ -922,6 +927,7 @@ impl OptionsVolumeProfile {
                                             option_walls(&figures)
                                         },
                                         colors: wall_colors,
+                                        tags,
                                     });
                                 }
                                 Arc::new(profile)
@@ -5298,6 +5304,7 @@ mod tests {
                     profile.walls = Some(OptionWalls {
                         strikes,
                         colors: wall_colors.map(|color| color.to_srgba_unmultiplied()),
+                        tags: ["CVW", "PVW"],
                     });
                     let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
                         crate::painting::volume_profile::paint_profile(
@@ -5344,7 +5351,8 @@ mod tests {
                             Shape::Path(path) if path.closed => {
                                 tags.push(shape.shape.visual_bounding_rect());
                             }
-                            Shape::Text(text) => {
+                            // The wall tags beside the pennants are not row figures.
+                            Shape::Text(text) if !["CVW", "PVW"].contains(&text.galley.text()) => {
                                 figures.push(Rect::from_min_size(text.pos, text.galley.size()));
                             }
                             Shape::Rect(bar) => bars.push(bar.rect),
@@ -5980,10 +5988,12 @@ mod tests {
     }
 
     /// Expirations a week apart draw adjacent profiles. At either placement, with Values on or
-    /// off, for volume and gamma exposure and down to narrow profiles, every wall of every
-    /// profile is marked at its strike by a pennant that points at its row from 1 point away, the
-    /// call wall's before the row and the put wall's past its bars and figures, and no pennant
-    /// covers the rows or figures of either profile or the other profile's pennants.
+    /// off, for volume, open interest and gamma exposure and down to narrow profiles, every wall
+    /// of every profile is marked at its strike by a pennant that points at its row from 1 point
+    /// away, the call wall's before the row and the put wall's past its bars and figures, and no
+    /// pennant covers the rows or figures of either profile or the other profile's pennants.
+    /// Beside each pennant, 1 point past its band, its measure's tag runs from the pennant's wide
+    /// end back towards its row, left out where it would cover a row figure.
     #[cfg(feature = "widget")]
     #[test]
     fn wall_tags_point_at_their_rows_at_every_expiration() {
@@ -6052,14 +6062,6 @@ mod tests {
             })
             .collect();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 200.0));
-        // 10 points a price unit: strike rows 50 tall.
-        let map = PriceMap::new(
-            PriceTransform::default(),
-            PriceRange::new(95.0, 115.0),
-            0.0,
-            200.0,
-            false,
-        );
         // The call and put walls of each expiration, and their pennants' fills: the opaque wall
         // colours.
         let strikes = [[110.0, 105.0], [100.0, 110.0]];
@@ -6082,27 +6084,53 @@ mod tests {
         // wall's past them, or the other way where that has no room: from the start at 0.5 W - 1
         // and 0.5 W + 1, from the end at 0.134375 W - 1, 0.168421 W - 1 and 0.95 W + 1, while at
         // W = 28 November 13's call wall points from past the zero line, 14 + 1, and both put
-        // walls from before it, 14 - 1.
-        for (measure, spacing, values, tips) in [
-            (0, 20.0, true, [[[-1.0, 135.0]; 2]; 2]),
-            (0, 20.0, false, [[[-1.0, 127.0]; 2]; 2]),
-            (0, 6.0, false, [[[-1.0, 38.8]; 2]; 2]),
+        // walls from before it, 14 - 1. Open interest equals volume here, so its pennants are the
+        // volume's. Strike rows are 50 points tall, or 16, where November 20's call wall tag
+        // above 100 would cover the figure centred on 105, from 8 past the base: it is left out.
+        let tagged = [[true; 2]; 2];
+        for (measure, spacing, values, tall, tips, tagged) in [
+            (0, 20.0, true, 50.0, [[[-1.0, 135.0]; 2]; 2], tagged),
+            (0, 20.0, false, 50.0, [[[-1.0, 127.0]; 2]; 2], tagged),
+            (0, 6.0, false, 50.0, [[[-1.0, 38.8]; 2]; 2], tagged),
+            (1, 20.0, false, 50.0, [[[-1.0, 127.0]; 2]; 2], tagged),
+            (
+                0,
+                20.0,
+                true,
+                16.0,
+                [[[-1.0, 135.0]; 2]; 2],
+                [[true, true], [false, true]],
+            ),
             (
                 2,
                 20.0,
                 true,
+                50.0,
                 [[[69.0, 71.0]; 2], [[17.8125, 134.0], [22.579, 134.0]]],
+                tagged,
             ),
             (
                 2,
                 4.0,
                 true,
+                50.0,
                 [[[13.0, 15.0]; 2], [[15.0, 13.0], [3.7158, 13.0]]],
+                tagged,
             ),
         ] {
+            // Strikes 5 apart, 105 at the middle of the plot.
+            let half = 100.0 * 5.0 / tall;
+            let map = PriceMap::new(
+                PriceTransform::default(),
+                PriceRange::new(105.0 - half, 105.0 + half),
+                0.0,
+                200.0,
+                false,
+            );
             for left in [false, true] {
-                let case =
-                    format!("measure {measure}, spacing {spacing}, values {values}, left {left}");
+                let case = format!(
+                    "measure {measure}, spacing {spacing}, values {values}, rows {tall}, left {left}"
+                );
                 let mut study =
                     OptionsVolumeProfile::from_chain(chain.clone(), "SAMPLE", dates.to_vec())
                         .unwrap();
@@ -6145,8 +6173,12 @@ mod tests {
                             });
                         let shapes = std::mem::take(&mut output.shapes);
                         output.drop_without_applying_deltas();
-                        let (mut tags, mut figures, mut rows) =
-                            ([Vec::new(), Vec::new()], Vec::new(), Vec::new());
+                        let (mut tags, mut labels, mut figures, mut rows) = (
+                            [Vec::new(), Vec::new()],
+                            [Vec::new(), Vec::new()],
+                            Vec::new(),
+                            Vec::new(),
+                        );
                         for shape in &shapes {
                             match &shape.shape {
                                 Shape::Path(path) if path.closed => {
@@ -6161,6 +6193,16 @@ mod tests {
                                         shape.shape.visual_bounding_rect(),
                                     ));
                                 }
+                                Shape::Text(text)
+                                    if WALL_TAGS.as_flattened().contains(&text.galley.text()) =>
+                                {
+                                    let side =
+                                        fills.iter().position(|&fill| text.fallback_color == fill);
+                                    labels[side.expect("a tag in a wall colour")].push((
+                                        text.galley.text().to_owned(),
+                                        Rect::from_min_size(text.pos, text.galley.size()),
+                                    ));
+                                }
                                 Shape::Text(text) => {
                                     figures.push(Rect::from_min_size(text.pos, text.galley.size()));
                                 }
@@ -6168,7 +6210,7 @@ mod tests {
                                 _ => {}
                             }
                         }
-                        (span, plot.right_aligned, tags, figures, rows)
+                        (span, plot.right_aligned, tags, labels, figures, rows)
                     })
                     .collect();
                 assert_eq!(painted.len(), 2, "{case}");
@@ -6178,8 +6220,19 @@ mod tests {
                 );
                 // No pennant covers the other profile's rows, figures or pennants: a call wall's
                 // lies above its strike's line and a put wall's below, so two at one strike touch.
-                for (index, (_, _, tags, _, _)) in painted.iter().enumerate() {
-                    let (_, _, pennants, figures, rows) = &painted[1 - index];
+                // From a week at the default spacing, no tag covers them or the other's tags.
+                for (index, (_, _, tags, labels, _, _)) in painted.iter().enumerate() {
+                    let (_, _, pennants, others, figures, rows) = &painted[1 - index];
+                    for (_, label) in labels.iter().flatten().filter(|_| spacing >= 6.0) {
+                        assert!(
+                            rows.iter()
+                                .chain(figures)
+                                .chain(pennants.iter().flatten().map(|(_, pennant)| pennant))
+                                .chain(others.iter().flatten().map(|(_, other)| other))
+                                .all(|other| !label.intersects(*other)),
+                            "{case}: {label:?} clears the other profile"
+                        );
+                    }
                     for (_, tag) in tags.iter().flatten() {
                         assert!(
                             rows.iter()
@@ -6193,12 +6246,12 @@ mod tests {
                         );
                     }
                 }
-                for (index, (span, right_aligned, tags, figures, rows)) in
+                for (index, (span, right_aligned, tags, labels, figures, rows)) in
                     painted.iter().enumerate()
                 {
                     assert_eq!(*right_aligned, left, "{case}");
                     // Gamma exposure writes no figures.
-                    let written = if measure == 0 && values { 3 } else { 0 };
+                    let written = if measure != 2 && values { 3 } else { 0 };
                     assert_eq!(figures.len(), written, "{case}");
                     for figure in figures {
                         assert!(
@@ -6226,6 +6279,36 @@ mod tests {
                                 .chain(figures)
                                 .all(|other| !tag.intersects(*other)),
                             "{case}: {tag:?} clears its own profile"
+                        );
+                        // The tag starts at the pennant's wide end and runs back over its tip.
+                        let label = match (tagged[index][side], labels[side].as_slice()) {
+                            (true, [(text, label)]) => {
+                                assert_eq!(text, WALL_TAGS[measure][side], "{case}");
+                                label
+                            }
+                            (false, []) => continue,
+                            (_, got) => panic!("{case}: side {side} tags {got:?}"),
+                        };
+                        let wide = if (tag.left() - at.x).abs() < 1e-3 {
+                            tag.right()
+                        } else {
+                            tag.left()
+                        };
+                        let edge = if side == 0 {
+                            label.bottom() - (expected.y - 7.0)
+                        } else {
+                            label.top() - (expected.y + 7.0)
+                        };
+                        assert!(
+                            ((label.left() - wide).abs() < 1e-3
+                                || (label.right() - wide).abs() < 1e-3)
+                                && label.x_range().contains(at.x)
+                                && edge.abs() < 1e-3,
+                            "{case}: side {side} {label:?} beside {tag:?}"
+                        );
+                        assert!(
+                            figures.iter().all(|figure| !label.intersects(*figure)),
+                            "{case}: {label:?} clears the figures"
                         );
                     }
                 }
