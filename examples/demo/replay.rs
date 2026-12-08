@@ -488,7 +488,73 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Where Time and Sales stands in the executions a market replay delivered to the chart.
+pub(super) struct ReplayTape {
+    /// The chart's trade timeline, which a seek replaces.
+    generation: Option<u64>,
+    /// The chart's exclusive replay cutoff when last listed.
+    cutoff: Option<DateTime<Utc>>,
+    /// Time of the last listed execution and how many listed executions share it.
+    last: Option<(DateTime<Utc>, usize)>,
+}
+
 impl DemoApp {
+    /// The executions the chart received from its market replay since the last call, up to its
+    /// cursor, for Time and Sales. The first call of a replay, a seek (which replaces the chart's
+    /// trades) and a cursor moved back list them again: the panel is cleared and refilled here
+    /// without sound, and nothing is returned.
+    pub(super) fn replay_tape(&mut self) -> Vec<Tick> {
+        let generation = self.chart.trade_generation(SeriesId::MAIN);
+        let cutoff = self.chart.replay_time();
+        let rebuild = self.replay_tape.as_ref().is_none_or(|tape| {
+            tape.generation != generation
+                || cutoff
+                    .zip(tape.cutoff)
+                    .is_some_and(|(now, then)| now < then)
+        });
+        let mut last = match &self.replay_tape {
+            Some(tape) if !rebuild => tape.last,
+            _ => None,
+        };
+        // Time and count rather than an index: the chart evicts its oldest trades, and
+        // executions sharing a time can arrive in separate frames.
+        let (since, seen) = last.unwrap_or((DateTime::<Utc>::MIN_UTC, 0));
+        let mut at_since = 0;
+        let mut tape = Vec::new();
+        for trade in self.chart.trades(SeriesId::MAIN) {
+            if cutoff.is_some_and(|end| trade.ts >= end) {
+                break;
+            }
+            if trade.ts < since {
+                continue;
+            }
+            if trade.ts == since {
+                at_since += 1;
+                if at_since <= seen {
+                    continue;
+                }
+            }
+            last = match last {
+                Some((time, count)) if time == trade.ts => Some((time, count + 1)),
+                _ => Some((trade.ts, 1)),
+            };
+            tape.push(trade.clone());
+        }
+        self.replay_tape = Some(ReplayTape {
+            generation,
+            cutoff,
+            last,
+        });
+        if !rebuild {
+            return tape;
+        }
+        self.time_and_sales.clear();
+        for trade in tape {
+            self.time_and_sales.push(trade);
+        }
+        Vec::new()
+    }
+
     pub(super) fn show_recording_controls(&mut self, ui: &mut egui::Ui) {
         use egui_charts::icons::icons;
         ui.label("Local .egcreplay file: instrument and recorded events");
@@ -709,7 +775,7 @@ impl DemoApp {
                             app.timeframe_toolbar.state.adjust_for_dividends,
                         ));
                         app.regenerate_bars();
-                        app.time_and_sales.clear();
+                        app.clear_time_and_sales();
                     });
                     ui.close();
                 }
@@ -2103,6 +2169,56 @@ mod tests {
             });
         }
         texts
+    }
+
+    /// The depth panel is offered and Time and Sales lists, newest first, the chart's executions
+    /// before the replay cutoff, as far as the panel paints them.
+    fn assert_replayed_tape(app: &mut DemoApp, ctx: &egui::Context, step: &str) {
+        assert!(
+            egui_charts::ui::trading::DepthPanel::is_available(&app.chart),
+            "{step}"
+        );
+        app.time_and_sales.show_milliseconds = true;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts = super::super::tests::ui_frame(ctx, egui::vec2(400.0, 900.0), vec![], |ui| {
+                app.time_and_sales.show(ui);
+            });
+        }
+        app.time_and_sales.show_milliseconds = false;
+        // The time column: "HH:MM:SS.mmm".
+        let painted: Vec<_> = (texts.into_iter().map(|(text, _)| text))
+            .filter(|text| {
+                text.len() == 12
+                    && text.char_indices().all(|(i, c)| match i {
+                        2 | 5 => c == ':',
+                        8 => c == '.',
+                        _ => c.is_ascii_digit(),
+                    })
+            })
+            .collect();
+        let cutoff = app.chart.replay_time().unwrap();
+        let zone = &app.time_and_sales.config.timezone;
+        let mut expected: Vec<_> = (app.chart.trades(SeriesId::MAIN))
+            .filter(|trade| trade.ts < cutoff)
+            .map(|trade| {
+                trade
+                    .ts
+                    .with_timezone(zone)
+                    .format("%H:%M:%S%.3f")
+                    .to_string()
+            })
+            .collect();
+        expected.reverse();
+        assert!(!painted.is_empty(), "{step}");
+        assert_eq!(
+            painted,
+            expected[..painted.len().min(expected.len())],
+            "{step}"
+        );
+        if expected.len() < 10 {
+            assert_eq!(painted, expected, "{step}");
+        }
     }
 
     fn click_replay_ui(app: &mut DemoApp, ctx: &egui::Context, label: &str) {
@@ -4037,6 +4153,7 @@ mod tests {
             app.handle_replay_control(ReplayControlAction::SetSpeed(3.0));
             settle(&mut app, &ctx);
             let saved = at(&app);
+            assert_replayed_tape(&mut app, &ctx, "import");
             if large {
                 assert_eq!(
                     saved.0,
@@ -4162,6 +4279,10 @@ mod tests {
             restored.handle_replay_control(ReplayControlAction::NextBar);
             settle(&mut restored, &ctx);
             assert_eq!(at(&restored), next);
+            assert_replayed_tape(&mut restored, &ctx, "resume and step");
+            restored.handle_replay_control(ReplayControlAction::PreviousBar);
+            settle(&mut restored, &ctx);
+            assert_replayed_tape(&mut restored, &ctx, "seek back");
         }
     }
 

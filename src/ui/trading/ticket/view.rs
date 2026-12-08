@@ -1183,6 +1183,158 @@ mod tests {
         }
     }
 
+    /// Every input of the Order tab and of the depth ladder is named after the caption drawn
+    /// for it, in the plain, compact, levels, trailing and DOM forms, so the accessibility check
+    /// passes; the time in force menu is found and opened by its name. A field added or changed
+    /// without a name, or tied to the wrong caption, fails the check or the list of names.
+    #[test]
+    fn the_ticket_names_its_fields_in_every_form() {
+        use super::super::{Bracket, BracketMode, PresetLevel};
+        let mut rules = TradingRules::new("ES");
+        rules.time_in_force.push(TimeInForce::GoodTillCancelled);
+        let ticks = |value| Bracket::new(BracketMode::Ticks, value);
+        let base = || OrderTicket {
+            symbol: "ES".into(),
+            ..OrderTicket::default()
+        };
+        let mut level = PresetLevel::new(ticks(8.0), 50.0);
+        level.stop_loss = Some(ticks(4.0));
+        // row, capabilities, ticket, compact -> names of every text input.
+        type Row<'a> = (
+            &'a str,
+            fn(&mut Capabilities),
+            OrderTicket,
+            bool,
+            &'a [&'a str],
+        );
+        let rows: [Row; 5] = [
+            (
+                "plain",
+                |capabilities| capabilities.brackets = false,
+                base(),
+                false,
+                &["Units"],
+            ),
+            (
+                "compact",
+                |_| {},
+                OrderTicket {
+                    kind: Kind::Limit,
+                    price: 99.0,
+                    ..base()
+                },
+                true,
+                &["Price", "Units"],
+            ),
+            (
+                "levels",
+                |capabilities| {
+                    capabilities.stop_limit = true;
+                    capabilities.take_profit_levels = true;
+                    capabilities.take_profit_level_stops = true;
+                },
+                OrderTicket {
+                    kind: Kind::StopLimit,
+                    price: 101.0,
+                    limit: 101.0,
+                    quantity: 2.0,
+                    take_profit: (true, ticks(4.0)),
+                    stop_loss: (true, ticks(8.0)),
+                    first_level_stop_loss: Some(ticks(2.0)),
+                    levels: vec![level],
+                    ..base()
+                },
+                false,
+                &[
+                    "Stop price",
+                    "Limit price",
+                    "Units",
+                    "Risk, % balance",
+                    "Take profit 1, ticks",
+                    "Take profit 1, % of the quantity",
+                    "Stop loss 1, ticks",
+                    "Stop loss, ticks",
+                    "Take profit 2, ticks",
+                    "Take profit 2, % of the quantity",
+                    "Stop loss 2, ticks",
+                ],
+            ),
+            (
+                "trailing",
+                |capabilities| capabilities.trailing_stop = true,
+                OrderTicket {
+                    kind: Kind::TrailingStop,
+                    activation: (true, 101.0),
+                    ..base()
+                },
+                false,
+                &["Trailing distance", "Activation price", "Units"],
+            ),
+            (
+                "dom",
+                |_| {},
+                OrderTicket {
+                    tab: Tab::Dom,
+                    ..base()
+                },
+                false,
+                &["Quantity"],
+            ),
+        ];
+        for (row, capabilities, ticket, compact, names) in rows {
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(vec2(340.0, 1600.0))
+                .build_ui_state(
+                    |ui, (ticket, compact): &mut (OrderTicket, bool)| {
+                        let mut market = super::super::tests::market(&rules);
+                        capabilities(&mut market.capabilities);
+                        ticket.show(
+                            ui,
+                            &market,
+                            &mut BTreeMap::new(),
+                            &mut false,
+                            compact,
+                            &mut false,
+                        );
+                    },
+                    (ticket, compact),
+                );
+            harness.run();
+            assert_eq!(
+                harness.query_all_by_role(Role::TextInput).count(),
+                names.len(),
+                "{row}"
+            );
+            for name in names {
+                harness.get_by_role_and_label(Role::TextInput, name);
+            }
+            if compact {
+                continue;
+            }
+            if harness.state().0.tab == Tab::Dom {
+                // The ladder shows its time in force menu under Details.
+                harness
+                    .get_by_role_and_label(Role::Button, "Details")
+                    .click();
+                harness.run();
+            }
+            harness
+                .get_by_role_and_label(Role::ComboBox, "Time in force")
+                .click();
+            harness.run();
+            harness
+                .get_by_role_and_label(Role::Button, "Good till cancelled")
+                .click();
+            harness.run();
+            assert_eq!(
+                harness.state().0.time_in_force,
+                TimeInForce::GoodTillCancelled,
+                "{row}"
+            );
+        }
+    }
+
     /// Guards the type a ticket opens on: Buy asks for a market order, and on an account
     /// without market orders the ticket selects the first type it accepts, keeping the side,
     /// quantity and price, as it does when the account withdraws the selected type. Before

@@ -66,7 +66,7 @@ pub use feed::checkpoint::{
 };
 pub use pane::{IndicatorCoordParams, IndicatorPane, IndicatorPaneConfig, PaneInteraction};
 #[cfg(feature = "ui")]
-pub(crate) use readout::SeriesFingerprint;
+pub(crate) use readout::{SeriesFingerprint, TableFormat};
 use std::collections::BTreeMap;
 
 // Re-export from logic layer
@@ -671,7 +671,10 @@ pub enum RightClickTarget {
         bar_idx: usize,
         /// Screen position of the click (menu anchor).
         pos: Pos2,
-        /// Price under the cursor at the click position.
+        /// Value under the cursor on the hit element's scale: an added series' own scale, a
+        /// study's own scale in a pane without the main series, and the main series' scale for
+        /// the main series, volume and the studies in its pane. A study's menu opened from its
+        /// legend carries the study's value at `bar_idx`.
         price: f64,
     },
     /// A drawing object was hit. The drawing is identified by its

@@ -1546,6 +1546,7 @@ impl StudyTemplate {
             for (id, value) in [
                 ("price_targets", InputValue::Choice(3)),
                 ("recent", InputValue::Toggle(false)),
+                ("held_boundaries", InputValue::Toggle(false)),
             ] {
                 if !has(id) {
                     template.inputs.push((id.to_owned(), value));
@@ -2028,6 +2029,7 @@ impl StudyTemplate {
             for (id, earlier) in [
                 ("price_tolerance", InputValue::Toggle(true)),
                 ("handle_line", InputValue::Toggle(false)),
+                ("held_boundaries", InputValue::Toggle(false)),
             ] {
                 if declares(id) && !has(id) {
                     template.inputs.push((id.to_owned(), earlier));
@@ -2090,6 +2092,7 @@ impl StudyTemplate {
                 | "Advance/Decline Ratio"
                 | "Cumulative Volume Index"
                 | "Higher Interval Candles"
+                | "52W High/Low"
         ) && declares("original_calculation")
             && !has("original_calculation")
         {
@@ -4947,13 +4950,14 @@ mod tests {
                 r#"{"name":"Klinger","inputs":[["short_period",{"Length":34}],["long_period",{"Length":55}],["signal_period",{"Length":13}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.KlingerOscillator.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[67,160,71,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
                 vec![("volume_method", Choice(1))],
             ),
-            // Saved on origin/main 67cca2e98 before chart pattern tolerances measured height and
-            // cups broke out on handle lines.
+            // Saved on origin/main 67cca2e98 before chart pattern tolerances measured height, cups
+            // broke out on handle lines and closes had to stay inside the boundaries.
             (
                 r#"{"name":"Reversal Chart Patterns","inputs":[["pattern_filter",{"Choice":0}],["price_targets",{"Choice":0}],["strength",{"Length":3}],["min_length",{"Length":10}],["max_length",{"Length":200}],["tolerance",{"Number":3.0}],["depth",{"Number":3.0}],["handle",{"Number":50.0}],["tops_tolerance",{"Number":10.0}],["intermediate_tolerance",{"Number":10.0}],["original_calculation",{"Toggle":false}],["patterns[0]",{"Toggle":true}],["patterns[1]",{"Toggle":true}],["patterns[2]",{"Toggle":true}],["patterns[3]",{"Toggle":true}],["patterns[4]",{"Toggle":true}],["patterns[5]",{"Toggle":true}],["patterns[6]",{"Toggle":true}],["patterns[7]",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dashed","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
                 vec![
                     ("price_tolerance", Toggle(true)),
                     ("handle_line", Toggle(false)),
+                    ("held_boundaries", Toggle(false)),
                     ("tolerance", Number(3.0)),
                 ],
             ),

@@ -1667,7 +1667,9 @@ impl Ladder {
                 }
             }
             field(&mut thirds[1], |ui| {
-                number(ui, "dom_quantity", quantity, quantity_decimals);
+                // No caption sits next to the field, so it carries its name itself.
+                number(ui, "dom_quantity", quantity, quantity_decimals)
+                    .accessible_name(l10n::text(ui.ctx(), "Quantity"));
             });
         });
 
@@ -2198,6 +2200,166 @@ mod tests {
         assert!(labels.iter().any(|text| text == "5"), "{labels:?}");
         assert!(labels.iter().any(|text| text == "4"), "{labels:?}");
         assert!(labels.iter().any(|text| text == "17 | 2"), "{labels:?}");
+    }
+
+    /// A recorded session declares, per symbol, the services its events supply, so the depth
+    /// panel and the volume footprint chart type stay offered during playback.
+    #[test]
+    fn recorded_replay_declares_the_services_its_events_supply() {
+        use crate::data::{MarketEvent, OrderEvent, ReplayDriver, ReplayEvent, RestingOrder};
+        use crate::model::{
+            BarData, ChartType, FeedService::*, Instrument, Level1Quote, OrderBook, OrderBookLevel,
+            Timeframe,
+        };
+        use crate::ui::top_toolbar::components::chart_type_selector::ChartTypeSelector;
+
+        struct Row {
+            symbol: &'static str,
+            services: &'static [crate::model::FeedService],
+            depth: bool,
+            footprint: bool,
+        }
+        let t0 = DateTime::<Utc>::UNIX_EPOCH;
+        let t1 = t0 + chrono::TimeDelta::seconds(1);
+        let level = |price, size| OrderBookLevel {
+            price,
+            size,
+            order_cnt: None,
+        };
+        let events = vec![
+            (
+                t0,
+                "A",
+                MarketEvent::DepthSnapshot {
+                    sequence: 1,
+                    book: OrderBook {
+                        ts: t0,
+                        symbol: "A".into(),
+                        bids: vec![level(99.0, 5.0)],
+                        asks: vec![level(101.0, 5.0)],
+                    },
+                },
+            ),
+            (
+                t0,
+                "D",
+                MarketEvent::OrderSnapshot {
+                    sequence: 1,
+                    orders: vec![RestingOrder::new(1, OrderSide::Buy, 20.0, 5.0)],
+                },
+            ),
+            (
+                t1,
+                "A",
+                MarketEvent::Trade(Tick::new(t1, 100.0, 2.0, Some(OrderSide::Buy)).with_id(1)),
+            ),
+            (
+                t1,
+                "B",
+                MarketEvent::Trade(Tick::new(t1, 50.0, 1.0, None).with_id(2)),
+            ),
+            (
+                t1,
+                "C",
+                MarketEvent::Quote(Level1Quote {
+                    ts: t1,
+                    symbol: "C".into(),
+                    bid: 9.0,
+                    bid_size: 1.0,
+                    ask: 11.0,
+                    ask_size: 1.0,
+                }),
+            ),
+            (
+                t1,
+                "D",
+                MarketEvent::Order {
+                    sequence: 2,
+                    event: OrderEvent::Execute {
+                        id: 1,
+                        size: 2.0,
+                        trade: Some(Tick::new(t1, 20.0, 2.0, Some(OrderSide::Sell))),
+                    },
+                },
+            ),
+        ];
+        let events = (events.into_iter().enumerate())
+            .map(|(seq, (time, symbol, event))| ReplayEvent::new(symbol, time, seq as u64, event))
+            .collect();
+        let mut instruments: Vec<_> = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|symbol| Instrument::new(symbol).with_tick_size(1.0))
+            .collect();
+        instruments.push(
+            Instrument::new("E")
+                .with_tick_size(1.0)
+                .with_services([News]),
+        );
+        let driver = std::sync::Arc::new(ReplayDriver::new(events, instruments).unwrap());
+        let ctx = egui::Context::default();
+        for row in [
+            Row {
+                symbol: "A",
+                services: &[LiveTrades, TradeSides, Depth, DepthHistory],
+                depth: true,
+                footprint: true,
+            },
+            Row {
+                symbol: "B",
+                services: &[LiveTrades],
+                depth: false,
+                footprint: true,
+            },
+            Row {
+                symbol: "C",
+                services: &[BestBidAsk],
+                depth: false,
+                footprint: false,
+            },
+            Row {
+                symbol: "D",
+                services: &[LiveTrades, TradeSides, Depth, DepthHistory, OrderDepth],
+                depth: true,
+                footprint: true,
+            },
+            Row {
+                symbol: "E",
+                services: &[],
+                depth: false,
+                footprint: false,
+            },
+        ] {
+            let symbol = row.symbol;
+            let mut chart = crate::widget::Chart::new(BarData::new());
+            chart.set_symbol(symbol);
+            chart.set_timeframe(Timeframe::Min1);
+            chart.set_market_replay(Some(driver.clone()));
+            for _ in 0..4 {
+                if chart.instrument().is_some_and(|i| i.services.is_some()) {
+                    break;
+                }
+                chart.pump(&ctx);
+            }
+            let services = chart.instrument().and_then(|i| i.services.clone());
+            assert_eq!(services.as_deref(), Some(row.services), "{symbol}");
+            assert_eq!(DepthPanel::is_available(&chart), row.depth, "{symbol}");
+            let mut selector = ChartTypeSelector::default();
+            selector.set_feed_capabilities(chart.feed_capabilities(), chart.instrument());
+            let offered = selector.offers(ChartType::VolumeFootprint);
+            assert_eq!(offered, row.footprint, "{symbol}");
+            if symbol == "A" {
+                let all = vec![
+                    LiveTrades,
+                    TradeSides,
+                    BestBidAsk,
+                    Depth,
+                    DepthHistory,
+                    OrderDepth,
+                ];
+                let declared = chart.feed_capabilities().and_then(|c| c.services.clone());
+                assert_eq!(declared, Some(all));
+            }
+        }
     }
 
     /// Full prices, totals and paired quantities fit their grid cells, including in a narrow ticket.
