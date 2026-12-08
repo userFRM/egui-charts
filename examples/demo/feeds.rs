@@ -318,6 +318,11 @@ pub(super) fn news(query: &NewsQuery, now: DateTime<Utc>) -> Vec<NewsStory> {
             }))
             && (query.topics.is_empty() || query.topics.iter().any(|topic| topic == "Markets"))
             && (query.providers.is_empty() || query.providers.contains(&story.source))
+            && (query.markets.is_empty()
+                || story.symbols.iter().any(|symbol| {
+                    let exchange = DemoSymbol::find(symbol).exchange;
+                    query.markets.iter().any(|market| market == exchange)
+                }))
     });
     stories.sort_by_key(|story| std::cmp::Reverse(story.time));
     stories.truncate(query.limit);

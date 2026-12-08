@@ -19,6 +19,10 @@ pub struct NewsQuery {
     /// Only stories about these countries, in the codes the feed uses, such as `"US"`, or about
     /// every country when empty.
     pub countries: Vec<String>,
+    /// Only stories about these markets, in the identifiers the feed uses, such as `"stocks"`,
+    /// `"forex"` or `"crypto"`, or about every market when empty. The panels set it only for the
+    /// whole market's stories, with no symbols.
+    pub markets: Vec<String>,
     /// Short summaries of what moves the market or the symbol, instead of headlines.
     pub highlights: bool,
     /// Stories wanted at most.
@@ -26,10 +30,11 @@ pub struct NewsQuery {
 }
 
 impl NewsQuery {
-    /// Up to `limit` headlines about the whole market, of every topic, provider and country.
-    /// Assign [`symbols`](Self::symbols), [`topics`](Self::topics),
-    /// [`providers`](Self::providers) and [`countries`](Self::countries) to narrow it, and
-    /// [`highlights`](Self::highlights) for summaries instead of headlines.
+    /// Up to `limit` headlines about the whole market, of every topic, provider, country and
+    /// market. Assign [`symbols`](Self::symbols), [`topics`](Self::topics),
+    /// [`providers`](Self::providers), [`countries`](Self::countries) and
+    /// [`markets`](Self::markets) to narrow it, and [`highlights`](Self::highlights) for
+    /// summaries instead of headlines.
     ///
     /// ```
     /// use egui_charts::data::NewsQuery;
@@ -38,6 +43,7 @@ impl NewsQuery {
     /// query.symbols.push("AAPL".into());
     /// assert!(query.topics.is_empty());
     /// assert!(query.countries.is_empty());
+    /// assert!(query.markets.is_empty());
     /// ```
     pub fn new(limit: usize) -> Self {
         Self {
@@ -45,6 +51,7 @@ impl NewsQuery {
             topics: Vec::new(),
             providers: Vec::new(),
             countries: Vec::new(),
+            markets: Vec::new(),
             highlights: false,
             limit,
         }

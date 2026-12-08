@@ -70,6 +70,10 @@ struct NewsView {
     topics: Vec<String>,
     providers: Vec<String>,
     countries: Vec<String>,
+    /// The markets the whole market's stories are narrowed to. Left out when empty, so views
+    /// without markets save as they did before markets existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    markets: Vec<String>,
 }
 
 impl NewsView {
@@ -80,6 +84,7 @@ impl NewsView {
             &mut self.topics,
             &mut self.providers,
             &mut self.countries,
+            &mut self.markets,
         ] {
             list.sort_unstable();
             list.dedup();
@@ -116,15 +121,17 @@ struct SeenNews {
 ///
 /// Keep it on the chart's symbol with [`set_symbol`](Self::set_symbol); the user switches between
 /// that symbol's stories and the whole market's. With [`set_symbols`](Self::set_symbols) they can
-/// add symbols, and with [`set_topics`](Self::set_topics), [`set_providers`](Self::set_providers)
-/// and [`set_countries`](Self::set_countries) narrow the stories by topic, provider and country;
+/// add symbols, with [`set_topics`](Self::set_topics), [`set_providers`](Self::set_providers) and
+/// [`set_countries`](Self::set_countries) narrow the stories by topic, provider and country, and
+/// with [`set_markets`](Self::set_markets) narrow the whole market's stories to some markets;
 /// offering the values again keeps the choices still offered. With
-/// [`set_storage`](Self::set_storage) they save the selection as a named view, switch, rename and
-/// delete views, and get the last view back when the panel opens. Each change asks the feed again
-/// with the complete selection, and only the answer to the latest request is shown. A story opens
-/// to its text, with actions to show the chart at its time and to open its link. Publication times
-/// show in the zone given to [`set_timezone`](Self::set_timezone), UTC until set. Call
-/// [`poll`](Self::poll) each frame, then [`show`](Self::show) while the panel is open.
+/// [`set_storage`](Self::set_storage) they save the selection, its markets included, as a named
+/// view, switch, rename and delete views, and get the last view back when the panel opens. Each
+/// change asks the feed again with the complete selection, and only the answer to the latest
+/// request is shown. A story opens to its text, with actions to show the chart at its time and to
+/// open its link. Publication times show in the zone given to [`set_timezone`](Self::set_timezone),
+/// UTC until set. Call [`poll`](Self::poll) each frame, then [`show`](Self::show) while the panel
+/// is open.
 /// With the keyboard, Up and Down move between stories and Enter opens one. Escape returns to
 /// the list when a story control or nothing has focus. Home and End reach the first and last
 /// headline; Page Up, Page Down and Space page through them, with Shift+Space paging back.
@@ -144,6 +151,7 @@ pub struct NewsPanel {
     topics: Vec<(String, bool)>,
     providers: Vec<(String, bool)>,
     countries: Vec<(String, bool)>,
+    markets: Vec<(String, bool)>,
     /// The named views, in this panel's document.
     saved: TemplateStore<NewsViews>,
     stored: bool,
@@ -186,6 +194,7 @@ impl std::fmt::Debug for NewsPanel {
             .field("topics", &self.topics)
             .field("providers", &self.providers)
             .field("countries", &self.countries)
+            .field("markets", &self.markets)
             .field("saved", &self.saved)
             .field("stored", &self.stored)
             .field("timezone", &self.timezone)
@@ -216,6 +225,7 @@ impl NewsPanel {
             topics: Vec::new(),
             providers: Vec::new(),
             countries: Vec::new(),
+            markets: Vec::new(),
             saved: TemplateStore::new(StoreKind::NewsViews),
             stored: false,
             restore: false,
@@ -306,6 +316,15 @@ impl NewsPanel {
         }
     }
 
+    /// Offer `markets`, in the identifiers the feed uses, such as `"stocks"`, `"forex"` or
+    /// `"crypto"`, as a filter of the whole market's stories. None is selected at first, which
+    /// lists every market; choices still offered stay selected.
+    pub fn set_markets(&mut self, markets: impl IntoIterator<Item = String>) {
+        if offer(&mut self.markets, markets) && self.market {
+            self.refresh();
+        }
+    }
+
     /// Keep named views in `storage`, in [`StoreKind::NewsViews`], and show the view shown last
     /// once they are read. Poll every frame, as the panel is.
     pub fn set_storage(&mut self, storage: Arc<dyn Storage>) {
@@ -390,6 +409,11 @@ impl NewsPanel {
             topics: chosen(&self.topics).cloned().collect(),
             providers: chosen(&self.providers).cloned().collect(),
             countries: chosen(&self.countries).cloned().collect(),
+            markets: if self.market {
+                chosen(&self.markets).cloned().collect()
+            } else {
+                Vec::new()
+            },
             highlights: self.highlights,
             limit: LIMIT,
         };
@@ -404,7 +428,8 @@ impl NewsPanel {
         std::mem::take(&mut self.notifications)
     }
 
-    /// Query each active filter independently; the feed applies topics, providers and countries.
+    /// Query each active filter independently; the feed applies topics, providers, countries and
+    /// markets.
     fn refresh_alerts(&mut self) {
         let Some(feed) = &self.feed else {
             return;
@@ -435,6 +460,7 @@ impl NewsPanel {
             query.topics.clone_from(&alert.view.topics);
             query.providers.clone_from(&alert.view.providers);
             query.countries.clone_from(&alert.view.countries);
+            query.markets.clone_from(&alert.view.markets);
             query.highlights = self.highlights;
             self.alert_request += 1;
             self.alert_requests
@@ -461,19 +487,20 @@ impl NewsPanel {
     }
 
     /// The selection as an alert keeps it: the followed symbol joins the chosen ones, and the
-    /// whole market has none.
+    /// whole market has none and alone keeps its markets.
     fn alert_view(&self) -> NewsView {
         let mut view = self.view();
-        if !view.market {
-            view.symbols = self
-                .symbol
-                .iter()
-                .chain(chosen(&self.more_symbols))
-                .cloned()
-                .collect();
-        } else {
+        if view.market {
             view.symbols.clear();
+            return view;
         }
+        view.markets.clear();
+        view.symbols = self
+            .symbol
+            .iter()
+            .chain(chosen(&self.more_symbols))
+            .cloned()
+            .collect();
         view
     }
 
@@ -485,6 +512,7 @@ impl NewsPanel {
             topics: chosen(&self.topics).cloned().collect(),
             providers: chosen(&self.providers).cloned().collect(),
             countries: chosen(&self.countries).cloned().collect(),
+            markets: chosen(&self.markets).cloned().collect(),
         }
     }
 
@@ -497,6 +525,7 @@ impl NewsPanel {
             (&mut self.topics, &view.topics),
             (&mut self.providers, &view.providers),
             (&mut self.countries, &view.countries),
+            (&mut self.markets, &view.markets),
         ] {
             for (value, on) in choices.iter_mut() {
                 *on = values.contains(value);
@@ -825,10 +854,12 @@ impl NewsPanel {
             self.topics.clone(),
             self.providers.clone(),
             self.countries.clone(),
+            self.markets.clone(),
         );
         let offered =
             !(self.topics.is_empty() && self.providers.is_empty() && self.countries.is_empty())
-                || (!self.more_symbols.is_empty() && !self.market);
+                || (!self.more_symbols.is_empty() && !self.market)
+                || (!self.markets.is_empty() && self.market);
         if offered {
             ui.horizontal_wrapped(|ui| {
                 for (id, all, some, choices) in [
@@ -856,8 +887,17 @@ impl NewsPanel {
                         "{count} countries",
                         &mut self.countries,
                     ),
+                    (
+                        "news_markets",
+                        "All markets",
+                        "{count} markets",
+                        &mut self.markets,
+                    ),
                 ] {
-                    if choices.is_empty() || (id == "news_symbols" && self.market) {
+                    if choices.is_empty()
+                        || (id == "news_symbols" && self.market)
+                        || (id == "news_markets" && !self.market)
+                    {
                         continue;
                     }
                     let count = choices.iter().filter(|(_, on)| *on).count();
@@ -866,6 +906,10 @@ impl NewsPanel {
                     } else {
                         l10n::format_text(ui.ctx(), some, &[("count", count.to_string().as_str())])
                     };
+                    // Squeezed into the end of a full row, a dropdown would widen the panel.
+                    if ui.available_size_before_wrap().x < 64.0 {
+                        ui.end_row();
+                    }
                     dropdown(ui, id, &text, |ui| {
                         for (value, on) in choices.iter_mut() {
                             ui.checkbox(on, l10n::text(ui.ctx(), value.as_str()));
@@ -885,6 +929,7 @@ impl NewsPanel {
                     self.topics.clone(),
                     self.providers.clone(),
                     self.countries.clone(),
+                    self.markets.clone(),
                 )
         {
             self.refresh();
@@ -1923,5 +1968,98 @@ mod tests {
         h.run_steps(3);
         h.get_by_role_and_label(egui::Role::Button, "First");
         assert!(h.query_by_label("Previous").is_none());
+    }
+
+    /// Guards the markets of the whole market's stories: they reach the list query only in that
+    /// scope, a saved view and an alert keep them, and a panel restored from the same storage
+    /// asks for them again.
+    #[test]
+    fn a_chosen_market_narrows_whole_market_queries_views_and_alerts() {
+        fn panel(feed: &Arc<Feed>, documents: &Arc<Documents>) -> NewsPanel {
+            let mut panel = NewsPanel::new();
+            panel.set_symbol("AAA");
+            panel.set_markets(["stocks".into(), "crypto".into()]);
+            panel.set_storage(documents.clone());
+            panel.set_feed(feed.clone());
+            panel
+        }
+        let feed = Arc::new(Feed::default());
+        let documents = Arc::new(Documents::default());
+        // The symbols and markets of each request since the last call.
+        let queries = || -> Vec<(Vec<String>, Vec<String>)> {
+            std::mem::take(&mut *feed.0.lock().unwrap())
+                .into_iter()
+                .map(|(query, _)| (query.symbols, query.markets))
+                .collect()
+        };
+        let stored = || {
+            let document = documents.0.lock().unwrap()["news"].clone();
+            let mut document: serde_json::Value = serde_json::from_str(&document).unwrap();
+            document["template"].take()
+        };
+        let mut h = Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, panel: &mut NewsPanel| {
+                    panel.poll(ui.ctx());
+                    panel.show(ui);
+                },
+                panel(&feed, &documents),
+            );
+        h.run_steps(3);
+        let aaa = (vec!["AAA".to_owned()], Vec::new());
+        let crypto = (Vec::new(), vec!["crypto".to_owned()]);
+        assert_eq!(queries(), std::slice::from_ref(&aaa));
+        assert!(h.query_by_label("All markets").is_none());
+
+        for label in ["Market", "All markets", "crypto"] {
+            h.get_by_label(label).click();
+            h.run_steps(3);
+        }
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(queries(), [(Vec::new(), Vec::new()), crypto.clone()]);
+        h.get_by_label("1 markets");
+
+        *h.state_mut().name.query_mut() = "Coins".into();
+        h.run_steps(3);
+        h.get_by_label("Create alert").click();
+        h.run_steps(3);
+        assert_eq!(
+            stored()["views"]["Coins"],
+            json!({
+                "market": true,
+                "symbols": [],
+                "topics": [],
+                "providers": [],
+                "countries": [],
+                "markets": ["crypto"],
+            })
+        );
+        assert_eq!(
+            stored()["alerts"]["Coins"]["view"]["markets"],
+            json!(["crypto"])
+        );
+        assert_eq!(
+            queries(),
+            std::slice::from_ref(&crypto),
+            "the alert's request"
+        );
+
+        // The followed symbol's stories leave the markets out; the alert keeps them.
+        h.get_by_label("AAA").click();
+        h.run_steps(3);
+        assert_eq!(queries(), [aaa.clone(), crypto.clone()]);
+
+        let mut restored = panel(&feed, &documents);
+        assert_eq!(queries(), [aaa]);
+        for _ in 0..3 {
+            restored.poll(&egui::Context::default());
+        }
+        assert_eq!(
+            queries(),
+            [crypto.clone(), crypto],
+            "the view's and the alert's"
+        );
     }
 }

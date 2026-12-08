@@ -1133,6 +1133,7 @@ impl DemoApp {
             panel.set_countries(feeds::COUNTRIES.map(String::from));
             panel.set_topics(["Markets".into()]);
             panel.set_providers(["Demo Wire".into()]);
+            panel.set_markets(feeds::exchanges());
         }
         app.calendar.set_feed(app.live.clone());
         app.calendar.set_add_to_calendar_visible(true);
@@ -6087,6 +6088,34 @@ mod tests {
         let story = feeds::news(&query, h.state().live.now()).remove(0);
         h.get_by_role_and_label(egui::Role::Label, &story.headline);
         h.get_by_role_and_label(egui::Role::Button, "Next");
+    }
+
+    /// Guards the demo's markets: one market narrows the whole market's headlines.
+    #[test]
+    fn calendar_news_demo_follows_one_market() {
+        let mut h = calendar_news_harness(SidePanel::News);
+        h.run_steps(5);
+        for label in ["Market", "All markets"] {
+            h.get_by_label(label).click();
+            h.run_steps(3);
+        }
+        h.get_by_role_and_label(egui::Role::CheckBox, "Crypto")
+            .click();
+        h.run_steps(3);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(5);
+        let now = h.state().live.now();
+        let mut query = egui_charts::data::NewsQuery::new(50);
+        query.markets = vec!["Crypto".into()];
+        let crypto = feeds::news(&query, now);
+        h.get_by_role_and_label(egui::Role::Button, &crypto[0].headline);
+        query.markets.clear();
+        query.symbols = vec!["STOCKA".into()];
+        let stock = &feeds::news(&query, now)[0];
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, &stock.headline)
+                .is_none()
+        );
     }
 
     #[test]
