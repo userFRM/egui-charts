@@ -2700,6 +2700,168 @@ mod tests {
     }
 
     #[test]
+    fn svg_keeps_small_mesh_triangles_and_rejects_non_linear_colour() {
+        use egui::{Color32, Mesh, Pos2, pos2};
+        let ctx = egui::Context::default();
+        let mut chart = crate::widget::test_frames::chart(&[10.0], &[12.0]);
+        crate::widget::test_frames::frame(&ctx, &mut chart, 0.0, vec![]);
+        let export = |colors: [Color32; 3]| {
+            chart.export_layout_svg(&ctx, &Default::default(), |ui, _| {
+                let mut mesh = Mesh::default();
+                for (points, colors) in [
+                    (
+                        [Pos2::ZERO, Pos2::ZERO, pos2(1.0, 1.0)],
+                        [Color32::RED, Color32::GREEN, Color32::BLUE],
+                    ),
+                    (
+                        [Pos2::ZERO, pos2(1.0, 1.0), pos2(2.0, 2.0)],
+                        [Color32::RED; 3],
+                    ),
+                    ([Pos2::ZERO, pos2(0.00001, 0.0), pos2(0.0, 0.00001)], colors),
+                ] {
+                    let start = mesh.vertices.len() as u32;
+                    for (pos, color) in points.into_iter().zip(colors) {
+                        mesh.colored_vertex(pos, color);
+                    }
+                    mesh.add_triangle(start, start + 1, start + 2);
+                }
+                ui.painter().add(egui::Shape::mesh(mesh));
+            })
+        };
+        let svg = export([Color32::RED, Color32::RED, Color32::TRANSPARENT]).unwrap();
+        assert_eq!(svg.matches("<polygon ").count(), 1);
+        assert!(svg.contains(r#"fill="url(#g"#) && svg.contains(r#"stop-color="rgb(255,0,0)""#));
+        assert!(matches!(
+            export([Color32::RED, Color32::GREEN, Color32::BLUE]),
+            Err(ExportError::Unsupported(reason)) if reason.contains("vertex colours")
+        ));
+    }
+
+    #[test]
+    fn svg_keeps_both_baseline_fills_across_crossings() {
+        use crate::model::{BaselineLevel, ChartType};
+        use crate::widget::test_frames::{chart, frame};
+        use egui::Color32;
+        let ctx = egui::Context::default();
+        let mut chart = chart(&[95.0], &[100.0, 110.0]);
+        // Without PNG embedding, omit the price-axis settings icon from this vector fixture.
+        if cfg!(all(feature = "icons", not(feature = "png-export"))) {
+            chart.config_mut().show_right_axis = false;
+        }
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        chart.set_chart_type(ChartType::Baseline);
+        let mut params = chart.chart_type_params().clone();
+        params.baseline = BaselineLevel::Price(105.0);
+        params.styles.baseline.above_fill = Color32::RED;
+        params.styles.baseline.below_fill = Color32::BLUE;
+        params.styles.baseline.above_fill_at_base = Some(Color32::TRANSPARENT);
+        params.styles.baseline.below_fill_at_base = Some(Color32::TRANSPARENT);
+        chart.set_chart_type_params(params);
+        frame(&ctx, &mut chart, 0.1, vec![]);
+        frame(&ctx, &mut chart, 0.2, vec![]);
+        let svg = chart
+            .export_svg(
+                &ctx,
+                &ImageExportOptions {
+                    size: [900, 600],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fills = svg
+            .split("fill=\"url(#")
+            .skip(1)
+            .filter_map(|paint| paint.split_once(')').map(|(id, _)| id));
+        for color in ["rgb(255,0,0)", "rgb(0,0,255)"] {
+            let stop = format!(r#"stop-color="{color}""#);
+            assert!(
+                fills.clone().any(|id| {
+                    svg.split_once(&format!(r#"<linearGradient id="{id}""#))
+                        .and_then(|(_, gradient)| gradient.split_once("</linearGradient>"))
+                        .is_some_and(|(gradient, _)| gradient.contains(&stop))
+                }),
+                "no painted Baseline fill uses {color}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ui")]
+    fn svg_paints_every_built_in_drawing_after_cached_frames() {
+        use crate::drawings::{Drawing, DrawingToolType as T};
+        use crate::widget::test_frames::{chart, frame};
+        use resvg::tiny_skia::{Pixmap, Transform};
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let picture = "bytes://test/drawing.svg";
+        ctx.include_bytes(picture, br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"><rect width="12" height="8" fill="red"/></svg>"#.as_slice());
+        let mut chart = chart(&[95.0, 99.0], &[110.0, 105.0]);
+        chart.set_visible_bars(65);
+        let anchors = [102., 106., 100., 104., 101., 105., 103.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, price)| (chart.bars(SeriesId::MAIN)[54 + 4 * i].time, price))
+            .collect::<Vec<_>>();
+        let options = ImageExportOptions {
+            size: [900, 600],
+            include_title: false,
+            include_timestamp: false,
+            ..Default::default()
+        };
+        let painted = |svg: &str| {
+            let tree = resvg::usvg::Tree::from_str(svg, &Default::default()).unwrap();
+            // Compare the plot interior, not labels, axes or the drawing toolbar.
+            let mut pixels = Pixmap::new(360, 215).unwrap();
+            resvg::render(
+                &tree,
+                Transform::from_scale(0.5, 0.5).post_translate(-30.0, -30.0),
+                &mut pixels.as_mut(),
+            );
+            pixels
+        };
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        frame(&ctx, &mut chart, 0.1, vec![]);
+        let control = painted(&chart.export_svg(&ctx, &options).unwrap());
+        let candle = chart.config().bullish_color.to_array();
+        for (i, &tool) in T::all().iter().filter(|tool| !tool.is_cursor()).enumerate() {
+            let mut drawing = Drawing::new(0, tool);
+            match tool {
+                T::Image => drawing.text = Some(picture.into()),
+                T::TextLabel | T::AnchoredText | T::FontIcon => drawing.text = Some("A".into()),
+                _ => {}
+            }
+            let count = match tool {
+                T::LongPos | T::ShortPos | T::BarsPattern | T::Curve => 3,
+                T::DoubleCurve => 4,
+                _ => tool.required_points().unwrap_or(anchors.len()),
+            };
+            let id = chart
+                .create_drawing(drawing, &anchors[..count])
+                .unwrap_or_else(|e| panic!("{tool:?}: {e}"));
+            frame(&ctx, &mut chart, i as f64 + 0.2, vec![]);
+            frame(&ctx, &mut chart, i as f64 + 0.3, vec![]);
+            let svg = chart
+                .export_svg(&ctx, &options)
+                .unwrap_or_else(|e| panic!("{tool:?}: {e}"));
+            let pixels = painted(&svg);
+            assert!(
+                pixels.data().as_chunks::<4>().0.contains(&candle),
+                "{tool:?}: missing series"
+            );
+            if matches!(tool, T::TextLabel | T::AnchoredText | T::FontIcon) {
+                // The SVG parser used here does not rasterize text.
+                assert!(svg.contains(">A</text>"), "{tool:?}: missing glyph");
+            } else {
+                assert!(
+                    pixels.data() != control.data(),
+                    "{tool:?}: no drawing paint"
+                );
+            }
+            chart.drawings_mut().delete_drawing(id);
+        }
+    }
+
+    #[test]
     #[cfg(feature = "png-export")]
     fn svg_images_apply_the_options_and_report_what_they_cannot_hold() {
         use crate::widget::test_frames::{chart, frame};
