@@ -62,7 +62,8 @@
 //! the rating of each group the basis uses, each cell on its rating colour, followed by coverage.
 //! Other intervals default to 1h, 4h, 1D, 1W and 1M, with the rows of 1D, 1W and 1M on; a slot
 //! left at Chart interval or turned off adds no row.
-//! Host-supplied histories are requested from 2000 periods before the latest rated bar. The plot
+//! The table opens at the middle right in small text; its Auto size takes the largest of normal,
+//! small and tiny text at which it fits its pane. Host-supplied histories are requested from 2000 periods before the latest rated bar. The plot
 //! can wait for interval close while the table's first row shows the latest rating.
 
 use crate::model::{Bar, Timeframe};
@@ -92,6 +93,16 @@ const TABLE_TIMEFRAMES: [Option<Timeframe>; 5] = [
 
 /// Which default table intervals add a row: the day, week and month.
 const TABLE_ROWS: [bool; 5] = [false, false, true, true, true];
+
+/// The table's text sizes: the fixed ones, smallest first, then the largest that fits.
+const TABLE_SIZES: [TableTextSize; 6] = [
+    TableTextSize::Tiny,
+    TableTextSize::Small,
+    TableTextSize::Normal,
+    TableTextSize::Large,
+    TableTextSize::Huge,
+    TableTextSize::Auto,
+];
 
 /// Periods of a table interval before the latest bar from which its bars are requested: the
 /// 200 bars of the slowest average where the market trades a tenth of the time.
@@ -377,8 +388,8 @@ impl TechnicalRatings {
             trend_average: None,
             table_rows: TABLE_ROWS,
             table_timeframes: TABLE_TIMEFRAMES,
-            table_position: TablePosition::BottomRight,
-            table_size: TableTextSize::Normal,
+            table_position: TablePosition::MiddleRight,
+            table_size: TableTextSize::Small,
             table_strong_buy_color: palette::BLUE,
             table_buy_color: Color32::from_rgb(91, 156, 246),
             table_neutral_color: palette::DISABLED,
@@ -620,9 +631,14 @@ impl TechnicalRatings {
     fn count_steps(&mut self, from: usize) {
         self.steps.truncate(from);
         for bar in self.steps.len()..self.values.len() {
-            let before = bar.checked_sub(1).map_or([0; 3], |before| self.steps[before]);
+            let before = bar
+                .checked_sub(1)
+                .map_or([0; 3], |before| self.steps[before]);
             let steps = std::array::from_fn(|line| {
-                let Some(value) = self.values.value(line, bar).filter(|value| value.abs() > 0.1)
+                let Some(value) = self
+                    .values
+                    .value(line, bar)
+                    .filter(|value| value.abs() > 0.1)
                 else {
                     return 0;
                 };
@@ -769,7 +785,7 @@ impl Indicator for TechnicalRatings {
         table_rows[4]: toggle("Show table interval 5"),
         table_timeframes[4]: timeframe("Table interval 5"),
         table_position: choice("Table position", TablePosition::ALL),
-        table_size: choice("Table size", TableTextSize::ALL),
+        table_size: choice("Table size", TABLE_SIZES),
         table_strong_buy_color: color("Strong buy colour"),
         table_buy_color: color("Buy colour"),
         table_neutral_color: color("Neutral colour"),
@@ -1005,7 +1021,10 @@ impl Indicator for TechnicalRatings {
             strong_sell
         };
         let color = neutral.lerp_to_gamma(endpoint, (value.abs() / 0.2).min(1.0) as f32);
-        let count = self.steps.get(bar).map_or(0, |steps| u32::from(steps[line]));
+        let count = self
+            .steps
+            .get(bar)
+            .map_or(0, |steps| u32::from(steps[line]));
         // Half opacity and a tenth more per step, rounded half up.
         Some(color.gamma_multiply_u8(((255 * (50 + 10 * count) + 50) / 100) as u8))
     }
@@ -1803,6 +1822,22 @@ mod tests {
         assert_eq!(requested(&study), [Timeframe::Week1, Timeframe::Month1]);
         study.set_input("table_rows [0]", Toggle(true)).unwrap();
         assert_eq!(requested(&study), [Timeframe::Week1, Timeframe::Month1]);
+        // The table opens at the middle right in small text, and offers Auto as its last size.
+        study.calculate(&[]);
+        let table_at = study.table().unwrap();
+        assert_eq!(
+            (table_at.position, table_at.text_size),
+            (TablePosition::MiddleRight, TableTextSize::Small)
+        );
+        let sizes = study
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == "table_size")
+            .unwrap()
+            .kind;
+        assert!(
+            matches!(&sizes, crate::studies::InputKind::Choice(labels) if labels.last().map(String::as_str) == Some("Auto"))
+        );
         for (id, value) in [
             ("table_rows [1]", Toggle(true)),
             ("table_rows [2]", Toggle(true)),

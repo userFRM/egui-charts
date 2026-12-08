@@ -15536,6 +15536,7 @@ mod tests {
     #[test]
     fn technical_ratings_colours_reach_the_demo() {
         use eframe::App;
+        use egui::accesskit::Toggled;
         use egui::{Color32, Role};
         use egui_charts::studies::InputValue;
 
@@ -15588,6 +15589,9 @@ mod tests {
         };
         // 60 flat bars, 199 unit steps and one of three. Rising, the averages and the summary rate
         // strong buy and the oscillators buy; falling, strong sell and sell; flat, all neutral.
+        // On the steady run every vote holds, so the summary repeats, (1 + 3/11) / 2 rising and
+        // (-1 - 2/11) / 2 falling, and the last step adds a Momentum vote that strengthens it:
+        // the latest column is at full opacity.
         let start: chrono::DateTime<chrono::Utc> = "2026-11-18T15:30:00Z".parse().unwrap();
         let bars = |direction: i32| {
             (0..260)
@@ -15637,6 +15641,15 @@ mod tests {
                 h.get_by_label("Technical Ratings").click();
                 h.run_steps(5);
                 h.state_mut().indicator_dialog.close();
+                // Each table interval has its own switch: the day, week and month rows are on.
+                open(&mut h, "Inputs");
+                for (row, on) in [false, false, true, true, true].into_iter().enumerate() {
+                    let name = format!("Show table interval {}", row + 1);
+                    let node = h.get_by_role_and_label(Role::CheckBox, &name);
+                    let toggled = if on { Toggled::True } else { Toggled::False };
+                    assert_eq!(node.accesskit_node().toggled(), Some(toggled), "{name}");
+                }
+                close(&mut h, "Cancel");
                 // Strong buy, buy, neutral, strong sell and sell, as declared until edited.
                 let mut colors = [
                     Color32::from_rgb(41, 98, 255),
@@ -15666,9 +15679,9 @@ mod tests {
                     colors[at] = color;
                     let [strong_buy, buy, neutral, strong_sell, sell] = colors;
                     let expected = match direction {
-                        1 => ([strong_buy, buy, strong_buy], shaded(0, 153, 0, 153)),
+                        1 => ([strong_buy, buy, strong_buy], shaded(0, 255, 0, 255)),
                         0 => ([neutral; 3], shaded(0, 0, 128, 128)),
-                        _ => ([strong_sell, sell, strong_sell], shaded(153, 0, 0, 153)),
+                        _ => ([strong_sell, sell, strong_sell], shaded(255, 0, 0, 255)),
                     };
                     assert_eq!(drawn(&h), (expected.0.to_vec(), expected.1), "{name}");
                 }
@@ -15677,7 +15690,7 @@ mod tests {
                 open(&mut h, "Inputs");
                 pick(&mut h, "Strong sell colour", Color32::WHITE);
                 let cells = vec![Color32::WHITE, Color32::MAGENTA, Color32::WHITE];
-                assert_eq!(drawn(&h), (cells.clone(), shaded(153, 153, 153, 153)));
+                assert_eq!(drawn(&h), (cells.clone(), shaded(255, 255, 255, 255)));
                 h.get_by_label("Style").click();
                 h.run_steps(2);
                 pick(&mut h, "Summary", orange);
@@ -15703,7 +15716,7 @@ mod tests {
                     .set_input("original_columns", InputValue::Toggle(true))
                     .unwrap();
                 h.run_steps(2);
-                assert_eq!(drawn(&h), (applied.0.clone(), shaded(146, 40, 32, 153)));
+                assert_eq!(drawn(&h), (applied.0.clone(), shaded(244, 67, 54, 255)));
                 let original = "Original column colours";
                 open(&mut h, "Inputs");
                 h.get_by_role_and_label(Role::CheckBox, original)

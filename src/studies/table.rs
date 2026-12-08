@@ -133,10 +133,13 @@ pub enum TableTextSize {
     Large,
     /// 18 points.
     Huge,
+    /// The largest of Normal, Small and Tiny at which the table's cells fit within its size
+    /// without scrolling, Tiny when none does.
+    Auto,
 }
 
 impl TableTextSize {
-    /// Every size, smallest first.
+    /// Every fixed size, smallest first.
     pub const ALL: [Self; 5] = [
         Self::Tiny,
         Self::Small,
@@ -145,12 +148,12 @@ impl TableTextSize {
         Self::Huge,
     ];
 
-    /// The font size in points.
+    /// The font size in points. `Auto` gives its largest size, Normal's.
     pub fn points(self) -> f32 {
         match self {
             Self::Tiny => 8.0,
             Self::Small => 10.0,
-            Self::Normal => 11.0,
+            Self::Normal | Self::Auto => 11.0,
             Self::Large => 14.0,
             Self::Huge => 18.0,
         }
@@ -164,6 +167,7 @@ impl TableTextSize {
             Self::Normal => "Normal",
             Self::Large => "Large",
             Self::Huge => "Huge",
+            Self::Auto => "Auto",
         }
     }
 }
@@ -189,9 +193,6 @@ pub(crate) fn paint(
     let above = usize::from(caption);
     let painter = ui.painter().clone();
     let theme = ui.active_theme();
-    let font = FontId::proportional(table.text_size.points());
-    // Rows are twice the font size high: 22 points at the normal size.
-    let mut row_height = 2.0 * table.text_size.points();
     let text = |cell: &StudyCell| match cell {
         StudyCell::Text(text) => text.clone(),
         StudyCell::Percent(Some(value)) if value.is_finite() => {
@@ -203,49 +204,69 @@ pub(crate) fn paint(
         }
         StudyCell::Percent(_) => "N/A".into(),
     };
-    let mut widths: Vec<_> = table
-        .columns
-        .iter()
-        .map(|column| {
-            painter
-                .layout_no_wrap(column.clone(), font.clone(), theme.ui.text)
-                .size()
-                .x
-                + 16.0
-        })
-        .collect();
-    for row in &table.rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = width.max(
-                painter
-                    .layout_no_wrap(text(cell), font.clone(), theme.ui.text)
-                    .size()
-                    .x
-                    + 16.0,
-            );
-        }
-    }
-    let mut width = widths.iter().sum::<f32>();
-    let mut height = row_height * (table.rows.len() + 1 + above) as f32;
     let mut available = rect.shrink(8.0);
     available.min.y += 24.0;
     if !available.is_positive() || rect.height() < 44.0 {
         return Rect::from_min_size(rect.min, egui::Vec2::ZERO);
     }
-    let title_width = if caption {
-        painter
-            .layout_no_wrap(table.title.clone(), font.clone(), theme.ui.text)
-            .size()
-            .x
-            + 16.0
-    } else {
-        0.0
-    };
     // A share of 0 or less, or NaN, fits the cells.
     let shares = (
         table.width.filter(|share| *share > 0.0),
         table.height.filter(|share| *share > 0.0),
     );
+    // Each column's width and the caption's at a text size.
+    let measure = |size: TableTextSize| {
+        let font = FontId::proportional(size.points());
+        let width = |text: String| {
+            painter
+                .layout_no_wrap(text, font.clone(), theme.ui.text)
+                .size()
+                .x
+                + 16.0
+        };
+        let mut widths: Vec<_> = table.columns.iter().cloned().map(width).collect();
+        for row in &table.rows {
+            for (column, cell) in widths.iter_mut().zip(row) {
+                *column = column.max(width(text(cell)));
+            }
+        }
+        let title_width = if caption {
+            width(table.title.clone())
+        } else {
+            0.0
+        };
+        (widths, title_width)
+    };
+    let lines = (table.rows.len() + 1 + above) as f32;
+    let text_size = match table.text_size {
+        TableTextSize::Auto => {
+            let room = vec2(
+                shares
+                    .0
+                    .map_or(available.width(), |share| rect.width() * share)
+                    .min(available.width()),
+                shares
+                    .1
+                    .map_or(available.height(), |share| rect.height() * share)
+                    .min(available.height()),
+            );
+            [TableTextSize::Normal, TableTextSize::Small]
+                .into_iter()
+                .find(|size| {
+                    let (widths, title_width) = measure(*size);
+                    widths.iter().sum::<f32>().max(title_width) <= room.x
+                        && 2.0 * size.points() * lines <= room.y
+                })
+                .unwrap_or(TableTextSize::Tiny)
+        }
+        size => size,
+    };
+    let font = FontId::proportional(text_size.points());
+    // Rows are twice the font size high: 22 points at the normal size.
+    let mut row_height = 2.0 * text_size.points();
+    let (mut widths, title_width) = measure(text_size);
+    let mut width = widths.iter().sum::<f32>();
+    let mut height = row_height * lines;
     let size = vec2(
         shares
             .0
@@ -448,6 +469,59 @@ pub(crate) fn paint(
 #[cfg(all(test, feature = "widget"))]
 mod tests {
     use super::*;
+
+    /// An Auto table takes the largest of the normal, small and tiny sizes whose rows fit the
+    /// pane: four rows, the heading and the caption are 132, 120 and 96 points high at 11, 10
+    /// and 8 points, in a pane whose room is its height less 40.
+    #[test]
+    fn auto_text_takes_the_largest_size_that_fits() {
+        use egui::{Rect, Shape, vec2};
+
+        let table = StudyTable {
+            title: "Technical Ratings".into(),
+            columns: [
+                "Interval",
+                "Moving averages",
+                "Oscillators",
+                "Summary",
+                "Coverage",
+            ]
+            .map(String::from)
+            .to_vec(),
+            rows: ["1h", "1D", "1W", "1M"]
+                .map(|interval| {
+                    [interval, "Buy", "Neutral", "Buy", "96%"]
+                        .map(|text| StudyCell::Text(text.into()))
+                        .to_vec()
+                })
+                .to_vec(),
+            text_size: TableTextSize::Auto,
+            ..Default::default()
+        };
+        for (height, points) in [(172.0, 11.0), (171.0, 10.0), (159.0, 8.0), (120.0, 8.0)] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, height));
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    paint(ui, rect, &table, ui.scope_id().with("table"));
+                },
+            );
+            let size = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if text.galley.text() == "Coverage" => {
+                        Some(text.galley.job.sections[0].format.font_id.size)
+                    }
+                    _ => None,
+                });
+            assert_eq!(size, Some(points), "{height}");
+        }
+    }
 
     /// A narrow or short pane keeps overflowing columns and years within a scrollable table that
     /// fills it, at the table's text size. Only a table at the bottom takes the space below the

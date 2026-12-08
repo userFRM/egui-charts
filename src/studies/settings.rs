@@ -4155,14 +4155,18 @@ mod tests {
         let interval = |timeframe| InputValue::Timeframe(Some(timeframe));
         let mut rsi = ConfiguredStudy::new(Box::new(super::super::RSI::default()));
         rsi.set_timeframe(Timeframe::Min5);
-        rsi.set_input("calculation_timeframe", interval(Timeframe::Min1)).unwrap();
+        rsi.set_input("calculation_timeframe", interval(Timeframe::Min1))
+            .unwrap();
         for (study, wait) in [(&study, false), (&rsi, true)] {
             let input = study
                 .inputs()
                 .into_iter()
                 .find(|input| input.id == "wait_for_close")
                 .unwrap();
-            assert_eq!((input.value, input.default), (InputValue::Toggle(wait), InputValue::Toggle(wait)));
+            assert_eq!(
+                (input.value, input.default),
+                (InputValue::Toggle(wait), InputValue::Toggle(wait))
+            );
         }
         assert!(matches!(
             study.set_input("calculation_timeframe", interval(Timeframe::Min1)),
