@@ -202,10 +202,11 @@ pub fn render_tooltip_with_options(
 /// The horizontal value's row is labelled with the scale's [`HorizontalScale::value_name`],
 /// or not at all.
 /// The `instrument`'s symbol heads the grid.
-/// Held values use the horizontal value, OHLC and total volume instead of the hover change row;
-/// study rows follow while `show_indicators` is on. Their card sits beside the bar centred at
-/// `hover_pos.x`, 15 px from that line or clear of the `bar_spacing` slot when it is wider, on
-/// the right unless only the left has room, with its top at the pointer and values in semibold.
+/// Held values list the same rows as hover values, each behind its switch; the caller leaves
+/// volume plot details out of held study rows unless `show_volume_details` is on. The held
+/// card sits beside the bar centred at `hover_pos.x`, 15 px from that line or clear of the
+/// `bar_spacing` slot when it is wider, on the right unless only the left has room, with its
+/// top at the pointer and values in semibold.
 pub fn render_floating_tooltip(
     painter: &Painter,
     hover_pos: Pos2,
@@ -230,7 +231,7 @@ pub fn render_floating_tooltip(
     };
     let mut rows = Vec::new();
 
-    if options.show_time || options.on_long_press {
+    if options.show_time {
         rows.push((
             scale.value_name().unwrap_or_default(),
             scale.format_crosshair(candle.time, bar_seconds),
@@ -244,7 +245,7 @@ pub fn render_floating_tooltip(
         rows.push(("Close", price(candle.close)));
     }
 
-    if options.show_change && !options.on_long_press {
+    if options.show_change {
         let reference = previous_close.unwrap_or(candle.open);
         let change = candle.close - reference;
         let change_pct = percent_change(reference, candle.close);
@@ -1277,7 +1278,6 @@ mod tests {
                             None,
                             &TooltipOptions {
                                 on_long_press: held,
-                                show_time: !held,
                                 ..Default::default()
                             },
                             egui::Color32::GREEN,
@@ -1300,7 +1300,7 @@ mod tests {
                             .step_by(2)
                             .take(6)
                             .collect();
-                        assert_eq!(labels, ["Time", "Open", "High", "Low", "Close", "Vol"]);
+                        assert_eq!(labels, ["Time", "Open", "High", "Low", "Close", "Change"]);
                     }
                     let mut labels = 0;
                     for shape in shapes {
@@ -1437,7 +1437,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(weights.len(), 12, "{case}");
+            assert_eq!(weights.len(), 14, "{case}");
             for row in weights.chunks(2) {
                 assert_eq!(row, [false, true], "{case}");
             }

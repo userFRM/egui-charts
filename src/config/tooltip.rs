@@ -65,7 +65,8 @@ pub struct TooltipOptions {
     pub enabled: bool,
 
     /// Show values beside the bar only while the primary button is held, instead of on hover.
-    /// Touch follows this only while `touch_long_press` is off.
+    /// Held values follow the same field switches as hover values. Touch follows this only
+    /// while `touch_long_press` is off.
     pub on_long_press: bool,
 
     /// Show touch values after a long press. A touch held still for `long_press_delay` shows
@@ -114,7 +115,7 @@ pub struct TooltipOptions {
     /// Show price change (absolute and percentage)
     pub show_change: bool,
 
-    /// Show ts
+    /// Show the bar's horizontal value: its time on a time scale.
     pub show_time: bool,
 
     /// Show the values of visible study plots in the floating and tracking readouts.

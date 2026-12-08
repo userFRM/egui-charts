@@ -1101,8 +1101,8 @@ fn held_values_follow_press_release_and_switch() {
                         volume_details && cfg!(feature = "studies"),
                         "volume study details are opt-in"
                     );
-                    assert!(labels.contains(&"Time"));
-                    assert!(!labels.contains(&"Change"));
+                    assert!(!labels.contains(&"Time"));
+                    assert!(labels.contains(&"Change"));
                     assert!(labels.contains(&"Vol"));
                     #[cfg(feature = "studies")]
                     {
@@ -1135,10 +1135,11 @@ fn held_values_follow_press_release_and_switch() {
 }
 
 /// The floating and the tracking readout, hovered or held, list study rows only while their
-/// Studies switch is on, and keep their other fields while it is off.
+/// Studies switch is on; the floating readout lists the time and change rows only while Time
+/// and Change are on. Other fields stay.
 #[cfg(feature = "studies")]
 #[test]
-fn readout_study_rows_follow_the_studies_switch() {
+fn readout_rows_follow_their_switches() {
     use crate::config::TooltipMode;
     for mode in [TooltipMode::Floating, TooltipMode::Tracking] {
         for held in [false, true] {
@@ -1152,9 +1153,18 @@ fn readout_study_rows_follow_the_studies_switch() {
             frame(&ctx, &mut chart, 0.0, vec![]);
             let map = chart.get_chart_mapping();
             let pos = Pos2::new(map.idx_to_x(50), map.rect.center().y);
-            for (step, studies) in [true, false, true].into_iter().enumerate() {
+            for (step, (studies, time, change)) in [
+                (true, false, true),
+                (false, true, false),
+                (true, false, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let mut options = chart.chart_options().clone();
                 options.tooltip.show_indicators = studies;
+                options.tooltip.show_time = time;
+                options.tooltip.show_change = change;
                 chart.set_chart_options(options);
                 let mut events = vec![Event::PointerMoved(pos)];
                 if held {
@@ -1184,6 +1194,10 @@ fn readout_study_rows_follow_the_studies_switch() {
                         .any(|text| text == "Open" || text.contains("O: ")),
                     "{case}"
                 );
+                if mode == TooltipMode::Floating {
+                    assert_eq!(texts.iter().any(|text| text == "Time"), time, "{case}");
+                    assert_eq!(texts.iter().any(|text| text == "Change"), change, "{case}");
+                }
             }
         }
     }
@@ -1570,9 +1584,9 @@ fn touch_readout_tracks_and_exits_without_following_the_live_edge() {
                             "study {label}: {mode:?}, panes {panes}, time {time}"
                         );
                     }
-                    // The held layout has no change row; the mouse hover card below has one.
+                    // The held layout lists the change row, as the mouse hover card below does.
                     assert!(
-                        !painted.iter().any(|shape| matches!(shape, Shape::Text(text)
+                        painted.iter().any(|shape| matches!(shape, Shape::Text(text)
                             if text.galley.text() == "Change")),
                         "held layout: {mode:?}, panes {panes}, time {time}"
                     );
