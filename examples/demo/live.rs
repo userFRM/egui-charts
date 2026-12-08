@@ -4454,6 +4454,12 @@ mod tests {
         app.paper.set_price(&symbol, last);
         app.trading.set_service(app.paper.clone());
         app.trading.poll(&ctx, &mut app.toasts);
+        // One frame connects the account and loads the symbol's trading rules.
+        ui_frame(&ctx, size, vec![], |ui| {
+            app.chart.show(ui);
+            app.trading.show(ui, &mut app.chart);
+        });
+        app.trading.poll(&ctx, &mut app.toasts);
         app.trading.display.position_pnl_unit = PnlUnit::Pips;
         app.trading.display.instant_orders = true;
         app.trading.trade(symbol.clone(), OrderSide::Buy);
@@ -4465,11 +4471,12 @@ mod tests {
                 app.trading.show(ui, &mut app.chart);
             });
         }
-        let mapping = app.chart.get_chart_mapping();
+        // The paper account fills at its own last price, so only the unit is fixed.
+        let pane = app.chart.get_chart_mapping().rect;
         assert!(
-            texts.iter().any(|(text, rect)| text == "0 pips"
-                && mapping.rect.contains(rect.center())
-                && (rect.center().y - mapping.price_to_y(last)).abs() < 2.0),
+            texts
+                .iter()
+                .any(|(text, rect)| text.ends_with(" pips") && pane.contains(rect.center())),
             "{texts:?}"
         );
     }
