@@ -16,7 +16,7 @@ use crate::model::{Bar, DataStatus, Instrument, Level1Quote, percent_change};
 use crate::painting::symbol_mark::paint_symbol_mark;
 use crate::scales::price_decimals;
 use crate::studies::Indicator;
-use crate::theme::ThemeExt;
+use crate::theme::{ThemeExt, contrast, readable_color};
 use egui::{Color32, FontId, ImageSource, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::sync::Arc;
 
@@ -521,12 +521,7 @@ impl<'a> Legend<'a> {
                 (true, false) => absolute,
                 _ => percent,
             };
-            layout.text(
-                text,
-                theme.text.ohlc,
-                colors.bar_color(change >= 0.0),
-                bounds.width(),
-            );
+            layout.field("", text, colors.bar_color(change >= 0.0));
         }
         // A compact legend already shows the change from the previous session's close.
         let session_change = compact
@@ -534,11 +529,10 @@ impl<'a> Legend<'a> {
             && (self.show_change || self.show_change_percent);
         if let Some((reference, last)) = self.day_change.filter(|_| !session_change) {
             let (change, absolute, percent) = change_text(reference, last);
-            layout.text(
+            layout.field(
+                "",
                 format!("{absolute} ({percent})"),
-                theme.text.ohlc,
                 colors.bar_color(change >= 0.0),
-                bounds.width(),
             );
         }
         // Values follow the title directly; the controls take the space after them on hover.
@@ -1384,10 +1378,27 @@ impl<'a> Layout<'a> {
         painter
     }
 
-    fn galley(&mut self, galley: Arc<egui::Galley>) {
+    fn galley(&mut self, galley: Arc<egui::Galley>, value_color: Option<Color32>) {
         let rect = self.reserve(galley.size());
-        self.content_painter(rect)
-            .galley(rect.min, galley, self.colors.text);
+        let ink = value_color.map_or(self.colors.text, |color| {
+            let at = rect.center();
+            let bg = (self.chart_background)(at);
+            let bg = self
+                .tint
+                .iter()
+                .find(|(area, _)| area.contains(at))
+                .map_or(bg, |(_, shade)| bg.blend(*shade));
+            if contrast(color, bg) >= 4.5 {
+                return color;
+            }
+            let towards = if contrast(Color32::BLACK, bg) >= 4.5 {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
+            readable_color(color, towards, &[bg], 4.5)
+        });
+        self.content_painter(rect).galley(rect.min, galley, ink);
     }
 
     fn text(&mut self, text: String, size: f32, color: Color32, max_width: f32) {
@@ -1398,24 +1409,30 @@ impl<'a> Layout<'a> {
             egui::text::LayoutJob::simple_singleline(text, FontId::proportional(size), color);
         job.wrap.max_width = max_width;
         job.wrap.max_rows = 1;
-        self.galley(self.painter.layout_job(job));
+        self.galley(self.painter.layout_job(job), None);
     }
 
     fn field(&mut self, label: &str, value: String, color: Color32) {
         let mut job = egui::text::LayoutJob::default();
         let font = FontId::proportional(self.painter.ctx().active_theme().text.ohlc);
+        if !label.is_empty() {
+            job.append(
+                label,
+                0.0,
+                egui::TextFormat::simple(
+                    font.clone(),
+                    self.painter.ctx().active_theme().ui.text_secondary,
+                ),
+            );
+        }
         job.append(
-            label,
+            &value,
             0.0,
-            egui::text::TextFormat::simple(
-                font.clone(),
-                self.painter.ctx().active_theme().ui.text_secondary,
-            ),
+            egui::TextFormat::simple(font, Color32::PLACEHOLDER),
         );
-        job.append(&value, 0.0, egui::text::TextFormat::simple(font, color));
         job.wrap.max_width = self.bounds.width();
         job.wrap.max_rows = 1;
-        self.galley(self.painter.layout_job(job));
+        self.galley(self.painter.layout_job(job), Some(color));
     }
 
     fn bar_color(&self, bar: &Bar) -> Color32 {
@@ -1456,6 +1473,73 @@ impl<'a> Layout<'a> {
 #[cfg(test)]
 mod mark_tests {
     use super::*;
+
+    #[test]
+    fn direction_values_keep_readable_ink_after_the_legend_wraps() {
+        for (width, bg, rising, shade) in [
+            (380.0, Color32::WHITE, false, None),
+            (900.0, Color32::WHITE, true, None),
+            (380.0, Color32::BLACK, false, None),
+            (180.0, Color32::BLACK, false, Some(Color32::WHITE)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut theme = crate::theme::Theme::light();
+            theme.chart.candle_up = Color32::from_rgb(0x26, 0xa6, 0x9a);
+            theme.chart.candle_down = Color32::from_rgb(0xf2, 0x36, 0x45);
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let seed = if rising {
+                theme.chart.candle_up
+            } else {
+                theme.chart.candle_down
+            };
+            let open = if rising { 98.0 } else { 102.0 };
+            let bar = Bar::new(chrono::DateTime::UNIX_EPOCH, open, 102.0, 98.0, 100.0, 1.0);
+            let plot = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 120.0));
+            let background = |_: Pos2| bg;
+            let shaded =
+                shade.map(|shade| (Rect::from_min_max(Pos2::new(0.0, 30.0), plot.max), shade));
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut legend = Legend::new("ABC", "1m", &bar);
+                legend.day_change = Some((open, bar.close));
+                legend.background = Some(&background);
+                legend.extended_hours = shaded.as_slice();
+                legend.show(ui, plot);
+            });
+            let mut count = 0;
+            for shape in &out.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let value = text.galley.text();
+                if ["C ", "O ", "H ", "L ", "Vol "]
+                    .iter()
+                    .any(|label| value.starts_with(label))
+                    || value.contains('%')
+                {
+                    let center = Rect::from_min_size(text.pos, text.galley.size()).center();
+                    let surface = shaded
+                        .filter(|(area, _)| area.contains(center))
+                        .map_or(bg, |(_, shade)| bg.blend(shade));
+                    let requested = text.galley.job.sections.last().unwrap().format.color;
+                    let ink = if requested == Color32::PLACEHOLDER {
+                        text.fallback_color
+                    } else {
+                        requested
+                    };
+                    assert!(
+                        contrast(ink, surface) >= 4.5,
+                        "{value}: {ink:?} on {surface:?}"
+                    );
+                    if contrast(seed, surface) >= 4.5 {
+                        assert_eq!(ink, seed);
+                    }
+                    count += 1;
+                }
+            }
+            assert_eq!(count, if width < 600.0 { 4 } else { 7 });
+            out.textures_delta.clear();
+        }
+    }
 
     /// Session and data glyphs have distinct shapes, readable contrast and accessible names.
     /// The status toggle leaves host marks and the logo independent.
@@ -2387,7 +2471,10 @@ mod layout_tests {
                 {
                     let sections = &field.galley.job.sections;
                     assert_eq!(sections[0].format.color, theme.ui.text_secondary);
-                    assert_eq!(sections[1].format.color, theme.chart.candle_up);
+                    assert!(crate::theme::contrast(field.fallback_color, theme.chart.bg) >= 4.5);
+                    if crate::theme::contrast(theme.chart.candle_up, theme.chart.bg) >= 4.5 {
+                        assert_eq!(field.fallback_color, theme.chart.candle_up);
+                    }
                 }
                 let idle: Vec<_> = text
                     .iter()
