@@ -1138,6 +1138,19 @@ impl ConfiguredStudy {
         self.study.as_ref()
     }
 
+    #[cfg(all(feature = "widget", feature = "studies"))]
+    pub(crate) fn rebind_historical_option_chain(
+        &mut self,
+        chain: crate::data::OptionChain,
+    ) -> bool {
+        if let Some(profile) = self.study.concrete_mut::<super::OptionsVolumeProfile>() {
+            return profile.rebind_historical_chain(chain);
+        }
+        self.study
+            .concrete_mut::<Self>()
+            .is_some_and(|inner| inner.rebind_historical_option_chain(chain))
+    }
+
     /// Only main-bar calculations can be regenerated from a trade checkpoint. In particular,
     /// an evicted prefix may have contributed to kept values that no longer follow from the
     /// retained bars alone.

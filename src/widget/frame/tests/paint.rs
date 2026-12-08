@@ -748,16 +748,16 @@ fn main_series_legend_actions_preserve_studies_and_comparisons() {
     let mut chart = chart(&[100.0], &[110.0]);
     let study = chart.add_indicator(Box::new(crate::studies::SMA::new(1)));
     let other = chart.add_series(SeriesOptions::default());
-    chart.apply_main_series_action(SeriesAction::ToggleVisibility);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::ToggleVisibility);
     assert!(!chart.is_main_series_visible());
-    chart.apply_main_series_action(SeriesAction::ToggleVisibility);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::ToggleVisibility);
     assert!(chart.is_main_series_visible());
-    chart.apply_main_series_action(SeriesAction::Settings);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::Settings);
     assert_eq!(
         chart.take_indicator_settings_request(),
         Some(SeriesId::MAIN)
     );
-    chart.apply_main_series_action(SeriesAction::Remove);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::Remove);
     assert!(!chart.main_series_present);
     assert!(chart.indicators().any(|(id, _)| id == study));
     assert!(chart.series_scale(other).is_some());
@@ -1108,6 +1108,28 @@ fn compact_legend_shows_the_close_and_day_change_unless_turned_off() {
     for text in ["C 102.75", "+2.38 (+2.37%)"] {
         assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
     }
+    // The readout's session change takes the place of Last day change, 103 - 100, on averaged
+    // candles and on an earlier bar alike, so one session change shows.
+    chart.config_mut().show_last_day_change = true;
+    for (chart_type, crosshair, change) in [
+        (crate::model::ChartType::Heikin, None, "+2.38 (+2.37%)"),
+        (
+            crate::model::ChartType::Candles,
+            Some((selected, 102.5)),
+            "+2.50 (+2.50%)",
+        ),
+    ] {
+        chart.set_chart_type(chart_type);
+        chart.set_crosshair_position(crosshair);
+        let texts = read(&mut chart, 450.0);
+        assert!(texts.iter().any(|shown| shown == change), "{texts:?}");
+        assert!(
+            !texts.iter().any(|shown| shown == "+3.00 (+3.00%)"),
+            "{change}: {texts:?}"
+        );
+    }
+    chart.set_crosshair_position(None);
+    chart.config_mut().show_last_day_change = false;
     chart.set_chart_type(crate::model::ChartType::Candles);
     let mut settings = crate::widget::settings::ChartSettingsState::from_chart(&chart);
     assert!(settings.status_line.compact_legend);
@@ -1194,6 +1216,191 @@ fn compact_legend_shows_the_close_and_day_change_unless_turned_off() {
             .status_line
             .compact_legend
     );
+}
+
+/// Before the first bar the status line shows the fields that need none: the symbol's title,
+/// its data status, host statuses and the overlay studies, without bar values.
+#[cfg(feature = "studies")]
+#[test]
+fn chart_without_bars_shows_the_status_line() {
+    use crate::model::{BarData, DataStatus, Instrument, Timeframe};
+    use crate::widget::{Chart, LegendStatus};
+    let mut chart = Chart::new(BarData::from_bars(Vec::new()));
+    chart.set_symbol("ABC");
+    chart.set_timeframe(Timeframe::Day1);
+    chart.set_instrument(Some(
+        Instrument::new("ABC").with_data_status(DataStatus::Delayed),
+    ));
+    chart.set_legend_statuses(&[LegendStatus::new(
+        "Halted",
+        egui::Color32::WHITE,
+        egui::Color32::DARK_RED,
+    )]);
+    chart.add_indicator(Box::new(crate::studies::SMA::new(20)));
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut chart, 0.0, vec![]);
+    let texts: Vec<_> = shapes(&ctx, &mut chart, 0.1, vec![])
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    for text in ["ABC · 1D", "D", "Halted", "No data available", "SMA"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    // The close, the open and the changes need a bar.
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.starts_with("C ") || text.starts_with("O ") || text.contains('%')),
+        "{texts:?}"
+    );
+}
+
+/// An added series in the price pane has a legend row that folds with the legend and offers
+/// hide, settings and remove; a hidden series keeps its row, without a value, to be shown again.
+#[test]
+fn added_series_rows_fold_and_toggle_in_the_legend() {
+    use crate::model::Bar;
+    use crate::widget::{Chart, SeriesId, SeriesOptions};
+    use egui::{Event, PointerButton};
+
+    /// One frame with `events`: the texts painted on the price pane and each labelled node.
+    fn step(
+        ctx: &egui::Context,
+        chart: &mut Chart,
+        events: Vec<Event>,
+    ) -> (Vec<String>, Vec<(String, Rect)>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(ctx.input(|input| input.time) + 0.1),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| chart.show(ui));
+            },
+        );
+        output.textures_delta.clear();
+        let right = chart.get_rendered_price_rect().right();
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.pos.x < right => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let nodes = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| Some((node.label()?.to_owned(), node.bounds()?)))
+            .map(|(label, b)| {
+                let min = Pos2::new(b.x0 as f32, b.y0 as f32);
+                (
+                    label,
+                    Rect::from_min_max(min, Pos2::new(b.x1 as f32, b.y1 as f32)),
+                )
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        (texts, nodes)
+    }
+    /// Moves the pointer to `at`, presses and releases there, and returns the next frame.
+    fn click(
+        ctx: &egui::Context,
+        chart: &mut Chart,
+        at: Pos2,
+    ) -> (Vec<String>, Vec<(String, Rect)>) {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        step(ctx, chart, vec![Event::PointerMoved(at)]);
+        step(ctx, chart, vec![button(true)]);
+        step(ctx, chart, vec![button(false)]);
+        step(ctx, chart, vec![])
+    }
+    let node = |nodes: &[(String, Rect)], label: &str| {
+        nodes
+            .iter()
+            .find(|(name, _)| name == label)
+            .unwrap_or_else(|| panic!("{label}: {nodes:?}"))
+            .1
+    };
+    let shows = |texts: &[String], text: &str| texts.iter().any(|shown| shown == text);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut chart = chart(&[100.0], &[110.0]);
+    let id = chart.add_series(SeriesOptions {
+        name: "CMP".into(),
+        ..Default::default()
+    });
+    // Bar `i` of the series closes at 200 + i, so its last close is 299.
+    let bars = chart
+        .bars(SeriesId::MAIN)
+        .iter()
+        .enumerate()
+        .map(|(i, bar)| Bar::from_value(bar.time, 200.0 + i as f64))
+        .collect();
+    chart.set_data(id, bars);
+    step(&ctx, &mut chart, vec![]);
+    let (texts, nodes) = step(&ctx, &mut chart, vec![]);
+    assert!(shows(&texts, "CMP") && shows(&texts, "299.00"), "{texts:?}");
+    let (texts, nodes) = click(&ctx, &mut chart, node(&nodes, "Collapse legend").center());
+    assert!(
+        !shows(&texts, "CMP") && !shows(&texts, "299.00"),
+        "{texts:?}"
+    );
+    click(&ctx, &mut chart, node(&nodes, "Expand legend").center());
+    let (texts, nodes) = step(&ctx, &mut chart, vec![Event::PointerGone]);
+    assert!(shows(&texts, "CMP") && shows(&texts, "299.00"), "{texts:?}");
+    // The row's controls show while it is hovered.
+    let row = node(&nodes, "Study controls");
+    let (_, nodes) = step(
+        &ctx,
+        &mut chart,
+        vec![Event::PointerMoved(Pos2::new(
+            row.left() + 8.0,
+            row.center().y,
+        ))],
+    );
+    let (_, nodes) = click(&ctx, &mut chart, node(&nodes, "Hide study").center());
+    assert!(!chart.is_series_visible(id));
+    let show = node(&nodes, "Show study");
+    let (texts, _) = step(&ctx, &mut chart, vec![Event::PointerGone]);
+    assert!(
+        shows(&texts, "CMP") && !shows(&texts, "299.00"),
+        "{texts:?}"
+    );
+    let (_, nodes) = click(&ctx, &mut chart, show.center());
+    assert!(chart.is_series_visible(id));
+    click(&ctx, &mut chart, node(&nodes, "Study settings").center());
+    assert_eq!(chart.take_indicator_settings_request(), Some(id));
+    let (texts, nodes) = step(&ctx, &mut chart, vec![Event::PointerGone]);
+    assert!(shows(&texts, "299.00"), "{texts:?}");
+    let row = node(&nodes, "Study controls");
+    let (_, nodes) = step(
+        &ctx,
+        &mut chart,
+        vec![Event::PointerMoved(Pos2::new(
+            row.left() + 8.0,
+            row.center().y,
+        ))],
+    );
+    click(&ctx, &mut chart, node(&nodes, "Remove study").center());
+    assert!(chart.series_scale(id).is_none());
+    assert!(chart.undo());
+    assert!(chart.series_scale(id).is_some());
 }
 
 #[cfg(feature = "studies")]

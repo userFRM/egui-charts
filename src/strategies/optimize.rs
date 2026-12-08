@@ -34,6 +34,7 @@ pub struct StrategyTrial {
 /// rate where none applies yields `Err("exchange rates unavailable")` in its place, one whose
 /// strategy stopped before the run ended ([`Strategy::failure`]) yields `Err("strategy stopped")`,
 /// and iteration continues.
+/// An invalid price-fraction slippage setting ends the iterator with its settings error.
 /// `lower` has the same meaning as in [`Backtest::run`]; pass `&[]` for chart bars alone.
 ///
 /// # Panics
@@ -69,13 +70,18 @@ pub fn optimise<'a>(
         .iter()
         .enumerate()
         .any(|(i, (id, _))| inputs[..i].iter().any(|(other, _)| other == id));
+    let invalid = if duplicate {
+        Some("duplicate strategy input")
+    } else {
+        backtest.settings.slippage.validate_fraction().err()
+    };
     std::iter::from_fn(move || {
         if finished {
             return None;
         }
-        if duplicate {
+        if let Some(reason) = invalid {
             finished = true;
-            return Some(Err("duplicate strategy input"));
+            return Some(Err(reason));
         }
         let mut strategy = create_strategy();
         let mut values = Vec::with_capacity(inputs.len());

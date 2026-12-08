@@ -555,20 +555,30 @@ impl ProfileStudy {
             ),
         ];
         if matches!(self.kind, Kind::Fixed | Kind::Anchored) {
-            inputs.push(StudyInput::new(
-                "start_time",
-                "Start (YYYY-MM-DD HH:MM:SS UTC)",
-                InputValue::Text(time_text(self.start_time)),
-                InputKind::Text,
-            ));
+            inputs.push(
+                StudyInput::new(
+                    "start_time",
+                    "Start (YYYY-MM-DD HH:MM:SS UTC)",
+                    InputValue::Text(time_text(self.start_time)),
+                    InputKind::Text,
+                )
+                .with_text_validator(|text, _| {
+                    parse_time(text, -8e15).map(drop).map_err(Into::into)
+                }),
+            );
         }
         if self.kind == Kind::Fixed {
-            inputs.push(StudyInput::new(
-                "end_time",
-                "End (YYYY-MM-DD HH:MM:SS UTC)",
-                InputValue::Text(time_text(self.end_time)),
-                InputKind::Text,
-            ));
+            inputs.push(
+                StudyInput::new(
+                    "end_time",
+                    "End (YYYY-MM-DD HH:MM:SS UTC)",
+                    InputValue::Text(time_text(self.end_time)),
+                    InputKind::Text,
+                )
+                .with_text_validator(|text, _| {
+                    parse_time(text, 8e15).map(drop).map_err(Into::into)
+                }),
+            );
         }
         if self.kind == Kind::Fixed {
             inputs.push(StudyInput::new(
