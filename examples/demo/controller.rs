@@ -496,6 +496,9 @@ pub struct DemoApp {
     // Symbol search is open for the watchlist's add button: the pick joins the list.
     watchlist_search: bool,
     time_and_sales: TimeAndSalesPanel,
+    /// Where Time and Sales stands in the executions of the chart's market replay, while it
+    /// lists them instead of the live tape.
+    replay_tape: Option<replay::ReplayTape>,
     depth: egui_charts::ui::trading::DepthPanel,
     order_flow: egui_charts::ui::widget_bar::OrderFlowPanel,
     // Below the watchlist: the chart symbol's synthetic details and notes kept in app storage.
@@ -946,6 +949,7 @@ impl DemoApp {
             watchlist_wide: false,
             watchlist_search: false,
             time_and_sales: TimeAndSalesPanel::default(),
+            replay_tape: None,
             depth: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "depth_panel"))
@@ -1335,7 +1339,7 @@ impl DemoApp {
 
     fn sync_symbol(&mut self) {
         self.copied_drawing = None;
-        self.time_and_sales.clear();
+        self.clear_time_and_sales();
         if self.own_data.is_some() {
             self.state.symbol = self.chart.symbol().to_owned();
             return;
@@ -3735,8 +3739,26 @@ impl DemoApp {
             self.news.refresh();
             self.highlights.refresh();
         }
-        let tape = self.live.drain_tape();
+        let tape = if self.chart.replay_driver().is_some() {
+            self.replay_tape()
+        } else {
+            if self.replay_tape.take().is_some() {
+                // The panel listed the replay: list the retained live trades again, without sound.
+                self.time_and_sales.clear();
+                self.live.rewind_tape();
+                for trade in self.live.drain_tape() {
+                    self.time_and_sales.push(trade);
+                }
+            }
+            self.live.drain_tape()
+        };
         self.feed_time_and_sales(ctx, tape);
+    }
+
+    /// Empties Time and Sales; a running market replay lists its executions again next frame.
+    fn clear_time_and_sales(&mut self) {
+        self.time_and_sales.clear();
+        self.replay_tape = None;
     }
 
     /// Lists `tape`, the trades the chart's feed received since the last frame, in time and
