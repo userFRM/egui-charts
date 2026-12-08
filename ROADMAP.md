@@ -160,7 +160,7 @@ The crate provides an engine without egui, an egui 0.37 chart widget, and termin
 - [x] Booker Reversal marks a buy below the bar where the MACD line (12 and 26 bars) crosses above zero while the Stochastic %K (70 bars, slowed over 10) is under 30, and a sell above the bar where it crosses below zero with %K over 70; closed-bar marks never move and show no value in the legend or tag on the price scale.
 - [x] Ziv Ghost Pivots draws on each bar the typical price of its 4-hour, day, week and month period, so far for the current ones, with a label at the latest bar and the close; each period can be turned off, and periods shorter than the chart interval have none. On a 4-hour chart without session hours, each bar keeps its own 4-hour pivot even when its open is off the clock's grid.
 - [ ] Complete the remaining style and calculation controls of the built-in studies, including shared style defaults and editor presentation for SMI, Stochastic and Stochastic RSI.
-- [x] Give session and periodic volume profile studies level extension, session hours, period lengths and rows in ticks.
+- [x] Give session and periodic volume profile studies level extension, session hours, period lengths and rows in ticks. Profiles offer a value area from 0 % and, for the visible range, up to 1,000,000 rows drawn as at most 10,000.
 
 ### Study API and Editing
 

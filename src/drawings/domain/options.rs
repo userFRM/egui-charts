@@ -1919,8 +1919,14 @@ mod tests {
     #[test]
     fn drawing_settings_reject_out_of_bounds_values() {
         assert!(VolumeProfileConfig::new(1, 1.0).is_some());
-        assert!(VolumeProfileConfig::new(1000, 0.01).is_some());
-        for (rows, value_area) in [(0, 0.7), (1001, 0.7), (24, 0.0), (24, 1.01), (24, f64::NAN)] {
+        assert!(VolumeProfileConfig::new(1_000_000, 0.0).is_some());
+        for (rows, value_area) in [
+            (0, 0.7),
+            (1_000_001, 0.7),
+            (24, -0.01),
+            (24, 1.01),
+            (24, f64::NAN),
+        ] {
             assert!(VolumeProfileConfig::new(rows, value_area).is_none());
         }
         for height in [0.0, -1.0, f64::INFINITY, f64::NAN] {

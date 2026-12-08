@@ -335,20 +335,22 @@ impl TryFrom<VolumeProfileFields> for VolumeProfileConfig {
 }
 
 impl VolumeProfileConfig {
-    /// Price rows a profile may have.
-    pub const ROWS: RangeInclusive<usize> = 1..=1000;
+    /// Row counts a profile may ask for. A profile draws at most 10,000 rows: larger counts draw
+    /// 10,000 equal rows, or the whole ticks per row closest to the count that keep it within
+    /// 10,000 rows.
+    pub const ROWS: RangeInclusive<usize> = 1..=1_000_000;
 
     /// Ticks per row a volume profile drawing may have, as the studies' Height in ticks input.
     pub const ROW_TICKS: RangeInclusive<usize> = 1..=100_000;
 
     /// A profile of `rows` equal price rows whose value area holds the
-    /// `value_area` share of its volume (above 0, at most 1); `None` when
+    /// `value_area` share of its volume (0 to 1, where 0 is the point of control row alone); `None` when
     /// either is out of bounds. A volume profile drawing on an instrument with a tick size draws
     /// the whole number of ticks per row whose row total lies closest to `rows`, as the volume
     /// profile studies do with Row count; [`VolumeProfile::from_bars`] splits the span into exactly
     /// `rows`.
     pub fn new(rows: usize, value_area: f64) -> Option<Self> {
-        (Self::ROWS.contains(&rows) && value_area > 0.0 && value_area <= 1.0).then_some(Self {
+        (Self::ROWS.contains(&rows) && value_area >= 0.0 && value_area <= 1.0).then_some(Self {
             rows,
             value_area,
             ..Self::default()
@@ -1157,8 +1159,8 @@ impl VolumeProfile {
 
     /// Spreads each bar's volume evenly over its high-low range across
     /// `rows` equal price rows (a bar without range puts it in the row of its
-    /// price). A flat span uses one narrow row; `None` for an unrepresentable grid.
-    /// Fixed rows end at the span's top row edge; a price traded without range on that edge
+    /// price), at most 10,000 rows. A flat span uses one narrow row; `None` for an unrepresentable
+    /// grid. Fixed rows end at the span's top row edge; a price traded without range on that edge
     /// keeps the row above it.
     pub(crate) fn of(bars: &[Bar], rows: usize, row_size: Option<f64>) -> Option<Self> {
         let (low, high) = price_span(bars)?;
@@ -1179,9 +1181,10 @@ impl VolumeProfile {
         rows: usize,
         row_size: Option<f64>,
     ) -> Option<Self> {
-        if rows == 0 || rows > 10_000 {
+        if rows == 0 {
             return None;
         }
+        let rows = rows.min(GRID_ROWS);
         let flat_price = (low == high).then_some(low);
         let (low, high, row_height, rows) = if let Some(height) = row_size {
             let (low, high, rows) = fixed_grid(low, high, flat_high, height)?;
@@ -1234,6 +1237,7 @@ impl VolumeProfile {
         bars: &[Bar],
         source: &DevelopingVolume,
     ) -> Option<()> {
+        let rows = rows.min(GRID_ROWS);
         let same_grid = if let Some(height) = row_size {
             self.fixed_height
                 && self.row_height == height
@@ -1348,7 +1352,7 @@ impl VolumeProfile {
             let count = top - first;
             if first.abs() >= 2_f64.powi(52)
                 || top.abs() >= 2_f64.powi(52)
-                || !(1.0..=10_000.0).contains(&count)
+                || !(1.0..=GRID_ROWS as f64).contains(&count)
             {
                 return None;
             }
@@ -1431,12 +1435,12 @@ impl VolumeProfile {
     }
 
     /// The row with the most volume (point of control), and the lowest and
-    /// highest row of the value area, which holds `share` of the volume;
-    /// `None` when no volume traded. POC ties take the lower row. The value
+    /// highest row of the value area, which holds `share` of the volume (a share of 0 gives the
+    /// point of control row alone); `None` when no volume traded. POC ties take the lower row. The value
     /// area grows as [`FootprintBar::value_area`] describes, except for a new session study's
     /// profiles, which select adjacent rows and stop before exceeding the target.
     pub fn poc_and_value_area(&self, share: f64) -> Option<(usize, (usize, usize))> {
-        if !share.is_finite() || share <= 0.0 || share > 1.0 {
+        if !share.is_finite() || share < 0.0 || share > 1.0 {
             return None;
         }
         let volume = &self.volume;
@@ -1547,9 +1551,10 @@ fn grid_rows(low: f64, high: f64) -> (f64, f64) {
     (first, if top > first { top } else { first + 1.0 })
 }
 
-/// Whole ticks per row closest to the requested row count on a zero-aligned grid.
-/// Compares the span per row rounded down and up, taking the larger tick count on a tie.
-/// Rejects nonfinite, reversed or unrepresentable spans and zero rows.
+/// Whole ticks per row closest to the requested row count on a zero-aligned grid of never more
+/// than 10,000 rows. Compares the span per row rounded down and up, taking the larger tick count
+/// on a tie; when both would exceed 10,000 rows, the fewest whole ticks that keep the grid within
+/// it. Rejects nonfinite, reversed or unrepresentable spans and zero rows.
 #[cfg(any(feature = "studies", feature = "drawings"))]
 pub(crate) fn whole_tick_rows(low: f64, high: f64, rows: usize) -> Option<u64> {
     let span = high - low;
@@ -1557,19 +1562,35 @@ pub(crate) fn whole_tick_rows(low: f64, high: f64, rows: usize) -> Option<u64> {
         return None;
     }
     let raw = span / rows as f64;
-    [raw.floor().max(1.0), raw.ceil().max(1.0)]
-        .into_iter()
-        .filter_map(|ticks| {
-            let (lo, hi) = (low / ticks, high / ticks);
-            if ticks >= 2_f64.powi(53) || lo.abs() >= 2_f64.powi(52) || hi.abs() >= 2_f64.powi(52) {
-                return None;
-            }
-            let (first, top) = grid_rows(lo, hi);
-            let count = top - first;
-            Some((ticks as u64, (count - rows as f64).abs()))
-        })
-        .min_by(|(a, error_a), (b, error_b)| error_a.total_cmp(error_b).then_with(|| b.cmp(a)))
-        .map(|(ticks, _)| ticks)
+    // The tick count among `candidates` whose zero-aligned grid of at most GRID_ROWS rows lies
+    // closest to the row count, the larger on a tie.
+    let pick = |candidates: [f64; 2]| {
+        candidates
+            .into_iter()
+            .filter_map(|ticks| {
+                let (lo, hi) = (low / ticks, high / ticks);
+                if ticks >= 2_f64.powi(53)
+                    || lo.abs() >= 2_f64.powi(52)
+                    || hi.abs() >= 2_f64.powi(52)
+                {
+                    return None;
+                }
+                let (first, top) = grid_rows(lo, hi);
+                let count = top - first;
+                (count <= GRID_ROWS as f64).then_some((ticks as u64, (count - rows as f64).abs()))
+            })
+            .min_by(|(a, error_a), (b, error_b)| {
+                error_a.total_cmp(error_b).then_with(|| b.cmp(a))
+            })
+            .map(|(ticks, _)| ticks)
+    };
+    // Rows of s ticks span at most span / s + 2 grid rows, so the second always fits.
+    pick([raw.floor().max(1.0), raw.ceil().max(1.0)]).or_else(|| {
+        pick([
+            (span / GRID_ROWS as f64).ceil().max(1.0),
+            (span / (GRID_ROWS - 2) as f64).ceil().max(1.0),
+        ])
+    })
 }
 
 /// The row of a grid from `low` in rows of `height` that `price` lies in, counted from its first
@@ -1583,9 +1604,13 @@ pub(crate) fn grid_row(low: f64, height: f64, price: f64) -> (f64, bool) {
         .map_or((row.floor(), false), |edge| (edge, true))
 }
 
+/// The most rows a profile grid holds. Larger row counts draw this many rows, which on any
+/// screen are already under a pixel tall.
+const GRID_ROWS: usize = 10_000;
+
 /// Zero-aligned rows `height` high over `low` to `high`, ending at the span's top row edge.
 /// `flat_high` keeps the row holding the highest price traded without range. Rejects reversed,
-/// nonfinite or unrepresentable spans and grids exceeding 10,000 rows.
+/// nonfinite or unrepresentable spans and grids exceeding [`GRID_ROWS`].
 fn fixed_grid(
     low: f64,
     high: f64,
@@ -1603,7 +1628,7 @@ fn fixed_grid(
         || !top.is_finite()
         || first.abs() >= 2_f64.powi(52)
         || top.abs() >= 2_f64.powi(52)
-        || !(1.0..=10_000.0).contains(&count)
+        || !(1.0..=GRID_ROWS as f64).contains(&count)
     {
         return None;
     }
@@ -1626,7 +1651,11 @@ fn steps_per_row(config: &VolumeProfileConfig, step: f64, first: i64, last: i64)
         let steps = (height / step).round();
         return (steps < i64::MAX as f64).then(|| (steps as i64).max(1));
     }
-    let (first, last, rows) = (i128::from(first), i128::from(last), config.rows() as i128);
+    let (first, last, rows) = (
+        i128::from(first),
+        i128::from(last),
+        config.rows().min(GRID_ROWS) as i128,
+    );
     let count = |steps: i128| last.div_euclid(steps) - first.div_euclid(steps) + 1;
     let span = last - first + 1;
     let even = (span + rows - 1) / rows;
@@ -2255,5 +2284,38 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Row counts past 10,000 draw 10,000 rows: equal rows, the fewest whole ticks per row that
+    /// fit, or executions grouped into enough steps per row. A value area of 0 is the POC row.
+    #[cfg(any(feature = "studies", feature = "drawings"))]
+    #[test]
+    fn profiles_draw_at_most_ten_thousand_rows() {
+        let time = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let bar = Bar::new(time, 100.0, 300.0, 100.0, 300.0, 10.0);
+        let config = VolumeProfileConfig::new(1_000_000, 0.0).unwrap();
+        let profile = VolumeProfile::from_bars(&[bar], config).unwrap();
+        assert_eq!(profile.volume().len(), 10_000);
+        let (poc, area) = profile.poc_and_value_area(config.value_area()).unwrap();
+        assert_eq!(area, (poc, poc));
+        // 20,000 ticks: 1 tick per row gives 20,000 rows, 2 ticks rows 5,000 to 15,000.
+        assert_eq!(whole_tick_rows(10_000.0, 30_000.0, 1_000_000), Some(2));
+        // 2 ticks span rows 5,000 to 15,001, one too many; 3 ticks rows 3,333 to 10,001.
+        assert_eq!(whole_tick_rows(10_000.5, 30_000.5, 1_000_000), Some(3));
+        // One unit at each of 20,000 levels groups 2 levels per row.
+        let mut executed = FootprintBar::empty(time);
+        for level in 0..20_000 {
+            let row = crate::data::FootprintLevel {
+                level,
+                ask: 1.0,
+                ..Default::default()
+            };
+            executed.levels.insert(level, row);
+        }
+        executed.ask = 20_000.0;
+        let profile =
+            VolumeProfile::of_executions(&executed, &config, 0.01, 0.01, true).unwrap();
+        assert_eq!(profile.volume().len(), 10_000);
+        assert_eq!(profile.row_height(), 0.02);
     }
 }

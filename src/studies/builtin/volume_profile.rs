@@ -494,13 +494,20 @@ impl ProfileStudy {
                 "row_count",
                 "Row count",
                 InputValue::Length(self.rows),
-                InputKind::Length(1, 1000),
+                InputKind::Length(
+                    1,
+                    if self.kind == Kind::Visible {
+                        *VolumeProfileConfig::ROWS.end()
+                    } else {
+                        1000
+                    },
+                ),
             ),
             StudyInput::new(
                 "value_area",
                 "Value area (%)",
                 InputValue::Number(self.value_area * 100.0),
-                InputKind::Number(0.01, 100.0),
+                InputKind::Number(0.0, 100.0),
             ),
             StudyInput::new(
                 "row_size",
@@ -2636,8 +2643,9 @@ macro_rules! profile_study {
             profile: ProfileStudy,
         }
         impl $ty {
-            /// Create a profile targeting this many price rows, at least one.
-            /// Counts above 1,000 produce no profile; settings accept 1 to 1,000.
+            /// Create a profile targeting this many price rows, at least one. Counts above
+            /// 1,000,000 produce no profile, and a profile draws at most 10,000 rows; settings
+            /// accept 1 to 1,000, and 1 to 1,000,000 for the visible range profile.
             pub fn new(row_count: usize) -> Self {
                 let mut profile = ProfileStudy::new(Kind::$kind, row_count);
                 profile.hd = $hd;
@@ -6927,6 +6935,54 @@ mod rendering_tests {
                 .collect();
             assert_eq!(ranges, [expected], "{length:?}");
         }
+    }
+    /// A visible range profile takes up to 1,000,000 rows and draws at most 10,000, in equal rows
+    /// or in whole ticks; a value area of 0 % is the point of control row alone. Other kinds keep
+    /// 1,000 rows.
+    #[test]
+    fn visible_profile_takes_a_million_rows_and_an_empty_value_area() {
+        let time = |i| DateTime::UNIX_EPOCH + TimeDelta::minutes(i);
+        let bars = [
+            Bar::new(time(0), 100.0, 300.0, 100.0, 300.0, 10.0),
+            Bar::new(time(1), 300.0, 300.0, 100.0, 100.0, 10.0),
+        ];
+        for tick in [None, Some(0.01)] {
+            let mut study = VolProfileVisible::new(24);
+            study
+                .set_input("row_count", InputValue::Length(1_000_000))
+                .unwrap();
+            study
+                .set_input("value_area", InputValue::Number(0.0))
+                .unwrap();
+            assert!(
+                study
+                    .set_input("row_count", InputValue::Length(1_000_001))
+                    .is_err()
+            );
+            assert!(
+                study
+                    .set_input("value_area", InputValue::Number(-1.0))
+                    .is_err()
+            );
+            let instrument = tick.map(|tick| Instrument::new("X").with_tick_size(tick));
+            study.set_instrument(instrument.as_ref());
+            study.set_visible_range(0..bars.len());
+            study.calculate(&bars);
+            let plot = &study.volume_profiles(0..bars.len())[0];
+            // 200 over 10,000 rows, or 2 ticks of 0.01 where 1 would give 20,000 rows.
+            assert_eq!(plot.profile.volume().len(), 10_000, "{tick:?}");
+            assert_eq!(plot.profile.row_height(), 0.02, "{tick:?}");
+            let (poc, area) = plot
+                .profile
+                .poc_and_value_area(plot.config.value_area())
+                .unwrap();
+            assert_eq!(area, (poc, poc), "{tick:?}");
+        }
+        assert!(
+            VolProfileSession::new(24)
+                .set_input("row_count", InputValue::Length(1001))
+                .is_err()
+        );
     }
     /// Lookback bars shows for Highest high, Lowest low and Highest volume only, the anchors
     /// that read it.

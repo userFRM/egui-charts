@@ -457,6 +457,11 @@ pub(crate) fn paint_profile_pass(
             .map_or(painter.ctx().active_theme().ui.text, color32);
         let value_area_values_color = config.value_area_values_color.map_or(values_color, color32);
         for (row, &volume) in profile.volume.iter().enumerate() {
+            let (a, b) = (y_at_row(row), y_at_row(row + 1));
+            // A row under a point fits no text, so only rows that may hold one lay out text.
+            if (a - b).abs() < 1.0 {
+                continue;
+            }
             let delta = profile.up[row] - profile.down[row];
             let amount = if config.display == ProfileDisplay::Delta {
                 delta.abs()
@@ -498,7 +503,6 @@ pub(crate) fn paint_profile_pass(
             };
             let galley = painter.layout_no_wrap(text, font.clone(), text_color);
             let size = galley.size();
-            let (a, b) = (y_at_row(row), y_at_row(row + 1));
             // Beside its bar, else over the bar's end, 2 short of the rows' far edge and the room.
             let offset = (bar_width(row) + 2.0).min(width - 2.0 - room - size.x);
             if (a - b).abs() < size.y || offset < 2.0 {
