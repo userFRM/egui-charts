@@ -63,15 +63,25 @@ pub(crate) fn hit_profile(
             return None;
         }
         if profile.exposure.is_some() {
-            return crate::painting::volume_profile::exposure_rects(
+            use crate::painting::volume_profile::{
+                cumulative_points, exposure_rects, hit_cumulative,
+            };
+            let on_bar = exposure_rects(
                 profile,
                 plot.config.display,
-                span,
+                span.clone(),
                 plot.width,
                 price_to_y,
             )
             .into_iter()
-            .any(|(_, rect, _)| rect.expand(tolerance).contains(point))
+            .any(|(_, rect, _)| rect.expand(tolerance).contains(point));
+            return (on_bar
+                || hit_cumulative(
+                    &cumulative_points(profile, &span, plot.width, price_to_y),
+                    point,
+                    tolerance,
+                )
+                .is_some())
             .then(|| {
                 coords
                     .x_to_idx(point.x)
