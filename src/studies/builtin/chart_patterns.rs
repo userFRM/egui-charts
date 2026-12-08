@@ -171,6 +171,20 @@ impl FormationKind {
         }
     }
 
+    /// Whether the price path runs on to the breakout boundary on the breakout bar: double and
+    /// triple tops and bottoms and head and shoulders.
+    fn crosses_neckline(self) -> bool {
+        matches!(
+            self,
+            Self::DoubleTop
+                | Self::DoubleBottom
+                | Self::TripleTop
+                | Self::TripleBottom
+                | Self::HeadAndShoulders
+                | Self::InverseHeadAndShoulders
+        )
+    }
+
     /// Whether the formation follows a pole: a flag or a pennant.
     fn has_pole(self) -> bool {
         matches!(
@@ -303,6 +317,12 @@ pub struct Formation {
     /// Where the trend into the formation starts, which Trend height or Cup max rollback
     /// measured, as bar index and price; `None` when no such rule applied.
     pub trend_start: Option<(usize, f64)>,
+    /// The price path drawn through the formation, as bar index and price: from `trend_start`,
+    /// or for a double or triple top or bottom or a head and shoulders from the pivot before
+    /// its first anchor, through its anchors, a cup's rims and low joined by a curve sampled at
+    /// up to 8 bars per side, and for a double or triple top or bottom or a head and shoulders
+    /// that broke out, on to its breakout boundary on the breakout bar.
+    pub path: Vec<(usize, f64)>,
     /// Boundary segments as bar index and price at each end. They end at the breakout bar, the
     /// failure bar for a failure before breakout, or the last bar while developing. A cup bounded
     /// by its handle's line draws that line from the right rim, then its rim from the left rim to
@@ -508,6 +528,9 @@ struct Candidate {
     anchors: Vec<Swing>,
     /// The pivot where a measured preceding trend starts, `None` unless a trend rule required one.
     trend: Option<Swing>,
+    /// The pivot before the first anchor of a double or triple top or bottom or a head and
+    /// shoulders, where its path starts; `None` for other kinds or when no pivot precedes it.
+    before: Option<Swing>,
     /// Index of the anchor the drawn boundaries start at.
     from: usize,
     upper: Line,
@@ -614,12 +637,31 @@ impl Candidate {
             };
             boundaries.push([(left.index, rim), (right.index, rim)]);
         }
+        let anchors: Vec<_> = self.anchors.iter().map(|p| (p.index, p.price)).collect();
+        let mut path: Vec<_> = self
+            .trend
+            .or(self.before)
+            .map(|p| (p.index, p.price))
+            .into_iter()
+            .collect();
+        if matches!(
+            self.kind,
+            FormationKind::CupAndHandle | FormationKind::InvertedCupAndHandle
+        ) {
+            let (left, low, right) = (anchors[0], anchors[1], anchors[2]);
+            path.extend(curve(low, left).into_iter().rev());
+            path.extend(curve(low, right).into_iter().skip(1));
+            path.extend(&anchors[3..]);
+        } else {
+            path.extend(&anchors);
+        }
         Formation {
             kind: self.kind,
             status,
             direction,
-            anchors: self.anchors.iter().map(|p| (p.index, p.price)).collect(),
+            anchors,
             trend_start: self.trend.map(|p| (p.index, p.price)),
+            path,
             boundaries,
             confirmed_at,
             target: None,
@@ -718,6 +760,7 @@ fn flag(
         },
         anchors: w,
         trend: None,
+        before: None,
         from: 1,
         upper,
         lower,
@@ -880,6 +923,7 @@ fn channel(
         },
         anchors: w,
         trend: None,
+        before: None,
         from: 0,
         upper,
         lower,
@@ -936,6 +980,28 @@ fn level(price: f64) -> Line {
         end: 0.0,
         end_price: price,
     }
+}
+
+/// A rounded half of a cup from its `low` to a `rim`, low first: a parabola with its vertex at the
+/// low, at up to 8 evenly spaced bars and at both ends.
+fn curve(low: (usize, f64), rim: (usize, f64)) -> Vec<(usize, f64)> {
+    let span = low.0.abs_diff(rim.0);
+    let steps = span.clamp(1, 8);
+    (0..=steps)
+        .map(|j| {
+            if j == steps {
+                return rim;
+            }
+            let offset = (j * span + steps / 2) / steps;
+            let bar = if rim.0 > low.0 {
+                low.0 + offset
+            } else {
+                low.0 - offset
+            };
+            let u = offset as f64 / span.max(1) as f64;
+            (bar, low.1 + (rim.1 - low.1) * (u * u))
+        })
+        .collect()
 }
 
 /// A double or triple top or bottom through the last three or five pivots.
@@ -1064,6 +1130,7 @@ fn multiple(
         } else {
             [w[w.len() - 1].price, f64::NAN]
         },
+        before: pivots.len().checked_sub(w.len() + 1).map(|i| pivots[i]),
         anchors: w,
         trend,
         from: 0,
@@ -1147,6 +1214,7 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
         } else {
             [right.price, f64::NAN]
         },
+        before: pivots.len().checked_sub(w.len() + 1).map(|i| pivots[i]),
         anchors: w,
         trend,
         from: 1,
@@ -1255,6 +1323,7 @@ fn cup(
         },
         anchors: w,
         trend,
+        before: None,
         from: 0,
         upper,
         lower,
@@ -1538,6 +1607,13 @@ impl State {
                         }
                     };
                     formation.target = Some(target);
+                    let neckline = match direction {
+                        PatternDirection::Bullish => candidate.upper.at(seq),
+                        PatternDirection::Bearish => candidate.lower.at(seq),
+                    };
+                    if candidate.kind.crosses_neckline() && neckline.is_finite() {
+                        formation.path.push((index, neckline));
+                    }
                     if reached {
                         events.reached = true;
                         formation.status = FormationStatus::Reached;
@@ -1863,8 +1939,10 @@ impl State {
 /// neckline or breakout level. Hovering a mark or a boundary shows the formation's name, such as
 /// "Bear Flag". Line 3, Target, styles dotted targets ending in a Target label: orange while
 /// Awaiting, green when Reached, red when Failed and grey when Indefinable. Hovering it shows
-/// the price and status. Line 4, Price line, styles the path through every pivot, starting from
-/// `trend_start` when a trend rule applied and including a flag's pole. Patterns, Price targets
+/// the price and status. Line 4, Price line, styles [`Formation::path`]: through every pivot, including a
+/// flag's pole, from the pivot before a double or triple top or bottom or head and shoulders (or
+/// `trend_start`), on to the neckline on the breakout bar once such a formation breaks out, and
+/// along a curve through a cup's low. Patterns, Price targets
 /// and Second top choose the formations and targets drawn. Of two
 /// formations of one kind sharing a bar between their first pivot and their breakout, failure or
 /// last bar, one Developing or Awaiting is drawn over one Reached or Failed, and either over an
@@ -2605,12 +2683,8 @@ impl Indicator for ChartPatterns {
                     _ => 2,
                 };
                 let name = formation.kind.label();
-                let points: Vec<_> = formation
-                    .trend_start
-                    .into_iter()
-                    .chain(formation.anchors.iter().copied())
-                    .collect();
-                let legs = points.len() - 1;
+                let points = &formation.path;
+                let legs = points.len().saturating_sub(1);
                 let path = points.windows(2).enumerate().map(|(leg, ends)| {
                     let plot = if formation.status == InProgress && leg + 1 == legs {
                         5
@@ -3153,6 +3227,13 @@ mod tests {
                     (25, 119.0)
                 ],
                 trend_start: None,
+                path: vec![
+                    (5, 100.0),
+                    (10, 130.0),
+                    (15, 122.0),
+                    (20, 127.0),
+                    (25, 119.0)
+                ],
                 boundaries: vec![[(10, 130.0), (28, 124.6)], [(10, 123.5), (28, 118.1)]],
                 confirmed_at: Some(28),
                 target: Some(154.6),
@@ -3181,6 +3262,13 @@ mod tests {
                     (25, 119.0)
                 ],
                 trend_start: None,
+                path: vec![
+                    (5, 100.0),
+                    (10, 130.0),
+                    (15, 122.0),
+                    (20, 127.0),
+                    (25, 119.0)
+                ],
                 boundaries: vec![[(10, 130.0), (26, 125.2)], [(10, 123.5), (26, 118.7)]],
                 confirmed_at: None,
                 target: None,
@@ -4470,6 +4558,7 @@ mod tests {
                 direction: Some(PatternDirection::Bearish),
                 anchors: vec![(10, 120.0), (15, 105.0), (20, 119.0)],
                 trend_start: Some((5, 100.0)),
+                path: vec![(5, 100.0), (10, 120.0), (15, 105.0), (20, 119.0)],
                 boundaries: vec![[(10, 105.0), (22, 105.0)]],
                 confirmed_at: None,
                 target: None,
@@ -4507,6 +4596,7 @@ mod tests {
                 direction: Some(PatternDirection::Bearish),
                 anchors: vec![(10, 120.0), (15, 105.0), (20, 119.0)],
                 trend_start: Some((5, 100.0)),
+                path: vec![(5, 100.0), (10, 120.0), (15, 105.0), (20, 119.0)],
                 boundaries: vec![[(10, 105.0), (22, 105.0)]],
                 confirmed_at: None,
                 target: None,
@@ -4625,9 +4715,11 @@ mod tests {
         }
     }
 
-    /// Every formation is outlined through its anchors in order, from the start of a flag's pole,
-    /// in Formation path's style beside its boundaries, and a flag in progress draws its last
-    /// leg, to the bar standing in for its last pivot, in In Progress leg's.
+    /// Every formation is outlined through its anchors in order, from the start of a flag's pole
+    /// or the pivot before a top or bottom formation, on to the neckline on the breakout bar and
+    /// along a curve through a cup's low, in Formation path's style beside its boundaries, and a
+    /// flag in progress draws its last leg, to the bar standing in for its last pivot, in In
+    /// Progress leg's.
     #[cfg(feature = "drawings")]
     #[test]
     fn formations_draw_a_path_through_their_anchors() {
@@ -4638,16 +4730,60 @@ mod tests {
             (20, 127.0),
             (25, 119.0),
         ];
-        let double = [(5, 120.0), (10, 105.0), (15, 119.0)];
-        let double_trend = [(5, 100.0), (10, 120.0), (15, 105.0), (20, 119.0)];
+        let developing = [(5, 120.0), (10, 105.0), (15, 119.0)];
+        let double = [(5, 120.0), (10, 105.0), (15, 119.0), (18, 105.0)];
+        let double_trend = [
+            (5, 100.0),
+            (10, 120.0),
+            (15, 105.0),
+            (20, 119.0),
+            (25, 105.0),
+        ];
+        let double_bottom = [
+            (5, 160.0),
+            (10, 140.0),
+            (15, 155.0),
+            (20, 141.0),
+            (23, 155.0),
+        ];
+        let triple = [
+            (5, 100.0),
+            (10, 120.0),
+            (15, 105.0),
+            (20, 119.5),
+            (25, 105.5),
+            (30, 119.0),
+            (33, 105.0),
+        ];
         let shoulders = [
             (5, 110.0),
             (10, 100.0),
             (15, 120.0),
             (20, 101.0),
             (25, 111.0),
+            (28, 101.8),
         ];
-        let cup = [(5, 120.0), (15, 100.0), (25, 119.0), (30, 114.0)];
+        // Each half a parabola from the low, at offsets (10 j + 4) / 8 of its 10 bars.
+        let cup = [
+            (5, 120.0),
+            (6, 116.2),
+            (7, 112.8),
+            (9, 107.2),
+            (10, 105.0),
+            (11, 103.2),
+            (12, 101.8),
+            (14, 100.2),
+            (15, 100.0),
+            (16, 100.19),
+            (18, 101.71),
+            (19, 103.04),
+            (20, 104.75),
+            (21, 106.84),
+            (23, 112.16),
+            (24, 115.39),
+            (25, 119.0),
+            (30, 114.0),
+        ];
         let rectangle = [(5, 110.0), (10, 100.0), (15, 110.5), (20, 100.5)];
         let wedge = [(5, 110.0), (10, 102.0), (15, 114.0), (20, 108.0)];
         // A label, the study, its bars, the formation's name, the plot of its boundaries, its
@@ -4661,7 +4797,7 @@ mod tests {
             &'a [(usize, f64)],
             bool,
         );
-        let rows: [Row<'_>; 9] = [
+        let rows: [Row<'_>; 11] = [
             (
                 "confirmed flag",
                 continuation(),
@@ -4704,7 +4840,25 @@ mod tests {
                 path(&[100.0, 120.0, 105.0, 119.0, 112.0]),
                 "Double Top",
                 2,
-                &double,
+                &developing,
+                false,
+            ),
+            (
+                "triple top",
+                reversal(),
+                path(&[110.0, 100.0, 120.0, 105.0, 119.5, 105.5, 119.0, 60.0]),
+                "Triple Top",
+                1,
+                &triple,
+                false,
+            ),
+            (
+                "double bottom",
+                reversal(),
+                path(&mirror(&DOUBLE_TOP_TREND)),
+                "Double Bottom",
+                0,
+                &double_bottom,
                 false,
             ),
             (
@@ -4744,12 +4898,20 @@ mod tests {
                 false,
             ),
         ];
-        for (label, mut study, bars, name, plot, anchors, preview) in rows {
+        for (label, mut study, bars, name, plot, points, preview) in rows {
             let formations: Vec<_> = found(&mut study, &bars)
                 .into_iter()
                 .filter(|f| f.kind.label() == name)
                 .collect();
             assert_eq!(formations.len(), 1, "{label}");
+            let traced = &formations[0].path;
+            assert_eq!(traced.len(), points.len(), "{label}: {traced:?}");
+            for (&(bar, price), &(want_bar, want)) in traced.iter().zip(points) {
+                assert!(
+                    bar == want_bar && (price - want).abs() < 1e-9,
+                    "{label}: {traced:?}"
+                );
+            }
             let drawn: Vec<_> = study
                 .drawings()
                 .iter()
@@ -4763,12 +4925,12 @@ mod tests {
                     )
                 })
                 .collect();
-            let legs = anchors.len() - 1;
+            let legs = traced.len() - 1;
             let expected: Vec<_> = formations[0]
                 .boundaries
                 .iter()
                 .map(|&ends| (plot, ends))
-                .chain(anchors.windows(2).enumerate().map(|(leg, ends)| {
+                .chain(traced.windows(2).enumerate().map(|(leg, ends)| {
                     (
                         if preview && leg + 1 == legs { 5 } else { 4 },
                         [ends[0], ends[1]],
