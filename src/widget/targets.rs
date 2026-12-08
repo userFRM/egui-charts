@@ -334,8 +334,12 @@ impl Chart {
             return;
         };
         let defaults = crate::studies::AnalystPriceForecast::default().colors();
+        // Studies saved before the default fill moved to 10% hold the former 20% defaults.
+        let former = [crate::studies::palette::UP, crate::studies::palette::DOWN]
+            .map(|color| crate::model::HlcAreaStyle::fill_tint(color, 51));
         for (side, default) in defaults.into_iter().enumerate() {
-            if study.plot_style(side).color == default {
+            let color = study.plot_style(side).color;
+            if color == default || color == former[side] {
                 study.set_color(side, memo[side]);
             }
         }
@@ -835,19 +839,19 @@ mod tests {
         for (theme, fill) in [
             (
                 Theme::light(),
-                Color32::from_rgba_premultiplied(48, 11, 14, 51),
+                Color32::from_rgba_premultiplied(25, 6, 7, 26),
             ),
             (
                 Theme::dark(),
-                Color32::from_rgba_premultiplied(48, 11, 14, 51),
+                Color32::from_rgba_premultiplied(25, 6, 7, 26),
             ),
             (
                 Theme::light().with_accent(Color32::from_rgb(255, 120, 0)),
-                Color32::from_rgba_premultiplied(48, 11, 14, 51),
+                Color32::from_rgba_premultiplied(25, 6, 7, 26),
             ),
             (
                 Theme::high_contrast(),
-                Color32::from_rgba_premultiplied(51, 19, 19, 51),
+                Color32::from_rgba_premultiplied(26, 10, 10, 26),
             ),
         ] {
             chart.set_theme(&ctx, &theme);
@@ -982,7 +986,7 @@ mod tests {
             fills(&shapes, x),
             [
                 Color32::from_rgba_premultiplied(0, 0, 51, 51),
-                Color32::from_rgba_premultiplied(48, 11, 14, 51),
+                Color32::from_rgba_premultiplied(25, 6, 7, 26),
             ]
         );
         #[cfg(feature = "ui")]
@@ -1005,7 +1009,7 @@ mod tests {
                     0.5,
                     old,
                     theme.chart.candle_up,
-                    Color32::from_rgba_premultiplied(2, 31, 26, 51),
+                    Color32::from_rgba_premultiplied(1, 16, 13, 26),
                 ),
                 (
                     0.6,
@@ -1119,6 +1123,24 @@ mod tests {
         let yellow = Color32::from_rgba_unmultiplied(255, 255, 0, 51);
         chart.config_mut().price_target_positive_color = yellow;
         test_frames::frame(&ctx, &mut chart, 0.0, vec![]);
+        assert_eq!(
+            AnalystPriceForecast::default().colors(),
+            [
+                Color32::from_rgba_premultiplied(1, 16, 13, 26),
+                Color32::from_rgba_premultiplied(25, 6, 7, 26),
+            ]
+        );
+        // A study saved with the former 20% defaults takes the chart's colours too.
+        let mut former = AnalystPriceForecast::default();
+        former.set_color(0, Color32::from_rgba_premultiplied(2, 31, 26, 51));
+        former.set_color(1, Color32::from_rgba_premultiplied(48, 11, 14, 51));
+        let id = chart
+            .user_action(|chart| chart.try_add_indicator(Box::new(former)))
+            .unwrap();
+        assert_eq!(chart.config().price_target_positive_color, yellow);
+        let (_, added) = chart.indicators().find(|(study, _)| *study == id).unwrap();
+        assert_eq!(added.plot_style(0).color, yellow);
+        chart.user_action(|chart| chart.remove_series(id));
         let study = IndicatorFactory::new()
             .create(AnalystPriceForecast::NAME)
             .unwrap();
@@ -1176,7 +1198,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let down = theme.chart.candle_down;
-        let down_fill = Color32::from_rgba_premultiplied(48, 11, 14, 51);
+        let down_fill = Color32::from_rgba_premultiplied(25, 6, 7, 26);
         let painted = shapes(&mut chart);
         assert!(label(&painted, AnalystPriceForecast::NAME).is_some());
         assert_eq!(label(&painted, "∅"), None, "no calculated forecast values");
@@ -1237,7 +1259,7 @@ mod tests {
         );
         // A picker's rounding of the theme's fill keeps following the theme.
         chart.user_action(|chart| {
-            let near = Color32::from_rgba_premultiplied(49, 11, 14, 51);
+            let near = Color32::from_rgba_premultiplied(26, 6, 7, 26);
             chart.indicator_mut(id).unwrap().set_color(1, near)
         });
         assert_eq!(

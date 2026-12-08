@@ -47,12 +47,12 @@ impl AnalystPriceForecast {
     pub const NAME: &'static str = "Analyst price forecast";
 }
 
-/// The theme-independent defaults: the built-in up and down colours at 20% opacity.
+/// The theme-independent defaults: the built-in up and down colours at 10% opacity.
 impl Default for AnalystPriceForecast {
     fn default() -> Self {
         Self {
-            positive: HlcAreaStyle::fill_tint(palette::UP, 51),
-            negative: HlcAreaStyle::fill_tint(palette::DOWN, 51),
+            positive: HlcAreaStyle::fill_tint(palette::UP, 26),
+            negative: HlcAreaStyle::fill_tint(palette::DOWN, 26),
             values: IndicatorValues::new(),
             visible: true,
         }

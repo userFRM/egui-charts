@@ -621,7 +621,7 @@ pub struct ChartConfig {
     pub extended_hours_color: Color32,
     /// Analyst targets above the close on their publication date: their lines and labels, drawn
     /// opaque, and the area between those lines and that close, filled at this colour's
-    /// opacity. `PLACEHOLDER` uses the active theme's up candle colour, filled at 20% opacity. A
+    /// opacity. `PLACEHOLDER` uses the active theme's up candle colour, filled at 10% opacity. A
     /// fully transparent colour fills nothing and draws the lines in the theme's colour.
     #[serde(default = "theme_color")]
     pub price_target_positive_color: Color32,
@@ -873,7 +873,7 @@ impl ChartConfig {
     /// candle colour until a colour is chosen.
     pub(crate) fn price_target_colors(color: Color32, themed: Color32) -> (Color32, Color32) {
         if color == Color32::PLACEHOLDER {
-            (themed, crate::model::HlcAreaStyle::fill_tint(themed, 51))
+            (themed, crate::model::HlcAreaStyle::fill_tint(themed, 26))
         } else if color.a() == 0 {
             // A fully transparent colour holds no RGB, so it has no opaque form.
             (themed, Color32::TRANSPARENT)
