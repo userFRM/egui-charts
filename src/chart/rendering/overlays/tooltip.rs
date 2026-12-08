@@ -882,6 +882,7 @@ mod tests {
                     }
                     let mut options = chart.chart_options().clone();
                     options.tooltip.mode = mode;
+                    options.tooltip.on_long_press = false;
                     if mode == TooltipMode::Tracking {
                         // The volume study's rows would keep the tracking text from being empty.
                         chart.config_mut().show_volume = false;

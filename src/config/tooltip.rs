@@ -66,7 +66,7 @@ pub struct TooltipOptions {
 
     /// Show values beside the bar only while the primary button is held, instead of on hover.
     /// Held values follow the same field switches as hover values. Touch follows this only
-    /// while `touch_long_press` is off.
+    /// while `touch_long_press` is off. Default: true; `false` shows the values on hover.
     pub on_long_press: bool,
 
     /// Show touch values after a long press. A touch held still for `long_press_delay` shows
@@ -160,7 +160,7 @@ impl Default for TooltipOptions {
     fn default() -> Self {
         Self {
             enabled: true,
-            on_long_press: false,
+            on_long_press: true,
             touch_long_press: default_touch_long_press(),
             long_press_delay: default_long_press_delay(),
             touch_exit_mode: super::TouchTrackingExitMode::default(),
@@ -231,32 +231,35 @@ impl TooltipOptions {
         }
     }
 
-    /// Create tooltip options with tracking mode
+    /// Create tooltip options with tracking mode, whose readout follows the pointer.
     pub fn tracking() -> Self {
         Self {
             mode: TooltipMode::Tracking,
+            on_long_press: false,
             ..Default::default()
         }
     }
 
-    /// Create tooltip options with magnifier mode
+    /// Create tooltip options with magnifier mode, whose lens follows the pointer.
     pub fn magnifier() -> Self {
         Self {
             mode: TooltipMode::Magnifier,
+            on_long_press: false,
             ..Default::default()
         }
     }
 
-    /// Create magnifier with custom zoom level
+    /// Create magnifier with custom zoom level, whose lens follows the pointer.
     pub fn magnifier_with_zoom(zoom: f32) -> Self {
         Self {
             mode: TooltipMode::Magnifier,
+            on_long_press: false,
             magnifier_zoom: zoom,
             ..Default::default()
         }
     }
 
-    /// Set tooltip mode
+    /// Set tooltip mode. Keeps `on_long_press`.
     pub fn with_mode(mut self, mode: TooltipMode) -> Self {
         self.mode = mode;
         self

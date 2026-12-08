@@ -1448,6 +1448,7 @@ fn every_pane_shares_hover_readouts_and_uses_its_own_horizontal_scale() {
         ));
         chart.config.show_right_axis = !left;
         chart.config.show_left_axis = left;
+        chart.chart_options.tooltip.on_long_press = false;
         for (name, base) in [("Readout", 20.0), ("Other", 30.0)] {
             chart.add_indicator(Box::new(
                 CustomIndicator::new(name, move |bars| {

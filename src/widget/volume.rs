@@ -274,6 +274,7 @@ mod tests {
             let mut chart = chart(&[100.0], &[100.0, 103.0, 106.0, 109.0]);
             chart.set_chart_type(kind);
             chart.config_mut().show_volume = false;
+            chart.chart_options.tooltip.on_long_press = false;
             shapes(&ctx, &mut chart, 0.0, vec![]);
             shapes(&ctx, &mut chart, 0.1, vec![]);
             let map = chart.get_chart_mapping();

@@ -1023,7 +1023,8 @@ fn crosshair_marker_is_suppressed_for_hidden_and_missing_bars() {
 
 /// Held values appear only for a pressed pointer and disappear on release or disable. A
 /// hidden crosshair keeps them and shows no axis label while the pointer is held. Without its
-/// own long press, a finger holds values as the mouse button does.
+/// own long press, a finger holds values as the mouse button does. A chart built with default
+/// options holds values.
 #[test]
 fn held_values_follow_press_release_and_switch() {
     for touch in [false, true] {
@@ -1034,7 +1035,6 @@ fn held_values_follow_press_release_and_switch() {
             chart.config.bullish_color = egui::Color32::BLUE;
             chart.config.show_ohlc_info = true;
             chart.chart_options.crosshair.style = crate::config::CrosshairStyle::Hidden;
-            chart.chart_options.tooltip.on_long_press = true;
             if touch {
                 chart.chart_options.tooltip.touch_long_press = false;
             }
@@ -1289,6 +1289,7 @@ fn heikin_ashi_readouts_describe_the_drawn_candle() {
     let ctx = egui::Context::default();
     let mut chart = chart(&[150.0, 146.5], &[151.0, 147.5]);
     chart.set_chart_type(crate::model::ChartType::Heikin);
+    chart.chart_options.tooltip.on_long_press = false;
     #[cfg(feature = "studies")]
     let average = chart.add_indicator(Box::new(crate::studies::SMA::new(2)));
     frame(&ctx, &mut chart, 0.0, vec![]);
@@ -1337,6 +1338,7 @@ fn volume_readouts_write_the_legend_text_without_volume_decimals() {
             chart.config.show_volume = cfg!(not(feature = "studies"));
             chart.config.show_legend_volume = true;
             chart.chart_options.tooltip.mode = mode;
+            chart.chart_options.tooltip.on_long_press = false;
             frame(&ctx, &mut chart, 0.0, vec![]);
             let map = chart.get_chart_mapping();
             let price = chart.last_rendered_price_rect;
@@ -1446,6 +1448,7 @@ fn touch_readout_tracks_and_exits_without_following_the_live_edge() {
             #[cfg(feature = "studies")]
             chart.add_indicator(Box::new(crate::studies::SMA::new(2)));
             chart.chart_options.tooltip.long_press_delay = std::time::Duration::from_millis(800);
+            chart.chart_options.tooltip.on_long_press = false;
             if let Some(mode) = mode {
                 chart.chart_options.tooltip.touch_exit_mode = mode;
             }
@@ -2899,6 +2902,7 @@ fn study_titles_reach_the_translator_apart_from_plot_names() {
     crate::localization::mark_keys(&ctx);
     let mut chart = chart(&[100.0], &[110.0, 120.0]);
     chart.config.price_axis.show_study_names = true;
+    chart.chart_options.tooltip.on_long_press = false;
     chart.add_indicator(Box::new(crate::studies::WilliamsAlligator::default()));
     // A study in its own pane paints its title in that pane's legend.
     chart.add_indicator(Box::new(crate::studies::OnBalanceVolume::default()));
