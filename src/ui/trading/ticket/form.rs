@@ -953,6 +953,13 @@ impl OrderTicket {
         }
         if let Some(index) = removed {
             self.levels.remove(index);
+            // The level left closes the whole order, so its own stop becomes the order's stop loss.
+            if self.levels.is_empty()
+                && level_stops
+                && let Some(stop) = self.first_level_stop_loss.take()
+            {
+                self.stop_loss = (true, stop);
+            }
         }
         if market
             .capabilities
