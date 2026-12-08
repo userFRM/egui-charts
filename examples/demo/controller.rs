@@ -23981,6 +23981,7 @@ mod tests {
         let edited = [
             ("layout", InputValue::Choice(0)),
             ("measure", InputValue::Choice(1)),
+            ("interest_sides", InputValue::Choice(5)),
             ("strikes_around_price", InputValue::Length(5)),
             ("put_call", InputValue::Toggle(false)),
             ("current_price", InputValue::Toggle(false)),

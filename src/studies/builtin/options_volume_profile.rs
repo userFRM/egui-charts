@@ -65,12 +65,13 @@ const GROUPINGS: [&str; 3] = ["Each expiration", "By week", "By month"];
 const LONE_EXPIRATION_BARS: usize = 20;
 
 /// The Sides choices of volume and open interest.
-const VOLUME_SIDES: [&str; 5] = [
+const VOLUME_SIDES: [&str; 6] = [
     "Split",
     "Net (calls minus puts)",
     "Calls plus puts",
     "Calls plus puts by expiration",
     "Puts / calls",
+    "Mirrored",
 ];
 
 /// The Sides input of each of [`MEASURES`], with its choices and its default: split bars for
@@ -320,20 +321,24 @@ impl OptionsVolumeProfile {
     /// Each measure keeps its own Sides choice: volume and open interest draw split call and
     /// put bars by default, or calls minus puts, calls plus puts, calls plus puts by
     /// expiration, each expiration a segment of its strike's row in a colour of its own, named
-    /// with its date in a key, or puts divided by calls, which leaves a strike without calls
-    /// empty. Gamma exposure draws net bars by default, or split bars. Call and put walls,
+    /// with its date in a key, puts divided by calls, which leaves a strike without calls
+    /// empty, or mirrored, calls to the right and puts to the left of one zero line on one
+    /// scale, a side without contracts leaving its half of the row empty. Gamma exposure draws
+    /// net bars by default, or split bars. Call and put walls,
     /// shown while their lines are ticked in the Style tab and off on a new profile, mark the
     /// strikes with the largest call and the largest put figure of the measure in size, summed
     /// over the selected expiries, the lower strike on a tie; a side whose figures are all zero
     /// has none, and volume or open interest drawn in place of a saved measure that waits for
     /// its data has none. Split, net, calls plus puts and
-    /// puts divided by calls bars take their own colour inputs in the Style tab, calls blue, puts
-    /// red and puts divided by calls orange by default. Every row takes its display's colours at
+    /// puts divided by calls bars take their own colour inputs in the Style tab, and mirrored bars
+    /// those of split bars, calls blue, puts red and puts divided by calls orange by default.
+    /// Every row takes its display's colours at
     /// one opacity; the profile marks no point of control or value area. Values, on by default,
     /// writes the calls × puts figures of each volume or open interest row beside it, or over the
     /// end of its bar where the profile has no room past it, with at most two decimals and no
     /// trailing zeros, abbreviated with K, M or B from a thousand, or the row's ratio of puts to
-    /// calls. Values colour in the Style tab sets their colour; until it is set, figures follow
+    /// calls; mirrored rows write each side's figure past the end of its own bar instead.
+    /// Values colour in the Style tab sets their colour; until it is set, figures follow
     /// the theme's text colour. Layout defaults to placing upcoming expirations beside their dates on the time
     /// scale, on the chosen side, separately or grouped by week or month. Edge of plot draws
     /// the Expiry choice in the right or left 30% of the plot instead, with the widest row
@@ -342,7 +347,8 @@ impl OptionsVolumeProfile {
     /// strike window and row height and marks its own walls with half pennants in their colours
     /// that point along their strikes' lines at their rows, the call wall's above the line and
     /// the put wall's below it: from before the rows' base and from past the row's bars, figures
-    /// and key, or for gamma exposure from either side of the bar inside the profile. Groups at
+    /// and key, or for gamma exposure and mirrored rows from either side of the bar inside the
+    /// profile. Groups at
     /// least 40 points wide, a week at the default bar spacing, keep their pennants clear of each
     /// other's rows and figures. Each group labels its latest date on the time scale while
     /// Expiration labels is on. Groups mapping to one bar are combined; without chart bars no
@@ -1209,6 +1215,11 @@ fn contract_rows(
                 profile
             })
         }
+        // Calls and puts from one zero line, on one scale.
+        5 => VolumeProfile::from_options(&drawn, row_size).map(|mut profile| {
+            profile.mirrored = true;
+            profile
+        }),
         _ => VolumeProfile::from_options(&drawn, row_size),
     }
 }
@@ -1444,6 +1455,7 @@ impl Indicator for OptionsVolumeProfile {
                 0 => (ProfileDisplay::UpDown, [call, put], call),
                 1 => (ProfileDisplay::Delta, [positive, negative], positive),
                 4 => (ProfileDisplay::Total, [call, put], ratio),
+                5 => (ProfileDisplay::UpDown, [call, put], call),
                 _ => (ProfileDisplay::Total, [call, put], total),
             };
             (right_aligned, width) = (!self.left, (self.width_percent / 30.0) as f32);
@@ -5117,7 +5129,8 @@ mod tests {
         let coords = crate::chart::coords::ChartMapping::new(rect, 30.0, 0, 1, 0.0, map);
         // The strip is 240 wide, so the widest row takes 216 at 27% of the plot and 80 at 10%.
         // At the nearest expiry calls are 20 and puts 10; through both, 25 and 15, or 30 at the
-        // first expiry and 10 at the second.
+        // first expiry and 10 at the second. Mirrored, the 20 calls take half of 216 to the right
+        // of the strip's centre and the 10 puts half of that to its left, in either placement.
         for (measure, sides, through, left, width, rows) in [
             (0, 0, false, false, 27.0, vec![656.0..800.0, 584.0..656.0]),
             (0, 0, false, true, 27.0, vec![0.0..144.0, 144.0..216.0]),
@@ -5133,6 +5146,8 @@ mod tests {
             (0, 2, false, false, 27.0, vec![584.0..800.0]),
             (0, 2, true, false, 27.0, vec![584.0..800.0]),
             (0, 3, true, false, 27.0, vec![638.0..800.0, 584.0..638.0]),
+            (0, 5, false, false, 27.0, vec![680.0..788.0, 626.0..680.0]),
+            (0, 5, false, true, 27.0, vec![120.0..228.0, 66.0..120.0]),
             // Net gamma of +1000, the largest, from the strip's centre at 120.
             (2, 1, false, true, 10.0, vec![120.0..160.0]),
         ] {
@@ -5193,6 +5208,21 @@ mod tests {
             let named = dates.iter().all(|date| texts.contains(&date.to_string()));
             assert_eq!(named, sides == 3, "{case}: {texts:?}");
         }
+        // Clicks select the mirrored bars of the row at 100, from 50 to 150 down, and not where
+        // rows from the strip's right edge would reach, from 584.
+        let mut profile = edge_profile(chain.clone(), "SAMPLE", dates.clone()).unwrap();
+        profile.set_input("volume_sides", Choice(5)).unwrap();
+        let mut study = crate::studies::ConfiguredStudy::new(Box::new(profile));
+        study.calculate(&bars);
+        for (x, hit) in [(650.0, true), (785.0, true), (600.0, false)] {
+            let selected = crate::chart::rendering::volume_profile::hit_profile(
+                egui::pos2(x, 100.0),
+                &study,
+                &coords,
+                &|price| map.price_to_y(price),
+            );
+            assert_eq!(selected.is_some(), hit, "x {x}");
+        }
         // An options profile without an edge strip stands beside bars 2 to 4. At spacing
         // 30 its span is 90 wide.
         let mut profile = edge_profile(chain.clone(), "SAMPLE", dates.clone()).unwrap();
@@ -5205,7 +5235,8 @@ mod tests {
         assert_eq!(span, coords.idx_to_x(2) - 15.0..coords.idx_to_x(4) + 15.0);
         // Calls × puts as whole counts or with K and M from the lowest strike up, or puts
         // divided by calls, which a strike without calls lacks; nothing beside gamma exposure.
-        // Rows are 50 tall.
+        // Mirrored, each side's figure beside its own bar, none for a side without contracts,
+        // which has no bar either. Rows are 50 tall.
         let map = PriceMap::new(
             PriceTransform::default(),
             PriceRange::new(95.0, 115.0),
@@ -5222,12 +5253,13 @@ mod tests {
         ]);
         let ink = Color32::from_rgba_unmultiplied(10, 20, 30, 255);
         let text = crate::theme::Theme::dark().ui.text;
-        for (chain, dates, edit, written, color) in [
+        for (chain, dates, edit, written, color, bars_drawn) in [
             (
-                counts,
-                count_dates,
+                counts.clone(),
+                count_dates.clone(),
                 ("volume_sides", Choice(0)),
                 vec!["20 × 10", "1.5K × 40", "5 × 1.23M"],
+                None,
                 None,
             ),
             (
@@ -5236,15 +5268,40 @@ mod tests {
                 ("volume_sides", Choice(0)),
                 vec!["10 × 5", "0 × 7", "4 × 8"],
                 Some(ink),
+                None,
+            ),
+            (
+                strikes.clone(),
+                listed.clone(),
+                ("volume_sides", Choice(4)),
+                vec!["0.50", "2.00"],
+                Some(ink),
+                None,
+            ),
+            (
+                counts,
+                count_dates,
+                ("volume_sides", Choice(5)),
+                vec!["20", "10", "1.5K", "40", "5", "1.23M"],
+                None,
+                Some(6),
             ),
             (
                 strikes,
                 listed,
-                ("volume_sides", Choice(4)),
-                vec!["0.50", "2.00"],
+                ("volume_sides", Choice(5)),
+                vec!["10", "5", "7", "4", "8"],
                 Some(ink),
+                Some(5),
             ),
-            (chain, dates, ("measure", Choice(2)), Vec::new(), Some(ink)),
+            (
+                chain,
+                dates,
+                ("measure", Choice(2)),
+                Vec::new(),
+                Some(ink),
+                None,
+            ),
         ] {
             let factory = profile_factory(chain.clone(), dates.clone());
             let mut profile = edge_profile(chain, "SAMPLE", dates).unwrap();
@@ -5288,6 +5345,15 @@ mod tests {
             let strings: Vec<_> = texts.iter().map(|(text, _)| text.as_str()).collect();
             assert_eq!(strings, written, "{edit:?}");
             assert!(texts.iter().all(|(_, ink)| *ink == color.unwrap_or(text)));
+            if let Some(count) = bars_drawn {
+                let drawn = shapes
+                    .iter()
+                    .filter(|shape| {
+                        matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill.a() < 255)
+                    })
+                    .count();
+                assert_eq!(drawn, count, "{edit:?}");
+            }
         }
     }
 
