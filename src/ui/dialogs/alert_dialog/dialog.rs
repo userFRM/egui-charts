@@ -1124,6 +1124,7 @@ impl AlertDialog {
                     &mut self.alert.source,
                     &mut self.alert.condition,
                     Some(&mut self.alert.message),
+                    Some(&mut self.alert.frequency),
                     &self.sources,
                     &self.strategy_runs,
                     true,
@@ -1166,6 +1167,7 @@ impl AlertDialog {
                     ui,
                     &mut rule.source,
                     &mut rule.condition,
+                    None,
                     None,
                     &self.sources,
                     &[],
@@ -1540,12 +1542,14 @@ fn drawing_position(
 
 /// Returns whether a single threshold was entered through the optional text editor or menu.
 /// With `message`, a change of source points it at the new source's default message while it
-/// is empty or still the previous source's.
+/// is empty or still the previous source's, and with `frequency` at the new source's default
+/// frequency while it is still the previous source's.
 pub(crate) fn rule_form(
     ui: &mut Ui,
     source: &mut AlertSource,
     condition: &mut AlertCondition,
     message: Option<&mut String>,
+    frequency: Option<&mut AlertFrequency>,
     sources: &[(AlertSource, AlertSourceName)],
     runs: &[(String, String)],
     offer_position: bool,
@@ -1895,7 +1899,33 @@ pub(crate) fn rule_form(
     {
         follow_default_message(message, &chosen, source, sources);
     }
+    if let Some(frequency) = frequency
+        && *source != chosen
+    {
+        let allowed = condition.frequencies();
+        follow_default_frequency(frequency, allowed, &chosen, source, sources);
+    }
     level_edited
+}
+
+/// Point `frequency` at the default frequency of `after`, chosen instead of `before`, unless it
+/// holds the user's own choice: anything but `before`'s default, or the first of `allowed` for a
+/// source without one. A default `allowed` lacks counts as none.
+fn follow_default_frequency(
+    frequency: &mut AlertFrequency,
+    allowed: &[AlertFrequency],
+    before: &AlertSource,
+    after: &AlertSource,
+    sources: &[(AlertSource, AlertSourceName)],
+) {
+    let default = |source: &AlertSource| {
+        let (_, name) = sources.iter().find(|(s, _)| s == source)?;
+        name.default_frequency()
+            .filter(|default| allowed.contains(default))
+    };
+    if *frequency == default(before).unwrap_or(allowed[0]) {
+        *frequency = default(after).unwrap_or(allowed[0]);
+    }
 }
 
 /// Point `message` at the default message of `after`, chosen instead of `before`, unless it
@@ -2699,7 +2729,8 @@ mod tests {
             ),
             (
                 change.clone(),
-                condition("Trend change", "Trend changed at {{close}}"),
+                condition("Trend change", "Trend changed at {{close}}")
+                    .with_default_frequency(Some(AlertFrequency::EveryTime)),
             ),
         ];
         dialog.edit(Alert::new("SAMPLE", AlertCondition::Crossing(1.0)));
@@ -2714,6 +2745,7 @@ mod tests {
         assert_eq!(h.state().alert.source, change);
         assert_eq!(h.state().alert.condition, AlertCondition::Holds);
         assert_eq!(h.state().alert.message, "Trend changed at {{close}}");
+        assert_eq!(h.state().alert.frequency, AlertFrequency::EveryTime);
         assert!(h.state().alert.is_valid());
         h.get_by_label("Source").click();
         h.run();
@@ -2722,6 +2754,7 @@ mod tests {
         assert_eq!(h.state().alert.source, AlertSource::Price);
         assert_eq!(h.state().alert.condition, AlertCondition::Crossing(0.0));
         assert_eq!(h.state().alert.message, "");
+        assert_eq!(h.state().alert.frequency, AlertFrequency::Once);
         h.get_by_label("Condition").click();
         h.run();
         h.get_by_label("Study condition").scroll_to_me();
@@ -2731,14 +2764,17 @@ mod tests {
         assert_eq!(h.state().alert.source, first);
         assert_eq!(h.state().alert.condition, AlertCondition::Holds);
         assert_eq!(h.state().alert.message, "{{ticker}} trend turns up");
+        assert_eq!(h.state().alert.frequency, AlertFrequency::Once);
         assert!(h.state().alert.is_valid());
         h.state_mut().alert.message = "Mine".into();
+        h.state_mut().alert.frequency = AlertFrequency::OncePerMinute;
         h.get_by_label("Source").click();
         h.run();
         h.get_by_label("SuperTrend: Trend change").click();
         h.run();
         assert_eq!(h.state().alert.source, change);
         assert_eq!(h.state().alert.message, "Mine");
+        assert_eq!(h.state().alert.frequency, AlertFrequency::OncePerMinute);
     }
 
     #[test]

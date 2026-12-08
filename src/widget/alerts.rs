@@ -221,7 +221,8 @@ impl Chart {
     /// Fibonacci retracement or extension level's name keeps the text the level carries, which
     /// `{{level_text}}` gives.
     /// A study offers the outputs [`Indicator::alert_outputs`] lists. A declared condition's name
-    /// carries the message [`Indicator::alert_condition_message`] gives. Then, for the TPO chart
+    /// carries the message [`Indicator::alert_condition_message`] gives and the frequency
+    /// [`Indicator::alert_condition_frequency`] gives. Then, for the TPO chart
     /// type and each visible TPO study, come the extended levels it draws of completed profiles
     /// that no later bar has reached, at their current prices, named
     /// `TPO {session}: {level} {price}` or after the study, the session written as
@@ -230,6 +231,7 @@ impl Chart {
     ///
     /// [`Indicator::alert_outputs`]: crate::studies::Indicator::alert_outputs
     /// [`Indicator::alert_condition_message`]: crate::studies::Indicator::alert_condition_message
+    /// [`Indicator::alert_condition_frequency`]: crate::studies::Indicator::alert_condition_frequency
     pub fn alert_sources(&self) -> Vec<(AlertSource, AlertSourceName)> {
         let bar = self.bars(SeriesId::MAIN).len().saturating_sub(1) as f64;
         let studies = self.indicators().flat_map(|(id, study)| {
@@ -261,7 +263,8 @@ impl Chart {
                                 &[("study", study.name())],
                                 &[("condition", name.as_str())],
                             )
-                            .with_default_message(study.alert_condition_message(condition)),
+                            .with_default_message(study.alert_condition_message(condition))
+                            .with_default_frequency(study.alert_condition_frequency(condition)),
                         )
                     },
                 ))

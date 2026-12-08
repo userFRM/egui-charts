@@ -31,7 +31,7 @@
 //! the UI thread, implements [`Resume`] instead and is set with
 //! [`CustomIndicator::with_resume`].
 
-use crate::model::Bar;
+use crate::model::{AlertFrequency, Bar};
 use crate::studies::palette;
 use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
 use egui::Color32;
@@ -188,6 +188,12 @@ pub trait Resume: Send + Sync {
         None
     }
 
+    /// The frequency an alert on condition `condition` starts with, which [`CustomIndicator`]
+    /// gives as [`Indicator::alert_condition_frequency`]. `None` by default.
+    fn alert_condition_frequency(&self, _condition: usize) -> Option<AlertFrequency> {
+        None
+    }
+
     /// The colour of plot `line` at source bar `bar` as of the values the last
     /// [`resume`](Self::resume) call left, which [`CustomIndicator`] gives as
     /// [`Indicator::plot_color`] ahead of [`with_plot_color`](CustomIndicator::with_plot_color).
@@ -317,6 +323,7 @@ trait ResumeBox: Send + Sync {
     fn alert_condition_box(&self, condition: usize, bar: usize) -> Option<bool>;
     fn alert_message_box(&self, condition: usize, bar: usize) -> Option<&str>;
     fn alert_condition_message_box(&self, condition: usize) -> Option<String>;
+    fn alert_condition_frequency_box(&self, condition: usize) -> Option<AlertFrequency>;
     fn plot_color_box(&self, line: usize, bar: usize) -> Option<Color32>;
     fn labels_box(&self) -> &[super::StudyLabel];
     fn price_segments_box(&self) -> &[super::StudySegment];
@@ -349,6 +356,9 @@ impl<R: Resume + Clone + 'static> ResumeBox for R {
 
     fn alert_condition_message_box(&self, condition: usize) -> Option<String> {
         self.alert_condition_message(condition)
+    }
+    fn alert_condition_frequency_box(&self, condition: usize) -> Option<AlertFrequency> {
+        self.alert_condition_frequency(condition)
     }
     fn plot_color_box(&self, line: usize, bar: usize) -> Option<Color32> {
         self.plot_color(line, bar)
@@ -933,6 +943,12 @@ impl Indicator for CustomIndicator {
 
     fn alert_condition_message(&self, condition: usize) -> Option<String> {
         self.resume.as_ref()?.alert_condition_message_box(condition)
+    }
+
+    fn alert_condition_frequency(&self, condition: usize) -> Option<AlertFrequency> {
+        self.resume
+            .as_ref()?
+            .alert_condition_frequency_box(condition)
     }
 
     fn source(&self) -> Option<super::StudySource> {

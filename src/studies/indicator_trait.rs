@@ -608,6 +608,15 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
+    /// The frequency an alert on condition `condition` starts with, such as
+    /// [`AlertFrequency::OncePerBar`](crate::model::AlertFrequency::OncePerBar) for a condition
+    /// raised by code that decides its own pace. The alert dialog and the Quick alert form select
+    /// it when the condition is chosen, where the condition allows it; the user can still change
+    /// it. `None`, the default, keeps the usual default of the condition.
+    fn alert_condition_frequency(&self, _condition: usize) -> Option<crate::model::AlertFrequency> {
+        None
+    }
+
     /// Current applied presentation, initialized from the study's own defaults.
     fn settings(&self) -> super::StudySettings {
         super::settings::declared_settings(self)

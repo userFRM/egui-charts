@@ -2379,6 +2379,10 @@ impl Indicator for ConfiguredStudy {
         self.study.alert_condition_message(condition)
     }
 
+    fn alert_condition_frequency(&self, condition: usize) -> Option<crate::model::AlertFrequency> {
+        self.study.alert_condition_frequency(condition)
+    }
+
     fn plot_value(&self, line: usize, bar: usize) -> Option<f64> {
         let kept = self.kept.as_ref().map(|kept| &kept.values);
         if let Some(values) = kept.or(self.aligned.as_ref()) {

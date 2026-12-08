@@ -1027,8 +1027,9 @@ impl Eq for TPOLevelSource {}
 /// and is translated whole. A name is stored and compared by its English text, which
 /// [`Display`](std::fmt::Display) gives, so names saved as finished text, as alerts and presets
 /// stored every name before names kept their parts, still match the chart's names. A study's
-/// declared condition also carries the message an alert on it starts with
-/// ([`default_message`](Self::default_message)), which equality ignores. A Fibonacci level's name
+/// condition also carries the message and the frequency an alert on it starts with
+/// ([`default_message`](Self::default_message), [`default_frequency`](Self::default_frequency)),
+/// which equality ignores. A Fibonacci level's name
 /// also keeps the text the level carries beside its ratio, which `{{level_text}}` reads and
 /// equality ignores.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1055,6 +1056,10 @@ enum SourceName {
         /// `None` for other sources, levels without one and names saved before names kept it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         level_text: Option<String>,
+        /// The frequency an alert on this source starts with; `None` for most sources and in
+        /// names saved before names kept one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frequency: Option<AlertFrequency>,
     },
     /// Text translated whole.
     Text(String),
@@ -1078,6 +1083,7 @@ impl AlertSourceName {
             labels: owned(labels),
             message: None,
             level_text: None,
+            frequency: None,
         })
     }
 
@@ -1087,6 +1093,19 @@ impl AlertSourceName {
     pub(crate) fn with_default_message(mut self, message: Option<String>) -> Self {
         if let SourceName::Parts { message: kept, .. } = &mut self.0 {
             *kept = message.filter(|message| !message.is_empty());
+        }
+        self
+    }
+
+    /// This name with `frequency` as the frequency an alert on it starts with. A name without
+    /// parts keeps none.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn with_default_frequency(mut self, frequency: Option<AlertFrequency>) -> Self {
+        if let SourceName::Parts {
+            frequency: kept, ..
+        } = &mut self.0
+        {
+            *kept = frequency;
         }
         self
     }
@@ -1116,6 +1135,16 @@ impl AlertSourceName {
     pub fn default_message(&self) -> Option<&str> {
         match &self.0 {
             SourceName::Parts { message, .. } => message.as_deref(),
+            SourceName::Text(_) => None,
+        }
+    }
+
+    /// The frequency an alert on this source starts with: a study condition takes the one
+    /// `Indicator::alert_condition_frequency` gives; other names, a host's own included, have
+    /// none.
+    pub fn default_frequency(&self) -> Option<AlertFrequency> {
+        match &self.0 {
+            SourceName::Parts { frequency, .. } => *frequency,
             SourceName::Text(_) => None,
         }
     }

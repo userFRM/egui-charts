@@ -1318,6 +1318,7 @@ impl AlertsPanel {
                     &mut self.draft.source,
                     &mut self.draft.condition,
                     Some(&mut self.draft.message),
+                    Some(&mut self.draft.frequency),
                     &self.sources,
                     &[],
                     true,
@@ -2687,7 +2688,7 @@ mod tests {
     }
 
     /// The Quick alert form shows no message, yet an alert made there on a study condition
-    /// delivers the condition's default message.
+    /// delivers the condition's default message, at the condition's default frequency.
     #[test]
     fn quick_alert_on_a_study_condition_takes_its_default_message() {
         use egui_kittest::{Harness, kittest::Queryable};
@@ -2704,7 +2705,8 @@ mod tests {
         panel.set_symbol("SIM");
         panel.set_sources(vec![(
             condition.clone(),
-            name.with_default_message(Some("{{ticker}} rose".into())),
+            name.with_default_message(Some("{{ticker}} rose".into()))
+                .with_default_frequency(Some(crate::model::AlertFrequency::OncePerBar)),
         )]);
         let mut h = Harness::builder()
             .with_size(egui::vec2(300.0, 500.0))
@@ -2721,6 +2723,7 @@ mod tests {
         assert_eq!(draft.source, condition);
         assert_eq!(draft.condition, AlertCondition::Holds);
         assert_eq!(draft.message, "{{ticker}} rose");
+        assert_eq!(draft.frequency, crate::model::AlertFrequency::OncePerBar);
     }
 
     /// A level chosen from a finite channel keeps its lower bound; other conditions preserve
