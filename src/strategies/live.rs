@@ -1321,9 +1321,21 @@ mod tests {
             &[],
             &[(2, 104.0, 3)],
         ];
+        // Every decision: bar 1 forming at 102, closed at 102 and bar 2 forming at 103; the
+        // repeat decides nothing and the rebuild returns no replayed alert.
+        let every_call: [Alerts; 7] = [
+            &[(0, 100.0, 1), (1, 101.0, 2)],
+            &[(1, 102.0, 3)],
+            &[(1, 102.0, 4), (2, 103.0, 5)],
+            &[],
+            &[],
+            &[(2, 104.0, 6)],
+            &[(2, 104.0, 7), (3, 105.0, 8)],
+        ];
         for (frequency, expected) in [
             (StrategyAlertFrequency::OncePerBar, per_bar),
             (StrategyAlertFrequency::OncePerBarClose, at_close),
+            (StrategyAlertFrequency::EveryCall, every_call),
         ] {
             let mut engine = Backtest::new("Ticks", "TEST", Timeframe::Min1, 10_000.0);
             engine.settings.recalculate_on_every_update = true;

@@ -744,6 +744,9 @@ pub enum StrategyAlertFrequency {
     OncePerBar,
     /// Only on the decision of the closed bar, never on a forming bar or after a fill.
     OncePerBarClose,
+    /// On every decision that raises it, forming or closed, and after its fills, even with a
+    /// message the bar already notified.
+    EveryCall,
 }
 
 /// What a [`Strategy`] sees at a decision: the bars up to it and the open position. It places
@@ -953,7 +956,8 @@ impl StrategyContext<'_> {
     /// `services::AlertEngine::strategy_alerts` delivers it to the run's strategy-fill alerts. A
     /// message notifies at most once per bar, however many decisions of the bar raise it: with
     /// [`StrategyAlertFrequency::OncePerBar`] the first decision that raises it notifies, with
-    /// [`StrategyAlertFrequency::OncePerBarClose`] only the decision of the closed bar. Alerts are
+    /// [`StrategyAlertFrequency::OncePerBarClose`] only the decision of the closed bar, and with
+    /// [`StrategyAlertFrequency::EveryCall`] each decision that raises it. Alerts are
     /// ignored before [`BacktestSettings::start_time`], with an empty message, in [`Backtest::run`]
     /// and the other historical runs, and when no bar precedes the decision.
     pub fn alert(&mut self, message: impl Into<String>, frequency: StrategyAlertFrequency) {
@@ -1955,14 +1959,18 @@ impl<'a> Run<'a> {
                     .map_or(time, |before| self.history[before].time);
                 self.raised.retain(|(raised, _)| *raised >= keep);
                 for (message, frequency) in self.requested.drain(..) {
+                    let every = frequency == StrategyAlertFrequency::EveryCall;
                     if message.is_empty()
                         || (frequency == StrategyAlertFrequency::OncePerBarClose && !at_close)
-                        || (self.raised.iter())
-                            .any(|(raised, text)| *raised == time && *text == message)
+                        || (!every
+                            && (self.raised.iter())
+                                .any(|(raised, text)| *raised == time && *text == message))
                     {
                         continue;
                     }
-                    self.raised.push((time, message.clone()));
+                    if !every {
+                        self.raised.push((time, message.clone()));
+                    }
                     alerts.push(StrategyAlert {
                         sequence: 0,
                         time,
