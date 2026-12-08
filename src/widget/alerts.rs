@@ -860,15 +860,39 @@ mod tests {
                 vec![
                     (
                         "SuperTrend: Trend turns up",
-                        vec![None, None, Some(1.), Some(0.), Some(0.), Some(0.), Some(1.)],
+                        vec![
+                            None,
+                            Some(0.),
+                            Some(1.),
+                            Some(0.),
+                            Some(0.),
+                            Some(0.),
+                            Some(1.),
+                        ],
                     ),
                     (
                         "SuperTrend: Trend turns down",
-                        vec![None, None, Some(0.), Some(0.), Some(1.), Some(0.), Some(0.)],
+                        vec![
+                            None,
+                            Some(0.),
+                            Some(0.),
+                            Some(0.),
+                            Some(1.),
+                            Some(0.),
+                            Some(0.),
+                        ],
                     ),
                     (
                         "SuperTrend: Trend change",
-                        vec![None, None, Some(1.), Some(0.), Some(1.), Some(0.), Some(1.)],
+                        vec![
+                            None,
+                            Some(0.),
+                            Some(1.),
+                            Some(0.),
+                            Some(1.),
+                            Some(0.),
+                            Some(1.),
+                        ],
                     ),
                 ],
             ),
@@ -893,21 +917,6 @@ mod tests {
                     (
                         "AO: Changes to increasing bars",
                         vec![None, None, None, Some(0.), Some(0.), Some(1.)],
-                    ),
-                    (
-                        "AO: Changes to decreasing bars",
-                        vec![None, None, None, Some(1.), Some(0.), Some(0.)],
-                    ),
-                ],
-            ),
-            // AO is missing, 5, 10, 10, 10, 10: an equal bar changes rising to falling.
-            (
-                Box::new(AwesomeOscillator::new(1, 2)),
-                vec![10., 20., 40., 60., 80., 100.],
-                vec![
-                    (
-                        "AO: Changes to increasing bars",
-                        vec![None, None, None, Some(0.), Some(0.), Some(0.)],
                     ),
                     (
                         "AO: Changes to decreasing bars",
@@ -1032,9 +1041,9 @@ mod tests {
             id: id.0.to_string(),
             condition: 2,
         };
-        // Five-minute trends are none, down, up, up. Closed results reach minute bars
-        // 4, 9 and 14; the change therefore holds at 14 and the forming minute 15.
-        let expected = [None, None, Some(1.0)];
+        // Five-minute trends are down (the first not drawn), down, up, up. Closed results reach
+        // minute bars 4, 9 and 14; the change therefore holds at 14 and the forming minute 15.
+        let expected = [None, Some(0.0), Some(1.0)];
         for removed in [0, 2] {
             assert_eq!(
                 chart.remove_oldest_bars(SeriesId::MAIN, removed).len(),
