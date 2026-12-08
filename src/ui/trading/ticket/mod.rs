@@ -3631,7 +3631,7 @@ mod tests {
             symbol: "ES".into(),
             quantity: 2.0,
             take_profit: (true, ticks(4.0)),
-            levels: vec![second.clone()],
+            levels: vec![second],
             first_level_stop_loss,
             stop_loss,
             ..OrderTicket::default()
@@ -3640,7 +3640,7 @@ mod tests {
         let on = (true, ticks(16.0));
         let mut preset = OrderPreset::new("Scale", 2.0);
         preset.take_profit = Some(ticks(4.0));
-        preset.take_profit_levels = vec![second.clone()];
+        preset.take_profit_levels = vec![second];
         preset.first_level_stop_loss = Some(ticks(4.0));
         let mut reopened = OrderRequest::new("ES", OrderSide::Buy, 2.0, OrderType::Market);
         let mut first = TakeProfitLevel::new(4001.0, 1.0);

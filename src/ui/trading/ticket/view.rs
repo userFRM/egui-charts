@@ -1200,7 +1200,14 @@ mod tests {
         let mut level = PresetLevel::new(ticks(8.0), 50.0);
         level.stop_loss = Some(ticks(4.0));
         // row, capabilities, ticket, compact -> names of every text input.
-        let rows: [(&str, fn(&mut Capabilities), OrderTicket, bool, &[&str]); 4] = [
+        type Row<'a> = (
+            &'a str,
+            fn(&mut Capabilities),
+            OrderTicket,
+            bool,
+            &'a [&'a str],
+        );
+        let rows: [Row; 4] = [
             (
                 "plain",
                 |capabilities| capabilities.brackets = false,
