@@ -447,6 +447,7 @@ pub struct DemoApp {
     /// Live runs in the order they started, each under its own id.
     live_strategies: Vec<strategy_live::LiveStrategy>,
     strategy_trade: Option<usize>,
+    strategy_plots: strategy::StrategyPlots,
     strategy_session: SessionType,
     /// The symbol and tick size the tester's price increment last followed.
     strategy_instrument: Option<(String, Option<f64>)>,
@@ -853,6 +854,7 @@ impl DemoApp {
             strategy_open: false,
             live_strategies: Vec::new(),
             strategy_trade: None,
+            strategy_plots: strategy::StrategyPlots::default(),
             strategy_session: SessionType::Full24x7,
             strategy_instrument: None,
             object_tree: ObjectTreePanel::new(),
@@ -1154,6 +1156,14 @@ impl DemoApp {
             .and_then(|storage| eframe::get_value(storage, "drawing_defaults"))
             .unwrap_or_default();
         *app.settings_state = ChartSettingsState::from_chart(&app.chart);
+        // The alert settings are the demo's own, kept apart from the chart's and its layouts.
+        if let Some(alerts) = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "alert_settings"))
+        {
+            app.settings_state.alerts = alerts;
+        }
+        app.apply_alert_settings();
         // The demo's storage answers at once, so the settings apply before the first frame.
         let current = app.user_settings();
         let recover_workspace = if let Some(settings) = app.settings.poll(&cc.egui_ctx, &current) {
@@ -1822,13 +1832,10 @@ impl DemoApp {
         self.show_data_source(ctx);
     }
 
-    fn apply_chart_settings(&mut self, state: ChartSettingsState) {
-        let news_changed = state.events.show_news_notifications
-            != self.chart.event_visibility().show_news_notifications;
-        self.chart.begin_user_action();
-        *self.settings_state = state.clone();
-        self.trading.display = state.trading.clone();
-        let alerts = &state.alerts;
+    /// Hands the alerts panel the toast lifetime and desktop choice of the applied alert
+    /// settings; zero keeps each popup until the user dismisses it.
+    fn apply_alert_settings(&mut self) {
+        let alerts = &self.settings_state.alerts;
         self.alerts
             .set_notification_seconds(if alerts.close_toasts {
                 alerts.notification_seconds as f32
@@ -1840,6 +1847,15 @@ impl DemoApp {
                 .desktop_notifications
                 .then(|| self.notification_host.clone() as _),
         );
+    }
+
+    fn apply_chart_settings(&mut self, state: ChartSettingsState) {
+        let news_changed = state.events.show_news_notifications
+            != self.chart.event_visibility().show_news_notifications;
+        self.chart.begin_user_action();
+        *self.settings_state = state.clone();
+        self.trading.display = state.trading.clone();
+        self.apply_alert_settings();
         apply_settings_state(&state, &mut self.chart, &mut self.timeframe_toolbar);
         self.chart.end_user_action();
         if news_changed {
@@ -2126,6 +2142,7 @@ impl eframe::App for DemoApp {
         // Beside the alerts they feed, so both come from the same moment.
         eframe::set_value(storage, "live_strategy_runs", &self.saved_live_runs());
         eframe::set_value(storage, "alert_list_options", self.alerts.options());
+        eframe::set_value(storage, "alert_settings", &self.settings_state.alerts);
         // The live account: a replay session trades an account of its own, which is not kept.
         eframe::set_value(storage, "paper_account", &self.paper.save());
         eframe::set_value(storage, "trading_display", &self.trading.display);
@@ -4534,6 +4551,7 @@ impl DemoApp {
                     self.alerts.save(alert);
                 }
                 self.highlight_strategy_trade(ui);
+                self.paint_strategy_plots(ui);
                 if !self.keyboard_dialog_open() {
                     self.handle_keyboard(ui.ctx());
                 }
