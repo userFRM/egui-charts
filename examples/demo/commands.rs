@@ -1801,7 +1801,7 @@ mod tests {
         app.execute_search_command(&ctx, "targets");
         super::super::tests::settle(&mut app, &ctx);
         let output = frame(&mut app, &ctx, vec![]);
-        for name in ["High ", "Average ", "Low "] {
+        for name in ["Max ", "Avg ", "Min "] {
             assert!(
                 output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text().starts_with(name))),
@@ -1870,7 +1870,7 @@ mod tests {
         let output = frame(&mut app, &ctx, vec![]);
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "No analyst price targets for this symbol")));
-        for name in ["High ", "Average ", "Low "] {
+        for name in ["Max ", "Avg ", "Min "] {
             assert!(
                 output.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.text().starts_with(name))),

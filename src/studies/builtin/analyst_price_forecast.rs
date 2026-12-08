@@ -9,7 +9,7 @@
 //! `Chart::set_price_targets_visible`, follows the study: adding the study turns it on, removing
 //! the last one turns it off, and turning it on adds the study.
 //!
-//! Output 0, "Positive", styles the targets above the publication close and output 1,
+//! Output 0, "Positive", styles the targets at or above the publication close and output 1,
 //! "Negative", those below it. Each output's colour gives the lines and labels, drawn opaque,
 //! and the area between the projections on its side, filled at the colour's opacity; hiding an
 //! output hides that side. Width, line style and plot type do not apply: the projections stay

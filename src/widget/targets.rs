@@ -34,7 +34,11 @@ impl Chart {
     /// A forecast waits until a valued shown bar reaches its UTC publication date, including
     /// dates covered by the bar's trading period. With exchange hours, that period ends at its
     /// final selected session close; otherwise it ends at the next interval boundary.
-    /// Its origin is a blue circle whose hover details include the analyst count and dates.
+    /// Its origin is a blue circle whose hover details include the analyst count and dates, and
+    /// a dotted blue line marks the publication close up to the horizon. The labels read Max,
+    /// Avg and Min on their side's colour, and the price scale shows each target's price while
+    /// it shows indicator values. A target equal to the publication close takes the positive
+    /// colour.
     ///
     /// With the `studies` feature, the targets are the Analyst price forecast study's, which the
     /// study catalogue offers: showing them adds that study unless the chart holds one, and
@@ -211,6 +215,34 @@ impl Chart {
         [targets.high, targets.average, targets.low]
             .into_iter()
             .filter(|price| level_shown(shown, reference.close, *price))
+            .collect()
+    }
+
+    /// The price scale tags of the levels [`paint_targets`](Self::paint_targets) draws: each
+    /// level's price on its side's colour, while the scale shows indicator values.
+    pub(super) fn target_axis_values(
+        &self,
+        theme: &crate::theme::Theme,
+    ) -> Vec<(f64, (Color32, Color32), bool)> {
+        if !self.config.price_axis.show_study_values {
+            return Vec::new();
+        }
+        let (Some(targets), Some(sides)) = (self.visible_targets(), self.target_sides()) else {
+            return Vec::new();
+        };
+        let Some((_, reference)) = publication_bar(self.state.shown(), targets.published) else {
+            return Vec::new();
+        };
+        let [(up, _), (down, _)] = target_colors(sides, theme);
+        let shown = sides.map(|(_, shown)| shown);
+        [targets.high, targets.average, targets.low]
+            .into_iter()
+            .filter(|price| level_shown(shown, reference.close, *price))
+            .map(|price| {
+                let fill = if price >= reference.close { up } else { down };
+                let text = crate::chart::rendering::axes::tag_text_color(fill);
+                (price, (text, fill), false)
+            })
             .collect()
     }
 
@@ -410,23 +442,16 @@ impl Chart {
         );
         let end_x = coords.index_to_x(horizon);
         let theme = ui.active_theme();
-        let themed = [theme.chart.candle_up, theme.chart.candle_down];
-        let [(up_line, up_fill), (down_line, down_fill)] = [0, 1].map(|side| {
-            let choice = sides[side].0;
-            // A study holds the theme's own fill for the theme's colour, whose line it keeps.
-            #[cfg(feature = "studies")]
-            let choice = crate::config::ChartConfig::price_target_choice(choice, themed[side]);
-            crate::config::ChartConfig::price_target_colors(choice, themed[side])
-        });
+        let [(up_line, up_fill), (down_line, down_fill)] = target_colors(sides, &theme);
         let shown = sides.map(|(_, shown)| shown);
         let (dash, gap) = crate::model::LineStyle::Dotted
             .dash_pattern()
             .expect("dotted lines have a dash pattern");
         let painter = ui.painter().with_clip_rect(coords.rect);
         let mut levels = [
-            ("High", targets.high),
-            ("Average", targets.average),
-            ("Low", targets.low),
+            ("Max", targets.high),
+            ("Avg", targets.average),
+            ("Min", targets.low),
         ];
         levels.sort_by(|a, b| {
             coords
@@ -461,6 +486,8 @@ impl Chart {
                 lines.push(egui::Shape::convex_polygon(points, fill, Stroke::NONE));
             }
         }
+        // The publication close line goes under the projections once one of them is drawn.
+        let close_line = lines.len();
         let formatter = self.series_label_formatter(super::SeriesId::MAIN, PriceScaleMode::Normal);
         let mut projection_drawn = false;
         for (position, (name, price)) in levels.into_iter().enumerate() {
@@ -472,12 +499,10 @@ impl Chart {
                 continue;
             }
             projection_drawn = true;
-            let color = if price > reference.close {
+            let color = if price >= reference.close {
                 up_line
-            } else if price < reference.close {
-                down_line
             } else {
-                theme.ui.text_secondary
+                down_line
             };
             lines.extend(crate::painting::dashed_line::dashed_polyline_shapes(
                 &[origin, end],
@@ -499,10 +524,11 @@ impl Chart {
                 .map(|change| format!(" ({change:+.2}%)"))
                 .unwrap_or_default();
             let shown = l10n::text(ui.ctx(), name);
+            let text_color = crate::chart::rendering::axes::tag_text_color(color);
             let galley = painter.layout_no_wrap(
                 format!("{shown} {price_text}{change}"),
                 FontId::proportional(12.0),
-                color,
+                text_color,
             );
             let size = galley.size();
             let top = (end.y - size.y / 2.0)
@@ -524,8 +550,8 @@ impl Chart {
                     Stroke::new(1.0, color),
                 ));
             }
-            painter.rect_filled(label.expand(2.0), 2.0, theme.chart.bg);
-            painter.galley(label.min, galley, color);
+            painter.rect_filled(label.expand(2.0), 2.0, color);
+            painter.galley(label.min, galley, text_color);
             let mut hit = label.expand(4.0);
             if coords.rect.contains(end) {
                 lines.push(egui::Shape::circle_filled(end, 3.0, color));
@@ -548,6 +574,16 @@ impl Chart {
                     ("2", format!("{}", targets.horizon)),
                 ],
             ));
+        }
+        if projection_drawn {
+            let close = crate::painting::dashed_line::dashed_polyline_shapes(
+                &[origin, Pos2::new(end_x, origin.y)],
+                Stroke::new(1.0, Color32::from_rgb(41, 98, 255)),
+                dash,
+                gap,
+                coords.rect,
+            );
+            lines.splice(close_line..close_line, close);
         }
         if projection_drawn && coords.rect.contains(origin) {
             painter.circle_filled(origin, 3.0, Color32::from_rgb(41, 98, 255));
@@ -581,16 +617,30 @@ fn valid(targets: &PriceTargets) -> bool {
 }
 
 /// Whether the level at `price` is drawn when each side, positive then negative, is `shown`: a
-/// level above the publication close `reference` with the positive side, one below it with the
-/// negative side, and one equal to it with either.
+/// level at or above the publication close `reference` with the positive side, one below it
+/// with the negative side.
 fn level_shown(shown: [bool; 2], reference: f64, price: f64) -> bool {
-    if price > reference {
+    if price >= reference {
         shown[0]
-    } else if price < reference {
-        shown[1]
     } else {
-        shown[0] || shown[1]
+        shown[1]
     }
+}
+
+/// The opaque line and the fill colours of each side, positive then negative, for its colour
+/// choice in `sides`, resolved in `theme`.
+fn target_colors(
+    sides: [(Color32, bool); 2],
+    theme: &crate::theme::Theme,
+) -> [(Color32, Color32); 2] {
+    let themed = [theme.chart.candle_up, theme.chart.candle_down];
+    [0, 1].map(|side| {
+        let choice = sides[side].0;
+        // A study holds the theme's own fill for the theme's colour, whose line it keeps.
+        #[cfg(feature = "studies")]
+        let choice = crate::config::ChartConfig::price_target_choice(choice, themed[side]);
+        crate::config::ChartConfig::price_target_colors(choice, themed[side])
+    })
 }
 
 fn percent_change(close: f64, target: f64) -> Option<f64> {
@@ -775,25 +825,48 @@ mod tests {
         let horizon = chart
             .time_to_index(targets().horizon.and_hms_opt(0, 0, 0).unwrap().and_utc())
             .unwrap() as f32;
-        let label = |shapes: &[egui::Shape], prefix: &str| {
+        // The badge and text colours of the first text starting with `prefix` on a badge.
+        let badge = |shapes: &[egui::Shape], prefix: &str| {
             shapes
-                .iter()
-                .find_map(|shape| match shape {
-                    egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
-                        Some(text.galley.job.sections[0].format.color)
+                .windows(2)
+                .find_map(|pair| match pair {
+                    [egui::Shape::Rect(badge), egui::Shape::Text(text)]
+                        if text.galley.text().starts_with(prefix) =>
+                    {
+                        Some((badge.fill, text.galley.job.sections[0].format.color))
                     }
                     _ => None,
                 })
                 .expect(prefix)
         };
-        let dashes = |shapes: &[egui::Shape], color| {
+        let label = |shapes: &[egui::Shape], prefix: &str| badge(shapes, prefix).0;
+        let segments = |shapes: &[egui::Shape], width, color| {
             shapes
                 .iter()
                 .filter_map(|shape| match shape {
                     egui::Shape::LineSegment { points, stroke }
-                        if stroke.width == 1.5 && stroke.color == color =>
+                        if stroke.width == width && stroke.color == color =>
                     {
                         Some(*points)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let dashes = |shapes: &[egui::Shape], color| segments(shapes, 1.5, color);
+        let blue = Color32::from_rgb(41, 98, 255);
+        // The scale tags reading exactly `text` on `fill`, right of the plot.
+        let tags = |chart: &Chart, shapes: &[egui::Shape], text: &str, fill| {
+            let plot = chart.get_chart_mapping().rect;
+            shapes
+                .windows(2)
+                .filter_map(|pair| match pair {
+                    [egui::Shape::Rect(tag), egui::Shape::Text(label)]
+                        if label.galley.text() == text
+                            && tag.fill == fill
+                            && tag.rect.left() >= plot.right() - 0.5 =>
+                    {
+                        Some(label.galley.job.sections[0].format.color)
                     }
                     _ => None,
                 })
@@ -865,17 +938,37 @@ mod tests {
                 let shapes =
                     test_frames::shapes(&ctx, &mut chart, time, vec![egui::Event::PointerGone]);
                 let at = origin(&chart);
-                assert_eq!(
-                    markers(&shapes, at),
-                    [Color32::from_rgb(41, 98, 255)],
-                    "one publication marker"
-                );
+                assert_eq!(markers(&shapes, at), [blue], "one publication marker");
                 for text in [
-                    "High 120.00 (+20.00%)",
-                    "Average 110.00 (+10.00%)",
-                    "Low 80.00 (-20.00%)",
+                    "Max 120.00 (+20.00%)",
+                    "Avg 110.00 (+10.00%)",
+                    "Min 80.00 (-20.00%)",
                 ] {
-                    assert_eq!(label(&shapes, text), theme.chart.candle_down, "{text}");
+                    assert_eq!(
+                        badge(&shapes, text),
+                        (theme.chart.candle_down, Color32::WHITE),
+                        "{text}"
+                    );
+                }
+                // The publication close line runs from the origin to the horizon.
+                let close = segments(&shapes, 1.0, blue);
+                assert!(!close.is_empty());
+                assert!(close.iter().flatten().all(|p| (p.y - at.y).abs() < 0.5));
+                let start = close.iter().map(|p| p[0].x).fold(f32::INFINITY, f32::min);
+                assert!((start - at.x).abs() < 0.5);
+                let end = close
+                    .iter()
+                    .map(|p| p[1].x)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let horizon_x = chart.get_chart_mapping().index_to_x(f64::from(horizon));
+                let (dash, gap) = crate::model::LineStyle::Dotted.dash_pattern().unwrap();
+                assert!(end <= horizon_x + 0.5 && end >= horizon_x - dash - gap);
+                for text in ["120.00", "110.00", "80.00"] {
+                    assert_eq!(
+                        tags(&chart, &shapes, text, theme.chart.candle_down),
+                        [Color32::WHITE],
+                        "{text}"
+                    );
                 }
                 let dots = dashes(&shapes, theme.chart.candle_down);
                 assert_eq!(
@@ -909,6 +1002,18 @@ mod tests {
             }
         }
         chart.price_scale_mut().options_mut().invert_scale = false;
+        chart.config_mut().price_axis.show_study_values = false;
+        let shapes = test_frames::shapes(&ctx, &mut chart, 0.15, vec![egui::Event::PointerGone]);
+        assert!(
+            tags(
+                &chart,
+                &shapes,
+                "120.00",
+                Theme::high_contrast().chart.candle_down
+            )
+            .is_empty()
+        );
+        chart.config_mut().price_axis.show_study_values = true;
         chart.set_visible_logical_range(crate::model::LogicalRange::new(60.0, 130.0));
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.2, vec![egui::Event::PointerGone]);
         assert_eq!(
@@ -968,11 +1073,11 @@ mod tests {
         chart.set_visible_logical_range(crate::model::LogicalRange::new(0.0, horizon + 200.0));
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.4, vec![]);
         let x = chart.index_to_x(79.0).unwrap();
-        for text in ["High 150.00 (+50.00%)", "Average 140.00 (+40.00%)"] {
+        for text in ["Max 150.00 (+50.00%)", "Avg 140.00 (+40.00%)"] {
             assert_eq!(label(&shapes, text), Color32::BLUE);
         }
         assert_eq!(
-            label(&shapes, "Low 80.00 (-20.00%)"),
+            label(&shapes, "Min 80.00 (-20.00%)"),
             theme.chart.candle_down
         );
         assert_eq!(
@@ -1038,7 +1143,7 @@ mod tests {
                     markers(&shapes, origin(&chart)),
                     [Color32::from_rgb(41, 98, 255)]
                 );
-                assert_eq!(label(&shapes, "High 150"), color);
+                assert_eq!(label(&shapes, "Max 150"), color);
                 assert_eq!(fills(&shapes, chart.index_to_x(79.0).unwrap())[0], fill);
             }
         }
@@ -1051,10 +1156,10 @@ mod tests {
         chart.set_visible_logical_range(crate::model::LogicalRange::new(0.0, horizon + 200.0));
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.9, vec![]);
         assert_eq!(
-            label(&shapes, "High 150"),
+            label(&shapes, "Max 150"),
             Theme::high_contrast().chart.candle_up
         );
-        assert_eq!(label(&shapes, "Low 80"), Color32::YELLOW);
+        assert_eq!(label(&shapes, "Min 80"), Color32::YELLOW);
         assert_eq!(
             fills(&shapes, chart.index_to_x(79.0).unwrap()),
             [Color32::from_rgba_premultiplied(51, 51, 0, 51)]
@@ -1079,10 +1184,10 @@ mod tests {
             markers(&shapes, origin(&chart)),
             [Color32::from_rgb(41, 98, 255)]
         );
-        for name in ["High 130", "Average 130", "Low 130"] {
+        for name in ["Max 130", "Avg 130", "Min 130"] {
             assert_eq!(
-                label(&shapes, name),
-                Theme::high_contrast().ui.text_secondary
+                badge(&shapes, name),
+                (Theme::high_contrast().chart.candle_up, Color32::BLACK)
             );
         }
     }
@@ -1173,12 +1278,20 @@ mod tests {
             chart.set_visible_logical_range(LogicalRange::new(0.0, horizon + 200.0));
             test_frames::shapes(&ctx, chart, time, vec![])
         };
+        // The badge colour of the first text starting with `prefix` on a badge.
         let label = |shapes: &[egui::Shape], prefix: &str| {
-            shapes.iter().find_map(|shape| match shape {
-                egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
-                    Some(text.galley.job.sections[0].format.color)
+            shapes.windows(2).find_map(|pair| match pair {
+                [egui::Shape::Rect(badge), egui::Shape::Text(text)]
+                    if text.galley.text().starts_with(prefix) =>
+                {
+                    Some(badge.fill)
                 }
                 _ => None,
+            })
+        };
+        let text = |shapes: &[egui::Shape], prefix: &str| {
+            shapes.iter().any(|shape| {
+                matches!(shape, egui::Shape::Text(text) if text.galley.text().starts_with(prefix))
             })
         };
         let fills = |chart: &crate::widget::Chart, shapes: &[egui::Shape]| {
@@ -1200,17 +1313,17 @@ mod tests {
         let down = theme.chart.candle_down;
         let down_fill = Color32::from_rgba_premultiplied(25, 6, 7, 26);
         let painted = shapes(&mut chart);
-        assert!(label(&painted, AnalystPriceForecast::NAME).is_some());
-        assert_eq!(label(&painted, "∅"), None, "no calculated forecast values");
+        assert!(text(&painted, AnalystPriceForecast::NAME));
+        assert!(!text(&painted, "∅"), "no calculated forecast values");
         assert_eq!(
-            label(&painted, "High 150.00 (+50.00%)"),
+            label(&painted, "Max 150.00 (+50.00%)"),
             Some(Color32::YELLOW)
         );
         assert_eq!(
-            label(&painted, "Average 140.00 (+40.00%)"),
+            label(&painted, "Avg 140.00 (+40.00%)"),
             Some(Color32::YELLOW)
         );
-        assert_eq!(label(&painted, "Low 80.00 (-20.00%)"), Some(down));
+        assert_eq!(label(&painted, "Min 80.00 (-20.00%)"), Some(down));
         assert_eq!(
             fills(&chart, &painted),
             [Color32::from_rgba_premultiplied(51, 51, 0, 51), down_fill]
@@ -1219,7 +1332,7 @@ mod tests {
 
         // The legend's eye hides the targets and keeps the setting.
         chart.user_action(|chart| chart.set_indicator_visible(id, false));
-        assert_eq!(label(&shapes(&mut chart), "High 150"), None);
+        assert_eq!(label(&shapes(&mut chart), "Max 150"), None);
         assert!(chart.price_targets_visible());
         chart.user_action(|chart| chart.set_indicator_visible(id, true));
 
@@ -1235,9 +1348,9 @@ mod tests {
         };
         show_positive(&mut chart, false);
         let painted = shapes(&mut chart);
-        assert_eq!(label(&painted, "High 150"), None);
-        assert_eq!(label(&painted, "Average 140"), None);
-        assert_eq!(label(&painted, "Low 80.00 (-20.00%)"), Some(down));
+        assert_eq!(label(&painted, "Max 150"), None);
+        assert_eq!(label(&painted, "Avg 140"), None);
+        assert_eq!(label(&painted, "Min 80.00 (-20.00%)"), Some(down));
         assert_eq!(fills(&chart, &painted), [down_fill]);
         assert!(chart.get_chart_mapping().price.range().max < 150.0);
         show_positive(&mut chart, true);
@@ -1245,14 +1358,14 @@ mod tests {
         // The study's settings recolour the targets and the chart setting, as one undo step.
         let blue = Color32::from_rgba_unmultiplied(0, 0, 255, 51);
         chart.user_action(|chart| chart.indicator_mut(id).unwrap().set_color(1, blue));
-        assert_eq!(label(&shapes(&mut chart), "Low 80"), Some(Color32::BLUE));
+        assert_eq!(label(&shapes(&mut chart), "Min 80"), Some(Color32::BLUE));
         assert_eq!(chart.config().price_target_negative_color, blue);
         assert_eq!(
             ChartSettingsState::from_chart(&chart).price_target_negative_color,
             Some(blue)
         );
         assert!(chart.undo());
-        assert_eq!(label(&shapes(&mut chart), "Low 80"), Some(down));
+        assert_eq!(label(&shapes(&mut chart), "Min 80"), Some(down));
         assert_eq!(
             chart.config().price_target_negative_color,
             Color32::PLACEHOLDER
@@ -1278,18 +1391,18 @@ mod tests {
             .1;
         assert_eq!(positive.plot_style(0).color, magenta);
         assert_eq!(
-            label(&painted, "High 150"),
+            label(&painted, "Max 150"),
             Some(Color32::from_rgb(255, 0, 255))
         );
 
         // The legend's Remove turns the setting off, and undo brings both back.
         chart.user_action(|chart| chart.remove_series(id));
         assert!(!chart.price_targets_visible());
-        assert_eq!(label(&shapes(&mut chart), "High 150"), None);
+        assert_eq!(label(&shapes(&mut chart), "Max 150"), None);
         assert!(chart.undo());
         assert_eq!(forecast(&chart), [id]);
         assert!(chart.price_targets_visible());
-        assert!(label(&shapes(&mut chart), "High 150").is_some());
+        assert!(label(&shapes(&mut chart), "Max 150").is_some());
         assert!(chart.redo());
         assert!(!chart.price_targets_visible());
         assert!(forecast(&chart).is_empty());
@@ -1395,7 +1508,7 @@ mod tests {
                 "{case}: covered symbol"
             );
             let labels = shapes.iter().filter(|shape| matches!(shape, egui::Shape::Text(text)
-                if ["High ", "Average ", "Low "].iter().any(|prefix| text.galley.text().starts_with(prefix)))).count();
+                if ["Max ", "Avg ", "Min "].iter().any(|prefix| text.galley.text().starts_with(prefix)))).count();
             let expected = if visible {
                 (3, vec![120.0, 110.0, 80.0])
             } else {
@@ -1451,12 +1564,17 @@ mod tests {
         );
         // Percentages use Monday's 100; all three levels remain below Friday's base of 130.
         for label in [
-            "High 120.00 (+20.00%)",
-            "Average 110.00 (+10.00%)",
-            "Low 80.00 (-20.00%)",
+            "Max 120.00 (+20.00%)",
+            "Avg 110.00 (+10.00%)",
+            "Min 80.00 (-20.00%)",
         ] {
-            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
-                if text.galley.text() == label && text.galley.job.sections[0].format.color == theme.chart.candle_down)), "{label}");
+            assert!(
+                shapes.windows(2).any(
+                    |pair| matches!(pair, [egui::Shape::Rect(badge), egui::Shape::Text(text)]
+                if text.galley.text() == label && badge.fill == theme.chart.candle_down)
+                ),
+                "{label}"
+            );
         }
         for (case, bar) in [
             ("history starts after publication", monday.clone()),
@@ -1479,12 +1597,17 @@ mod tests {
                 "{case}"
             );
             for (prefix, color) in [
-                ("High ", theme.chart.candle_up),
-                ("Average ", theme.chart.candle_up),
-                ("Low ", theme.chart.candle_down),
+                ("Max ", theme.chart.candle_up),
+                ("Avg ", theme.chart.candle_up),
+                ("Min ", theme.chart.candle_down),
             ] {
-                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
-                    if text.galley.text().starts_with(prefix) && text.galley.job.sections[0].format.color == color)), "{case}: {prefix}");
+                assert!(
+                    shapes.windows(2).any(
+                        |pair| matches!(pair, [egui::Shape::Rect(badge), egui::Shape::Text(text)]
+                    if text.galley.text().starts_with(prefix) && badge.fill == color)
+                    ),
+                    "{case}: {prefix}"
+                );
             }
         }
 
@@ -1621,9 +1744,9 @@ mod tests {
         });
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.1, vec![]);
         for label in [
-            "High 120.00 (+20.00%)",
-            "Average 110.00 (+10.00%)",
-            "Low 80.00 (-20.00%)",
+            "Max 120.00 (+20.00%)",
+            "Avg 110.00 (+10.00%)",
+            "Min 80.00 (-20.00%)",
         ] {
             assert!(
                 shapes
@@ -1640,7 +1763,7 @@ mod tests {
             chart.set_visible_logical_range(crate::model::LogicalRange::new(0.0, horizon + 200.0));
             let shapes = test_frames::shapes(&ctx, &mut chart, time, vec![]);
             let label = shapes.iter().any(
-                |s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "High 120.00 (+20.00%)"),
+                |s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "Max 120.00 (+20.00%)"),
             );
             let fitted = !chart.target_prices().is_empty();
             assert_eq!((label, fitted), (drawn, drawn), "replay to {cutoff}");
@@ -1650,7 +1773,7 @@ mod tests {
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.101, vec![]);
         assert!(
             !shapes.iter().any(
-                |s| matches!(s, egui::Shape::Text(t) if t.galley.text().starts_with("High 120"))
+                |s| matches!(s, egui::Shape::Text(t) if t.galley.text().starts_with("Max 120"))
             ),
             "projections must stay to the right of the last bar when viewing older history"
         );
@@ -1663,7 +1786,7 @@ mod tests {
         let label = shapes
             .iter()
             .find_map(|s| match s {
-                egui::Shape::Text(t) if t.galley.text().starts_with("High 120") => {
+                egui::Shape::Text(t) if t.galley.text().starts_with("Max 120") => {
                     Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
                 }
                 _ => None,
@@ -1703,9 +1826,9 @@ mod tests {
                 chart.price_scale_mut().options_mut().mode = mode;
                 let shapes = test_frames::shapes(&ctx, &mut chart, 0.11, vec![]);
                 let label = if custom {
-                    "High host 120.00 (+20.00%)"
+                    "Max host 120.00 (+20.00%)"
                 } else {
-                    "High 120.00 (+20.00%)"
+                    "Max 120.00 (+20.00%)"
                 };
                 assert!(
                     shapes
@@ -1725,7 +1848,7 @@ mod tests {
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.1105, vec![]);
         assert!(
             shapes.iter().any(
-                |s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "High 120.0 (+20.00%)")
+                |s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "Max 120.0 (+20.00%)")
             ),
             "target labels follow the chosen precision"
         );
@@ -1760,7 +1883,7 @@ mod tests {
                 .iter()
                 .filter_map(|shape| match shape {
                     egui::Shape::Text(text)
-                        if ["High 120", "Average 110", "Low 80"]
+                        if ["Max 120", "Avg 110", "Min 80"]
                             .iter()
                             .any(|prefix| text.galley.text().starts_with(prefix)) =>
                     {
@@ -1791,7 +1914,7 @@ mod tests {
             .iter()
             .filter_map(|s| match s {
                 egui::Shape::Text(t)
-                    if ["High 100.00", "Average 100.00", "Low 100.00"]
+                    if ["Max 100.00", "Avg 100.00", "Min 100.00"]
                         .iter()
                         .any(|prefix| t.galley.text().starts_with(prefix)) =>
                 {
@@ -1817,7 +1940,7 @@ mod tests {
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.2, vec![]);
         assert!(
             !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if
-                ["High 100.00", "Average 100.00", "Low 100.00"].iter().any(|prefix| t.galley.text().starts_with(prefix))))
+                ["Max 100.00", "Avg 100.00", "Min 100.00"].iter().any(|prefix| t.galley.text().starts_with(prefix))))
         );
         assert!(
             chart.price_targets().is_some(),
@@ -1917,7 +2040,7 @@ mod tests {
                         notice.galley.size()
                     )));
                     assert!(!painted.iter().any(|(_, shape)| matches!(shape, egui::Shape::Text(text)
-                        if ["High ", "Average ", "Low "].iter().any(|name| text.galley.text().starts_with(name)))));
+                        if ["Max ", "Avg ", "Min "].iter().any(|name| text.galley.text().starts_with(name)))));
                     assert_eq!(chart.price_targets(), None);
                     let expected = (error != FeedError::NotSupported).then_some(error.clone());
                     assert_eq!(chart.take_price_targets_error(), expected);
@@ -1995,9 +2118,9 @@ mod tests {
                     let shapes = draw(&mut chart);
                     assert!(!has_notice(&shapes));
                     for label in [
-                        "High 120.00 (+20.00%)",
-                        "Average 110.00 (+10.00%)",
-                        "Low 80.00 (-20.00%)",
+                        "Max 120.00 (+20.00%)",
+                        "Avg 110.00 (+10.00%)",
+                        "Min 80.00 (-20.00%)",
                     ] {
                         assert!(
                             shapes
@@ -2163,7 +2286,7 @@ mod tests {
         let shapes = test_frames::shapes(&ctx, &mut chart, 0.4, vec![]);
         assert!(
             !shapes.iter().any(
-                |s| matches!(s, egui::Shape::Text(t) if t.galley.text().starts_with("High 120"))
+                |s| matches!(s, egui::Shape::Text(t) if t.galley.text().starts_with("Max 120"))
             ),
             "live feed targets over the replay"
         );

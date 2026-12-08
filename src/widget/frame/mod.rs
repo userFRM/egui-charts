@@ -3220,6 +3220,7 @@ impl Chart {
                 .map(|(price, fill)| (price, (rendering::axes::tag_text_color(fill), fill), false)),
             );
         }
+        pending_values.extend(self.target_axis_values(&ui.active_theme()));
 
         // The close of the last bar with a value before the trading date of `time`.
         let previous_session_close = |time| {

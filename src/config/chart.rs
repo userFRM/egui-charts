@@ -619,8 +619,8 @@ pub struct ChartConfig {
     /// Fill of the pre-market and the post-market where they set no colour of their own.
     /// `PLACEHOLDER` uses the active theme accent at low opacity.
     pub extended_hours_color: Color32,
-    /// Analyst targets above the close on their publication date: their lines and labels, drawn
-    /// opaque, and the area between those lines and that close, filled at this colour's
+    /// Analyst targets at or above the close on their publication date: their lines and labels,
+    /// drawn opaque, and the area between those lines and that close, filled at this colour's
     /// opacity. `PLACEHOLDER` uses the active theme's up candle colour, filled at 10% opacity. A
     /// fully transparent colour fills nothing and draws the lines in the theme's colour.
     #[serde(default = "theme_color")]
