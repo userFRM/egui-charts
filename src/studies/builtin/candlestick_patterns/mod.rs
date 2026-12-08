@@ -92,7 +92,8 @@
 //!
 //! Each pattern also has its own study, registered under its label, such as "Doji" or
 //! "Engulfing - Bearish". It draws two lines: its marks, named and styled as its side's line
-//! above, and Background, which tints every candle of each pattern it finds in the side colour
+//! above except that the Doji study draws an upward triangle under its label instead of a
+//! circle, and Background, which tints every candle of each pattern it finds in the side colour
 //! at 90% transparency. In an N-candle formation, a candle's tint waits for N-1 later source
 //! bars. Consecutive candles reveal from the first at completion, then one more per following
 //! bar. Unusable bars stay outside detection and tinting. Tint candles as later bars arrive,
@@ -226,6 +227,8 @@ const ON_BY_DEFAULT: [&str; 7] = [
     "Hammer - Bullish",
 ];
 
+/// Single neutral studies whose marks point up at the candle rather than sit beside it.
+const POINTER_MARKS: [&str; 1] = ["Doji"];
 /// Bullish, bearish and neutral pattern colours, in line order.
 const COLORS: [Color32; 3] = [palette::BLUE, palette::RED, palette::GRAY];
 /// The line of a single pattern study that tints the pattern's candles.
@@ -705,6 +708,12 @@ impl Indicator for CandlestickPatterns {
             plot_type: match line {
                 0 => crate::studies::PlotType::TriangleUp,
                 1 => crate::studies::PlotType::TriangleDown,
+                _ if self
+                    .only
+                    .is_some_and(|k| POINTER_MARKS.contains(&PATTERNS[k].label)) =>
+                {
+                    crate::studies::PlotType::TriangleUp
+                }
                 _ => crate::studies::PlotType::Circles,
             },
             visible: true,
@@ -3340,6 +3349,10 @@ mod tests {
             CandlestickPatterns::default().plot_style(0).color,
             palette::BLUE
         );
+        assert_eq!(
+            CandlestickPatterns::default().plot_style(2).plot_type,
+            PlotType::Circles
+        );
         // The rules without a trend condition in the definitions above.
         let trendless = [
             "Doji",
@@ -3420,7 +3433,12 @@ mod tests {
             } else if label.ends_with(" - Bearish") {
                 ("Bearish", palette::RED, PlotType::TriangleDown)
             } else {
-                ("Neutral", palette::GRAY, PlotType::Circles)
+                let shape = if label == "Doji" {
+                    PlotType::TriangleUp
+                } else {
+                    PlotType::Circles
+                };
+                ("Neutral", palette::GRAY, shape)
             };
             assert_eq!(study.line_names(), [side, "Background"], "{label}");
             let background = study.plot_style(1);
