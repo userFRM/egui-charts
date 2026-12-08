@@ -6090,6 +6090,19 @@ mod tests {
         let story = feeds::news(&query, h.state().live.now()).remove(0);
         h.get_by_role_and_label(egui::Role::Label, &story.headline);
         h.get_by_role_and_label(egui::Role::Button, "Next");
+
+        // The entry's title opens the alert's view, back on the list of stories.
+        h.state_mut().open_panel = Some(SidePanel::Notifications);
+        h.run_steps(5);
+        h.get_by_role_and_label(egui::Role::Link, "Rates alert")
+            .click();
+        h.run_steps(5);
+        assert!(h.state().open_panel == Some(SidePanel::News));
+        h.get_by_role_and_label(egui::Role::Button, "Rates alert");
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "Next")
+                .is_none()
+        );
     }
 
     /// Guards the demo's markets: one market narrows the whole market's headlines.

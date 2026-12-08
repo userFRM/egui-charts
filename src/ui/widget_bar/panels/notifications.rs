@@ -33,14 +33,18 @@ pub enum NotificationsAction {
     /// Show the idea or post an entry is about, by the host's identifier, as the ideas panel's
     /// [`IdeasAction::Open`](crate::ui::ideas::IdeasAction::Open) does.
     OpenPost(String),
-    /// Resolve the news story by its feed identifier and publication time, then pass it
-    /// it to [`NewsPanel::open_story`](crate::ui::widget_bar::NewsPanel::open_story).
+    /// Resolve the news story by its feed identifier and publication time, then pass it to
+    /// [`NewsPanel::open_story`](crate::ui::widget_bar::NewsPanel::open_story).
     OpenStory {
         /// The stable identifier assigned by the feed.
         id: String,
         /// The publication time of the story that triggered this notification.
         time: chrono::DateTime<chrono::Utc>,
     },
+    /// Show the named news view an alert's entry names in
+    /// [`Notification::news_view`](crate::services::Notification::news_view), such as with
+    /// [`NewsPanel::open_view`](crate::ui::widget_bar::NewsPanel::open_view).
+    OpenNewsView(String),
 }
 
 /// The log pushed by the host's [`Notifications`] service.
@@ -162,9 +166,19 @@ impl NotificationsPanel {
                                     .size(theme.text.small)
                                     .color(theme.ui.text_secondary),
                                 );
-                                ui.label(
-                                    RichText::new(l10n::text(ui.ctx(), &entry.title)).strong(),
-                                );
+                                let title = l10n::text(ui.ctx(), &entry.title);
+                                match &entry.news_view {
+                                    // In the link colour, which a strong title would replace.
+                                    Some(view) => {
+                                        if ui.link(title).clicked() {
+                                            action =
+                                                NotificationsAction::OpenNewsView(view.clone());
+                                        }
+                                    }
+                                    None => {
+                                        ui.label(RichText::new(title).strong());
+                                    }
+                                }
                                 if !entry.body.is_empty() {
                                     ui.label(l10n::text(ui.ctx(), &entry.body));
                                 }
@@ -226,13 +240,15 @@ mod tests {
         }
     }
 
-    /// Every entry button carries the host's identifier for the thing it opens.
+    /// Every entry button carries the host's identifier for the thing it opens, and the title
+    /// of a news alert's entry opens its view.
     #[test]
     fn each_entry_button_reports_its_own_action() {
         use egui::{Event, Modifiers, PointerButton, RawInput, Rect, Shape};
-        for (symbol, target, label, expected) in [
+        for (symbol, target, news_view, label, expected) in [
             (
                 Some("AAPL"),
+                None,
                 None,
                 "AAPL",
                 NotificationsAction::SelectSymbol("AAPL".into()),
@@ -240,35 +256,47 @@ mod tests {
             (
                 None,
                 Some(NotificationTarget::Profile(ProfileId("ada".into()))),
+                None,
                 "Open profile",
                 NotificationsAction::OpenProfile(ProfileId("ada".into())),
             ),
             (
                 None,
                 Some(NotificationTarget::Room("desk".into())),
+                None,
                 "Open room",
                 NotificationsAction::OpenRoom("desk".into()),
             ),
             (
                 Some("AAPL"),
                 Some(NotificationTarget::Post("42".into())),
+                None,
                 "Open post",
                 NotificationsAction::OpenPost("42".into()),
             ),
             (
                 None,
                 Some(NotificationTarget::Post(String::new())),
+                None,
                 "Open post",
                 NotificationsAction::OpenPost(String::new()),
             ),
             (
                 Some("AAPL"),
                 Some(NotificationTarget::Story("story-7".into())),
+                None,
                 "Open story",
                 NotificationsAction::OpenStory {
                     id: "story-7".into(),
                     time: chrono::DateTime::from_timestamp(1, 0).unwrap(),
                 },
+            ),
+            (
+                None,
+                Some(NotificationTarget::Story("story-7".into())),
+                Some("Rates"),
+                "Update",
+                NotificationsAction::OpenNewsView("Rates".into()),
             ),
         ] {
             let mut panel = NotificationsPanel::new();
@@ -276,6 +304,7 @@ mod tests {
                 Notification::new(chrono::DateTime::from_timestamp(1, 0).unwrap(), "Update");
             entry.symbol = symbol.map(str::to_owned);
             entry.target = target;
+            entry.news_view = news_view.map(str::to_owned);
             panel.push(entry);
             let ctx = egui::Context::default();
             let mut action = NotificationsAction::None;

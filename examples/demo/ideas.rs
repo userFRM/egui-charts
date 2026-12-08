@@ -234,6 +234,14 @@ impl DemoApp {
                     self.open_panel = Some(side);
                 }
             }
+            // Both panels keep views of their own; a name both use opens the news view.
+            NotificationsAction::OpenNewsView(name) => {
+                if self.news.open_view(&name) {
+                    self.open_panel = Some(SidePanel::News);
+                } else if self.highlights.open_view(&name) {
+                    self.open_panel = Some(SidePanel::Highlights);
+                }
+            }
             _ => {}
         }
     }

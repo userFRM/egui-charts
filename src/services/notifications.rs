@@ -64,6 +64,9 @@ pub struct Notification {
     /// The profile, chat room, post or news story the entry is about, which the panel offers to
     /// open.
     pub target: Option<NotificationTarget>,
+    /// The named news view whose alert found the entry's story, which the panel offers to open
+    /// from the title, such as with `NewsPanel::open_view`.
+    pub news_view: Option<String>,
 }
 
 /// What a notification opens.
@@ -92,6 +95,7 @@ impl Notification {
             body: String::new(),
             symbol: None,
             target: None,
+            news_view: None,
         }
     }
 }

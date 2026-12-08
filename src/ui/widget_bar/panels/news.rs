@@ -148,8 +148,9 @@ struct SeenNews {
 /// [`take_notifications`](Self::take_notifications) after polling for host delivery. Historical
 /// stories from before an alert starts or resumes do not notify. Nor do the stories of an alert
 /// that asks for the stories the panel listed when it was last shown: they show in the list and are
-/// marked as seen. Each notification names its story, and [`open_story`](Self::open_story) reads it
-/// among the stories its alert reported.
+/// marked as seen. Each notification names its story and its view: [`open_story`](Self::open_story)
+/// reads the story among the stories its alert reported, and [`open_view`](Self::open_view) shows
+/// the view.
 pub struct NewsPanel {
     highlights: bool,
     feed: Option<Arc<dyn Datafeed>>,
@@ -452,6 +453,28 @@ impl NewsPanel {
         self.reading = Some((alert, story));
     }
 
+    /// Show the named view `name` with its filters, as choosing it among the views does, and
+    /// return to the list of stories; the followed symbol stays the host's. Returns false, and
+    /// changes nothing, when no view has that name or the views are not read yet. Use it for
+    /// [`NotificationsAction::OpenNewsView`](crate::ui::widget_bar::NotificationsAction::OpenNewsView).
+    pub fn open_view(&mut self, name: &str) -> bool {
+        let views = self.views();
+        let Some(view) = views
+            .views
+            .get(name)
+            .filter(|_| self.saved.ready())
+            .cloned()
+        else {
+            return false;
+        };
+        self.switch_view(views, name.to_owned(), &view);
+        self.reading = None;
+        self.open = None;
+        self.focus_back = false;
+        self.refresh();
+        true
+    }
+
     /// Ask the feed again, such as when the host learns of new stories.
     pub fn refresh(&mut self) {
         self.alerts_refresh = true;
@@ -497,10 +520,11 @@ impl NewsPanel {
         feed.news(query, self.inbox.reply(self.request));
     }
 
-    /// New stories matching active named alerts, each naming its alert in the title, its
-    /// headline in the body and its story in the target, which the notifications panel offers
-    /// to open. The host delivers or logs them. Drain after each `poll`; at most
-    /// 10,000 notifications are retained, dropping the oldest if the host stops draining.
+    /// New stories matching active named alerts, each naming its alert in the title and in
+    /// [`news_view`](Notification::news_view), its headline in the body and its story in the
+    /// target, which the notifications panel offers to open. The host delivers or logs them.
+    /// Drain after each `poll`; at most 10,000 notifications are retained, dropping the oldest
+    /// if the host stops draining.
     pub fn take_notifications(&mut self) -> Vec<Notification> {
         std::mem::take(&mut self.notifications)
     }
@@ -640,6 +664,14 @@ impl NewsPanel {
         }
     }
 
+    /// Select the saved `view` called `name` and keep it in `views` as the view shown last.
+    fn switch_view(&mut self, mut views: NewsViews, name: String, view: &NewsView) {
+        self.apply(view);
+        *self.name.query_mut() = name.clone();
+        views.current = Some(name);
+        self.write(views);
+    }
+
     /// Receive the feed's answer and wake the UI when the next one arrives.
     pub fn poll(&mut self, ctx: &egui::Context) {
         let shown = std::mem::take(&mut self.shown);
@@ -741,6 +773,7 @@ impl NewsPanel {
                             .find(|symbol| asked.is_empty() || asked.contains(symbol))
                             .cloned();
                         notification.target = Some(NotificationTarget::Story(story.id.clone()));
+                        notification.news_view = Some(name.clone());
                         self.notifications.push(notification);
                         let reported = self.alert_stories.entry(name.clone()).or_default();
                         reported.push(story);
@@ -1285,10 +1318,7 @@ impl NewsPanel {
         if let Some(target) = switch
             && let Some(view) = views.views.get(&target).cloned()
         {
-            self.apply(&view);
-            *self.name.query_mut() = target.clone();
-            views.current = Some(target);
-            self.write(views);
+            self.switch_view(views, target, &view);
         } else if save || alert {
             views.views.insert(name.clone(), self.view());
             if alert || views.alerts.contains_key(&name) {
@@ -1900,6 +1930,7 @@ mod tests {
                     notification.body.as_str(),
                     notification.symbol.as_deref().unwrap(),
                     story.as_str(),
+                    notification.news_view.as_deref(),
                 )
             })
             .collect();
@@ -1907,11 +1938,11 @@ mod tests {
         assert_eq!(
             titles,
             [
-                ("Alpha", "A1", "AAA", "a1"),
-                ("Alpha", "A2", "AAA", "a2"),
-                ("Alpha", "BOTH", "AAA", "both"),
-                ("Beta", "B1", "BBB", "b1"),
-                ("Beta", "BOTH", "BBB", "both")
+                ("Alpha", "A1", "AAA", "a1", Some("Alpha")),
+                ("Alpha", "A2", "AAA", "a2", Some("Alpha")),
+                ("Alpha", "BOTH", "AAA", "both", Some("Alpha")),
+                ("Beta", "B1", "BBB", "b1", Some("Beta")),
+                ("Beta", "BOTH", "BBB", "both", Some("Beta"))
             ]
         );
 
@@ -2031,6 +2062,24 @@ mod tests {
         restored.poll(&egui::Context::default());
         assert_eq!(restored.views().alerts.len(), 1);
         assert!(!restored.views().alerts["Beta"].active);
+
+        // A notification's view opens with its filters, from Alpha's, and becomes the view
+        // shown last; an unknown name changes nothing.
+        feed.0.lock().unwrap().clear();
+        assert!(!h.state_mut().open_view("Gamma"));
+        assert!(feed.0.lock().unwrap().is_empty());
+        assert!(h.state_mut().open_view("Beta"));
+        h.run_steps(3);
+        let requests = std::mem::take(&mut *feed.0.lock().unwrap());
+        let (query, _) = requests
+            .iter()
+            .find(|(query, _)| query.symbols == ["CCC"])
+            .unwrap();
+        assert!(
+            query.topics == ["oil"] && query.providers == ["other"] && query.countries == ["DE"],
+            "{query:?}"
+        );
+        assert_eq!(h.state().views().current.as_deref(), Some("Beta"));
     }
 
     /// Guards the quiet rule and reading an alert's stories: while the panel shows the
