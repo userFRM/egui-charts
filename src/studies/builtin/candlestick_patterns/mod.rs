@@ -115,7 +115,8 @@
 //! high, low and close inside it prevents the mark, label, alert and Background; when off,
 //! such a bar is skipped as in every other study.
 //!
-//! Each single study declares "New pattern detected" as an alert condition. The combined study
+//! Each single study declares "New pattern detected" as an alert condition, whose message starts
+//! as "New Morning Star - Bullish pattern detected" with the study's label. The combined study
 //! declares one per pattern in the toggle order; each follows the pattern's formation and the
 //! trend rule, whatever its toggle and the pattern type.
 //!
@@ -1022,6 +1023,12 @@ impl Indicator for CandlestickPatterns {
         };
         PATTERNS.get(pattern)?;
         Some(self.formed.get(bar)? >> pattern & 1 == 1)
+    }
+
+    // A single study's only condition names its pattern; the combined study's carry none.
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        let k = self.only.filter(|_| condition == 0)?;
+        Some(format!("New {} pattern detected", PATTERNS[k].label))
     }
 
     // A mark's value only places its shape at the bar's high or low, so it is no reading.
@@ -2178,6 +2185,11 @@ mod tests {
                             label
                         }
                     );
+                    assert_eq!(
+                        study.alert_condition_message(condition),
+                        only.map(|_| format!("New {label} pattern detected"))
+                    );
+                    assert_eq!(study.alert_condition_message(names.len()), None);
                     assert_eq!(
                         study.alert_condition(condition, last),
                         Some(expected),
