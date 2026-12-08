@@ -2717,6 +2717,10 @@ mod tests {
         use egui::Color32;
         let ctx = egui::Context::default();
         let mut chart = chart(&[95.0], &[100.0, 110.0]);
+        // Without PNG embedding, omit the price-axis settings icon from this vector fixture.
+        if cfg!(all(feature = "icons", not(feature = "png-export"))) {
+            chart.config_mut().show_right_axis = false;
+        }
         frame(&ctx, &mut chart, 0.0, vec![]);
         chart.set_chart_type(ChartType::Baseline);
         let mut params = chart.chart_type_params().clone();
