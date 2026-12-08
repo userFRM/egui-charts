@@ -4173,7 +4173,8 @@ fn footprint_and_session_profile_write_the_instrument_volume_decimals() {
 fn histogram_columns_lie_beneath_the_lines_of_their_study() {
     use crate::studies::{Indicator, MACD, PercentageVolumeOscillator, PriceOscillator};
     use crate::widget::SeriesId;
-    let studies: [(&str, fn() -> Box<dyn Indicator>); 3] = [
+    type Study = fn() -> Box<dyn Indicator>;
+    let studies: [(&str, Study); 3] = [
         ("MACD", || Box::new(MACD::default())),
         ("PVO", || Box::new(PercentageVolumeOscillator::default())),
         ("Price Oscillator", || Box::new(PriceOscillator::default())),
