@@ -37,10 +37,11 @@ struct Rolling {
 }
 
 impl RankCorrelationIndex {
-    /// Create with a lookback of `period` bars, clamped to at least 2.
+    /// Create with a lookback of `period` bars, raised to at least 1. A lookback of 1 has no
+    /// value on any bar, as a single close has no rank correlation.
     pub fn new(period: usize) -> Self {
         Self {
-            period: period.max(2),
+            period: period.max(1),
             smoothing: SmoothingType::None,
             smoothing_length: 14,
             smoothing_deviation: 2.0,
@@ -98,7 +99,7 @@ impl Indicator for RankCorrelationIndex {
     }
 
     crate::studies::inputs::study_inputs!(self;
-        period: length("RCI Length", 2, usize::MAX),
+        period: length("RCI Length", 1, usize::MAX),
         smoothing: choice("Smoothing", SmoothingType::ALL),
         smoothing_length: length("Smoothing length", 1, usize::MAX)
             if smoothing in SmoothingType::WITH_LENGTH,
@@ -356,6 +357,31 @@ mod tests {
                     };
                     assert!(equal, "bar {bar}, line {line}: {got:?}, not {want:?}");
                 }
+            }
+        }
+    }
+
+    /// An RCI Length of 1 is accepted, and as a single close has no rank correlation, the
+    /// index, its average and its bands are missing on every bar. A length of 0 is refused.
+    #[test]
+    fn rci_length_one_is_accepted_and_leaves_every_value_missing() {
+        let mut study = RankCorrelationIndex::default();
+        assert!(study.set_input("period", InputValue::Length(0)).is_err());
+        for (id, value) in [
+            ("period", InputValue::Length(1)),
+            ("smoothing", InputValue::Choice(2)),
+            ("smoothing_length", InputValue::Length(1)),
+        ] {
+            study.set_input(id, value).unwrap();
+        }
+        study.calculate(&bars(&[10.0, 12.0, 11.0, 13.0, 13.0]));
+        for bar in 0..5 {
+            for line in 0..4 {
+                assert_eq!(
+                    study.values().value(line, bar),
+                    None,
+                    "bar {bar}, line {line}"
+                );
             }
         }
     }
