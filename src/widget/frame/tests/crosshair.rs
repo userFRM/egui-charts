@@ -1692,6 +1692,8 @@ fn hovered_series_draw_above_the_others_when_enabled() {
     let ctx = egui::Context::default();
     let mut chart = chart(&[100.0], &[200.0]);
     chart.chart_options.tooltip.enabled = false;
+    // The steps count the studies and the added series only.
+    chart.config_mut().show_volume = false;
     let mut study_ids = Vec::new();
     for (level, color) in levels {
         study_ids.push(
