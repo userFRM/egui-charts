@@ -6,23 +6,45 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Options Volume Profile can draw the cumulative net gamma exposure by strike for the selected expiries in Gamma exposure mode, using the selected weight. The curve is off by default, including in saved studies, and stops before a strike whose contribution is unknown. ([#4931](https://github.com/userFRM/egui-charts/issues/4931))
+
+- Hosts can supply an exact UTC cutoff for each expiry in Options Volume Profile. The implied-volatility band uses the time left until that instant, and both expected-move methods hide the band at expiry. Date-only inputs still use the next UTC midnight. ([#4845](https://github.com/userFRM/egui-charts/issues/4845))
+
+- Layout storage can now copy host-owned data from the original layout name when writing a renamed layout. Existing stores keep their save behavior; revision checks still apply to the destination and deleting the source still waits for sharing.
+
 - `Chart::next_separate_series_scale` returns the first labelled price scale available for a new series, accounting for scales reserved by the primary axis, existing series and shared studies. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
+
+- Hosts can use `Chart::set_historical_option_chain` to seek a locked Options Volume Profile without replacing the study or moving another chart that shares its snapshot. ([#4846](https://github.com/userFRM/egui-charts/issues/4846))
 
 - Session volume profile studies can carry the previous session's value-area boundaries and point of control across the following session, extend untested points of control until their first traded price contact, and show level captions. All three options start disabled, preserving existing saved studies and extension settings.
 
+- Options Volume Profile can weight gamma bars and their readouts by session volume instead of open interest. The call and put walls and provider zero-gamma level keep their original source. ([#4848](https://github.com/userFRM/egui-charts/issues/4848))
+
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
+
+- Brokers can report `AccountEvent::Capabilities` before a cash balance is known. A read-only account keeps its working orders visible without offering trading actions.
 
 - The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
 
 ### Fixed
 
+- Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
+
+- Small price and volume values in the chart legend keep their direction colour when readable and adjust the text, not the candle, on low-contrast backgrounds. ([#4911](https://github.com/userFRM/egui-charts/issues/4911))
+
+- With autosave on, edits made while a layout rename is being saved are kept under the new name.
+
 - Study settings keep rejected text in the dialog and show why the field cannot be applied. Other edits stay staged, the chart keeps the last valid preview, and Cancel restores the opening settings.
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
+- The strategy tester rejects price-fraction slippage of 1 or more without replacing the previous settings. Backtests restored with an invalid fraction report the error instead of filling at zero or negative prices. ([#4725](https://github.com/userFRM/egui-charts/issues/4725))
+
 - Footprints show known live quantities from a mid-minute stream immediately, with a partial marker, live side totals and a dashed provisional POC. Session Volume Profile includes these known contributions with its partial note. Certified history replaces provisional rows without counting executions twice.
 
 - Completed time-based footprint aggregates and session totals survive raw tape eviction within their own bar and row budgets. History overlaps replay only the mutable suffix; incomplete coverage stays marked, and reload and replay reset replace the retained prefix.
+
+- SVG snapshots retain Baseline fills and built-in drawings after repeated frames. ([#4762](https://github.com/userFRM/egui-charts/issues/4762))
 
 ### Changed
 

@@ -771,6 +771,57 @@ mod tests {
         assert!(app.alerts.log().is_empty());
     }
 
+    /// Alert toast choices applied in Chart settings come back after a restart, in the settings
+    /// and in the lifetime of the next trigger popup, which stays until dismissed when auto
+    /// close is off.
+    #[test]
+    fn alert_toast_settings_survive_a_restart() {
+        use super::super::tests::ui_frame;
+        use egui_charts::model::{Alert, AlertCondition, AlertFrequency, CustomAlertEvent};
+        let ctx = egui::Context::default();
+        for (close_toasts, popup_seconds) in [(false, 0.0), (true, 45.0)] {
+            let mut storage = AppStorage::default();
+            eframe::set_value(
+                &mut storage,
+                KEY,
+                &HashMap::from([("own-data", r#"{"asked":true}"#)]),
+            );
+            let mut app = restart(&ctx, &storage);
+            let mut settings = app.chart_settings_state();
+            settings.alerts.close_toasts = close_toasts;
+            settings.alerts.notification_seconds = 45;
+            app.apply_chart_settings(settings.clone());
+            app.save(&mut storage);
+            let mut app = restart(&ctx, &storage);
+            assert_eq!(app.settings_state.alerts, settings.alerts, "{close_toasts}");
+            app.alert_host.engine().connect_custom_events("Turns");
+            let mut alert = Alert::new("STOCKA", AlertCondition::CustomEvents("Turns".into()));
+            alert.frequency = AlertFrequency::EveryTime;
+            app.alerts.save(alert);
+            let time = "2026-11-18T17:00:00Z".parse().unwrap();
+            app.alert_host.engine().custom_events(
+                "Turns",
+                "STOCKA",
+                None,
+                egui_charts::model::Timeframe::Min5,
+                &[CustomAlertEvent::new(1, time, "Turn confirmed")],
+                time,
+            );
+            for _ in 0..3 {
+                ui_frame(&ctx, egui::vec2(1440.0, 900.0), vec![], |ui| {
+                    app.ui(ui, &mut eframe::Frame::_new_kittest())
+                });
+            }
+            let popup = app
+                .toasts
+                .toasts()
+                .iter()
+                .find(|toast| toast.message == "Turn confirmed")
+                .expect("the trigger popup");
+            assert_eq!(popup.duration, popup_seconds, "{close_toasts}");
+        }
+    }
+
     #[test]
     fn study_favorites_survive_restart_and_removal_with_legacy_settings() {
         let ctx = egui::Context::default();

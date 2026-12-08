@@ -748,16 +748,16 @@ fn main_series_legend_actions_preserve_studies_and_comparisons() {
     let mut chart = chart(&[100.0], &[110.0]);
     let study = chart.add_indicator(Box::new(crate::studies::SMA::new(1)));
     let other = chart.add_series(SeriesOptions::default());
-    chart.apply_main_series_action(SeriesAction::ToggleVisibility);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::ToggleVisibility);
     assert!(!chart.is_main_series_visible());
-    chart.apply_main_series_action(SeriesAction::ToggleVisibility);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::ToggleVisibility);
     assert!(chart.is_main_series_visible());
-    chart.apply_main_series_action(SeriesAction::Settings);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::Settings);
     assert_eq!(
         chart.take_indicator_settings_request(),
         Some(SeriesId::MAIN)
     );
-    chart.apply_main_series_action(SeriesAction::Remove);
+    chart.apply_series_action(SeriesId::MAIN, SeriesAction::Remove);
     assert!(!chart.main_series_present);
     assert!(chart.indicators().any(|(id, _)| id == study));
     assert!(chart.series_scale(other).is_some());
@@ -1108,6 +1108,28 @@ fn compact_legend_shows_the_close_and_day_change_unless_turned_off() {
     for text in ["C 102.75", "+2.38 (+2.37%)"] {
         assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
     }
+    // The readout's session change takes the place of Last day change, 103 - 100, on averaged
+    // candles and on an earlier bar alike, so one session change shows.
+    chart.config_mut().show_last_day_change = true;
+    for (chart_type, crosshair, change) in [
+        (crate::model::ChartType::Heikin, None, "+2.38 (+2.37%)"),
+        (
+            crate::model::ChartType::Candles,
+            Some((selected, 102.5)),
+            "+2.50 (+2.50%)",
+        ),
+    ] {
+        chart.set_chart_type(chart_type);
+        chart.set_crosshair_position(crosshair);
+        let texts = read(&mut chart, 450.0);
+        assert!(texts.iter().any(|shown| shown == change), "{texts:?}");
+        assert!(
+            !texts.iter().any(|shown| shown == "+3.00 (+3.00%)"),
+            "{change}: {texts:?}"
+        );
+    }
+    chart.set_crosshair_position(None);
+    chart.config_mut().show_last_day_change = false;
     chart.set_chart_type(crate::model::ChartType::Candles);
     let mut settings = crate::widget::settings::ChartSettingsState::from_chart(&chart);
     assert!(settings.status_line.compact_legend);
@@ -1194,6 +1216,191 @@ fn compact_legend_shows_the_close_and_day_change_unless_turned_off() {
             .status_line
             .compact_legend
     );
+}
+
+/// Before the first bar the status line shows the fields that need none: the symbol's title,
+/// its data status, host statuses and the overlay studies, without bar values.
+#[cfg(feature = "studies")]
+#[test]
+fn chart_without_bars_shows_the_status_line() {
+    use crate::model::{BarData, DataStatus, Instrument, Timeframe};
+    use crate::widget::{Chart, LegendStatus};
+    let mut chart = Chart::new(BarData::from_bars(Vec::new()));
+    chart.set_symbol("ABC");
+    chart.set_timeframe(Timeframe::Day1);
+    chart.set_instrument(Some(
+        Instrument::new("ABC").with_data_status(DataStatus::Delayed),
+    ));
+    chart.set_legend_statuses(&[LegendStatus::new(
+        "Halted",
+        egui::Color32::WHITE,
+        egui::Color32::DARK_RED,
+    )]);
+    chart.add_indicator(Box::new(crate::studies::SMA::new(20)));
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut chart, 0.0, vec![]);
+    let texts: Vec<_> = shapes(&ctx, &mut chart, 0.1, vec![])
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    for text in ["ABC · 1D", "D", "Halted", "No data available", "SMA"] {
+        assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
+    }
+    // The close, the open and the changes need a bar.
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.starts_with("C ") || text.starts_with("O ") || text.contains('%')),
+        "{texts:?}"
+    );
+}
+
+/// An added series in the price pane has a legend row that folds with the legend and offers
+/// hide, settings and remove; a hidden series keeps its row, without a value, to be shown again.
+#[test]
+fn added_series_rows_fold_and_toggle_in_the_legend() {
+    use crate::model::Bar;
+    use crate::widget::{Chart, SeriesId, SeriesOptions};
+    use egui::{Event, PointerButton};
+
+    /// One frame with `events`: the texts painted on the price pane and each labelled node.
+    fn step(
+        ctx: &egui::Context,
+        chart: &mut Chart,
+        events: Vec<Event>,
+    ) -> (Vec<String>, Vec<(String, Rect)>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(ctx.input(|input| input.time) + 0.1),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| chart.show(ui));
+            },
+        );
+        output.textures_delta.clear();
+        let right = chart.get_rendered_price_rect().right();
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.pos.x < right => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let nodes = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| Some((node.label()?.to_owned(), node.bounds()?)))
+            .map(|(label, b)| {
+                let min = Pos2::new(b.x0 as f32, b.y0 as f32);
+                (
+                    label,
+                    Rect::from_min_max(min, Pos2::new(b.x1 as f32, b.y1 as f32)),
+                )
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        (texts, nodes)
+    }
+    /// Moves the pointer to `at`, presses and releases there, and returns the next frame.
+    fn click(
+        ctx: &egui::Context,
+        chart: &mut Chart,
+        at: Pos2,
+    ) -> (Vec<String>, Vec<(String, Rect)>) {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        step(ctx, chart, vec![Event::PointerMoved(at)]);
+        step(ctx, chart, vec![button(true)]);
+        step(ctx, chart, vec![button(false)]);
+        step(ctx, chart, vec![])
+    }
+    let node = |nodes: &[(String, Rect)], label: &str| {
+        nodes
+            .iter()
+            .find(|(name, _)| name == label)
+            .unwrap_or_else(|| panic!("{label}: {nodes:?}"))
+            .1
+    };
+    let shows = |texts: &[String], text: &str| texts.iter().any(|shown| shown == text);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut chart = chart(&[100.0], &[110.0]);
+    let id = chart.add_series(SeriesOptions {
+        name: "CMP".into(),
+        ..Default::default()
+    });
+    // Bar `i` of the series closes at 200 + i, so its last close is 299.
+    let bars = chart
+        .bars(SeriesId::MAIN)
+        .iter()
+        .enumerate()
+        .map(|(i, bar)| Bar::from_value(bar.time, 200.0 + i as f64))
+        .collect();
+    chart.set_data(id, bars);
+    step(&ctx, &mut chart, vec![]);
+    let (texts, nodes) = step(&ctx, &mut chart, vec![]);
+    assert!(shows(&texts, "CMP") && shows(&texts, "299.00"), "{texts:?}");
+    let (texts, nodes) = click(&ctx, &mut chart, node(&nodes, "Collapse legend").center());
+    assert!(
+        !shows(&texts, "CMP") && !shows(&texts, "299.00"),
+        "{texts:?}"
+    );
+    click(&ctx, &mut chart, node(&nodes, "Expand legend").center());
+    let (texts, nodes) = step(&ctx, &mut chart, vec![Event::PointerGone]);
+    assert!(shows(&texts, "CMP") && shows(&texts, "299.00"), "{texts:?}");
+    // The row's controls show while it is hovered.
+    let row = node(&nodes, "Study controls");
+    let (_, nodes) = step(
+        &ctx,
+        &mut chart,
+        vec![Event::PointerMoved(Pos2::new(
+            row.left() + 8.0,
+            row.center().y,
+        ))],
+    );
+    let (_, nodes) = click(&ctx, &mut chart, node(&nodes, "Hide study").center());
+    assert!(!chart.is_series_visible(id));
+    let show = node(&nodes, "Show study");
+    let (texts, _) = step(&ctx, &mut chart, vec![Event::PointerGone]);
+    assert!(
+        shows(&texts, "CMP") && !shows(&texts, "299.00"),
+        "{texts:?}"
+    );
+    let (_, nodes) = click(&ctx, &mut chart, show.center());
+    assert!(chart.is_series_visible(id));
+    click(&ctx, &mut chart, node(&nodes, "Study settings").center());
+    assert_eq!(chart.take_indicator_settings_request(), Some(id));
+    let (texts, nodes) = step(&ctx, &mut chart, vec![Event::PointerGone]);
+    assert!(shows(&texts, "299.00"), "{texts:?}");
+    let row = node(&nodes, "Study controls");
+    let (_, nodes) = step(
+        &ctx,
+        &mut chart,
+        vec![Event::PointerMoved(Pos2::new(
+            row.left() + 8.0,
+            row.center().y,
+        ))],
+    );
+    click(&ctx, &mut chart, node(&nodes, "Remove study").center());
+    assert!(chart.series_scale(id).is_none());
+    assert!(chart.undo());
+    assert!(chart.series_scale(id).is_some());
 }
 
 #[cfg(feature = "studies")]
@@ -3956,5 +4163,172 @@ fn footprint_and_session_profile_write_the_instrument_volume_decimals() {
                 "volume decimals {decimals}: {expected} not in {texts:?}"
             );
         }
+    }
+}
+
+/// A histogram lies beneath the two lines it is measured from, in both themes, while the study
+/// keeps its output order of line, signal and histogram (#4728).
+#[cfg(all(feature = "drawings", feature = "studies"))]
+#[test]
+fn histogram_columns_lie_beneath_the_lines_of_their_study() {
+    use crate::studies::{Indicator, MACD, PercentageVolumeOscillator, PriceOscillator};
+    use crate::widget::SeriesId;
+    type Study = fn() -> Box<dyn Indicator>;
+    let studies: [(&str, Study); 3] = [
+        ("MACD", || Box::new(MACD::default())),
+        ("PVO", || Box::new(PercentageVolumeOscillator::default())),
+        ("Price Oscillator", || Box::new(PriceOscillator::default())),
+    ];
+    for dark in [false, true] {
+        for (name, study) in studies {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let mut chart = chart(
+                &[100.0, 104.0, 98.0, 103.0, 101.0, 97.0, 102.0],
+                &[106.0, 108.0, 104.0, 109.0, 105.0, 103.0, 107.0],
+            );
+            // PVO reads the volume, so it varies as well.
+            let bars = chart
+                .bars(SeriesId::MAIN)
+                .iter()
+                .enumerate()
+                .map(|(i, bar)| {
+                    let mut bar = bar.clone();
+                    bar.volume = [1.0, 4.0, 2.0, 6.0, 3.0][i % 5];
+                    bar
+                })
+                .collect();
+            chart.set_data(SeriesId::MAIN, bars);
+            chart.config_mut().show_volume = false;
+            let id = chart.add_indicator(study());
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let painted = crate::widget::test_frames::run(&ctx, &mut chart, 0.1, vec![]).0;
+            let (_, study) = chart.indicators().find(|(key, _)| *key == id).unwrap();
+            let columns: Vec<_> = (0..study.values().len())
+                .filter_map(|bar| study.plot_color(2, bar))
+                .collect();
+            let is_column =
+                |shape: &Shape| matches!(shape, Shape::Rect(rect) if columns.contains(&rect.fill));
+            // The pane's plot area, apart from its axis labels in the same colours.
+            let plot = painted
+                .iter()
+                .find(|(_, shape)| is_column(shape))
+                .map(|(clip, _)| *clip)
+                .expect("histogram columns painted");
+            let painted: Vec<_> = painted
+                .into_iter()
+                .filter(|(clip, _)| *clip == plot)
+                .map(|(_, shape)| shape)
+                .collect();
+            let first_line = [0, 1]
+                .map(|line| line_at(&painted, study.plot_style(line).color).0)
+                .into_iter()
+                .min()
+                .unwrap();
+            let last_column = painted.iter().rposition(is_column).unwrap();
+            assert!(
+                last_column < first_line,
+                "{name} dark={dark}: column {last_column}, line {first_line}"
+            );
+        }
+    }
+}
+
+/// The volume the chart shows itself enters the price pane beneath the studies over the main
+/// series, as when it is added first, so its columns lie beneath their labels; the study list
+/// keeps its order and a drawing layered over a study stays over it (#4728).
+#[cfg(all(feature = "drawings", feature = "studies"))]
+#[test]
+fn chart_volume_lies_beneath_the_studies_added_before_it() {
+    use crate::model::ChartType;
+    use crate::studies::{PivotPointsHighLow, SMA};
+    use crate::widget::{Chart, VisualOrder};
+    const FILL: egui::Color32 = egui::Color32::from_rgb(200, 0, 200);
+    // One cycle of 24 bars has a single lowest and a single highest bar.
+    let lows: Vec<f64> = (0..24)
+        .map(|k| 100.0 - 10.0 * (std::f64::consts::TAU * k as f64 / 24.0).cos())
+        .collect();
+    let highs: Vec<f64> = lows.iter().map(|low| low + 5.0).collect();
+    for kind in [ChartType::Candles, ChartType::Line] {
+        let ctx = egui::Context::default();
+        let mut chart = chart(&lows, &highs);
+        chart.set_chart_type(kind);
+        chart.config_mut().show_volume = false;
+        let pivots = chart.add_indicator(Box::new(PivotPointsHighLow::default()));
+        let drawing = add_rect(&mut chart, None, [95.0, 85.0], FILL);
+        let sma = chart.add_indicator(Box::new(SMA::new(5)));
+        // Over the main series and the pivots, under the SMA.
+        assert!(chart.reorder_drawing(drawing, VisualOrder::SendBackward));
+        let layer = |chart: &Chart| {
+            chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == drawing)
+                .unwrap()
+                .series_layer
+        };
+        assert_eq!(layer(&chart), Some(2), "{kind:?}");
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        chart.user_action(|chart| chart.config_mut().show_volume = true);
+        frame(&ctx, &mut chart, 1.0, vec![]);
+        let painted = shapes(&ctx, &mut chart, 1.1, vec![]);
+        let (volume, study) = chart
+            .indicators()
+            .find(|(_, study)| study.is_volume())
+            .expect("the chart's volume");
+        assert_eq!(
+            chart.indicators().map(|(id, _)| id).collect::<Vec<_>>(),
+            [pivots, sma, volume],
+            "{kind:?}"
+        );
+        // Over the main series, the volume and the pivots.
+        assert_eq!(layer(&chart), Some(3), "{kind:?}");
+        let colors: Vec<_> = (0..2)
+            .flat_map(|line| {
+                (0..study.values().len())
+                    .filter_map(move |bar| study.plot_color(line, bar))
+                    .chain([study.plot_style(line).color])
+            })
+            .collect();
+        let (_, pivot) = chart.indicators().find(|(id, _)| *id == pivots).unwrap();
+        let texts: Vec<_> = (0..pivot.values().len())
+            .flat_map(|bar| (0..2).filter_map(move |line| pivot.plot_text(line, bar)))
+            .collect();
+        let price = chart.get_rendered_price_rect();
+        let labels: Vec<_> = painted
+            .iter()
+            .enumerate()
+            .filter_map(|(at, shape)| match shape {
+                Shape::Text(text) if texts.iter().any(|t| t == text.galley.text()) => {
+                    Some((at, Rect::from_min_size(text.pos, text.galley.size())))
+                }
+                _ => None,
+            })
+            .filter(|(_, label)| price.contains(label.center()))
+            .collect();
+        let mut overlaps = 0;
+        let mut after = 0;
+        for (at, shape) in painted.iter().enumerate() {
+            if let Shape::Rect(column) = shape
+                && colors.contains(&column.fill)
+            {
+                for (label_at, label) in &labels {
+                    if column.rect.intersects(*label) {
+                        overlaps += 1;
+                        after += usize::from(at > *label_at);
+                    }
+                }
+            }
+        }
+        assert!(overlaps > 0, "{kind:?}: no column meets a label");
+        assert_eq!(
+            after, 0,
+            "{kind:?}: {after} of {overlaps} columns over a label"
+        );
     }
 }
