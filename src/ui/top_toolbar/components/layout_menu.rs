@@ -726,6 +726,11 @@ impl LayoutMenu {
     /// layout, it is saved up to them.
     fn kept(&mut self, name: &str, edits: u64) {
         if self.curr_layout.as_deref() == Some(name) {
+            // A rename changes the current name on acknowledgment, not when it captures the edits.
+            if self.observed_layout != self.curr_layout {
+                self.observed_layout.clone_from(&self.curr_layout);
+                self.changed = None;
+            }
             self.saved_edits = Some(edits);
             self.retry_at = None;
         }
@@ -1550,27 +1555,40 @@ mod tests {
             let stored = host.0.lock().unwrap()["A"].clone();
             assert_eq!(SavedLayout::from_json(&stored).unwrap().mode, latest.mode);
         }
-        // An autosave behind a rename in flight would bring the old name back after the rename
-        // deletes it.
-        let host = Arc::new(Host::default());
-        let mut menu = opened(&host);
-        at(0.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 5)));
-        menu.rename("Delayed", &layout);
-        for time in [1.0, 3.5] {
-            at(time, &mut |ctx| {
+        // Never autosave the old name during a rename. Only the snapshot at edit 5 was written.
+        for autosave in [true, false] {
+            let host = Arc::new(Host::default());
+            let mut menu = opened(&host);
+            menu.autosave = autosave;
+            at(0.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 5)));
+            menu.rename("Delayed", &layout);
+            for time in [1.0, 3.5] {
+                at(time, &mut |ctx| assert!(!menu.autosave_due(ctx, 6)));
+            }
+            host.1.lock().unwrap().take().unwrap().send(Ok(()));
+            menu.poll(&ctx);
+            menu.poll(&ctx);
+            at(4.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 6)));
+            at(6.1, &mut |ctx| {
                 if menu.autosave_due(ctx, 6) {
-                    menu.save("A", &layout);
+                    menu.save("Delayed", &latest);
                 }
             });
+            if let Some(reply) = host.1.lock().unwrap().take() {
+                reply.send(Ok(()));
+            }
+            menu.poll(&ctx);
+            at(9.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 6)));
+            assert_eq!(
+                host.0.lock().unwrap().keys().collect::<Vec<_>>(),
+                ["Delayed"]
+            );
+            assert_eq!(menu.layouts, ["Delayed"]);
+            menu.open("Delayed");
+            let (_, reopened) = menu.poll(&ctx).unwrap();
+            let expected = if autosave { latest.mode } else { layout.mode };
+            assert_eq!(reopened.mode, expected);
         }
-        host.1.lock().unwrap().take().unwrap().send(Ok(()));
-        menu.poll(&ctx);
-        menu.poll(&ctx);
-        assert_eq!(
-            host.0.lock().unwrap().keys().collect::<Vec<_>>(),
-            ["Delayed"]
-        );
-        assert_eq!(menu.layouts, ["Delayed"]);
         // A save that fails under the name of another stored layout is tried again too, with no
         // edit since the layout was opened.
         let host = Arc::new(Host::default());

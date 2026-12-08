@@ -22,7 +22,9 @@ use crate::{
     data::StudyDataRequest,
     localization as l10n,
     model::{Bar, BarClock, Signal, StrategyReport, Timeframe},
-    strategies::{Backtest, BacktestSettings, Strategy, StrategyFactory, StrategyProperties},
+    strategies::{
+        Backtest, BacktestSettings, Strategy, StrategyFactory, StrategyPlot, StrategyProperties,
+    },
     studies::{InputValue, StudyInput},
     theme::ThemeExt,
     ui_kit::tab_bar::{TabBar, TabLabel},
@@ -164,7 +166,8 @@ pub enum BarDetail {
     High,
 }
 
-/// Host intents from the tester. Replace the previous run's markers when a run completes or continues.
+/// Host intents from the tester. Replace the previous run's markers and series when a run
+/// completes or continues.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum StrategyTesterAction {
@@ -179,6 +182,19 @@ pub enum StrategyTesterAction {
         timeframe: Timeframe,
         /// Labelled fills from [`StrategyReport::signals`].
         signals: Vec<Signal>,
+    },
+    /// Replace the strategy's series for the given scope with these, drawn beside its markers,
+    /// including an empty list, which removes them. Follows `Signals` when a run of a strategy
+    /// with plots completes or continues, holding the points inside the run's time range; comes
+    /// alone when another strategy is selected or [`StrategyTester::set_report`] replaces the
+    /// run whose series the host shows.
+    Plots {
+        /// Instrument of the run.
+        symbol: String,
+        /// Decision interval of the run.
+        timeframe: Timeframe,
+        /// The series from [`Strategy::plots`], in its order.
+        plots: Vec<StrategyPlot>,
     },
     /// Navigation or export intent from the report view.
     Report(StrategyReportAction),
@@ -393,6 +409,10 @@ pub struct StrategyTester {
     skipped: Vec<(&'static str, usize)>,
     sort: usize,
     ascending: bool,
+    /// The scope and strategy name of the run whose series the host shows.
+    plotted: Option<(String, Timeframe, String)>,
+    /// A scope whose series the host must remove at the next `show`.
+    unplot: Option<(String, Timeframe)>,
 }
 
 impl std::fmt::Debug for StrategyTester {
@@ -432,6 +452,8 @@ impl std::fmt::Debug for StrategyTester {
             .field("skipped", &self.skipped)
             .field("sort", &self.sort)
             .field("ascending", &self.ascending)
+            .field("plotted", &self.plotted)
+            .field("unplot", &self.unplot)
             .finish_non_exhaustive()
     }
 }
@@ -490,6 +512,8 @@ impl StrategyTester {
             skipped: Vec::new(),
             sort: 1,
             ascending: false,
+            plotted: None,
+            unplot: None,
         }
     }
 
@@ -728,6 +752,9 @@ impl StrategyTester {
     /// current form, so it stays stale until Run completes.
     pub fn set_report(&mut self, report: Option<StrategyReport>, bars: &[Bar]) {
         self.changed();
+        if let Some((symbol, timeframe, _)) = self.plotted.take() {
+            self.unplot = Some((symbol, timeframe));
+        }
         self.tab = Tab::Report;
         self.report.set_report(report, bars);
     }
@@ -1223,7 +1250,8 @@ impl StrategyTester {
                                     .zip(shown)
                                     .filter(|(_, shown)| *shown)
                                 {
-                                    edited |= super::inputs::show_input(ui, input, &[], &zones);
+                                    edited |=
+                                        super::inputs::show_input(ui, input, &[], &zones, None);
                                 }
                             });
                             if ui.button(l10n::text(ui.ctx(), "Reset inputs")).clicked() {
@@ -1362,6 +1390,23 @@ impl StrategyTester {
         if self.stale != stale {
             ui.ctx().request_repaint();
         }
+        if self
+            .plotted
+            .as_ref()
+            .is_some_and(|(_, _, name)| name != &self.name)
+        {
+            self.unplot = self
+                .plotted
+                .take()
+                .map(|(symbol, timeframe, _)| (symbol, timeframe));
+        }
+        if let Some((symbol, timeframe)) = self.unplot.take() {
+            actions.push(StrategyTesterAction::Plots {
+                symbol,
+                timeframe,
+                plots: Vec::new(),
+            });
+        }
         if let Some(job) = &mut self.job {
             match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 Poll::Pending => ui.ctx().request_repaint(),
@@ -1370,11 +1415,6 @@ impl StrategyTester {
                     match result {
                         Ok(JobOutput::Report(report, mut follow)) => {
                             let report = *report;
-                            actions.push(StrategyTesterAction::Signals {
-                                symbol: report.symbol.clone(),
-                                timeframe: report.timeframe,
-                                signals: report.signals(),
-                            });
                             let from = follow.bars.partition_point(|bar| {
                                 self.settings
                                     .start_time
@@ -1384,6 +1424,20 @@ impl StrategyTester {
                                 .settings
                                 .bars_before_end(report.timeframe, &follow.bars)
                                 .max(from);
+                            let symbol = report.symbol.clone();
+                            let timeframe = report.timeframe;
+                            actions.push(StrategyTesterAction::Signals {
+                                symbol: symbol.clone(),
+                                timeframe,
+                                signals: report.signals(),
+                            });
+                            self.emit_plots(
+                                &mut actions,
+                                symbol,
+                                timeframe,
+                                follow.strategy.as_ref(),
+                                &follow.bars[from..to],
+                            );
                             self.report.set_report(Some(report), &follow.bars[from..to]);
                             if follow.host > 0 {
                                 follow.chart = bars[..bars.partition_point(|bar| {
@@ -1414,11 +1468,6 @@ impl StrategyTester {
                     match result {
                         Ok(JobOutput::Report(report, follow)) => {
                             let report = *report;
-                            actions.push(StrategyTesterAction::Signals {
-                                symbol: report.symbol.clone(),
-                                timeframe: report.timeframe,
-                                signals: report.signals(),
-                            });
                             let from = follow.bars.partition_point(|bar| {
                                 self.settings
                                     .start_time
@@ -1428,6 +1477,20 @@ impl StrategyTester {
                                 .settings
                                 .bars_before_end(report.timeframe, &follow.bars)
                                 .max(from);
+                            let symbol = report.symbol.clone();
+                            let timeframe = report.timeframe;
+                            actions.push(StrategyTesterAction::Signals {
+                                symbol: symbol.clone(),
+                                timeframe,
+                                signals: report.signals(),
+                            });
+                            self.emit_plots(
+                                &mut actions,
+                                symbol,
+                                timeframe,
+                                follow.strategy.as_ref(),
+                                &follow.bars[from..to],
+                            );
                             self.report.continue_report(report, &follow.bars[from..to]);
                             self.stale = false;
                             self.follow = Some(follow);
@@ -1443,6 +1506,51 @@ impl StrategyTester {
             }
         }
         actions
+    }
+
+    /// The strategy's plots restricted to the times of `bars`, the run's range.
+    fn run_plots(strategy: &dyn Strategy, bars: &[Bar]) -> Vec<StrategyPlot> {
+        let range = bars
+            .first()
+            .zip(bars.last())
+            .map(|(first, last)| first.time..=last.time);
+        strategy
+            .plots()
+            .into_iter()
+            .map(|mut plot| {
+                match &range {
+                    Some(range) => plot.points.retain(|(time, _)| range.contains(time)),
+                    None => plot.points.clear(),
+                }
+                plot
+            })
+            .collect()
+    }
+
+    /// Sends the completed run's plots when the strategy publishes any or clears a previous run's.
+    fn emit_plots(
+        &mut self,
+        actions: &mut Vec<StrategyTesterAction>,
+        symbol: String,
+        timeframe: Timeframe,
+        strategy: &dyn Strategy,
+        bars: &[Bar],
+    ) {
+        let plots = Self::run_plots(strategy, bars);
+        if !plots.is_empty() {
+            actions.push(StrategyTesterAction::Plots {
+                symbol: symbol.clone(),
+                timeframe,
+                plots,
+            });
+            self.plotted = Some((symbol, timeframe, self.name.clone()));
+        } else if let Some((symbol, timeframe, _)) = self.plotted.take() {
+            actions.push(StrategyTesterAction::Plots {
+                symbol,
+                timeframe,
+                plots: Vec::new(),
+            });
+        }
     }
 
     /// Follow the chart only while a completed single run is idle.
