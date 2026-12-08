@@ -44,23 +44,23 @@ const TRIGGER_HISTORY: usize = 5_000;
 ///
 /// *Synchronization.* Each interval evaluates its own newest forming bar, including its own
 /// lookbacks and preceding source values. For `OncePerBarClose`, the shortest interval uses each
-/// bar completed since its previous evaluation, oldest first, from the newest bar completed in
-/// the first update of the symbol; earlier bars are history. Other intervals keep their live
-/// observations and the bars those completed bars fall in. Each completed occurrence is evaluated
-/// once after compatible observations arrive, whether its conditions hold or not; while an
-/// interval is unavailable or has not reached it, it and the bars after it wait. The shortest
-/// interval supplies the occurrence bar. Other observations must cover its open, wherever inside
-/// its period the feed stamped their bar. A longer bar closes together with the last shorter bar
-/// of its period, so for `OncePerBarClose` each other interval reads the bar before its newest
-/// again as it ended, which that shorter bar joins when the next longer bar has arrived, a
-/// session has ended or trading has paused. Observations from later windows cannot satisfy an
-/// earlier event, nor can expired observations satisfy a newer one, and a completed bar that
-/// another interval passed without a bar covering it is not evaluated. Each direct update
-/// evaluates the latest overlapping observations; `AlertEvaluator` gathers a complete poll
-/// before evaluating. Missing or non-finite sources make their conditions false. Price and volume
-/// come from each interval's own bars. Messages are filled when the alert fires, with its firing
-/// time and the first condition's interval, bar and source values in the joined observations.
-/// Hosts feeding the engine directly use UTC windows; the evaluator retains feed calendars.
+/// bar completed since its previous evaluation, oldest first, from the bar forming in the first
+/// update of the symbol, or for a restored alert the newest bar completed in it; earlier bars are
+/// history. Other intervals keep their live observations and the bars those completed bars fall in.
+/// Each completed occurrence is evaluated once after compatible observations arrive, whether its
+/// conditions hold or not; while an interval is unavailable or has not reached it, it and the bars
+/// after it wait. The shortest interval supplies the occurrence bar. Other observations must cover
+/// its open, wherever inside its period the feed stamped their bar. A longer bar closes together
+/// with the last shorter bar of its period, so for `OncePerBarClose` each other interval reads the
+/// bar before its newest again as it ended, which that shorter bar joins when the next longer bar
+/// has arrived, a session has ended or trading has paused. Observations from later windows cannot
+/// satisfy an earlier event, nor can expired observations satisfy a newer one, and a completed bar
+/// that another interval passed without a bar covering it is not evaluated. Each direct update
+/// evaluates the latest overlapping observations; `AlertEvaluator` gathers a complete poll before
+/// evaluating. Missing or non-finite sources make their conditions false. Price and volume come
+/// from each interval's own bars. Messages are filled when the alert fires, with its firing time
+/// and the first condition's interval, bar and source values in the joined observations. Hosts
+/// feeding the engine directly use UTC windows; the evaluator retains feed calendars.
 ///
 /// *Change.* An update whose evaluated bar, its close and volume and the value of every source
 /// equal those of the previous update does nothing, unless a per-minute alert enters a new
@@ -111,7 +111,9 @@ const TRIGGER_HISTORY: usize = 5_000;
 /// records the values. An alert at bar close tests each bar it evaluates in this way, against
 /// the last firing saved when it first evaluated the symbol, not its firings since. A save that
 /// changes what the alert watches or its status ends this, so it starts afresh; display and
-/// delivery edits keep its restart handling.
+/// delivery edits keep its restart handling. An alert at bar close saved in this session, new or
+/// with a change to what it watches or its status, takes the bar forming at its first update in
+/// the same way: the bar completed before it is only recorded.
 ///
 /// *Schedule.* An alert's `schedule` restricts notifications. Outside it the engine keeps
 /// observing values for crossings and records each trigger as a silent
@@ -270,8 +272,10 @@ struct CloseCursor {
     first: DateTime<Utc>,
     /// The newest bar evaluated with every required interval, including false conditions.
     evaluated: Option<DateTime<Utc>>,
-    /// The saved firing time at initialization, never a firing made during catch-up.
-    restored_at: Option<DateTime<Utc>>,
+    /// Bars completed by the bar opening at this time or earlier are history: for a restored
+    /// alert its saved firing time at initialization, never a firing made during catch-up, and
+    /// otherwise the bar forming at the start.
+    history: Option<DateTime<Utc>>,
 }
 
 /// One firing of an alert on host events: the event's time and price, and the message a trigger
@@ -1407,17 +1411,19 @@ impl Run {
     }
 
     /// Starts an alert at bar close on `symbol` from `bars`, the first bars of its shortest
-    /// interval: it evaluates the newest completed bar and those after it, or with a single bar,
-    /// that bar once it completes. Earlier bars are history, and later calls change nothing.
+    /// interval: it keeps the newest completed bar and evaluates the bars after it, or with a
+    /// single bar that bar once it completes. A restored alert also evaluates that completed bar,
+    /// subject to its saved last firing; for any other alert it is history, read only for the
+    /// values a crossing compares with. Earlier bars are history, and later calls change nothing.
     /// `restored` tells whether the alert was restored, see [`State::restored`].
     fn start_closed(&mut self, alert: &Alert, symbol: &str, bars: &[Bar], restored: bool) {
         if self.close.is_some() || alert.frequency != AlertFrequency::OncePerBarClose {
             return;
         }
-        let first = match bars {
+        let (first, forming) = match bars {
             [] => return,
-            [only] => only.time,
-            [.., completed, _] => completed.time,
+            [only] => (only.time, only.time),
+            [.., completed, forming] => (completed.time, forming.time),
         };
         // A watchlist member reads its own time: another member may have set the alert's.
         let last = match &alert.watchlist {
@@ -1427,7 +1433,7 @@ impl Run {
         self.close = Some(CloseCursor {
             first,
             evaluated: None,
-            restored_at: last.filter(|_| restored),
+            history: if restored { last } else { Some(forming) },
         });
     }
 
@@ -1769,15 +1775,16 @@ fn evaluate(
         return None;
     }
     // A watchlist member reads its own time: another member may have set the alert's. An alert
-    // at bar close reads the time saved when it started, which its own firings since leave.
+    // at bar close reads the history boundary set when it started, which its own firings since
+    // leave.
     let last = match (&run.close, &alert.watchlist) {
+        (Some(close), _) => close.history,
         _ if !restored => None,
-        (Some(close), _) => close.restored_at,
         (None, Some(_)) => alert.member_triggered_at.get(symbol).copied(),
         (None, None) => alert.last_triggered_at.max(alert.position_restarted_at),
     };
     // A restored alert takes its saved last firing or position restart on its first evaluation,
-    // and an alert at bar close on every bar it evaluates.
+    // and an alert at bar close tests every bar it evaluates against its history boundary.
     if (run.joined.is_empty() || run.close.is_some())
         && let Some(last) = last
     {
@@ -4265,6 +4272,59 @@ mod tests {
                 .collect();
             reported.retain(|message| !message.starts_with("silent"));
             assert_eq!(delivered, reported, "{name}");
+        }
+    }
+
+    /// An alert at bar close saved, edited or resumed while the last completed bar meets its
+    /// condition starts at the forming bar: minute 10 closed at 105 and holds the study
+    /// condition before the save at 00:11:30, and minute 11, forming at 95, closes at 101 and
+    /// holds it too, so it alone fires, once.
+    #[test]
+    fn a_saved_edited_or_resumed_alert_at_bar_close_starts_at_the_forming_bar() {
+        let frequency = AlertFrequency::OncePerBarClose;
+        let before = [bar(9, 90.0, 1.0), bar(10, 95.0, 1.0)];
+        let saved = [bar(9, 90.0, 1.0), bar(10, 105.0, 1.0), bar(11, 95.0, 1.0)];
+        let closed = [
+            bar(9, 90.0, 1.0),
+            bar(10, 105.0, 1.0),
+            bar(11, 101.0, 1.0),
+            bar(12, 95.0, 1.0),
+        ];
+        let study = [0.0, 1.0, 1.0, 0.0];
+        let mut condition = alert(AlertCondition::Holds, frequency);
+        condition.source = AlertSource::StudyCondition {
+            id: "s".into(),
+            condition: 0,
+        };
+        let price = alert(AlertCondition::Above(100.0), frequency);
+        for (name, watching) in [("price", price), ("study condition", condition)] {
+            for action in ["save", "edit", "resume"] {
+                let host = Host::new(Vec::new());
+                let mut watching = watching.clone();
+                if action != "save" {
+                    // Edited from a level never reached, or paused while minute 10 closes.
+                    let mut first = match action {
+                        "edit" => alert(AlertCondition::Above(200.0), frequency),
+                        _ => watching.clone(),
+                    };
+                    host.save(first.clone()).unwrap();
+                    first.id = host.engine.alerts()[0].id.clone();
+                    watching.id = first.id.clone();
+                    feed(&host, &before, &study, 630);
+                    if action == "resume" {
+                        first.status = AlertStatus::Disabled;
+                        host.save(first).unwrap();
+                    }
+                    feed(&host, &saved, &study, 660);
+                }
+                host.save(watching).unwrap();
+                host.events();
+                feed(&host, &saved, &study, 690);
+                assert_eq!(host.fired(), [0.0; 0], "{name}, {action}");
+                feed(&host, &closed, &study, 750);
+                feed(&host, &closed, &study, 751);
+                assert_eq!(host.fired(), [101.0], "{name}, {action}");
+            }
         }
     }
 

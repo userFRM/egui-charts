@@ -1285,7 +1285,9 @@ mod tests {
 
     /// A study that calculates away from the thread decides its condition only once its run
     /// ends, two polls in: the closed bar, close 200, is read then, not skipped. One that first
-    /// waits for another history also reads the bars that closed meanwhile, 300 to 302.
+    /// waits for another history also reads the bars that closed meanwhile, 300 to 302. Saved
+    /// rather than restored, the alert treats the bar closed at 200 as history and fires for the
+    /// one at 300, which completes while the study calculates.
     #[test]
     fn bar_close_alerts_wait_for_a_calculating_study() {
         use crate::model::{AlertCondition, AlertFrequency, AlertStudy};
@@ -1399,7 +1401,7 @@ mod tests {
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let sink = delivered.clone();
         let engine = AlertEngine::new()
-            .with_alerts(vec![alert])
+            .with_alerts(vec![alert.clone()])
             .on_trigger(move |_, event| {
                 if let crate::services::AlertEvent::TriggeredForSymbol { message, .. } = event {
                     sink.lock().unwrap().push(message.clone());
@@ -1428,6 +1430,42 @@ mod tests {
             assert!(errors.is_empty(), "{errors:?}");
         }
         assert_eq!(*delivered.lock().unwrap(), ["200", "300", "301", "302"]);
+
+        // Saved, not restored, the alert starts at the bar forming when its history arrives:
+        // the bar that closed at 200 is history, and the one at 300, which completes while the
+        // study calculates, fires.
+        alert.inputs = Some(Box::new(AlertInputs {
+            studies: vec![AlertStudy::new(3, "Slow", Vec::new())],
+            ..Default::default()
+        }));
+        let feed = Arc::new(Feed::default());
+        let mut evaluator = AlertEvaluator::new(feed.clone());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let engine = AlertEngine::new().on_trigger(move |_, event| {
+            if let crate::services::AlertEvent::TriggeredForSymbol { message, .. } = event {
+                sink.lock().unwrap().push(message.clone());
+            }
+        });
+        let inbox = Arc::new(crate::data::inbox::Inbox::default());
+        crate::services::Alerts::save(&engine, alert, inbox.reply(0));
+        for poll in 0..6 {
+            // The history arrives on poll 1, while the study's first runs calculate.
+            if poll == 2 {
+                let subscriptions = feed.subscriptions.lock().unwrap();
+                subscriptions[0].sink.push_bar(bar(1, 301.0));
+            }
+            let errors = evaluator.poll(
+                &engine,
+                &factory,
+                &[],
+                #[cfg(feature = "ui")]
+                &ctx,
+                DateTime::from_timestamp(1000, 0).unwrap(),
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(*delivered.lock().unwrap(), ["300"]);
     }
 
     /// A study that calculates away from the thread whenever its bars changed, as a script
