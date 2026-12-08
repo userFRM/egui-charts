@@ -3470,6 +3470,14 @@ mod tests {
             }
             if let Some(document) = literal {
                 saved = serde_json::from_str(document).unwrap();
+                let trading = serde_json::from_value::<ChartSettingsState>(saved.clone())
+                    .unwrap()
+                    .trading;
+                assert_eq!(
+                    (trading.line_width, trading.line_length),
+                    (1.0, 0.0),
+                    "older trading lines stay 1 point wide from their labels"
+                );
             }
             let mut options = crate::config::ChartOptions::default();
             options.crosshair.horz_line_visible = false;
