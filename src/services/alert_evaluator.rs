@@ -2405,7 +2405,8 @@ mod tests {
     }
 
     /// Sided totals are available without chart studies; unknown trades enter neither side.
-    /// Forming bars fire once and the closing frequency waits for the next bar.
+    /// Forming bars fire once and the closing frequency waits for the next bar. Once and once per
+    /// bar alerts on volume and the totals also evaluate each bar completed between two polls.
     #[test]
     fn footprint_metrics_alert_without_a_study() {
         use crate::model::{AlertCondition, AlertFrequency, FootprintMetric, OrderSide, Tick};
@@ -2512,6 +2513,92 @@ mod tests {
             trade(121, 1.0, Some(OrderSide::Buy));
             poll(&mut evaluator);
             has(&[a, b, c, d]);
+        }
+
+        // Each bar completed since the previous poll is evaluated as it ended, then the forming
+        // bar. Five-tick bars of 30 trades of 4 on the metric's side and one more: once per bar
+        // fires for each of the six completed bars whether polled after each trade or after
+        // every six, and once fires on the first. One-minute bars: 1, 20 and 1 in a bar that
+        // completes before the next poll reach 10 once.
+        let five = Timeframe::Ticks(std::num::NonZeroU64::new(5).unwrap());
+        let sizes: Vec<_> = (0..31).map(|n| (61 + n, 4.0)).collect();
+        let rows = [
+            (
+                five,
+                sizes.clone(),
+                (1..=31).collect::<Vec<usize>>(),
+                [6, 1],
+            ),
+            (five, sizes, vec![6, 12, 18, 24, 30, 31], [6, 1]),
+            (
+                Timeframe::Min1,
+                vec![(61, 1.0), (62, 20.0), (63, 1.0), (121, 1.0)],
+                vec![1, 4],
+                [1, 1],
+            ),
+        ];
+        let sources = [
+            (AlertSource::Footprint(BuyVolume), OrderSide::Buy),
+            (AlertSource::Footprint(SellVolume), OrderSide::Sell),
+            (AlertSource::Footprint(Delta), OrderSide::Buy),
+            (AlertSource::Volume, OrderSide::Buy),
+        ];
+        for (row, (timeframe, trades, polls, expected)) in rows.into_iter().enumerate() {
+            for (source, side) in &sources {
+                let feed = Arc::new(Feed::default());
+                let mut evaluator = AlertEvaluator::new(feed.clone());
+                let alerts = [OncePerBar, AlertFrequency::Once].map(|frequency| {
+                    let mut alert = Alert::new("SYM", AlertCondition::Above(10.0));
+                    alert.source = source.clone();
+                    alert.timeframe = Some(timeframe);
+                    alert.frequency = frequency;
+                    alert
+                });
+                let fired = Arc::new(Mutex::new(Vec::new()));
+                let recorded = fired.clone();
+                let engine = AlertEngine::new()
+                    .with_alerts(alerts.to_vec())
+                    .on_trigger(move |alert, _| recorded.lock().unwrap().push(alert.frequency));
+                #[cfg(feature = "ui")]
+                let ctx = egui::Context::default();
+                let poll = |evaluator: &mut AlertEvaluator| {
+                    let errors = evaluator.poll(
+                        &engine,
+                        &IndicatorFactory::new(),
+                        &[],
+                        #[cfg(feature = "ui")]
+                        &ctx,
+                        DateTime::from_timestamp(1000, 0).unwrap(),
+                    );
+                    assert!(errors.is_empty(), "{errors:?}");
+                };
+                for _ in 0..4 {
+                    poll(&mut evaluator);
+                }
+                for (n, (second, size)) in trades.iter().enumerate() {
+                    for subscription in feed.subscriptions.lock().unwrap().iter() {
+                        subscription.sink.push_tick(
+                            Tick::new(
+                                DateTime::from_timestamp(*second, 0).unwrap(),
+                                340.0,
+                                *size,
+                                Some(*side),
+                            )
+                            .with_id(*second as u64),
+                        );
+                    }
+                    if polls.contains(&(n + 1)) {
+                        poll(&mut evaluator);
+                    }
+                }
+                let fired = fired.lock().unwrap();
+                let count = |frequency| fired.iter().filter(|f| **f == frequency).count();
+                assert_eq!(
+                    [count(OncePerBar), count(AlertFrequency::Once)],
+                    expected,
+                    "row {row}, {source:?}"
+                );
+            }
         }
 
         // Balanced fractional sides must stay at zero, in either execution order.

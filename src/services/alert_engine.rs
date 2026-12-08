@@ -98,7 +98,11 @@ const TRIGGER_HISTORY: usize = 5_000;
 /// only members that fired. [`EveryTime`](AlertFrequency::EveryTime) fires on every evaluation that
 /// holds, [`OncePerBar`](AlertFrequency::OncePerBar) at most once per bar open time, and
 /// [`OncePerBarClose`](AlertFrequency::OncePerBarClose) evaluates each completed bar once, also
-/// when several completed between two updates.
+/// when several completed between two updates. An alert at once or once per bar on
+/// [`Volume`](AlertSource::Volume) or a [`Footprint`](AlertSource::Footprint) total first evaluates
+/// each bar of its shortest interval that completed since its previous evaluation, as it ended,
+/// then the forming bar, so a level such a bar reached between two updates fires however often the
+/// host updates.
 /// [`OncePerMinute`](AlertFrequency::OncePerMinute) fires at most once per minute of the update
 /// time `now`; moving the clock backwards does not repeat a minute.
 ///
@@ -589,8 +593,6 @@ impl AlertEngine {
                 }
             }
             let intervals = alert.timeframes();
-            let mut matched = false;
-            let mut ready = true;
             let done = member_done(alert, symbol);
             let run = runs
                 .entry((id.clone(), symbol.to_owned()))
@@ -603,117 +605,140 @@ impl AlertEngine {
             if let Some((_, bars)) = inputs.iter().find(shortest) {
                 run.start_closed(alert, symbol, bars, restored.contains(&id));
             }
-            // The shortest interval first, so the others know the bars it has still to evaluate.
-            for (clock, bars) in inputs
-                .iter()
-                .filter(shortest)
-                .chain(inputs.iter().filter(|input| !shortest(input)))
-            {
-                let Some(timeframe) = clock.timeframe().filter(|tf| intervals.contains(tf)) else {
-                    continue;
-                };
-                matched = true;
-                if !observe(
-                    alert,
-                    run,
-                    (symbol, exchange, clock),
-                    bars,
-                    now,
-                    &|source, at| value(timeframe, source, at),
-                    &|source, at| text(timeframe, source, at),
-                ) {
-                    ready = false;
+            // An alert at once or once per bar on volume or an order-flow total evaluates each bar
+            // of its shortest interval that completed since its previous evaluation, as it ended,
+            // before the forming bar: the forming bar's totals tell nothing of the bars before it.
+            let replays: Vec<(&BarClock, &[Bar])> = match inputs.iter().find(shortest) {
+                Some((clock, bars)) if replays_closed(alert) => run
+                    .intervals
+                    .get(&intervals[0])
+                    .and_then(VecDeque::back)
+                    .map_or(0..0, |last| {
+                        bars.partition_point(|bar| bar.time < last.seen.time)
+                            ..bars.len().saturating_sub(1)
+                    })
+                    .map(|end| (*clock, &bars[..=end]))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for inputs in replays.iter().map(std::slice::from_ref).chain([inputs]) {
+                let mut matched = false;
+                let mut ready = true;
+                // The shortest interval first, so the others know the bars it has still to
+                // evaluate.
+                for (clock, bars) in inputs
+                    .iter()
+                    .filter(shortest)
+                    .chain(inputs.iter().filter(|input| !shortest(input)))
+                {
+                    let Some(timeframe) = clock.timeframe().filter(|tf| intervals.contains(tf))
+                    else {
+                        continue;
+                    };
+                    matched = true;
+                    if !observe(
+                        alert,
+                        run,
+                        (symbol, exchange, clock),
+                        bars,
+                        now,
+                        &|source, at| value(timeframe, source, at),
+                        &|source, at| text(timeframe, source, at),
+                    ) {
+                        ready = false;
+                    }
                 }
-            }
-            if !matched || !ready {
-                continue;
-            }
-            if restart_position(alert, run, now) {
-                if let Some(events) = events {
-                    events.push(AlertEvent::Upsert(Box::new(alert.clone())));
-                }
-                continue;
-            }
-            // An ended position only follows its levels.
-            if alert.status != AlertStatus::Active {
-                continue;
-            }
-            // Other frequencies evaluate once; an alert at bar close evaluates each completed bar
-            // in turn, until one cannot be evaluated yet.
-            let mut more = true;
-            while more {
-                let evaluated = run.close.as_ref().and_then(|close| close.evaluated);
-                let result = evaluate(alert, run, symbol, exchange, now, restored.contains(&id));
-                more = run.close.as_ref().and_then(|close| close.evaluated) != evaluated;
-                run.prune(&intervals);
-                let Some((bar, messages, silent)) = result else {
+                if !matched || !ready {
                     continue;
-                };
-                let price = bar.close.is_finite().then_some(bar.close);
-                let position = matches!(alert.condition, AlertCondition::Position { .. });
-                if silent {
-                    for message in &messages {
-                        let event = AlertEvent::SilentTriggered {
+                }
+                if restart_position(alert, run, now) {
+                    if let Some(events) = events {
+                        events.push(AlertEvent::Upsert(Box::new(alert.clone())));
+                    }
+                    continue;
+                }
+                // An ended position only follows its levels.
+                if alert.status != AlertStatus::Active {
+                    continue;
+                }
+                // Other frequencies evaluate once; an alert at bar close evaluates each completed
+                // bar in turn, until one cannot be evaluated yet.
+                let mut more = true;
+                while more {
+                    let evaluated = run.close.as_ref().and_then(|close| close.evaluated);
+                    let result =
+                        evaluate(alert, run, symbol, exchange, now, restored.contains(&id));
+                    more = run.close.as_ref().and_then(|close| close.evaluated) != evaluated;
+                    run.prune(&intervals);
+                    let Some((bar, messages, silent)) = result else {
+                        continue;
+                    };
+                    let price = bar.close.is_finite().then_some(bar.close);
+                    let position = matches!(alert.condition, AlertCondition::Position { .. });
+                    if silent {
+                        for message in &messages {
+                            let event = AlertEvent::SilentTriggered {
+                                id: id.clone(),
+                                symbol: symbol.to_owned(),
+                                time: now,
+                                price,
+                                message: message.clone(),
+                            };
+                            remember(triggers, alert, &event);
+                            if let Some(events) = events {
+                                events.push(event);
+                            }
+                        }
+                        // A position alert moves on outside its schedule too.
+                        if !position {
+                            continue;
+                        }
+                    } else {
+                        alert.last_triggered_at =
+                            Some(alert.last_triggered_at.map_or(now, |old| old.max(now)));
+                        record_member(alert, symbol, now);
+                    }
+                    // An entered position keeps watching for its exit.
+                    let open = matches!(
+                        alert.condition,
+                        AlertCondition::Position {
+                            progress: AlertPositionProgress::Entered,
+                            ..
+                        }
+                    );
+                    let once = alert.frequency == AlertFrequency::Once;
+                    if once && !open {
+                        run.done = true;
+                        if alert.watchlist.is_none() || finished(alert, watchlists) {
+                            alert.status = AlertStatus::Triggered;
+                        }
+                    }
+                    run.fired = Some(occurrence(alert.frequency, &bar, now));
+                    // A once alert on a list reports each member it fired for.
+                    if let Some(events) = events
+                        && (alert.status != AlertStatus::Active
+                            || position
+                            || (once && alert.watchlist.is_some()))
+                    {
+                        events.push(AlertEvent::Upsert(Box::new(alert.clone())));
+                    }
+                    if silent {
+                        continue;
+                    }
+                    for message in messages {
+                        let event = AlertEvent::TriggeredForSymbol {
                             id: id.clone(),
                             symbol: symbol.to_owned(),
                             time: now,
                             price,
-                            message: message.clone(),
+                            message,
                         };
                         remember(triggers, alert, &event);
                         if let Some(events) = events {
-                            events.push(event);
+                            events.push(event.clone());
                         }
+                        fired.push((alert.clone(), event));
                     }
-                    // A position alert moves on outside its schedule too.
-                    if !position {
-                        continue;
-                    }
-                } else {
-                    alert.last_triggered_at =
-                        Some(alert.last_triggered_at.map_or(now, |old| old.max(now)));
-                    record_member(alert, symbol, now);
-                }
-                // An entered position keeps watching for its exit.
-                let open = matches!(
-                    alert.condition,
-                    AlertCondition::Position {
-                        progress: AlertPositionProgress::Entered,
-                        ..
-                    }
-                );
-                let once = alert.frequency == AlertFrequency::Once;
-                if once && !open {
-                    run.done = true;
-                    if alert.watchlist.is_none() || finished(alert, watchlists) {
-                        alert.status = AlertStatus::Triggered;
-                    }
-                }
-                run.fired = Some(occurrence(alert.frequency, &bar, now));
-                // A once alert on a list reports each member it fired for.
-                if let Some(events) = events
-                    && (alert.status != AlertStatus::Active
-                        || position
-                        || (once && alert.watchlist.is_some()))
-                {
-                    events.push(AlertEvent::Upsert(Box::new(alert.clone())));
-                }
-                if silent {
-                    continue;
-                }
-                for message in messages {
-                    let event = AlertEvent::TriggeredForSymbol {
-                        id: id.clone(),
-                        symbol: symbol.to_owned(),
-                        time: now,
-                        price,
-                        message,
-                    };
-                    remember(triggers, alert, &event);
-                    if let Some(events) = events {
-                        events.push(event.clone());
-                    }
-                    fired.push((alert.clone(), event));
                 }
             }
         }
@@ -1992,6 +2017,18 @@ fn reads_previous(condition: &AlertCondition) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether `alert` evaluates each bar of its shortest interval that completed since its previous
+/// evaluation before the forming bar: an alert at once or once per bar that reads volume or an
+/// order-flow total.
+fn replays_closed(alert: &Alert) -> bool {
+    matches!(
+        alert.frequency,
+        AlertFrequency::Once | AlertFrequency::OncePerBar
+    ) && alert
+        .sources()
+        .any(|source| matches!(source, AlertSource::Volume | AlertSource::Footprint(_)))
 }
 
 /// Whether `alert` is a position that reached its exit, whose levels still need watching.
