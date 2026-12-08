@@ -1728,6 +1728,17 @@ impl StudyTemplate {
                     .push(("volume_source".to_owned(), InputValue::Choice(1)));
                 changed = true;
             }
+            // Session profiles saved before leaving out bars outside the chosen hours became their
+            // default joined those bars to the session before them.
+            if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
+                && declares("hours_only")
+                && !has("hours_only")
+            {
+                template
+                    .inputs
+                    .push(("hours_only".to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
             if declares("advertised_source") && !has("advertised_source") {
                 template
                     .inputs
@@ -5210,15 +5221,22 @@ mod tests {
         let study = hd.create().unwrap();
         assert_eq!(study.name(), "Vol Profile Session HD");
         assert!(!study.inputs().iter().any(|input| input.id == "row_count"));
-        assert_eq!(
-            study
-                .inputs()
-                .iter()
-                .find(|input| input.id == "volume_source")
-                .unwrap()
-                .value,
-            InputValue::Choice(1)
-        );
+        // Saved before candles became the source and before bars outside the hours were left out.
+        for (id, expected) in [
+            ("volume_source", InputValue::Choice(1)),
+            ("hours_only", Toggle(false)),
+        ] {
+            assert_eq!(
+                study
+                    .inputs()
+                    .iter()
+                    .find(|input| input.id == id)
+                    .unwrap()
+                    .value,
+                expected,
+                "{id}"
+            );
+        }
         let template = StudyTemplate::from_study(study.as_ref());
         let restored =
             serde_json::from_str::<StudyTemplate>(&serde_json::to_string(&template).unwrap())

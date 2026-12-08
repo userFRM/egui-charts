@@ -150,7 +150,8 @@ struct ProfileStudy {
     custom_count: usize,
     overlap: SessionOverlap,
     clip_hours: bool,
-    /// Leave the bars outside regular, extended or custom hours out of each session profile.
+    /// Leave the bars outside regular, extended or custom hours out of each session profile;
+    /// on for new session profiles.
     hours_only: bool,
     tick_size: Option<f64>,
     /// The instrument's volume decimals, which row values are written in, from `set_instrument`.
@@ -448,7 +449,7 @@ impl ProfileStudy {
             custom_count: 1,
             overlap: SessionOverlap::OwnProfile,
             clip_hours: false,
-            hours_only: false,
+            hours_only: kind == Kind::Session,
             tick_size: None,
             volume_decimals: None,
             resolutions: Vec::new(),
@@ -4405,11 +4406,9 @@ mod tests {
                 study
                     .set_input("sessions", InputValue::Choice(sessions))
                     .unwrap();
-                if hours_only {
-                    study
-                        .set_input("hours_only", InputValue::Toggle(true))
-                        .unwrap();
-                }
+                study
+                    .set_input("hours_only", InputValue::Toggle(hours_only))
+                    .unwrap();
                 if let Some((open, close, zone)) = custom {
                     study
                         .set_input("session_start", InputValue::Length(open))
@@ -4557,6 +4556,19 @@ mod tests {
             let study = calculated(sessions, custom, hours_only, instrument);
             assert_eq!(spans(&study), expected, "sessions {sessions} {hours_only}");
         }
+        // New session profiles leave out the bars outside the chosen hours.
+        let mut fresh = VolProfileSession::new(24);
+        fresh.set_timeframe(Timeframe::Min30);
+        fresh.set_instrument(Some(&exchange));
+        fresh.set_input("sessions", InputValue::Choice(1)).unwrap();
+        fresh.calculate(&bars);
+        assert_eq!(
+            spans(&fresh),
+            "05 14:30-05 20:30, 06 14:30-06 20:30, 09 13:30-09 19:30, 10 13:30-10 19:30"
+        );
+        let hd = VolProfileSessionHd::default().inputs();
+        let hours_only = hd.iter().find(|input| input.id == "hours_only").unwrap();
+        assert_eq!(hours_only.value, InputValue::Toggle(true));
         // A zone no build knows is refused and changes nothing.
         let mut study = calculated(3, Some((570, 960, "+05:30")), false, &exchange);
         assert!(
