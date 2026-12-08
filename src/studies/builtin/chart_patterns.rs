@@ -296,7 +296,8 @@ pub enum FormationStatus {
     Indefinable,
     /// A formation whose last point is not yet a pivot, the most extreme bar since the pivot
     /// before standing in for it, and for a flag or pennant possibly its fourth point too: it
-    /// moves or disappears with later bars, and never confirms, marks a bar or raises an alert.
+    /// moves or disappears with later bars, never confirms or marks a bar, and raises New pattern
+    /// only.
     InProgress,
 }
 
@@ -1437,7 +1438,7 @@ struct Tracked {
 struct Events {
     /// One bit per kind that broke out bullish and bearish.
     marks: [u32; 2],
-    /// The last pivot of a new formation became known.
+    /// A formation was drawn for the first time: found, or in progress.
     found: bool,
     failed: bool,
     reached: bool,
@@ -1473,6 +1474,10 @@ struct State {
     failed: Vec<Formation>,
     /// Per kind, the last pivot of the latest formation found.
     used: [Option<usize>; 18],
+    /// The latest formations drawn, as scope slot and the bar indices of their first, second and
+    /// next-to-last anchors, so New pattern is raised once per formation; the oldest is dropped
+    /// first.
+    announced: VecDeque<(usize, [usize; 3])>,
 }
 
 impl State {
@@ -1636,7 +1641,32 @@ impl State {
                 }
             }
         }
+        if rules.kinds[..scope.kinds().len()]
+            .iter()
+            .any(|c| c.in_progress && !c.original_calculation)
+        {
+            for formation in self.in_progress(rules, scope, enabled) {
+                let slot = scope.kinds().iter().position(|&k| k == formation.kind);
+                let a = &formation.anchors;
+                events.found |= self.announce(slot.unwrap(), [a[0].0, a[1].0, a[a.len() - 2].0]);
+            }
+        }
         events
+    }
+
+    /// Record a drawn formation of the kind in `slot`, known by the bar indices of its first,
+    /// second and next-to-last anchors, so one whose last point becomes a pivot or moves while in
+    /// progress stays the same formation; whether it was not drawn before.
+    fn announce(&mut self, slot: usize, identity: [usize; 3]) -> bool {
+        let key = (slot, identity);
+        if self.announced.contains(&key) {
+            return false;
+        }
+        self.announced.push_back(key);
+        if self.announced.len() > 4 * MAX_PENDING {
+            self.announced.pop_front();
+        }
+        true
     }
 
     fn detect(&mut self, rules: &Rules, scope: Scope, enabled: &[bool; 18], limit: usize) -> bool {
@@ -1660,8 +1690,9 @@ impl State {
                 continue;
             }
             self.used[slot] = Some(last);
+            let a = &candidate.anchors;
+            detected |= self.announce(slot, [a[0].index, a[1].index, a[a.len() - 2].index]);
             self.pending.push(candidate);
-            detected = true;
             if self.pending.len() > limit {
                 self.pending.remove(0);
             }
@@ -1897,8 +1928,9 @@ impl State {
 /// progress, the most extreme bar since the pivot before standing in for it, and for a flag or
 /// pennant possibly its fourth point too (the highest high or lowest low since the point before,
 /// the first of equal ones), while no close from that bar on lies beyond its lines. It moves with
-/// later bars, disappears once a close breaks out or its points no longer fit the rules, and never
-/// confirms, marks a bar or raises an alert: the formation is found once those points are pivots.
+/// later bars, disappears once a close breaks out or its points no longer fit the rules, never
+/// confirms or marks a bar, and raises only New pattern: the formation is found once those points
+/// are pivots.
 ///
 /// Every study finds pivots with 5 bars on each side by default; formations of up to 600 bars for
 /// flags and pennants, 120 for the other continuation formations and 200 for reversal ones. The
@@ -1949,7 +1981,9 @@ impl State {
 /// last bar, one Developing or Awaiting is drawn over one Reached or Failed, and either over an
 /// Indefinable one; formations of equal standing are both drawn. Formations in progress take no
 /// part, and studies with `original_calculation` on draw every formation. Alerts
-/// report New pattern when its last pivot becomes known, Pattern failed and Target reached
+/// report New pattern on the bar a formation is first drawn, found or in progress, and again when
+/// a formation in progress takes another first, second or next-to-last point, not when the last
+/// pivot of a formation already drawn becomes known; Pattern failed and Target reached
 /// when their outcomes are known, and Pattern breakout when a close confirms a formation either
 /// way; an Indefinable outcome raises neither Pattern failed nor Target reached. Display filters
 /// do not change these conditions or the breakout outputs; a breakout whose formations they hide
@@ -3323,6 +3357,21 @@ mod tests {
         assert_eq!(study.plot_text(0, 28).as_deref(), Some("BF"));
         assert_eq!(study.values().value(0, 28), Some(bars[28].low));
         assert_eq!(study.plot_text(0, 27), None);
+        // New pattern is raised when a formation is first drawn: the Bull Pennant in progress
+        // from bar 21 and the Bull Flag from bar 25, with the same first, second and fourth
+        // points as the flag found on bar 28. Without In Progress, when the flag is found.
+        let new = |study: &ChartPatterns| -> Vec<usize> {
+            (0..bars.len())
+                .filter(|&bar| study.alert_condition(0, bar) == Some(true))
+                .collect()
+        };
+        assert_eq!(new(&study), [21, 25]);
+        let mut found_only = continuation();
+        found_only
+            .set_input("in_progress", InputValue::Toggle(false))
+            .unwrap();
+        found_only.calculate(&bars);
+        assert_eq!(new(&found_only), [28]);
 
         // Before its last low is known the flag is in progress, with that low as its last point
         // and its lines ending on the last bar, and no bar is marked; without In Progress
@@ -3579,6 +3628,11 @@ mod tests {
         for (label, kind, bars, status, confirmed, target, resolved) in cases {
             let mut study = ChartPatterns::only(kind);
             study.set_input("strength", InputValue::Length(3)).unwrap();
+            // New pattern of formations in progress is covered by
+            // a_confirmed_flag_reports_its_anchors_boundaries_and_confirmation_bar.
+            study
+                .set_input("in_progress", InputValue::Toggle(false))
+                .unwrap();
             if matches!(kind, DoubleTop | HeadAndShoulders) {
                 study
                     .set_input("trend_height", InputValue::Number(0.0))
