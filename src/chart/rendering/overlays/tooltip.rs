@@ -95,6 +95,10 @@ pub struct StudyValue {
 }
 
 impl StudyValue {
+    /// How the chart writes a missing value in its readouts, legends and data window: a slashed O,
+    /// which the bundled Roboto and egui's fonts have, unlike the empty set sign.
+    pub(crate) const MISSING: &'static str = "\u{d8}";
+
     /// Study and plot caption, omitting a repeated single-plot title.
     pub fn label(&self) -> String {
         self.caption(str::to_owned)
@@ -116,13 +120,13 @@ impl StudyValue {
         }
     }
 
-    /// Value at the study's precision, or the missing-value marker.
+    /// Value at the study's precision, or `Ø` for a missing value.
     pub fn formatted_value(&self) -> String {
         if let Some(formatted) = &self.formatted {
             return formatted.clone();
         }
         self.value.filter(|value| value.is_finite()).map_or_else(
-            || "∅".to_owned(),
+            || Self::MISSING.to_owned(),
             |value| self.format.format(value, Some(self.precision)),
         )
     }

@@ -21020,7 +21020,7 @@ mod tests {
                 );
             }
             assert!(text.iter().any(|text| text == "Gap: Missing"), "{text:?}");
-            assert!(text.iter().any(|text| text == "∅"), "{text:?}");
+            assert!(text.iter().any(|text| text == "\u{d8}"), "{text:?}");
             assert!(
                 !text
                     .iter()

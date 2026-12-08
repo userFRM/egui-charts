@@ -548,7 +548,6 @@ mod tests {
             chart.config_mut().pane_buttons = visibility;
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(800.0, 600.0))
-                .allow_missing_glyphs()
                 .with_accessibility_check(false)
                 .build_ui_state(
                     |ui, chart: &mut Chart| {
@@ -635,7 +634,6 @@ mod tests {
             };
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(800.0, 600.0))
-                .allow_missing_glyphs()
                 .with_accessibility_check(false)
                 .build_ui_state(
                     |ui, chart: &mut Chart| {
@@ -1072,8 +1070,8 @@ mod tests {
             }
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(800.0, 600.0))
-                // The RSI legend writes a missing value as "∅", and the text field of the layout
-                // menu has no accessible name.
+                // The layout's link selector writes ○, which the default fonts lack, and the text
+                // field of the layout menu has no accessible name.
                 .allow_missing_glyphs()
                 .with_accessibility_check(false)
                 .build_ui_state(

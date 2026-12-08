@@ -2588,8 +2588,6 @@ mod tests {
             options.separate_labels = separate;
             let mut harness = Harness::builder()
                 .with_size(vec2(1000.0, 800.0))
-                // Empty chart space under a hovered label can write the missing-value marker.
-                .allow_missing_glyphs()
                 .build_ui_state(
                     |ui, state: &mut State| {
                         state.chart.show(ui);

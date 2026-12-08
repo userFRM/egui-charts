@@ -2243,7 +2243,6 @@ mod tests {
             let mut chart = crate::widget::test_frames::chart(&[90.0], &[115.0]);
             chart.symbol = "SYM".into();
             let mut harness = egui_kittest::Harness::builder()
-                .allow_missing_glyphs()
                 .with_size(egui::vec2(1200.0, 900.0))
                 .with_context_setup(egui_extras::install_image_loaders)
                 // The ticket's number fields have no accessible name yet, as in its other tests.

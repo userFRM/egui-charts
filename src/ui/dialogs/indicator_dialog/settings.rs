@@ -1616,7 +1616,6 @@ mod tests {
                 }
                 let mut applied = None;
                 let mut harness = Harness::builder()
-                    .allow_missing_glyphs()
                     .with_context_setup(egui_extras::install_image_loaders)
                     .with_size(size)
                     .build_ui(|ui| {
@@ -1646,7 +1645,6 @@ mod tests {
                 assert!(!chart.undo(), "preview does not enter history");
                 dialog.tab = Tab::Style;
                 let mut harness = Harness::builder()
-                    .allow_missing_glyphs()
                     .with_context_setup(egui_extras::install_image_loaders)
                     .with_size(size)
                     .build_ui(|ui| {
@@ -1903,7 +1901,6 @@ mod tests {
                 let mut applied = None;
                 let setup_theme = theme.clone();
                 let mut harness = Harness::builder()
-                    .allow_missing_glyphs()
                     .with_size(egui::vec2(1440.0, 900.0))
                     .with_context_setup(move |ctx| {
                         egui_extras::install_image_loaders(ctx);
@@ -1956,7 +1953,6 @@ mod tests {
                 }
                 assert!(!chart.undo(), "previews stay outside history");
                 let mut harness = Harness::builder()
-                    .allow_missing_glyphs()
                     .with_size(egui::vec2(1440.0, 900.0))
                     .with_context_setup(egui_extras::install_image_loaders)
                     .build_ui(|ui| {

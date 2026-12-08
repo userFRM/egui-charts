@@ -908,7 +908,7 @@ impl<'a> Legend<'a> {
                         let value = study.plot_value(index, self.bar_index).unwrap_or(f64::NAN);
                         // A series formats its prices as its own price scale does.
                         let text = if !value.is_finite() {
-                            "∅".to_owned()
+                            crate::chart::rendering::StudyValue::MISSING.to_owned()
                         } else if study.value_format() != crate::scales::StudyFormat::Price
                             || matches!(kind, Row::Series(_))
                         {

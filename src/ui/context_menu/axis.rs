@@ -841,7 +841,6 @@ mod tests {
         settings.scales_and_lines.log_scale = true;
         settings.apply_to_chart(&mut chart).unwrap();
         let mut harness = Harness::builder()
-            .allow_missing_glyphs()
             .with_size(Vec2::new(800.0, 600.0))
             .build_ui_state(
                 |ui, (chart, menus): &mut (Chart, AxisMenus)| {

@@ -222,8 +222,13 @@ pub fn show_data_window(ui: &mut Ui, data: &DataWindowInfo, expanded: bool) -> b
                         for series in &data.series {
                             ui.hint_label(&series.name);
                             ui.label(
-                                RichText::new(series.value.as_deref().unwrap_or("∅"))
-                                    .color(series.color),
+                                RichText::new(
+                                    series
+                                        .value
+                                        .as_deref()
+                                        .unwrap_or(crate::chart::rendering::StudyValue::MISSING),
+                                )
+                                .color(series.color),
                             );
                             ui.end_row();
                         }
@@ -736,5 +741,70 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A missing value reads in the fonts the theme installs: an added series without a bar under
+    /// the crosshair in the data window and the legend, and a study still warming up in the legend.
+    #[cfg(feature = "studies")]
+    #[test]
+    fn missing_values_read_in_the_installed_fonts() {
+        use crate::model::Bar;
+        use crate::widget::test_frames::{chart, frame, shapes};
+        use crate::widget::{SeriesId, SeriesOptions};
+        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_to_egui(&ctx, &theme);
+            ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
+            let mut chart = chart(&[100.0], &[110.0, 120.0]);
+            // SMA(60) has no value before bar 59.
+            chart.add_indicator(Box::new(crate::studies::SMA::new(60)));
+            let id = chart.add_series(SeriesOptions {
+                name: "CMP".into(),
+                ..Default::default()
+            });
+            // The series has bars under main bars 0 to 49 only.
+            let bars = chart.bars(SeriesId::MAIN)[..50]
+                .iter()
+                .map(|bar| Bar::from_value(bar.time, 200.0))
+                .collect();
+            chart.set_data(id, bars);
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let map = chart.get_chart_mapping();
+            let pos = egui::Pos2::new(map.idx_to_x(50), map.rect.center().y);
+            let texts = |shapes: Vec<egui::Shape>| -> Vec<String> {
+                shapes
+                    .into_iter()
+                    .filter_map(|shape| match shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let legend = texts(shapes(
+                &ctx,
+                &mut chart,
+                0.1,
+                vec![egui::Event::PointerMoved(pos)],
+            ));
+            assert_eq!(chart.readout_index, Some(50));
+            assert!(legend.iter().any(|text| text == "\u{d8}"), "{legend:?}");
+            let info = DataWindowInfo::from_chart(&chart);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                show_data_window(ui, &info, true);
+            });
+            let window = texts(
+                std::mem::take(&mut output.shapes)
+                    .into_iter()
+                    .map(|clipped| clipped.shape)
+                    .collect(),
+            );
+            output.drop_without_applying_deltas();
+            assert!(
+                window
+                    .windows(2)
+                    .any(|pair| pair[0] == "CMP" && pair[1] == "\u{d8}"),
+                "{window:?}"
+            );
+        }
     }
 }

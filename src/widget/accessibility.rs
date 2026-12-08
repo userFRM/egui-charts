@@ -234,7 +234,6 @@ mod tests {
                 chart.set_timeframe(Timeframe::Min1);
                 let theme = theme.clone();
                 let mut harness = Harness::builder()
-                    .allow_missing_glyphs()
                     .with_context_setup(move |ctx| crate::theme::apply_to_egui(ctx, &theme))
                     .with_size(egui::vec2(width, 600.0))
                     .build_ui_state(

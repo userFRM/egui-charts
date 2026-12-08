@@ -335,7 +335,7 @@ mod tests {
 
     /// The marks place shapes and hold no reading of the study: a chart whose last bar carries a
     /// mark lists the study's title in the legend with its readings only, no mark value and no
-    /// `∅` after it, and shows no text on the price scale at the mark's price. Each mark price lies
+    /// missing-value sign after it, and shows no text on the price scale at the mark's price. Each mark price lies
     /// between the scale's ticks, so any text there is a study tag.
     #[cfg(all(feature = "widget", feature = "drawings"))]
     #[test]
@@ -502,7 +502,8 @@ mod tests {
                 .collect();
             let value = mark.map(|mark| mark.to_string());
             if row.iter().any(|text| {
-                text.contains('∅') || value.as_deref().is_some_and(|value| text.contains(value))
+                text.contains(crate::chart::rendering::StudyValue::MISSING)
+                    || value.as_deref().is_some_and(|value| text.contains(value))
             }) || !kept
                 .iter()
                 .all(|&kept| row.iter().any(|text| text.parse() == Ok(kept)))
