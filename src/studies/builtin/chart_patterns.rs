@@ -365,8 +365,8 @@ struct Config {
     held_boundaries: bool,
     /// Whether flags and pennants pull back at most `rollback` until their breakout, flag lines are
     /// parallel, and double tops and bottoms and cups fail before their breakout at their second
-    /// extreme, handle limit or handle duration; studies saved before restore with it off, and
-    /// the original calculation never applies it.
+    /// extreme, handle limit or handle duration, and cups may hold further pivots; studies saved
+    /// before restore with it off, and the original calculation never applies it.
     refined_rules: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
@@ -1250,12 +1250,35 @@ fn cup(
     end: usize,
     bull: bool,
 ) -> Option<Candidate> {
-    let w = last_pivots(pivots, 4)?;
+    // The nearest left rim first; with the refined rules a rounded cup may hold further pivots.
+    let most = if config.refined() { pivots.len() } else { 4 };
+    (4..=most)
+        .step_by(2)
+        .find_map(|count| cup_of(config, pivots, bars, end, bull, count))
+}
+
+/// A cup and handle through the last `count` pivots: its left rim, the pivots of its base, of
+/// which the most extreme low (high) is the cup's extreme and every high (low) lies within half
+/// the depth of it, its right rim and its handle's.
+fn cup_of(
+    config: &Config,
+    pivots: &VecDeque<Swing>,
+    bars: &VecDeque<PatternBar>,
+    end: usize,
+    bull: bool,
+    count: usize,
+) -> Option<Candidate> {
+    let w = last_pivots(pivots, count)?;
     if w[0].high != bull {
         return None;
     }
     let side = if bull { 1.0 } else { -1.0 };
-    let (left, base, right, handle) = (w[0], w[1], w[2], w[3]);
+    let inner = &w[1..count - 2];
+    let base = *inner
+        .iter()
+        .step_by(2)
+        .min_by(|a, b| (side * a.price).total_cmp(&(side * b.price)))?;
+    let (left, right, handle) = (w[0], w[count - 2], w[count - 1]);
     let mean = (left.price + right.price) / 2.0;
     let depth = side * (mean - base.price);
     let height = if bull {
@@ -1273,6 +1296,11 @@ fn cup(
     if !even(config, left.price, right.price, height)
         || depth <= 0.0
         || shallow
+        || inner
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .any(|p| side * (p.price - base.price) > depth / 2.0)
         || !(config.min_length.max(MIN_CUP)..=config.max_length).contains(&duration)
         || handle.position - left.position > config.max_length
         || 4 * (base.position - left.position) < duration
@@ -1294,7 +1322,7 @@ fn cup(
         return None;
     }
     let trend = if !config.original_calculation && config.cup_trend {
-        let (start, rise) = trend_before(pivots, 4, side)?;
+        let (start, rise) = trend_before(pivots, count, side)?;
         let fall = side * (left.price - base.price);
         if fall
             .partial_cmp(&(rise * (config.cup_rollback / 100.0)))
@@ -1336,7 +1364,7 @@ fn cup(
         } else {
             [f64::NAN, handle.price]
         },
-        anchors: w,
+        anchors: vec![left, base, right, handle],
         trend,
         from: 0,
         upper,
@@ -1866,7 +1894,7 @@ impl State {
 /// | Rising wedge | as the rectangle | neither boundary flat, both rise and the lower more steeply; confirms bearish below the lower boundary, fails above the upper |
 /// | Falling wedge | as the rectangle | neither boundary flat, both fall and the upper more steeply; confirms bullish above the upper boundary, fails below the lower |
 ///
-/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; with `cup_trend` on, the cup gives back at most `cup_rollback` percent of the trend from the pivot before its left rim; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; an unbroken handle line reaching the handle limit, `handle` percent of the depth below the right rim, drops the formation; fails on a close below that limit, or once the handle has lasted longer than the cup without breaking out |
+/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base may hold further pivots, its low being the most extreme of them and every high between the rims within half the depth of it; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; with `cup_trend` on, the cup gives back at most `cup_rollback` percent of the trend from the pivot before its left rim; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; an unbroken handle line reaching the handle limit, `handle` percent of the depth below the right rim, drops the formation; fails on a close below that limit, or once the handle has lasted longer than the cup without breaking out |
 /// | Inverted cup and handle | mirror | confirms bearish below the handle's rising trend line or below the lower rim |
 /// | Double top | high, low, high | the tops differ by at most `tolerance` percent of the height from the higher top to the valley; at least `min_length` bars apart; the valley at least `depth` percent of that height below the tops' mean; with `trend_height` above 0, the trend from the pivot before the first top rises at least `trend_height` percent of the height; the neckline is the valley's low; confirms bearish below it, fails on a close above its second top |
 /// | Double bottom | mirror | the neckline is the valley's high; confirms bullish above it |
@@ -1944,9 +1972,9 @@ impl State {
 ///
 /// With `refined_rules` off, as studies saved before these rules restore, or
 /// `original_calculation` on, flag lines run through their pivots and may change width by a
-/// quarter, a flag's or pennant's pullback is read up to its last pivot only, cups fail below
-/// their low, which their handle line expires on reaching, and doubles fail beyond their outer
-/// top by more than `tolerance` percent of their height.
+/// quarter, a flag's or pennant's pullback is read up to its last pivot only, cups take exactly
+/// four pivots and fail below their low, which their handle line expires on reaching, and doubles
+/// fail beyond their outer top by more than `tolerance` percent of their height.
 ///
 /// # Outputs
 ///
@@ -5151,6 +5179,26 @@ mod tests {
             Vec<(PatternDirection, usize)>,
         );
         let rows: Vec<Row> = vec![
+            (
+                "rounded cup with two lows",
+                ChartPatterns::only(CupAndHandle),
+                vec![
+                    110.0, 120.0, 104.0, 100.0, 103.0, 100.5, 104.0, 119.0, 114.0, 130.0,
+                ],
+                vec![],
+                CupAndHandle,
+                vec![(Bullish, 45)],
+            ),
+            (
+                "cup whose inner high passes half its depth",
+                ChartPatterns::only(CupAndHandle),
+                vec![
+                    110.0, 120.0, 104.0, 100.0, 112.0, 100.5, 104.0, 119.0, 114.0, 130.0,
+                ],
+                vec![],
+                CupAndHandle,
+                vec![],
+            ),
             (
                 "double top after a trend",
                 ChartPatterns::only(DoubleTop),
