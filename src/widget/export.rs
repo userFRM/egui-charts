@@ -119,8 +119,8 @@ pub struct ChartImage {
 
 /// What [`Chart::data_table_with`] and `Chart::export_csv_with` (with `csv`) list. The default
 /// lists what [`Chart::data_table`] and `Chart::export_csv` do: every loaded bar with its source
-/// time and main series values, the visible added series and every visible plot of the visible studies, as
-/// plain numbers.
+/// time, the values of the main series while it is shown, the visible added series and every
+/// visible plot of the visible studies, as plain numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DataExportOptions {
@@ -144,7 +144,9 @@ pub struct DataExportOptions {
     pub include_display_time: bool,
     /// How the source time column writes times. Defaults to [`DataTimeFormat::Rfc3339`].
     pub time_format: DataTimeFormat,
-    /// List the main series' open, high, low, close and volume. Defaults to `true`.
+    /// List the main series' open, high, low, close and volume while it is shown: a main series
+    /// hidden with [`Chart::set_main_series_visible`] or removed with [`Chart::remove_series`]
+    /// lists no columns, as a hidden added series lists none. Defaults to `true`.
     pub include_main_series: bool,
     /// List the open, high, low and close of every visible added series, also of one drawn
     /// from a single value, such as a line, an area or columns, which otherwise lists its close
@@ -267,7 +269,8 @@ pub(crate) enum ColumnId {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DataTable {
-    /// Column titles: time and display time as asked, open, high, low, close and volume, then,
+    /// Column titles: time and display time as asked, the main series' open, high, low, close and
+    /// volume while it is shown, then,
     /// for each visible added series, its open, high, low and close titled with its legend title
     /// and the value, such as `B: open`, or its close titled as its legend shows it for a series
     /// drawn from a single value unless [`DataExportOptions::include_added_series_ohlc`] asks for
@@ -275,7 +278,9 @@ pub struct DataTable {
     pub headers: Vec<String>,
     /// What each column holds, one per header.
     pub columns: Vec<DataColumn>,
-    /// One row per loaded bar in the range, oldest first, then the rows past the last bar that
+    /// One row per loaded bar of the main series in the range, oldest first, or, on a chart
+    /// without main bars, one per time of a bar of a visible added series, with empty main series
+    /// cells; then the rows past the last bar that
     /// [`DataExportOptions::include_values_past_last_bar`] asks for. A missing or non-finite value
     /// is an empty cell.
     pub rows: Vec<Vec<String>>,
@@ -526,7 +531,7 @@ impl Chart {
 
     /// [`Self::data_table`] of the rows, columns and values `options` chooses: the rows whose
     /// time is in `from..=to`, the source and display time and main series columns only when
-    /// asked, the source time as RFC 3339 or UNIX seconds, the studies
+    /// asked, the main series' only while it is shown, the source time as RFC 3339 or UNIX seconds, the studies
     /// listed by id, hidden studies and plots when asked, the rows past the last bar on which a
     /// displaced plot draws a value when asked, and values plain, as displayed or raw. Each
     /// value keeps the decimals it takes in the full table, and [`DataTable::columns`] names
@@ -572,6 +577,28 @@ impl Chart {
     ) -> (DataTable, Vec<ColumnId>) {
         let readable = options.values == DataValues::Displayed;
         let bars = &self.state.data().bars;
+        // Without main bars, the rows are the times of the visible added series' bars, as the
+        // time scale lays them out.
+        let slots: Vec<crate::model::Bar> = if bars.is_empty() {
+            self.price_series
+                .iter()
+                .filter(|item| item.visible)
+                .flat_map(|item| item.bars.iter().map(|bar| bar.time))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(crate::model::Bar::whitespace)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rows_of = if slots.is_empty() {
+            bars.as_slice()
+        } else {
+            &slots
+        };
+        // A hidden or removed main series lists no columns, as a hidden added series lists none.
+        let main_series =
+            options.include_main_series && self.is_series_visible(super::SeriesId::MAIN);
         let instrument_precision = self
             .instrument()
             .and_then(crate::scales::instrument_price_precision)
@@ -668,7 +695,7 @@ impl Chart {
                 ColumnId::DisplayTime,
             ));
         }
-        if options.include_main_series {
+        if main_series {
             main.extend(
                 ["open", "high", "low", "close", "volume"]
                     .into_iter()
@@ -785,7 +812,7 @@ impl Chart {
                 else {
                     continue;
                 };
-                past.extend((bars.len().max(offset)..end).filter(|&row| {
+                past.extend((rows_of.len().max(offset)..end).filter(|&row| {
                     study
                         .plot_value(line, row)
                         .is_some_and(|value| value.is_finite())
@@ -794,10 +821,10 @@ impl Chart {
         }
         let (timeframe, timezone) = (self.calendar_timeframe(), self.calendar_timezone());
         let past = past.into_iter().filter_map(|row| {
-            crate::model::time_at_with_timeframe(bars, row as f64, timeframe, timezone.as_ref())
+            crate::model::time_at_with_timeframe(rows_of, row as f64, timeframe, timezone.as_ref())
                 .map(|time| (row, time, None))
         });
-        let listed = bars
+        let listed = rows_of
             .iter()
             .enumerate()
             .map(|(index, bar)| (index, bar.time, Some(bar)))
@@ -806,7 +833,7 @@ impl Chart {
                 options.from.is_none_or(|from| time >= from)
                     && options.to.is_none_or(|to| time <= to)
             });
-        let mut rows = Vec::with_capacity(bars.len());
+        let mut rows = Vec::with_capacity(rows_of.len());
         for (index, time, bar) in listed {
             let mut row = Vec::with_capacity(header.len());
             if options.include_time {
@@ -824,7 +851,7 @@ impl Chart {
                 });
             }
             match bar {
-                Some(bar) if options.include_main_series => {
+                Some(bar) if main_series => {
                     row.extend(
                         [bar.open, bar.high, bar.low, bar.close]
                             .map(|value| price(value, price_precision, main_formatter.as_ref())),
@@ -834,7 +861,7 @@ impl Chart {
                         volume_precision.unwrap_or_else(|| crate::scales::decimals(bar.volume)),
                     ));
                 }
-                None if options.include_main_series => {
+                None if main_series => {
                     row.extend(std::iter::repeat_n(String::new(), 5));
                 }
                 _ => {}

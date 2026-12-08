@@ -731,10 +731,12 @@ mod tests {
                         .any(|text| text.starts_with(&format!("{change} ("))),
                     "legend change: {texts:?}"
                 );
-                assert!(
-                    texts.iter().any(|text| text == &format!("Peer  {close}")),
-                    "added legend: {texts:?}"
-                );
+                // The added series' legend row paints its name, then its value.
+                let value = texts
+                    .iter()
+                    .position(|text| *text == "Peer")
+                    .and_then(|at| texts.get(at + 1));
+                assert_eq!(value, Some(&close), "added legend: {texts:?}");
                 for id in [SeriesId::MAIN, id] {
                     assert_eq!(
                         chart.format_series_price(id, 1_234_568.14).as_deref(),

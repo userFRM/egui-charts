@@ -211,6 +211,8 @@ pub struct OptionsVolumeProfile {
     move_iv: bool,
     expiry_instants: BTreeMap<NaiveDate, DateTime<Utc>>,
     as_of: Option<DateTime<Utc>>,
+    // A replay binding shows nothing, including the fallback price line, until it has quotes.
+    replay_bound: bool,
     last_close: Option<f64>,
     symbol: String,
     matching_symbol: bool,
@@ -289,6 +291,7 @@ impl OptionsVolumeProfile {
             move_iv: false,
             expiry_instants: BTreeMap::new(),
             as_of: None,
+            replay_bound: false,
             last_close: None,
             symbol,
             matching_symbol: true,
@@ -366,6 +369,8 @@ impl OptionsVolumeProfile {
     /// with [`Self::with_expiry_instant`], that expiry ends at the next UTC midnight.
     /// Nearest-expiry selection and band ageing follow UTC time for live chains and the
     /// chain query's `as_of` instant for historical ones.
+    /// A replay seek leaves this snapshot fixed unless the host supplies the chain published
+    /// by the new cursor with `Chart::set_historical_option_chain`.
     /// Missing inputs or an expired date remove both bounds and their expiry/method label.
     /// The fill spans the visible pane even when only one underlying bar has arrived.
     /// Inputs saved with data that has not arrived, such as a layout restored before its quotes,
@@ -397,6 +402,7 @@ impl OptionsVolumeProfile {
         config.display = ProfileDisplay::UpDown;
         Some(Self {
             as_of: chain.query().as_of,
+            replay_bound: false,
             last_close: None,
             through_date: *expiries.last()?,
             source: ProfileSource::Chain(chain, expiries),
@@ -486,6 +492,45 @@ impl OptionsVolumeProfile {
         self.exposure = Some(exposure);
         *self.cache.get_mut() = CachedProfile::default();
         Some(self)
+    }
+
+    #[cfg(feature = "widget")]
+    pub(crate) fn rebind_historical_chain(&mut self, chain: OptionChain) -> bool {
+        let query = chain.query();
+        if self.as_of.is_none() || query.as_of.is_none() || query.symbol != self.symbol {
+            return false;
+        }
+        self.refresh();
+        let ProfileSource::Chain(current, dates) = &mut self.source else {
+            return false;
+        };
+        if dates.iter().any(|date| !query.expiries.contains(date)) {
+            return false;
+        }
+        *current = chain;
+        let cache = std::mem::take(self.cache.get_mut());
+        let measure = self.drawn_measure(&cache);
+        let held = self.waiting_inputs.get_mut();
+        let mut remember = |id: &str, value| {
+            if !held.iter().any(|(saved, _)| saved == id) {
+                held.push((id.into(), value));
+            }
+        };
+        // Keep choices that may disappear from the inputs until the new query answers,
+        // by name rather than by their index among the measures the old chain offered.
+        if cache.volume_available || cache.interest_available || measure == 2 {
+            remember("measure_label", InputValue::Text(MEASURES[measure].into()));
+        }
+        if self.max_pain.get() {
+            remember("max_pain", InputValue::Toggle(true));
+        }
+        if self.zero_gamma.get() {
+            remember("zero_gamma", InputValue::Toggle(true));
+        }
+        self.as_of = query.as_of;
+        self.replay_bound = true;
+        self.exposure = None;
+        true
     }
 
     fn gamma_selected(&self, cache: &CachedProfile) -> bool {
@@ -1564,8 +1609,7 @@ impl Indicator for OptionsVolumeProfile {
         let cache = self.cache.borrow();
         if line == 8 {
             // The price the strike window follows, which a new close can move without new quotes.
-            return self
-                .current_price
+            return (self.current_price && !(self.replay_bound && cache.awaiting_chain))
                 .then_some(cache.underlying.or(self.last_close))
                 .flatten()
                 .filter(|price| price.is_finite());
@@ -2108,6 +2152,250 @@ mod tests {
     };
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "widget")]
+    #[test]
+    fn historical_profile_rebind_seeks_by_publication_without_editing_the_study() {
+        use crate::model::{BarData, Timeframe};
+        use crate::widget::{Chart, SeriesId, test_frames::shapes};
+
+        let day = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let at = |hour, minute| day.and_hms_opt(hour, minute, 0).unwrap().and_utc();
+        let expiry = day.succ_opt().unwrap();
+        let feed = ChainFeed::default();
+        let chain = |symbol: &str, date, time| {
+            let mut query = OptionChainQuery::new(symbol, date..=date);
+            query.as_of = time;
+            let chain = OptionChain::new(&feed, query, || {}).unwrap();
+            (chain, feed.0.lock().unwrap().take().unwrap())
+        };
+        let published = |cursor| {
+            let strikes: &[(f64, f64, f64)] = if cursor >= at(4, 0) {
+                &[(100.0, 8.0, 15.0)]
+            } else if cursor >= at(3, 50) {
+                &[(100.0, 5.0, 15.0), (105.0, 2.0, 3.0)]
+            } else {
+                &[]
+            };
+            strikes
+                .iter()
+                .flat_map(|&(strike, calls, puts)| {
+                    [(OptionKind::Call, calls), (OptionKind::Put, puts)].map(|(kind, oi)| {
+                        // Both publications refer to the same observation.
+                        let mut row = OptionQuote::new(
+                            format!("{strike}-{kind:?}"),
+                            expiry,
+                            strike,
+                            kind,
+                            at(3, 45),
+                        );
+                        row.open_interest = Some(oi);
+                        row.volume = Some(1.0);
+                        row.multiplier = Some(100.0);
+                        row.implied_volatility = Some(0.2);
+                        row
+                    })
+                })
+                .collect()
+        };
+        let (corrected, correction) = chain("SAMPLE", expiry, Some(at(4, 0)));
+        correction.push(published(at(4, 0))).unwrap();
+        let (original, delayed) = chain("SAMPLE", expiry, Some(at(3, 55)));
+        let (unavailable, empty) = chain("SAMPLE", expiry, Some(at(3, 49)));
+        let mut query =
+            OptionExposureQuery::new("SAMPLE", expiry..=expiry, OptionExposureKind::Gamma);
+        query.as_of = Some(at(4, 0));
+        let exposure = OptionExposureHandle::new(&feed, query, || {}).unwrap();
+        let mut profile =
+            OptionsVolumeProfile::from_chain(corrected.clone(), "SAMPLE", vec![expiry])
+                .unwrap()
+                .with_exposure(exposure)
+                .unwrap();
+        for (id, value) in [
+            ("layout", InputValue::Choice(0)),
+            ("expiry", InputValue::Choice(1)),
+            ("measure_label", InputValue::Text("Open interest".into())),
+            ("expected_move", InputValue::Toggle(true)),
+            ("move_method", InputValue::Choice(1)),
+            ("max_pain", InputValue::Toggle(true)),
+        ] {
+            profile.set_input(id, value).unwrap();
+        }
+        profile.set_color(6, Color32::GOLD);
+        let make_chart = || {
+            let bar = Bar::new(
+                at(0, 0) - chrono::TimeDelta::days(1),
+                100.0,
+                112.0,
+                95.0,
+                100.0,
+                1.0,
+            );
+            let mut chart = Chart::new(BarData::from_bars(vec![bar]));
+            chart.set_symbol("SAMPLE");
+            chart.set_timeframe(Timeframe::Day1);
+            chart
+        };
+        let (mut chart, mut sibling) = (make_chart(), make_chart());
+        let id = chart.add_indicator(profile.clone_box());
+        let other_id = sibling.add_indicator(Box::new(profile));
+        assert!(chart.set_indicator_user_edit_enabled(id, false));
+        let context = egui::Context::default();
+        let mut frame_time = 0.0;
+        let mut check = |chart: &mut Chart, id, totals: Option<(f64, f64)>, clock| {
+            frame_time += 1.0;
+            let painted = shapes(&context, chart, frame_time, vec![]);
+            let study = chart
+                .indicators()
+                .find(|(candidate, _)| *candidate == id)
+                .unwrap()
+                .1;
+            let profiles = study.volume_profiles(0..1);
+            let inputs = study.inputs();
+            for (id, value) in [
+                ("expiry_label", InputValue::Text(expiry.to_string())),
+                ("measure_label", InputValue::Text("Open interest".into())),
+                ("max_pain", InputValue::Toggle(true)),
+            ] {
+                assert!(
+                    inputs
+                        .iter()
+                        .any(|input| input.id == id && input.value == value),
+                    "{id}"
+                );
+            }
+            assert_eq!(study.plot_style(6).color, Color32::GOLD);
+            let figures = painted
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(text) if text.galley.text().contains(" × ") => {
+                        Some(text.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if let Some((calls, puts)) = totals {
+                let [plot] = profiles.as_slice() else {
+                    panic!("expected one profile")
+                };
+                assert_eq!(
+                    (
+                        plot.profile.up().iter().sum::<f64>(),
+                        plot.profile.down().iter().sum::<f64>()
+                    ),
+                    (calls, puts)
+                );
+                assert_eq!(study.plot_value(0, 0), Some(puts / calls));
+                let end = expiry
+                    .succ_opt()
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc();
+                let days =
+                    end.signed_duration_since(clock).num_milliseconds() as f64 / 86_400_000.0;
+                let high = 100.0 + 20.0 * (days / 365.0).sqrt();
+                assert!((study.plot_value(7, 0).unwrap() - high).abs() < 1e-10);
+                if calls == 8.0 {
+                    assert_eq!(figures, ["8 × 15"]);
+                } else {
+                    assert!(figures.contains(&"5 × 15") && figures.contains(&"2 × 3"));
+                }
+            } else {
+                assert!(profiles.is_empty() && figures.is_empty());
+                assert!(study.fills().is_empty() && study.plot_label().is_none());
+                assert!(
+                    chart
+                        .study_values_at(0)
+                        .iter()
+                        .filter(|row| row.study == "Options Volume Profile")
+                        .all(|row| row.value.is_none())
+                );
+                assert!((0..study.line_count()).all(|line| study.plot_value(line, 0).is_none()));
+            }
+        };
+        chart.set_replay_time(Some(at(4, 0)));
+        check(&mut chart, id, Some((8.0, 15.0)), at(4, 0));
+        chart.set_replay_time(Some(at(3, 55)));
+        chart.drain_events().for_each(drop);
+        chart.user_action(|chart| assert!(chart.set_historical_option_chain(id, original.clone())));
+        assert!(!chart.can_undo());
+        assert!(
+            !chart
+                .drain_events()
+                .any(|event| matches!(event, crate::widget::ChartEvent::Study { .. }))
+        );
+        check(&mut chart, id, None, at(3, 55));
+        chart.set_replay_time(Some(at(3, 49)));
+        assert!(chart.set_historical_option_chain(id, unavailable));
+        // The 03:50 publication answers the abandoned 03:55 query, and the original
+        // provider answers its gamma request. Neither belongs to the active binding.
+        delayed.push(published(at(3, 55))).unwrap();
+        let mut row = crate::data::OptionExposureRow::new(expiry, 100.0);
+        row.net = Some(42.0);
+        feed.1
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .push(OptionExposure::new(
+                OptionExposureKind::Gamma,
+                at(3, 45),
+                "host units",
+                vec![row],
+            ))
+            .unwrap();
+        empty.push(published(at(3, 49))).unwrap();
+        check(&mut chart, id, None, at(3, 49));
+        sibling.set_replay_time(Some(at(3, 49)));
+        check(&mut sibling, other_id, Some((8.0, 15.0)), at(4, 0));
+        let mut second = edge_profile(corrected.clone(), "SAMPLE", vec![expiry]).unwrap();
+        second
+            .set_input("measure_label", InputValue::Text("Open interest".into()))
+            .unwrap();
+        let second = chart.add_indicator(Box::new(second));
+        for (time, binding, totals) in [
+            (at(3, 55), &original, (7.0, 18.0)),
+            (at(4, 0), &corrected, (8.0, 15.0)),
+            (at(3, 55), &original, (7.0, 18.0)),
+        ] {
+            chart.set_replay_time(Some(time));
+            assert!(chart.set_historical_option_chain(id, binding.clone()));
+            assert!(chart.set_historical_option_chain(second, binding.clone()));
+            check(&mut chart, id, Some(totals), time);
+            let (_, second) = chart
+                .indicators()
+                .find(|(other, _)| *other == second)
+                .unwrap();
+            assert_eq!(second.plot_value(0, 0), Some(totals.1 / totals.0));
+            assert!(!chart.indicator_user_edit_enabled(id));
+        }
+        let live_chain = chain("SAMPLE", expiry, None).0;
+        let live = chart.add_indicator(Box::new(
+            OptionsVolumeProfile::from_chain(live_chain, "SAMPLE", vec![expiry]).unwrap(),
+        ));
+        let volume = chart.add_indicator(Box::new(
+            OptionsVolumeProfile::new(
+                &Feed::default(),
+                OptionsVolumeQuery::new("SAMPLE", expiry..=expiry),
+                1.0,
+                || {},
+            )
+            .unwrap(),
+        ));
+        let unrelated = chart.add_indicator(Box::new(crate::studies::SMA::default()));
+        for other in [unrelated, live, volume, SeriesId(usize::MAX)] {
+            assert!(!chart.set_historical_option_chain(other, corrected.clone()));
+        }
+        for wrong in [
+            chain("OTHER", expiry, Some(at(4, 0))),
+            chain("SAMPLE", day, Some(at(4, 0))),
+            chain("SAMPLE", expiry, None),
+        ] {
+            assert!(!chart.set_historical_option_chain(id, wrong.0));
+        }
+        check(&mut chart, id, Some((7.0, 18.0)), at(3, 55));
+    }
 
     #[derive(Default)]
     struct Feed(Mutex<Option<(OptionsVolumeQuery, OptionsVolumeSink)>>);

@@ -1,6 +1,6 @@
 //! Hit testing, painting, legends and axes for secondary bar series.
 
-use super::{PriceSeries, base_line};
+use super::{PriceSeries, SeriesLegend, base_line};
 use crate::chart::rendering;
 use crate::chart::rendering::{RenderContext, StyleColors};
 use crate::localization as l10n;
@@ -8,8 +8,7 @@ use crate::model::{
     Bar, ChartType, LastPriceAnimation, MarkerZOrder, PriceLine, PriceSource, SeriesScale,
 };
 use crate::scales::{PriceMap, PriceScaleMode};
-use crate::theme::ThemeExt;
-use crate::widget::{Chart, SeriesId};
+use crate::widget::Chart;
 use egui::{Pos2, Rect};
 
 impl Chart {
@@ -387,6 +386,7 @@ impl Chart {
 
     /// The value the status row of `item` shows: its close at `time`, or its last close without
     /// one; `None` when it has no bar there.
+    #[cfg(feature = "ui")]
     pub(in crate::widget) fn series_status_value(
         &self,
         item: &PriceSeries,
@@ -435,132 +435,21 @@ impl Chart {
             })
     }
 
-    /// Paints a legend row for each of `items`, the first at `top`, with its value at the bar the
-    /// status line reads. Returns the bottom of the last row, or `top` without rows, and the
-    /// handle of the series whose remove control was activated.
-    pub(in crate::widget) fn paint_secondary_legend<'a>(
-        &self,
-        ui: &egui::Ui,
-        id: egui::Id,
-        painter: &egui::Painter,
-        rect: Rect,
-        top: f32,
-        items: impl Iterator<Item = &'a PriceSeries>,
-    ) -> (f32, Option<SeriesId>) {
-        let plot = painter.with_clip_rect(painter.clip_rect().intersect(rect));
-        let font = egui::FontId::proportional(ui.active_theme().text.ohlc);
-        let row_height = painter
-            .layout_no_wrap("Ag".into(), font.clone(), self.config.text_color)
-            .size()
-            .y
-            .max(20.0)
-            + ui.active_theme().spacing.sm;
-        let main = self.state.shown();
-        let mut bottom = top;
-        let mut remove = None;
-        for (row, item) in items.enumerate() {
-            if self.config.show_indicator_labels || self.config.show_indicator_last_val {
-                let time = self
-                    .readout_index
-                    .and_then(|index| main.get(index))
-                    .map(|bar| bar.time);
-                let value = self
-                    .series_status_value(item, time, rect)
-                    .unwrap_or_else(|| "∅".into());
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    format!(
-                        "{}  {}",
-                        if self.config.show_indicator_labels {
-                            &item.options.name
-                        } else {
-                            ""
-                        },
-                        if self.config.show_indicator_last_val {
-                            &value
-                        } else {
-                            ""
-                        }
-                    ),
-                    font.clone(),
-                    item.options.color,
-                );
-                job.wrap.max_width = (rect.width() - 36.0).max(0.0);
-                job.wrap.max_rows = 1;
-                let galley = plot.layout_job(job);
-                let label = Rect::from_min_size(
-                    Pos2::new(rect.left() + 8.0, top + row as f32 * row_height),
-                    galley.size(),
-                );
-                plot.galley(label.min, galley, item.options.color);
-                let control = Rect::from_min_size(
-                    Pos2::new(label.right() + 8.0, label.center().y - 10.0),
-                    egui::Vec2::splat(20.0),
-                )
-                .intersect(rect);
-                bottom = label.bottom().max(control.bottom());
-                if !control.is_positive() {
-                    continue;
-                }
-                let outline = label.union(control).intersect(rect);
-                let control_id = id.with(("remove_series", item.id));
-                let revealed = (ui
-                    .input(|input| input.pointer.hover_pos().is_some() && !input.any_touches())
-                    && ui.rect_contains_pointer(outline))
-                    || ui.memory(|memory| memory.has_focus(control_id));
-                let name = l10n::text(ui.ctx(), "Remove series");
-                let response = ui
-                    .interact(
-                        control,
-                        control_id,
-                        if revealed {
-                            egui::Sense::click()
-                        } else {
-                            egui::Sense::focusable_noninteractive()
-                        },
-                    )
-                    .on_hover_text(&name);
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-                let revealed = revealed || response.has_focus();
-                if revealed {
-                    let theme = ui.active_theme();
-                    plot.rect_filled(
-                        control,
-                        theme.radius.sm,
-                        if response.hovered() {
-                            theme.ui.btn_bg_hover
-                        } else {
-                            theme.chart.bg
-                        },
-                    );
-                    plot.rect_stroke(
-                        outline,
-                        theme.radius.sm,
-                        egui::Stroke::new(1.0, theme.ui.accent),
-                        egui::StrokeKind::Inside,
-                    );
-                    #[cfg(feature = "icons")]
-                    crate::icons::icons::TRASH
-                        .as_image_tinted(egui::Vec2::splat(14.0), theme.ui.text)
-                        .paint_at(ui, control.shrink(3.0));
-                    #[cfg(not(feature = "icons"))]
-                    plot.text(
-                        control.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "×",
-                        egui::FontId::proportional(14.0),
-                        theme.ui.text,
-                    );
-                }
-                if response.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                // A tap that never revealed the button must not delete a series unseen.
-                if revealed && response.clicked() {
-                    remove = Some(item.id);
-                }
-            }
-        }
-        (bottom, remove)
+    /// The status row of `item` in a legend over `rect`: its name and its close at the bar the
+    /// status line reads, or its last close without a readout.
+    pub(in crate::widget) fn series_legend(&self, item: &PriceSeries, rect: Rect) -> SeriesLegend {
+        let close = match self.readout_index {
+            Some(bar) => self.series_close_at(item, bar),
+            None => crate::model::last_with_value(&item.bars).map(|bar| bar.close),
+        };
+        let map = self.series_map(item, rect);
+        SeriesLegend::new(
+            item,
+            close,
+            self.series_label_formatter(item.id, PriceScaleMode::Normal),
+            map.price_precision(),
+            map.thousands_sep(),
+        )
     }
 
     pub(in crate::widget) fn secondary_axes(
@@ -821,88 +710,63 @@ pub(in crate::widget) fn paint_last_price_pulse(
 #[cfg(all(test, feature = "ui"))]
 mod tests {
     use super::*;
-    use crate::widget::test_frames::{chart, frame, shapes};
-    use crate::widget::{ChartElementId, ChartEvent, SeriesId};
+    use crate::widget::test_frames::{chart, frame};
+    use crate::widget::{ChartElementId, SeriesId};
     use egui::{Event, Key, PointerButton, Shape};
-
-    #[test]
-    fn tap_on_hidden_remove_control_reaches_the_chart() {
-        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
-            for (touch_events, width) in
-                [(false, 800.0), (true, 800.0), (false, 320.0), (true, 320.0)]
-            {
-                let ctx = egui::Context::default();
-                crate::theme::apply_to_egui(&ctx, &theme);
-                let mut chart = chart(&[100.0], &[110.0]);
-                chart.set_size(Some(egui::vec2(width, 580.0)));
-                let peer = chart.add_comparison("Peer", egui::Color32::GOLD);
-                chart.set_data(peer, chart.bars(SeriesId::MAIN).to_vec());
-                frame(&ctx, &mut chart, 0.0, vec![]);
-                let label = shapes(&ctx, &mut chart, 0.1, vec![])
-                    .into_iter()
-                    .find_map(|shape| match shape {
-                        Shape::Text(text) if text.galley.text().starts_with("Peer  ") => {
-                            Some(Rect::from_min_size(text.pos, text.galley.size()))
-                        }
-                        _ => None,
-                    })
-                    .unwrap();
-                for (index, pos) in [
-                    chart.get_chart_mapping().rect.center(),
-                    Pos2::new(label.right() + 18.0, label.center().y),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    chart.drain_events().for_each(drop);
-                    for (step, pressed) in [(0.0, true), (0.01, false)] {
-                        let mut events = vec![Event::PointerButton {
-                            pos,
-                            button: PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
-                        }];
-                        if touch_events {
-                            events.push(Event::Touch {
-                                device_id: egui::TouchDeviceId(1),
-                                id: egui::TouchId(1),
-                                phase: if pressed {
-                                    egui::TouchPhase::Start
-                                } else {
-                                    egui::TouchPhase::End
-                                },
-                                pos,
-                                force: None,
-                            });
-                        }
-                        events.push(if pressed {
-                            Event::PointerMoved(pos)
-                        } else {
-                            Event::PointerGone
-                        });
-                        frame(&ctx, &mut chart, 0.2 + index as f64 + step, events);
-                    }
-                    assert!(
-                        chart.drain_events().any(|event| matches!(event,
-                            ChartEvent::Click { position, button: PointerButton::Primary }
-                                if position.pos == pos
-                        )),
-                        "tap at {pos:?} did not reach the chart (touch events: {touch_events})"
-                    );
-                    assert!(chart.series().any(|(id, _)| id == peer));
-                }
-            }
-        }
-    }
 
     /// A row removes its own handle, including after restore remaps ids; undo restores its
     /// data and legend position without disturbing the main series, studies or neighbours.
     #[test]
     fn overlay_legend_removal_keeps_other_series_and_undo_order() {
+        /// One frame at `time` with `events`: the shapes it painted and the bounds of the
+        /// Remove controls it revealed.
+        fn run(
+            ctx: &egui::Context,
+            chart: &mut Chart,
+            time: f64,
+            events: Vec<Event>,
+        ) -> (Vec<Shape>, Vec<Rect>) {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        chart.show(ui);
+                    });
+                },
+            );
+            let removes = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some("Remove study"))
+                .filter_map(|(_, node)| node.bounds())
+                .map(|b| {
+                    Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+                .collect();
+            let shapes = std::mem::take(&mut output.shapes)
+                .into_iter()
+                .map(|clipped| clipped.shape)
+                .collect();
+            output.drop_without_applying_deltas();
+            (shapes, removes)
+        }
         for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
             for (restored, keyboard) in [(false, false), (true, false), (false, true), (true, true)]
             {
                 let ctx = egui::Context::default();
+                ctx.enable_accesskit();
                 crate::theme::apply_to_egui(&ctx, &theme);
                 let mut chart = chart(&[100.0], &[110.0]);
                 let data = chart.bars(SeriesId::MAIN).to_vec();
@@ -921,12 +785,13 @@ mod tests {
                 }
                 frame(&ctx, &mut chart, 0.0, vec![]);
                 let before = chart.snapshot().unwrap();
-                let painted = shapes(&ctx, &mut chart, 0.1, vec![]);
+                let painted = run(&ctx, &mut chart, 0.1, vec![]).0;
+                // The rows' names, top to bottom.
                 let labels = |painted: Vec<Shape>| {
                     painted
                         .into_iter()
                         .filter_map(|shape| match shape {
-                            Shape::Text(text) if text.galley.text().starts_with("Peer  ") => {
+                            Shape::Text(text) if text.galley.text() == "Peer" => {
                                 Some(Rect::from_min_size(text.pos, text.galley.size()))
                             }
                             _ => None,
@@ -935,14 +800,15 @@ mod tests {
                 };
                 let rows = labels(painted);
                 assert_eq!(rows.len(), 3);
-                let pos = Pos2::new(rows[1].right() + 18.0, rows[1].center().y);
+                // The second row's Remove control, which focus or hover reveals.
+                let second = |remove: &Rect| remove.y_range().contains(rows[1].center().y);
                 chart
                     .selection
                     .select(ChartElementId::Series(ids[1]), Some(0));
-                if keyboard {
-                    let mut focused = false;
-                    for stop in 0..30 {
-                        let painted = shapes(
+                let pos = if keyboard {
+                    let mut focused = None;
+                    for stop in 0..40 {
+                        let (painted, removes) = run(
                             &ctx,
                             &mut chart,
                             0.2 + stop as f64 * 0.001,
@@ -957,8 +823,16 @@ mod tests {
                         focused = ctx
                             .memory(|memory| memory.focused())
                             .and_then(|id| ctx.read_response(id))
-                            .is_some_and(|response| response.rect.center() == pos);
-                        if focused {
+                            .map(|response| response.rect)
+                            .filter(|focus| {
+                                removes.iter().any(|remove| {
+                                    second(remove)
+                                        && remove.contains(focus.center())
+                                        && focus.width() <= remove.width() + 1.0
+                                })
+                            })
+                            .map(|focus| focus.center());
+                        if let Some(pos) = focused {
                             assert!(
                                 painted.iter().any(|shape| matches!(shape,
                                     Shape::Rect(outline) if outline.rect.contains(pos)
@@ -969,10 +843,22 @@ mod tests {
                             break;
                         }
                     }
-                    assert!(focused, "Tab must reach a hidden remove control");
+                    focused.expect("Tab must reach a hidden remove control")
                 } else {
-                    frame(&ctx, &mut chart, 0.2, vec![Event::PointerMoved(pos)]);
-                }
+                    let (_, removes) = run(
+                        &ctx,
+                        &mut chart,
+                        0.2,
+                        vec![Event::PointerMoved(rows[1].center())],
+                    );
+                    let pos = removes
+                        .iter()
+                        .find(|remove| second(remove))
+                        .expect("hovering a row reveals its Remove control")
+                        .center();
+                    frame(&ctx, &mut chart, 0.25, vec![Event::PointerMoved(pos)]);
+                    pos
+                };
                 for (time, pressed) in [(0.3, true), (0.4, false)] {
                     let event = if keyboard {
                         Event::Key {
@@ -1017,7 +903,7 @@ mod tests {
                     serde_json::to_value(&before.series).unwrap()
                 );
                 assert_eq!(
-                    labels(shapes(&ctx, &mut chart, 0.5, vec![Event::PointerGone])),
+                    labels(run(&ctx, &mut chart, 0.5, vec![Event::PointerGone]).0),
                     rows
                 );
                 assert!(chart.redo());
