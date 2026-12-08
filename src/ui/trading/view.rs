@@ -1335,6 +1335,120 @@ mod tests {
         );
     }
 
+    #[test]
+    fn working_order_menu_and_ticket_follow_permissions_without_cash() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        for (read_only, balance) in [(true, None), (true, Some(0.0)), (false, None)] {
+            let caps = Capabilities {
+                read_only,
+                // Read-only overrides other advertised permissions; the control is cancel-only.
+                market: read_only,
+                modify: read_only,
+                ..Default::default()
+            };
+            let order = Order::new(
+                OrderId::new("working"),
+                OrderRequest::new("SYM", OrderSide::Sell, 17.0, OrderType::Limit(105.0)),
+                OrderStatus::Working,
+            );
+            let broker = Arc::new(Recorder {
+                state_only: true,
+                state: vec![
+                    AccountEvent::Order(order.clone()),
+                    match balance {
+                        None => AccountEvent::Capabilities(caps),
+                        Some(cash) => AccountEvent::Account(Account::new("USD", cash, caps)),
+                    },
+                ],
+                ..Default::default()
+            });
+            let mut trading = Trading::default();
+            trading.set_service(broker.clone());
+            let mut chart = crate::widget::test_frames::chart(&[90.0], &[115.0]);
+            chart.set_symbol("SYM");
+            let mut h = Harness::builder()
+                .allow_missing_glyphs()
+                // Only the writable control opens the ticket, whose number fields are unnamed.
+                .with_accessibility_check(read_only)
+                .with_size(egui::vec2(1280.0, 900.0))
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(
+                    |ui, (trading, chart): &mut (Trading, Chart)| {
+                        trading.poll(ui.ctx(), &mut Toasts::new());
+                        egui::Panel::bottom("account")
+                            .exact_size(220.0)
+                            .show(ui, |ui| {
+                                trading.show_account_panel(ui, chart.symbol());
+                            });
+                        trading.show_ticket(ui, chart);
+                        chart.show(ui);
+                        trading.show(ui, chart);
+                    },
+                    (trading, chart),
+                );
+            h.run();
+            h.get_by_label("Orders 1");
+            let painted = |h: &Harness<'_, (Trading, Chart)>, value: &str| {
+                h.output().shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == value => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+            };
+            assert_eq!(painted(&h, "Account balance").is_some(), balance.is_some());
+            assert_eq!(painted(&h, "0.00").is_some(), balance.is_some());
+            let trade = h.get_by_label(if read_only { "Read-only" } else { "Trade" });
+            assert_eq!(trade.accesskit_node().is_disabled(), read_only);
+            trade.click();
+            h.run();
+            assert_eq!(h.query_by_label("Undock ticket").is_none(), read_only);
+            if read_only {
+                let trading = &mut h.state_mut().0;
+                trading.open_ticket(order.request.clone());
+                for side in [OrderSide::Buy, OrderSide::Sell] {
+                    trading.trade("SYM".into(), side);
+                }
+                trading.place(order.request.clone(), Purpose::Order);
+                trading.execute(Some(TradingLineAction::Modify(
+                    order.clone(),
+                    order.request.clone(),
+                )));
+                trading.execute(Some(TradingLineAction::Cancel(order.clone())));
+            } else {
+                h.get_by_label("Trade").click();
+            }
+            h.run();
+            assert!(h.query_by_label("Undock ticket").is_none());
+            let point = painted(&h, "17").expect("working order quantity on chart");
+            h.hover_at(point);
+            h.run_steps(1);
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run();
+            h.get_by_label("No overlap");
+            if read_only {
+                for action in ["Place order", "Modify order", "Cancel order", "Discard"] {
+                    assert!(h.query_by_label(action).is_none(), "{action}");
+                }
+            } else {
+                h.get_by_label("Cancel order").click();
+                h.run();
+                h.get_by_label("Discard");
+            }
+            assert!(broker.placed.lock().unwrap().is_empty());
+            assert!(broker.modified.lock().unwrap().is_empty());
+            assert!(broker.cancelled.lock().unwrap().is_empty());
+        }
+    }
+
     /// Protect position opens its dialog without an account panel and sends each confirmation
     /// once.
     #[test]
