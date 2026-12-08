@@ -8,7 +8,7 @@
 //!
 //! The moving averages are SMA and EMA at 10, 20, 30, 50, 100 and 200 bars, HMA 9,
 //! VWMA 20 and Ichimoku (9, 26, 52). The oscillators are RSI 14, Stochastic (14, 3, 3),
-//! CCI 20, ADX (14, 14), Awesome Oscillator (5, 34), Momentum 10, MACD (12, 26, 9),
+//! CCI 20 of the close, ADX (14, 14), Awesome Oscillator (5, 34), Momentum 10, MACD (12, 26, 9),
 //! Stochastic RSI (14, 14, 3, 3), Williams %R 14, Bull Bear Power 13 and Ultimate (7, 14, 28).
 //!
 //! Averages buy below the close and sell above it. Ichimoku buys when close, conversion,
@@ -450,7 +450,7 @@ impl TechnicalRatings {
                 Rule::Stochastic,
                 Box::new(Stochastic::new(14, 3, 3)),
             ),
-            component(oscillator, Rule::Cci, Box::new(CCI::new(20))),
+            component(oscillator, Rule::Cci, Box::new(CCI::new(20).of_close())),
             component(oscillator, Rule::Adx, Box::new(ADX::new(14))),
             component(
                 oscillator,
@@ -1041,6 +1041,34 @@ mod tests {
                 (text, fills.clone())
             })
             .collect()
+    }
+
+    /// CCI 20 of the close: on bar 19 the close 8 against nineteen closes of 10 gives -1.9 /
+    /// (0.015 * 0.19) = -666.67; on bar 20 the close 9 under a high of 15 gives -0.85 /
+    /// (0.015 * 0.27) = -209.88, oversold and rising, a buy. The typical price 11 would give
+    /// 1.05 / (0.015 * 0.195) = 358.97 and no vote.
+    #[test]
+    fn cci_votes_on_the_close() {
+        let mut bars = bars(&[vec![10.0; 19], vec![8.0, 9.0]].concat());
+        bars[20].high = 15.0;
+        let mut study = TechnicalRatings::new();
+        study.calculate(&bars);
+        let components = study.components.as_ref().unwrap();
+        let cci = components
+            .iter()
+            .position(|component| matches!(component.rule, Rule::Cci))
+            .unwrap();
+        let values = components[cci].study.values();
+        for (at, expected) in [(19, -1.9 / (0.015 * 0.19)), (20, -0.85 / (0.015 * 0.27))] {
+            assert!(
+                (values.value(0, at).unwrap() - expected).abs() < 1e-9,
+                "{at}"
+            );
+        }
+        let votes: Vec<_> = TechnicalRatings::votes(components, &study.bars, 20, study.rules, None)
+            .map(|(_, vote)| vote)
+            .collect();
+        assert_eq!(votes[cci], Some(1.0));
     }
 
     /// Every rule's strict thresholds, direction, signal line, history and trend requirements.

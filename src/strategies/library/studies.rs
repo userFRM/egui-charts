@@ -71,7 +71,8 @@ impl StudyStrategy {
             Rule::Rsi => Box::new(RSI::new(14)),
             Rule::Stochastic => Box::new(Stochastic::default()),
             Rule::SuperTrend => Box::new(SuperTrend::default()),
-            Rule::Rating => Box::new(TechnicalRatings::default()),
+            // The usual rule set, as the "rules" input below declares.
+            Rule::Rating => Box::new(TechnicalRatings::default().with_calculation(false, true)),
         };
         let mut studies = vec![study];
         if matches!(rule, Rule::TwoAverages) {
@@ -133,7 +134,7 @@ impl StudyStrategy {
             inputs.push(StudyInput::new(
                 "rules",
                 "Rule set",
-                InputValue::Choice(0),
+                InputValue::Choice(1),
                 InputKind::Choice(vec![
                     "Falling ADX, EMA 13 trend, 25-bar cloud".into(),
                     "Rising ADX, EMA 50 trend, 26-bar cloud".into(),

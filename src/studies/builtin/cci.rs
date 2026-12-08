@@ -52,6 +52,8 @@ pub struct CCI {
     color: Color32,
     smoothing_colors: [Color32; 3],
     visible: bool,
+    /// Whether the index reads the close instead of the typical price.
+    close: bool,
 }
 
 /// The last `period` typical prices and the average of the index.
@@ -77,7 +79,14 @@ impl CCI {
             color: palette::BLUE,
             smoothing_colors: SMOOTHING_COLORS,
             visible: true,
+            close: false,
         }
+    }
+
+    /// The index of the close instead of the typical price.
+    pub(crate) fn of_close(mut self) -> Self {
+        self.close = true;
+        self
     }
 
     /// Set the indicator color
@@ -99,9 +108,11 @@ impl Default for CCI {
 
 impl Indicator for CCI {
     fn source(&self) -> Option<crate::studies::StudySource> {
-        Some(crate::studies::StudySource::Price(
-            crate::model::PriceSource::HLC3,
-        ))
+        Some(crate::studies::StudySource::Price(if self.close {
+            crate::model::PriceSource::Close
+        } else {
+            crate::model::PriceSource::HLC3
+        }))
     }
 
     crate::studies::inputs::study_inputs!(self;
@@ -126,6 +137,7 @@ impl Indicator for CCI {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
+        let close = self.close;
         let (period, kind, length, deviation) = (
             self.period,
             self.smoothing,
@@ -134,7 +146,7 @@ impl Indicator for CCI {
         );
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
-                let tp = bar.typical_price();
+                let tp = if close { bar.close } else { bar.typical_price() };
                 state.window.push_back(tp);
                 if state.window.len() > period {
                     state.window.pop_front();

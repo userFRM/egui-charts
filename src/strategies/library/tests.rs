@@ -1647,6 +1647,34 @@ fn technical_ratings_exits_at_atr_stops() {
     }
 }
 
+/// A new strategy rates with the usual rule set: rising ADX for sell votes, close against
+/// EMA 50 for the trend gates and a 26-bar cloud offset.
+#[cfg(feature = "studies")]
+#[test]
+fn technical_ratings_opens_on_the_usual_rule_set() {
+    use InputValue::Choice;
+    let prices: Vec<_> = (0..300)
+        .map(|i| {
+            let i = i as f64;
+            let close = 100. + 8. * (0.11 * i).sin() + 3. * (0.37 * i).cos();
+            let open = close + (0.9 * i).cos();
+            [open, close.max(open) + 1., close.min(open) - 1., close]
+        })
+        .collect();
+    let bars = bars(&prices);
+    let backtest = Backtest::new("Ratings", "TEST", Timeframe::Min1, 10_000.);
+    let run = |inputs: &[(&str, InputValue)]| {
+        entries(&backtest.run(configured("Technical Ratings", inputs).as_mut(), &bars, &[]))
+    };
+    let strategy = configured("Technical Ratings", &[]);
+    let inputs = strategy.study_inputs();
+    let rules = inputs.iter().find(|input| input.id == "rules").unwrap();
+    assert_eq!((&rules.value, &rules.default), (&Choice(1), &Choice(1)));
+    assert_eq!(run(&[]), run(&[("rules", Choice(1))]));
+    // On these bars the usual set sells on bar 88, the other one on bar 89.
+    assert_ne!(run(&[]), run(&[("rules", Choice(0))]));
+}
+
 #[cfg(feature = "studies")]
 #[test]
 fn optimise_checks_zone_levels_as_a_pair_in_any_order() {

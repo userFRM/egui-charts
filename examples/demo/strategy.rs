@@ -1108,7 +1108,7 @@ mod tests {
             click(&mut app, "First value");
             if name == "Technical Ratings" {
                 click(&mut app, "Rule set");
-                click(&mut app, "Rising ADX, EMA 50 trend, 26-bar cloud");
+                click(&mut app, "Falling ADX, EMA 13 trend, 25-bar cloud");
             }
             click(&mut app, "Run");
             for _ in 0..100 {
@@ -1128,7 +1128,7 @@ mod tests {
                         .properties
                         .iter()
                         .any(|(label, value)| label == "Input: Rule set"
-                            && value == "Rising ADX, EMA 50 trend, 26-bar cloud")
+                            && value == "Falling ADX, EMA 13 trend, 25-bar cloud")
                 );
             }
         }
