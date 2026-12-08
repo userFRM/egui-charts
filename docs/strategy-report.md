@@ -75,7 +75,10 @@ Each fill pays once, even when reversing or closing several FIFO lots; trade fee
 profits include their quantity shares of entry and exit commission. Open trades retain
 their unallocated entry fees, already deducted from equity. Market and stop orders slip
 against their side once per fill, by ticks times tick size, ticks of the price increment or an
-absolute-price fraction. Limits, including the limit execution of a stop-limit order, never slip.
+absolute-price fraction. The fraction must be finite, at least zero and less than one. The tester
+rejects an invalid fraction without replacing its settings; an engine run with such a fraction
+reports it as unavailable. Tick counts and tick sizes do not have the fraction's upper bound.
+Limits, including the limit execution of a stop-limit order, never slip.
 
 [`StrategyContext::exit_trailing`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/strategies/struct.StrategyContext.html#method.exit_trailing)
 protects a position with an optional fixed stop from its average fill price and a trailing stop.
