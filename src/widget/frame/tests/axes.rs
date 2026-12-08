@@ -1314,7 +1314,9 @@ fn initial_axis_passes_keep_zoom_and_later_measurements_keep_range() {
 
 /// A chart at the live edge with a pixel right margin keeps the margin in pixels when later
 /// labels widen the axis, also when the axis widens while the chart scrolls there, and shows no
-/// scroll to real time button; a chart scrolled into history keeps its range and the button.
+/// scroll to real time button; a chart scrolled into history keeps its range and the button. A
+/// bar spacing change then keeps the margin in pixels at the live edge and the right offset in
+/// history.
 #[test]
 fn pixel_right_margin_survives_a_wider_axis_at_the_live_edge() {
     use crate::model::Instrument;
@@ -1374,6 +1376,27 @@ fn pixel_right_margin_survives_a_wider_axis_at_the_live_edge() {
             assert!(
                 !shown && (margin - 60.0).abs() < 1e-3,
                 "{row}: margin {margin} px, button shown {shown}"
+            );
+        }
+        let offset = scale.right_offset_precise();
+        let mut options = chart.chart_options().clone();
+        options.time_scale.bar_spacing = 30.0;
+        chart.set_chart_options(options);
+        let shown = button(&mut chart, 1.1);
+        let scale = chart.state.time_scale();
+        assert_eq!(scale.bar_spacing(), 30.0, "{row}");
+        if row == "history" {
+            assert!(
+                shown && scale.right_offset_precise() == offset,
+                "{row}: offset {offset} to {}",
+                scale.right_offset_precise()
+            );
+        } else {
+            // 60 px are 2 bars at the new spacing.
+            let margin = scale.right_offset_precise() * 30.0;
+            assert!(
+                !shown && (margin - 60.0).abs() < 1e-3,
+                "{row}: margin {margin} px after the spacing change, button shown {shown}"
             );
         }
     }

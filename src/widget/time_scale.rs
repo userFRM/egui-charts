@@ -907,10 +907,38 @@ mod tests {
         chart.apply_synced_time_scale(6.0, 0.0);
         frame(&ctx, &mut chart, 4.5, vec![]);
         assert_eq!(chart.get_time_scale_state().1, 0.0);
-        // A right margin set before a queued scroll's first frame replaces the scroll, in bars
-        // or in pixels (60 points at 6 per bar are 10 bars), and a scroll queued after it runs.
-        type Margin = (&'static str, fn(&mut Chart), f64);
-        let margins: [Margin; 2] = [
+        // A right margin set before the next frame replaces a scroll queued before it, animated,
+        // by start index or by time, in bars or in pixels (60 points at 6 per bar are 10 bars),
+        // and a scroll queued after it runs. The rows take the requests and the margins in turn,
+        // so the six pairs each change the margin. Bar 20 ends at the left edge for the start
+        // index and in the middle for its time.
+        type Move = (&'static str, fn(&mut Chart), f64);
+        let slots = f64::from(width - 1.0) / 6.0;
+        let requests: [Move; 3] = [
+            (
+                "position",
+                |chart| chart.scroll_to_position(-20.0, true),
+                -20.0,
+            ),
+            (
+                "start index",
+                |chart| {
+                    // The setter skips the index the view already starts at.
+                    assert_ne!(chart.get_start_idx(), 20);
+                    chart.set_start_idx(20);
+                },
+                20.0 + slots - 1.0 - 99.0,
+            ),
+            (
+                "time",
+                |chart| {
+                    let time = chart.bars(SeriesId::MAIN)[20].time;
+                    chart.scroll_to_time(time);
+                },
+                20.0 + (slots - 1.0) / 2.0 - 99.0,
+            ),
+        ];
+        let margins: [Move; 2] = [
             ("bars", |chart| chart.set_right_margin(7.5), 7.5),
             (
                 "pixels",
@@ -922,23 +950,28 @@ mod tests {
                 10.0,
             ),
         ];
-        for ((what, set_margin, margin), t) in margins.into_iter().zip([5.0, 8.0]) {
-            chart.scroll_to_position(-20.0, true);
+        for row in 0..6 {
+            let (request, scroll, scrolled) = requests[row % 3];
+            let (margin, set_margin, margin_offset) = margins[row % 2];
+            let what = format!("{request} and {margin}");
+            let t = 5.0 + 3.0 * row as f64;
+            assert_eq!(chart.get_time_scale_state().0, 6.0, "{what}");
+            scroll(&mut chart);
             set_margin(&mut chart);
             frame(&ctx, &mut chart, t, vec![]);
             frame(&ctx, &mut chart, t + 1.1, vec![]);
-            assert_close(chart.get_time_scale_state().1.into(), margin, what);
-            chart.scroll_to_position(-20.0, true);
+            assert_close(chart.get_time_scale_state().1.into(), margin_offset, &what);
+            scroll(&mut chart);
             frame(&ctx, &mut chart, t + 1.2, vec![]);
             frame(&ctx, &mut chart, t + 2.3, vec![]);
-            assert_close(chart.get_time_scale_state().1.into(), -20.0, what);
+            assert_close(chart.get_time_scale_state().1.into(), scrolled, &what);
         }
 
         let mut options = chart.chart_options().clone();
         options.time_scale.minimum_height = 40.0;
         options.time_scale.right_offset_pixels = Some(60.0);
         let mut chart = chart.with_chart_options(options);
-        frame(&ctx, &mut chart, 11.0, vec![]);
+        frame(&ctx, &mut chart, 23.0, vec![]);
         assert_eq!(chart.time_scale_size(), egui::vec2(width, 40.0));
         assert!(
             chart

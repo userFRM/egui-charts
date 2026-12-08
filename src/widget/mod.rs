@@ -799,15 +799,17 @@ impl Chart {
     }
 
     /// Sets the right margin in bars and moves to that margin when it changes. The move replaces
-    /// an animated scroll that has not finished, also one queued before the next frame.
+    /// a scroll that has not finished: an animation, also one queued before the next frame, a
+    /// coast, and a start index or time requested with [`Chart::set_start_idx`] or
+    /// [`Chart::scroll_to_time`] before it. A request made after it applies as usual.
     pub fn set_right_margin(&mut self, bars: f32) {
-        let options = &mut self.chart_options.time_scale;
+        let options = &self.chart_options.time_scale;
         if bars.is_finite()
             && bars >= 0.0
             && (options.right_offset != bars || options.right_offset_pixels.is_some())
         {
-            self.history.clear_view_restore();
-            self.scroll_animation = None;
+            self.cancel_view_motion();
+            let options = &mut self.chart_options.time_scale;
             options.right_offset = bars;
             options.right_offset_pixels = None;
             let scale = self.state.time_scale_mut();
@@ -1167,7 +1169,9 @@ impl Chart {
     ///
     /// The view is kept: the bar spacing changes only when `time_scale.bar_spacing` changes or
     /// the new spacing bounds exclude it, and the chart scrolls only when `time_scale.right_offset`
-    /// or `right_offset_pixels` changes, which replaces an animated scroll that has not finished.
+    /// or `right_offset_pixels` changes, which replaces a scroll that has not finished (an
+    /// animation, a coast, a queued start index or time), or when the bar spacing changes at the
+    /// live edge, where the configured margin is kept: a margin in pixels keeps its pixels.
     /// A non-finite `bar_spacing`, `right_offset` or `right_offset_pixels` keeps its previous
     /// value, and a `kinetic_scroll.damping_coeff` outside `0.0..1.0`, a `min_scroll_speed` that
     /// is not a finite number above zero and a `max_scroll_speed` that is NaN or negative are
@@ -1194,19 +1198,24 @@ impl Chart {
         ) {
             let margin_changed = (new.right_offset, new.right_offset_pixels)
                 != (old.right_offset, old.right_offset_pixels);
-            if new.bar_spacing != old.bar_spacing || margin_changed {
+            let spacing_changed = new.bar_spacing != old.bar_spacing;
+            if spacing_changed || margin_changed {
                 self.history.clear_view_restore();
             }
-            // The move to the new margin replaces an animated scroll, even one not yet started.
+            // The move to the new margin replaces any pending or running scroll: an animation,
+            // even one not yet started, a coast, and a start index or time queued before the
+            // next frame.
             if margin_changed {
-                self.scroll_animation = None;
+                self.cancel_view_motion();
             }
             let scale = self.state.time_scale_mut();
+            // A view at the live edge stays there, at the configured margin for the new spacing.
+            let at_live_edge = scale.is_at_live_edge();
             let offset = scale.right_offset_precise();
-            let spacing = if new.bar_spacing == old.bar_spacing {
-                scale.bar_spacing()
-            } else {
+            let spacing = if spacing_changed {
                 new.bar_spacing
+            } else {
+                scale.bar_spacing()
             };
             scale.apply_options(
                 spacing,
@@ -1217,7 +1226,7 @@ impl Chart {
                 new.right_offset,
                 new.right_offset_pixels,
             );
-            if !margin_changed {
+            if !margin_changed && !at_live_edge {
                 scale.set_right_offset(offset);
             }
         }
