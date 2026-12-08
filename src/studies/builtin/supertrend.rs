@@ -17,7 +17,7 @@
 //! close rises above the upper band, and an up trend turns down when a close falls below the lower
 //! band.
 //! The first bar with a finite high, low and close has no value; with an ATR length of 1
-//! its down trend still decides the second bar.
+//! its down trend still decides the second bar and the second bar's trend alerts.
 //!
 //! # Interpretation
 //! - SuperTrend below price (green): Bullish trend
@@ -46,6 +46,9 @@ pub struct SuperTrend {
     atr_period: usize,
     multiplier: f64,
     values: IndicatorValues,
+    /// The trend the study computed on each bar, `Some(true)` for an up trend; `None` where it
+    /// computed none. Unlike the plots, it includes the first usable bar at an ATR length of 1.
+    directions: Vec<Option<bool>>,
     stepper: Stepper<State>,
     bullish_color: Color32,
     bearish_color: Color32,
@@ -76,6 +79,71 @@ impl Default for State {
     }
 }
 
+/// Steps one bar: its value and the trend computed on it, `Some(true)` for an up trend; `None`
+/// before the first trend.
+fn step(
+    state: &mut State,
+    bar: &Bar,
+    period: usize,
+    atr_mult: f64,
+    multiplier: f64,
+) -> (IndicatorValue, Option<bool>) {
+    if !bar.high.is_finite() || !bar.low.is_finite() || !bar.close.is_finite() {
+        return (IndicatorValue::None, None);
+    }
+    let tr = if state.usable == 0 {
+        bar.high - bar.low
+    } else {
+        ATR::true_range(bar, state.previous)
+    };
+    let previous = state.previous;
+    state.previous = bar.close;
+    state.usable += 1;
+    if state.usable <= period {
+        state.atr += tr;
+        if state.usable < period {
+            return (IndicatorValue::None, None);
+        }
+        state.atr /= period as f64;
+    } else {
+        state.atr += atr_mult * (tr - state.atr);
+    }
+    let hl2 = (bar.high + bar.low) / 2.0;
+    let upper = hl2 + multiplier * state.atr;
+    let lower = hl2 - multiplier * state.atr;
+    let bullish = if state.usable == period {
+        state.upper = upper;
+        state.lower = lower;
+        // A down trend until a close rises above the upper band, as published.
+        false
+    } else {
+        let was_upper = state.trend == state.upper;
+        if upper < state.upper || previous > state.upper {
+            state.upper = upper;
+        }
+        if lower > state.lower || previous < state.lower {
+            state.lower = lower;
+        }
+        if was_upper {
+            bar.close > state.upper
+        } else {
+            bar.close.partial_cmp(&state.lower) != Some(std::cmp::Ordering::Less)
+        }
+    };
+    state.trend = if bullish { state.lower } else { state.upper };
+    // The first bar has no previous close; its trend still seeds the next bar.
+    if state.usable == 1 {
+        return (IndicatorValue::None, Some(bullish));
+    }
+    let middle = (bar.open + bar.close) / 2.0;
+    let value = if bullish {
+        IndicatorValue::Multiple(vec![state.trend, f64::NAN, middle])
+    } else {
+        IndicatorValue::Multiple(vec![f64::NAN, state.trend, middle])
+    };
+    (value, Some(bullish))
+}
+
 impl SuperTrend {
     /// Create a new SuperTrend indicator
     ///
@@ -87,6 +155,7 @@ impl SuperTrend {
             atr_period: atr_period.max(1),
             multiplier: clamp_param(multiplier, 0.01, f64::MAX),
             values: IndicatorValues::new(),
+            directions: Vec::new(),
             stepper: Stepper::default(),
             bullish_color: palette::GREEN, // Green
             bearish_color: palette::RED,   // Red
@@ -132,62 +201,16 @@ impl Indicator for SuperTrend {
         let period = self.atr_period;
         let atr_mult = 1.0 / period as f64;
         let multiplier = self.multiplier;
+        let mut computed = Vec::new();
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
-                if !bar.high.is_finite() || !bar.low.is_finite() || !bar.close.is_finite() {
-                    return IndicatorValue::None;
-                }
-                let tr = if state.usable == 0 {
-                    bar.high - bar.low
-                } else {
-                    ATR::true_range(bar, state.previous)
-                };
-                let previous = state.previous;
-                state.previous = bar.close;
-                state.usable += 1;
-                if state.usable <= period {
-                    state.atr += tr;
-                    if state.usable < period {
-                        return IndicatorValue::None;
-                    }
-                    state.atr /= period as f64;
-                } else {
-                    state.atr += atr_mult * (tr - state.atr);
-                }
-                let hl2 = (bar.high + bar.low) / 2.0;
-                let upper = hl2 + multiplier * state.atr;
-                let lower = hl2 - multiplier * state.atr;
-                let bullish = if state.usable == period {
-                    state.upper = upper;
-                    state.lower = lower;
-                    // A down trend until a close rises above the upper band, as published.
-                    false
-                } else {
-                    let was_upper = state.trend == state.upper;
-                    if upper < state.upper || previous > state.upper {
-                        state.upper = upper;
-                    }
-                    if lower > state.lower || previous < state.lower {
-                        state.lower = lower;
-                    }
-                    if was_upper {
-                        bar.close > state.upper
-                    } else {
-                        bar.close.partial_cmp(&state.lower) != Some(std::cmp::Ordering::Less)
-                    }
-                };
-                state.trend = if bullish { state.lower } else { state.upper };
-                // The first bar has no previous close; its trend still seeds the next bar.
-                if state.usable == 1 {
-                    return IndicatorValue::None;
-                }
-                let middle = (bar.open + bar.close) / 2.0;
-                if bullish {
-                    IndicatorValue::Multiple(vec![state.trend, f64::NAN, middle])
-                } else {
-                    IndicatorValue::Multiple(vec![f64::NAN, state.trend, middle])
-                }
+                let (value, bullish) = step(state, bar, period, atr_mult, multiplier);
+                computed.push(bullish);
+                value
             });
+        // The run recomputed the last `computed.len()` bars, as it did their values.
+        self.directions.truncate(data.len() - computed.len());
+        self.directions.append(&mut computed);
     }
 
     fn is_incremental(&self) -> bool {
@@ -200,16 +223,10 @@ impl Indicator for SuperTrend {
             .into()
     }
 
+    /// Compares the trends the study computed on `bar` and the bar before it, including the first
+    /// usable bar's, which is not drawn. `None` where either bar has no trend.
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
-        let up = |bar| {
-            if self.values.value(0, bar).is_some() {
-                Some(true)
-            } else if self.values.value(1, bar).is_some() {
-                Some(false)
-            } else {
-                None
-            }
-        };
+        let up = |bar: usize| self.directions.get(bar).copied().flatten();
         let now = up(bar)?;
         let before = up(bar.checked_sub(1)?)?;
         match condition {
@@ -470,6 +487,69 @@ mod tests {
                         ..FillStyle::new(color)
                     })
                 );
+            }
+        }
+    }
+
+    /// The trend conditions compare the computed trends, including the first bar's at an ATR
+    /// length of 1, which is not drawn, and agree in a full calculation and live.
+    #[test]
+    fn trend_alerts_compare_the_computed_trends_from_the_first_bar() {
+        let at = |i: usize| chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i as i64);
+        let bars: Vec<_> = [
+            (101.0, 99.0, 100.0),
+            (103.0, 101.0, 103.0),
+            (107.0, 105.0, 106.0),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (high, low, close))| Bar::new(at(i), close, high, low, close, 1.0))
+        .collect();
+        // Rows of ATR length and, per condition (up, down, change), the result on bars 0..3.
+        // Length 1: bar 0 is down at 102 (not drawn), bars 1 and 2 are up at 99 and 102.
+        // Length 2: bar 1 is down at 104.5, bar 2 up at 102.75.
+        type Row = (usize, [[Option<bool>; 3]; 3]);
+        let rows: [Row; 2] = [
+            (
+                1,
+                [
+                    [None, Some(true), Some(false)],
+                    [None, Some(false), Some(false)],
+                    [None, Some(true), Some(false)],
+                ],
+            ),
+            (
+                2,
+                [
+                    [None, None, Some(true)],
+                    [None, None, Some(false)],
+                    [None, None, Some(true)],
+                ],
+            ),
+        ];
+        for (length, expected) in rows {
+            let mut full = SuperTrend::new(length, 1.0);
+            full.calculate(&bars);
+            let mut live = SuperTrend::new(length, 1.0);
+            live.calculate(&bars[..1]);
+            for i in 1..bars.len() {
+                let close = bars[i - 1].close;
+                let mut forming = bars[..=i].to_vec();
+                forming[i] = Bar::new(at(i), close, close, close, close, 1.0);
+                live.update(&forming, i);
+                live.update(&bars[..=i], i);
+            }
+            for study in [&full, &live] {
+                for (condition, expected) in expected.iter().enumerate() {
+                    for (bar, expected) in expected.iter().enumerate() {
+                        assert_eq!(
+                            study.alert_condition(condition, bar),
+                            *expected,
+                            "length {length}, condition {condition}, bar {bar}"
+                        );
+                    }
+                }
+                assert_eq!(study.alert_condition(3, 2), None);
             }
         }
     }
