@@ -2225,7 +2225,11 @@ mod tests {
             ("Least Squares Moving Average", &["LSMA"], &[]),
             ("Kaufman Adaptive Moving Average", &["KAMA"], &[]),
             ("Kaufman's Adaptive Moving Average", &["KAMA"], &[]),
-            ("Moving Average Adaptive", &["KAMA"], &[]),
+            (
+                "Moving Average Adaptive",
+                &["Moving Average Adaptive"],
+                &["KAMA"],
+            ),
             ("Hamming Moving Average", &["Hamming MA"], &[]),
             ("Moving Average Hamming", &["Hamming MA"], &[]),
             ("Triple Moving Average", &["Triple MA"], &["TEMA"]),

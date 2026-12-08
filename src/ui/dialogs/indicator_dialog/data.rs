@@ -126,10 +126,7 @@ impl IndicatorInfo {
             "Intraday Pivot Points" => &["Rob Booker Intraday Pivot Points"],
             "Inverse Head and Shoulders" => &["Chart Pattern Inverse Head and Shoulders"],
             "Inverted Cup and Handle" => &["Chart Pattern Inverted Cup and Handle"],
-            "KAMA" => &[
-                "Kaufman's Adaptive Moving Average",
-                "Moving Average Adaptive",
-            ],
+            "KAMA" => &["Kaufman's Adaptive Moving Average"],
             "Klinger" => &["Klinger Oscillator"],
             "Knoxville Divergence" => &["Rob Booker - Knoxville Divergence"],
             "LinReg" => &["Linear Regression Curve"],

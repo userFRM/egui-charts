@@ -193,6 +193,7 @@ impl IndicatorFactory {
                 VIDYA,
                 ZLEMA,
                 HammingMA,
+                MovingAverageAdaptive,
                 MultipleMA,
                 MAChannel,
                 EMACross,

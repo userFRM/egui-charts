@@ -10,7 +10,7 @@
 //! ## Moving averages
 //! [`SMA`], [`EMA`], [`WMA`], [`DEMA`], [`TEMA`], [`HMA`], [`ALMA`],
 //! [`VWMA`], [`LSMA`], [`SWMA`], [`KAMA`], [`SmoothedMA`], [`GuppyMA`],
-//! [`McGinleyDynamic`], [`VIDYA`], [`ZLEMA`], [`HammingMA`],
+//! [`McGinleyDynamic`], [`VIDYA`], [`ZLEMA`], [`HammingMA`], [`MovingAverageAdaptive`],
 //! [`MultipleMA`], [`DoubleMA`], [`EMACross`], [`MACross`]
 //!
 //! ## Momentum / oscillators
@@ -277,6 +277,7 @@ mod zero_trend_vol;
 // Ninth batch - Moving average variants and cross indicators
 mod envelopes;
 mod guppy_ma;
+mod ma_adaptive;
 mod ma_channel;
 mod ma_combination;
 mod ma_cross;
@@ -507,6 +508,7 @@ pub use zero_trend_vol::ZeroTrendVol;
 // Re-exports - Ninth batch (Moving average variants and cross indicators)
 pub use envelopes::{EnvelopeAverage, Envelopes};
 pub use guppy_ma::GuppyMA;
+pub use ma_adaptive::MovingAverageAdaptive;
 pub use ma_channel::MAChannel;
 pub use ma_combination::{AverageLine, AverageType, MACombination};
 pub use ma_cross::MACross;

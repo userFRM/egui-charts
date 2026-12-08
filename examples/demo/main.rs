@@ -479,6 +479,64 @@ mod tests {
         assert_eq!(h.state().chart.indicator_inputs(id), Some("34 55 13"));
     }
 
+    /// Moving Average Adaptive is added from Indicators under its own name, in its own colour,
+    /// and the search does not add Kaufman's average.
+    #[test]
+    fn moving_average_adaptive_is_added_from_indicators() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        *app.chart = Chart::new(BarData::new());
+        app.chart.set_data(
+            SeriesId::MAIN,
+            (0..30)
+                .map(|i| {
+                    let close = 100.0 + (i % 7) as f64;
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i * 60, 0).unwrap(),
+                        close,
+                        close,
+                        close,
+                        close,
+                        1.0,
+                    )
+                })
+                .collect(),
+        );
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(5);
+        press(&mut h, "Indicators");
+        h.get_by_role(Role::TextInput)
+            .type_text("Moving Average Adaptive");
+        h.run_steps(5);
+        h.get_by_label("Moving Average Adaptive").click();
+        h.run_steps(5);
+        // The chart's own volume study is not one the search added.
+        let added: Vec<_> = (h.state().chart.indicators())
+            .filter(|(_, study)| !study.is_volume())
+            .map(|(_, study)| (study.name().to_owned(), study.colors()))
+            .collect();
+        assert_eq!(
+            added,
+            [(
+                "Moving Average Adaptive".to_owned(),
+                vec![egui::Color32::from_rgb(171, 71, 188)]
+            )]
+        );
+    }
+
     /// Indicators adds the flag, triple and double top studies, whose legend opens their settings
     /// with the inputs and path styles of their current rules, in both themes and a narrow window:
     /// Cancel and Reset inputs drop edits, and Apply brings the inputs and the path's visibility
