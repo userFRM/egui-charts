@@ -8122,7 +8122,7 @@ mod tests {
                                     1.0,
                                 ),
                                 Bar::new(
-                                    "2024-12-30T00:00:00Z".parse().unwrap(),
+                                    "2025-01-01T00:00:00Z".parse().unwrap(),
                                     11.0,
                                     15.0,
                                     8.0,
@@ -23999,6 +23999,8 @@ mod tests {
         let edited = [
             ("layout", InputValue::Choice(0)),
             ("measure", InputValue::Choice(1)),
+            ("interest_sides", InputValue::Choice(5)),
+            ("gamma_wall_rule", InputValue::Choice(1)),
             ("strikes_around_price", InputValue::Length(5)),
             ("put_call", InputValue::Toggle(false)),
             ("current_price", InputValue::Toggle(false)),
