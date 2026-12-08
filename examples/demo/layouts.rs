@@ -375,7 +375,7 @@ impl DemoApp {
         self.last_chart_click = None;
         self.crosshair = None;
         self.pointer_readout = None;
-        self.time_and_sales.clear();
+        self.clear_time_and_sales();
         self.watchlist.set_selected(self.chart.symbol());
         self.state.symbol = self.chart.symbol().to_owned();
         self.state.timeframe = self.chart.timeframe().unwrap_or(Timeframe::Min1);
