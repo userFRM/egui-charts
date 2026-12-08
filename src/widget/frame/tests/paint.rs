@@ -4165,3 +4165,169 @@ fn footprint_and_session_profile_write_the_instrument_volume_decimals() {
         }
     }
 }
+
+/// A histogram lies beneath the two lines it is measured from, in both themes, while the study
+/// keeps its output order of line, signal and histogram (#4728).
+#[cfg(all(feature = "drawings", feature = "studies"))]
+#[test]
+fn histogram_columns_lie_beneath_the_lines_of_their_study() {
+    use crate::studies::{Indicator, MACD, PercentageVolumeOscillator, PriceOscillator};
+    use crate::widget::SeriesId;
+    let studies: [(&str, fn() -> Box<dyn Indicator>); 3] = [
+        ("MACD", || Box::new(MACD::default())),
+        ("PVO", || Box::new(PercentageVolumeOscillator::default())),
+        ("Price Oscillator", || Box::new(PriceOscillator::default())),
+    ];
+    for dark in [false, true] {
+        for (name, study) in studies {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let mut chart = chart(
+                &[100.0, 104.0, 98.0, 103.0, 101.0, 97.0, 102.0],
+                &[106.0, 108.0, 104.0, 109.0, 105.0, 103.0, 107.0],
+            );
+            // PVO reads the volume, so it varies as well.
+            let bars = chart
+                .bars(SeriesId::MAIN)
+                .iter()
+                .enumerate()
+                .map(|(i, bar)| {
+                    let mut bar = bar.clone();
+                    bar.volume = [1.0, 4.0, 2.0, 6.0, 3.0][i % 5];
+                    bar
+                })
+                .collect();
+            chart.set_data(SeriesId::MAIN, bars);
+            chart.config_mut().show_volume = false;
+            let id = chart.add_indicator(study());
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let painted = crate::widget::test_frames::run(&ctx, &mut chart, 0.1, vec![]).0;
+            let (_, study) = chart.indicators().find(|(key, _)| *key == id).unwrap();
+            let columns: Vec<_> = (0..study.values().len())
+                .filter_map(|bar| study.plot_color(2, bar))
+                .collect();
+            let is_column =
+                |shape: &Shape| matches!(shape, Shape::Rect(rect) if columns.contains(&rect.fill));
+            // The pane's plot area, apart from its axis labels in the same colours.
+            let plot = painted
+                .iter()
+                .find(|(_, shape)| is_column(shape))
+                .map(|(clip, _)| *clip)
+                .expect("histogram columns painted");
+            let painted: Vec<_> = painted
+                .into_iter()
+                .filter(|(clip, _)| *clip == plot)
+                .map(|(_, shape)| shape)
+                .collect();
+            let first_line = [0, 1]
+                .map(|line| line_at(&painted, study.plot_style(line).color).0)
+                .into_iter()
+                .min()
+                .unwrap();
+            let last_column = painted.iter().rposition(is_column).unwrap();
+            assert!(
+                last_column < first_line,
+                "{name} dark={dark}: column {last_column}, line {first_line}"
+            );
+        }
+    }
+}
+
+/// The volume the chart shows itself enters the price pane beneath the studies over the main
+/// series, as when it is added first, so its columns lie beneath their labels; the study list
+/// keeps its order and a drawing layered over a study stays over it (#4728).
+#[cfg(all(feature = "drawings", feature = "studies"))]
+#[test]
+fn chart_volume_lies_beneath_the_studies_added_before_it() {
+    use crate::model::ChartType;
+    use crate::studies::{PivotPointsHighLow, SMA};
+    use crate::widget::{Chart, VisualOrder};
+    const FILL: egui::Color32 = egui::Color32::from_rgb(200, 0, 200);
+    // One cycle of 24 bars has a single lowest and a single highest bar.
+    let lows: Vec<f64> = (0..24)
+        .map(|k| 100.0 - 10.0 * (std::f64::consts::TAU * k as f64 / 24.0).cos())
+        .collect();
+    let highs: Vec<f64> = lows.iter().map(|low| low + 5.0).collect();
+    for kind in [ChartType::Candles, ChartType::Line] {
+        let ctx = egui::Context::default();
+        let mut chart = chart(&lows, &highs);
+        chart.set_chart_type(kind);
+        chart.config_mut().show_volume = false;
+        let pivots = chart.add_indicator(Box::new(PivotPointsHighLow::default()));
+        let drawing = add_rect(&mut chart, None, [95.0, 85.0], FILL);
+        let sma = chart.add_indicator(Box::new(SMA::new(5)));
+        // Over the main series and the pivots, under the SMA.
+        assert!(chart.reorder_drawing(drawing, VisualOrder::SendBackward));
+        let layer = |chart: &Chart| {
+            chart
+                .drawings()
+                .drawings
+                .iter()
+                .find(|d| d.id == drawing)
+                .unwrap()
+                .series_layer
+        };
+        assert_eq!(layer(&chart), Some(2), "{kind:?}");
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        chart.user_action(|chart| chart.config_mut().show_volume = true);
+        frame(&ctx, &mut chart, 1.0, vec![]);
+        let painted = shapes(&ctx, &mut chart, 1.1, vec![]);
+        let (volume, study) = chart
+            .indicators()
+            .find(|(_, study)| study.is_volume())
+            .expect("the chart's volume");
+        assert_eq!(
+            chart.indicators().map(|(id, _)| id).collect::<Vec<_>>(),
+            [pivots, sma, volume],
+            "{kind:?}"
+        );
+        // Over the main series, the volume and the pivots.
+        assert_eq!(layer(&chart), Some(3), "{kind:?}");
+        let colors: Vec<_> = (0..2)
+            .flat_map(|line| {
+                (0..study.values().len())
+                    .filter_map(move |bar| study.plot_color(line, bar))
+                    .chain([study.plot_style(line).color])
+            })
+            .collect();
+        let (_, pivot) = chart.indicators().find(|(id, _)| *id == pivots).unwrap();
+        let texts: Vec<_> = (0..pivot.values().len())
+            .flat_map(|bar| (0..2).filter_map(move |line| pivot.plot_text(line, bar)))
+            .collect();
+        let price = chart.get_rendered_price_rect();
+        let labels: Vec<_> = painted
+            .iter()
+            .enumerate()
+            .filter_map(|(at, shape)| match shape {
+                Shape::Text(text) if texts.iter().any(|t| t == text.galley.text()) => {
+                    Some((at, Rect::from_min_size(text.pos, text.galley.size())))
+                }
+                _ => None,
+            })
+            .filter(|(_, label)| price.contains(label.center()))
+            .collect();
+        let mut overlaps = 0;
+        let mut after = 0;
+        for (at, shape) in painted.iter().enumerate() {
+            if let Shape::Rect(column) = shape
+                && colors.contains(&column.fill)
+            {
+                for (label_at, label) in &labels {
+                    if column.rect.intersects(*label) {
+                        overlaps += 1;
+                        after += usize::from(at > *label_at);
+                    }
+                }
+            }
+        }
+        assert!(overlaps > 0, "{kind:?}: no column meets a label");
+        assert_eq!(
+            after, 0,
+            "{kind:?}: {after} of {overlaps} columns over a label"
+        );
+    }
+}
