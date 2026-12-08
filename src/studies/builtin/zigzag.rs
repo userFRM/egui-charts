@@ -50,6 +50,10 @@ impl ZigZagChange {
     }
 }
 
+/// A pivot as the detection keeps it: its position in `prices` and price, and whether it is a
+/// high.
+type Swing = ((usize, f64), bool);
+
 /// One swing pivot in source-bar order. The last confirmed pivot can still give way to a more
 /// extreme one of its side, and the projected pivots after it can move, disappear or take its
 /// place.
@@ -523,11 +527,11 @@ impl ZigZag {
     /// and whether it takes the place of `last`, a pivot of its side that it passes.
     fn register(
         &self,
-        last: Option<((usize, f64), bool)>,
+        last: Option<Swing>,
         c: usize,
         half: usize,
         end: usize,
-    ) -> Option<(((usize, f64), bool), bool)> {
+    ) -> Option<(Swing, bool)> {
         // A bar that is both a pivot high and a pivot low holds its high.
         [true, false].into_iter().find_map(|is_high| {
             let price = self.pivot_price(c, half, end, is_high)?;
