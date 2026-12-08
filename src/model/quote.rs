@@ -304,6 +304,21 @@ impl Quote {
             self.change() / self.prev_close.abs() * 100.0
         }
     }
+
+    /// Whether the last price, the previous close, the extended-hours price and every supplied
+    /// volume, bid and ask are finite.
+    #[cfg(feature = "ui")]
+    pub(crate) fn is_finite(&self) -> bool {
+        self.last.is_finite()
+            && self.prev_close.is_finite()
+            && [self.volume, self.bid, self.ask]
+                .into_iter()
+                .flatten()
+                .all(f64::is_finite)
+            && self
+                .extended
+                .is_none_or(|extended| extended.last.is_finite())
+    }
 }
 
 /// The session of an extended-hours trade.

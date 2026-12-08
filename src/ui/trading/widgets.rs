@@ -58,7 +58,8 @@ pub(super) fn time_in_force_name(time_in_force: TimeInForce) -> &'static str {
     }
 }
 
-/// A full-width menu of the times in force the broker accepts for the symbol.
+/// A full-width menu of the times in force the broker accepts for the symbol, announced as Time
+/// in force.
 pub(super) fn time_in_force_menu(
     ui: &mut Ui,
     id: &str,
@@ -97,7 +98,9 @@ pub(super) fn time_in_force_menu(
                         l10n::text(ui.ctx(), time_in_force_name(*option)),
                     );
                 }
-            });
+            })
+            .response
+            .accessible_name(l10n::text(ui.ctx(), "Time in force"));
     });
 }
 
@@ -130,13 +133,15 @@ pub(super) fn text(ui: &Ui, at: egui::Pos2, align: Align2, text: &str, size: f32
     );
 }
 
-pub(super) fn muted(ui: &mut Ui, text: &str) {
+/// Muted body text, such as a field's caption. Returns the label's response, so the field it
+/// names can be tied to it with `labelled_by`.
+pub(super) fn muted(ui: &mut Ui, text: &str) -> Response {
     let color = ui.active_theme().ui.text_muted;
     ui.label(
         RichText::new(l10n::text(ui.ctx(), text))
             .color(color)
             .size(ui.active_theme().text.body),
-    );
+    )
 }
 
 pub(super) fn title(ui: &mut Ui, text: &str) {
