@@ -2476,7 +2476,11 @@ mod tests {
                 ],
                 &["All Candlestick Patterns"],
             ),
-            ("Tri Star", &["Tri-Star - Bearish", "Tri-Star - Bullish"], &[]),
+            (
+                "Tri Star",
+                &["Tri-Star - Bearish", "Tri-Star - Bullish"],
+                &[],
+            ),
             (
                 "Tri Star - Bullish",
                 &["Tri-Star - Bullish"],
