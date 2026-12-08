@@ -3684,6 +3684,8 @@ impl DemoApp {
         }
         self.quotes.publish(now);
         self.watchlist.poll(ctx);
+        self.news.set_watchlists(self.watchlist.lists());
+        self.highlights.set_watchlists(self.watchlist.lists());
         self.symbol_details.set_instrument(
             &self
                 .chart
@@ -6114,6 +6116,36 @@ mod tests {
         let stock = &feeds::news(&query, now)[0];
         assert!(
             h.query_by_role_and_label(egui::Role::Button, &stock.headline)
+                .is_none()
+        );
+    }
+
+    /// Guards the demo's watchlists: the demo's list asks for the headlines of its members.
+    #[test]
+    fn calendar_news_demo_follows_a_watchlist() {
+        let mut h = calendar_news_harness(SidePanel::News);
+        h.run_steps(5);
+        h.get_by_label("Watchlists").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::Role::Button, "Watchlist")
+            .click();
+        h.run_steps(3);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(5);
+        let members: Vec<String> = h.state().watchlist.lists()[0]
+            .symbols()
+            .map(str::to_owned)
+            .collect();
+        assert!(members.contains(&"STOCKA".into()) && !members.contains(&"INDEXFZ2026".into()));
+        let now = h.state().live.now();
+        let mut query = egui_charts::data::NewsQuery::new(50);
+        query.symbols = members;
+        let listed = feeds::news(&query, now);
+        h.get_by_role_and_label(egui::Role::Button, &listed[0].headline);
+        query.symbols = vec!["INDEXFZ2026".into()];
+        let future = &feeds::news(&query, now)[0];
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, &future.headline)
                 .is_none()
         );
     }

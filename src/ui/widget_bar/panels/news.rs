@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::data::inbox::Inbox;
 use crate::data::{Datafeed, FeedError, NewsQuery, NewsStory};
 use crate::icons::icons;
-use crate::model::TimezoneId;
+use crate::model::{TimezoneId, Watchlist};
 use crate::services::{ConflictChoice, Notification, NotificationTarget, Storage, StoreKind};
 use crate::theme::ThemeExt;
 use crate::ui::dialogs::templates::TemplateStore;
@@ -74,6 +74,10 @@ struct NewsView {
     /// without markets save as they did before markets existed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     markets: Vec<String>,
+    /// The key of the watchlist whose current members the stories are about, instead of the
+    /// followed symbol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watchlist: Option<String>,
 }
 
 impl NewsView {
@@ -103,7 +107,9 @@ struct NewsViews {
     alerts: BTreeMap<String, NewsAlert>,
 }
 
-/// An alert fixes the followed symbol at creation, so later chart changes cannot retarget it.
+/// An alert fixes the followed symbol at creation, so later chart changes cannot retarget it. An
+/// alert on a watchlist asks for the list's current members, and for the members it had at
+/// creation while the host does not offer the list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct NewsAlert {
     view: NewsView,
@@ -120,28 +126,30 @@ struct SeenNews {
 /// News or highlights fed by the host's [`Datafeed::news`].
 ///
 /// Keep it on the chart's symbol with [`set_symbol`](Self::set_symbol); the user switches between
-/// that symbol's stories and the whole market's. With [`set_symbols`](Self::set_symbols) they can
-/// add symbols, with [`set_topics`](Self::set_topics), [`set_providers`](Self::set_providers) and
+/// that symbol's stories, the whole market's and, with [`set_watchlists`](Self::set_watchlists),
+/// those of one watchlist's current members. With [`set_symbols`](Self::set_symbols) they can add
+/// symbols, with [`set_topics`](Self::set_topics), [`set_providers`](Self::set_providers) and
 /// [`set_countries`](Self::set_countries) narrow the stories by topic, provider and country, and
 /// with [`set_markets`](Self::set_markets) narrow the whole market's stories to some markets;
 /// offering the values again keeps the choices still offered. With
-/// [`set_storage`](Self::set_storage) they save the selection, its markets included, as a named
-/// view, switch, rename and delete views, and get the last view back when the panel opens. Each
-/// change asks the feed again with the complete selection, and only the answer to the latest
-/// request is shown. A story opens to its text, with actions to show the chart at its time and to
-/// open its link. Publication times show in the zone given to [`set_timezone`](Self::set_timezone),
-/// UTC until set. Call [`poll`](Self::poll) each frame, then [`show`](Self::show) while the panel
-/// is open.
+/// [`set_storage`](Self::set_storage) they save the selection, its markets and watchlist included,
+/// as a named view, switch, rename and delete views, and get the last view back when the panel
+/// opens. Each change asks the feed again with the complete selection, and only the answer to the
+/// latest request is shown. A story opens to its text, with actions to show the chart at its time
+/// and to open its link. Publication times show in the zone given to
+/// [`set_timezone`](Self::set_timezone), UTC until set. Call [`poll`](Self::poll) each frame, then
+/// [`show`](Self::show) while the panel is open.
 /// With the keyboard, Up and Down move between stories and Enter opens one. Escape returns to
 /// the list when a story control or nothing has focus. Home and End reach the first and last
 /// headline; Page Up, Page Down and Space page through them, with Shift+Space paging back.
-/// Named alerts keep the current filter, including its symbols, through storage. Call
-/// [`refresh`](Self::refresh) when the host learns of new stories, even while hidden, and drain
+/// Named alerts keep the current filter, including its symbols, through storage; an alert on a
+/// watchlist follows the list's current members. Call [`refresh`](Self::refresh) when the host
+/// learns of new stories, even while hidden, and drain
 /// [`take_notifications`](Self::take_notifications) after polling for host delivery. Historical
 /// stories from before an alert starts or resumes do not notify. Nor do the stories of an alert
-/// that asks for the stories the panel listed when it was last shown: they show in the list and
-/// are marked as seen. Each notification names its story, and [`open_story`](Self::open_story)
-/// reads it among the stories its alert reported.
+/// that asks for the stories the panel listed when it was last shown: they show in the list and are
+/// marked as seen. Each notification names its story, and [`open_story`](Self::open_story) reads it
+/// among the stories its alert reported.
 pub struct NewsPanel {
     highlights: bool,
     feed: Option<Arc<dyn Datafeed>>,
@@ -152,6 +160,10 @@ pub struct NewsPanel {
     providers: Vec<(String, bool)>,
     countries: Vec<(String, bool)>,
     markets: Vec<(String, bool)>,
+    /// The offered watchlists: key, name and members in list order.
+    watchlists: Vec<(String, String, Vec<String>)>,
+    /// The key of the watchlist whose stories show, in place of the followed symbol's.
+    watchlist: Option<String>,
     /// The named views, in this panel's document.
     saved: TemplateStore<NewsViews>,
     stored: bool,
@@ -170,7 +182,8 @@ pub struct NewsPanel {
     request: u64,
     alert_inbox: Arc<Inbox>,
     alert_request: u64,
-    alert_requests: BTreeMap<u64, (String, NewsAlert)>,
+    /// Each pending alert request: the alert's name, the alert and the symbols asked.
+    alert_requests: BTreeMap<u64, (String, NewsAlert, Vec<String>)>,
     /// At most 10,000 recent publication identities per alert, to suppress repeat answers.
     alert_seen: BTreeMap<String, SeenNews>,
     alerts_refresh: bool,
@@ -195,6 +208,8 @@ impl std::fmt::Debug for NewsPanel {
             .field("providers", &self.providers)
             .field("countries", &self.countries)
             .field("markets", &self.markets)
+            .field("watchlists", &self.watchlists)
+            .field("watchlist", &self.watchlist)
             .field("saved", &self.saved)
             .field("stored", &self.stored)
             .field("timezone", &self.timezone)
@@ -226,6 +241,8 @@ impl NewsPanel {
             providers: Vec::new(),
             countries: Vec::new(),
             markets: Vec::new(),
+            watchlists: Vec::new(),
+            watchlist: None,
             saved: TemplateStore::new(StoreKind::NewsViews),
             stored: false,
             restore: false,
@@ -278,7 +295,7 @@ impl NewsPanel {
     pub fn set_symbol(&mut self, symbol: &str) {
         if self.symbol.as_deref() != Some(symbol) {
             self.symbol = Some(symbol.to_owned());
-            if !self.market {
+            if !self.market && self.watchlist.is_none() {
                 self.refresh();
             }
         }
@@ -288,6 +305,55 @@ impl NewsPanel {
     /// selected at first; choices still offered stay selected.
     pub fn set_symbols(&mut self, symbols: impl IntoIterator<Item = String>) {
         if offer(&mut self.more_symbols, symbols) {
+            self.refresh();
+        }
+    }
+
+    /// Offer `lists`, such as
+    /// [`WatchlistPanel::lists`](crate::ui::widget_bar::WatchlistPanel::lists), as scopes: a
+    /// chosen list asks for the stories of its current members, and a view or alert that follows
+    /// it asks again when its members change. Lists are known by their [`id`](Watchlist::id), or
+    /// by name when it is empty. Call again when the lists change; offering the same lists again
+    /// does nothing.
+    pub fn set_watchlists<'a>(&mut self, lists: impl IntoIterator<Item = &'a Watchlist>) {
+        let key = |list: &'a Watchlist| {
+            if list.id.is_empty() {
+                &list.name
+            } else {
+                &list.id
+            }
+        };
+        let lists: Vec<_> = lists.into_iter().collect();
+        // Hosts offer the lists every frame: compare before copying them.
+        if lists.len() == self.watchlists.len()
+            && lists
+                .iter()
+                .zip(&self.watchlists)
+                .all(|(&list, (offered, name, members))| {
+                    key(list) == offered
+                        && list.name == *name
+                        && list.symbols().eq(members.iter().map(String::as_str))
+                })
+        {
+            return;
+        }
+        let lists = lists
+            .into_iter()
+            .map(|list| {
+                let symbols = list.symbols().map(str::to_owned).collect();
+                (key(list).clone(), list.name.clone(), symbols)
+            })
+            .collect();
+        let old = std::mem::replace(&mut self.watchlists, lists);
+        let changed = |list: &String| members(&old, list) != members(&self.watchlists, list);
+        if self.watchlist.iter().any(changed)
+            || self
+                .views()
+                .alerts
+                .values()
+                .filter_map(|alert| alert.view.watchlist.as_ref())
+                .any(changed)
+        {
             self.refresh();
         }
     }
@@ -394,9 +460,19 @@ impl NewsPanel {
             return;
         };
         self.request += 1;
-        self.loading = true;
         let symbols = if self.market {
             Vec::new()
+        } else if let Some(key) = &self.watchlist {
+            let current = members(&self.watchlists, key).unwrap_or_default();
+            if current.is_empty() {
+                // Asking without symbols would list the whole market's stories.
+                self.loading = false;
+                self.error = None;
+                self.stories.clear();
+                self.open = None;
+                return;
+            }
+            current.to_vec()
         } else {
             self.symbol
                 .iter()
@@ -404,6 +480,7 @@ impl NewsPanel {
                 .cloned()
                 .collect()
         };
+        self.loading = true;
         let query = NewsQuery {
             symbols,
             topics: chosen(&self.topics).cloned().collect(),
@@ -451,12 +528,23 @@ impl NewsPanel {
             if self
                 .alert_requests
                 .values()
-                .any(|(pending, _)| pending == &name)
+                .any(|(pending, ..)| pending == &name)
             {
                 continue;
             }
+            let symbols = alert
+                .view
+                .watchlist
+                .as_ref()
+                .and_then(|key| members(&self.watchlists, key))
+                .unwrap_or(alert.view.symbols.as_slice())
+                .to_vec();
+            // Without members, an alert on a watchlist would ask for the whole market.
+            if alert.view.watchlist.is_some() && symbols.is_empty() {
+                continue;
+            }
             let mut query = NewsQuery::new(LIMIT);
-            query.symbols.clone_from(&alert.view.symbols);
+            query.symbols.clone_from(&symbols);
             query.topics.clone_from(&alert.view.topics);
             query.providers.clone_from(&alert.view.providers);
             query.countries.clone_from(&alert.view.countries);
@@ -464,7 +552,7 @@ impl NewsPanel {
             query.highlights = self.highlights;
             self.alert_request += 1;
             self.alert_requests
-                .insert(self.alert_request, (name, alert));
+                .insert(self.alert_request, (name, alert, symbols));
             feed.news(query, self.alert_inbox.reply(self.alert_request));
         }
     }
@@ -486,8 +574,9 @@ impl NewsPanel {
             .unwrap_or_default()
     }
 
-    /// The selection as an alert keeps it: the followed symbol joins the chosen ones, and the
-    /// whole market has none and alone keeps its markets.
+    /// The selection as an alert keeps it: the followed symbol joins the chosen ones, a
+    /// watchlist's current members stand in for them, and the whole market has none and alone
+    /// keeps its markets.
     fn alert_view(&self) -> NewsView {
         let mut view = self.view();
         if view.market {
@@ -495,12 +584,15 @@ impl NewsPanel {
             return view;
         }
         view.markets.clear();
-        view.symbols = self
-            .symbol
-            .iter()
-            .chain(chosen(&self.more_symbols))
-            .cloned()
-            .collect();
+        view.symbols = match &view.watchlist {
+            Some(key) => members(&self.watchlists, key).unwrap_or_default().to_vec(),
+            None => self
+                .symbol
+                .iter()
+                .chain(chosen(&self.more_symbols))
+                .cloned()
+                .collect(),
+        };
         view
     }
 
@@ -513,13 +605,16 @@ impl NewsPanel {
             providers: chosen(&self.providers).cloned().collect(),
             countries: chosen(&self.countries).cloned().collect(),
             markets: chosen(&self.markets).cloned().collect(),
+            watchlist: self.watchlist.clone(),
         }
     }
 
     /// Select what `view` names. Values not offered are added as chosen, so that the request
-    /// reproduces the view; the host's next offer of that list keeps them only if offered.
+    /// reproduces the view; the host's next offer of that list keeps them only if offered. A
+    /// view naming both the whole market and a watchlist shows the whole market.
     fn apply(&mut self, view: &NewsView) {
         self.market = view.market;
+        self.watchlist = view.watchlist.clone().filter(|_| !view.market);
         for (choices, values) in [
             (&mut self.more_symbols, &view.symbols),
             (&mut self.topics, &view.topics),
@@ -599,7 +694,7 @@ impl NewsPanel {
         let alerts = self.views().alerts;
         let listed = shown.then(|| self.alert_view().sorted());
         for (key, answer) in self.alert_inbox.drain().answers {
-            let Some((name, requested)) = self.alert_requests.remove(&key) else {
+            let Some((name, requested, asked)) = self.alert_requests.remove(&key) else {
                 continue;
             };
             if alerts.get(&name) != Some(&requested) || !requested.active {
@@ -615,17 +710,18 @@ impl NewsPanel {
                     let Some(seen) = self.alert_seen.get_mut(&name) else {
                         continue;
                     };
-                    let quiet = listed.as_ref() == Some(&requested.view.clone().sorted());
+                    let asked_view = NewsView {
+                        symbols: asked.clone(),
+                        ..requested.view.clone()
+                    };
+                    let quiet = listed.as_ref() == Some(&asked_view.sorted());
                     for story in stories {
                         let publication = (story.time, story.id.clone());
                         if story.time < seen.since
                             || seen.publications.contains(&publication)
-                            || (!requested.view.symbols.is_empty()
+                            || (!asked.is_empty()
                                 && !story.symbols.is_empty()
-                                && !story
-                                    .symbols
-                                    .iter()
-                                    .any(|symbol| requested.view.symbols.contains(symbol)))
+                                && !story.symbols.iter().any(|symbol| asked.contains(symbol)))
                         {
                             continue;
                         }
@@ -642,10 +738,7 @@ impl NewsPanel {
                         notification.symbol = story
                             .symbols
                             .iter()
-                            .find(|symbol| {
-                                requested.view.symbols.is_empty()
-                                    || requested.view.symbols.contains(symbol)
-                            })
+                            .find(|symbol| asked.is_empty() || asked.contains(symbol))
                             .cloned();
                         notification.target = Some(NotificationTarget::Story(story.id.clone()));
                         self.notifications.push(notification);
@@ -817,7 +910,7 @@ impl NewsPanel {
                 .show(ui)
                 .clicked();
         });
-        let market = self.market;
+        let scope = (self.market, self.watchlist.clone());
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), 24.0),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -829,15 +922,62 @@ impl NewsPanel {
                     .clicked()
                 {
                     self.market = true;
+                    self.watchlist = None;
+                }
+                if !self.watchlists.is_empty() || self.watchlist.is_some() {
+                    // A chosen list the host does not offer keeps its key as the label.
+                    let label = match &self.watchlist {
+                        Some(key) => self
+                            .watchlists
+                            .iter()
+                            .find(|(offered, ..)| offered == key)
+                            .map_or(key, |(_, name, _)| name)
+                            .clone(),
+                        None => l10n::text(ui.ctx(), "Watchlists"),
+                    };
+                    // Selected while its list is the scope, as the symbol is.
+                    let listed = self.watchlist.is_some();
+                    let mut picked = None;
+                    ui.push_id("news_watchlists", |ui| {
+                        let button = ui.add(
+                            egui::Button::new((
+                                label.as_str(),
+                                icons::CHEVRON_DOWN.as_image_square(16.0),
+                            ))
+                            .frame_when_inactive(listed)
+                            .stroke(egui::Stroke::NONE)
+                            .selected(listed)
+                            .image_tint_follows_text_color(true)
+                            .min_size(egui::vec2(0.0, 24.0))
+                            .truncate(),
+                        );
+                        egui::Popup::menu(&button).show(|ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(ui.spacing().combo_height)
+                                .show(ui, |ui| {
+                                    for (key, name, _) in &self.watchlists {
+                                        let on = self.watchlist.as_ref() == Some(key);
+                                        if ui.selectable_label(on, name.as_str()).clicked() {
+                                            picked = Some(key.clone());
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    if picked.is_some() {
+                        self.watchlist = picked;
+                        self.market = false;
+                    }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let followed = !self.market && self.watchlist.is_none();
                     if let Some(symbol) = &self.symbol
                         && ui
                             .add(
                                 egui::Button::new(l10n::text(ui.ctx(), symbol))
-                                    .frame_when_inactive(!self.market)
+                                    .frame_when_inactive(followed)
                                     .stroke(egui::Stroke::NONE)
-                                    .selected(!self.market)
+                                    .selected(followed)
                                     .min_size(egui::vec2(0.0, 24.0))
                                     .truncate(),
                             )
@@ -845,6 +985,7 @@ impl NewsPanel {
                             .clicked()
                     {
                         self.market = false;
+                        self.watchlist = None;
                     }
                 });
             },
@@ -856,9 +997,10 @@ impl NewsPanel {
             self.countries.clone(),
             self.markets.clone(),
         );
+        let followed = !self.market && self.watchlist.is_none();
         let offered =
             !(self.topics.is_empty() && self.providers.is_empty() && self.countries.is_empty())
-                || (!self.more_symbols.is_empty() && !self.market)
+                || (!self.more_symbols.is_empty() && followed)
                 || (!self.markets.is_empty() && self.market);
         if offered {
             ui.horizontal_wrapped(|ui| {
@@ -895,7 +1037,7 @@ impl NewsPanel {
                     ),
                 ] {
                     if choices.is_empty()
-                        || (id == "news_symbols" && self.market)
+                        || (id == "news_symbols" && !followed)
                         || (id == "news_markets" && !self.market)
                     {
                         continue;
@@ -922,7 +1064,7 @@ impl NewsPanel {
             refresh |= self.show_views(ui);
         }
         if refresh
-            || market != self.market
+            || scope != (self.market, self.watchlist.clone())
             || before
                 != (
                     self.more_symbols.clone(),
@@ -1195,8 +1337,8 @@ impl NewsPanel {
                     self.alert_errors.insert(name.clone(), error);
                 }
                 self.alert_requests
-                    .retain(|_, (pending, _)| pending != &name);
-                for (pending, _) in self.alert_requests.values_mut() {
+                    .retain(|_, (pending, ..)| pending != &name);
+                for (pending, ..) in self.alert_requests.values_mut() {
                     if *pending == old {
                         pending.clone_from(&name);
                     }
@@ -1243,7 +1385,7 @@ impl NewsPanel {
         if changed {
             let alerts = self.views().alerts;
             self.alert_requests
-                .retain(|_, (name, alert)| alerts.get(name) == Some(alert));
+                .retain(|_, (name, alert, _)| alerts.get(name) == Some(alert));
             self.alert_errors
                 .retain(|name, _| alerts.get(name).is_some_and(|alert| alert.active));
             self.alert_seen.retain(|name, _| {
@@ -1296,6 +1438,14 @@ fn offer(choices: &mut Vec<(String, bool)>, values: impl IntoIterator<Item = Str
 /// The values the user ticked.
 fn chosen(choices: &[(String, bool)]) -> impl Iterator<Item = &String> {
     choices.iter().filter(|(_, on)| *on).map(|(value, _)| value)
+}
+
+/// The members of the watchlist `key` among the offered `lists`, if offered.
+fn members<'a>(lists: &'a [(String, String, Vec<String>)], key: &str) -> Option<&'a [String]> {
+    lists
+        .iter()
+        .find(|(offered, ..)| offered == key)
+        .map(|(.., members)| members.as_slice())
 }
 
 /// The publication time in `zone`, with its offset on that date, and the source.
@@ -2061,5 +2211,131 @@ mod tests {
             [crypto.clone(), crypto],
             "the view's and the alert's"
         );
+    }
+
+    /// Guards the watchlist scope: the list's members are asked in list order and the followed
+    /// symbol no longer asks; a view saves the list's key, so a renamed list with new members is
+    /// still followed, by an alert and by a restored panel; an empty list asks for nothing rather
+    /// than for the whole market.
+    #[test]
+    fn a_watchlist_scope_follows_its_current_members() {
+        let list = |name: &str, symbols: &str| {
+            let mut list = Watchlist::from_text(name, symbols);
+            list.id = "w1".into();
+            list
+        };
+        let feed = Arc::new(Feed::default());
+        let documents = Arc::new(Documents::default());
+        let mut panel = NewsPanel::new();
+        panel.set_symbol("AAA");
+        panel.set_watchlists([&list("Tech", "MSFT,AAPL")]);
+        panel.set_storage(documents.clone());
+        panel.set_feed(feed.clone());
+        // The symbols of each request since the last call.
+        let symbols = || -> Vec<Vec<String>> {
+            std::mem::take(&mut *feed.0.lock().unwrap())
+                .into_iter()
+                .map(|(query, _)| query.symbols)
+                .collect()
+        };
+        let stored = || {
+            let document = documents.0.lock().unwrap()["news"].clone();
+            let mut document: serde_json::Value = serde_json::from_str(&document).unwrap();
+            document["template"].take()
+        };
+        let mut h = Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, panel: &mut NewsPanel| {
+                    panel.poll(ui.ctx());
+                    panel.show(ui);
+                },
+                panel,
+            );
+        h.run_steps(3);
+        assert_eq!(symbols(), [["AAA"]]);
+        for label in ["Watchlists", "Tech"] {
+            h.get_by_label(label).click();
+            h.run_steps(3);
+        }
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(symbols(), [["MSFT", "AAPL"]]);
+        h.state_mut().set_symbol("BBB");
+        h.run_steps(3);
+        assert!(symbols().is_empty());
+
+        *h.state_mut().name.query_mut() = "Mine".into();
+        h.run_steps(3);
+        h.get_by_label("Create alert").click();
+        h.run_steps(3);
+        assert_eq!(
+            stored()["views"]["Mine"],
+            json!({
+                "market": false,
+                "symbols": [],
+                "topics": [],
+                "providers": [],
+                "countries": [],
+                "watchlist": "w1",
+            })
+        );
+        let alert = stored()["alerts"]["Mine"]["view"].clone();
+        assert_eq!(alert["symbols"], json!(["MSFT", "AAPL"]));
+        assert_eq!(alert["watchlist"], "w1");
+
+        // Shown on the followed symbol, the alert notifies; renamed with new members, the list
+        // is still the alert's.
+        h.get_by_label("BBB").click();
+        h.run_steps(3);
+        symbols();
+        h.state_mut().set_watchlists([&list("Tech 2", "MSFT,NVDA")]);
+        h.run_steps(3);
+        let requests = std::mem::take(&mut *feed.0.lock().unwrap());
+        let asked: Vec<_> = requests
+            .iter()
+            .map(|(query, _)| query.symbols.clone())
+            .collect();
+        assert_eq!(asked, [vec!["BBB"], vec!["MSFT", "NVDA"]]);
+        let mut story = NewsStory::new("n1", Utc::now(), "Chips");
+        story.symbols = vec!["NVDA".into()];
+        for (_, reply) in requests {
+            reply.send(Ok(vec![story.clone()]));
+        }
+        h.run_steps(3);
+        let notifications = h.state_mut().take_notifications();
+        let delivered: Vec<_> = notifications
+            .iter()
+            .map(|entry| (entry.symbol.as_deref(), entry.title.as_str()))
+            .collect();
+        assert_eq!(delivered, [(Some("NVDA"), "Mine")]);
+
+        for label in ["Watchlists", "Tech 2"] {
+            h.get_by_label(label).click();
+            h.run_steps(3);
+        }
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        let requests = std::mem::take(&mut *feed.0.lock().unwrap());
+        assert_eq!(requests[0].0.symbols, ["MSFT", "NVDA"]);
+        for (_, reply) in requests {
+            reply.send(Ok(vec![story.clone()]));
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().stories, [story]);
+        h.state_mut().set_watchlists([&list("Tech 2", "")]);
+        h.run_steps(3);
+        assert!(symbols().is_empty());
+        assert!(h.state().stories.is_empty() && !h.state().loading);
+
+        let mut restored = NewsPanel::new();
+        restored.set_watchlists([&list("Tech 2", "MSFT,NVDA")]);
+        restored.set_storage(documents);
+        restored.set_feed(feed.clone());
+        symbols();
+        for _ in 0..3 {
+            restored.poll(&egui::Context::default());
+        }
+        assert_eq!(symbols(), [["MSFT", "NVDA"], ["MSFT", "NVDA"]]);
     }
 }
