@@ -958,10 +958,10 @@ fn derived_caption(study: &dyn Indicator) -> String {
         // restored studies keep their caption.
         .filter(|input| {
             input.is_shown(&inputs)
-                // Leave Time aggregation, the Original fork and the tick rule out to keep earlier captions.
+                // Leave these choices out at their original default to keep earlier captions.
                 && (!matches!(
                     input.id.as_str(),
-                    "aggregation" | "fork_type" | "classification"
+                    "aggregation" | "fork_type" | "classification" | "gamma_weight"
                 ) || input.value != InputValue::Choice(0))
                 && !input.style
                 && !matches!(
