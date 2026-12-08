@@ -21,9 +21,9 @@
 //! candidate is developing: its lines are output on every bar from the bar it is found until it
 //! is confirmed, replaced or ends. The wedge is confirmed on the first bar that closes below the
 //! lower line of a rising wedge or above the upper line of a falling one. It ends without
-//! confirmation when the close leaves it on the other side, when the lines meet, or after
-//! `max_bars` bars from the first anchor. A confirmed wedge consumes its pivots, so the next
-//! candidate needs new ones.
+//! confirmation when the close leaves it on the other side, when its lines meet before a close
+//! leaves it, or after `max_bars` bars from the first anchor. A confirmed wedge consumes its
+//! pivots, so the next candidate needs new ones.
 //!
 //! A wedge that broke out projects a target the wedge's starting width beyond the broken line,
 //! below it for a rising wedge and above it for a falling one. From the next bar, a low (high)
@@ -622,7 +622,10 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                 } else {
                     bar.close < lower
                 };
-                if broke {
+                // Lines that have met end the wedge; an overflowing line value meets nothing.
+                if upper.is_finite() && lower.is_finite() && upper <= lower {
+                    state.candidate = None;
+                } else if broke {
                     let level = if RISING { lower } else { upper };
                     let height = candidate.upper.at(first) - candidate.lower.at(first);
                     let target = if RISING {
@@ -663,7 +666,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                     row[..3].copy_from_slice(&[upper, lower, level]);
                     state.candidate = None;
                     state.swings.pivots.clear();
-                } else if upper <= lower || x - first > self.max_bars as f64 {
+                } else if x - first > self.max_bars as f64 {
                     state.candidate = None;
                 } else if left_other_side {
                     #[cfg(feature = "drawings")]
@@ -2411,5 +2414,38 @@ mod tests {
             #[cfg(feature = "drawings")]
             assert_eq!(all_history.drawings().len(), 3, "{}", all_history.name());
         }
+    }
+
+    /// Closes along straight legs of 5 bars between `anchors`.
+    fn legs(anchors: &[f64]) -> Vec<f64> {
+        let mut closes = vec![anchors[0]];
+        for pair in anchors.windows(2) {
+            closes.extend((1..=5).map(|i| pair[0] + (pair[1] - pair[0]) * f64::from(i) / 5.0));
+        }
+        closes
+    }
+
+    /// The bars on which `wedge` breaks out.
+    fn breakouts<const RISING: bool>(wedge: &Wedge<RISING>, bars: &[Bar]) -> Vec<usize> {
+        let mut wedge = wedge.clone();
+        wedge.calculate(bars);
+        (0..bars.len())
+            .filter(|&bar| wedge.alert_condition(3, bar) == Some(true))
+            .collect()
+    }
+
+    /// A wedge through lows of 100 and 106 and highs of 110 and 111 has lines meeting at bar 24,
+    /// before its last pivot is known on bar 25: it ends without a breakout, in a full
+    /// calculation and bar by bar, and so does its falling mirror.
+    #[test]
+    fn wedges_end_where_their_lines_meet() {
+        let mut closes = legs(&[104.0, 100.0, 110.0, 106.0, 111.0]);
+        closes.resize(41, 110.0);
+        let mirrored: Vec<f64> = closes.iter().map(|c| 260.0 - c).collect();
+        let (rising, falling) = (RisingWedge::default(), FallingWedge::default());
+        assert!(breakouts(&rising, &flat_bars(&closes)).is_empty());
+        assert!(breakouts(&falling, &flat_bars(&mirrored)).is_empty());
+        super::super::assert_replay_matches_batch(&rising, &flat_bars(&closes));
+        super::super::assert_replay_matches_batch(&falling, &flat_bars(&mirrored));
     }
 }

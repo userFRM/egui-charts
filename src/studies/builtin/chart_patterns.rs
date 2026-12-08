@@ -558,7 +558,8 @@ impl Candidate {
     fn resolve(&self, close: f64, seq: usize) -> Option<Outcome> {
         let upper = self.upper.at(seq);
         let lower = self.lower.at(seq);
-        if seq - self.anchors[0].position > self.max_length || (self.from == 2 && upper <= lower) {
+        // Lines that have met leave nothing to break out of.
+        if seq - self.anchors[0].position > self.max_length || upper <= lower {
             Some(Outcome::Expire)
         } else if close > upper {
             Some(self.on_up)
@@ -1697,7 +1698,8 @@ impl State {
 /// A line through two pivots is projected forward. A formation is confirmed on the first bar
 /// from the one that completes it onward whose close lies beyond its breakout boundary, and
 /// fails if the close first crosses the opposite guard. A formation still waiting for a break
-/// is dropped once older than `max_length` bars. A bar with a non-finite price is skipped as if absent, and lengths
+/// is dropped once older than `max_length` bars, and one whose lines have met before a close broke
+/// out ends on that bar. A bar with a non-finite price is skipped as if absent, and lengths
 /// count the other bars. Every rule reads bars up to the current bar only, so results
 /// on a prefix of the history equal those of the full history up to that bar.
 ///
@@ -2829,7 +2831,7 @@ mod tests {
     }
 
     const BULL_FLAG: [f64; 7] = [105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 135.0];
-    const BULL_PENNANT: [f64; 7] = [105.0, 100.0, 130.0, 118.0, 125.0, 121.0, 135.0];
+    const BULL_PENNANT: [f64; 7] = [105.0, 100.0, 130.0, 118.0, 125.0, 120.0, 135.0];
     const RECTANGLE: [f64; 6] = [105.0, 110.0, 100.0, 110.5, 100.5, 115.0];
     const ASCENDING: [f64; 6] = [105.0, 110.0, 100.0, 110.5, 103.0, 116.0];
     const SYMMETRICAL: [f64; 6] = [106.0, 112.0, 100.0, 109.0, 103.0, 114.0];
@@ -4150,13 +4152,7 @@ mod tests {
                 .collect()
         };
         // The later upper line moves 1.5 across bars 10..25, beyond a tenth of the 12.5 height.
-        assert_eq!(
-            signature(&formations),
-            [
-                (RisingWedge, Bearish, 26),
-                (SymmetricalTriangle, Bearish, 28),
-            ]
-        );
+        assert_eq!(signature(&formations), [(RisingWedge, Bearish, 26)]);
         assert_eq!(
             formations[0].anchors,
             [(5, 110.0), (10, 102.0), (15, 114.0), (20, 108.0)]
@@ -4172,16 +4168,13 @@ mod tests {
         assert_eq!(all.plot_text(1, 26).as_deref(), Some("RW"));
         assert_eq!(all.plot_tooltip(1, 26).as_deref(), Some("Rising Wedge"));
         assert_eq!(all.values().value(1, 26), Some(bars[26].high));
-        assert_eq!(all.plot_text(1, 28).as_deref(), Some("STR"));
+        assert_eq!(all.plot_text(1, 28), None);
         assert_eq!(
             signature(&confirmed(
                 &mut all_patterns(),
                 &path(&mirror(&RISING_WEDGE))
             )),
-            [
-                (FallingWedge, Bullish, 26),
-                (SymmetricalTriangle, Bullish, 28),
-            ]
+            [(FallingWedge, Bullish, 26)]
         );
         // A parallel rising channel breaking down is no rising wedge.
         assert!(
@@ -5329,5 +5322,110 @@ mod tests {
             [25]
         );
         assert_eq!(marked(restored_fresh.as_mut(), &cup_bars, 0, "CH"), [41]);
+    }
+
+    /// A bar of one price at minute `at`.
+    fn flat_bar(at: usize, price: f64) -> Bar {
+        Bar::new(
+            Utc.timestamp_opt(at as i64 * 60, 0).unwrap(),
+            price,
+            price,
+            price,
+            price,
+            1.0,
+        )
+    }
+
+    /// A formation whose lines meet before a close breaks them ends there, without a breakout
+    /// mark, target or alert, in a full calculation and bar by bar. The Bull Pennant through 100,
+    /// 130, 118, 125 and 121 at bars 5 to 25 has lines meeting at bar 26.875, but its last pivot is
+    /// known on bar 30, where its upper line lies at 120 under its lower one at 122.5; its mirror,
+    /// a symmetrical triangle through 112, 100, 109 and 106 (lines meeting at 21.67) and a rising
+    /// wedge through 100, 110, 106 and 111 (meeting at 24), known on bar 25, and their mirrors do
+    /// the same. Until its lines meet, a developing pennant is drawn to the last bar.
+    #[test]
+    fn formations_end_where_their_lines_meet() {
+        use FormationKind::*;
+        let tail = |anchors: &[f64], close: f64| {
+            let mut bars = path(anchors);
+            while bars.len() <= 40 {
+                bars.push(flat_bar(bars.len(), close));
+            }
+            bars
+        };
+        let wedges = || ChartPatterns::all().with_patterns(|label| label.ends_with("Wedge"));
+        let only: fn(FormationKind) -> ChartPatterns = ChartPatterns::only;
+        let pennant = [105.0, 100.0, 130.0, 118.0, 125.0, 121.0];
+        let triangle = [106.0, 112.0, 100.0, 109.0, 106.0];
+        let wedge = [104.0, 100.0, 110.0, 106.0, 111.0];
+        let rows: Vec<(&str, Vec<Bar>, ChartPatterns)> = vec![
+            ("bull pennant", tail(&pennant, 121.2), only(BullPennant)),
+            (
+                "bear pennant",
+                tail(&mirror(&pennant), 138.8),
+                only(BearPennant),
+            ),
+            (
+                "symmetrical triangle",
+                tail(&triangle, 107.0),
+                only(SymmetricalTriangle),
+            ),
+            (
+                "mirrored symmetrical triangle",
+                tail(&mirror(&triangle), 153.0),
+                only(SymmetricalTriangle),
+            ),
+            ("rising wedge", tail(&wedge, 110.0), wedges()),
+            ("falling wedge", tail(&mirror(&wedge), 150.0), wedges()),
+        ];
+        for (label, bars, study) in rows {
+            let mut full = study.clone();
+            let formations = found(&mut full, &bars);
+            assert!(
+                formations
+                    .iter()
+                    .all(|f| f.status == FormationStatus::InProgress),
+                "{label}: {formations:?}"
+            );
+            for bar in 0..bars.len() {
+                assert_eq!(
+                    full.alert_condition(3, bar),
+                    Some(false),
+                    "{label}: breakout on {bar}"
+                );
+                assert_eq!(
+                    full.plot_text(0, bar),
+                    None,
+                    "{label}: bullish mark on {bar}"
+                );
+                assert_eq!(
+                    full.plot_text(1, bar),
+                    None,
+                    "{label}: bearish mark on {bar}"
+                );
+            }
+            super::super::assert_replay_matches_batch(&study, &bars);
+        }
+
+        // With 120 for the last low the lines meet at bar 28.57: the pennant known on bar 28
+        // develops there, drawn to that bar, and ends on bar 29.
+        let mut bars = path(&BULL_PENNANT[..6]);
+        for at in 26..30 {
+            bars.push(flat_bar(at, 120.8));
+        }
+        let pennants = |bars: &[Bar]| -> Vec<Formation> {
+            found(&mut continuation(), bars)
+                .into_iter()
+                .filter(|f| f.kind == BullPennant)
+                .collect()
+        };
+        let developing = pennants(&bars[..29]);
+        assert_eq!(developing.len(), 1);
+        assert_eq!(developing[0].status, FormationStatus::Developing);
+        assert!(
+            developing[0].boundaries.iter().all(|b| b[1].0 == 28),
+            "{developing:?}"
+        );
+        assert_eq!(pennants(&bars), []);
     }
 }
