@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Options Volume Profile can draw the cumulative net gamma exposure by strike for the selected expiries in Gamma exposure mode, using the selected weight. The curve is off by default, including in saved studies, and stops before a strike whose contribution is unknown. ([#4931](https://github.com/userFRM/egui-charts/issues/4931))
+
 - Hosts can supply an exact UTC cutoff for each expiry in Options Volume Profile. The implied-volatility band uses the time left until that instant, and both expected-move methods hide the band at expiry. Date-only inputs still use the next UTC midnight. ([#4845](https://github.com/userFRM/egui-charts/issues/4845))
 
 - Layout storage can now copy host-owned data from the original layout name when writing a renamed layout. Existing stores keep their save behavior; revision checks still apply to the destination and deleting the source still waits for sharing.
