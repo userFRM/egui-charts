@@ -1426,7 +1426,7 @@ mod tests {
                             theme.chart.candle_up.r(),
                             theme.chart.candle_up.g(),
                             theme.chart.candle_up.b(),
-                            51,
+                            26,
                         ),
                     ),
                     (
@@ -1436,7 +1436,7 @@ mod tests {
                             theme.chart.candle_down.r(),
                             theme.chart.candle_down.g(),
                             theme.chart.candle_down.b(),
-                            51,
+                            26,
                         ),
                     ),
                     (
