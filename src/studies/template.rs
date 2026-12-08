@@ -1718,6 +1718,19 @@ impl StudyTemplate {
                     .push(("legacy_value_area".to_owned(), InputValue::Toggle(true)));
                 changed = true;
             }
+            // Session and periodic studies saved before extended levels ended at their price end
+            // them at the first bar trading in their row.
+            if matches!(
+                study,
+                "Vol Profile Session" | "Vol Profile Session HD" | "Vol Profile Periodic"
+            ) && declares("legacy_level_rows")
+                && !has("legacy_level_rows")
+            {
+                template
+                    .inputs
+                    .push(("legacy_level_rows".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
             // Session profiles saved before candles became their default source kept executions.
             if matches!(study, "Vol Profile Session" | "Vol Profile Session HD")
                 && declares("volume_source")
@@ -4521,6 +4534,16 @@ mod tests {
                     ("sessions", Choice(0)),
                     ("hours_only", Toggle(false)),
                     ("row_ticks", Length(0)),
+                    ("legacy_level_rows", Toggle(true)),
+                ],
+            ),
+            // Saved before extended levels ended at their price.
+            (
+                "Vol Profile Session HD",
+                vec![("sessions", Choice(0))],
+                vec![
+                    ("sessions", Choice(0)),
+                    ("legacy_level_rows", Toggle(true)),
                 ],
             ),
             // Saved when the deviation took any number from 0 up: restored at the nearer bound.
@@ -4805,6 +4828,7 @@ mod tests {
                     ("restart_yearly", Toggle(false)),
                     ("legacy_clock_periods", Toggle(true)),
                     ("row_ticks", Length(0)),
+                    ("legacy_level_rows", Toggle(true)),
                 ],
             )
         });
@@ -5421,9 +5445,12 @@ mod tests {
                 .collect()
         };
         // Saved before minute and hour periods restarted each year: 30-hour profiles still
-        // span the year end.
+        // span the year end, and extended levels still end in their row.
         let periodic: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile Periodic","inputs":[["row_count",{"Length":24}],["value_area",{"Number":70.0}],["row_size",{"Number":0.0}],["row_ticks",{"Length":0}],["whole_tick_rows",{"Toggle":true}],["display",{"Choice":1}],["source_interval",{"Timeframe":null}],["feed_source",{"Toggle":true}],["advertised_source",{"Toggle":true}],["candle_sides",{"Toggle":false}],["exact_opacity",{"Toggle":false}],["period_count",{"Length":30}],["period",{"Choice":9}],["restart_yearly",{"Toggle":true}],["width",{"Number":30.0}],["extend_poc",{"Toggle":false}],["extend_vah",{"Toggle":false}],["extend_val",{"Toggle":false}],["show_rows",{"Toggle":true}],["up_color",{"Color":[0,81,91,110]}],["down_color",{"Color":[101,13,43,110]}],["va_up_color",{"Color":[0,120,136,163]}],["va_down_color",{"Color":[149,19,63,163]}],["show_poc",{"Toggle":true}],["poc_color",{"Color":[64,254,0,128]}],["show_vah",{"Toggle":false}],["vah_color",{"Color":[64,254,0,128]}],["show_val",{"Toggle":false}],["val_color",{"Color":[64,254,0,128]}],["placement",{"Choice":0}],["show_values",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfilePeriodic.html","plots":[{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedStepLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,10,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
         let mut periodic = periodic.create().unwrap();
+        assert!(periodic.inputs().iter().any(|input| {
+            input.id == "legacy_level_rows" && input.value == InputValue::Toggle(true)
+        }));
         periodic.set_timeframe(Timeframe::Hour1);
         periodic.calculate(&hourly("2025-12-30T00:00:00Z".parse().unwrap(), 80));
         assert_eq!(

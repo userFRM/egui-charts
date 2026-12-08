@@ -103,6 +103,9 @@ struct ProfileStudy {
     extend: [bool; 3],
     previous_levels: bool,
     untested_poc: bool,
+    /// Extended levels end at the first later bar trading in their row, as studies saved before
+    /// they ended at their price did.
+    legacy_level_rows: bool,
     level_labels: bool,
     display: ProfileDisplay,
     start_time: f64,
@@ -268,7 +271,8 @@ impl Level {
     /// Whether `bar` trades in the level's row, or for the value area high on the row's top
     /// edge, where its line lies. Prices fall in rows as the profile binned its volume. A bar
     /// without volume, such as the one a heartbeat opens, traded nowhere, and a bar with a NaN
-    /// high or low trades in no row.
+    /// high or low trades in no row. Studies saved before levels ended at their price end them
+    /// with this.
     fn touched_by(&self, bar: &Bar) -> bool {
         let (low, on_edge) = grid_row(self.grid.0, self.grid.1, bar.low);
         let high = grid_row(self.grid.0, self.grid.1, bar.high).0;
@@ -280,17 +284,25 @@ impl Level {
                     && self.row < high)
     }
 
-    /// Whether `bar` trades at the price in the middle of the level's row. Prices are placed
-    /// on the grid in half rows, as `touched_by` places them in rows, so a bar reaching the
-    /// middle at a tick ends the level whichever way its computed price rounds.
-    fn traded_at_middle(&self, bar: &Bar) -> bool {
+    /// Whether `bar`'s low-to-high range reaches the level's price: the middle of its row for the
+    /// point of control, the row's top edge for the value area high and its bottom edge for the
+    /// value area low. Prices are placed on the grid in half rows, as `touched_by` places them in
+    /// rows, so a bar reaching the price at a tick ends the level whichever way its computed price
+    /// rounds. A bar without volume, or with a NaN high or low, trades nowhere.
+    fn reached_by(&self, bar: &Bar) -> bool {
+        let target = 2.0 * self.row
+            + match self.kind {
+                ProfileLevelKind::ValueAreaLow => 0.0,
+                ProfileLevelKind::PointOfControl => 1.0,
+                ProfileLevelKind::ValueAreaHigh => 2.0,
+            };
         let half = |price| grid_row(self.grid.0, self.grid.1 / 2.0, price);
-        let (middle, (low, on_edge), high) = (2.0 * self.row + 1.0, half(bar.low), half(bar.high));
+        let ((low, on_edge), high) = (half(bar.low), half(bar.high));
         bar.volume > 0.0
             && bar.low.is_finite()
             && bar.high.is_finite()
-            && (low < middle || low == middle && on_edge)
-            && middle <= high.0
+            && (low < target || low == target && on_edge)
+            && target <= high.0
     }
 }
 
@@ -411,6 +423,7 @@ impl ProfileStudy {
             extend: [false; 3],
             previous_levels: false,
             untested_poc: false,
+            legacy_level_rows: false,
             level_labels: false,
             display: ProfileDisplay::UpDown,
             start_time: -8e15,
@@ -831,6 +844,15 @@ impl ProfileStudy {
                     InputKind::Toggle,
                 ));
             }
+            inputs.push(
+                StudyInput::new(
+                    "legacy_level_rows",
+                    "Extended levels end in their row",
+                    InputValue::Toggle(self.legacy_level_rows),
+                    InputKind::Toggle,
+                )
+                .shown_when("extend_poc", Vec::new()),
+            );
         }
         if self.kind == Kind::Session {
             for (id, label, on) in [
@@ -1053,6 +1075,7 @@ impl ProfileStudy {
             ("width", InputValue::Number(v)) => self.width = v / 100.0,
             ("previous_levels", InputValue::Toggle(v)) => self.previous_levels = v,
             ("untested_poc", InputValue::Toggle(v)) => self.untested_poc = v,
+            ("legacy_level_rows", InputValue::Toggle(v)) => self.legacy_level_rows = v,
             ("level_labels", InputValue::Toggle(v)) => self.level_labels = v,
             ("extend_poc", InputValue::Toggle(v)) => self.extend[0] = v,
             ("extend_vah", InputValue::Toggle(v)) => self.extend[1] = v,
@@ -2360,8 +2383,8 @@ impl ProfileStudy {
     }
 
     /// The levels of finished profiles that reach into `visible`, each from the bar after its
-    /// profile to the first later bar that touches it (see [`Level::touched_by`]), or to the last
-    /// bar.
+    /// profile to the first later bar whose range reaches its price (see [`Level::reached_by`]),
+    /// or to the last bar.
     fn levels(&self, visible: Range<usize>) -> Vec<ProfileLevel> {
         self.level_plots(visible)
             .into_iter()
@@ -2438,10 +2461,12 @@ impl ProfileStudy {
                     level.touch = self.data[from..]
                         .iter()
                         .position(|bar| {
-                            if self.untested_poc && level.kind == ProfileLevelKind::PointOfControl {
-                                level.traded_at_middle(bar)
-                            } else {
+                            let untested =
+                                self.untested_poc && level.kind == ProfileLevelKind::PointOfControl;
+                            if self.legacy_level_rows && !untested {
                                 level.touched_by(bar)
+                            } else {
+                                level.reached_by(bar)
                             }
                         })
                         .map(|i| from + i);
@@ -3053,10 +3078,11 @@ mod tests {
         }
     }
 
-    /// Finished session and periodic levels survive untouched sessions, end at independent
-    /// row revisits and stay consistent through corrections, appends, recomputes and eviction.
+    /// Finished session and periodic levels survive untouched sessions, end at the first later
+    /// bar whose range reaches their price and stay consistent through corrections, appends,
+    /// recomputes and eviction.
     #[test]
-    fn finished_profiles_extend_their_levels_to_the_first_bar_trading_in_their_row() {
+    fn finished_profiles_extend_their_levels_until_a_bar_reaches_their_price() {
         use crate::data::ProfileLevelKind::{
             PointOfControl as P, ValueAreaHigh as H, ValueAreaLow as V,
         };
@@ -3160,7 +3186,7 @@ mod tests {
                         time: bars[2].time + TimeDelta::hours(1),
                         ..bars[3].clone()
                     },
-                    vec![(P, 101.0, 4..6), (H, 104.0, 4..5), (V, 100.0, 4..6)],
+                    vec![(P, 101.0, 4..6), (H, 104.0, 4..5), (V, 100.0, 4..7)],
                 ),
             ] {
                 study.calculate(&bars);
@@ -3220,7 +3246,7 @@ mod tests {
                 vec![
                     (P, 101.0, 2..5),
                     (H, 104.0, 2..3),
-                    (V, 100.0, 2..5),
+                    (V, 100.0, 2..6),
                     (P, 103.0, 4..6),
                     (H, 104.0, 4..6),
                     (V, 102.0, 4..6),
@@ -3228,7 +3254,7 @@ mod tests {
             );
         }
         // The first finished session has no levels if retained executions miss its first bar.
-        // With all executions, its two-tick rows put the POC at 100.5 and end it at bar 5.
+        // With all executions, its two-tick rows put the POC at 100.5, which no later bar reaches.
         for skip in [0, 1] {
             let mut study = VolProfileSession::new(24);
             study.set_timeframe(Timeframe::Hour1);
@@ -3260,37 +3286,52 @@ mod tests {
             );
             let got = levels(&study, 0..7);
             if skip == 0 {
-                assert_eq!(got, vec![(P, 100.5, 3..6), (P, 102.5, 5..7)]);
+                assert_eq!(got, vec![(P, 100.5, 3..7), (P, 102.5, 5..7)]);
             } else {
                 assert_eq!(got, vec![(P, 102.5, 5..7)]);
             }
         }
         // With cent rows, a row edge computed from the profile's low can round a few steps off
         // the traded price it stands for. Day one trades only at its first price and day two
-        // only at its second, which ends day one's levels in that row or on that line. A second
-        // bar without volume or with a NaN high trades nowhere.
-        for (first, (low, high, volume), wanted) in [
+        // only in its second range, which ends day one's levels it reaches, or under the row rule
+        // of older saves those in its row. A second bar without volume or with a NaN high trades
+        // nowhere.
+        for (first, (low, high, volume), wanted, legacy) in [
             (
                 32.01,
                 (32.02, 32.02, 1.0),
+                vec![(P, 1..3), (H, 1..2), (V, 1..3)],
                 vec![(P, 1..3), (H, 1..2), (V, 1..3)],
             ),
             (
                 32.16,
                 (32.16, 32.16, 1.0),
+                vec![(P, 1..3), (H, 1..3), (V, 1..2)],
                 vec![(P, 1..2), (H, 1..2), (V, 1..2)],
             ),
             (
                 32.16,
                 (32.16, 32.16, 0.0),
                 vec![(P, 1..3), (H, 1..3), (V, 1..3)],
+                vec![(P, 1..3), (H, 1..3), (V, 1..3)],
             ),
             (
                 32.01,
                 (32.02, f64::NAN, 1.0),
                 vec![(P, 1..3), (H, 1..3), (V, 1..3)],
+                vec![(P, 1..3), (H, 1..3), (V, 1..3)],
             ),
-        ] {
+            (
+                32.01,
+                (32.018, 32.019, 1.0),
+                vec![(P, 1..3), (H, 1..3), (V, 1..3)],
+                vec![(P, 1..2), (H, 1..2), (V, 1..2)],
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(first, second, wanted, legacy)| {
+            [(first, second, wanted, false), (first, second, legacy, true)]
+        }) {
             let bars: Vec<_> = [
                 (first, first, first, 1.0),
                 (low, high, low, volume),
@@ -3309,6 +3350,11 @@ mod tests {
             for id in ["extend_poc", "extend_vah", "extend_val"] {
                 study.set_input(id, InputValue::Toggle(true)).unwrap();
             }
+            if legacy {
+                study
+                    .set_input("legacy_level_rows", InputValue::Toggle(true))
+                    .unwrap();
+            }
             study.calculate(&bars);
             let got: Vec<_> = study
                 .profile_levels(0..3)
@@ -3318,7 +3364,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 got, wanted,
-                "{first} then {low}..{high} with volume {volume}"
+                "{first} then {low}..{high} with volume {volume}, legacy {legacy}"
             );
         }
     }
