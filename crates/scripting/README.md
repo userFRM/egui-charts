@@ -551,7 +551,16 @@ update's price, even if it no longer holds at the close. A decision that stops a
 a limit raises none, nor does any later bar of the run, and, as for any strategy, historical runs
 such as `Backtest::run` and bars before the start time raise none.
 
-`raise_alert` calls are checked in a strategy but otherwise ignored.
+In a strategy, the `raise_alert` calls of the bar a decision runs on raise one strategy alert after
+the declared conditions, with their messages one per line, through `StrategyContext::alert`. It
+alerts at the first decision of the bar whose calls run, whatever their text, so with
+recalculation on every update a message built from the forming close, as `"Close " + close`,
+alerts once with the close of that update. An empty message raises nothing, and the earlier bars a
+decision runs again raise nothing, as they place no orders. A strategy keeps no message after its
+decision, so the messages do not count against the memory limit; instead the messages of one bar
+take at most 10,000 bytes together, and a call past that is a runtime error. As for declared
+conditions, a decision that stops at a runtime error or a limit raises none, and historical runs
+and bars before the start time raise none.
 
 ## Colours and drawings
 

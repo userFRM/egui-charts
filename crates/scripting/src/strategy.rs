@@ -9,6 +9,7 @@ use crate::runtime::program::Span;
 use crate::runtime::worker::Runner;
 use crate::study::{first_change, same_bar};
 use crate::{Script, ScriptError};
+use chrono::{DateTime, Utc};
 use egui_charts::model::{Bar, OrderType, Timeframe};
 use egui_charts::strategies::{Strategy, StrategyAlertFrequency, StrategyContext};
 use egui_charts::studies::{InputValue, StudyInput};
@@ -24,7 +25,8 @@ use web_time::Instant;
 /// condition that holds on the bar, by the last of its calls there, raises a strategy alert with
 /// its message through [`StrategyContext::alert`], at most once per bar, which
 /// [`Backtest::new_alerts`](egui_charts::strategies::Backtest::new_alerts) returns in a live run.
-/// A runtime error or a time or memory limit ends the strategy's orders and alerts from that bar
+/// The `raise_alert` calls of the decided bar raise one strategy alert with their messages, one
+/// per line, at the first decision of the bar whose calls run. A runtime error or a time or memory limit ends the strategy's orders and alerts from that bar
 /// until the next run: the backtester cancels its working orders, so none fills later, and
 /// withholds the run's report with the error as its reason, through [`Strategy::failure`], and
 /// [`Script::last_error`] reports it at its line and column. Natively the script runs on a thread
@@ -44,6 +46,9 @@ pub struct ScriptStrategy {
     spent: Duration,
     /// The time of the decisions since `should_yield` last answered `true`.
     since_yield: Duration,
+    /// The open times of the newest bars whose `raise_alert` messages alerted once per bar, as
+    /// the backtester keeps the messages it notified.
+    raised: Vec<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for ScriptStrategy {
@@ -65,6 +70,7 @@ impl ScriptStrategy {
             failure: None,
             spent: Duration::ZERO,
             since_yield: Duration::ZERO,
+            raised: Vec::new(),
         }
     }
 
@@ -113,6 +119,7 @@ impl Strategy for ScriptStrategy {
         self.failure = None;
         self.spent = Duration::ZERO;
         self.since_yield = Duration::ZERO;
+        self.raised.clear();
         let last_error = self.script.last_error.lock();
         *last_error.unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -127,6 +134,8 @@ impl Strategy for ScriptStrategy {
             return;
         }
         let last = bars.len() - 1;
+        // Only the bar before the newest can still be decided again, by a fill callback.
+        let (time, keep) = (bars[last].time, bars[last.saturating_sub(1)].time);
         let limits = self.script.limits;
         if self.spent >= limits.full {
             let message = Clock::start(limits).message(Stop::Full);
@@ -230,12 +239,25 @@ impl Strategy for ScriptStrategy {
         // whose last call on the bar gave true, 0 for false and NaN where none ran.
         let spec = &self.script.compiled.spec;
         if let Some(at) = outcome.rows.len().checked_sub(spec.width()) {
-            let conditions = &outcome.rows[at + spec.plots.len()..][..spec.alerts.len()];
-            for (alert, &holds) in spec.alerts.iter().zip(conditions) {
+            let declared = spec.declared_alerts();
+            let conditions = &outcome.rows[at + spec.plots.len()..][..declared.len()];
+            for (alert, &holds) in declared.iter().zip(conditions) {
                 if holds == 1.0 {
                     let message = alert.message.as_deref().unwrap_or(&alert.name);
                     context.alert(message, StrategyAlertFrequency::OncePerBar);
                 }
+            }
+        }
+        // The decided bar's raise_alert messages, one per line, alert at the first decision of
+        // the bar whose calls run, whatever their text: a message built from the forming close
+        // changes with each update.
+        if let Some((_, message)) = outcome.raised.last().filter(|(bar, _)| *bar == last)
+            && !message.is_empty()
+        {
+            self.raised.retain(|raised| *raised >= keep);
+            if !self.raised.contains(&time) {
+                self.raised.push(time);
+                context.alert(message.as_str(), StrategyAlertFrequency::OncePerBar);
             }
         }
     }

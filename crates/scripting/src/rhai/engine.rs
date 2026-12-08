@@ -862,8 +862,8 @@ pub(crate) const HELPERS: &[Helper] = &[
         summary: "Raises the study's alert condition \"Any raise_alert call\" on this bar with \
                   message, a string that can be built from the bar's values, as \"Close \" + \
                   close. The alert dialog offers the condition after the declared ones; an alert \
-                  on it delivers the messages of the bar's calls, one per line. Ignored in a \
-                  strategy.",
+                  on it delivers the messages of the bar's calls, one per line. In a strategy it \
+                  raises a strategy alert with the bar's messages instead.",
         register: |engine, name| {
             engine.register_fn(
                 name,
@@ -881,14 +881,41 @@ pub(crate) const HELPERS: &[Helper] = &[
                     let span = span(context.call_position());
                     let raised = runtime::with(|run| {
                         run.mark(span);
-                        // A strategy checks the call and otherwise ignores it, as it does drawings.
-                        (run.spec.raises()).then(|| run.decision.is_none() && run.raise(&message))
+                        if !run.spec.raises() {
+                            return None;
+                        }
+                        if run.decision.is_none() {
+                            return Some(Ok(run.raise(&message)));
+                        }
+                        // A strategy alerts on the decided bar only: the earlier bars of a
+                        // decision run again, and their orders are dropped too. It keeps no
+                        // message after its decision, so the bar's text is bounded instead of
+                        // counted against the memory limit.
+                        if run.bar + 1 < run.columns.bars.len() {
+                            return Some(Ok(false));
+                        }
+                        let before = run.raised.as_ref().map_or(0, |raised| raised.len() + 1);
+                        if before + message.len() > MAX_STRING_SIZE {
+                            return Some(Err(format!(
+                                "raise_alert messages of one bar take at most {MAX_STRING_SIZE} \
+                                 bytes"
+                            )));
+                        }
+                        match &mut run.raised {
+                            Some(raised) => {
+                                raised.push('\n');
+                                raised.push_str(&message);
+                            }
+                            None => run.raised = Some(message),
+                        }
+                        Some(Ok(false))
                     })
                     .flatten();
                     match raised {
-                        Some(false) => Ok(()),
+                        Some(Ok(false)) => Ok(()),
                         // The memory limit stopped the run; the stop carries the report.
-                        Some(true) => Err(refused(&context, String::new())),
+                        Some(Ok(true)) => Err(refused(&context, String::new())),
+                        Some(Err(error)) => Err(refused(&context, error)),
                         None => Err(refused(
                             &context,
                             "raise_alert raises only when called as raise_alert(...) in a script \

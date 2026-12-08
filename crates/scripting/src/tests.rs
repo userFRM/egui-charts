@@ -4277,6 +4277,15 @@ fn script_orders_and_readings_reach_the_backtest() {
                 "column 1: loss takes a distance above 0; got -1.5, on bar 0",
             )),
         ),
+        // The 1429th call would make 7 * 1429 - 1 = 10002 bytes.
+        (
+            "entry(\"L\", \"long\");\nfor i in 0..2000 { raise_alert(\"abcdef\"); }",
+            Limits::default(),
+            Err((
+                2,
+                "column 20: raise_alert messages of one bar take at most 10000 bytes, on bar 0",
+            )),
+        ),
         // The backtester supplies no other histories.
         (
             "if study(\"Advance/Decline Ratio\") > 1.0 { entry(\"Long\", \"long\"); }",
@@ -4426,7 +4435,7 @@ fn script_orders_and_readings_reach_the_backtest() {
 /// A strategy script's alert calls raise strategy alerts in a live run beside its fills: on a bar
 /// whose last call of a message gives true, once however many decisions of the bar hold it, for
 /// the decided bar alone when a decision runs earlier bars again, and none from the bar of a
-/// runtime error on.
+/// runtime error on; its raise_alert messages after them.
 #[test]
 fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     // (open, close) of six one-minute bars, the high and low at the ends of the body.
@@ -4467,7 +4476,7 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
         "alert(\"Up close\", close > open)",
         "alert(\"Rising\", close > open, \"Up close\")",
     );
-    // Study-only raised messages must not add strategy alerts beside the declared conditions.
+    // The raised messages alert after the declared conditions of their decision.
     let raised = format!("{messaged}\nraise_alert(\"Close \" + close);");
     let failing = "alert(\"Up close\", close > open);\n\
                    if bar_index == 2 { entry(\"Long\", \"up\"); }";
@@ -4496,6 +4505,20 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
         (10, 4, 104.0, UP),
         (15, 5, 104.5, UP),
     ];
+    // The first decision of each bar raises its message, update 3's "Close 101.5" none, as bar 1
+    // already alerted at 101.
+    let per_bar: Raised = &[
+        (1, 0, 100.0, "Close 100.0"),
+        (1, 1, 101.0, UP),
+        (1, 1, 101.0, "Close 101.0"),
+        (4, 2, 103.0, UP),
+        (4, 2, 103.0, "Close 103.0"),
+        (7, 3, 102.0, "Close 102.0"),
+        (10, 4, 104.0, UP),
+        (10, 4, 104.0, "Close 104.0"),
+        (13, 5, 104.0, "Close 104.0"),
+        (15, 5, 104.5, UP),
+    ];
     // Bar 2's decision stops at the error after its alert call ran.
     let errored: Raised = &[(4, 1, 101.0, UP)];
     // The limit fills at 101.75 while bar 3 falls to 101.5. The decision after the fill leaves
@@ -4513,7 +4536,7 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     for (source, every_update, after_fills, expected, filled, failure) in [
         (holding, false, false, closed_only, long(103.0), None),
         (waiting, true, false, each_update, vec![], None),
-        (raised.as_str(), true, false, each_update, vec![], None),
+        (raised.as_str(), true, false, per_bar, vec![], None),
         (messaged.as_str(), true, false, each_update, vec![], None),
         (failing, false, false, errored, vec![], wrong_side),
         (dip, true, true, after_fill, long(101.75), None),
