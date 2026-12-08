@@ -443,7 +443,8 @@ impl Chart {
     }
 
     /// Moves the right offset this frame of a scroll animation; any other change of the
-    /// offset since the previous frame, by the user, the host or new data, ends it.
+    /// offset since the previous frame, by the user or the host, ends it. Data changes carry it
+    /// along (see [`carry_scroll_animation`](Self::carry_scroll_animation)).
     pub(super) fn advance_scroll_animation(&mut self, ui: &Ui) {
         let Some(mut animation) = self.scroll_animation.take() else {
             return;
@@ -468,6 +469,24 @@ impl Chart {
         animation.progress = Some((start, from, scale.right_offset_precise()));
         self.scroll_animation = Some(animation);
         ui.ctx().request_repaint();
+    }
+
+    /// Moves a running scroll animation with the view by the right offset a change of the data
+    /// made since `before`, so the bars it passes keep their place and it still ends at its
+    /// target. A scroll not yet started takes its start from the moved view anyway, and one whose
+    /// view the user or the host moved since its last frame is left to end on its next frame.
+    pub(super) fn carry_scroll_animation(&mut self, before: f64) {
+        let now = self.state.time_scale().right_offset_precise();
+        if let Some(ScrollAnimation {
+            progress: Some((_, from, last)),
+            ..
+        }) = &mut self.scroll_animation
+            && *last == before
+        {
+            *from += now - before;
+            // The offset itself, not `last` plus the move, which can differ in the last bit.
+            *last = now;
+        }
     }
 
     /// Scrolls to `offset`, or to the live edge for `None`.
