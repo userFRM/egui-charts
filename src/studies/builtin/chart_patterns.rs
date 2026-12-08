@@ -363,9 +363,10 @@ struct Config {
     /// low, and a head and shoulders fails on a close beyond its right shoulder; studies saved
     /// before restore with it off, and the original calculation never applies it.
     held_boundaries: bool,
-    /// Whether flags and pennants pull back at most `rollback` until their breakout and flag lines
-    /// are parallel; studies saved before restore with it off, and the original calculation never
-    /// applies it.
+    /// Whether flags and pennants pull back at most `rollback` until their breakout, flag lines are
+    /// parallel, and double tops and bottoms and cups fail before their breakout at their second
+    /// extreme, handle limit or handle duration; studies saved before restore with it off, and
+    /// the original calculation never applies it.
     refined_rules: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
@@ -540,6 +541,8 @@ struct Candidate {
     /// The price a low of a bull flag or pennant, or a high of a bear one, may not pass before its
     /// breakout; NaN when no such limit applies.
     rollback: f64,
+    /// The last position at which a cup's handle may still break out; `usize::MAX` for others.
+    deadline: usize,
 }
 
 impl Candidate {
@@ -586,6 +589,8 @@ impl Candidate {
         // Lines that have met leave nothing to break out of.
         if seq - self.anchors[0].position > self.max_length || upper <= lower {
             Some(Outcome::Expire)
+        } else if seq > self.deadline {
+            Some(Outcome::Fail)
         } else if close > upper {
             Some(self.on_up)
         } else if close < lower {
@@ -800,6 +805,7 @@ fn flag(
         } else {
             f64::NAN
         },
+        deadline: usize::MAX,
     })
 }
 
@@ -969,6 +975,7 @@ fn channel(
         max_length: config.max_length,
         handle: None,
         rollback: f64::NAN,
+        deadline: usize::MAX,
     })
 }
 
@@ -1098,13 +1105,15 @@ fn multiple(
         Outcome::Confirm(PatternDirection::Bullish),
         Outcome::Confirm(PatternDirection::Bearish),
     );
+    // A double fails on a close beyond its second extreme.
+    let second = (!triple && config.refined()).then_some(w[2].price);
     let (upper, lower, on_up, on_down, shown) = if top {
         (
-            level(if by_height || !config.by_price() {
+            level(second.unwrap_or(if by_height || !config.by_price() {
                 high + beyond
             } else {
                 high * (1.0 + tolerance)
-            }),
+            })),
             level(neckline),
             Outcome::Fail,
             down,
@@ -1113,11 +1122,11 @@ fn multiple(
     } else {
         (
             level(neckline),
-            level(if by_height || !config.by_price() {
+            level(second.unwrap_or(if by_height || !config.by_price() {
                 low - beyond
             } else {
                 low * (1.0 - tolerance)
-            }),
+            })),
             up,
             Outcome::Fail,
             [true, false],
@@ -1142,6 +1151,7 @@ fn multiple(
         max_length: config.max_length,
         handle: None,
         rollback: f64::NAN,
+        deadline: usize::MAX,
     })
 }
 
@@ -1226,6 +1236,7 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
         max_length: config.max_length,
         handle: None,
         rollback: f64::NAN,
+        deadline: usize::MAX,
     })
 }
 
@@ -1295,11 +1306,14 @@ fn cup(
     } else {
         None
     };
+    // A refined cup fails before its breakout beyond its handle limit.
+    let limit = right.price - side * (depth * (config.handle / 100.0));
+    let guard = if config.refined() { limit } else { base.price };
     let (kind, upper, lower, on_up, on_down, shown) = if bull {
         (
             FormationKind::CupAndHandle,
             level(left.price.max(right.price)),
-            level(base.price),
+            level(guard),
             Outcome::Confirm(PatternDirection::Bullish),
             Outcome::Fail,
             [true, false],
@@ -1307,7 +1321,7 @@ fn cup(
     } else {
         (
             FormationKind::InvertedCupAndHandle,
-            level(base.price),
+            level(guard),
             level(left.price.min(right.price)),
             Outcome::Fail,
             Outcome::Confirm(PatternDirection::Bearish),
@@ -1333,6 +1347,11 @@ fn cup(
         max_length: config.max_length,
         handle: None,
         rollback: f64::NAN,
+        deadline: if config.refined() {
+            right.position.saturating_add(duration)
+        } else {
+            usize::MAX
+        },
     })
 }
 
@@ -1847,9 +1866,9 @@ impl State {
 /// | Rising wedge | as the rectangle | neither boundary flat, both rise and the lower more steeply; confirms bearish below the lower boundary, fails above the upper |
 /// | Falling wedge | as the rectangle | neither boundary flat, both fall and the upper more steeply; confirms bullish above the upper boundary, fails below the lower |
 ///
-/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; with `cup_trend` on, the cup gives back at most `cup_rollback` percent of the trend from the pivot before its left rim; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; an unbroken handle line reaching the cup's low drops the formation; fails below the cup's low |
+/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; with `cup_trend` on, the cup gives back at most `cup_rollback` percent of the trend from the pivot before its left rim; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; an unbroken handle line reaching the handle limit, `handle` percent of the depth below the right rim, drops the formation; fails on a close below that limit, or once the handle has lasted longer than the cup without breaking out |
 /// | Inverted cup and handle | mirror | confirms bearish below the handle's rising trend line or below the lower rim |
-/// | Double top | high, low, high | the tops differ by at most `tolerance` percent of the height from the higher top to the valley; at least `min_length` bars apart; the valley at least `depth` percent of that height below the tops' mean; with `trend_height` above 0, the trend from the pivot before the first top rises at least `trend_height` percent of the height; the neckline is the valley's low; confirms bearish below it, fails above the higher top by more than `tolerance` percent of that height |
+/// | Double top | high, low, high | the tops differ by at most `tolerance` percent of the height from the higher top to the valley; at least `min_length` bars apart; the valley at least `depth` percent of that height below the tops' mean; with `trend_height` above 0, the trend from the pivot before the first top rises at least `trend_height` percent of the height; the neckline is the valley's low; confirms bearish below it, fails on a close above its second top |
 /// | Double bottom | mirror | the neckline is the valley's high; confirms bullish above it |
 /// | Triple top | high, low, high, low, high | the tops differ by at most `tops_tolerance` percent and the valleys by at most `intermediate_tolerance` percent of the height from the highest top to the lower valley; otherwise as the double top for all three tops and both valleys; the neckline is the lower valley; fails above the highest top by more than `tops_tolerance` percent of the height |
 /// | Triple bottom | mirror | the neckline is the higher valley |
@@ -1912,10 +1931,10 @@ impl State {
 /// restore, or `original_calculation` on, tolerance and depth are percentages of the price: rims,
 /// tops and shoulders differ by at most `tolerance` percent of their mean, a boundary moves at
 /// most `tolerance` percent of its larger end price, a rectangle is at least twice that percentage
-/// of its lower end price high, a double fails more than `tolerance` percent beyond its outer top,
-/// and depth is a percentage of the mean rim, the tops' mean or the shoulder. With `handle_line`
-/// off, as studies saved before restore, or `original_calculation` on, a cup confirms only beyond
-/// its rim.
+/// of its lower end price high, a double with `refined_rules` off fails more than `tolerance`
+/// percent beyond its outer top, and depth is a percentage of the mean rim, the tops' mean or the
+/// shoulder. With `handle_line` off, as studies saved before restore, or `original_calculation`
+/// on, a cup confirms only beyond its rim.
 ///
 /// With `held_boundaries` on, the default, a rectangle, triangle or wedge one of whose closes from
 /// its first pivot to its last lies beyond either line is not found, a rectangle's boundaries are
@@ -1925,7 +1944,9 @@ impl State {
 ///
 /// With `refined_rules` off, as studies saved before these rules restore, or
 /// `original_calculation` on, flag lines run through their pivots and may change width by a
-/// quarter, and a flag's or pennant's pullback is read up to its last pivot only.
+/// quarter, a flag's or pennant's pullback is read up to its last pivot only, cups fail below
+/// their low, which their handle line expires on reaching, and doubles fail beyond their outer
+/// top by more than `tolerance` percent of their height.
 ///
 /// # Outputs
 ///
@@ -3489,6 +3510,38 @@ mod tests {
                 None,
             ),
             (
+                "double bottom fails below its second bottom",
+                DoubleBottom,
+                path(&mirror(&[100.0, 120.0, 105.0, 119.0, 112.0, 119.9, 60.0])),
+                Failed,
+                None,
+                None,
+                Some(25),
+            ),
+            (
+                "cup fails once its handle passes its limit",
+                CupAndHandle,
+                path(&[
+                    110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 114.0, 116.0, 108.0, 130.0,
+                ]),
+                Failed,
+                None,
+                None,
+                Some(40),
+            ),
+            (
+                "cup fails once its handle outlasts the cup",
+                CupAndHandle,
+                path(&[
+                    110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 116.0, 117.5, 113.0, 114.5, 111.0,
+                    130.0,
+                ]),
+                Failed,
+                None,
+                None,
+                Some(46),
+            ),
+            (
                 "cup on its handle's line",
                 CupAndHandle,
                 path(&HANDLED_CUP),
@@ -3501,7 +3554,7 @@ mod tests {
         for (label, kind, bars, status, confirmed, target, resolved) in cases {
             let mut study = ChartPatterns::only(kind);
             study.set_input("strength", InputValue::Length(3)).unwrap();
-            if matches!(kind, DoubleTop | HeadAndShoulders) {
+            if matches!(kind, DoubleTop | DoubleBottom | HeadAndShoulders) {
                 study
                     .set_input("trend_height", InputValue::Number(0.0))
                     .unwrap();
@@ -3510,7 +3563,7 @@ mod tests {
             assert_eq!(formations.len(), 1, "{label}");
             let found_at = match kind {
                 Rectangle | AscendingTriangle | DescendingTriangle => 23,
-                DoubleTop => 18,
+                DoubleTop | DoubleBottom => 18,
                 CupAndHandle => 33,
                 _ => 28,
             };
@@ -4128,9 +4181,17 @@ mod tests {
             }
         }
 
-        // Once a cup's unbroken handle line reaches or crosses the cup's base, the formation
-        // expires: still developing one bar before the crossing, gone on and after it, and
-        // unchanged when handle_line is off.
+        // Under the earlier rules, once a cup's unbroken handle line reaches or crosses the cup's
+        // base, the formation expires: still developing one bar before the crossing, gone on and
+        // after it, and unchanged when handle_line is off. The refined rules fail such a cup
+        // sooner, once its handle passes its limit.
+        let earlier = || {
+            let mut study = reversal();
+            study
+                .set_input("refined_rules", InputValue::Toggle(false))
+                .unwrap();
+            study
+        };
         for (label, anchors, kind, last_developing_bar) in [
             (
                 "crossed below base",
@@ -4172,7 +4233,7 @@ mod tests {
             for shift in [0.0, 1000.0, -60.0] {
                 let shifted: Vec<f64> = anchors.iter().map(|a| a + shift).collect();
                 let bars = path(&shifted);
-                let before = found(&mut reversal(), &bars[..=last_developing_bar]);
+                let before = found(&mut earlier(), &bars[..=last_developing_bar]);
                 let developing: Vec<_> = before.iter().filter(|f| f.kind == kind).collect();
                 assert_eq!(
                     developing.len(),
@@ -4189,14 +4250,14 @@ mod tests {
                     2,
                     "{label} before crossing (shift {shift})"
                 );
-                let after = found(&mut reversal(), &bars);
+                let after = found(&mut earlier(), &bars);
                 assert!(
                     after.iter().all(|f| f.kind != kind),
                     "{label} after crossing retains no cup (shift {shift}): {after:?}"
                 );
             }
         }
-        let mut rim_only = reversal();
+        let mut rim_only = earlier();
         rim_only
             .set_input("handle_line", InputValue::Toggle(false))
             .unwrap();
