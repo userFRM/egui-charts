@@ -2476,6 +2476,12 @@ mod tests {
                 ],
                 &["All Candlestick Patterns"],
             ),
+            ("Tri Star", &["Tri-Star - Bearish", "Tri-Star - Bullish"], &[]),
+            (
+                "Tri Star - Bullish",
+                &["Tri-Star - Bullish"],
+                &["Tri-Star - Bearish"],
+            ),
         ];
         let ctx = egui::Context::default();
         let mut dialog = IndicatorDialog::new();

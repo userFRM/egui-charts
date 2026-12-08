@@ -148,6 +148,8 @@ impl IndicatorInfo {
             "StochRSI" => &["Stoch RSI"],
             "TEMA" => &["Triple EMA"],
             "Time Price Opportunity" => &["TPO", "Session Time Price Opportunity"],
+            "Tri-Star - Bearish" => &["Tri Star - Bearish"],
+            "Tri-Star - Bullish" => &["Tri Star - Bullish"],
             "Triple Bottom" => &["Chart Pattern Triple Bottom"],
             "Triple MA" => &["Triple Moving Average", "Moving Average Triple"],
             "Triple Top" => &["Chart Pattern Triple Top"],
