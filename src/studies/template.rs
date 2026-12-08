@@ -1562,6 +1562,31 @@ impl StudyTemplate {
                 changed = true;
             }
         }
+        // Wedges saved before their price path draw none and nothing in progress; hidden, the
+        // path keeps the styles it takes once shown.
+        if builtin_source
+            && matches!(study, "Rising Wedge" | "Falling Wedge")
+            && declares("in_progress")
+            && !has("in_progress")
+        {
+            template
+                .inputs
+                .push(("in_progress".to_owned(), InputValue::Toggle(false)));
+            let settings = &mut template.settings;
+            if (4..6).contains(&settings.plots.len()) {
+                let declared = crate::studies::RisingWedge::default();
+                for line in settings.plots.len()..6 {
+                    settings.plots.push(crate::studies::PlotStyle {
+                        visible: false,
+                        ..declared.plot_style(line)
+                    });
+                    if !settings.untagged_plots.contains(&line) {
+                        settings.untagged_plots.push(line);
+                    }
+                }
+            }
+            changed = true;
+        }
         // Omitted Fibonacci fields keep the study defaults they were saved with, including
         // the input identities used to place ordinary drawings on their study panes.
         #[cfg(feature = "drawings")]

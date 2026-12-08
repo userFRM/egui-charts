@@ -15329,12 +15329,20 @@ mod tests {
                     let shapes = capture(&mut app, true);
                     let map = app.chart.get_chart_mapping();
                     // The first pivot and the breakout of both boundaries, whose lower end marks
-                    // the breakout too.
-                    let anchors = [(6, 18.5), (60, 25.25), (6, 10.0), (60, 19.0), (60, 10.5)].map(
-                        |(bar, price): (usize, f64)| {
-                            egui::pos2(map.idx_to_x(bar), map.price.price_to_y(sign * price))
-                        },
-                    );
+                    // the breakout too, and the pivots of the price path.
+                    let anchors = [
+                        (6, 18.5),
+                        (60, 25.25),
+                        (6, 10.0),
+                        (60, 19.0),
+                        (60, 10.5),
+                        (18, 20.0),
+                        (30, 14.0),
+                        (42, 23.0),
+                    ]
+                    .map(|(bar, price): (usize, f64)| {
+                        egui::pos2(map.idx_to_x(bar), map.price.price_to_y(sign * price))
+                    });
                     let dots = handles(&app, &shapes);
                     let on = |points: &[egui::Pos2], of: &[egui::Pos2]| {
                         points

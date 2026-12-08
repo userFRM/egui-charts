@@ -44,16 +44,22 @@
 //! The table lists the developing wedge and the last `history` confirmed ones with the times of
 //! their anchors and confirmation. With `drawings`, their boundaries span the first pivot through
 //! the latest usable bar or the breakout, retaining the same confirmed history as the table.
+//! Every drawn wedge also draws its price path through its pivots in the Price line style. With
+//! In Progress on, the default, a wedge whose last pivot is not yet known is also drawn, the most
+//! extreme bar since the pivot before standing in for it (the first of equal ones), while no wedge
+//! is developing and no close from that bar on leaves its lines; its last leg uses In Progress leg,
+//! dotted. It raises New pattern but never confirms, marks a bar or lists a row.
 //! Breakout marks carry the wedge's name. Patterns and Price targets choose the wedges and targets
 //! drawn. Turning off Draw wedge and name keeps the post-discovery lines and unnamed marks of
-//! older saves. Alerts report New pattern when a wedge is found, Pattern failed and Target
+//! older saves. Alerts report New pattern on the bar a wedge is first drawn, in progress or found,
+//! and again when its first, second or next-to-last pivot changes, Pattern failed and Target
 //! reached when those outcomes are known (an Indefinable one raises neither) and Pattern breakout
 //! on the breakout bar; display filters change none of them, and a breakout whose wedge Patterns
 //! hides draws no mark or name. Numerical outputs remain causal in
 //! either presentation. Bars with a non-finite high, low or close are skipped. The defaults are 5
 //! bars on each side of a pivot, 2 touches, a convergence of 10 percent, at most 100 bars, 5
-//! confirmed wedges, Patterns and Price targets All, and Latest 600 bars only and Require closes
-//! inside the boundaries on.
+//! confirmed wedges, Patterns and Price targets All, and In Progress, Latest 600 bars only and
+//! Require closes inside the boundaries on.
 
 use super::chart_patterns::FormationStatus;
 use super::swings::{Swing, Swings};
@@ -132,6 +138,7 @@ pub struct Wedge<const RISING: bool> {
     max_bars: usize,
     history: usize,
     draw_pattern: bool,
+    in_progress: bool,
     pattern_filter: PatternFilter,
     price_targets: PriceTargets,
     recent: bool,
@@ -140,7 +147,7 @@ pub struct Wedge<const RISING: bool> {
     values: IndicatorValues,
     stepper: Stepper<State>,
     table: StudyTable,
-    colors: [Color32; 4],
+    colors: [Color32; 6],
     visible: bool,
     #[cfg(feature = "drawings")]
     drawings: Vec<crate::drawings::Drawing>,
@@ -169,12 +176,32 @@ impl Line {
 }
 
 /// The fitted boundaries and the first and last swing that define them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Candidate {
     upper: Line,
     lower: Line,
     first: Swing,
     last: Swing,
+    /// Every pivot of the wedge, oldest first, as source index and price.
+    anchors: Vec<(usize, f64)>,
+}
+
+/// A usable bar after the last pivot, by position among the usable bars and source index.
+#[derive(Clone, Copy, Debug)]
+struct WedgeBar {
+    position: usize,
+    index: usize,
+    time: DateTime<Utc>,
+    high: f64,
+    low: f64,
+    close: f64,
+}
+
+/// The identity New pattern is raised for: the source indices of the first, second and
+/// next-to-last pivots, so a wedge whose last point becomes a pivot, or moves while in progress,
+/// stays the same wedge.
+fn identity(anchors: &[(usize, f64)]) -> [usize; 3] {
+    [anchors[0].0, anchors[1].0, anchors[anchors.len() - 2].0]
 }
 
 /// A frozen wedge ending at its confirming or failing source bar.
@@ -204,8 +231,31 @@ struct State {
     marks: VecDeque<(usize, usize)>,
     /// The closes of the latest usable bars, the newest last.
     closes: VecDeque<f64>,
+    /// The usable bars after the last pivot, oldest first, at most `max_bars + 1`: where a wedge
+    /// in progress finds the bar standing in for its next pivot.
+    since_pivot: VecDeque<WedgeBar>,
+    /// The latest wedges drawn, by [`identity`], for New pattern.
+    announced: VecDeque<[usize; 3]>,
+    /// The wedge in progress after the last usable bar.
+    #[cfg(feature = "drawings")]
+    preview: Option<Candidate>,
     #[cfg(feature = "drawings")]
     last_usable: Option<(usize, usize)>,
+}
+
+impl State {
+    /// Record a drawn wedge and return whether it was not drawn before.
+    fn announce(&mut self, identity: [usize; 3]) -> bool {
+        if self.announced.contains(&identity) {
+            return false;
+        }
+        self.announced.push_back(identity);
+        // Identities only move forward with the pivots, so a few cover every wedge still found.
+        if self.announced.len() > 8 {
+            self.announced.pop_front();
+        }
+        true
+    }
 }
 
 impl<const RISING: bool> Wedge<RISING> {
@@ -214,8 +264,8 @@ impl<const RISING: bool> Wedge<RISING> {
     /// first and last anchor and the last `history` confirmed wedges listed and drawn. Lengths are
     /// raised to at least 1, touches to 2 and at most 10, convergence to at most 100 and history to
     /// at most 100. Numeric breakout values and names remain after boundaries leave that history,
-    /// until the 600-bar limit removes the mark. Patterns and Price targets start at All and Latest
-    /// 600 bars only on; set them with `set_input`.
+    /// until the 600-bar limit removes the mark. Patterns and Price targets start at All, and In
+    /// Progress and Latest 600 bars only on; set them with `set_input`.
     ///
     /// ```
     /// use egui_charts::studies::{FallingWedge, RisingWedge};
@@ -238,6 +288,7 @@ impl<const RISING: bool> Wedge<RISING> {
             max_bars: max_bars.max(1),
             history: history.clamp(1, 100),
             draw_pattern: true,
+            in_progress: true,
             pattern_filter: PatternFilter::All,
             price_targets: PriceTargets::All,
             recent: true,
@@ -257,9 +308,23 @@ impl<const RISING: bool> Wedge<RISING> {
                 ..Default::default()
             },
             colors: if RISING {
-                [palette::GREEN, palette::GREEN, palette::RED, palette::GRAY]
+                [
+                    palette::GREEN,
+                    palette::GREEN,
+                    palette::RED,
+                    palette::GRAY,
+                    palette::GRAY,
+                    palette::GRAY,
+                ]
             } else {
-                [palette::RED, palette::RED, palette::GREEN, palette::GRAY]
+                [
+                    palette::RED,
+                    palette::RED,
+                    palette::GREEN,
+                    palette::GRAY,
+                    palette::GRAY,
+                    palette::GRAY,
+                ]
             },
             visible: true,
             #[cfg(feature = "drawings")]
@@ -334,14 +399,63 @@ impl<const RISING: bool> Wedge<RISING> {
         let narrows = before > 0.0
             && after > 0.0
             && after * 100.0 <= before * (100 - self.convergence) as f64;
-        (converging && narrows && last.position - first.position <= self.max_bars).then_some(
+        (converging && narrows && last.position - first.position <= self.max_bars).then(|| {
             Candidate {
                 upper,
                 lower,
                 first,
                 last,
-            },
-        )
+                anchors: pivots.map(|s| (s.index, s.price)).collect(),
+            }
+        })
+    }
+
+    /// The wedge in progress after the last usable bar: the latest `2 * touches - 1` pivots and,
+    /// standing in for the next, the most extreme bar of the other kind since the last pivot (the
+    /// first of equal ones), as [`detect`](Self::detect) accepts them, while every close from that
+    /// bar on lies on or between its lines (from the first pivot on with Require closes inside the
+    /// boundaries), its lines have not met and it spans at most `max_bars` bars.
+    fn in_progress_wedge(&self, state: &State, cutoff: usize) -> Option<Candidate> {
+        let pivots = &state.swings.pivots;
+        let previous = *pivots.back()?;
+        let high = !previous.high;
+        let reach = |bar: &&WedgeBar| if high { -bar.high } else { bar.low };
+        let tip = *state
+            .since_pivot
+            .iter()
+            .min_by(|a, b| reach(a).total_cmp(&reach(b)))?;
+        let mut points: VecDeque<Swing> = pivots
+            .range(pivots.len().checked_sub(self.touches * 2 - 1)?..)
+            .copied()
+            .collect();
+        points.push_back(Swing {
+            position: tip.position,
+            index: tip.index,
+            time: tip.time,
+            price: if high { tip.high } else { tip.low },
+            high,
+        });
+        let candidate = self.detect(&points)?;
+        let newest = state.since_pivot.back()?.position;
+        let x = newest as f64;
+        let (upper, lower) = (candidate.upper.at(x), candidate.lower.at(x));
+        // A line value that overflows or cannot be evaluated is not crossed.
+        let inside = |bar: &WedgeBar| {
+            let x = bar.position as f64;
+            let (top, bottom) = (candidate.upper.at(x), candidate.lower.at(x));
+            !((bar.close > top && top.is_finite()) || (bar.close < bottom && bottom.is_finite()))
+        };
+        let open = !(upper.is_finite() && lower.is_finite() && upper <= lower);
+        (open
+            && (!self.recent || candidate.first.index >= cutoff)
+            && newest - candidate.first.position <= self.max_bars
+            && (!self.held_boundaries || Self::closes_inside(&candidate, &state.closes, newest))
+            && state
+                .since_pivot
+                .iter()
+                .filter(|bar| bar.position >= tip.position)
+                .all(inside))
+        .then_some(candidate)
     }
 
     #[cfg(feature = "drawings")]
@@ -369,7 +483,7 @@ impl<const RISING: bool> Wedge<RISING> {
             .iter()
             .chain(&state.failed)
             .map(|wedge| Drawn {
-                candidate: wedge.candidate,
+                candidate: wedge.candidate.clone(),
                 end: wedge.end,
                 status: wedge.status,
                 at: wedge.at,
@@ -377,20 +491,22 @@ impl<const RISING: bool> Wedge<RISING> {
                 resolved: wedge.resolved,
             })
             .chain(
-                state
-                    .candidate
-                    .zip(state.last_usable)
-                    .map(|(candidate, end)| Drawn {
-                        candidate,
-                        end,
-                        status: Developing,
-                        at: end.0,
-                        target: None,
-                        resolved: None,
+                [(&state.candidate, Developing), (&state.preview, InProgress)]
+                    .into_iter()
+                    .filter_map(|(candidate, status)| {
+                        let (candidate, end) = candidate.clone().zip(state.last_usable)?;
+                        Some(Drawn {
+                            candidate,
+                            end,
+                            status,
+                            at: end.0,
+                            target: None,
+                            resolved: None,
+                        })
                     }),
             )
             .collect();
-        let awaiting = |status| matches!(status, Developing | Awaiting);
+        let awaiting = |status| matches!(status, Developing | Awaiting | InProgress);
         let last_awaiting = wedges
             .iter()
             .enumerate()
@@ -410,7 +526,7 @@ impl<const RISING: bool> Wedge<RISING> {
             if wedge.target.is_some() {
                 self.drawn_breakouts.push(wedge.at);
             }
-            let (candidate, end) = (wedge.candidate, wedge.end);
+            let (candidate, end) = (&wedge.candidate, wedge.end);
             let first = (candidate.first.index, candidate.first.position);
             let mut anchors = vec![first];
             let mut previous = first;
@@ -426,6 +542,7 @@ impl<const RISING: bool> Wedge<RISING> {
             }
             anchors.push(end);
             anchors.dedup();
+            let mut segments = Vec::new();
             for (plot, line) in [candidate.upper, candidate.lower].into_iter().enumerate() {
                 let points: Option<Vec<_>> = anchors
                     .iter()
@@ -436,21 +553,32 @@ impl<const RISING: bool> Wedge<RISING> {
                     })
                     .collect();
                 let Some(points) = points else { continue };
+                segments.extend(points.windows(2).map(|pair| (pair.to_vec(), plot)));
+            }
+            // The price path joins the pivots; a wedge in progress dots its leg to the stand-in.
+            let legs = candidate.anchors.len() - 1;
+            segments.extend(candidate.anchors.windows(2).enumerate().map(|(leg, pair)| {
+                let points = pair
+                    .iter()
+                    .map(|&(index, price)| ChartPoint::new(index as f32, price))
+                    .collect();
+                let last = wedge.status == InProgress && leg + 1 == legs;
+                (points, if last { 5 } else { 4 })
+            }));
+            for (points, plot) in segments {
                 let style = self.plot_style(plot);
-                for pair in points.windows(2) {
-                    let mut drawing = Drawing::new(self.drawings.len(), DrawingToolType::TrendLine);
-                    drawing.chart_points = pair.to_vec();
-                    drawing.completed = true;
-                    drawing.extend_left = false;
-                    drawing.extend_right = false;
-                    drawing.fill_color = None;
-                    drawing.label = Some(self.name().to_owned());
-                    drawing.color = style.color.to_srgba_unmultiplied();
-                    drawing.stroke_width = style.width;
-                    drawing.line_style = style.pattern;
-                    self.drawings.push(drawing);
-                    self.drawing_plots.push(plot);
-                }
+                let mut drawing = Drawing::new(self.drawings.len(), DrawingToolType::TrendLine);
+                drawing.chart_points = points;
+                drawing.completed = true;
+                drawing.extend_left = false;
+                drawing.extend_right = false;
+                drawing.fill_color = None;
+                drawing.label = Some(self.name().to_owned());
+                drawing.color = style.color.to_srgba_unmultiplied();
+                drawing.stroke_width = style.width;
+                drawing.line_style = style.pattern;
+                self.drawings.push(drawing);
+                self.drawing_plots.push(plot);
             }
             let target_shown = match self.price_targets {
                 PriceTargets::All => true,
@@ -527,6 +655,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
         max_bars: length("Maximum bars", 1, usize::MAX),
         history: length("Confirmed wedges listed", 1, 100),
         draw_pattern: toggle("Draw wedge and name"),
+        in_progress: toggle("In Progress") if draw_pattern in [1],
         pattern_filter: choice(
             "Patterns",
             [
@@ -589,6 +718,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
             if self.recent {
                 if state
                     .candidate
+                    .as_ref()
                     .is_some_and(|candidate| candidate.first.index < cutoff)
                 {
                     state.candidate = None;
@@ -655,7 +785,20 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
             if state.closes.len() > self.max_bars.saturating_add(self.right).saturating_add(1) {
                 state.closes.pop_front();
             }
+            state.since_pivot.push_back(WedgeBar {
+                position: state.swings.position,
+                index,
+                time: bar.time,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+            });
+            if state.since_pivot.len() > self.max_bars.saturating_add(1) {
+                state.since_pivot.pop_front();
+            }
             if state.swings.push(bar, self.left, self.right, capacity) {
+                let pivot = state.swings.pivots.back().map_or(0, |p| p.position);
+                state.since_pivot.retain(|bar| bar.position > pivot);
                 let newest = state.swings.position - 1;
                 state.candidate = self
                     .detect(&state.swings.pivots)
@@ -664,12 +807,12 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                         !self.held_boundaries
                             || Self::closes_inside(candidate, &state.closes, newest)
                     });
-                if state.candidate.is_some() {
-                    event.found = true;
+                if let Some(key) = state.candidate.as_ref().map(|c| identity(&c.anchors)) {
+                    event.found = state.announce(key);
                 }
             }
-            let mut row = [f64::NAN; 4];
-            if let Some(candidate) = state.candidate {
+            let mut row = [f64::NAN; 6];
+            if let Some(candidate) = state.candidate.clone() {
                 let (upper, lower) = (candidate.upper.at(x), candidate.lower.at(x));
                 let first = candidate.first.position as f64;
                 let broke = if RISING {
@@ -707,7 +850,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                     };
                     event.breakout = true;
                     state.confirmed.push_front(Confirmed {
-                        candidate,
+                        candidate: candidate.clone(),
                         time: bar.time,
                         level,
                         status,
@@ -747,6 +890,21 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                     state.candidate = None;
                 } else {
                     row[..2].copy_from_slice(&[upper, lower]);
+                }
+            }
+            #[cfg(feature = "drawings")]
+            {
+                state.preview = None;
+            }
+            if self.in_progress
+                && self.draw_pattern
+                && state.candidate.is_none()
+                && let Some(preview) = self.in_progress_wedge(state, cutoff)
+            {
+                event.found |= state.announce(identity(&preview.anchors));
+                #[cfg(feature = "drawings")]
+                {
+                    state.preview = Some(preview);
                 }
             }
             events.push(event);
@@ -853,7 +1011,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
         crate::studies::PlotStyle {
             color: self.colors.get(line).copied().unwrap_or(Color32::WHITE),
             width: if line < 2 { 2.0 } else { 1.0 },
-            pattern: if line == 3 {
+            pattern: if matches!(line, 3 | 5) {
                 crate::model::LineStyle::Dotted
             } else {
                 crate::model::LineStyle::Solid
@@ -861,7 +1019,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
             plot_type: match line {
                 // A developing line exists only while its wedge does.
                 0 | 1 => crate::studies::PlotType::LineWithBreaks,
-                3 => crate::studies::PlotType::Line,
+                3..=5 => crate::studies::PlotType::Line,
                 _ if RISING => crate::studies::PlotType::TriangleDown,
                 _ => crate::studies::PlotType::TriangleUp,
             },
@@ -937,9 +1095,16 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
     }
 
     fn line_names(&self) -> Vec<String> {
-        ["Upper Line", "Lower Line", "Confirmed Breakout", "Target"]
-            .map(String::from)
-            .to_vec()
+        [
+            "Upper Line",
+            "Lower Line",
+            "Confirmed Breakout",
+            "Target",
+            "Price line",
+            "In Progress leg",
+        ]
+        .map(String::from)
+        .to_vec()
     }
 }
 
@@ -1101,6 +1266,11 @@ mod tests {
             ),
             (Box::new(down.clone()), mirrored.clone(), -1.0),
         ] {
+            // Boundaries and targets only: the wedge in progress and the price path are covered by
+            // wedges_settle_targets_and_outcomes.
+            wedge
+                .set_input("in_progress", crate::studies::InputValue::Toggle(false))
+                .unwrap();
             for end in 1..=bars.len() {
                 wedge.update(&bars[..end], end - 1);
                 if end < 9 {
@@ -1108,7 +1278,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(
-                    wedge.drawings().len(),
+                    bounds(wedge.as_ref()).len(),
                     if end == bars.len() { 3 } else { 2 },
                     "two pivot-spanning boundaries"
                 );
@@ -1132,21 +1302,16 @@ mod tests {
                     );
                 }
                 if end == bars.len() {
-                    assert_eq!(wedge.drawing_plot(2), Some(3));
                     assert_eq!(
-                        wedge.drawings()[2]
-                            .chart_points
-                            .iter()
-                            .map(|p| (p.bar_idx, p.price))
-                            .collect::<Vec<_>>(),
-                        [(10.0, sign * 10.5), (10.0, sign * 10.5)]
+                        bounds(wedge.as_ref())[2],
+                        (Some(3), vec![(10.0, sign * 10.5), (10.0, sign * 10.5)])
                     );
                 }
                 let mut fresh = wedge.clone();
                 fresh.calculate(&bars[..end]);
                 assert_eq!(geometry(wedge.as_ref()), geometry(fresh.as_ref()));
             }
-            let confirmed = geometry(wedge.as_ref());
+            let confirmed = bounds(wedge.as_ref());
             let mut edited = bars.clone();
             edited[10] = Bar::new(
                 bars[10].time,
@@ -1169,7 +1334,7 @@ mod tests {
                 ]
             };
             assert_eq!(
-                geometry(wedge.as_ref()),
+                bounds(wedge.as_ref()),
                 replacement
                     .clone()
                     .into_iter()
@@ -1178,7 +1343,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             wedge.update(&bars, 10);
-            assert_eq!(geometry(wedge.as_ref()), confirmed);
+            assert_eq!(bounds(wedge.as_ref()), confirmed);
 
             for invalid in [f64::NAN, f64::INFINITY] {
                 let mut closes: Vec<_> = bars.iter().map(|b| b.close).collect();
@@ -1209,7 +1374,7 @@ mod tests {
                         vec![(11.0, sign * 10.5), (11.0, sign * 10.5)],
                     )))
                     .collect();
-                assert_eq!(geometry(wedge.as_ref()), expected);
+                assert_eq!(bounds(wedge.as_ref()), expected);
                 assert_eq!(wedge.values().value(2, 11), Some(sign * 19.0));
                 assert!(wedge.drawings().iter().all(|d| d.completed
                     && !d.extend_left
@@ -1218,10 +1383,10 @@ mod tests {
             }
             let mut trailing = bars[..10].to_vec();
             wedge.calculate(&trailing);
-            let developing = geometry(wedge.as_ref());
+            let developing = bounds(wedge.as_ref());
             trailing.push(Bar::whitespace(bars[10].time));
             wedge.update(&trailing, 10);
-            assert_eq!(geometry(wedge.as_ref()), developing);
+            assert_eq!(bounds(wedge.as_ref()), developing);
             wedge.calculate(&bars);
             let mut unused_fields = bars.clone();
             for bar in &mut unused_fields {
@@ -1229,7 +1394,7 @@ mod tests {
                 bar.volume = f64::INFINITY;
             }
             wedge.calculate(&unused_fields);
-            assert_eq!(geometry(wedge.as_ref()), confirmed);
+            assert_eq!(bounds(wedge.as_ref()), confirmed);
 
             let mut prepended = vec![bars[0].clone(), bars[0].clone()];
             prepended[0].time -= chrono::TimeDelta::days(2);
@@ -1250,7 +1415,7 @@ mod tests {
                     )
                 })
                 .collect();
-            assert_eq!(geometry(wedge.as_ref()), shifted);
+            assert_eq!(bounds(wedge.as_ref()), shifted);
             assert_eq!(wedge.values().value(2, 12), Some(sign * 19.0));
 
             let invalidated = flat_bars(
@@ -1260,7 +1425,7 @@ mod tests {
                 .map(|p| sign * p),
             );
             wedge.update(&invalidated, 9);
-            assert_eq!(wedge.drawings().len(), 2);
+            assert_eq!(bounds(wedge.as_ref()).len(), 2);
             assert!(
                 wedge.values().value(0, 8).is_some(),
                 "old causal values remain readable"
@@ -1282,7 +1447,7 @@ mod tests {
                 bar
             }));
             wedge.calculate(&repeated);
-            assert_eq!(wedge.drawings().len(), 3);
+            assert_eq!(bounds(wedge.as_ref()).len(), 3);
             let expected: Vec<_> = confirmed
                 .iter()
                 .map(|(plot, points)| {
@@ -1295,7 +1460,7 @@ mod tests {
                     )
                 })
                 .collect();
-            assert_eq!(geometry(wedge.as_ref()), expected);
+            assert_eq!(bounds(wedge.as_ref()), expected);
             assert_eq!(wedge.values().value(2, 10), Some(sign * 19.0));
             assert_eq!(wedge.values().value(2, 21), Some(sign * 19.0));
             assert_eq!(wedge.plot_text(2, 10).as_deref(), Some(wedge.name()));
@@ -1308,10 +1473,10 @@ mod tests {
                 1.0,
             );
             wedge.update(&repeated, 21);
-            assert_eq!(wedge.drawings().len(), 5);
-            assert_eq!(&geometry(wedge.as_ref())[..2], &confirmed[..2]);
+            assert_eq!(bounds(wedge.as_ref()).len(), 5);
+            assert_eq!(&bounds(wedge.as_ref())[..2], &confirmed[..2]);
             assert_eq!(
-                geometry(wedge.as_ref())[2],
+                bounds(wedge.as_ref())[2],
                 (Some(3), vec![(10.0, sign * 10.5), (12.0, sign * 10.5)])
             );
             let replacement: Vec<_> = replacement
@@ -1327,7 +1492,7 @@ mod tests {
                     )
                 })
                 .collect();
-            assert_eq!(&geometry(wedge.as_ref())[3..], replacement);
+            assert_eq!(&bounds(wedge.as_ref())[3..], replacement);
             assert_eq!(wedge.values().value(2, 21), None);
             let mut fresh = wedge.clone();
             fresh.calculate(&repeated);
@@ -1344,13 +1509,13 @@ mod tests {
         {
             let mut wedge = up.clone();
             wedge.calculate(&flat_bars(&rising.map(|price| price - 10.0)));
-            assert_eq!(wedge.drawings().len(), 3);
+            assert_eq!(bounds(&wedge).len(), 3);
             assert_eq!(wedge.drawings()[1].chart_points[0].price, 0.0);
             let extreme = flat_bars(&rising[..9].iter().map(|p| p * 6.6e306).collect::<Vec<_>>());
             wedge.calculate(&extreme);
             // The lower interpolation's intermediate product overflows at discovery; the
             // independently finite upper boundary remains usable.
-            assert_eq!(wedge.drawings().len(), 1);
+            assert_eq!(bounds(&wedge).len(), 1);
             assert_eq!(wedge.drawing_plot(0), Some(0));
             assert!(
                 wedge
@@ -1385,6 +1550,15 @@ mod tests {
                         .collect(),
                 )
             })
+            .collect()
+    }
+
+    /// The boundaries and target of [`geometry`], without the price path.
+    #[cfg(feature = "drawings")]
+    fn bounds(study: &dyn Indicator) -> Geometry {
+        geometry(study)
+            .into_iter()
+            .filter(|(plot, _)| plot.is_some_and(|plot| plot < 4))
             .collect()
     }
 
@@ -1424,6 +1598,12 @@ mod tests {
                     .inputs()
                     .iter()
                     .any(|i| i.id == "recent" && i.value == InputValue::Toggle(true))
+            );
+            assert!(
+                study
+                    .inputs()
+                    .iter()
+                    .any(|i| i.id == "in_progress" && i.value == InputValue::Toggle(true))
             );
         }
         for name in ["Rising Wedge", "Falling Wedge"] {
@@ -1491,6 +1671,11 @@ mod tests {
                 2,
                 true,
             ),
+            (
+                r#"{"name":"Rising Wedge","inputs":[["left",{"Length":1}],["right",{"Length":1}],["touches",{"Length":2}],["convergence",{"Length":0}],["max_bars",{"Length":100}],["history",{"Length":5}],["draw_pattern",{"Toggle":true}],["pattern_filter",{"Choice":0}],["price_targets",{"Choice":3}],["recent",{"Toggle":false}],["held_boundaries",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.RisingWedge.html","plots":[{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[2,3],"price_line_plots":[],"plot_variants":[[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                2,
+                true,
+            ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(literal).unwrap();
             // Pane identities have no saved styles; their omitted inputs migrate independently.
@@ -1534,6 +1719,12 @@ mod tests {
                     .any(|(id, value)| id == "held_boundaries"
                         && *value == InputValue::Toggle(false))
             );
+            assert!(
+                identity
+                    .inputs
+                    .iter()
+                    .any(|(id, value)| id == "in_progress" && *value == InputValue::Toggle(false))
+            );
 
             let alert = crate::model::AlertStudy::new(0, &saved.name, saved.inputs.clone());
             let mut alert_template = saved.clone();
@@ -1566,15 +1757,39 @@ mod tests {
                     .iter()
                     .any(|i| i.id == "recent" && i.value == InputValue::Toggle(false))
             );
+            assert!(
+                alert_study
+                    .inputs()
+                    .iter()
+                    .any(|i| i.id == "in_progress" && i.value == InputValue::Toggle(false))
+            );
+            // A target style follows, and the price path and its leg in progress stay hidden.
             let mut expected_settings = saved.settings.clone();
-            expected_settings
-                .plots
-                .push(RisingWedge::default().plot_style(3));
-            if !expected_settings.untagged_plots.contains(&3) {
-                expected_settings.untagged_plots.push(3);
+            for line in expected_settings.plots.len()..6 {
+                expected_settings.plots.push(crate::studies::PlotStyle {
+                    visible: line < 4,
+                    ..RisingWedge::default().plot_style(line)
+                });
+            }
+            for line in 3..6 {
+                if !expected_settings.untagged_plots.contains(&line) {
+                    expected_settings.untagged_plots.push(line);
+                }
             }
             expected_settings.user_edit_enabled = Some(true);
-            expected_settings.plot_variants.resize_with(4, Vec::new);
+            expected_settings.plot_variants.resize_with(6, Vec::new);
+            // The drawings an earlier save showed, its hidden price path aside.
+            #[cfg(feature = "drawings")]
+            let earlier = |study: &dyn Indicator| {
+                let plots = study.settings().plots;
+                (0..study.drawings().len())
+                    .filter(|&i| {
+                        let plot = study.drawing_plot(i).unwrap();
+                        assert!(plot < 4 || !plots[plot].visible);
+                        plot < 4
+                    })
+                    .count()
+            };
             let restored = vec![saved.create().unwrap()];
             #[cfg(feature = "ui")]
             let restored = {
@@ -1653,6 +1868,11 @@ mod tests {
                             .iter()
                             .any(|i| i.id == "recent" && i.value == InputValue::Toggle(false))
                     );
+                    assert!(
+                        inputs
+                            .iter()
+                            .any(|i| i.id == "in_progress" && i.value == InputValue::Toggle(false))
+                    );
                     for (id, value) in &saved.inputs {
                         assert_eq!(&inputs.iter().find(|i| i.id == *id).unwrap().value, value);
                     }
@@ -1668,7 +1888,7 @@ mod tests {
                         assert_eq!(study.plot_text(2, 10).as_deref(), Some(study.name()));
                         #[cfg(feature = "drawings")]
                         {
-                            assert_eq!(study.drawings().len(), 2);
+                            assert_eq!(earlier(&*study), 2);
                             assert!(study.drawing_replaces_plot(0));
                             assert!(study.drawing_replaces_plot(1));
                         }
@@ -1682,7 +1902,7 @@ mod tests {
                         assert_eq!(study.values().value(2, 10), Some(19.0));
                         #[cfg(feature = "drawings")]
                         {
-                            assert_eq!(study.drawings().len(), 2);
+                            assert_eq!(earlier(&*study), 2);
                             assert!(
                                 !study
                                     .drawings()
@@ -1696,7 +1916,7 @@ mod tests {
                         study.calculate(&failed);
                         #[cfg(feature = "drawings")]
                         {
-                            assert_eq!(study.drawings().len(), 2);
+                            assert_eq!(earlier(&*study), 2);
                             assert!(
                                 !study
                                     .drawings()
@@ -1884,6 +2104,8 @@ mod tests {
                     let mut drawn = geometry(study);
                     let mut drawings = study.drawings().iter();
                     drawn.retain(|_| drawings.next().unwrap().visible);
+                    // The price path is covered by wedges_settle_targets_and_outcomes.
+                    drawn.retain(|(plot, _)| plot.is_some_and(|plot| plot < 4));
                     assert_eq!(drawn, expected, "{name}");
                     assert_eq!(
                         [0, 1, 2].map(|line| study.drawing_replaces_plot(line)),
@@ -1980,7 +2202,7 @@ mod tests {
                     palette::WARM_ORANGE,
                     [(10.0, 10.5), (10.0, 10.5)],
                 )),
-                &[8],
+                &[7],
                 &[],
                 &[],
                 &[10],
@@ -1989,7 +2211,7 @@ mod tests {
                 "reached on breakout",
                 reached_on_breakout,
                 Some(("Reached", palette::UP, [(10.0, 10.5), (10.0, 10.5)])),
-                &[8],
+                &[7],
                 &[],
                 &[10],
                 &[10],
@@ -1998,7 +2220,7 @@ mod tests {
                 "reached at equality",
                 with_extra((10.5, 10.5, 10.5)),
                 Some(("Reached", palette::UP, [(10.0, 10.5), (11.0, 10.5)])),
-                &[8],
+                &[7],
                 &[],
                 &[11],
                 &[10],
@@ -2011,7 +2233,7 @@ mod tests {
                     palette::WARM_ORANGE,
                     [(10.0, 10.5), (11.0, 10.5)],
                 )),
-                &[8],
+                &[7],
                 &[],
                 &[],
                 &[10],
@@ -2020,7 +2242,7 @@ mod tests {
                 "failed after breakout",
                 with_extra((23.5, 23.5, 23.5)),
                 Some(("Failed", palette::DOWN, [(10.0, 10.5), (11.0, 10.5)])),
-                &[8],
+                &[7],
                 &[11],
                 &[],
                 &[10],
@@ -2029,7 +2251,7 @@ mod tests {
                 "indefinable",
                 with_extra((24.0, 10.0, 15.0)),
                 Some(("Indefinable", palette::GRAY, [(10.0, 10.5), (11.0, 10.5)])),
-                &[8],
+                &[7],
                 &[],
                 &[],
                 &[10],
@@ -2038,7 +2260,7 @@ mod tests {
                 "failed before breakout",
                 failed_before,
                 None,
-                &[8, 9],
+                &[7, 9],
                 &[9],
                 &[],
                 &[],
@@ -2164,9 +2386,11 @@ mod tests {
                             assert_eq!(got, want, "{} {label} ({mode})", study.name());
                         } else {
                             assert!(targets.is_empty(), "{} {label} ({mode})", study.name());
+                            // The failed wedge's lines and path, then the wedge in progress after
+                            // it: lines and a path of three legs.
                             assert_eq!(
                                 study.drawings().len(),
-                                2,
+                                10,
                                 "{} {label} ({mode})",
                                 study.name()
                             );
@@ -2261,6 +2485,14 @@ mod tests {
                     &filter_cases
                 {
                     let bars = make_bars(series);
+                    // Without the wedge in progress that follows a failed one.
+                    let template = {
+                        let mut study = template.clone_box();
+                        study
+                            .set_input("in_progress", InputValue::Toggle(false))
+                            .unwrap();
+                        study
+                    };
                     for pf in 0..=3 {
                         let mut study = template.clone_box();
                         study
@@ -2326,7 +2558,50 @@ mod tests {
                     }
                 }
 
-                // Last awaiting keeps only the newest awaiting or developing wedge.
+                // On bar 7 the high 23 stands in for the last pivot of a wedge in progress: its
+                // lines, its path through the pivots and, dotted, the leg to the stand-in, and it
+                // raises New pattern. Without In Progress nothing is drawn yet; once the high is a
+                // pivot the wedge is found, drawn solid and raises nothing more.
+                let drawn = |study: &dyn Indicator| -> Vec<(usize, Vec<(f32, f64)>)> {
+                    (0..study.drawings().len())
+                        .map(|i| {
+                            let points = &study.drawings()[i].chart_points;
+                            let points = points.iter().map(|p| (p.bar_idx, p.price)).collect();
+                            (study.drawing_plot(i).unwrap(), points)
+                        })
+                        .collect()
+                };
+                let leg = |a: (f32, f64), b: (f32, f64)| vec![(a.0, sign * a.1), (b.0, sign * b.1)];
+                let (high, low) = (leg((1.0, 18.5), (7.0, 23.0)), leg((1.0, 10.0), (7.0, 16.0)));
+                let (upper, lower) = if sign > 0.0 { (high, low) } else { (low, high) };
+                let mut early = template.clone_box();
+                early.calculate(&make_bars(&base[..8]));
+                assert_eq!(
+                    drawn(&*early),
+                    [
+                        (0, upper),
+                        (1, lower),
+                        (4, leg((1.0, 10.0), (3.0, 20.0))),
+                        (4, leg((3.0, 20.0), (5.0, 14.0))),
+                        (5, leg((5.0, 14.0), (7.0, 23.0))),
+                    ],
+                    "{}",
+                    early.name()
+                );
+                assert_eq!(early.alert_condition(0, 7), Some(true));
+                let mut hidden = template.clone_box();
+                hidden
+                    .set_input("in_progress", InputValue::Toggle(false))
+                    .unwrap();
+                hidden.calculate(&make_bars(&base[..8]));
+                assert!(hidden.drawings().is_empty(), "{}", hidden.name());
+                early.calculate(&make_bars(&base[..9]));
+                let plots: Vec<_> = drawn(&*early).into_iter().map(|(plot, _)| plot).collect();
+                assert_eq!(plots, [0, 1, 4, 4, 4], "{}", early.name());
+                assert_eq!(early.alert_condition(0, 8), Some(false));
+
+                // Last awaiting keeps only the newest awaiting or developing wedge. Each is drawn
+                // with a price path of three legs, the awaiting one with its target.
                 let mut two_awaiting = base.clone();
                 two_awaiting.extend(
                     [14.0, 12.0, 16.0, 19.0, 17.0, 15.0, 18.0, 21.0, 19.5, 19.0].map(|c| (c, c, c)),
@@ -2339,7 +2614,7 @@ mod tests {
                 only_awaiting.calculate(&two_bars);
                 assert_eq!(
                     only_awaiting.drawings().len(),
-                    5,
+                    11,
                     "{}",
                     only_awaiting.name()
                 );
@@ -2350,7 +2625,7 @@ mod tests {
                 last_awaiting.calculate(&two_bars);
                 assert_eq!(
                     last_awaiting.drawings().len(),
-                    2,
+                    5,
                     "{}",
                     last_awaiting.name()
                 );
@@ -2416,8 +2691,9 @@ mod tests {
                 "{}: {rows_601:?}",
                 at_601.name()
             );
+            // Its lines, price path and target.
             #[cfg(feature = "drawings")]
-            assert_eq!(at_601.drawings().len(), 3, "{}", at_601.name());
+            assert_eq!(at_601.drawings().len(), 6, "{}", at_601.name());
 
             let mut at_602 = template.clone_box();
             at_602.calculate(&bars[..602]);
@@ -2502,7 +2778,7 @@ mod tests {
             all_history.calculate(&bars);
             assert_eq!(all_history.values().value(2, 10), Some(sign * 19.0));
             #[cfg(feature = "drawings")]
-            assert_eq!(all_history.drawings().len(), 3, "{}", all_history.name());
+            assert_eq!(all_history.drawings().len(), 6, "{}", all_history.name());
         }
     }
 
