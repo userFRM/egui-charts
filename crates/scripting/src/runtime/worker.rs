@@ -1,6 +1,6 @@
 //! Runs a study's calculation away from the UI thread: on a worker thread of its own natively,
 //! in time slices of the caller on wasm32, whose web build has no threads. A strategy's decision
-//! runs there too, natively on its worker's deep stack, and the caller waits for it.
+//! runs there too and is polled as a study's run is, waiting for it a slice at a time.
 
 use super::limits::Limits;
 use super::program::{ScriptSpec, Span};
@@ -99,13 +99,16 @@ impl Runner {
         }
     }
 
-    /// Run `request` and wait for its outcome; the previous run must have ended.
-    pub fn decide(&mut self, request: Request) -> Outcome {
-        if self.requests.send(request).is_err() {
-            return super::lost();
-        }
+    /// The run's outcome once it ends, waiting for it at most `timeout`.
+    pub fn wait(&mut self, timeout: std::time::Duration) -> Poll {
         let outcomes = self.outcomes.get_mut().unwrap_or_else(|e| e.into_inner());
-        outcomes.recv().unwrap_or_else(|_| super::lost())
+        match outcomes.recv_timeout(timeout) {
+            Ok(outcome) => Poll::Done(Box::new(outcome)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Poll::Running(f32::from_bits(self.progress.load(Ordering::Relaxed)))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Poll::Done(Box::new(super::lost())),
+        }
     }
 
     /// The run's outcome once it ended.
@@ -140,7 +143,6 @@ pub(crate) struct Runner {
 #[cfg(target_arch = "wasm32")]
 trait Slices: Send {
     fn begin(&mut self, request: Request);
-    fn decide(&mut self, request: Request) -> Option<Outcome>;
     fn advance(&mut self, until: web_time::Instant) -> Option<Outcome>;
     fn fraction(&self) -> f32;
 }
@@ -149,10 +151,6 @@ trait Slices: Send {
 impl<P: Program> Slices for RunState<P> {
     fn begin(&mut self, request: Request) {
         RunState::begin(self, request);
-    }
-    fn decide(&mut self, request: Request) -> Option<Outcome> {
-        RunState::begin(self, request);
-        RunState::advance(self, None)
     }
     fn advance(&mut self, until: web_time::Instant) -> Option<Outcome> {
         RunState::advance(self, Some(until))
@@ -185,10 +183,9 @@ impl Runner {
         self.poll()
     }
 
-    /// Run `request` on this thread to its end.
-    pub fn decide(&mut self, request: Request) -> Outcome {
-        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        state.decide(request).expect("a run without a slice ends")
+    /// The run's outcome once it ends: one more slice, since the web has no thread to wait on.
+    pub fn wait(&mut self, _timeout: std::time::Duration) -> Poll {
+        self.poll()
     }
 
     pub fn poll(&mut self) -> Poll {

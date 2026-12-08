@@ -4037,6 +4037,45 @@ fn script_strategies_continue_as_fresh_runs() {
     assert!(expected.report().unwrap().trades.len() > 10);
 }
 
+/// A cooperative run hands control back while one decision runs on, so the strategy tester keeps
+/// drawing; the per-bar limit still ends the decision with its message.
+#[test]
+fn slow_script_decisions_leave_cooperative_runs_responsive() {
+    let script =
+        compile("entry(\"Long\", \"long\");\nif bar_index == 1 { let i = 0; loop { i += 1; } }")
+            .with_limits(Limits {
+                bar: Duration::from_millis(600),
+                ..Limits::default()
+            });
+    let fixture: Vec<_> = (0..3)
+        .map(|minute| {
+            let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(minute);
+            Bar::from_value(time, 100.0)
+        })
+        .collect();
+    let mut strategy = script.strategy();
+    let backtest = backtest();
+    let mut run = std::pin::pin!(backtest.run_async(&mut strategy, &fixture, &[]));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut longest = Duration::ZERO;
+    let report = loop {
+        let started = web_time::Instant::now();
+        let poll = std::future::Future::poll(run.as_mut(), &mut context);
+        longest = longest.max(started.elapsed());
+        if let std::task::Poll::Ready(report) = poll {
+            break report;
+        }
+    };
+    assert!(longest < Duration::from_millis(200), "{longest:?}");
+    let error = script.last_error().expect("the error is reported");
+    assert_eq!(report.unavailable, Some(error.to_string()));
+    assert_eq!(error.line, 2, "{error}");
+    assert!(
+        (error.to_string()).ends_with(": time limit of 600 ms for one bar reached, on bar 1"),
+        "{error}"
+    );
+}
+
 /// A decision that runs earlier bars again runs each with the readings it was last decided with,
 /// so a state that reads them is rebuilt as it was: after a fill on a forming bar decided on
 /// before, after a called study revised earlier bars, and for a declared history, which runs the

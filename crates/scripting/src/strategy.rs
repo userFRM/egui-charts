@@ -6,9 +6,10 @@ use crate::runtime::Request;
 use crate::runtime::limits::{Clock, SLICE, Stop};
 use crate::runtime::orders::{OrderCall, Readings};
 use crate::runtime::program::Span;
-use crate::runtime::worker::Runner;
+use crate::runtime::worker::{Poll, Runner};
 use crate::study::{first_change, same_bar};
 use crate::{Script, ScriptError};
+use chrono::{DateTime, Utc};
 use egui_charts::model::{Bar, OrderType, Timeframe};
 use egui_charts::strategies::{Strategy, StrategyAlertFrequency, StrategyContext};
 use egui_charts::studies::{InputValue, StudyInput};
@@ -28,7 +29,9 @@ use web_time::Instant;
 /// until the next run: the backtester cancels its working orders, so none fills later, and
 /// withholds the run's report with the error as its reason, through [`Strategy::failure`], and
 /// [`Script::last_error`] reports it at its line and column. Natively the script runs on a thread
-/// of its own, as a study's does; on the web on the caller's.
+/// of its own, as a study's does; on the web on the caller's. A decision that takes longer than
+/// the 4 ms a cooperative run gives it at a time is left unfinished, through
+/// [`Strategy::is_deciding`], and continues on the next poll.
 pub struct ScriptStrategy {
     script: Script,
     inputs: Vec<StudyInput>,
@@ -44,6 +47,8 @@ pub struct ScriptStrategy {
     spent: Duration,
     /// The time of the decisions since `should_yield` last answered `true`.
     since_yield: Duration,
+    /// The number of bars and the last bar's time of the decision still running.
+    deciding: Option<(usize, DateTime<Utc>)>,
 }
 
 impl std::fmt::Debug for ScriptStrategy {
@@ -65,6 +70,7 @@ impl ScriptStrategy {
             failure: None,
             spent: Duration::ZERO,
             since_yield: Duration::ZERO,
+            deciding: None,
         }
     }
 
@@ -108,6 +114,10 @@ impl Strategy for ScriptStrategy {
     }
 
     fn prepare(&mut self, _bars: &[Bar]) {
+        // A cancelled run can leave the worker mid-decision; this run starts on a fresh one.
+        if self.deciding.take().is_some() {
+            self.runner = None;
+        }
         self.reset = true;
         self.bars.clear();
         self.failure = None;
@@ -122,15 +132,88 @@ impl Strategy for ScriptStrategy {
     fn prepare_update(&mut self, _bars: &[Bar]) {}
 
     fn on_bar(&mut self, context: &mut StrategyContext<'_>) {
+        let started = Instant::now();
         let bars = context.bars();
         if bars.is_empty() || self.failure.is_some() {
+            self.deciding = None;
             return;
         }
+        let last = bars.len() - 1;
+        let decision = (bars.len(), bars[last].time);
+        // What is left of this poll's slice, once the decisions since the last yield are spent.
+        let budget = |since_yield: Duration| SLICE.saturating_sub(since_yield + started.elapsed());
+        let poll = match (self.deciding, &mut self.runner) {
+            (Some(deciding), Some(runner)) if deciding == decision => {
+                runner.wait(budget(self.since_yield))
+            }
+            _ => {
+                if self.deciding.take().is_some() {
+                    // Another decision than the one running: drop it and start over.
+                    self.runner = None;
+                    self.reset = true;
+                }
+                match self.start(context) {
+                    Some(Poll::Running(_)) => {
+                        let budget = budget(self.since_yield);
+                        let runner = self.runner.as_mut().expect("a started runner");
+                        runner.wait(budget)
+                    }
+                    Some(done) => done,
+                    None => return,
+                }
+            }
+        };
+        self.since_yield += started.elapsed();
+        let outcome = match poll {
+            Poll::Running(_) => {
+                self.deciding = Some(decision);
+                // The run yields now.
+                self.since_yield = Duration::ZERO;
+                return;
+            }
+            Poll::Done(outcome) => {
+                self.deciding = None;
+                *outcome
+            }
+        };
+        match outcome.result {
+            Ok(took) => self.spent += took,
+            Err(stop) => return self.fail(stop),
+        }
+        if let Some(error) = outcome.error {
+            return self.fail(error);
+        }
+        self.place(context, outcome.orders, &outcome.rows);
+    }
+
+    fn is_deciding(&self) -> bool {
+        self.deciding.is_some()
+    }
+
+    fn should_yield(&mut self) -> bool {
+        let due = self.since_yield >= SLICE;
+        if due {
+            self.since_yield = Duration::ZERO;
+        }
+        due
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failure.as_ref().map(ToString::to_string)
+    }
+}
+
+impl ScriptStrategy {
+    /// Sends the decision on `context`'s bars to the script, or ends this run's orders when the
+    /// full time limit is spent.
+    fn start(&mut self, context: &StrategyContext<'_>) -> Option<Poll> {
+        let bars = context.bars();
         let last = bars.len() - 1;
         let limits = self.script.limits;
         if self.spent >= limits.full {
             let message = Clock::start(limits).message(Stop::Full);
-            return self.fail(ScriptError::at(message, Span::default(), Some(last)));
+            self.fail(ScriptError::at(message, Span::default(), Some(last)));
+            return None;
         }
         // Within a run the backtester appends bars or changes the last, so the last two bars
         // sent tell what changed. An unchanged history reruns the last bar.
@@ -174,20 +257,17 @@ impl Strategy for ScriptStrategy {
             chart: Default::default(),
             native: Vec::new(),
         };
-        let started = Instant::now();
-        let outcome = runner.decide(request);
-        self.since_yield += started.elapsed();
+        let poll = runner.send(request);
         self.reset = false;
         self.bars.truncate(from);
         self.bars.extend_from_slice(&bars[from..]);
-        match outcome.result {
-            Ok(took) => self.spent += took,
-            Err(stop) => return self.fail(stop),
-        }
-        if let Some(error) = outcome.error {
-            return self.fail(error);
-        }
-        for call in outcome.orders {
+        Some(poll)
+    }
+
+    /// Places the order calls of a finished decision and raises the alerts that hold on its bar,
+    /// as its `rows` end.
+    fn place(&self, context: &mut StrategyContext<'_>, orders: Vec<OrderCall>, rows: &[f64]) {
+        for call in orders {
             match call {
                 OrderCall::Entry {
                     id,
@@ -229,8 +309,8 @@ impl Strategy for ScriptStrategy {
         // The decided bar's row ends the outcome: its plots, then a 1 for each alert condition
         // whose last call on the bar gave true, 0 for false and NaN where none ran.
         let spec = &self.script.compiled.spec;
-        if let Some(at) = outcome.rows.len().checked_sub(spec.width()) {
-            let conditions = &outcome.rows[at + spec.plots.len()..][..spec.alerts.len()];
+        if let Some(at) = rows.len().checked_sub(spec.width()) {
+            let conditions = &rows[at + spec.plots.len()..][..spec.alerts.len()];
             for (alert, &holds) in spec.alerts.iter().zip(conditions) {
                 if holds == 1.0 {
                     let message = alert.message.as_deref().unwrap_or(&alert.name);
@@ -238,18 +318,6 @@ impl Strategy for ScriptStrategy {
                 }
             }
         }
-    }
-
-    fn should_yield(&mut self) -> bool {
-        let due = self.since_yield >= SLICE;
-        if due {
-            self.since_yield = Duration::ZERO;
-        }
-        due
-    }
-
-    fn failure(&self) -> Option<String> {
-        self.failure.as_ref().map(ToString::to_string)
     }
 }
 

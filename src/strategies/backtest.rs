@@ -631,6 +631,18 @@ pub trait Strategy {
         false
     }
 
+    /// Whether the last [`on_bar`](Self::on_bar) left its decision unfinished, such as a script
+    /// still running on a thread of its own, having placed and cancelled no order. The run then
+    /// calls `on_bar` again with the same context until this returns `false`. Before calling it
+    /// again for a closed bar's decision, [`Backtest::run_async`] and
+    /// [`Backtest::update_closed_async`], and through them the strategy tester, hand control back
+    /// to their caller, so the window keeps drawing and taking input while the strategy decides;
+    /// other decisions, and [`Backtest::run`] and [`Backtest::update`], call it again at once.
+    /// Returns `false` by default.
+    fn is_deciding(&self) -> bool {
+        false
+    }
+
     /// Why the strategy stopped deciding before the run ended, such as a limit it reached, or
     /// `None` while it decides. Once a decision ends with this set, the run cancels the
     /// strategy's working orders and keeps none it places later, so none of them fills on
@@ -1215,7 +1227,9 @@ impl Backtest {
     /// Runs the same fills as [`Self::run`], yielding between batches of 256 chart or finer bars.
     ///
     /// Poll from an executor or once per frame. Dropping the future cancels the run. Strategy
-    /// preparation and individual callbacks remain synchronous, so hosts should keep them bounded.
+    /// preparation and individual callbacks remain synchronous, so hosts should keep them bounded,
+    /// except a closed bar's decision that a strategy leaves unfinished through
+    /// [`Strategy::is_deciding`], which yields until it ends.
     ///
     /// # Panics
     ///
@@ -1704,7 +1718,7 @@ impl<'a> Run<'a> {
             && valid_bar(bar);
         if !self.trading && !historical {
             self.history = Cow::Borrowed(&bars[..=index]);
-            self.decide(bar.close, false);
+            self.decide_closed(bar.close, processed).await;
             return;
         }
         let end = bar_end(timeframe, bar, bars.get(index + 1));
@@ -1761,7 +1775,7 @@ impl<'a> Run<'a> {
             if self.settings.recalculate_on_history && !self.settings.chart_type.transforms_data() {
                 self.prepare_history_update();
             }
-            self.decide(bar.close, false);
+            self.decide_closed(bar.close, processed).await;
         }
         if !self.trading {
             return;
@@ -1921,6 +1935,28 @@ impl<'a> Run<'a> {
     }
 
     fn decide(&mut self, price: f64, after_fill: bool) {
+        self.offer(price, after_fill);
+        while self.strategy.is_deciding() {
+            self.offer(price, after_fill);
+        }
+        self.settle(price, after_fill);
+    }
+
+    /// [`Self::decide`] for a closed bar, handing control back to a cooperative run's caller
+    /// while the strategy's decision is unfinished.
+    async fn decide_closed(&mut self, price: f64, processed: &mut Option<usize>) {
+        self.offer(price, false);
+        while self.strategy.is_deciding() {
+            if processed.is_some() {
+                yield_now().await;
+            }
+            self.offer(price, false);
+        }
+        self.settle(price, false);
+    }
+
+    /// Offers the strategy the decision at `price`.
+    fn offer(&mut self, price: f64, after_fill: bool) {
         let position = self.position();
         let mark = if !after_fill
             && self.settings.chart_type == ChartType::Heikin
@@ -1946,6 +1982,10 @@ impl<'a> Run<'a> {
             price_increment: self.settings.price_increment,
             bar_clock: self.bar_clock,
         });
+    }
+
+    /// Raises the alerts of the finished decision and clears the orders of a failed strategy.
+    fn settle(&mut self, price: f64, after_fill: bool) {
         let at_close = !after_fill && !self.forming;
         match (self.alerts.as_deref_mut(), self.history.last()) {
             (Some(alerts), Some(bar)) if self.trading => {

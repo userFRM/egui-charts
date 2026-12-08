@@ -434,8 +434,10 @@ reads as complete when its strategy stopped; `Script::last_error` has it at its 
 bar. `Limits::bar` bounds each decision as it bounds a study's bar, `Limits::full` the time of a
 run's decisions together and of each live update's, and `Limits::memory` the bars and values the
 script holds. Natively a strategy runs its script on a thread of its own, on the web on the
-caller's. A decision blocks the caller: the strategy asks a cooperative run, such as the strategy
-tester's, to yield after 4 ms of decisions, so a slow script keeps the window responsive.
+caller's. A cooperative run, such as the strategy tester's, gives decisions 4 ms at a time: a
+closed bar's decision that takes longer continues on the next poll, and faster ones ask the run to
+yield after 4 ms of decisions, so a slow script keeps the window responsive. `Backtest::run` and
+the decisions right after a fill or on historical ticks wait for the script.
 
 A strategy script cannot read other histories: the strategy tester refuses one that declares
 `bars`, and `Backtest::run` gives such a script `na` for their fields. A study of a strategy script,
