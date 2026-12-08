@@ -1,13 +1,13 @@
 //! Host-supplied option volume, open interest and signed gamma exposure by strike.
 
 use crate::data::{
+    CumulativeExposure, ExposureProfile, OptionWalls, ProfileDisplay, StrikeExposure, StudyProfile,
+    VolumeProfile, VolumeProfileConfig,
+};
+use crate::data::{
     Datafeed, OptionChain, OptionExposure, OptionExposureHandle, OptionExposureKind,
     OptionExposureRow, OptionKind, OptionQuote, OptionsVolume, OptionsVolumeQuery,
     OptionsVolumeSource,
-};
-use crate::data::{
-    ExposureProfile, OptionWalls, ProfileDisplay, StrikeExposure, StudyProfile, VolumeProfile,
-    VolumeProfileConfig,
 };
 use crate::model::Bar;
 use crate::studies::{
@@ -189,6 +189,7 @@ pub struct OptionsVolumeProfile {
     open_interest: Cell<bool>,
     gamma: Cell<bool>,
     turnover: bool,
+    cumulative: bool,
     // The Sides choice of each of MEASURES, as its input lists it.
     sides: [usize; 3],
     put_call: bool,
@@ -278,6 +279,7 @@ impl OptionsVolumeProfile {
             open_interest: Cell::new(false),
             gamma: Cell::new(false),
             turnover: false,
+            cumulative: false,
             sides: SIDES.map(|(.., default)| default),
             put_call: true,
             show_values: false,
@@ -321,6 +323,9 @@ impl OptionsVolumeProfile {
     /// contract's snapshot gamma by contracts traded instead of open interest. Only the bars
     /// and their readouts change: walls keep the original exposure source, and zero gamma is
     /// provider-only. Missing inputs are not zero; turnover is not a measure of dealer positions.
+    /// Cumulative net by strike, off by default, sums the selected exposure from low to high
+    /// before clipping the displayed strikes. Its curve shares the bars' zero but has its own
+    /// scale. It stops before the first unknown contribution; it does not locate zero gamma.
     /// Each measure keeps its own Sides choice: volume and open interest draw split call and
     /// put bars by default, or calls minus puts, calls plus puts, calls plus puts by
     /// expiration, each expiration a segment of its strike's row in a colour of its own, named
@@ -431,6 +436,7 @@ impl OptionsVolumeProfile {
             open_interest: Cell::new(false),
             gamma: Cell::new(false),
             turnover: false,
+            cumulative: false,
             sides: SIDES.map(|(.., default)| default),
             put_call: true,
             show_values: true,
@@ -752,7 +758,8 @@ impl OptionsVolumeProfile {
                 };
                 let exposure_of = |dates: &[NaiveDate],
                                    selected: &[&OptionQuote],
-                                   turnover: bool| {
+                                   turnover: bool,
+                                   cumulative: bool| {
                     if dates.is_empty() {
                         return (None, [None; 2], None);
                     }
@@ -773,11 +780,19 @@ impl OptionsVolumeProfile {
                     let reference = snapshot.and_then(|s| exposure_profile(s, supplied.is_some()));
                     let walls = exposure_walls(reference.as_ref(), self.net_walls);
                     let zero = reference.as_ref().and_then(|p| p.snapshot.zero_gamma);
-                    let display = if turnover {
+                    let mut display = if turnover {
                         turnover_profile(selected)
                     } else {
                         reference
                     };
+                    if cumulative && let Some(profile) = &mut display {
+                        profile.cumulative = Some(cumulative_exposure(
+                            profile,
+                            selected,
+                            turnover,
+                            supplied.is_some() && !turnover,
+                        ));
+                    }
                     (display.map(Arc::new), walls, zero)
                 };
                 let selected = selected_of(&dates);
@@ -786,15 +801,15 @@ impl OptionsVolumeProfile {
                     !selected.is_empty() && selected.iter().all(|row| row.volume.is_some());
                 cache.interest_available =
                     !selected.is_empty() && selected.iter().all(|row| row.open_interest.is_some());
-                cache.turnover_available = selected.iter().any(|row| turnover_known(row));
+                cache.turnover_available = selected.iter().any(|row| gamma_known(row, true));
                 // A feed may list contracts without supplying any chain Greeks.
                 cache.provider_only =
                     supplied.is_some() && selected.iter().all(|row| row.gamma.is_none());
-                let turnover = self.turnover
-                    && !cache.provider_only
-                    && (self.gamma.get() || !cache.volume_available && !cache.interest_available);
+                let want_gamma =
+                    self.gamma.get() || !cache.volume_available && !cache.interest_available;
+                let turnover = self.turnover && !cache.provider_only && want_gamma;
                 (cache.exposure, cache.walls, cache.zero_gamma) =
-                    exposure_of(&dates, &selected, turnover);
+                    exposure_of(&dates, &selected, turnover, self.cumulative && want_gamma);
                 cache.net = cache.exposure.as_ref().and_then(|snapshot| {
                     if snapshot.rows.is_empty()
                         || turnover && snapshot.snapshot.missing_contracts != 0
@@ -884,7 +899,7 @@ impl OptionsVolumeProfile {
                     .map(|(bar, dates)| {
                         let selected = selected_of(&dates);
                         let (exposure, gamma_walls, _) = if gamma {
-                            exposure_of(&dates, &selected, turnover)
+                            exposure_of(&dates, &selected, turnover, self.cumulative)
                         } else {
                             (None, [None; 2], None)
                         };
@@ -1039,12 +1054,18 @@ fn exposure_profile(snapshot: OptionExposure, supplied: bool) -> Option<Exposure
     Some(ExposureProfile {
         snapshot,
         rows,
+        cumulative: None,
         note,
     })
 }
 
-fn turnover_known(row: &OptionQuote) -> bool {
-    row.volume.is_some()
+fn gamma_known(row: &OptionQuote, turnover: bool) -> bool {
+    (if turnover {
+        row.volume
+    } else {
+        row.open_interest
+    })
+    .is_some()
         && row.gamma.is_some()
         && row.multiplier.is_some()
         && row.underlying_price.is_some()
@@ -1056,7 +1077,7 @@ fn turnover_profile(selected: &[&OptionQuote]) -> Option<ExposureProfile> {
     let mut profile = exposure_profile(snapshot, false)?;
     if profile.snapshot.missing_contracts != 0 {
         // A known contract on the other side or in another expiry cannot fill a missing input.
-        for quote in selected.iter().filter(|row| !turnover_known(row)) {
+        for quote in selected.iter().filter(|row| !gamma_known(row, true)) {
             if let Ok(index) = profile
                 .rows
                 .binary_search_by(|row| row.strike.total_cmp(&quote.strike))
@@ -1071,6 +1092,46 @@ fn turnover_profile(selected: &[&OptionQuote]) -> Option<ExposureProfile> {
         }
     }
     Some(profile)
+}
+
+fn cumulative_exposure(
+    profile: &ExposureProfile,
+    selected: &[&OptionQuote],
+    turnover: bool,
+    supplied: bool,
+) -> CumulativeExposure {
+    let first_unknown = if profile.snapshot.missing_contracts == 0 {
+        f64::INFINITY
+    } else if supplied {
+        // The provider counted omissions but did not locate them on the ladder.
+        f64::NEG_INFINITY
+    } else {
+        selected
+            .iter()
+            .filter(|q| !gamma_known(q, turnover))
+            .map(|q| q.strike)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut total = 0.0;
+    let mut max_abs: f64 = 0.0;
+    let values = profile
+        .rows
+        .iter()
+        .take_while(|r| r.strike < first_unknown)
+        .map_while(|r| {
+            total += r.net?;
+            if !total.is_finite() {
+                return None;
+            }
+            max_abs = max_abs.max(total.abs());
+            Some(total)
+        })
+        .collect();
+    CumulativeExposure {
+        values,
+        first: 0,
+        max_abs,
+    }
 }
 
 /// The call and put walls of `exposure`. Per side, the strikes with the largest call and the
@@ -1157,8 +1218,13 @@ fn exposure_rows(
         .filter(|value| drawn(&value.strike))
         .collect();
     let mut profile = VolumeProfile::from_options(&kept, row_size)?;
-    profile.exposure = Some(if window.is_some() {
+    profile.exposure = Some(if let Some(window) = window {
         let mut shown = (**exposure).clone();
+        if let Some(curve) = &mut shown.cumulative {
+            curve.first = shown
+                .rows
+                .partition_point(|row| row.strike < *window.start());
+        }
         shown.rows.retain(|row| drawn(&row.strike));
         Arc::new(shown)
     } else {
@@ -1908,6 +1974,15 @@ impl Indicator for OptionsVolumeProfile {
         );
         inputs.push(
             StudyInput::new(
+                "gamma_cumulative",
+                "Cumulative net by strike",
+                InputValue::Toggle(self.cumulative),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false)),
+        );
+        inputs.push(
+            StudyInput::new(
                 "strikes_around_price",
                 "Strikes around price (0 = all)",
                 InputValue::Length(self.strikes_around),
@@ -2021,7 +2096,9 @@ impl Indicator for OptionsVolumeProfile {
                     .filter(|_| !cache.awaiting_chain && !cache.provider_only)
                     .into_iter()
                     .collect(),
-                None if input.id == "gamma_wall_rule" => at(2).into_iter().collect(),
+                None if matches!(input.id.as_str(), "gamma_wall_rule" | "gamma_cumulative") => {
+                    at(2).into_iter().collect()
+                }
                 None if matches!(input.id.as_str(), "put_call" | "show_values")
                     && listed.is_some() =>
                 {
@@ -2188,6 +2265,7 @@ impl Indicator for OptionsVolumeProfile {
             ("gamma_sides", InputValue::Choice(choice)) => self.sides[2] = choice,
             ("gamma_weight", InputValue::Choice(choice)) => self.turnover = choice == 1,
             ("gamma_wall_rule", InputValue::Choice(choice)) => self.net_walls = choice == 1,
+            ("gamma_cumulative", InputValue::Toggle(shown)) => self.cumulative = shown,
             ("put_call", InputValue::Toggle(shown)) => self.put_call = shown,
             ("show_values", InputValue::Toggle(shown)) => self.show_values = shown,
             ("current_price", InputValue::Toggle(shown)) => self.current_price = shown,
@@ -2229,6 +2307,8 @@ mod tests {
     };
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    mod cumulative;
 
     #[cfg(feature = "widget")]
     #[test]

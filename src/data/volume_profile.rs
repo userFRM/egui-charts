@@ -540,11 +540,21 @@ pub(crate) struct StrikeExposure {
     pub net: Option<f64>,
 }
 
+/// Known prefix of the full strike ladder; narrowing the rows moves the offset, not the zero.
+#[cfg(any(feature = "studies", feature = "widget"))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CumulativeExposure {
+    pub values: Arc<[f64]>,
+    pub first: usize,
+    pub max_abs: f64,
+}
+
 #[cfg(any(feature = "studies", feature = "widget"))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExposureProfile {
     pub snapshot: super::OptionExposure,
     pub rows: Vec<StrikeExposure>,
+    pub cumulative: Option<CumulativeExposure>,
     pub note: String,
 }
 
