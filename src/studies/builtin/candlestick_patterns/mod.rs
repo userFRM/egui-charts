@@ -221,6 +221,8 @@ const ON_BY_DEFAULT: [&str; 7] = [
     "Hammer - Bullish",
 ];
 
+/// Bullish, bearish and neutral pattern colours, in line order.
+const COLORS: [Color32; 3] = [palette::BLUE, palette::RED, palette::GRAY];
 /// The line of a single pattern study that tints the pattern's candles.
 const BACKGROUND: usize = 1;
 /// Labels retained by a single study with its recent-label limit on.
@@ -360,7 +362,7 @@ impl CandlestickPatterns {
             shown_from: 0,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
-            colors: [palette::LIGHT_BLUE, palette::RED, palette::GRAY],
+            colors: COLORS,
             visible: true,
         }
     }
@@ -372,7 +374,7 @@ impl CandlestickPatterns {
     /// under its label with the default trend rule.
     pub(crate) fn only(index: usize) -> Self {
         let label = PATTERNS[index].label;
-        let color = [palette::LIGHT_BLUE, palette::RED, palette::GRAY][PATTERNS[index].side.line()];
+        let color = COLORS[PATTERNS[index].side.line()];
         Self {
             only: Some(index),
             consecutive: true,
@@ -3204,7 +3206,7 @@ mod tests {
 
         assert_eq!(
             CandlestickPatterns::default().plot_style(0).color,
-            palette::LIGHT_BLUE
+            palette::BLUE
         );
         // The rules without a trend condition in the definitions above.
         let trendless = [
@@ -3282,7 +3284,7 @@ mod tests {
                 assert_eq!(input.default, InputValue::Toggle(true), "{label}");
             }
             let (side, color, shape) = if label.ends_with(" - Bullish") {
-                ("Bullish", palette::LIGHT_BLUE, PlotType::TriangleUp)
+                ("Bullish", palette::BLUE, PlotType::TriangleUp)
             } else if label.ends_with(" - Bearish") {
                 ("Bearish", palette::RED, PlotType::TriangleDown)
             } else {
@@ -3293,7 +3295,7 @@ mod tests {
             assert_eq!(background.plot_type, PlotType::BackgroundColor, "{label}");
             assert!(background.visible && study.plot_color_only(1), "{label}");
             let (r, g, b) = match side {
-                "Bullish" => (33, 150, 243),
+                "Bullish" => (41, 98, 255),
                 "Bearish" => (242, 54, 69),
                 _ => (120, 123, 134),
             };
