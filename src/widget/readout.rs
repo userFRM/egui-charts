@@ -8,6 +8,36 @@ use crate::chart::rendering::StudyValue;
 #[cfg(feature = "ui")]
 pub(crate) type SeriesFingerprint = (usize, String, bool, u64, Option<(i64, [u64; 4])>);
 
+/// What the data table writes its price cells with besides their values: the thousands
+/// separator, the display format of the main series and of each visible added series, and each
+/// host price formatter with the series or study it formats, `None` for the chart's.
+#[cfg(feature = "ui")]
+pub(crate) type TableFormat = (
+    Option<char>,
+    Vec<Option<crate::model::SeriesDisplayFormat>>,
+    Vec<(Option<SeriesId>, TableFormatter)>,
+);
+
+/// A host price formatter in the data table's key, equal only to itself. The table holds it
+/// while it shows the cells it wrote, so a formatter set after it is dropped cannot take its
+/// address and pass for it.
+#[cfg(feature = "ui")]
+pub(crate) struct TableFormatter(std::sync::Arc<dyn crate::scales::PriceFormatter>);
+
+#[cfg(feature = "ui")]
+impl PartialEq for TableFormatter {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Debug for TableFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableFormatter")
+    }
+}
+
 impl Chart {
     /// The table is current while this is unchanged: the history revision, a revision moved
     /// by edits of the last bar, study edits, host-fed study data, the instrument and the
@@ -47,17 +77,10 @@ impl Chart {
             .collect()
     }
 
-    /// What the table writes its price cells with besides their values: the thousands
-    /// separator, the display format of the main series and of each visible added series, and
-    /// the host's price formatters by address. The table is current while this is unchanged too.
+    /// What the table writes its price cells with besides their values, as [`TableFormat`]
+    /// lists it. The table is current while this is unchanged too.
     #[cfg(feature = "ui")]
-    pub(crate) fn data_table_format(
-        &self,
-    ) -> (
-        Option<char>,
-        Vec<Option<crate::model::SeriesDisplayFormat>>,
-        Vec<usize>,
-    ) {
+    pub(crate) fn data_table_format(&self) -> TableFormat {
         (
             self.config.thousands_sep,
             std::iter::once(SeriesId::MAIN)
@@ -71,9 +94,14 @@ impl Chart {
                 .collect(),
             self.price_formatter
                 .iter()
-                .chain(self.series_formatters.values())
-                .chain(self.study_formatters.values())
-                .map(|formatter| std::sync::Arc::as_ptr(formatter).cast::<()>().addr())
+                .map(|formatter| (None, formatter))
+                .chain(
+                    self.series_formatters
+                        .iter()
+                        .chain(&self.study_formatters)
+                        .map(|(id, formatter)| (Some(*id), formatter)),
+                )
+                .map(|(id, formatter)| (id, TableFormatter(formatter.clone())))
                 .collect(),
         )
     }
