@@ -48,7 +48,8 @@
 //! drawn. Turning off Draw wedge and name keeps the post-discovery lines and unnamed marks of
 //! older saves. Alerts report New pattern when a wedge is found, Pattern failed and Target
 //! reached when those outcomes are known (an Indefinable one raises neither) and Pattern breakout
-//! on the breakout bar; display filters change none of them. Numerical outputs remain causal in
+//! on the breakout bar; display filters change none of them, and a breakout whose wedge Patterns
+//! hides draws no mark or name. Numerical outputs remain causal in
 //! either presentation. Bars with a non-finite high, low or close are skipped. The defaults are 5
 //! bars on each side of a pivot, 2 touches, a convergence of 10 percent, at most 100 bars, 5
 //! confirmed wedges, Patterns and Price targets All, and Latest 600 bars only and Require closes
@@ -145,6 +146,9 @@ pub struct Wedge<const RISING: bool> {
     drawings: Vec<crate::drawings::Drawing>,
     #[cfg(feature = "drawings")]
     drawing_plots: Vec<usize>,
+    /// The breakout bars of the drawn wedges, ascending.
+    #[cfg(feature = "drawings")]
+    drawn_breakouts: Vec<usize>,
     #[cfg(feature = "drawings")]
     precision: Option<usize>,
     #[cfg(feature = "drawings")]
@@ -263,6 +267,8 @@ impl<const RISING: bool> Wedge<RISING> {
             #[cfg(feature = "drawings")]
             drawing_plots: Vec::new(),
             #[cfg(feature = "drawings")]
+            drawn_breakouts: Vec::new(),
+            #[cfg(feature = "drawings")]
             precision: None,
             #[cfg(feature = "drawings")]
             label_precision: None,
@@ -345,6 +351,7 @@ impl<const RISING: bool> Wedge<RISING> {
 
         self.drawings.clear();
         self.drawing_plots.clear();
+        self.drawn_breakouts.clear();
         if !self.draw_pattern {
             return;
         }
@@ -399,6 +406,9 @@ impl<const RISING: bool> Wedge<RISING> {
             };
             if !shown {
                 continue;
+            }
+            if wedge.target.is_some() {
+                self.drawn_breakouts.push(wedge.at);
             }
             let (candidate, end) = (wedge.candidate, wedge.end);
             let first = (candidate.first.index, candidate.first.position);
@@ -481,6 +491,22 @@ impl<const RISING: bool> Wedge<RISING> {
                 self.drawings.push(drawing);
                 self.drawing_plots.push(3);
             }
+        }
+        self.drawn_breakouts.sort_unstable();
+    }
+
+    /// Whether the breakout mark at `bar` is hidden because Patterns hides its wedge.
+    fn mark_hidden(&self, bar: usize) -> bool {
+        #[cfg(feature = "drawings")]
+        {
+            self.draw_pattern
+                && self.pattern_filter != PatternFilter::All
+                && self.drawn_breakouts.binary_search(&bar).is_err()
+        }
+        #[cfg(not(feature = "drawings"))]
+        {
+            let _ = bar;
+            false
         }
     }
 }
@@ -793,8 +819,17 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
     }
 
     fn plot_text(&self, line: usize, bar: usize) -> Option<String> {
-        (self.draw_pattern && line == 2 && self.values.value(2, bar).is_some())
-            .then(|| self.name().to_owned())
+        (self.draw_pattern
+            && line == 2
+            && self.values.value(2, bar).is_some()
+            && !self.mark_hidden(bar))
+        .then(|| self.name().to_owned())
+    }
+
+    // A breakout whose wedge Patterns hides keeps its value but draws no mark.
+    fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
+        (line == 2 && self.values.value(2, bar).is_some() && self.mark_hidden(bar))
+            .then_some(Color32::TRANSPARENT)
     }
 
     fn plot_tooltip(&self, line: usize, bar: usize) -> Option<String> {
@@ -2246,6 +2281,20 @@ mod tests {
                         assert_eq!(
                             has_bounds,
                             want_bounds,
+                            "{} {label} pattern_filter={pf}",
+                            study.name()
+                        );
+                        // A breakout keeps its mark and name only while Patterns draws its wedge.
+                        let marked = has_target && (pf == 0 || want_bounds);
+                        assert_eq!(
+                            study.plot_text(2, 10).is_some(),
+                            marked,
+                            "{} {label} pattern_filter={pf}",
+                            study.name()
+                        );
+                        assert_eq!(
+                            study.plot_color(2, 10),
+                            (has_target && !marked).then_some(Color32::TRANSPARENT),
                             "{} {label} pattern_filter={pf}",
                             study.name()
                         );

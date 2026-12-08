@@ -1952,7 +1952,8 @@ impl State {
 /// report New pattern when its last pivot becomes known, Pattern failed and Target reached
 /// when their outcomes are known, and Pattern breakout when a close confirms a formation either
 /// way; an Indefinable outcome raises neither Pattern failed nor Target reached. Display filters
-/// do not change these conditions or the breakout outputs.
+/// do not change these conditions or the breakout outputs; a breakout whose formations they hide
+/// draws no mark, abbreviation or tooltip.
 /// The final leg of a formation in progress uses line 5, In Progress leg,
 /// grey and dotted by default, and emits no confirmation or outcome events.
 ///
@@ -1984,6 +1985,10 @@ pub struct ChartPatterns {
     /// The plot that styles each drawing: Bullish, Bearish, Developing, Target Price line or In Progress leg.
     #[cfg(feature = "drawings")]
     drawing_plots: Vec<usize>,
+    /// Per bar with a breakout, ascending, the kind bits of each side whose formations are drawn
+    /// and of those held but not drawn, which hide their marks.
+    #[cfg(feature = "drawings")]
+    mark_filter: Vec<(usize, [u32; 2], [u32; 2])>,
     colors: [Color32; 6],
     precision: Option<usize>,
     label_precision: Option<usize>,
@@ -2024,6 +2029,8 @@ impl ChartPatterns {
             drawings: Vec::new(),
             #[cfg(feature = "drawings")]
             drawing_plots: Vec::new(),
+            #[cfg(feature = "drawings")]
+            mark_filter: Vec::new(),
             colors: [
                 palette::BLUE,
                 palette::RED,
@@ -2161,12 +2168,28 @@ impl ChartPatterns {
 
     /// The formations one line marks at a source bar, in the scope's order.
     fn marked(&self, line: usize, bar: usize) -> impl Iterator<Item = FormationKind> + '_ {
-        let bits = self
+        #[allow(unused_mut)]
+        let mut bits = self
             .found
             .get(bar)
             .and_then(|events| events.marks.get(line))
             .copied()
             .unwrap_or(0);
+        // Formations the display filters hide leave no mark; one no longer held is marked only
+        // while every formation is drawn.
+        #[cfg(feature = "drawings")]
+        if line < 2 {
+            if let Ok(at) = self.mark_filter.binary_search_by_key(&bar, |&(b, ..)| b) {
+                let (_, drawn, undrawn) = self.mark_filter[at];
+                bits &= if self.pattern_filter == 0 {
+                    !(undrawn[line] & !drawn[line])
+                } else {
+                    drawn[line]
+                };
+            } else if self.pattern_filter != 0 {
+                bits = 0;
+            }
+        }
         self.scope
             .kinds()
             .iter()
@@ -2565,6 +2588,17 @@ impl Indicator for ChartPatterns {
         (!names.is_empty()).then(|| names.join("\n"))
     }
 
+    // A breakout whose formations the display filters hide keeps its value but draws no mark.
+    fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
+        let raw = self
+            .found
+            .get(bar)
+            .and_then(|events| events.marks.get(line))
+            .copied();
+        (raw.is_some_and(|bits| bits != 0) && self.marked(line, bar).next().is_none())
+            .then_some(Color32::TRANSPARENT)
+    }
+
     fn name(&self) -> &str {
         match self.scope {
             Scope::Family(family) => family.name(),
@@ -2622,10 +2656,8 @@ impl Indicator for ChartPatterns {
             self.drawings.clear();
             self.drawing_plots.clear();
             let original = rules.swing.original_calculation;
-            let formations: Vec<_> = self
-                .formations()
-                .into_iter()
-                .filter(|f| {
+            let (formations, second): (Vec<_>, Vec<_>) =
+                self.formations().into_iter().partition(|f| {
                     original
                         || !matches!(
                             f.kind,
@@ -2636,8 +2668,22 @@ impl Indicator for ChartPatterns {
                             2 => f.anchors[2].1 <= f.anchors[0].1,
                             _ => true,
                         }
-                })
-                .collect();
+                });
+            // The breakout bar and side of each formation, with its kind's bit among the drawn
+            // or the undrawn ones.
+            let mut marks: Vec<(usize, [u32; 2], [u32; 2])> = Vec::new();
+            let mut note = |f: &Formation, drawn: bool| {
+                if let (Some(bar), Some(direction)) = (f.confirmed_at, f.direction) {
+                    let slot = scope.kinds().iter().position(|&k| k == f.kind).unwrap();
+                    let mut entry = (bar, [0; 2], [0; 2]);
+                    let side = if drawn { &mut entry.1 } else { &mut entry.2 };
+                    side[direction as usize] = 1 << slot;
+                    marks.push(entry);
+                }
+            };
+            for formation in &second {
+                note(formation, false);
+            }
             let awaiting = |f: &Formation| matches!(f.status, Developing | Awaiting | InProgress);
             let last = formations
                 .iter()
@@ -2675,7 +2721,9 @@ impl Indicator for ChartPatterns {
                     3 => last == Some(i),
                     _ => true,
                 };
-                if !shown || outranked(formation) {
+                let drawn = shown && !outranked(formation);
+                note(formation, drawn);
+                if !drawn {
                     continue;
                 }
                 let plot = match formation.direction {
@@ -2781,6 +2829,19 @@ impl Indicator for ChartPatterns {
                     ];
                     self.drawings.push(drawing);
                     self.drawing_plots.push(3);
+                }
+            }
+            marks.sort_unstable_by_key(|&(bar, ..)| bar);
+            self.mark_filter.clear();
+            for (bar, drawn, undrawn) in marks {
+                match self.mark_filter.last_mut() {
+                    Some(last) if last.0 == bar => {
+                        for side in 0..2 {
+                            last.1[side] |= drawn[side];
+                            last.2[side] |= undrawn[side];
+                        }
+                    }
+                    _ => self.mark_filter.push((bar, drawn, undrawn)),
                 }
             }
         }
@@ -3593,14 +3654,17 @@ mod tests {
         ]);
         let failed = path(&[105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 123.0, 100.0]);
         let reached = path(&[BULL_FLAG.as_slice(), &[160.0]].concat());
-        for (bars, patterns, targets, expected) in [
-            (&two, 0, 0, [2, 0, 2, 1, 8, 0]),
-            (&two, 3, 0, [0, 0, 2, 0, 4, 0]),
-            (&two, 2, 3, [2, 0, 2, 0, 8, 0]),
-            (&failed, 0, 0, [0, 0, 2, 0, 4, 0]),
-            (&failed, 1, 0, [0, 0, 0, 0, 0, 0]),
-            (&reached, 0, 1, [2, 0, 0, 0, 4, 0]),
-            (&reached, 0, 2, [2, 0, 0, 1, 4, 0]),
+        // The first flag breaks out on bar 28; its mark stays only while it is drawn, and its
+        // output and Pattern breakout stay whatever is drawn.
+        for (bars, patterns, targets, expected, mark) in [
+            (&two, 0, 0, [2, 0, 2, 1, 8, 0], Some("BF")),
+            (&two, 3, 0, [0, 0, 2, 0, 4, 0], None),
+            (&two, 2, 3, [2, 0, 2, 0, 8, 0], Some("BF")),
+            (&failed, 0, 0, [0, 0, 2, 0, 4, 0], None),
+            (&failed, 1, 0, [0, 0, 0, 0, 0, 0], None),
+            (&reached, 0, 1, [2, 0, 0, 0, 4, 0], Some("BF")),
+            (&reached, 0, 2, [2, 0, 0, 1, 4, 0], Some("BF")),
+            (&reached, 2, 0, [0, 0, 0, 0, 0, 0], None),
         ] {
             let mut study = ChartPatterns::only(FormationKind::BullFlag);
             study.set_input("strength", InputValue::Length(3)).unwrap();
@@ -3616,6 +3680,28 @@ mod tests {
                 counts[study.drawing_plot(i).unwrap()] += 1;
             }
             assert_eq!(counts, expected, "{patterns} {targets}");
+            let broke = !std::ptr::eq(bars, &failed);
+            assert_eq!(
+                study.plot_text(0, 28).as_deref(),
+                mark,
+                "{patterns} {targets}"
+            );
+            assert_eq!(
+                study.plot_tooltip(0, 28).as_deref(),
+                mark.map(|_| "Bull Flag"),
+                "{patterns} {targets}"
+            );
+            assert_eq!(
+                study.values().value(0, 28),
+                broke.then_some(bars[28].low),
+                "{patterns} {targets}"
+            );
+            assert_eq!(study.alert_condition(3, 28), Some(broke));
+            assert_eq!(
+                study.plot_color(0, 28),
+                (broke && mark.is_none()).then_some(Color32::TRANSPARENT),
+                "{patterns} {targets}"
+            );
         }
         for (bars, end, color, status) in [
             (&two, 60, palette::WARM_ORANGE, "Awaiting"),
