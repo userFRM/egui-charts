@@ -168,8 +168,16 @@ pub enum CalendarAction {
     /// No host action.
     #[default]
     None,
-    /// Show this company's symbol, from an earnings, dividend or IPO event.
+    /// Show this event's [`symbol`](CalendarEvent::symbol): a company's, from an earnings,
+    /// dividend or IPO event, or an economic series'.
     SelectSymbol(String),
+    /// Open the overview of the event's series, by the host's [`CalendarEvent::overview`] link
+    /// or identifier.
+    OpenOverview(String),
+    /// Add this event to the user's own calendar, such as an entry with its title, its time and
+    /// its description. Offered once the host calls
+    /// [`CalendarPanel::set_add_to_calendar_visible`].
+    AddToCalendar(Box<CalendarEvent>),
 }
 
 /// Calendars fed by the host's [`Datafeed::calendar`], one at a time.
@@ -177,7 +185,9 @@ pub enum CalendarAction {
 /// The user picks the calendar, the days, and for economic events the least importance; with
 /// [`set_countries`](Self::set_countries) also the countries, and with
 /// [`set_categories`](Self::set_categories) the categories of economic events. An event with a
-/// description opens to it. Days start at midnight and times show in the zone given to
+/// description or an overview opens to them, with Overview and, once
+/// [`set_add_to_calendar_visible`](Self::set_add_to_calendar_visible), Add to calendar. Days
+/// start at midnight and times show in the zone given to
 /// [`set_timezone`](Self::set_timezone), UTC until set, and the panel names it. Every change asks
 /// the feed again, which applies the filters, and only the answer to the latest request is shown.
 /// Call [`poll`](Self::poll) each frame, then [`show`](Self::show) while the panel is open.
@@ -190,8 +200,9 @@ pub struct CalendarPanel {
     timezone: TimezoneId,
     feed: Option<Arc<dyn Datafeed>>,
     events: Vec<CalendarEvent>,
-    /// The event whose description shows.
+    /// The opened event, whose description and actions show.
     open: Option<String>,
+    add_to_calendar: bool,
     error: Option<FeedError>,
     loading: bool,
     inbox: Arc<Inbox>,
@@ -209,6 +220,7 @@ impl std::fmt::Debug for CalendarPanel {
             .field("timezone", &self.timezone)
             .field("events", &self.events)
             .field("open", &self.open)
+            .field("add_to_calendar", &self.add_to_calendar)
             .field("error", &self.error)
             .field("loading", &self.loading)
             .field("request", &self.request)
@@ -235,6 +247,7 @@ impl CalendarPanel {
             feed: None,
             events: Vec::new(),
             open: None,
+            add_to_calendar: false,
             error: None,
             loading: false,
             inbox: Arc::default(),
@@ -272,6 +285,12 @@ impl CalendarPanel {
             self.timezone = timezone;
             self.refresh();
         }
+    }
+
+    /// Offers Add to calendar in an opened event, off by default. The choice returns as
+    /// [`CalendarAction::AddToCalendar`] with the event.
+    pub fn set_add_to_calendar_visible(&mut self, visible: bool) {
+        self.add_to_calendar = visible;
     }
 
     /// Ask the feed again, such as when the host learns of new figures.
@@ -543,7 +562,7 @@ impl CalendarPanel {
                             }
                         }
                     }
-                    let opens = event.description.is_some();
+                    let opens = event.description.is_some() || event.overview.is_some();
                     let clickable = opens || event.symbol.is_some();
                     let sense = if clickable {
                         Sense::click()
@@ -644,7 +663,7 @@ impl CalendarPanel {
                             }
                         }
                     }
-                    if open && let Some(description) = &event.description {
+                    if open {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(8, 4))
                             .show(ui, |ui| {
@@ -657,18 +676,43 @@ impl CalendarPanel {
                                             .color(theme.ui.text_secondary),
                                     );
                                 }
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(l10n::text(ui.ctx(), description))
-                                            .size(theme.text.small)
-                                            .color(theme.ui.text_secondary),
-                                    )
-                                    .wrap(),
-                                );
-                                if let Some(symbol) = &event.symbol
-                                    && Button::new("Show symbol").small().show(ui).clicked()
+                                if let Some(description) = &event.description {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(l10n::text(ui.ctx(), description))
+                                                .size(theme.text.small)
+                                                .color(theme.ui.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                // An empty row would still take a row's height.
+                                if event.symbol.is_some()
+                                    || event.overview.is_some()
+                                    || self.add_to_calendar
                                 {
-                                    action = CalendarAction::SelectSymbol(symbol.clone());
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(symbol) = &event.symbol
+                                            && Button::new("Show symbol").small().show(ui).clicked()
+                                        {
+                                            action = CalendarAction::SelectSymbol(symbol.clone());
+                                        }
+                                        if let Some(overview) = &event.overview
+                                            && Button::new("Overview").small().show(ui).clicked()
+                                        {
+                                            action = CalendarAction::OpenOverview(overview.clone());
+                                        }
+                                        if self.add_to_calendar
+                                            && Button::new("Add to calendar")
+                                                .small()
+                                                .show(ui)
+                                                .clicked()
+                                        {
+                                            action = CalendarAction::AddToCalendar(Box::new(
+                                                event.clone(),
+                                            ));
+                                        }
+                                    });
                                 }
                             });
                     }
@@ -1040,6 +1084,62 @@ mod tests {
             "old figures wait for their own calendar kind"
         );
         assert!(h.query_by_label("1 categories").is_none());
+    }
+
+    /// Guards an opened event's host actions: Overview returns the host's target, and Add to
+    /// calendar, hidden until the host offers it, returns the whole event. An event with an
+    /// overview and no description opens too.
+    #[test]
+    fn an_opened_event_opens_its_overview_and_adds_to_a_calendar() {
+        type State = (CalendarPanel, CalendarAction);
+        let feed = Arc::new(Feed::default());
+        let mut panel = CalendarPanel::new();
+        panel.set_feed(feed.clone());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(320.0, 560.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (panel, last): &mut State| {
+                    panel.poll(ui.ctx());
+                    let action = panel.show(ui);
+                    if action != CalendarAction::None {
+                        *last = action;
+                    }
+                },
+                (panel, CalendarAction::None),
+            );
+        h.run_steps(3);
+        let (query, reply) = feed.0.lock().unwrap().pop().unwrap();
+        let at = query.from + chrono::Duration::hours(1);
+        let mut cpi = CalendarEvent::new("cpi", CalendarKind::Economic, at, "Core CPI");
+        cpi.description = Some("Prices paid by consumers.".into());
+        cpi.overview = Some("us-core-cpi".into());
+        let mut speech = CalendarEvent::new("fed", CalendarKind::Economic, at, "Fed speech");
+        speech.overview = Some("fed-speakers".into());
+        reply.send(Ok(vec![cpi.clone(), speech]));
+        h.run_steps(3);
+        let click = |h: &mut Harness<'_, State>, label: &str| {
+            h.get_by_role_and_label(egui::Role::Button, label).click();
+            h.run_steps(3);
+        };
+        click(&mut h, "Core CPI");
+        assert!(h.query_by_label("Add to calendar").is_none());
+        click(&mut h, "Overview");
+        assert_eq!(
+            h.state().1,
+            CalendarAction::OpenOverview("us-core-cpi".into())
+        );
+        h.state_mut().0.set_add_to_calendar_visible(true);
+        h.run_steps(3);
+        click(&mut h, "Add to calendar");
+        assert_eq!(h.state().1, CalendarAction::AddToCalendar(Box::new(cpi)));
+        // Opening the other event closes the first, so one Overview shows.
+        click(&mut h, "Fed speech");
+        click(&mut h, "Overview");
+        assert_eq!(
+            h.state().1,
+            CalendarAction::OpenOverview("fed-speakers".into())
+        );
     }
 
     /// Each company calendar names its own figures, keeps a partially missing column aligned

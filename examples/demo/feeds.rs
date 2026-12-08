@@ -506,6 +506,14 @@ pub(super) fn calendar(query: &CalendarQuery, now: DateTime<Utc>) -> Vec<Calenda
                         };
                         event.category = Some(category.into());
                         event.description = Some(description.into());
+                        // The release's page, such as `us-cpi-yoy` for the US CPI (YoY).
+                        let name = format!("{country} {title}").to_ascii_lowercase();
+                        let words: Vec<_> = name
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .filter(|word| !word.is_empty())
+                            .collect();
+                        event.overview =
+                            Some(format!("https://demo.invalid/economic/{}", words.join("-")));
                         event.importance = Some(importance);
                         event.forecast = Some(format!("{base:.1}"));
                         event.prior = Some(format!("{:.1}", base - drift / 2.0));

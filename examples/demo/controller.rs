@@ -1135,6 +1135,7 @@ impl DemoApp {
             panel.set_providers(["Demo Wire".into()]);
         }
         app.calendar.set_feed(app.live.clone());
+        app.calendar.set_add_to_calendar_visible(true);
         app.screener.set_feed(app.live.clone());
         app.hotlists
             .set_refresh_interval(Some(std::time::Duration::from_secs(60)));
@@ -3437,11 +3438,19 @@ impl DemoApp {
                         }
                     }
                 }
-                SidePanel::Calendar => {
-                    if let CalendarAction::SelectSymbol(symbol) = self.calendar.show(ui) {
-                        self.open_catalog_symbol(&symbol);
+                SidePanel::Calendar => match self.calendar.show(ui) {
+                    CalendarAction::SelectSymbol(symbol) => self.open_catalog_symbol(&symbol),
+                    CalendarAction::OpenOverview(url) => {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     }
-                }
+                    // The demo has no calendar service: the notice stands in for the entry.
+                    CalendarAction::AddToCalendar(event) => self.notify(format!(
+                        "Added {} on {} to your calendar",
+                        event.title,
+                        event.time.format("%b %-d, %H:%M UTC")
+                    )),
+                    _ => {}
+                },
                 SidePanel::News => {
                     let action = self.news.show(ui);
                     self.handle_news(ui.ctx(), action);
@@ -5862,6 +5871,25 @@ mod tests {
             h.run_steps(3);
             h.get_by_label("Annual change in consumer prices.");
             h.get_by_label(&event.time.format("%A, %b %-d").to_string());
+            if range == "Last week" {
+                // The opened release links its overview and adds itself to a calendar.
+                h.get_by_label("Overview").click();
+                h.step();
+                assert!(h.output().platform_output.commands.iter().any(|command| matches!(
+                    command,
+                    egui::OutputCommand::OpenUrl(url)
+                        if url.url == "https://demo.invalid/economic/us-cpi-yoy" && url.new_tab
+                )));
+                h.get_by_label("Add to calendar").click();
+                h.run_steps(3);
+                assert_eq!(
+                    h.state().toasts.toasts().last().unwrap().message,
+                    format!(
+                        "Added CPI (YoY) on {} to your calendar",
+                        event.time.format("%b %-d, %H:%M UTC")
+                    )
+                );
+            }
             for title in [
                 "Manufacturing PMI",
                 "Initial jobless claims (K)",

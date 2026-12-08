@@ -191,7 +191,8 @@ pub struct CalendarEvent {
     pub country: String,
     /// The release, such as `"CPI (YoY)"`, or the company's name.
     pub title: String,
-    /// The company's symbol, for earnings, dividends and IPOs; the panel offers to open it.
+    /// The company's symbol, for earnings, dividends and IPOs, or the series' own symbol for an
+    /// economic release; the panel offers to open it.
     pub symbol: Option<String>,
     /// Importance assigned by the host, when applicable.
     pub importance: Option<Importance>,
@@ -224,6 +225,10 @@ pub struct CalendarEvent {
     pub shares_offered: Option<String>,
     /// Listing venue, for an IPO.
     pub exchange: Option<String>,
+    /// The host's link or identifier of an overview of the series this event belongs to, such
+    /// as the indicator's page with its past releases. An event with an overview opens, and the
+    /// panel offers to open the overview as `CalendarAction::OpenOverview`.
+    pub overview: Option<String>,
 }
 
 impl CalendarEvent {
@@ -256,6 +261,7 @@ impl CalendarEvent {
             deal_amount: None,
             shares_offered: None,
             exchange: None,
+            overview: None,
         }
     }
 }
