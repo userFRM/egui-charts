@@ -2200,7 +2200,10 @@ impl ProfileStudy {
         };
         let rows = self.rows as f64;
         let (mut low, mut high, mut widest) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
-        for bars in ranges.iter().filter_map(|range| self.data.get(range.clone())) {
+        for bars in ranges
+            .iter()
+            .filter_map(|range| self.data.get(range.clone()))
+        {
             let (lo, hi) = envelope(bars);
             (low, high) = (low.min(lo), high.max(hi));
             if hi > lo {
@@ -2242,8 +2245,11 @@ impl ProfileStudy {
             return self.profiles_of(ranges, config, None);
         }
         // The newest profiles in view first, as many as the row budget holds.
-        let mut profiles =
-            self.profiles_of(ranges.into_iter().rev().collect(), config, Some(PERIODIC_ROWS));
+        let mut profiles = self.profiles_of(
+            ranges.into_iter().rev().collect(),
+            config,
+            Some(PERIODIC_ROWS),
+        );
         profiles.reverse();
         profiles
     }
@@ -3443,7 +3449,10 @@ mod tests {
         ]
         .into_iter()
         .flat_map(|(first, second, wanted, legacy)| {
-            [(first, second, wanted, false), (first, second, legacy, true)]
+            [
+                (first, second, wanted, false),
+                (first, second, legacy, true),
+            ]
         }) {
             let bars: Vec<_> = [
                 (first, first, first, 1.0),
@@ -3957,7 +3966,11 @@ mod tests {
         let start = at("2026-03-02T00:00:00Z");
         let hourly: Vec<_> = (0..120)
             .map(|i| {
-                let low = if i == 12 { 112.0 } else { 100.0 + (i % 24) as f64 };
+                let low = if i == 12 {
+                    112.0
+                } else {
+                    100.0 + (i % 24) as f64
+                };
                 let high = if i == 12 { 112.1 } else { low + 1.0 };
                 Bar::new(start + TimeDelta::hours(i), low, high, low, high, 10.0)
             })
@@ -3965,13 +3978,15 @@ mod tests {
         let mut hd = VolProfileSessionHd::default();
         hd.set_timeframe(Timeframe::Hour1);
         hd.set_instrument(Some(
-            &Instrument::new("X").with_tick_size(0.01).with_supported_timeframes([
-                Timeframe::Min1,
-                Timeframe::Min5,
-                Timeframe::Min15,
-                Timeframe::Min30,
-                Timeframe::Hour1,
-            ]),
+            &Instrument::new("X")
+                .with_tick_size(0.01)
+                .with_supported_timeframes([
+                    Timeframe::Min1,
+                    Timeframe::Min5,
+                    Timeframe::Min15,
+                    Timeframe::Min30,
+                    Timeframe::Hour1,
+                ]),
         ));
         hd.calculate(&hourly);
         // 120 hours are 7,200 one-minute bars; a session of 24 hours 1,440. Four bars from 110
@@ -6866,7 +6881,11 @@ mod rendering_tests {
         let mut study = VolProfileSession::new(24);
         let ten_minutes = Timeframe::Custom(NonZeroU64::new(600).unwrap());
         for (interval, instrument, expected) in [
-            (Timeframe::Hour1, Some(Instrument::new("X")), vec![ten_minutes]),
+            (
+                Timeframe::Hour1,
+                Some(Instrument::new("X")),
+                vec![ten_minutes],
+            ),
             (
                 Timeframe::Hour1,
                 Some(Instrument::new("X").with_native_timeframes([])),
@@ -6878,7 +6897,11 @@ mod rendering_tests {
                 vec![Timeframe::Min5],
             ),
             (Timeframe::Hour1, None, vec![]),
-            (Timeframe::Day1, Some(Instrument::new("X")), vec![Timeframe::Hour1]),
+            (
+                Timeframe::Day1,
+                Some(Instrument::new("X")),
+                vec![Timeframe::Hour1],
+            ),
         ] {
             study.set_timeframe(interval);
             study.set_instrument(instrument.as_ref());
