@@ -2037,11 +2037,11 @@ impl ProfileStudy {
                 // The pre-market or post-market alone of a symbol without extended hours holds no
                 // profile; the choice stays and applies again on a symbol that has them.
                 None if matches!(self.sessions, 4 | 5)
-                    && !self
+                    && self
                         .hours
                         .1
                         .as_ref()
-                        .is_some_and(|hours| !hours.extended_windows.is_empty()) =>
+                        .is_none_or(|hours| hours.extended_windows.is_empty()) =>
                 {
                     Vec::new()
                 }
@@ -4843,7 +4843,7 @@ mod tests {
             .set_input("row_size", InputValue::Number(0.00015))
             .unwrap();
         study.calculate(&bars);
-        assert_eq!(drawn(&study).0, [29..30]);
+        assert_eq!(drawn(&study).0, std::iter::once(29..30).collect::<Vec<_>>());
     }
 
     /// Weeks and longer group on a calendar fixed in time, minutes and hours as the chart's bar
