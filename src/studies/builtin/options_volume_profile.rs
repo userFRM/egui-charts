@@ -1484,10 +1484,9 @@ impl Indicator for OptionsVolumeProfile {
         if matches!(self.source, ProfileSource::Chain(..)) {
             let [call, put, positive, negative, total, ratio] = self.bar_colors;
             (config.display, sides, color) = match self.sides[self.drawn_measure(&cache)] {
-                0 => (ProfileDisplay::UpDown, [call, put], call),
+                0 | 5 => (ProfileDisplay::UpDown, [call, put], call),
                 1 => (ProfileDisplay::Delta, [positive, negative], positive),
                 4 => (ProfileDisplay::Total, [call, put], ratio),
-                5 => (ProfileDisplay::UpDown, [call, put], call),
                 _ => (ProfileDisplay::Total, [call, put], total),
             };
             (right_aligned, width) = (!self.left, (self.width_percent / 30.0) as f32);
