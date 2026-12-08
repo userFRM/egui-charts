@@ -8,6 +8,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - `Chart::next_separate_series_scale` returns the first labelled price scale available for a new series, accounting for scales reserved by the primary axis, existing series and shared studies. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
 
+- Hosts can use `Chart::set_historical_option_chain` to seek a locked Options Volume Profile without replacing the study or moving another chart that shares its snapshot. ([#4846](https://github.com/userFRM/egui-charts/issues/4846))
+
 - Session volume profile studies can carry the previous session's value-area boundaries and point of control across the following session, extend untested points of control until their first traded price contact, and show level captions. All three options start disabled, preserving existing saved studies and extension settings.
 
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
