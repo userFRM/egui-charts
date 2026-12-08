@@ -19,6 +19,17 @@ pub fn trade_profile_menu(
     split_at: Option<DateTime<Utc>>,
 ) -> bool {
     let editable = !ranges.ranges().windows(2).any(|r| r[0].end > r[1].start);
+    let previous = editable && 0 < index && index < ranges.ranges().len();
+    if ui
+        .add_enabled(
+            previous,
+            egui::Button::new(l10n::text(ui.ctx(), "Merge with previous profile")),
+        )
+        .clicked()
+    {
+        ui.close();
+        return ranges.merge_next(index - 1);
+    }
     let merge = editable && index < ranges.ranges().len().saturating_sub(1);
     if ui
         .add_enabled(
@@ -628,6 +639,62 @@ mod tests {
             }
             chart.set_symbol("OTHER");
             assert!(!chart.merge_trade_profile(usize::MAX));
+        }
+    }
+
+    /// Guards #4732: a host menu built with the helper merges a profile, including the last one,
+    /// into the profile before it, and withholds the command where the chart menu does.
+    #[test]
+    fn trade_profile_menu_merges_with_the_previous_profile() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+        let t = |hour| {
+            "2026-01-05T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::hours(hour)
+        };
+        let base = || TradeProfileRanges::new(vec![t(0)..t(1), t(1)..t(2), t(3)..t(4)]).unwrap();
+        let overlapping = TradeProfileRanges::overlapping(vec![t(0)..t(2), t(1)..t(3)]).unwrap();
+        type Row = (
+            &'static str,
+            TradeProfileRanges,
+            usize,
+            Option<Vec<Range<DateTime<Utc>>>>,
+        );
+        let rows: [Row; 5] = [
+            ("first profile", base(), 0, None),
+            ("middle", base(), 1, Some(vec![t(0)..t(2), t(3)..t(4)])),
+            (
+                "last, across the gap",
+                base(),
+                2,
+                Some(vec![t(0)..t(1), t(1)..t(4)]),
+            ),
+            ("stale index", base(), 3, None),
+            ("overlapping sessions", overlapping, 1, None),
+        ];
+        for (name, ranges, index, merged) in rows {
+            let before = ranges.ranges().to_vec();
+            let mut harness = Harness::builder().build_ui_state(
+                |ui, state: &mut (TradeProfileRanges, usize, bool)| {
+                    state.2 |= trade_profile_menu(ui, &mut state.0, state.1, None);
+                },
+                (ranges, index, false),
+            );
+            harness.run();
+            let node = harness.get_by_label("Merge with previous profile");
+            assert_eq!(
+                node.accesskit_node().is_disabled(),
+                merged.is_none(),
+                "{name}"
+            );
+            if merged.is_some() {
+                node.click();
+            }
+            harness.run();
+            let (ranges, _, changed) = harness.state();
+            assert_eq!(*changed, merged.is_some(), "{name}");
+            assert_eq!(ranges.ranges(), merged.unwrap_or(before), "{name}");
         }
     }
 }

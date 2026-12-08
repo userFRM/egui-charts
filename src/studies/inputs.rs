@@ -46,6 +46,8 @@ pub enum InputKind {
     },
 }
 
+type TextValidator = fn(&str, &[StudyInput]) -> Result<(), String>;
+
 /// An editable input, with a stable study-local id and its current value.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -71,6 +73,7 @@ pub struct StudyInput {
     /// Asked for by the indicator browser before it adds the study. Studies restored from a
     /// layout, a template or the clipboard, or created through the API, keep their values.
     pub confirm: bool,
+    text_validator: Option<TextValidator>,
 }
 
 impl StudyInput {
@@ -91,6 +94,7 @@ impl StudyInput {
             style: false,
             shown_when: None,
             confirm: false,
+            text_validator: None,
         }
     }
 
@@ -98,6 +102,25 @@ impl StudyInput {
     pub fn in_style_tab(mut self) -> Self {
         self.style = true;
         self
+    }
+
+    /// Check typed text with the study's parser before an editor applies it. `inputs` holds the
+    /// other staged values as well, for text read in a selected time zone, for example.
+    pub fn with_text_validator(mut self, check: fn(&str, &[Self]) -> Result<(), String>) -> Self {
+        self.text_validator = Some(check);
+        self
+    }
+
+    /// Why the current text cannot be applied, using the same staged input list as the editor.
+    pub fn text_error(&self, inputs: &[Self]) -> Option<String> {
+        let (InputKind::Text, InputValue::Text(text)) = (&self.kind, &self.value) else {
+            return None;
+        };
+        if !self.accepts(&self.value) {
+            return Some("Use one line without control characters.".into());
+        }
+        self.text_validator
+            .and_then(|check| check(text, inputs).err())
     }
 
     /// Set the declared default independently of the current value.
@@ -327,13 +350,13 @@ macro_rules! input_spec {
             crate::studies::InputKind::Timeframe,
         )
     };
-    ($id:expr, $value:expr, text($label:expr)) => {
+    ($id:expr, $value:expr, text($label:expr $(, $check:expr)?)) => {
         crate::studies::StudyInput::new(
             $id,
             $label,
             crate::studies::InputValue::Text($value.clone()),
             crate::studies::InputKind::Text,
-        )
+        )$(.with_text_validator($check))?
     };
     ($id:expr, $value:expr, color($label:expr)) => {
         crate::studies::StudyInput::new(
@@ -386,7 +409,7 @@ macro_rules! input_assign {
             _ => unreachable!(),
         }
     };
-    ($value:expr, text($label:expr)) => {
+    ($value:expr, text($label:expr $(, $check:expr)?)) => {
         match $value {
             crate::studies::InputValue::Text(v) => v,
             _ => unreachable!(),
