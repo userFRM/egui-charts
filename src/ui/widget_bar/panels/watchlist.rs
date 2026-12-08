@@ -256,7 +256,8 @@ enum SectionUndo {
 /// follows renames, moves and sorting. Unsorted rows are dragged to reorder. Symbol rows are
 /// right-clicked to flag or remove them, and sections to rename or remove them or move them with
 /// their symbols. The list menu stars lists, which it then shows first, renames the active list,
-/// clears it and undoes a clear or a section move; the more menu shows the descriptions given with
+/// keeping the previous name while the name field is blank, clears it and undoes a clear or a
+/// section move; the more menu shows the descriptions given with
 /// [`set_description`](Self::set_description) and hides the symbol marks. The host persists
 /// [`lists`](Self::lists), with the stars, descriptions and logos settings and column widths of
 /// each, and [`unlisted_flags`](Self::unlisted_flags), and handles file intents.
@@ -1023,13 +1024,28 @@ impl WatchlistPanel {
                     }
                 });
                 ui.separator();
+                // While typed in, the field shows its own text, so it can be emptied before a
+                // new name; a blank name leaves the list its previous one.
+                let name_id = ui.make_persistent_id("list_name");
                 ui.horizontal(|ui| {
                     ui.label(l10n::text(ui.ctx(), "Name"));
-                    ui.add_enabled(
-                        flag_filter.is_none(),
-                        egui::TextEdit::singleline(&mut lists[*active].name),
-                    )
-                    .accessible_name(l10n::text(ui.ctx(), "Name"));
+                    let editing = ui.memory(|memory| memory.has_focus(name_id));
+                    let mut name = match ui.data(|data| data.get_temp::<String>(name_id)) {
+                        Some(name) if editing => name,
+                        _ => lists[*active].name.clone(),
+                    };
+                    let response = ui
+                        .add_enabled(
+                            flag_filter.is_none(),
+                            egui::TextEdit::singleline(&mut name).id(name_id),
+                        )
+                        .accessible_name(l10n::text(ui.ctx(), "Name"));
+                    if response.changed() && !name.trim().is_empty() {
+                        lists[*active].name.clone_from(&name);
+                    }
+                    if response.has_focus() {
+                        ui.data_mut(|data| data.insert_temp(name_id, name));
+                    }
                 });
                 if ui.button(l10n::text(ui.ctx(), "New list")).clicked() {
                     let name = (2..)
@@ -3221,7 +3237,7 @@ mod tests {
     }
 
     /// A click into the list menu's name field keeps the menu open for typing, while its stars,
-    /// lists and list actions close it.
+    /// lists and list actions close it. Emptying the field leaves the list its previous name.
     #[test]
     fn list_menu_name_field_keeps_it_open_and_its_entries_close_it() {
         use egui_kittest::{Harness, kittest::Queryable};
@@ -3259,6 +3275,17 @@ mod tests {
             name_field_shown(&h),
             "the click into the field keeps the menu open"
         );
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        assert_eq!(
+            h.get_by_role_and_label(egui::Role::TextInput, "Name")
+                .value()
+                .as_deref(),
+            Some(""),
+            "the field empties for a new name"
+        );
+        assert_eq!(h.state().lists()[0].name, "First");
         h.key_press(egui::Key::Escape);
         h.run();
         assert!(!name_field_shown(&h), "Escape closes the menu");
