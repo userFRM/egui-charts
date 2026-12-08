@@ -23982,6 +23982,7 @@ mod tests {
             ("layout", InputValue::Choice(0)),
             ("measure", InputValue::Choice(1)),
             ("interest_sides", InputValue::Choice(5)),
+            ("gamma_wall_rule", InputValue::Choice(1)),
             ("strikes_around_price", InputValue::Length(5)),
             ("put_call", InputValue::Toggle(false)),
             ("current_price", InputValue::Toggle(false)),

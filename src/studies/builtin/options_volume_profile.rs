@@ -206,6 +206,8 @@ pub struct OptionsVolumeProfile {
     exposure: Option<OptionExposureHandle>,
     zero_gamma: Cell<bool>,
     max_pain: Cell<bool>,
+    // Rank gamma walls by each strike's signed net exposure instead of per side.
+    net_walls: bool,
     // Inputs the chain does not yet offer, in their saved order.
     waiting_inputs: RefCell<Vec<(String, InputValue)>>,
     expected_move: bool,
@@ -287,6 +289,7 @@ impl OptionsVolumeProfile {
             exposure: None,
             zero_gamma: Cell::new(false),
             max_pain: Cell::new(false),
+            net_walls: false,
             waiting_inputs: RefCell::default(),
             expected_move: false,
             move_iv: false,
@@ -329,7 +332,11 @@ impl OptionsVolumeProfile {
     /// strikes with the largest call and the largest put figure of the measure in size, summed
     /// over the selected expiries, the lower strike on a tie; a side whose figures are all zero
     /// has none, and volume or open interest drawn in place of a saved measure that waits for
-    /// its data has none. Split, net, calls plus puts and
+    /// its data has none. For gamma exposure, Gamma wall rule Signed net by strike instead marks
+    /// the strikes with the largest positive and the most negative net exposure over every
+    /// selected strike, the lower strike on a tie; a sign without such a strike has no wall, and
+    /// an unknown net or a missing contract leaves both out. Per side is the default. Split, net,
+    /// calls plus puts and
     /// puts divided by calls bars take their own colour inputs in the Style tab, and mirrored bars
     /// those of split bars, calls blue, puts red and puts divided by calls orange by default.
     /// Every row takes its display's colours at
@@ -435,6 +442,7 @@ impl OptionsVolumeProfile {
             exposure: None,
             zero_gamma: Cell::new(false),
             max_pain: Cell::new(false),
+            net_walls: false,
             waiting_inputs: RefCell::default(),
             expected_move: false,
             move_iv: false,
@@ -763,7 +771,7 @@ impl OptionsVolumeProfile {
                             .flatten()
                     };
                     let reference = snapshot.and_then(|s| exposure_profile(s, supplied.is_some()));
-                    let walls = exposure_walls(reference.as_ref());
+                    let walls = exposure_walls(reference.as_ref(), self.net_walls);
                     let zero = reference.as_ref().and_then(|p| p.snapshot.zero_gamma);
                     let display = if turnover {
                         turnover_profile(selected)
@@ -1065,22 +1073,46 @@ fn turnover_profile(selected: &[&OptionQuote]) -> Option<ExposureProfile> {
     Some(profile)
 }
 
-/// The strikes with the largest call and the largest put exposure in size, the lower strike on
-/// a tie; a side without exposure has none.
-fn exposure_walls(exposure: Option<&ExposureProfile>) -> [Option<f64>; 2] {
-    [false, true].map(|puts| {
-        exposure.and_then(|snapshot| {
-            snapshot
-                .rows
-                .iter()
-                .filter_map(|row| {
-                    let value = if puts { row.puts? } else { row.calls? }.abs();
-                    Some((value, row.strike))
+/// The call and put walls of `exposure`. Per side, the strikes with the largest call and the
+/// largest put exposure in size; a side without exposure has none. By signed net, the strikes
+/// with the largest positive and the most negative net exposure over every selected strike, a
+/// sign without one having none, and neither while any strike's net is unknown or any contract
+/// is missing, since an unknown figure is never taken as zero. The lower strike on a tie.
+fn exposure_walls(exposure: Option<&ExposureProfile>, net: bool) -> [Option<f64>; 2] {
+    let Some(snapshot) = exposure else {
+        return [None, None];
+    };
+    if net {
+        let nets: Option<Vec<_>> = snapshot
+            .rows
+            .iter()
+            .map(|row| Some((row.strike, row.net?)))
+            .collect();
+        let Some(nets) = nets.filter(|_| snapshot.snapshot.missing_contracts == 0) else {
+            return [None, None];
+        };
+        return [1.0, -1.0].map(|sign: f64| {
+            nets.iter()
+                .filter(|(_, net)| net * sign > 0.0)
+                .max_by(|a, b| {
+                    (a.1 * sign)
+                        .total_cmp(&(b.1 * sign))
+                        .then_with(|| b.0.total_cmp(&a.0))
                 })
-                .filter(|(value, _)| *value != 0.0)
-                .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)))
-                .map(|(_, strike)| strike)
-        })
+                .map(|(strike, _)| *strike)
+        });
+    }
+    [false, true].map(|puts| {
+        snapshot
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let value = if puts { row.puts? } else { row.calls? }.abs();
+                Some((value, row.strike))
+            })
+            .filter(|(value, _)| *value != 0.0)
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)))
+            .map(|(_, strike)| strike)
     })
 }
 
@@ -1868,6 +1900,15 @@ impl Indicator for OptionsVolumeProfile {
         }
         inputs.push(
             StudyInput::new(
+                "gamma_wall_rule",
+                "Gamma wall rule",
+                InputValue::Choice(usize::from(self.net_walls)),
+                InputKind::Choice(vec!["Per side".into(), "Signed net by strike".into()]),
+            )
+            .with_default(InputValue::Choice(0)),
+        );
+        inputs.push(
+            StudyInput::new(
                 "strikes_around_price",
                 "Strikes around price (0 = all)",
                 InputValue::Length(self.strikes_around),
@@ -1981,6 +2022,7 @@ impl Indicator for OptionsVolumeProfile {
                     .filter(|_| !cache.awaiting_chain && !cache.provider_only)
                     .into_iter()
                     .collect(),
+                None if input.id == "gamma_wall_rule" => at(2).into_iter().collect(),
                 None if matches!(input.id.as_str(), "put_call" | "show_values")
                     && listed.is_some() =>
                 {
@@ -2146,6 +2188,7 @@ impl Indicator for OptionsVolumeProfile {
             ("interest_sides", InputValue::Choice(choice)) => self.sides[1] = choice,
             ("gamma_sides", InputValue::Choice(choice)) => self.sides[2] = choice,
             ("gamma_weight", InputValue::Choice(choice)) => self.turnover = choice == 1,
+            ("gamma_wall_rule", InputValue::Choice(choice)) => self.net_walls = choice == 1,
             ("put_call", InputValue::Toggle(shown)) => self.put_call = shown,
             ("show_values", InputValue::Toggle(shown)) => self.show_values = shown,
             ("current_price", InputValue::Toggle(shown)) => self.current_price = shown,
@@ -3311,6 +3354,134 @@ mod tests {
             sink.push(rows).unwrap();
             study.set_input("measure", InputValue::Choice(1)).unwrap();
             assert_eq!([study.plot_value(3, 0), study.plot_value(4, 0)], walls);
+        }
+    }
+
+    /// Per side, each wall is the strike with the largest exposure on its side. By signed net,
+    /// the strikes with the largest positive and the most negative net, the lower strike on a
+    /// tie, none for a sign no strike has, and neither while a net is unknown or a contract is
+    /// missing. The profiles at their expirations follow the rule, and the caption names it
+    /// only away from its default.
+    #[test]
+    fn gamma_wall_rule_ranks_walls_per_side_or_by_signed_net() {
+        let feed = ChainFeed::default();
+        let expiry = Utc::now().date_naive().succ_opt().unwrap();
+        let time = expiry.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let query = OptionChainQuery::new("SAMPLE", expiry..=expiry);
+        let chain = OptionChain::new(&feed, query, || {}).unwrap();
+        let quotes = [100.0, 105.0, 110.0]
+            .into_iter()
+            .flat_map(|strike| {
+                [OptionKind::Call, OptionKind::Put].map(|kind| {
+                    let mut quote =
+                        OptionQuote::new(format!("{strike}-{kind:?}"), expiry, strike, kind, time);
+                    quote.volume = Some(1.0);
+                    quote
+                })
+            })
+            .collect();
+        feed.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .push(quotes)
+            .unwrap();
+        let query = OptionExposureQuery::new("SAMPLE", expiry..=expiry, OptionExposureKind::Gamma);
+        let handle = OptionExposureHandle::new(&feed, query, || {}).unwrap();
+        let mut study = edge_profile(chain, "SAMPLE", vec![expiry])
+            .unwrap()
+            .with_exposure(handle)
+            .unwrap();
+        let exposure_sink = feed.1.lock().unwrap().clone().unwrap();
+        let snapshot = |rows: [(f64, f64, f64, Option<f64>); 3], missing| {
+            let rows = rows
+                .into_iter()
+                .map(|(strike, calls, puts, net)| {
+                    let mut row = OptionExposureRow::new(expiry, strike);
+                    (row.calls, row.puts, row.net) = (Some(calls), Some(puts), net);
+                    row
+                })
+                .collect();
+            let mut snapshot =
+                OptionExposure::new(OptionExposureKind::Gamma, time, "host units", rows);
+            snapshot.missing_contracts = missing;
+            snapshot
+        };
+        let example = [
+            (100.0, 10.0, -9.0, Some(1.0)),
+            (105.0, 8.0, -2.0, Some(6.0)),
+            (110.0, 1.0, -8.0, Some(-7.0)),
+        ];
+        let unknown = [example[0], (105.0, 8.0, -2.0, None), example[2]];
+        study.calculate(&[Bar::new(time, 105.0, 112.0, 98.0, 105.0, 1.0)]);
+        for (rows, missing, rule, walls) in [
+            (example, 0, 0, [Some(100.0), Some(100.0)]),
+            (example, 0, 1, [Some(105.0), Some(110.0)]),
+            (
+                [
+                    (100.0, 7.0, -1.0, Some(6.0)),
+                    (105.0, 6.0, 0.0, Some(6.0)),
+                    (110.0, 1.0, -8.0, Some(-7.0)),
+                ],
+                0,
+                1,
+                [Some(100.0), Some(110.0)],
+            ),
+            // A zero net has no sign.
+            (
+                [
+                    (100.0, 2.0, -2.0, Some(0.0)),
+                    (105.0, 8.0, -2.0, Some(6.0)),
+                    (110.0, 3.0, -1.0, Some(2.0)),
+                ],
+                0,
+                1,
+                [Some(105.0), None],
+            ),
+            (unknown, 0, 1, [None, None]),
+            (unknown, 0, 0, [Some(100.0), Some(100.0)]),
+            (example, 1, 1, [None, None]),
+        ] {
+            exposure_sink.push(snapshot(rows, missing)).unwrap();
+            study
+                .set_input("measure_label", InputValue::Text("Gamma exposure".into()))
+                .unwrap();
+            study
+                .set_input("gamma_wall_rule", InputValue::Choice(rule))
+                .unwrap();
+            assert_eq!(
+                [study.plot_value(3, 0), study.plot_value(4, 0)],
+                walls,
+                "{rows:?}, {missing} missing, rule {rule}"
+            );
+        }
+        exposure_sink.push(snapshot(example, 0)).unwrap();
+        study.set_input("layout", InputValue::Choice(1)).unwrap();
+        let plot = study.volume_profiles(0..1).remove(0);
+        assert_eq!(
+            plot.profile.walls.as_ref().unwrap().strikes,
+            [Some(105.0), Some(110.0)]
+        );
+        #[cfg(feature = "widget")]
+        {
+            study
+                .set_input("gamma_wall_rule", InputValue::Choice(0))
+                .unwrap();
+            let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+            let id = chart.add_indicator(Box::new(study));
+            assert!(!chart.indicator_inputs(id).unwrap().contains("Per side"));
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input("gamma_wall_rule", InputValue::Choice(1))
+                .unwrap();
+            assert!(
+                chart
+                    .indicator_inputs(id)
+                    .unwrap()
+                    .contains("Signed net by strike")
+            );
         }
     }
 
@@ -4770,6 +4941,16 @@ mod tests {
             let saved_again = crate::studies::StudyTemplate::from_study(restored.as_ref());
             assert!(!saved_again.inputs.iter().any(|(id, _)| wall(id)), "{case}");
         }
+        // A gamma profile at the edge saved before the Gamma wall rule keeps its walls per side,
+        // both at 100, where signed net would leave the put wall out.
+        let saved = r#"{"name":"Options Volume Profile","inputs":[["layout",{"Choice":0}],["expirations",{"Length":10}],["grouping",{"Choice":0}],["expiry_labels",{"Toggle":true}],["expiry",{"Choice":0}],["expiry_label",{"Text":"Nearest"}],["through_date",{"Text":"2099-12-07"}],["max_expiries",{"Length":0}],["measure",{"Choice":2}],["measure_label",{"Text":"Gamma exposure"}],["gamma_weight",{"Choice":0}],["volume_sides",{"Choice":0}],["interest_sides",{"Choice":0}],["gamma_sides",{"Choice":1}],["strikes_around_price",{"Length":10}],["put_call",{"Toggle":true}],["show_values",{"Toggle":true}],["current_price",{"Toggle":true}],["placement",{"Choice":0}],["profile_width",{"Number":27.0}],["call_color",{"Color":[29,69,180,180]}],["put_color",{"Color":[169,59,56,180]}],["net_positive_color",{"Color":[27,117,109,180]}],["net_negative_color",{"Color":[169,59,56,180]}],["total_color",{"Color":[29,69,180,180]}],["ratio_color",{"Color":[180,107,0,180]}],["values_color",{"Color":[64,254,0,128]}],["expected_move",{"Toggle":false}],["move_method",{"Choice":0}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.OptionsVolumeProfile.html","plots":[{"color":[27,117,109,180],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[169,59,56,180],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[27,117,109,180],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[29,69,180,180],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[169,59,56,180],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[27,117,109,180],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[38,166,154,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[38,166,154,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":false,"visible_timeframes":[],"ranges":{"Second":{"start":86400,"end":18446744073709551615},"Minute":{"start":1440,"end":18446744073709551615},"Hour":{"start":24,"end":18446744073709551615},"Day":{"start":1,"end":18446744073709551615},"Week":{"start":1,"end":18446744073709551615},"Month":{"start":1,"end":18446744073709551615}}},"levels":[],"fill_between_levels":false,"level_fill_color":[2,7,7,16],"untagged_plots":[0,1,2,3,4,5,6,7,8],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let template: crate::studies::StudyTemplate = serde_json::from_str(saved).unwrap();
+        let mut restored = template.create_with(&factory).unwrap();
+        restored.calculate(&[Bar::new(Utc::now(), 100.0, 101.0, 99.0, 100.0, 1.0)]);
+        assert_eq!(
+            [3, 4].map(|line| restored.plot_value(line, 0)),
+            [Some(100.0); 2]
+        );
     }
 
     /// Each Sides choice draws its display in colours of its own, so that colours chosen for one
