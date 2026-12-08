@@ -2890,6 +2890,9 @@ impl Indicator for ConfiguredStudy {
     fn zones_cover_whole_bars(&self) -> bool {
         self.study.zones_cover_whole_bars()
     }
+    fn zones_outlined(&self) -> bool {
+        self.study.zones_outlined()
+    }
     fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
         self.study.zone_fill_variant(plot)
     }

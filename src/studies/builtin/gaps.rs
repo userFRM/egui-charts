@@ -8,31 +8,38 @@
 //! ```text
 //! Up gap at bar i:   low[i] > high[i - 1], zone from high[i - 1] to low[i]
 //! Down gap at bar i: high[i] < low[i - 1], zone from high[i] to low[i - 1]
-//! kept when its height >= deviation% * SMA(high - low, 14) at bar i
+//! kept when its height >= deviation% * SMA(high - low, 14) at bar i, or at any height while
+//! fewer than 14 bars give that average
 //! ```
 //!
 //! A zone starts at the bar before the gap. A later bar enters an up gap when its low is below
 //! the zone's top, and a down gap when its high is above the zone's bottom; touching the edge
 //! does not enter it. By default the first bar to enter a gap closes it, and the zone ends on
-//! that bar. With `close_partially`, the zone ends only when a bar covers it to its far edge;
-//! a bar that enters it part way narrows it, at that bar, to the part the bar has not covered.
+//! that bar. With `close_partially`, the zone ends only when a bar goes beyond its far edge; a
+//! bar that enters it part way, or exactly to its far edge, narrows it at that bar to the part
+//! the bar has not covered, which may have no height.
 //! With `limit_trail`, a gap also ends once `trail_length` bars have passed since the left
 //! edge of its current zone, the bar before the gap or the bar of its latest partial fill,
 //! checked on every bar from the one after the gap, a bar that enters the gap included; a
 //! limit of 1 therefore ends a gap on the bar after it, as 2 does. With both, a gap that
 //! reaches its limit drops the zone still open and keeps those its partial fills closed.
-//! Studies saved before this rule keep the earlier one through the hidden
-//! `original_calculation` input.
 //!
 //! Only the latest `max_gaps` gaps are shown, open or closed, each as one [`StudyZone`] per
 //! extent it has held, the next starting on the bar where the previous ends. Zones of up gaps
 //! take the style of output 0, "Up gaps", and zones of down gaps that of output 1, "Down gaps":
-//! the output's colour, width and pattern edge them and its Fill state, by default the edge
+//! the output's colour, width and pattern outline them and its Fill state, by default the edge
 //! colour at 15% opacity, fills them; neither output has values, so memory grows with the zones
-//! and not with the bars. The defaults are 15 gaps, a deviation of 30%, partial closing off and
-//! a trail length of 300 bars, off.
+//! and the gaps found, not with the bars. The defaults are 15 gaps, a deviation of 30%, partial
+//! closing off and a trail length of 300 bars, off.
+//!
+//! The alert condition "New gap appeared" is true on the bar a gap that meets the settings is
+//! found, and "Gap closed" on the bar an open gap is covered or reaches its trail limit; a
+//! partial fill and a gap dropped by `max_gaps` do not close it.
 //!
 //! While bars are loaded and no gap meets the settings, the study shows a notice in its pane.
+//!
+//! Studies saved before these rules keep the earlier ones, with zones edged at their top and
+//! bottom only, through the hidden `original_calculation` input.
 //!
 //! # Example
 //!
@@ -70,6 +77,13 @@ const MAX_GAPS: usize = 500;
 /// Bars in the average range a gap is measured against.
 const RANGE_LENGTH: usize = 14;
 
+/// Record `bar` once in `events`, whose bars ascend.
+fn mark(events: &mut Vec<usize>, bar: usize) {
+    if events.last() != Some(&bar) {
+        events.push(bar);
+    }
+}
+
 /// Gaps: zones between consecutive bars that do not overlap, open until price fills them.
 #[derive(Clone, Debug)]
 pub struct Gaps {
@@ -85,6 +99,9 @@ pub struct Gaps {
     before_last_closed: usize,
     expired: Vec<(usize, (usize, StudyZone))>,
     zones: Vec<StudyZone>,
+    /// Source bars a gap was found on and bars an open gap closed on, ascending.
+    appeared: Vec<usize>,
+    closes: Vec<usize>,
     notice: Option<StudyTable>,
     up_color: Color32,
     down_color: Color32,
@@ -145,6 +162,8 @@ impl Gaps {
             before_last_closed: 0,
             expired: Vec::new(),
             zones: Vec::new(),
+            appeared: Vec::new(),
+            closes: Vec::new(),
             notice: None,
             up_color: palette::GREEN,
             down_color: palette::RED,
@@ -182,8 +201,8 @@ impl Indicator for Gaps {
         max_gaps: length("Max number of gaps", 1, MAX_GAPS),
         deviation: number("Minimal deviation (%)", 1.0, 100.0),
         limit_trail: toggle("Limit max gap trail length"),
-        trail_length: length("Max gap trail length (bars)", 1, usize::MAX),
-        original_calculation: toggle("Original trail limit") if original_calculation in Vec::new()
+        trail_length: length("Max gap trail length (bars)", 1, usize::MAX) active_when(limit_trail, [1]),
+        original_calculation: toggle("Original calculation") if original_calculation in Vec::new()
     ; {});
 
     fn name(&self) -> &str {
@@ -226,6 +245,16 @@ impl Indicator for Gaps {
         } else {
             self.zones.truncate(self.closed.len());
         }
+        // Events before the first bar the stepper recalculates stay.
+        let start = if len > 0 && from >= len - 1 && data.len() >= len {
+            from.min(len)
+        } else {
+            0
+        };
+        for events in [&mut self.appeared, &mut self.closes] {
+            events.truncate(events.partition_point(|&bar| bar < start));
+        }
+        let original = self.original_calculation;
         let mut retained = self.zones.len();
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
@@ -246,7 +275,10 @@ impl Indicator for Gaps {
                 if state.ranges.len() > RANGE_LENGTH {
                     state.ranges.pop_front();
                 }
-                let average = if state.ranges.len() == RANGE_LENGTH
+                let average = if state.ranges.len() < RANGE_LENGTH && !original {
+                    // The minimal deviation is 0 until the average range exists.
+                    0.0
+                } else if state.ranges.len() == RANGE_LENGTH
                     && state.ranges.iter().all(|v| v.is_finite())
                 {
                     state.ranges.iter().sum::<f64>() / RANGE_LENGTH as f64
@@ -254,20 +286,25 @@ impl Indicator for Gaps {
                     f64::NAN
                 };
                 state.open.retain_mut(|gap| {
+                    // Reaching the far edge leaves a gap of no height, which a bar beyond it closes.
                     let (entered, covered) = if gap.up {
-                        (bar.low < gap.near, bar.low <= gap.far)
+                        (
+                            bar.low < gap.near,
+                            bar.low < gap.far || (original && bar.low == gap.far),
+                        )
                     } else {
-                        (bar.high > gap.near, bar.high >= gap.far)
+                        (
+                            bar.high > gap.near,
+                            bar.high > gap.far || (original && bar.high == gap.far),
+                        )
                     };
                     // The limit counts from the current zone's left edge and is checked on every
                     // bar.
                     let expired = self.limit_trail && i - gap.left >= self.trail_length;
                     if entered {
                         self.closed.push(gap.zone(source));
-                        if covered
-                            || !self.close_partially
-                            || (expired && !self.original_calculation)
-                        {
+                        if covered || !self.close_partially || (expired && !original) {
+                            mark(&mut self.closes, source);
                             return false;
                         }
                         gap.near = if gap.up { bar.low } else { bar.high };
@@ -275,9 +312,10 @@ impl Indicator for Gaps {
                         gap.source_left = source;
                     } else if expired {
                         // With partial closing, a gap that reaches its limit drops its open zone.
-                        if !self.close_partially || self.original_calculation {
+                        if !self.close_partially || original {
                             self.closed.push(gap.zone(source));
                         }
+                        mark(&mut self.closes, source);
                         return false;
                     }
                     true
@@ -305,8 +343,10 @@ impl Indicator for Gaps {
                     source_left: previous_source,
                 };
                 state.found += 1;
-                if self.limit_trail && self.trail_length == 1 && self.original_calculation {
+                self.appeared.push(source);
+                if self.limit_trail && self.trail_length == 1 && original {
                     self.closed.push(gap.zone(source));
+                    mark(&mut self.closes, source);
                 } else {
                     state.open.push(gap);
                 }
@@ -389,6 +429,24 @@ impl Indicator for Gaps {
 
     fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
         (plot < 2).then_some(0)
+    }
+
+    // Older saves keep zones edged at their top and bottom only.
+    fn zones_outlined(&self) -> bool {
+        !self.original_calculation
+    }
+
+    fn alert_conditions(&self) -> Vec<String> {
+        vec!["New gap appeared".to_owned(), "Gap closed".to_owned()]
+    }
+
+    fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
+        let events = match condition {
+            0 => &self.appeared,
+            1 => &self.closes,
+            _ => return None,
+        };
+        (bar < self.values.len()).then(|| events.binary_search(&bar).is_ok())
     }
 
     fn is_visible(&self) -> bool {
@@ -657,6 +715,174 @@ mod tests {
                     "case {case} restore notice {end}"
                 );
             }
+        }
+    }
+
+    /// "New gap appeared" is true on the bar each gap is found and "Gap closed" on the bar an
+    /// open gap is covered or reaches its trail limit, never on a partial fill or a gap that Max
+    /// number of gaps drops; a bar past the data and an unknown condition have no answer. Full
+    /// calculations, bar-by-bar streaming and live bar corrections agree.
+    #[test]
+    fn alerts_mark_new_and_closed_gaps() {
+        let make_bar = |i: usize, m: f64| {
+            Bar::new(
+                Utc.timestamp_opt(i as i64 * 60, 0).unwrap(),
+                m,
+                m + 1.0,
+                m - 1.0,
+                m,
+                1.0,
+            )
+        };
+        type Row<'a> = (
+            &'a [f64],
+            bool,
+            Option<usize>,
+            usize,
+            &'a [usize],
+            &'a [usize],
+        );
+        let rows: &[Row<'_>] = &[
+            (&[103.0, 103.0, 102.5, 103.0], false, None, 15, &[14], &[16]),
+            (
+                &[103.0, 103.0, 102.5, 103.0, 102.0, 101.5],
+                true,
+                None,
+                15,
+                &[14],
+                &[19],
+            ),
+            (
+                &[103.0, 103.0, 103.0, 103.0],
+                false,
+                Some(3),
+                15,
+                &[14],
+                &[16],
+            ),
+            (&[103.0, 106.0, 106.0], false, None, 1, &[14, 15], &[]),
+        ];
+
+        for (case, &(mids, partial, limit, max, appeared, closed)) in rows.iter().enumerate() {
+            let bars: Vec<Bar> = [100.0; 14]
+                .into_iter()
+                .chain(mids.iter().copied())
+                .enumerate()
+                .map(|(i, m)| make_bar(i, m))
+                .collect();
+            let build = || {
+                Gaps::new(max, 30.0)
+                    .with_partial_closing(partial)
+                    .with_trail_limit(limit)
+            };
+            let events = |gaps: &Gaps, len: usize| -> [Vec<Option<bool>>; 2] {
+                [0, 1].map(|c| (0..=len).map(|bar| gaps.alert_condition(c, bar)).collect())
+            };
+
+            let mut full = build();
+            full.calculate(&bars);
+            assert_eq!(
+                full.alert_conditions(),
+                ["New gap appeared", "Gap closed"],
+                "case {case}"
+            );
+            for (condition, marked) in [appeared, closed].into_iter().enumerate() {
+                let expected: Vec<_> = (0..=bars.len())
+                    .map(|bar| (bar < bars.len()).then_some(marked.contains(&bar)))
+                    .collect();
+                assert_eq!(
+                    events(&full, bars.len())[condition],
+                    expected,
+                    "case {case} condition {condition}"
+                );
+            }
+            assert_eq!(full.alert_condition(2, 14), None, "case {case}");
+
+            let mut incremental = build();
+            incremental.calculate(&[]);
+            for end in 1..=bars.len() {
+                incremental.update(&bars[..end], end - 1);
+                let mut fresh = build();
+                fresh.calculate(&bars[..end]);
+                assert_eq!(
+                    events(&incremental, end),
+                    events(&fresh, end),
+                    "case {case} stream {end}"
+                );
+
+                let mut corrected = bars[..end].to_vec();
+                let m = corrected[end - 1].close - 0.5;
+                corrected[end - 1] = make_bar(end - 1, m);
+                incremental.update(&corrected, end - 1);
+                let mut fresh_corrected = build();
+                fresh_corrected.calculate(&corrected);
+                assert_eq!(
+                    events(&incremental, end),
+                    events(&fresh_corrected, end),
+                    "case {case} correction {end}"
+                );
+
+                incremental.update(&bars[..end], end - 1);
+                assert_eq!(
+                    events(&incremental, end),
+                    events(&fresh, end),
+                    "case {case} restore {end}"
+                );
+            }
+        }
+    }
+
+    /// Until fourteen bars give an average range any gap counts, and with partial closing a bar
+    /// that reaches exactly the far edge leaves a piece of no height that the next bar beyond it
+    /// closes. Studies saved before these rules keep the earlier ones.
+    #[test]
+    fn gaps_count_before_the_average_and_close_beyond_the_far_edge() {
+        use crate::studies::InputValue;
+
+        let zone = |bars, top, bottom, plot| StudyZone {
+            bars,
+            top,
+            bottom,
+            plot,
+        };
+        let early: Vec<f64> = [100.0; 6].into_iter().chain([104.0; 3]).collect();
+        let flat =
+            |mids: &[f64]| -> Vec<f64> { [100.0; 14].into_iter().chain(mids.to_vec()).collect() };
+        let up = flat(&[103.0, 102.0, 102.0, 101.5]);
+        let down = flat(&[97.0, 98.0, 98.0, 98.5]);
+        type Row<'a> = (&'a [f64], bool, bool, Vec<StudyZone>);
+        let rows: [Row<'_>; 6] = [
+            (&early, false, false, vec![zone(5..9, 103.0, 101.0, 0)]),
+            (&early, false, true, vec![]),
+            (
+                &up,
+                true,
+                false,
+                vec![zone(13..16, 102.0, 101.0, 0), zone(15..18, 101.0, 101.0, 0)],
+            ),
+            (&up, true, true, vec![zone(13..16, 102.0, 101.0, 0)]),
+            (
+                &down,
+                true,
+                false,
+                vec![zone(13..16, 99.0, 98.0, 1), zone(15..18, 99.0, 99.0, 1)],
+            ),
+            (&down, true, true, vec![zone(13..16, 99.0, 98.0, 1)]),
+        ];
+        for (case, (mids, partial, original, expected)) in rows.into_iter().enumerate() {
+            let bars: Vec<Bar> = mids
+                .iter()
+                .enumerate()
+                .map(|(i, &m)| {
+                    let time = Utc.timestamp_opt(i as i64 * 60, 0).unwrap();
+                    Bar::new(time, m, m + 1.0, m - 1.0, m, 1.0)
+                })
+                .collect();
+            let mut gaps = Gaps::default().with_partial_closing(partial);
+            gaps.set_input("original_calculation", InputValue::Toggle(original))
+                .unwrap();
+            gaps.calculate(&bars);
+            assert_eq!(gaps.zones(), expected, "case {case}");
         }
     }
 }

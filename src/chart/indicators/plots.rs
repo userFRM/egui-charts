@@ -274,6 +274,7 @@ pub(crate) fn paint_zones(
         .collect();
     let clip = painter.clip_rect();
     let whole_bars = study.zones_cover_whole_bars();
+    let outlined = study.zones_outlined();
     for zone in zones {
         let style = study.plot_style(zone.plot);
         let Some(rect) = zone_rect(zone, whole_bars, coords, |p| price.price_to_y(p))
@@ -299,8 +300,21 @@ pub(crate) fn paint_zones(
             plot_type: crate::studies::PlotType::Line,
             ..style
         };
-        for y in [rect.top(), rect.bottom()] {
-            let points = [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)];
+        // An outlined zone of no height or width is one line, drawn once.
+        let (wide, tall) = (rect.width() > 0.0, rect.height() > 0.0);
+        let edges = [
+            (!outlined || wide, [rect.left_top(), rect.right_top()]),
+            (
+                !outlined || (wide && tall),
+                [rect.left_bottom(), rect.right_bottom()],
+            ),
+            (outlined && tall, [rect.left_top(), rect.left_bottom()]),
+            (
+                outlined && wide && tall,
+                [rect.right_top(), rect.right_bottom()],
+            ),
+        ];
+        for (_, points) in edges.into_iter().filter(|(drawn, _)| *drawn) {
             if line.pattern == crate::model::LineStyle::Solid {
                 // Keep solid edges pixel-aligned as they were in saved charts.
                 painter.line_segment(points, egui::Stroke::new(line.width, line.color));
@@ -1023,6 +1037,64 @@ mod tests {
             assert_eq!(fills, [fill], "{case}");
             assert!(!edges.is_empty(), "{case}");
             assert!(edges.iter().all(|&c| c == edge), "{case}: {edges:?}");
+        }
+    }
+
+    /// Fourteen bars at 50, then 53, 52, 52 and 51.5: an up gap from 51 to 52 over bars 13 to 15,
+    /// filled to exactly 51 on bar 15 and closed by bar 17. Bar `i` is centred at x = 30i + 74 and
+    /// price `p` at y = 100 - p. With partial closing the gap's box is outlined on all four sides
+    /// and the zero-height piece left at 51 is one line along its top; a study saved before
+    /// outlines keeps the top and bottom edges of its one zone.
+    #[test]
+    fn gap_zones_are_outlined_on_four_sides() {
+        use crate::studies::{ConfiguredStudy, Gaps, InputValue};
+
+        let bars: Vec<_> = [50.0; 14]
+            .into_iter()
+            .chain([53.0, 52.0, 52.0, 51.5])
+            .enumerate()
+            .map(|(i, p)| {
+                let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i as i64);
+                crate::model::Bar::new(time, p, p + 1.0, p - 1.0, p, 1.0)
+            })
+            .collect();
+        let price = PriceMap::new(
+            PriceTransform::default(),
+            PriceRange::new(0.0, 100.0),
+            0.0,
+            100.0,
+            false,
+        );
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 100.0));
+        let coords = ChartMapping::new(rect, 30.0, 0, 17, 0.0, price);
+        let segment = |x0: f32, y0: f32, x1: f32, y1: f32| [Pos2::new(x0, y0), Pos2::new(x1, y1)];
+        let box_edges = [
+            segment(464.0, 48.0, 524.0, 48.0),
+            segment(464.0, 49.0, 524.0, 49.0),
+            segment(464.0, 48.0, 464.0, 49.0),
+            segment(524.0, 48.0, 524.0, 49.0),
+        ];
+        let mut outlined = box_edges.to_vec();
+        outlined.push(segment(524.0, 49.0, 584.0, 49.0));
+        for (original, expected) in [(false, outlined), (true, box_edges[..2].to_vec())] {
+            let mut gaps = Gaps::default().with_partial_closing(true);
+            gaps.set_input("original_calculation", InputValue::Toggle(original))
+                .unwrap();
+            let mut study = ConfiguredStudy::new(Box::new(gaps));
+            study.calculate(&bars);
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                paint_zones(&ui.painter().with_clip_rect(rect), &study, &price, &coords);
+            });
+            let segments: Vec<[Pos2; 2]> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, .. } => Some(*points),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            assert_eq!(segments, expected, "original {original}");
         }
     }
 

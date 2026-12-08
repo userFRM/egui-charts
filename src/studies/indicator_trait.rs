@@ -1128,10 +1128,16 @@ pub trait Indicator: Send + ConcreteStudy {
         false
     }
 
+    /// Whether each of [`zones`](Self::zones) is outlined on all four sides in its plot's style,
+    /// as a box, rather than edged along its top and bottom only. A zone of no height is then
+    /// one line along its top, and one of no width one line along its left side. Off by default.
+    fn zones_outlined(&self) -> bool {
+        false
+    }
+
     /// The [`plot_variants`](Self::plot_variants) state of `plot` whose colour fills the inside
-    /// of its [`zones`](Self::zones); the plot's own style still draws their top and bottom
-    /// edges and decides whether they show. `None`, the default, fills them with the plot colour
-    /// at 15% opacity.
+    /// of its [`zones`](Self::zones); the plot's own style still draws their edges and decides
+    /// whether they show. `None`, the default, fills them with the plot colour at 15% opacity.
     fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
         let _ = plot;
         None
