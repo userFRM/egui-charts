@@ -5,7 +5,7 @@
 
 use super::{StrategyFactory, number, number_input, set_input, timeframe};
 use crate::model::{Bar, OrderSide, OrderType, PriceSource, StudySource, Timeframe};
-use crate::strategies::{OrderSize, Strategy, StrategyContext};
+use crate::strategies::{OrderSize, Strategy, StrategyContext, StrategyPlot};
 use crate::studies::{
     ATR, BollingerBands, Indicator, InputKind, InputValue, KeltnerChannels, MACD, Momentum,
     ParabolicSAR, RSI, SMA, Stochastic, StudyInput, SuperTrend, TechnicalRatings,
@@ -51,6 +51,7 @@ struct StudyStrategy {
     studies: Vec<Box<dyn Indicator>>,
     inputs: Vec<StudyInput>,
     signals: Vec<[Option<OrderType>; 2]>,
+    plots: Vec<StrategyPlot>,
     timeframe: Option<Timeframe>,
     atr: Vec<Option<f64>>,
     /// The instrument's own bars of the Indicator timeframe and each chart bar's last closed one.
@@ -143,6 +144,7 @@ impl StudyStrategy {
             studies,
             inputs,
             signals: Vec::new(),
+            plots: Vec::new(),
             timeframe: None,
             atr: Vec::new(),
             calculation: (Vec::new(), Vec::new()),
@@ -369,31 +371,57 @@ impl Strategy for StudyStrategy {
     }
 
     fn prepare(&mut self, bars: &[Bar]) {
-        if self.forecast() {
-            let input = |id: &str| number(&self.inputs, id);
-            self.signals = ParabolicSAR::forecasts(
-                input("initial_af"),
-                input("af_step"),
-                input("max_af"),
-                bars,
-            )
-            .into_iter()
-            .map(|bar| match bar {
-                // A stop against the trend at the forecast; `on_bar` cancels the other side.
-                Some(bar) if bar.up => [None, Some(OrderType::Stop(bar.next))],
-                Some(bar) => [Some(OrderType::Stop(bar.next)), None],
-                None => [None; 2],
-            })
-            .collect();
-            return;
-        }
         if matches!(self.rule, Rule::Sar) {
             let input = |id: &str| number(&self.inputs, id);
-            self.studies[0] = Box::new(ParabolicSAR::new(
-                input("initial_af"),
-                input("af_step"),
-                input("max_af"),
-            ));
+            let (start, step, max) = (input("initial_af"), input("af_step"), input("max_af"));
+            let forecast = self.forecast();
+            let steps = if forecast {
+                ParabolicSAR::forecasts(start, step, max, bars)
+            } else {
+                ParabolicSAR::new(start, step, max).steps(bars)
+            };
+            let (mut current, mut next) = (Vec::new(), Vec::new());
+            for (bar, step) in bars.iter().zip(&steps) {
+                let Some(step) = step else {
+                    continue;
+                };
+                if step.current.is_finite() {
+                    current.push((bar.time, step.current));
+                }
+                if step.next.is_finite() {
+                    next.push((bar.time, step.next));
+                }
+            }
+            self.plots = vec![
+                StrategyPlot::new("sar", "Current SAR", current),
+                StrategyPlot::new("forecast_sar", "Forecast SAR", next),
+            ];
+            self.signals = if forecast {
+                steps
+                    .into_iter()
+                    .map(|bar| match bar {
+                        // A stop against the trend at the forecast; `on_bar` cancels the other side.
+                        Some(bar) if bar.up => [None, Some(OrderType::Stop(bar.next))],
+                        Some(bar) => [Some(OrderType::Stop(bar.next)), None],
+                        None => [None; 2],
+                    })
+                    .collect()
+            } else {
+                (0..bars.len())
+                    .map(|i| {
+                        let turn = i.checked_sub(1).and_then(|p| steps[p]).zip(steps[i]);
+                        let stop = steps[i]
+                            .map(|bar| bar.current)
+                            .filter(|sar| sar.is_finite())
+                            .map(OrderType::Stop);
+                        [
+                            stop.filter(|_| turn.is_some_and(|(a, b)| !a.up && b.up)),
+                            stop.filter(|_| turn.is_some_and(|(a, b)| a.up && !b.up)),
+                        ]
+                    })
+                    .collect()
+            };
+            return;
         }
         let calculation = self.calculation_timeframe().is_some();
         for study in &mut self.studies {
@@ -419,24 +447,12 @@ impl Strategy for StudyStrategy {
         let zero = vec![0.; bars.len()];
         let values = self.studies[0].values();
         let line = |column| values.line(column);
-        let schema = self.studies[0].inputs();
-        // Whether the SAR is in an uptrend on each bar, which its one column does not tell.
-        let trend = match self.rule {
-            Rule::Sar => ParabolicSAR::new(
-                number(&schema, "initial_af"),
-                number(&schema, "af_step"),
-                number(&schema, "max_af"),
-            )
-            .trends(bars),
-            _ => Vec::new(),
-        };
         self.signals = (0..bars.len())
             .map(|i| {
                 let bar = &bars[i];
                 let previous = i.checked_sub(1);
                 let value = |column| values.value(column, i);
                 let before = |column| previous.and_then(|i| values.value(column, i));
-                let stop = |column| value(column).map(OrderType::Stop);
                 let market = |condition: bool| condition.then_some(OrderType::Market);
                 match self.rule {
                     // The crossed band is already passed, so the entry fills at the next price.
@@ -471,13 +487,7 @@ impl Strategy for StudyStrategy {
                             market(crosses(slow, line(0), i)),
                         ]
                     }
-                    Rule::Sar => {
-                        let turn = previous.and_then(|previous| trend[previous]).zip(trend[i]);
-                        [
-                            stop(0).filter(|_| turn == Some((false, true))),
-                            stop(0).filter(|_| turn == Some((true, false))),
-                        ]
-                    }
+                    Rule::Sar => unreachable!("handled above"),
                     Rule::Rsi => {
                         let low = number(&self.inputs, "oversold");
                         let high = number(&self.inputs, "overbought");
@@ -527,6 +537,10 @@ impl Strategy for StudyStrategy {
                 }
             })
             .collect();
+    }
+
+    fn plots(&self) -> Vec<StrategyPlot> {
+        self.plots.clone()
     }
 
     fn on_bar(&mut self, context: &mut StrategyContext<'_>) {

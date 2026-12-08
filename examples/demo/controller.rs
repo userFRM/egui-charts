@@ -447,6 +447,7 @@ pub struct DemoApp {
     /// Live runs in the order they started, each under its own id.
     live_strategies: Vec<strategy_live::LiveStrategy>,
     strategy_trade: Option<usize>,
+    strategy_plots: strategy::StrategyPlots,
     strategy_session: SessionType,
     /// The symbol and tick size the tester's price increment last followed.
     strategy_instrument: Option<(String, Option<f64>)>,
@@ -853,6 +854,7 @@ impl DemoApp {
             strategy_open: false,
             live_strategies: Vec::new(),
             strategy_trade: None,
+            strategy_plots: strategy::StrategyPlots::default(),
             strategy_session: SessionType::Full24x7,
             strategy_instrument: None,
             object_tree: ObjectTreePanel::new(),
@@ -1154,6 +1156,14 @@ impl DemoApp {
             .and_then(|storage| eframe::get_value(storage, "drawing_defaults"))
             .unwrap_or_default();
         *app.settings_state = ChartSettingsState::from_chart(&app.chart);
+        // The alert settings are the demo's own, kept apart from the chart's and its layouts.
+        if let Some(alerts) = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "alert_settings"))
+        {
+            app.settings_state.alerts = alerts;
+        }
+        app.apply_alert_settings();
         // The demo's storage answers at once, so the settings apply before the first frame.
         let current = app.user_settings();
         let recover_workspace = if let Some(settings) = app.settings.poll(&cc.egui_ctx, &current) {
@@ -1426,6 +1436,11 @@ impl DemoApp {
     // --- alerts ------------------------------------------------------------
 
     fn open_alert(&mut self, price: Option<f64>) {
+        self.open_alert_on(self.state.symbol.clone(), price);
+    }
+
+    /// Opens the alert dialog on `symbol`, at `price` or the main series' last close.
+    fn open_alert_on(&mut self, symbol: String, price: Option<f64>) {
         if self.synthetic_only("Alerts") {
             return;
         }
@@ -1436,7 +1451,7 @@ impl DemoApp {
         // The demo has no account service; a host supplies the zone of the user's account.
         self.alert_dialog.account_timezone =
             egui_charts::model::TimezoneId::named("America/New_York");
-        self.alert_dialog.open(self.state.symbol.clone(), price);
+        self.alert_dialog.open(symbol, price);
         self.alert_dialog.alert.timeframe = Some(self.state.timeframe);
         self.chart.prepare_alert(&mut self.alert_dialog.alert);
     }
@@ -1817,13 +1832,10 @@ impl DemoApp {
         self.show_data_source(ctx);
     }
 
-    fn apply_chart_settings(&mut self, state: ChartSettingsState) {
-        let news_changed = state.events.show_news_notifications
-            != self.chart.event_visibility().show_news_notifications;
-        self.chart.begin_user_action();
-        *self.settings_state = state.clone();
-        self.trading.display = state.trading.clone();
-        let alerts = &state.alerts;
+    /// Hands the alerts panel the toast lifetime and desktop choice of the applied alert
+    /// settings; zero keeps each popup until the user dismisses it.
+    fn apply_alert_settings(&mut self) {
+        let alerts = &self.settings_state.alerts;
         self.alerts
             .set_notification_seconds(if alerts.close_toasts {
                 alerts.notification_seconds as f32
@@ -1835,6 +1847,15 @@ impl DemoApp {
                 .desktop_notifications
                 .then(|| self.notification_host.clone() as _),
         );
+    }
+
+    fn apply_chart_settings(&mut self, state: ChartSettingsState) {
+        let news_changed = state.events.show_news_notifications
+            != self.chart.event_visibility().show_news_notifications;
+        self.chart.begin_user_action();
+        *self.settings_state = state.clone();
+        self.trading.display = state.trading.clone();
+        self.apply_alert_settings();
         apply_settings_state(&state, &mut self.chart, &mut self.timeframe_toolbar);
         self.chart.end_user_action();
         if news_changed {
@@ -2121,6 +2142,7 @@ impl eframe::App for DemoApp {
         // Beside the alerts they feed, so both come from the same moment.
         eframe::set_value(storage, "live_strategy_runs", &self.saved_live_runs());
         eframe::set_value(storage, "alert_list_options", self.alerts.options());
+        eframe::set_value(storage, "alert_settings", &self.settings_state.alerts);
         // The live account: a replay session trades an account of its own, which is not kept.
         eframe::set_value(storage, "paper_account", &self.paper.save());
         eframe::set_value(storage, "trading_display", &self.trading.display);
@@ -4529,6 +4551,7 @@ impl DemoApp {
                     self.alerts.save(alert);
                 }
                 self.highlight_strategy_trade(ui);
+                self.paint_strategy_plots(ui);
                 if !self.keyboard_dialog_open() {
                     self.handle_keyboard(ui.ctx());
                 }
@@ -4850,24 +4873,12 @@ impl DemoApp {
                     context.target
                 ));
             }
-            ChartContextAction::Series(SeriesContextMenuAction::CopyPrice) => self
-                .handle_context_action(
-                    ctx,
-                    ChartContextAction::Chart(ContextMenuAction::CopyPrice(
-                        self.menus.series_click_price(),
-                    )),
-                ),
-            ChartContextAction::Chart(ContextMenuAction::CopyPrice(price)) => {
-                use egui_charts::scales::PriceFormatter;
-                let decimals = self
-                    .chart
-                    .instrument()
-                    .and_then(egui_charts::scales::instrument_price_precision)
-                    .unwrap_or(2);
-                ctx.copy_text(
-                    egui_charts::scales::DefaultPriceFormatter::with_precision(decimals as usize)
-                        .format(price),
-                );
+            ChartContextAction::Chart(ContextMenuAction::CopyPrice(_))
+            | ChartContextAction::Series(SeriesContextMenuAction::CopyPrice) => {
+                // The text the picked row showed, on the clicked pane's or series' scale.
+                if let Some(text) = self.menus.copy_price_text() {
+                    ctx.copy_text(text.to_owned());
+                }
             }
             ChartContextAction::Chart(ContextMenuAction::AddNote(symbol))
             | ChartContextAction::Series(SeriesContextMenuAction::AddNote(symbol)) => {
@@ -4981,7 +4992,10 @@ impl DemoApp {
             }
             SeriesContextMenuAction::AddAlert => {
                 let price = self.menus.series_alert_price();
-                self.open_alert(price.is_finite().then_some(price));
+                self.open_alert_on(
+                    self.menus.series_symbol().to_owned(),
+                    price.is_finite().then_some(price),
+                );
             }
             _ => {}
         }
@@ -22990,29 +23004,123 @@ mod tests {
         );
     }
 
+    /// Copy price puts on the clipboard the text its row shows: four decimals on a price scale
+    /// set to four, and a study pane's value at the study's precision, where the demo wrote the
+    /// instrument's precision: #4864.
     #[test]
-    fn copy_price_uses_the_selected_instruments_precision() {
+    fn copy_price_copies_the_text_of_the_menu_row() {
         let ctx = egui::Context::default();
-        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
-        for (symbol, price, expected) in [
-            ("STOCKA", 123.45678, "123.46"),
-            ("STOCKA", -0.001, "0.00"),
-            ("FOREXA", 1.12345678, "1.1235"),
-        ] {
-            app.switch_symbol(symbol);
-            let output = ctx.run_ui(Default::default(), |ui| {
-                app.handle_context_action(
-                    ui.ctx(),
-                    ChartContextAction::Chart(ContextMenuAction::CopyPrice(price)),
-                );
-            });
+        // The demo builds its bars from the clock; a fixed time gives every run the same chart.
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-10T19:29:50Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        let frame = |app: &mut DemoApp, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let texts: Vec<(String, egui::Pos2)> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        text.pos + text.galley.size() / 2.0,
+                    )),
+                    _ => None,
+                })
+                .collect();
             let commands = output.platform_output.commands.clone();
             output.drop_without_applying_deltas();
-            assert!(
-                commands.iter().any(|command| matches!(command,
-                egui::OutputCommand::CopyText(text) if text == expected)),
-                "{symbol}: {commands:?}"
+            (texts, commands)
+        };
+        let click = |app: &mut DemoApp, button, pos| {
+            let mut commands = frame(app, vec![egui::Event::PointerMoved(pos)]).1;
+            for pressed in [true, false] {
+                commands.extend(
+                    frame(
+                        app,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: Default::default(),
+                        }],
+                    )
+                    .1,
+                );
+            }
+            commands
+        };
+        // (row, digits the row writes after the point)
+        for (row, digits) in [("four decimals", 4), ("study pane", 2)] {
+            let pos = if row == "four decimals" {
+                app.switch_symbol("STOCKA");
+                app.chart.price_scale_mut().set_price_precision(Some(4));
+                settle(&mut app, &ctx);
+                app.chart.get_chart_mapping().rect.center()
+            } else {
+                app.switch_symbol("FOREXA");
+                let rsi = app
+                    .chart
+                    .add_indicator(Box::new(egui_charts::studies::RSI::new(14)));
+                settle(&mut app, &ctx);
+                let at = app.chart.indicators().position(|(id, _)| id == rsi);
+                let pane = app
+                    .chart
+                    .get_rendered_indicator_panes()
+                    .iter()
+                    .find(|pane| Some(pane.indicator_idx) == at)
+                    .expect("RSI pane")
+                    .clone();
+                let x = pane.chart_rect.center().x;
+                let bar = app.chart.get_chart_mapping().x_to_idx(x);
+                let (_, value) = app.chart.indicator_value_at(rsi, bar).expect("RSI value");
+                // Away from the line, so the click opens the pane's menu, not the study's.
+                let rect = pane.chart_rect;
+                let y = if pane.mapping.price_to_y(value) > rect.center().y {
+                    rect.top() + rect.height() / 3.0
+                } else {
+                    rect.bottom() - rect.height() / 3.0
+                };
+                egui::pos2(x, y)
+            };
+            click(&mut app, egui::PointerButton::Secondary, pos);
+            let (texts, _) = frame(&mut app, vec![]);
+            let (label, at) = texts
+                .iter()
+                .rev()
+                .find(|(text, _)| text.starts_with("Copy price "))
+                .unwrap_or_else(|| panic!("{row}: no Copy price row in {texts:?}"))
+                .clone();
+            let shown = label.trim_start_matches("Copy price ");
+            assert_eq!(
+                shown.split_once('.').map(|(_, decimals)| decimals.len()),
+                Some(digits),
+                "{row}: {label}"
             );
+            let copied: Vec<_> = click(&mut app, egui::PointerButton::Primary, at)
+                .into_iter()
+                .filter_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(copied, [shown], "{row}");
+            // Clicks this soon after the menu's would be a double click on the chart.
+            for _ in 0..20 {
+                frame(&mut app, vec![]);
+            }
         }
     }
 
