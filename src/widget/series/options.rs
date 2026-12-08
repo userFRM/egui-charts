@@ -973,20 +973,27 @@ impl Chart {
     }
 
     /// `value`, read at `pos`, as the chart's context menus write it: a price of the main series
-    /// in its pane, else a value of the first series or study of the pane at `pos`. A bar series
-    /// writes it as [`Self::format_series_price`] does, and as a price on a percentage or
-    /// indexed scale too, since the menus act on prices: with its formatter, else at its scale's
-    /// precision, else by magnitude. A study writes it as its crosshair label does. `None` while
-    /// the series has no drawn pane.
+    /// in its pane, else a value of the first series or study of the pane at `pos`, as
+    /// [`Self::format_menu_value`] writes it. `None` while the series has no drawn pane.
     #[cfg(feature = "ui")]
     pub(crate) fn format_menu_price(&self, pos: egui::Pos2, value: f64) -> Option<String> {
-        use crate::scales::PriceFormatter as _;
         let id = match self.pane_at_position(pos) {
             Some(pane) if Some(pane) != self.series_pane(SeriesId::MAIN) => {
                 self.pane_series_iter(pane).next()?
             }
             _ => SeriesId::MAIN,
         };
+        self.format_menu_value(id, value)
+    }
+
+    /// `value` as the chart's context menus write a value of bar series or study `id`. A bar
+    /// series writes it as [`Self::format_series_price`] does, and as a price on a percentage or
+    /// indexed scale too, since the menus act on prices: with its formatter, else at its scale's
+    /// precision, else by magnitude. A study writes it as its crosshair label does. `None` while
+    /// the series has no drawn pane.
+    #[cfg(feature = "ui")]
+    pub(crate) fn format_menu_value(&self, id: SeriesId, value: f64) -> Option<String> {
+        use crate::scales::PriceFormatter as _;
         if let Some((_, study)) = self.indicators().find(|(study, _)| *study == id) {
             return Some(study.format_value(value));
         }
