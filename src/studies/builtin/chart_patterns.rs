@@ -20,8 +20,8 @@ use crate::studies::{
 use egui::Color32;
 use std::collections::VecDeque;
 
-/// A flag's end width stays within this fraction of its start width, and a pennant, triangle
-/// or other converging pair of lines ends at most this fraction narrower.
+/// A flag's end width stays within this fraction of its start width, with `refined_rules` off,
+/// and a pennant, triangle or other converging pair of lines ends at most this fraction narrower.
 const SLACK: f64 = 0.25;
 /// Pivots kept: enough for the longest formation, eight touches on each of two boundaries.
 const MAX_PIVOTS: usize = 16;
@@ -363,8 +363,9 @@ struct Config {
     /// low, and a head and shoulders fails on a close beyond its right shoulder; studies saved
     /// before restore with it off, and the original calculation never applies it.
     held_boundaries: bool,
-    /// Whether flags and pennants pull back at most `rollback` until their breakout; studies saved
-    /// before restore with it off, and the original calculation never applies it.
+    /// Whether flags and pennants pull back at most `rollback` until their breakout and flag lines
+    /// are parallel; studies saved before restore with it off, and the original calculation never
+    /// applies it.
     refined_rules: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
@@ -698,7 +699,35 @@ fn flag(
         return None;
     }
     let (a, b) = (Line::through(&w[1], &w[3]), Line::through(&w[2], &w[4]));
-    let (upper, lower) = if bull { (a, b) } else { (b, a) };
+    let (own_upper, own_lower) = if bull { (a, b) } else { (b, a) };
+    let parallel = config.refined() && !pennant;
+    let (upper, lower) = if parallel {
+        // Both lines take the mean slope, each through the pivot of its side furthest out.
+        let slope = (own_upper.slope + own_lower.slope) / 2.0;
+        let (highs, lows) = if bull {
+            ([w[1], w[3]], [w[2], w[4]])
+        } else {
+            ([w[2], w[4]], [w[1], w[3]])
+        };
+        let offset = |p: &Swing| p.price - slope * p.position as f64;
+        let outer = |pivots: [Swing; 2], above: bool| {
+            let p = if (offset(&pivots[1]) > offset(&pivots[0])) == above {
+                pivots[1]
+            } else {
+                pivots[0]
+            };
+            Line {
+                seq: p.position as f64,
+                price: p.price,
+                slope,
+                end: p.position as f64,
+                end_price: p.price,
+            }
+        };
+        (outer(highs, true), outer(lows, false))
+    } else {
+        (own_upper, own_lower)
+    };
     let width = |seq| upper.at(seq) - lower.at(seq);
     let (start, end) = (width(w[1].position), width(w[4].position));
     if config.original_calculation {
@@ -717,10 +746,19 @@ fn flag(
     {
         return None;
     }
+    let falling = |line: Line| (line.slope < 0.0) == bull && line.slope != 0.0;
     let shaped = if pennant {
         upper.slope < 0.0 && lower.slope > 0.0 && end <= start * (1.0 - SLACK)
+    } else if parallel {
+        // Percentages scale the height last, so a finite limit stays finite.
+        let limit = start * (config.deviation / 100.0);
+        falling(own_upper)
+            && falling(own_lower)
+            && w[1..].iter().enumerate().all(|(k, p)| {
+                let line = if (k % 2 == 0) == bull { upper } else { lower };
+                (p.price - line.at(p.position)).abs() <= limit
+            })
     } else {
-        let falling = |line: Line| (line.slope < 0.0) == bull && line.slope != 0.0;
         falling(upper) && falling(lower) && (end / start - 1.0).abs() <= SLACK
     };
     let side = if bull { 1.0 } else { -1.0 };
@@ -1798,7 +1836,7 @@ impl State {
 ///
 /// | Formation | Pivots | Rule |
 /// |---|---|---|
-/// | Bull flag | low, high, low, high, low | pole from the first to the second rises at least `pole` percent; the highs and the lows after the pole fall along nearly parallel lines (the end width within a quarter of the start width); every bar after the pole's top up to the last pivot closes between the lines and reaches at most `deviation` percent of the width beyond them, and their lowest low is at most `rollback` percent of the pole below its top; until its breakout no low lies more than `rollback` percent of the pole below its top |
+/// | Bull flag | low, high, low, high, low | pole from the first to the second rises at least `pole` percent; the highs and the lows after the pole fall along two parallel lines of their mean slope, each through the pivot of its side furthest out, every pivot within `deviation` percent of the distance between them; every bar after the pole's top up to the last pivot closes between the lines and reaches at most `deviation` percent of the width beyond them, and their lowest low is at most `rollback` percent of the pole below its top; until its breakout no low lies more than `rollback` percent of the pole below its top |
 /// | Bear flag | mirror | the pole falls and the flag rises |
 /// | Bull pennant | as the bull flag | the highs fall, the lows rise and the end width is at most three quarters of the start width |
 /// | Bear pennant | as the bear flag | the same converging lines |
@@ -1886,7 +1924,8 @@ impl State {
 /// calculation never applies it.
 ///
 /// With `refined_rules` off, as studies saved before these rules restore, or
-/// `original_calculation` on, a flag's or pennant's pullback is read up to its last pivot only.
+/// `original_calculation` on, flag lines run through their pivots and may change width by a
+/// quarter, and a flag's or pennant's pullback is read up to its last pivot only.
 ///
 /// # Outputs
 ///
@@ -3118,9 +3157,11 @@ mod tests {
             f64,
         );
         #[rustfmt::skip]
-        let rows: [Row; 27] = [
+        let rows: [Row; 29] = [
             ("a low beyond the rollback after the last pivot", vec![105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 123.0, 121.0, 135.0], 3, Some((34, 121.4, 103.0, 121.4)), vec![], false, 1.0),
             ("a high beyond the rollback after the last pivot", mirror(&[105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 123.0, 121.0, 135.0]), 3, Some((34, 157.0, 138.6, 138.6)), vec![], false, 1.0),
+            ("a channel narrowing by a fifth, no deviation", vec![105.0, 100.0, 130.0, 122.0, 127.0, 120.0, 135.0], 3, None, vec![percent("deviation", 0.0)], false, 1.0),
+            ("a widening channel within a full deviation", vec![105.0, 100.0, 130.0, 122.0, 127.0, 116.0, 135.0], 3, None, vec![percent("deviation", 100.0)], true, 1.0),
             ("low at the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.2, 136.0)), vec![percent("deviation", 12.5)], true, 1.0),
             ("low beyond the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199, 136.0)), vec![percent("deviation", 12.5)], false, 1.0),
             ("low beyond the deviation, original calculation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199, 136.0)), vec![percent("deviation", 12.5), original()], true, 1.0),
