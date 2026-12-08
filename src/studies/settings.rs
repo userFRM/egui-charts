@@ -4126,9 +4126,9 @@ mod tests {
         let mut study = ConfiguredStudy::new(Box::new(super::super::TechnicalRatings::default()));
         study.set_timeframe(Timeframe::Min5);
         let before = study.snapshot_settings();
-        study
-            .set_input("table_intervals", InputValue::Toggle(true))
-            .unwrap();
+        for row in ["table_rows [0]", "table_rows [1]"] {
+            study.set_input(row, InputValue::Toggle(true)).unwrap();
+        }
         let own = study.study.inputs().len();
         assert_eq!(
             &ids(&study)[own..],
@@ -4258,7 +4258,7 @@ mod tests {
         study.restore_settings(&before).unwrap();
         let values = study.inputs();
         for (id, value) in [
-            ("table_intervals", InputValue::Toggle(false)),
+            ("table_rows [0]", InputValue::Toggle(false)),
             ("calculation_timeframe", InputValue::Timeframe(None)),
             ("wait_for_close", InputValue::Toggle(true)),
         ] {

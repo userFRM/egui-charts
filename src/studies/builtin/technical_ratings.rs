@@ -54,9 +54,10 @@
 //! limits at 1 and -1, each in the default buy or sell colour at half opacity and editable in
 //! the Style tab. A study saved before the guides at 1 and -1 restores with them hidden.
 //!
-//! The table lists its interval first and each chosen additional interval once, with the rating
-//! of each group the basis uses, each cell on its rating colour, followed by coverage. Other
-//! intervals default to 1h, 4h, 1D, 1W and 1M; a slot left at Chart interval adds no row.
+//! The table lists its interval first and each additional interval whose row is on once, with
+//! the rating of each group the basis uses, each cell on its rating colour, followed by coverage.
+//! Other intervals default to 1h, 4h, 1D, 1W and 1M, with the rows of 1D, 1W and 1M on; a slot
+//! left at Chart interval or turned off adds no row.
 //! Host-supplied histories are requested from 2000 periods before the latest rated bar. The plot
 //! can wait for interval close while the table's first row shows the latest rating.
 
@@ -84,6 +85,9 @@ const TABLE_TIMEFRAMES: [Option<Timeframe>; 5] = [
     Some(Timeframe::Week1),
     Some(Timeframe::Month1),
 ];
+
+/// Which default table intervals add a row: the day, week and month.
+const TABLE_ROWS: [bool; 5] = [false, false, true, true, true];
 
 /// Periods of a table interval before the latest bar from which its bars are requested: the
 /// 200 bars of the slowest average where the market trades a tenth of the time.
@@ -306,7 +310,8 @@ pub struct TechnicalRatings {
     first_seed: bool,
     rules: RatingRules,
     trend_average: Option<EMA>,
-    table_intervals: bool,
+    /// Whether each table interval adds its row, in the order of `table_timeframes`.
+    table_rows: [bool; 5],
     /// The intervals the table rates besides the rating's own, `None` for none.
     table_timeframes: [Option<Timeframe>; 5],
     table_position: TablePosition,
@@ -348,7 +353,8 @@ impl TechnicalRatings {
         ("table_strong_sell_color", palette::BRIGHT_RED),
     ];
 
-    /// Ratings of the fixed components, with the table showing the rating's interval alone.
+    /// Ratings of the fixed components, with the table rating the rating's own interval, 1D, 1W
+    /// and 1M.
     ///
     /// ```
     /// use egui_charts::studies::{Indicator, RatingBasis, TechnicalRatings};
@@ -363,7 +369,7 @@ impl TechnicalRatings {
             first_seed: false,
             rules: RatingRules::Documented,
             trend_average: None,
-            table_intervals: false,
+            table_rows: TABLE_ROWS,
             table_timeframes: TABLE_TIMEFRAMES,
             table_position: TablePosition::BottomRight,
             table_size: TableTextSize::Normal,
@@ -714,11 +720,15 @@ pub(crate) fn rating(score: f64) -> &'static str {
 impl Indicator for TechnicalRatings {
     crate::studies::inputs::study_inputs!(self;
         basis: choice("Rating basis", [RatingBasis::All, RatingBasis::MovingAverages, RatingBasis::Oscillators]),
-        table_intervals: toggle("Table shows other intervals"),
+        table_rows[0]: toggle("Show table interval 1"),
         table_timeframes[0]: timeframe("Table interval 1"),
+        table_rows[1]: toggle("Show table interval 2"),
         table_timeframes[1]: timeframe("Table interval 2"),
+        table_rows[2]: toggle("Show table interval 3"),
         table_timeframes[2]: timeframe("Table interval 3"),
+        table_rows[3]: toggle("Show table interval 4"),
         table_timeframes[3]: timeframe("Table interval 4"),
+        table_rows[4]: toggle("Show table interval 5"),
         table_timeframes[4]: timeframe("Table interval 5"),
         table_position: choice("Table position", TablePosition::ALL),
         table_size: choice("Table size", TableTextSize::ALL),
@@ -728,7 +738,7 @@ impl Indicator for TechnicalRatings {
         table_sell_color: color("Sell colour"),
         table_strong_sell_color: color("Strong sell colour"),
         original_columns: toggle("Original column colours")
-            if table_intervals in if self.original_columns { vec![0, 1] } else { Vec::new() },
+            if basis in if self.original_columns { vec![0, 1, 2] } else { Vec::new() },
         table_header_color: color("Table header colour"),
         table_text_color: color("Table text colour")
     ; {
@@ -755,19 +765,21 @@ impl Indicator for TechnicalRatings {
         true
     }
 
-    /// The chart symbol's bars of each table interval: the chosen ones in order, each once, without
+    /// The chart symbol's bars of each table interval whose row is on, in order, each once, without
     /// the rating's own interval. Intervals count as the same when they read the same.
     fn data_requests(&self) -> Vec<StudyDataRequest> {
-        if !self.table_intervals {
-            return Vec::new();
-        }
         let mut labels: Vec<_> = self
             .timeframe
             .iter()
             .map(|timeframe| timeframe.as_str())
             .collect();
         let mut requests = Vec::new();
-        for timeframe in self.table_timeframes.into_iter().flatten() {
+        for timeframe in self
+            .table_timeframes
+            .into_iter()
+            .zip(self.table_rows)
+            .filter_map(|(timeframe, on)| timeframe.filter(|_| on))
+        {
             let label = timeframe.as_str();
             if !labels.contains(&label) {
                 labels.push(label);
@@ -1711,9 +1723,31 @@ mod tests {
         use InputValue::{Choice, Color, Timeframe as Interval, Toggle};
         let mut study = TechnicalRatings::default();
         study.set_timeframe(Timeframe::Hour1);
-        assert!(study.data_requests().is_empty());
+        let request = |timeframe| StudyDataRequest {
+            symbol: String::new(),
+            timeframe: Some(timeframe),
+            metric: None,
+        };
+        let requested = |study: &TechnicalRatings| {
+            study
+                .data_requests()
+                .into_iter()
+                .map(|request| request.timeframe.unwrap())
+                .collect::<Vec<_>>()
+        };
+        // The day, week and month rows are on; each row has its own switch, and the 1h row is
+        // the rating's own.
+        assert_eq!(
+            requested(&study),
+            [Timeframe::Day1, Timeframe::Week1, Timeframe::Month1]
+        );
+        study.set_input("table_rows [2]", Toggle(false)).unwrap();
+        assert_eq!(requested(&study), [Timeframe::Week1, Timeframe::Month1]);
+        study.set_input("table_rows [0]", Toggle(true)).unwrap();
+        assert_eq!(requested(&study), [Timeframe::Week1, Timeframe::Month1]);
         for (id, value) in [
-            ("table_intervals", Toggle(true)),
+            ("table_rows [1]", Toggle(true)),
+            ("table_rows [2]", Toggle(true)),
             ("table_timeframes [2]", Interval(Some(Timeframe::Hour4))),
             ("table_timeframes [3]", Interval(Some(Timeframe::Min5))),
             ("table_timeframes [4]", Interval(None)),
@@ -1721,11 +1755,6 @@ mod tests {
         ] {
             study.set_input(id, value).unwrap();
         }
-        let request = |timeframe| StudyDataRequest {
-            symbol: String::new(),
-            timeframe: Some(timeframe),
-            metric: None,
-        };
         let requests = [Timeframe::Hour4, Timeframe::Min5].map(request);
         assert_eq!(study.data_requests(), requests);
         // A custom duration with the same label is the same interval too.

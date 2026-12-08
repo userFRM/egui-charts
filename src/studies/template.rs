@@ -2159,6 +2159,46 @@ impl StudyTemplate {
                 }));
             changed = true;
         }
+        // Technical Ratings showed all five table intervals or none with one switch before each
+        // row had its own, and saves from before that switch rated no other interval. Saves from
+        // before its table placement inputs sat at the lower right in normal text.
+        if study == "Technical Ratings" && declares("table_rows [0]") {
+            let all = self
+                .inputs
+                .iter()
+                .find_map(|(id, value)| match (id.as_str(), value) {
+                    ("table_intervals", InputValue::Toggle(on)) => Some(*on),
+                    _ => None,
+                });
+            // A save lists its basis, or the lengths it had before that; a host's defaults may not.
+            let saved = has("basis") || has("fast");
+            if all.is_some() {
+                template.inputs.retain(|(id, _)| id != "table_intervals");
+                changed = true;
+            }
+            if all.is_some() || saved {
+                for row in 0..5 {
+                    let id = format!("table_rows [{row}]");
+                    if !has(&id) {
+                        template
+                            .inputs
+                            .push((id, InputValue::Toggle(all.unwrap_or(false))));
+                        changed = true;
+                    }
+                }
+            }
+            if saved {
+                for (id, value) in [
+                    ("table_position", InputValue::Choice(8)),
+                    ("table_size", InputValue::Choice(2)),
+                ] {
+                    if !has(id) {
+                        template.inputs.push((id.to_owned(), value));
+                        changed = true;
+                    }
+                }
+            }
+        }
         // Built-in studies that now show a longer Interval only at its closes repeated the last
         // closed value before this hidden switch existed.
         if builtin_source && super::settings::CLOSES_ONLY.contains(&study) && !has("closes_only") {
@@ -6214,6 +6254,34 @@ mod tests {
             r#"{"name":"Technical Ratings","inputs":[["basis",{"Choice":0}],["table_intervals",{"Toggle":false}],["table_timeframes [0]",{"Timeframe":"Hour1"}],["table_timeframes [1]",{"Timeframe":"Hour4"}],["table_timeframes [2]",{"Timeframe":"Day1"}],["table_timeframes [3]",{"Timeframe":"Week1"}],["table_timeframes [4]",{"Timeframe":"Month1"}],["table_position",{"Choice":8}],["table_size",{"Choice":2}],["table_strong_buy_color",{"Color":[41,98,255,255]}],["table_buy_color",{"Color":[91,156,246,255]}],["table_neutral_color",{"Color":[255,215,0,255]}],["table_sell_color",{"Color":[239,154,154,255]}],["table_strong_sell_color",{"Color":[244,67,54,255]}],["table_header_color",{"Color":[41,91,121,255]}],["table_text_color",{"Color":[255,255,255,255]}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TechnicalRatings.html","plots":[{"color":[230,81,0,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false},{"color":[168,173,188,255],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":false}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[46,78,123,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,77,77,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[11,11,12,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
         )
         .unwrap();
+        // Its single switch showed no other interval; turned on, it showed all five. Saved again,
+        // each row keeps its own switch.
+        let off = later.create().unwrap();
+        assert!(off.data_requests().is_empty());
+        let mut all = later.clone();
+        all.inputs[1].1 = InputValue::Toggle(true);
+        let all = all.create().unwrap();
+        assert_eq!(
+            all.data_requests()
+                .into_iter()
+                .map(|request| request.timeframe.unwrap())
+                .collect::<Vec<_>>(),
+            [
+                crate::model::Timeframe::Hour1,
+                crate::model::Timeframe::Hour4,
+                crate::model::Timeframe::Day1,
+                crate::model::Timeframe::Week1,
+                crate::model::Timeframe::Month1,
+            ]
+        );
+        for (study, on) in [(off, false), (all, true)] {
+            let saved = StudyTemplate::from_study(study.as_ref());
+            assert!(!saved.inputs.iter().any(|(id, _)| id == "table_intervals"));
+            for row in 0..5 {
+                let id = format!("table_rows [{row}]");
+                assert!(saved.inputs.contains(&(id, InputValue::Toggle(on))));
+            }
+        }
         let recolored = || {
             let mut study =
                 ConfiguredStudy::new(Box::new(crate::studies::TechnicalRatings::default()));
@@ -6274,7 +6342,15 @@ mod tests {
         // A drawing stored in that study's pane on origin/main finds the study restored, and the
         // one a host recolours itself.
         #[cfg(all(feature = "widget", feature = "drawings"))]
-        for study in [later.create().unwrap(), Box::new(recolored())] {
+        for study in [later.create().unwrap(), {
+            // A host study with the table rows that pane was stored with.
+            let mut study = recolored();
+            for row in 2..5 {
+                let id = format!("table_rows [{row}]");
+                study.set_input(&id, InputValue::Toggle(false)).unwrap();
+            }
+            Box::new(study)
+        }] {
             let pane = serde_json::from_str(
                 r#"{"studies":[["Technical Ratings",[["basis",{"Choice":0}],["table_intervals",{"Toggle":false}],["table_timeframes [0]",{"Timeframe":"Hour1"}],["table_timeframes [1]",{"Timeframe":"Hour4"}],["table_timeframes [2]",{"Timeframe":"Day1"}],["table_timeframes [3]",{"Timeframe":"Week1"}],["table_timeframes [4]",{"Timeframe":"Month1"}],["table_position",{"Choice":8}],["table_size",{"Choice":2}],["table_strong_buy_color",{"Color":[41,98,255,255]}],["table_buy_color",{"Color":[91,156,246,255]}],["table_neutral_color",{"Color":[255,215,0,255]}],["table_sell_color",{"Color":[239,154,154,255]}],["table_strong_sell_color",{"Color":[244,67,54,255]}],["table_header_color",{"Color":[41,91,121,255]}],["table_text_color",{"Color":[255,255,255,255]}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]]]],"rank":0}"#,
             )
@@ -6297,7 +6373,7 @@ mod tests {
                 [false, false, true, false, false, false]
             );
             for (id, value) in [
-                ("table_intervals", InputValue::Toggle(true)),
+                ("table_rows [0]", InputValue::Toggle(true)),
                 ("table_timeframes [0]", InputValue::Timeframe(None)),
                 (
                     "table_timeframes [1]",
