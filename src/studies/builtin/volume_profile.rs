@@ -224,6 +224,10 @@ struct DevelopingRange {
 /// A fixed range profile reads advertised intervals that give it fewer bars than this.
 const FALLBACK_BARS: i64 = 5_000;
 
+/// Periodic profiles in view draw the newest whose rows total fewer than this; the newest
+/// always draws.
+const PERIODIC_ROWS: usize = 6_000;
+
 /// Chart interval to automatic detail in milliseconds; first matching bound, else one hour.
 const DETAIL: [(i64, i64); 8] = [
     (10_000, 1_000),
@@ -2174,8 +2178,17 @@ impl ProfileStudy {
         if ranges.is_empty() {
             return Vec::new();
         }
-        self.config(&ranges)
-            .map_or_else(Vec::new, |config| self.profiles_of(ranges, config))
+        let Some(config) = self.config(&ranges) else {
+            return Vec::new();
+        };
+        if self.kind != Kind::Periodic {
+            return self.profiles_of(ranges, config, None);
+        }
+        // The newest profiles in view first, as many as the row budget holds.
+        let mut profiles =
+            self.profiles_of(ranges.into_iter().rev().collect(), config, Some(PERIODIC_ROWS));
+        profiles.reverse();
+        profiles
     }
 
     /// The row layout, value area and colours of profiles built while `ranges` are in view;
@@ -2232,11 +2245,14 @@ impl ProfileStudy {
         config
     }
 
-    /// The profiles of `ranges` under `config`, from the cache where it holds them.
+    /// The profiles of `ranges` under `config`, from the cache where it holds them. With a row
+    /// budget, `ranges` come newest first and building stops before the profile whose rows would
+    /// bring the total to the budget, keeping the first.
     fn profiles_of(
         &self,
         ranges: Vec<Range<usize>>,
         config: VolumeProfileConfig,
+        row_budget: Option<usize>,
     ) -> Vec<StudyProfile> {
         // A visible profile fills its strip at the right of the view.
         let width = if self.kind == Kind::Visible {
@@ -2246,18 +2262,27 @@ impl ProfileStudy {
         };
         let mut cache = self.cache.borrow_mut();
         let mut profiles = Vec::new();
-        // Copied once, from the bar before the first profile built here on.
+        let fresh = |cached: &CachedProfile, range: &Range<usize>| {
+            cached.plot.bars == *range && cached.layout == config && !cached.dirty
+        };
+        // Copied once, from the bar before the oldest profile the cache lacks, whatever order
+        // `ranges` come in.
         let mut held: Option<Option<OrderFlowFootprints>> = None;
+        let oldest = ranges
+            .iter()
+            .filter(|range| !cache.iter().any(|cached| fresh(cached, range)))
+            .map(|range| range.start)
+            .min()
+            .unwrap_or(0);
         let span = self.span();
+        let (mut counted, mut rows) = (0, 0);
         for range in ranges {
             let effective = self.range_config(
                 crate::data::price_span(&self.data[range.clone()]),
                 config,
                 self.adaptive,
             );
-            if let Some(plot) = cache.iter().find(|cached| {
-                cached.plot.bars == range && cached.layout == config && !cached.dirty
-            }) {
+            if let Some(plot) = cache.iter().find(|cached| fresh(cached, &range)) {
                 // The decimals only format the values, so a cached profile takes the current ones.
                 profiles.push(StudyProfile {
                     volume_decimals: self.volume_decimals,
@@ -2265,7 +2290,7 @@ impl ProfileStudy {
                 });
             } else if self.trades
                 && let Some((mut profile, effective)) = held
-                    .get_or_insert_with(|| self.held_executions(range.start))
+                    .get_or_insert_with(|| self.held_executions(oldest))
                     .as_ref()
                     .and_then(|flow| self.executed_profile(&range, &config, flow))
             {
@@ -2378,6 +2403,16 @@ impl ProfileStudy {
                     dirty: false,
                 });
             }
+            if let Some(budget) = row_budget
+                && profiles.len() > counted
+            {
+                counted = profiles.len();
+                rows += profiles[counted - 1].profile.volume().len();
+                if rows >= budget && counted > 1 {
+                    profiles.pop();
+                    break;
+                }
+            }
         }
         // Keep neighbouring viewport queries from fitting, painting and hit testing cached.
         let keep = profiles.len().saturating_add(4);
@@ -2442,7 +2477,7 @@ impl ProfileStudy {
             .cloned()
             .collect();
         if !missing.is_empty() {
-            let plots = self.profiles_of(missing.clone(), config);
+            let plots = self.profiles_of(missing.clone(), config, None);
             for range in missing {
                 let levels = plots
                     .iter()
@@ -4651,6 +4686,37 @@ mod tests {
             .map(|profile| profile.bars)
             .collect();
         assert_eq!(ranges, [0..1, 1..2, 2..3, 3..4, 4..5]);
+    }
+
+    /// Periodic profiles in view build and draw the newest whose rows total fewer than 6,000,
+    /// in bar order, and always the newest, however many rows it has.
+    #[test]
+    fn periodic_profiles_draw_the_newest_rows_up_to_six_thousand() {
+        let bars: Vec<_> = (0..30)
+            .map(|minute| {
+                let time = DateTime::UNIX_EPOCH + TimeDelta::minutes(minute);
+                Bar::new(time, 100.0, 101.0, 100.0, 101.0, 1.0)
+            })
+            .collect();
+        let mut study = VolProfilePeriodic::new(240);
+        study.set_timeframe(Timeframe::Min1);
+        study.set_input("period", InputValue::Choice(7)).unwrap();
+        study.calculate(&bars);
+        let drawn = |study: &VolProfilePeriodic| {
+            let profiles = study.volume_profiles(0..30);
+            let rows: Vec<_> = profiles.iter().map(|p| p.profile.volume().len()).collect();
+            let bars: Vec<_> = profiles.into_iter().map(|p| p.bars).collect();
+            (bars, rows)
+        };
+        let (got, rows) = drawn(&study);
+        assert_eq!(got, (6..30).map(|i| i..i + 1).collect::<Vec<_>>());
+        assert_eq!(rows, [240; 24]);
+        // A single profile of 6,667 rows or more still draws alone.
+        study
+            .set_input("row_size", InputValue::Number(0.00015))
+            .unwrap();
+        study.calculate(&bars);
+        assert_eq!(drawn(&study).0, [29..30]);
     }
 
     /// Weeks and longer group on a calendar fixed in time, minutes and hours as the chart's bar
