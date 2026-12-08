@@ -630,7 +630,18 @@ impl IndicatorRenderer {
         let mut stacked: std::collections::HashMap<(usize, bool), Vec<(f32, f32)>> =
             std::collections::HashMap::new();
 
-        for line_idx in 0..line_count {
+        // Histograms and columns lie beneath the study's other plots; each kind keeps its output
+        // order.
+        let columns = |line: &usize| {
+            matches!(
+                indicator.plot_style(*line).plot_type,
+                PlotType::Histogram | PlotType::Columns
+            )
+        };
+        for line_idx in (0..line_count)
+            .filter(columns)
+            .chain((0..line_count).filter(|line| !columns(line)))
+        {
             // Replaced values remain available to readouts and scales.
             #[cfg(feature = "drawings")]
             if crate::chart::indicators::plots::drawings_replace_plot(indicator, line_idx) {
