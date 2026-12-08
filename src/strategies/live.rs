@@ -285,6 +285,11 @@ impl Backtest {
         } else {
             previous.expect("an existing live run")
         };
+        if let Err(reason) = self.settings.slippage.validate_fraction() {
+            live.report.unavailable = Some(reason.into());
+            self.live = Some(live);
+            return Vec::new();
+        }
         if let Some((_, count)) = live
             .report
             .properties

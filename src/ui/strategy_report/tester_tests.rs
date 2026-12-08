@@ -792,6 +792,127 @@ fn undo_and_redo_restore_finer_fill_edits_and_supersede_their_requests() {
 }
 
 #[test]
+fn price_fraction_slippage_refuses_typed_values_of_one_or_more() {
+    let mut tester = StrategyTester::default();
+    tester.select_strategy("Consecutive Up/Down").unwrap();
+    tester.tab = Tab::Properties;
+    let settings = BacktestSettings {
+        slippage: Slippage::Fraction(0.25),
+        ..tester.settings().clone()
+    };
+    tester.set_settings(settings).unwrap();
+    let source = bars();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1440.0, 900.0))
+        .build_ui_state(
+            |ui, tester: &mut StrategyTester| {
+                tester.show(ui, "TEST", Timeframe::Min1, &source);
+            },
+            tester,
+        );
+    let type_fraction = |h: &mut Harness<'_, StrategyTester>, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, "Slippage fraction")
+            .click();
+        h.run();
+        h.event(egui::Event::Text(text.into()));
+        h.key_press(egui::Key::Enter);
+        h.run();
+    };
+    for (good, bad) in [("0.125", "1"), ("0.25", "2")] {
+        type_fraction(&mut h, good);
+        assert!(
+            h.query_by_label("Slippage fraction must be at least 0 and less than 1")
+                .is_none()
+        );
+        let accepted = h.state().settings().clone();
+        let rate = good.parse().unwrap();
+        assert_eq!(accepted.slippage, Slippage::Fraction(rate));
+        type_fraction(&mut h, bad);
+        h.get_by_label("Slippage fraction must be at least 0 and less than 1");
+        assert_eq!(h.state().settings(), &accepted);
+        assert_eq!(
+            h.get_by_role_and_label(Role::SpinButton, "Slippage fraction")
+                .accesskit_node()
+                .numeric_value(),
+            Some(rate)
+        );
+    }
+
+    let almost_one = 1.0f64.next_down();
+    type_fraction(&mut h, &almost_one.to_string());
+    assert_eq!(
+        h.state().settings().slippage,
+        Slippage::Fraction(almost_one)
+    );
+    h.get_by_role_and_label(Role::Button, "Run").click();
+    h.run();
+    let trade = &h.state().report().unwrap().trades[0];
+    assert_eq!(trade.entry_price, 200.0);
+    let exit = trade.exit.as_ref().unwrap();
+    assert!(exit.price > 0.0 && exit.price < 1e-12, "{}", exit.price);
+}
+
+#[test]
+fn price_fraction_slippage_refuses_invalid_api_and_saved_settings() {
+    let mut tester = StrategyTester::default();
+    let settings = BacktestSettings {
+        slippage: Slippage::Fraction(0.0),
+        ..tester.settings().clone()
+    };
+    tester.set_settings(settings.clone()).unwrap();
+    let reason = "Slippage fraction must be at least 0 and less than 1";
+    for rate in [-0.01, 1.0, 2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            tester.set_settings(BacktestSettings {
+                slippage: Slippage::Fraction(rate),
+                ..settings.clone()
+            }),
+            Err(reason)
+        );
+        assert_eq!(tester.settings(), &settings);
+    }
+    for literal in [
+        r#"{"slippage":{"Fraction":1}}"#,
+        r#"{"slippage":{"Fraction":2}}"#,
+    ] {
+        let saved: BacktestSettings = serde_json::from_str(literal).unwrap();
+        assert_eq!(tester.set_settings(saved.clone()), Err(reason));
+        assert_eq!(tester.settings(), &settings);
+        // A host can also restore straight into the headless engine.
+        let mut engine = tester.engine("TEST", Timeframe::Min1);
+        engine.settings = saved;
+        let mut strategy = tester.configured_strategy().unwrap();
+        let source = bars();
+        let report = engine.run(strategy.as_mut(), &source, &[]);
+        assert_eq!(report.unavailable.as_deref(), Some(reason));
+        assert!(report.trades.is_empty());
+        assert!(engine.update(strategy.as_mut(), &source, &[]).is_empty());
+        assert_eq!(
+            engine.report().unwrap().unavailable.as_deref(),
+            Some(reason)
+        );
+        let mut trials = crate::strategies::optimise(
+            || tester.configured_strategy().unwrap(),
+            &engine,
+            &source,
+            &[],
+            &[],
+        );
+        assert_eq!(trials.next(), Some(Err(reason)));
+        assert!(trials.next().is_none());
+    }
+    tester
+        .set_settings(BacktestSettings {
+            slippage: Slippage::Ticks {
+                ticks: 2,
+                tick_size: 2.0,
+            },
+            ..settings
+        })
+        .unwrap();
+}
+
+#[test]
 fn tick_slippage_follows_the_price_increment_until_a_size_is_typed() {
     // Three rising closes buy at market at bar 4's open of 100, two ticks higher.
     for (order, entry) in [

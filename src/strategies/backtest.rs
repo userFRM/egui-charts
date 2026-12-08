@@ -58,18 +58,29 @@ pub enum Slippage {
         /// Price units per tick.
         tick_size: f64,
     },
-    /// A fraction of absolute price.
+    /// A finite fraction of absolute price, from zero (inclusive) to one (exclusive).
     Fraction(f64),
     /// A number of ticks, each one [`BacktestSettings::price_increment`], so that a tick stays
     /// one increment when the increment changes.
     Increments(u32),
 }
 
+impl Slippage {
+    pub(crate) fn validate_fraction(self) -> Result<(), &'static str> {
+        if let Self::Fraction(rate) = self
+            && !(0.0..1.0).contains(&rate)
+        {
+            return Err("Slippage fraction must be at least 0 and less than 1");
+        }
+        Ok(())
+    }
+}
+
 /// Account and execution assumptions of a [`Backtest`].
 ///
 /// Leverage below one or non-finite counts as one. Negative or non-finite commission amounts
-/// count as zero, as in the paper account; slippage amounts follow the same rule. Invalid entry
-/// sizes are rejected.
+/// count as zero, as do invalid tick sizes. An invalid slippage fraction makes the report
+/// unavailable. Invalid entry sizes are rejected.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(default)]
@@ -275,7 +286,14 @@ impl BacktestSettings {
     fn slipped(&self, price: f64, side: OrderSide) -> f64 {
         let amount = match self.slippage {
             Slippage::Ticks { ticks, tick_size } => f64::from(ticks) * nonnegative(tick_size),
-            Slippage::Fraction(rate) => price.abs() * nonnegative(rate),
+            Slippage::Fraction(rate) => {
+                let amount = price.abs() * rate;
+                // At the subnormal boundary the adjustment can round back up to the whole price.
+                if price > 0.0 && side == OrderSide::Sell && amount == price {
+                    return 0.0f64.next_up();
+                }
+                amount
+            }
             Slippage::Increments(ticks) => f64::from(ticks) * nonnegative(self.price_increment),
         };
         price + sign(side) * amount
@@ -1219,12 +1237,16 @@ impl Backtest {
         cooperative: bool,
     ) -> StrategyReport {
         let settings = &self.settings;
+        let mut report = self.new_report(strategy, lower.len());
+        if let Err(reason) = settings.slippage.validate_fraction() {
+            report.unavailable = Some(reason.into());
+            return report;
+        }
         let prices = bars;
         let candles = (settings.chart_type == ChartType::Heikin)
             .then(|| crate::model::BarData::from_bars(bars.to_vec()).to_heikin_ashi());
         let bars = candles.as_ref().map_or(bars, |data| data.bars.as_slice());
         let last = settings.bars_before_end(self.timeframe, bars);
-        let mut report = self.new_report(strategy, lower.len());
         let mut lower: Vec<_> = lower.iter().filter(|bar| valid_bar(bar)).collect();
         lower.sort_by_key(|bar| bar.time);
         lower.dedup_by_key(|bar| bar.time);
@@ -1369,7 +1391,7 @@ impl Backtest {
             Commission::PerOrder(value) => format!("Per order: {}", nonnegative(value)),
         };
         let slippage = match settings.slippage {
-            Slippage::Fraction(value) => format!("Fraction: {}", nonnegative(value)),
+            Slippage::Fraction(value) => format!("Fraction: {value}"),
             Slippage::Ticks { ticks, tick_size } => {
                 format!("{ticks} ticks of {}", nonnegative(tick_size))
             }
@@ -2618,6 +2640,18 @@ impl<'a> Run<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn price_fraction_slippage_keeps_a_positive_sell_at_the_subnormal_boundary() {
+        let settings = BacktestSettings {
+            slippage: Slippage::Fraction(1.0f64.next_down()),
+            ..Default::default()
+        };
+        assert_eq!(
+            settings.slipped(f64::MIN_POSITIVE, OrderSide::Sell),
+            0.0f64.next_up()
+        );
+    }
 
     // Hand calculations: long equity is 100 * price, short equity is 20,000 - 100 * price.
     #[test]
