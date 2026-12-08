@@ -104,7 +104,8 @@
 //! Studies saved before the choice retain the 14-candle seed. Abandoned Baby, whose rule reads
 //! no body average, restores a saved Body average without it. Single-study marks, labels and
 //! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
-//! candles give ATR(30). Wait for ATR(30) before labelling, on for new single studies, keeps
+//! candles give ATR(30). A candle after a bar without finite prices takes its own range as its
+//! true range rather than reaching back to the close before the gap. Wait for ATR(30) before labelling, on for new single studies, keeps
 //! earlier detections unlabelled without delaying detection, alerts or Background. Turning it
 //! off, as older saves do, labels from the first candle, at its edge before ATR is ready.
 //! The Style tab's label offset
@@ -774,8 +775,19 @@ impl Indicator for CandlestickPatterns {
                     self.formed.push(0);
                     return IndicatorValue::None;
                 }
+                // The true range reads the previous source bar's close only when that bar was
+                // usable; after a gap it is the candle's own range.
+                let adjacent = state
+                    .sources
+                    .back()
+                    .is_some_and(|&previous| previous + 1 == at);
                 state.closes.push_back(bar.close);
-                let previous_close = state.closes.len().checked_sub(2).map(|i| state.closes[i]);
+                let previous_close = state
+                    .closes
+                    .len()
+                    .checked_sub(2)
+                    .filter(|_| adjacent)
+                    .map(|i| state.closes[i]);
                 let range = bar.high - bar.low;
                 let true_range = previous_close.map_or(range, |close| {
                     range
@@ -1816,15 +1828,19 @@ mod tests {
                 }
             }
         }
+        // Every bar of the walk has true range 1.5, so ATR(30) is 1.5 before the hammer, whose
+        // true range is 3 from the previous close 101, or its own range 2.5 after a gap:
+        // 98 - 0.6 * (2.5 / 30 + 29 / 30 * 1.5) = 97.08.
         for (bars, whitespace, offset, expected) in [
-            (40, false, true, 97.07),
-            (40, true, true, 97.07),
-            (14, false, true, 98.),
-            (40, false, false, 98.),
+            (40, None, true, 97.07),
+            (40, Some(20), true, 97.07),
+            (40, Some(40), true, 97.08),
+            (14, None, true, 98.),
+            (40, None, false, 98.),
         ] {
             let mut data = walk((0..bars).map(|i| 100. + f64::from(i % 2)));
-            if whitespace {
-                data.insert(20, Bar::whitespace(Utc::now()));
+            if let Some(at) = whitespace {
+                data.insert(at, Bar::whitespace(Utc::now()));
             }
             data.push(Bar::new(Utc::now(), 100., 100.5, 98., 100.5, 1.));
             let mut study = factory.create("Hammer - Bullish").unwrap();
