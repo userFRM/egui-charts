@@ -78,6 +78,18 @@ pub(crate) fn hit_profile(
                     .clamp(plot.bars.start, plot.bars.end - 1)
             });
         }
+        if profile.mirrored {
+            return crate::painting::volume_profile::mirrored_rects(
+                profile, span, plot.width, price_to_y,
+            )
+            .into_iter()
+            .any(|(_, rect, _)| rect.expand(tolerance).contains(point))
+            .then(|| {
+                coords
+                    .x_to_idx(point.x)
+                    .clamp(plot.bars.start, plot.bars.end - 1)
+            });
+        }
         let (poc, (va_low, va_high)) = profile.poc_and_value_area(plot.config.value_area())?;
         let y_at = |row: usize| price_to_y(profile.low + row as f64 * profile.row_height);
         let levels = crate::painting::volume_profile::marks_levels(profile);
