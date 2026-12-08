@@ -1032,6 +1032,7 @@ fn held_values_follow_press_release_and_switch() {
             crate::theme::apply_to_egui(&ctx, &theme);
             let mut chart = chart(&[100.0], &[110.0, 120.0]);
             chart.config.bullish_color = egui::Color32::BLUE;
+            chart.config.background_color = egui::Color32::WHITE;
             chart.config.show_ohlc_info = true;
             chart.chart_options.crosshair.style = crate::config::CrosshairStyle::Hidden;
             chart.chart_options.tooltip.on_long_press = true;
@@ -1094,7 +1095,7 @@ fn held_values_follow_press_release_and_switch() {
                 );
                 assert_eq!(chart.axis_hover, None, "touch {touch}, step {step}");
                 assert!(painted.iter().any(|shape| matches!(shape, Shape::Text(text)
-                    if text.galley.text() == "O 100.00" && text.galley.job.sections[1].format.color == egui::Color32::BLUE)));
+                    if text.galley.text() == "O 100.00" && text.fallback_color == egui::Color32::BLUE)));
                 if expected {
                     assert_eq!(
                         labels.iter().any(|label| label.starts_with("Volume:")),

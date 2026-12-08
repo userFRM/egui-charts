@@ -358,6 +358,11 @@ struct Config {
     /// of its rim; studies saved before restore with it off, and the original calculation always
     /// uses the rim.
     handle_line: bool,
+    /// Whether every close from a rectangle's, triangle's or wedge's first pivot to its last stays
+    /// on or between its lines, a rectangle's lines are horizontal through its outermost high and
+    /// low, and a head and shoulders fails on a close beyond its right shoulder; studies saved
+    /// before restore with it off, and the original calculation never applies it.
+    held_boundaries: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
     /// progress and every intersecting formation is drawn.
@@ -403,8 +408,14 @@ impl Config {
             recent: true,
             price_tolerance: false,
             handle_line: true,
+            held_boundaries: true,
             original_calculation: false,
         }
+    }
+
+    /// Whether closes must stay within the boundaries before breakout.
+    fn holds(&self) -> bool {
+        self.held_boundaries && !self.original_calculation
     }
 
     /// Whether tolerance and depth are percentages of the price rather than of the height.
@@ -558,7 +569,8 @@ impl Candidate {
     fn resolve(&self, close: f64, seq: usize) -> Option<Outcome> {
         let upper = self.upper.at(seq);
         let lower = self.lower.at(seq);
-        if seq - self.anchors[0].position > self.max_length || (self.from == 2 && upper <= lower) {
+        // Lines that have met leave nothing to break out of.
+        if seq - self.anchors[0].position > self.max_length || upper <= lower {
             Some(Outcome::Expire)
         } else if close > upper {
             Some(self.on_up)
@@ -769,7 +781,11 @@ fn consolidates(
 }
 
 /// A rectangle, triangle or wedge through the last `2 * touches` pivots.
-fn channel(config: &Config, pivots: &VecDeque<Swing>) -> Option<Candidate> {
+fn channel(
+    config: &Config,
+    pivots: &VecDeque<Swing>,
+    bars: &VecDeque<PatternBar>,
+) -> Option<Candidate> {
     let w = last_pivots(pivots, 2 * config.touches)?;
     let side =
         |high: bool| -> Vec<Swing> { w.iter().filter(|p| p.high == high).copied().collect() };
@@ -824,11 +840,30 @@ fn channel(config: &Config, pivots: &VecDeque<Swing>) -> Option<Candidate> {
         }
         _ => return None,
     };
+    let (upper, lower, height) = if kind == FormationKind::Rectangle && config.holds() {
+        let top = highs
+            .iter()
+            .map(|p| p.price)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let bottom = lows.iter().map(|p| p.price).fold(f64::INFINITY, f64::min);
+        let height = top - bottom;
+        let level_holds =
+            |pivots: &[Swing], at: f64| pivots.iter().all(|p| even(config, p.price, at, height));
+        if !level_holds(&highs, top) || !level_holds(&lows, bottom) {
+            return None;
+        }
+        (level(top), level(bottom), height)
+    } else {
+        (upper, lower, start)
+    };
+    if config.holds() && !closes_inside(bars, first, last, upper, lower) {
+        return None;
+    }
     let up = Outcome::Confirm(PatternDirection::Bullish);
     let down = Outcome::Confirm(PatternDirection::Bearish);
     Some(Candidate {
         kind,
-        height: start,
+        height,
         fail: if matches!(
             kind,
             FormationKind::RisingWedge | FormationKind::FallingWedge
@@ -867,6 +902,28 @@ fn channel(config: &Config, pivots: &VecDeque<Swing>) -> Option<Candidate> {
         },
         max_length: config.max_length,
         handle: None,
+    })
+}
+
+/// Whether every bar from position `from` through `to` closes on or between `upper` and
+/// `lower`; false when `bars` no longer holds them all.
+fn closes_inside(
+    bars: &VecDeque<PatternBar>,
+    from: usize,
+    to: usize,
+    upper: Line,
+    lower: Line,
+) -> bool {
+    let Some(first) = bars.front().map(|bar| bar.position) else {
+        return false;
+    };
+    if from < first || to >= first + bars.len() {
+        return false;
+    }
+    // A line value that overflows or cannot be evaluated is not crossed.
+    bars.range(from - first..=to - first).all(|bar| {
+        let (top, bottom) = (upper.at(bar.position), lower.at(bar.position));
+        !((bar.close > top && top.is_finite()) || (bar.close < bottom && bottom.is_finite()))
     })
 }
 
@@ -1058,7 +1115,11 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
     } else {
         None
     };
-    let guard = level(head.price);
+    let guard = level(if config.holds() {
+        right.price
+    } else {
+        head.price
+    });
     let (kind, upper, lower, on_up, on_down, shown) = if top {
         (
             FormationKind::HeadAndShoulders,
@@ -1239,7 +1300,7 @@ fn candidates(
     .into_iter()
     .find_map(config)
     {
-        found.push(channel(cfg, pivots));
+        found.push(channel(cfg, pivots, bars));
     }
     for (kind, bull) in [
         (FormationKind::CupAndHandle, true),
@@ -1697,7 +1758,8 @@ impl State {
 /// A line through two pivots is projected forward. A formation is confirmed on the first bar
 /// from the one that completes it onward whose close lies beyond its breakout boundary, and
 /// fails if the close first crosses the opposite guard. A formation still waiting for a break
-/// is dropped once older than `max_length` bars. A bar with a non-finite price is skipped as if absent, and lengths
+/// is dropped once older than `max_length` bars, and one whose lines have met before a close broke
+/// out ends on that bar. A bar with a non-finite price is skipped as if absent, and lengths
 /// count the other bars. Every rule reads bars up to the current bar only, so results
 /// on a prefix of the history equal those of the full history up to that bar.
 ///
@@ -1783,6 +1845,12 @@ impl State {
 /// and depth is a percentage of the mean rim, the tops' mean or the shoulder. With `handle_line`
 /// off, as studies saved before restore, or `original_calculation` on, a cup confirms only beyond
 /// its rim.
+///
+/// With `held_boundaries` on, the default, a rectangle, triangle or wedge one of whose closes from
+/// its first pivot to its last lies beyond either line is not found, a rectangle's boundaries are
+/// horizontal through its highest high and lowest low, and a head and shoulders fails on a close
+/// beyond its right shoulder; studies saved before restore with it off, and the original
+/// calculation never applies it.
 ///
 /// # Outputs
 ///
@@ -2286,6 +2354,22 @@ impl Indicator for ChartPatterns {
                 d.handle_line,
             )));
         }
+        // Studies saved before closes had to stay within the boundaries restore with it off.
+        if has_channel
+            || kinds.iter().any(|kind| {
+                matches!(
+                    kind,
+                    FormationKind::HeadAndShoulders | FormationKind::InverseHeadAndShoulders
+                )
+            })
+        {
+            inputs.push(current(toggle(
+                "held_boundaries",
+                "Require closes inside the boundaries",
+                c.held_boundaries,
+                d.held_boundaries,
+            )));
+        }
         inputs.push(pd(toggle(
             "original_calculation",
             "Original calculation",
@@ -2343,6 +2427,7 @@ impl Indicator for ChartPatterns {
             ("in_progress", InputValue::Toggle(on)) => self.config.in_progress = on,
             ("price_tolerance", InputValue::Toggle(on)) => self.config.price_tolerance = on,
             ("handle_line", InputValue::Toggle(on)) => self.config.handle_line = on,
+            ("held_boundaries", InputValue::Toggle(on)) => self.config.held_boundaries = on,
             ("original_calculation", InputValue::Toggle(on)) => {
                 self.config.original_calculation = on;
             }
@@ -2829,7 +2914,7 @@ mod tests {
     }
 
     const BULL_FLAG: [f64; 7] = [105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 135.0];
-    const BULL_PENNANT: [f64; 7] = [105.0, 100.0, 130.0, 118.0, 125.0, 121.0, 135.0];
+    const BULL_PENNANT: [f64; 7] = [105.0, 100.0, 130.0, 118.0, 125.0, 120.0, 135.0];
     const RECTANGLE: [f64; 6] = [105.0, 110.0, 100.0, 110.5, 100.5, 115.0];
     const ASCENDING: [f64; 6] = [105.0, 110.0, 100.0, 110.5, 103.0, 116.0];
     const SYMMETRICAL: [f64; 6] = [106.0, 112.0, 100.0, 109.0, 103.0, 114.0];
@@ -3176,7 +3261,7 @@ mod tests {
         // upper(28) = 130 - 0.3 * 18 = 124.6; pole = 30; target = 154.6.
         // The double top projects 105 - (120 - 105) = 90.
         // The head is 120 - 100.5 = 19.5 over its neckline, 101.8 on bar 28.
-        // The rectangle's starting width is 110 - 99.75 = 10.25, added to 110.95.
+        // The rectangle's height is 110.5 - 100 = 10.5, added to its upper line at 110.5.
         let cases = [
             (
                 "flag awaiting",
@@ -3256,7 +3341,7 @@ mod tests {
                 path(&RECTANGLE),
                 Awaiting,
                 Some(24),
-                Some(121.2),
+                Some(121.0),
                 None,
             ),
             (
@@ -3265,7 +3350,7 @@ mod tests {
                 path(&mirror(&RECTANGLE)),
                 Awaiting,
                 Some(24),
-                Some(138.8),
+                Some(139.0),
                 None,
             ),
             (
@@ -3274,7 +3359,7 @@ mod tests {
                 channel_failure(&RECTANGLE, 100.25, false),
                 Failed,
                 Some(24),
-                Some(121.2),
+                Some(121.0),
                 Some(26),
             ),
             (
@@ -3283,7 +3368,7 @@ mod tests {
                 channel_failure(&RECTANGLE, 100.25, true),
                 Failed,
                 Some(24),
-                Some(138.8),
+                Some(139.0),
                 Some(26),
             ),
             (
@@ -3471,7 +3556,7 @@ mod tests {
             );
         }
         for (kind, anchors, projections, breakout_target) in [
-            (FormationKind::Rectangle, RECTANGLE, [121.15, 90.4], 121.2),
+            (FormationKind::Rectangle, RECTANGLE, [121.0, 89.5], 121.0),
             (
                 FormationKind::SymmetricalTriangle,
                 [106.0, 112.0, 100.0, 109.0, 103.0, 105.0],
@@ -3664,9 +3749,12 @@ mod tests {
         let rectangles = |original: bool| {
             let mut study = ChartPatterns::only(FormationKind::Rectangle);
             study.set_input("strength", InputValue::Length(3)).unwrap();
-            // The price rule these anchors were drawn for.
+            // The price rule and sloped lines these anchors were drawn for.
             study
                 .set_input("price_tolerance", InputValue::Toggle(true))
+                .unwrap();
+            study
+                .set_input("held_boundaries", InputValue::Toggle(false))
                 .unwrap();
             study
                 .set_input("tolerance", InputValue::Number(1.0))
@@ -3798,7 +3886,7 @@ mod tests {
             .filter(|(plot, _, _)| *plot == 3)
             .filter_map(|(_, text, _)| text)
             .collect();
-        assert_eq!(combined_targets, [target("122.30", "Awaiting")]);
+        assert_eq!(combined_targets, [target("121.00", "Awaiting")]);
         assert_eq!(combined.formations().len(), 2);
         combined
             .set_input("pattern_defaults", InputValue::Toggle(false))
@@ -3857,6 +3945,10 @@ mod tests {
             ("cup without a break", vec![110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 114.0, 116.0], CupAndHandle, None),
             ("double top that recovers", vec![100.0, 120.0, 105.0, 119.0, 125.0], DoubleTop, None),
             ("head and shoulders that recovers", vec![100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 125.0], HeadAndShoulders, None),
+            ("head and shoulders closing above its right shoulder", vec![100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 105.0, 115.0, 80.0], HeadAndShoulders, None),
+            ("inverse head and shoulders closing below its right shoulder", mirror(&[100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 105.0, 115.0, 80.0]), InverseHeadAndShoulders, None),
+            ("head and shoulders closing up to its right shoulder", vec![100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 105.0, 110.9, 80.0], HeadAndShoulders, Some((Bearish, 37))),
+            ("inverse head and shoulders closing down to its right shoulder", mirror(&[100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 105.0, 110.9, 80.0]), InverseHeadAndShoulders, Some((Bullish, 37))),
             ("double top with no break", vec![100.0, 120.0, 105.0, 119.0, 112.0], DoubleTop, None),
             ("cup with a break back down", vec![110.0, 120.0, 104.0, 100.0, 104.0, 119.0, 114.0, 116.0, 95.0, 130.0], CupAndHandle, None),
         ];
@@ -4150,13 +4242,7 @@ mod tests {
                 .collect()
         };
         // The later upper line moves 1.5 across bars 10..25, beyond a tenth of the 12.5 height.
-        assert_eq!(
-            signature(&formations),
-            [
-                (RisingWedge, Bearish, 26),
-                (SymmetricalTriangle, Bearish, 28),
-            ]
-        );
+        assert_eq!(signature(&formations), [(RisingWedge, Bearish, 26)]);
         assert_eq!(
             formations[0].anchors,
             [(5, 110.0), (10, 102.0), (15, 114.0), (20, 108.0)]
@@ -4172,16 +4258,13 @@ mod tests {
         assert_eq!(all.plot_text(1, 26).as_deref(), Some("RW"));
         assert_eq!(all.plot_tooltip(1, 26).as_deref(), Some("Rising Wedge"));
         assert_eq!(all.values().value(1, 26), Some(bars[26].high));
-        assert_eq!(all.plot_text(1, 28).as_deref(), Some("STR"));
+        assert_eq!(all.plot_text(1, 28), None);
         assert_eq!(
             signature(&confirmed(
                 &mut all_patterns(),
                 &path(&mirror(&RISING_WEDGE))
             )),
-            [
-                (FallingWedge, Bullish, 26),
-                (SymmetricalTriangle, Bullish, 28),
-            ]
+            [(FallingWedge, Bullish, 26)]
         );
         // A parallel rising channel breaking down is no rising wedge.
         assert!(
@@ -4739,7 +4822,13 @@ mod tests {
                 join(&[
                     &p,
                     &g,
-                    &["tolerance", "touches", "in_progress", "price_tolerance"],
+                    &[
+                        "tolerance",
+                        "touches",
+                        "in_progress",
+                        "price_tolerance",
+                        "held_boundaries",
+                    ],
                     &e,
                 ]),
             ),
@@ -4785,6 +4874,7 @@ mod tests {
                         "depth",
                         "trend_height",
                         "price_tolerance",
+                        "held_boundaries",
                     ],
                     &e,
                 ]),
@@ -4877,6 +4967,7 @@ mod tests {
                 "intermediate_tolerance",
                 "price_tolerance",
                 "handle_line",
+                "held_boundaries",
             ],
             &e,
         ]);
@@ -5329,5 +5420,264 @@ mod tests {
             [25]
         );
         assert_eq!(marked(restored_fresh.as_mut(), &cup_bars, 0, "CH"), [41]);
+    }
+
+    /// A bar of one price at minute `at`.
+    fn flat_bar(at: usize, price: f64) -> Bar {
+        Bar::new(
+            Utc.timestamp_opt(at as i64 * 60, 0).unwrap(),
+            price,
+            price,
+            price,
+            price,
+            1.0,
+        )
+    }
+
+    /// A formation whose lines meet before a close breaks them ends there, without a breakout
+    /// mark, target or alert, in a full calculation and bar by bar. The Bull Pennant through 100,
+    /// 130, 118, 125 and 121 at bars 5 to 25 has lines meeting at bar 26.875, but its last pivot is
+    /// known on bar 30, where its upper line lies at 120 under its lower one at 122.5; its mirror,
+    /// a symmetrical triangle through 112, 100, 109 and 106 (lines meeting at 21.67) and a rising
+    /// wedge through 100, 110, 106 and 111 (meeting at 24), known on bar 25, and their mirrors do
+    /// the same. Until its lines meet, a developing pennant is drawn to the last bar.
+    #[test]
+    fn formations_end_where_their_lines_meet() {
+        use FormationKind::*;
+        let tail = |anchors: &[f64], close: f64| {
+            let mut bars = path(anchors);
+            while bars.len() <= 40 {
+                bars.push(flat_bar(bars.len(), close));
+            }
+            bars
+        };
+        let wedges = || ChartPatterns::all().with_patterns(|label| label.ends_with("Wedge"));
+        let only: fn(FormationKind) -> ChartPatterns = ChartPatterns::only;
+        let pennant = [105.0, 100.0, 130.0, 118.0, 125.0, 121.0];
+        let triangle = [106.0, 112.0, 100.0, 109.0, 106.0];
+        let wedge = [104.0, 100.0, 110.0, 106.0, 111.0];
+        let rows: Vec<(&str, Vec<Bar>, ChartPatterns)> = vec![
+            ("bull pennant", tail(&pennant, 121.2), only(BullPennant)),
+            (
+                "bear pennant",
+                tail(&mirror(&pennant), 138.8),
+                only(BearPennant),
+            ),
+            (
+                "symmetrical triangle",
+                tail(&triangle, 107.0),
+                only(SymmetricalTriangle),
+            ),
+            (
+                "mirrored symmetrical triangle",
+                tail(&mirror(&triangle), 153.0),
+                only(SymmetricalTriangle),
+            ),
+            ("rising wedge", tail(&wedge, 110.0), wedges()),
+            ("falling wedge", tail(&mirror(&wedge), 150.0), wedges()),
+        ];
+        for (label, bars, study) in rows {
+            let mut full = study.clone();
+            let formations = found(&mut full, &bars);
+            assert!(
+                formations
+                    .iter()
+                    .all(|f| f.status == FormationStatus::InProgress),
+                "{label}: {formations:?}"
+            );
+            for bar in 0..bars.len() {
+                assert_eq!(
+                    full.alert_condition(3, bar),
+                    Some(false),
+                    "{label}: breakout on {bar}"
+                );
+                assert_eq!(
+                    full.plot_text(0, bar),
+                    None,
+                    "{label}: bullish mark on {bar}"
+                );
+                assert_eq!(
+                    full.plot_text(1, bar),
+                    None,
+                    "{label}: bearish mark on {bar}"
+                );
+            }
+            super::super::assert_replay_matches_batch(&study, &bars);
+        }
+
+        // With 120 for the last low the lines meet at bar 28.57: the pennant known on bar 28
+        // develops there, drawn to that bar, and ends on bar 29.
+        let mut bars = path(&BULL_PENNANT[..6]);
+        for at in 26..30 {
+            bars.push(flat_bar(at, 120.8));
+        }
+        let pennants = |bars: &[Bar]| -> Vec<Formation> {
+            found(&mut continuation(), bars)
+                .into_iter()
+                .filter(|f| f.kind == BullPennant)
+                .collect()
+        };
+        let developing = pennants(&bars[..29]);
+        assert_eq!(developing.len(), 1);
+        assert_eq!(developing[0].status, FormationStatus::Developing);
+        assert!(
+            developing[0].boundaries.iter().all(|b| b[1].0 == 28),
+            "{developing:?}"
+        );
+        assert_eq!(pennants(&bars), []);
+    }
+
+    /// A rectangle, triangle or wedge one of whose closes from its first pivot to its last lies
+    /// beyond a line is not found; a close just inside, under a wick beyond the line, still
+    /// confirms. Mirrors give the other direction.
+    #[test]
+    fn closes_beyond_a_line_before_the_last_pivot_drop_the_formation() {
+        use FormationKind::*;
+        use PatternDirection::*;
+        type Row = (
+            &'static str,
+            Vec<f64>,
+            FormationKind,
+            FormationKind,
+            Vec<(usize, f64, f64, f64)>,
+            Option<usize>,
+        );
+        let rect_tail = (21, 111.0, 103.4, 103.4);
+        let wedge = vec![104.0, 100.0, 110.0, 104.0, 112.0, 95.0];
+        #[rustfmt::skip]
+        let rows: Vec<Row> = vec![
+            ("rectangle", RECTANGLE.to_vec(), Rectangle, Rectangle, vec![(19, 110.6, 109.0, 110.55), rect_tail], None),
+            ("rectangle, close inside", RECTANGLE.to_vec(), Rectangle, Rectangle, vec![(19, 110.6, 109.0, 110.45), rect_tail], Some(24)),
+            ("ascending triangle", ASCENDING.to_vec(), AscendingTriangle, DescendingTriangle, vec![(11, 102.1, 100.2, 100.2)], None),
+            ("ascending triangle, close inside", ASCENDING.to_vec(), AscendingTriangle, DescendingTriangle, vec![(11, 102.1, 100.2, 100.4)], Some(24)),
+            ("symmetrical triangle", SYMMETRICAL.to_vec(), SymmetricalTriangle, SymmetricalTriangle, vec![(6, 111.8, 109.6, 111.8)], None),
+            ("symmetrical triangle, close inside", SYMMETRICAL.to_vec(), SymmetricalTriangle, SymmetricalTriangle, vec![(6, 111.8, 109.6, 111.6)], Some(23)),
+            ("rising wedge", wedge.clone(), RisingWedge, FallingWedge, vec![(16, 105.6, 104.3, 104.3)], None),
+            ("rising wedge, close inside", wedge.clone(), RisingWedge, FallingWedge, vec![(16, 105.6, 104.3, 104.5)], Some(23)),
+        ];
+        for (label, anchors, kind, mirrored, bars, confirmed) in rows {
+            for flip in [false, true] {
+                let mut fixture = path(&if flip {
+                    mirror(&anchors)
+                } else {
+                    anchors.clone()
+                });
+                for &(at, high, low, close) in &bars {
+                    (fixture[at].high, fixture[at].low, fixture[at].close) = if flip {
+                        (260.0 - low, 260.0 - high, 260.0 - close)
+                    } else {
+                        (high, low, close)
+                    };
+                }
+                let kind = if flip { mirrored } else { kind };
+                let mut study = if matches!(kind, RisingWedge | FallingWedge) {
+                    all_patterns().with_patterns(|label| label.ends_with("Wedge"))
+                } else {
+                    continuation()
+                };
+                let direction = match (kind, flip) {
+                    (RisingWedge, _) | (_, true) if kind != FallingWedge => Bearish,
+                    _ => Bullish,
+                };
+                let got: Vec<_> = found(&mut study, &fixture)
+                    .iter()
+                    .filter(|f| f.kind == kind && f.confirmed_at.is_some())
+                    .map(|f| (f.direction.unwrap(), f.confirmed_at.unwrap()))
+                    .collect();
+                let expected = confirmed.map(|at| (direction, at));
+                assert_eq!(
+                    got,
+                    expected.into_iter().collect::<Vec<_>>(),
+                    "{label} (mirrored {flip})"
+                );
+            }
+        }
+    }
+
+    /// A rectangle's boundaries are horizontal through its highest high and lowest low: after
+    /// highs of 110 and 110.5 it confirms on the first close above 110.5, drawn at one price at
+    /// both ends; after lows of 100 and 100.2 a close of 100.1 does not break it.
+    #[test]
+    fn rectangles_break_beyond_their_outermost_pivots() {
+        let with = |anchors: &[f64], closes: &[f64]| {
+            let mut bars = path(anchors);
+            for &close in closes {
+                bars.push(flat_bar(bars.len(), close));
+            }
+            bars
+        };
+        let rectangles = |bars: &[Bar]| -> Vec<Formation> {
+            found(&mut ChartPatterns::only(FormationKind::Rectangle), bars)
+        };
+        let up = rectangles(&with(
+            &[105.0, 110.0, 100.0, 110.5, 100.5],
+            &[105.0, 105.0, 105.0, 105.0, 110.8, 110.9],
+        ));
+        assert_eq!(up.len(), 1);
+        assert_eq!(
+            (up[0].direction, up[0].confirmed_at),
+            (Some(PatternDirection::Bullish), Some(25))
+        );
+        assert_eq!(
+            up[0].boundaries,
+            [[(5, 110.5), (25, 110.5)], [(5, 100.0), (25, 100.0)]]
+        );
+        let down = rectangles(&with(
+            &[105.0, 110.0, 100.0, 110.2, 100.2],
+            &[
+                105.0, 105.0, 105.0, 105.0, 105.0, 105.0, 105.0, 105.0, 105.0, 100.1,
+            ],
+        ));
+        assert_eq!(down.len(), 1);
+        assert_eq!(
+            (down[0].status, down[0].confirmed_at),
+            (FormationStatus::Developing, None)
+        );
+    }
+
+    /// Studies saved before closes had to stay inside the boundaries restore with that rule off
+    /// and confirm where they did; fresh templates keep it on.
+    #[test]
+    fn saves_before_held_boundaries_keep_their_breakouts() {
+        use crate::studies::StudyTemplate;
+        use FormationKind::*;
+        let mut sym = path(&SYMMETRICAL);
+        (sym[6].high, sym[6].low, sym[6].close) = (111.8, 109.6, 111.8);
+        let shoulders = path(&[100.0, 110.0, 100.0, 120.0, 101.0, 111.0, 105.0, 115.0, 80.0]);
+        let mut rect = path(&[105.0, 110.0, 100.0, 110.2, 100.2]);
+        while rect.len() < 30 {
+            rect.push(flat_bar(rect.len(), 105.0));
+        }
+        rect.push(flat_bar(30, 100.1));
+        for (kind, bars, line, before, tag) in [
+            (SymmetricalTriangle, sym, 0, vec![23], "STR"),
+            (HeadAndShoulders, shoulders, 1, vec![37], "HS"),
+            (Rectangle, rect, 1, vec![30], "REC"),
+        ] {
+            let mut study = ChartPatterns::only(kind);
+            if kind != Rectangle {
+                study.set_input("strength", InputValue::Length(3)).unwrap();
+            }
+            if kind == HeadAndShoulders {
+                study
+                    .set_input("trend_height", InputValue::Number(0.0))
+                    .unwrap();
+            }
+            let fresh = StudyTemplate::from_study(&study);
+            let mut saved = fresh.clone();
+            saved.inputs.retain(|(id, _)| id != "held_boundaries");
+            for (template, expected) in [(saved, before), (fresh, vec![])] {
+                let mut restored = template.create().unwrap();
+                restored.calculate(&bars);
+                let marked: Vec<_> = (0..bars.len())
+                    .filter(|&bar| {
+                        restored
+                            .plot_text(line, bar)
+                            .is_some_and(|text| text.lines().any(|entry| entry == tag))
+                    })
+                    .collect();
+                assert_eq!(marked, expected, "{kind:?}");
+            }
+        }
     }
 }
