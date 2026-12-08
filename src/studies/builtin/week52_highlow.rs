@@ -501,11 +501,14 @@ mod tests {
             .collect()
     }
 
+    /// Bars as (time, close) and the pair every bar then holds.
+    type Year<'a> = (&'a [(&'a str, f64)], Option<[f64; 2]>);
+
     /// Each bar's window is the year of dates up to it, the same date a year earlier included
     /// (28 February for 29 February), and a value needs a full year of history.
     #[test]
     fn levels_cover_one_calendar_year() {
-        let rows: [(&[(&str, f64)], Option<[f64; 2]>); 5] = [
+        let rows: [Year; 5] = [
             (
                 &[
                     ("2024-01-01", 100.0),
@@ -560,7 +563,8 @@ mod tests {
         };
         let mut study = Week52HighLowLevels::default();
         study.set_timeframe(Timeframe::Min1);
-        let zone = TimezoneId::named("America/New_York").unwrap();
+        // New York in winter, also in builds without named time zones.
+        let zone = TimezoneId::fixed_offset(-5 * 3600).unwrap();
         study.set_instrument(Some(&Instrument::new("NY").with_time_zone(zone)));
         assert_eq!(study.data_requests(), vec![daily.clone()]);
         // 03:00 to 04:39 UTC on 2 January, still 1 January in New York.
