@@ -13,10 +13,11 @@ use std::ops::Range;
 ///
 /// The automatic interval is two hours on charts below one minute, a bar that runs past two hours
 /// staying with the period it opens in, one day on the other charts below one day, one week below
-/// one week, one month below one
-/// month, three months below three months and twelve months from there on. Turning it off
-/// aggregates into the chosen interval, one month on a new study, which must be longer than the
-/// chart's.
+/// one week, one month below one month, three months below three months and twelve months from
+/// there on, counting months at their average length, so that a 30-day chart groups by calendar
+/// month and a 90-day chart by quarter. Turning it off aggregates into the chosen interval, one
+/// month on a new study, which must be no shorter than the chart's; an interval equal to the
+/// chart's draws a candle per bar.
 ///
 /// The chart supplies its input interval and instrument metadata. Direct callers set them through
 /// [`Indicator::set_timeframe`] and [`Indicator::set_instrument`] before calculating, and
@@ -125,11 +126,8 @@ impl HigherIntervalCandles {
         } else {
             self.interval
         };
-        // A chart of twelve months or more is its own automatic interval.
-        if source.duration_ms() == 0
-            || interval.duration_ms() <= source.duration_ms()
-                && !(self.automatic && interval == source)
-        {
+        // An interval equal to the chart's draws a candle per bar.
+        if source.duration_ms() == 0 || length_ms(interval) < length_ms(source) {
             return None;
         }
         Some(interval)
@@ -278,20 +276,33 @@ impl HigherIntervalCandles {
     }
 }
 
+/// An average Gregorian month, 365.2425 / 12 days: a 30-day chart is shorter than a month and a
+/// 90-day chart shorter than three.
+const MONTH_MS: i64 = 2_629_746_000;
+
+/// `timeframe`'s length for comparing intervals, with calendar months at their average length.
+fn length_ms(timeframe: Timeframe) -> i64 {
+    match timeframe {
+        Timeframe::Month1 => MONTH_MS,
+        Timeframe::Months(count) => i64::from(count.get()).saturating_mul(MONTH_MS),
+        other => other.duration_ms(),
+    }
+}
+
 /// The interval that follows the chart's `source` interval when none is chosen. A chart of
-/// twelve months or more has no longer one and draws a candle per bar.
+/// twelve average months or more has no longer one and draws a candle per bar.
 fn automatic_interval(source: Timeframe) -> Timeframe {
     let months = |count| Timeframe::Months(NonZeroU32::new(count).unwrap());
-    match source.duration_ms() {
+    match length_ms(source) {
         // Below a minute, two-hour periods; a straddling bar stays with the period it opens in.
         ms if ms < Timeframe::Min1.duration_ms() => {
             Timeframe::Custom(NonZeroU64::new(7200).unwrap())
         }
         ms if ms < Timeframe::Day1.duration_ms() => Timeframe::Day1,
         ms if ms < Timeframe::Week1.duration_ms() => Timeframe::Week1,
-        ms if ms < Timeframe::Month1.duration_ms() => Timeframe::Month1,
-        ms if ms < months(3).duration_ms() => months(3),
-        ms if ms < months(12).duration_ms() => months(12),
+        ms if ms < MONTH_MS => Timeframe::Month1,
+        ms if ms < 3 * MONTH_MS => months(3),
+        ms if ms < 12 * MONTH_MS => months(12),
         _ => source,
     }
 }
@@ -1042,7 +1053,7 @@ mod tests {
     fn automatic_intervals_follow_the_chart_interval() {
         let months = |count| Timeframe::Months(NonZeroU32::new(count).unwrap());
         // Chart interval, bar opens with one missing, and period opens.
-        let rows: [(Timeframe, [&str; 4], &[&str]); 10] = [
+        let rows: [(Timeframe, [&str; 4], &[&str]); 12] = [
             (
                 Timeframe::Sec30,
                 [
@@ -1118,6 +1129,33 @@ mod tests {
                     "2024-06-01T00:00:00Z",
                 ],
                 &["2024-01-01T00:00:00Z", "2024-04-01T00:00:00Z"],
+            ),
+            // Thirty days are shorter than a month: 1 and 31 January share January.
+            (
+                Timeframe::Custom(NonZeroU64::new(30 * 86_400).unwrap()),
+                [
+                    "2025-01-01T00:00:00Z",
+                    "2025-01-31T00:00:00Z",
+                    "2025-05-01T00:00:00Z",
+                    "2025-05-31T00:00:00Z",
+                ],
+                &["2025-01-01T00:00:00Z", "2025-05-01T00:00:00Z"],
+            ),
+            // Ninety days are shorter than three months: each bar opens its own quarter.
+            (
+                Timeframe::Custom(NonZeroU64::new(90 * 86_400).unwrap()),
+                [
+                    "2024-10-03T00:00:00Z",
+                    "2025-01-01T00:00:00Z",
+                    "2025-04-01T00:00:00Z",
+                    "2025-09-28T00:00:00Z",
+                ],
+                &[
+                    "2024-10-01T00:00:00Z",
+                    "2025-01-01T00:00:00Z",
+                    "2025-04-01T00:00:00Z",
+                    "2025-07-01T00:00:00Z",
+                ],
             ),
             (
                 months(3),
@@ -1231,7 +1269,8 @@ mod tests {
                 .set_input("auto_interval", InputValue::Toggle(false))
                 .unwrap();
             study.calculate(&data);
-            // Each bar joins the UTC month it opens in; a chart of a month or more has none.
+            // Each bar joins the UTC month it opens in; a chart longer than a month has none, a
+            // monthly chart has one per bar.
             let month = |time: DateTime<Utc>| {
                 NaiveDate::from_ymd_opt(time.year(), time.month(), 1)
                     .unwrap()
@@ -1241,11 +1280,26 @@ mod tests {
             };
             let mut months: Vec<_> = data.iter().map(|bar| month(bar.time)).collect();
             months.dedup();
-            if source.duration_ms() >= Timeframe::Month1.duration_ms() {
+            if source.duration_ms() > Timeframe::Month1.duration_ms() {
                 months.clear();
             }
             let opens: Vec<_> = study.candles().iter().map(|c| c.bar.time).collect();
             assert_eq!(opens, months, "{source}");
+            // The chart's own interval draws a candle per bar.
+            let Some(own) = labels.iter().position(|label| *label == source.to_string()) else {
+                continue;
+            };
+            study
+                .set_input("interval", InputValue::Choice(own))
+                .unwrap();
+            study.calculate(&data);
+            assert_eq!(study.candles().len(), data.len(), "{source}");
+            let ohlc = |bar: &Bar| [bar.open, bar.high, bar.low, bar.close];
+            for (n, (candle, bar)) in study.candles().iter().zip(&data).enumerate() {
+                assert_eq!(candle.bars, n..n + 1, "{source}");
+                assert_eq!(candle.bar.time, bar.time, "{source} period {n}");
+                assert_eq!(ohlc(&candle.bar), ohlc(bar), "{source} period {n}");
+            }
         }
     }
 
