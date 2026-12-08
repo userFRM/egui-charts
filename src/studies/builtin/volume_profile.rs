@@ -2186,18 +2186,38 @@ impl ProfileStudy {
         matches!(self.anchor, Anchor::Event(_))
     }
 
-    /// One row height for the chart-bar envelope of every session in view, rounded up
-    /// to 1, 2 or 5 times a power of ten ticks, or of price without a tick size.
+    /// One row height for the chart-bar envelope of every session in view, rounded up to 1, 2 or
+    /// 5 times a power of ten ticks, or of price without a tick size. Session HD instead takes
+    /// the envelope of the bars in view, the sessions' when those have no range, and no finer
+    /// than gives the widest session in view 1,000 rows.
     fn adaptive_height(&self, ranges: &[Range<usize>]) -> Option<f64> {
-        let (low, high) = ranges
-            .iter()
-            .filter_map(|range| self.data.get(range.clone()))
-            .flatten()
-            .filter(|bar| bar.low.is_finite() && bar.high.is_finite() && bar.high >= bar.low)
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), bar| {
-                (low.min(bar.low), high.max(bar.high))
-            });
-        let raw = (high - low) / self.rows as f64;
+        let envelope = |bars: &[Bar]| {
+            bars.iter()
+                .filter(|bar| bar.low.is_finite() && bar.high.is_finite() && bar.high >= bar.low)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), bar| {
+                    (low.min(bar.low), high.max(bar.high))
+                })
+        };
+        let rows = self.rows as f64;
+        let (mut low, mut high, mut widest) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+        for bars in ranges.iter().filter_map(|range| self.data.get(range.clone())) {
+            let (lo, hi) = envelope(bars);
+            (low, high) = (low.min(lo), high.max(hi));
+            if hi > lo {
+                widest = widest.max(hi - lo);
+            }
+        }
+        let mut raw = (high - low) / rows;
+        if self.hd && !ranges.is_empty() {
+            let view = self.view.start.min(self.data.len())..self.view.end.min(self.data.len());
+            let (lo, hi) = envelope(&self.data[view]);
+            let zoomed = (hi - lo) / rows;
+            if zoomed.is_finite() && zoomed > 0.0 {
+                raw = zoomed;
+            }
+            // A wider session would need more rows than its grid holds and draw nothing.
+            raw = raw.max(widest / *VolumeProfileConfig::ROWS.end() as f64);
+        }
         if !(raw.is_finite() && raw > 0.0) {
             return None;
         }
@@ -3930,6 +3950,52 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].config.row_size(), None);
         assert_eq!(profiles[0].profile.volume(), [10.0]);
+
+        // Session HD sizes its rows from the bars in view, down to the tick but no finer than
+        // gives the widest session in view 1,000 rows, and reads the finest interval giving the
+        // sessions in view fewer than 5,000 bars; zooming out restores the first layout.
+        let start = at("2026-03-02T00:00:00Z");
+        let hourly: Vec<_> = (0..120)
+            .map(|i| {
+                let low = if i == 12 { 112.0 } else { 100.0 + (i % 24) as f64 };
+                let high = if i == 12 { 112.1 } else { low + 1.0 };
+                Bar::new(start + TimeDelta::hours(i), low, high, low, high, 10.0)
+            })
+            .collect();
+        let mut hd = VolProfileSessionHd::default();
+        hd.set_timeframe(Timeframe::Hour1);
+        hd.set_instrument(Some(
+            &Instrument::new("X").with_tick_size(0.01).with_supported_timeframes([
+                Timeframe::Min1,
+                Timeframe::Min5,
+                Timeframe::Min15,
+                Timeframe::Min30,
+                Timeframe::Hour1,
+            ]),
+        ));
+        hd.calculate(&hourly);
+        // 120 hours are 7,200 one-minute bars; a session of 24 hours 1,440. Four bars from 110
+        // to 114 give 4 / 24 rounded up to 20 ticks; bar 12 alone gives 0.1 / 24, below 24 /
+        // 1,000, rounded up to 5 ticks.
+        for (view, height, rows, changed, interval) in [
+            (0..120, 1.0, 24, true, Timeframe::Min5),
+            (0..24, 1.0, 24, true, Timeframe::Min1),
+            (10..14, 0.2, 120, false, Timeframe::Min1),
+            (12..13, 0.05, 480, false, Timeframe::Min1),
+            (0..120, 1.0, 24, true, Timeframe::Min5),
+        ] {
+            assert_eq!(hd.set_visible_range(view.clone()), changed, "{view:?}");
+            let requested: Vec<_> = hd
+                .data_requests()
+                .into_iter()
+                .filter_map(|request| request.timeframe)
+                .collect();
+            assert_eq!(requested, [interval], "{view:?}");
+            let profiles = hd.volume_profiles(view.clone());
+            let first = &profiles[0].profile;
+            assert!((first.row_height() - height).abs() < 1e-12, "{view:?}");
+            assert_eq!(first.volume().len(), rows, "{view:?}");
+        }
     }
 
     /// Suggestions serve an inclusive profile length; explicit choices and the opt-out win. A
