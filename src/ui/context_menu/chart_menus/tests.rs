@@ -3493,6 +3493,19 @@ fn right_clicks_open_the_menu_of_the_series_or_study_under_the_pointer() {
                 _ => None,
             })
             .collect();
+        if let ChartElementId::Series(_) = element {
+            // A study added from the row computes on the main series, so the row names no series.
+            assert!(
+                labels.iter().any(|label| label == "Add indicator…"),
+                "{row}: {labels:?}"
+            );
+            assert!(
+                !labels
+                    .iter()
+                    .any(|label| label.starts_with("Add indicator on")),
+                "{row}: {labels:?}"
+            );
+        }
         match row {
             "overlay" => {
                 assert_eq!(context.menu, ChartMenuKind::Series, "{row}");

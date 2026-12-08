@@ -749,13 +749,34 @@ impl ChartMenus {
                 &|action| ChartContextAction::Study { id, action },
                 &mut store,
             ),
-            RightClickTarget::Element { .. } => rows::split(
-                self.series
-                    .build_menu_items(ctx, shortcuts, self.series_alert_price, &price_text),
-                &SeriesContextMenuAction::row_id,
-                &ChartContextAction::Series,
-                &mut store,
-            ),
+            RightClickTarget::Element { id, .. } => {
+                let mut items = self.series.build_menu_items(
+                    ctx,
+                    shortcuts,
+                    self.series_alert_price,
+                    &price_text,
+                );
+                // A study added from this row computes on the main series' bars, so the row of an
+                // added series names no symbol.
+                if chart
+                    .series()
+                    .any(|(series, _)| id == ChartElementId::Series(series))
+                {
+                    for entry in &mut items {
+                        if let MenuEntry::Item(item) = entry
+                            && item.action == SeriesContextMenuAction::AddIndicator
+                        {
+                            item.label = crate::localization::text(ctx, "Add indicator…");
+                        }
+                    }
+                }
+                rows::split(
+                    items,
+                    &SeriesContextMenuAction::row_id,
+                    &ChartContextAction::Series,
+                    &mut store,
+                )
+            }
             RightClickTarget::Drawing { .. } => rows::split(
                 self.drawing.build_menu_items(ctx, shortcuts),
                 &DrawingContextMenuAction::row_id,
