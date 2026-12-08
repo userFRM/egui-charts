@@ -48,8 +48,9 @@
 //!
 //! The pane plots only the summary, which follows the rating basis. Its columns shade from
 //! neutral towards strong buy as the score rises to 0.2 and towards strong sell as it falls to
-//! -0.2, at half opacity plus a tenth for each of up to five preceding bars over which the score
-//! kept moving away from zero. Buy and sell colours fill table cells only. A Style-tab plot
+//! -0.2, at half opacity for a score within 0.1 of zero, and otherwise half plus a tenth per step
+//! of a count that starts at one, rises by one up to five when the score holds or strengthens on
+//! the same side and falls by one, not below one, when it weakens. Buy and sell colours fill table cells only. A Style-tab plot
 //! colour draws that plot in one colour; its declared colour, #A8ADBC, restores the shading.
 //! A study saved with other rating colours before those shaded its columns keeps the columns it
 //! drew until its Original column colours input, listed while it is on, is turned off.
@@ -341,6 +342,8 @@ pub struct TechnicalRatings {
     bars: Vec<Bar>,
     sources: Vec<usize>,
     values: IndicatorValues,
+    /// The column strength count of the moving-average, oscillator and summary scores per bar.
+    steps: Vec<[u8; 3]>,
     table: StudyTable,
     /// The colour chosen for each score plot and its coverage; `None` shades columns in rating colours.
     plot_colors: [Option<Color32>; 3],
@@ -391,6 +394,7 @@ impl TechnicalRatings {
             bars: Vec::new(),
             sources: Vec::new(),
             values: IndicatorValues::new(),
+            steps: Vec::new(),
             table: StudyTable {
                 title: "Technical Ratings".into(),
                 columns: [
@@ -607,6 +611,37 @@ impl TechnicalRatings {
             self.rules,
             ema50.as_ref().map(Indicator::values),
         ))
+    }
+
+    /// The column strength count of each score from bar `from` on, from the values and the count
+    /// of the bar before: none within 0.1 of zero, one after a score within it or on the other
+    /// side, and otherwise one more, up to five, when the score holds or strengthens, or one
+    /// less, not below one, when it weakens.
+    fn count_steps(&mut self, from: usize) {
+        self.steps.truncate(from);
+        for bar in self.steps.len()..self.values.len() {
+            let before = bar.checked_sub(1).map_or([0; 3], |before| self.steps[before]);
+            let steps = std::array::from_fn(|line| {
+                let Some(value) = self.values.value(line, bar).filter(|value| value.abs() > 0.1)
+                else {
+                    return 0;
+                };
+                match bar
+                    .checked_sub(1)
+                    .and_then(|before| self.values.value(line, before))
+                {
+                    Some(previous) if previous.abs() > 0.1 && (previous > 0.0) == (value > 0.0) => {
+                        if value.abs() >= previous.abs() {
+                            (before[line] + 1).min(5)
+                        } else {
+                            before[line].saturating_sub(1).max(1)
+                        }
+                    }
+                    _ => 1,
+                }
+            });
+            self.steps.push(steps);
+        }
     }
 
     /// The table rows of the rating's interval and of the table intervals: each group's rating the
@@ -875,6 +910,7 @@ impl Indicator for TechnicalRatings {
                 self.values.push(IndicatorValue::None);
             }
         }
+        self.count_steps(from);
         self.fill_table();
     }
 
@@ -969,20 +1005,9 @@ impl Indicator for TechnicalRatings {
             strong_sell
         };
         let color = neutral.lerp_to_gamma(endpoint, (value.abs() / 0.2).min(1.0) as f32);
-        let mut previous = value;
-        let mut streak = 0;
-        for at in (0..bar).rev().take(5) {
-            let Some(earlier) = self.values.value(line, at) else {
-                break;
-            };
-            if (value > 0.0 && previous > earlier) || (value < 0.0 && previous < earlier) {
-                streak += 1;
-                previous = earlier;
-            } else {
-                break;
-            }
-        }
-        Some(color.gamma_multiply_u8(((0.5 + streak as f32 * 0.1) * 255.0).round() as u8))
+        let count = self.steps.get(bar).map_or(0, |steps| u32::from(steps[line]));
+        // Half opacity and a tenth more per step, rounded half up.
+        Some(color.gamma_multiply_u8(((255 * (50 + 10 * count) + 50) / 100) as u8))
     }
 
     /// The guides at the score's limits are solid, those at the strong thresholds dashed.
@@ -1976,6 +2001,52 @@ mod tests {
             Some("Ratings changed to \"Buy\"")
         );
         assert_eq!(study.alert_condition_message(4), None);
+    }
+
+    /// Column opacity follows the count: six equal summaries of 0.433 step up to full opacity,
+    /// a weaker one steps down and a stronger one up again; within 0.1 of zero is half opacity,
+    /// a score after it or after a change of side starts at one step and a weaker one stays
+    /// there. Summaries from bar 1: 0.433 six times, 0.4, 0.45, 0.05, 0.1, -0.2, -0.3, -0.25,
+    /// -0.2, 0.3.
+    #[test]
+    fn column_opacity_counts_ratings_that_hold_or_strengthen() {
+        let mut study = TechnicalRatings::new();
+        study.values.push(IndicatorValue::None);
+        for summary in [
+            [0.433; 6].as_slice(),
+            &[0.4, 0.45, 0.05, 0.1, -0.2, -0.3, -0.25, -0.2, 0.3],
+        ]
+        .concat()
+        {
+            study.values.push_lines(&[0.0, 0.0, summary, 1.0, 1.0, 1.0]);
+        }
+        study.count_steps(0);
+        let alphas: Vec<_> = (0..16)
+            .map(|bar| study.plot_color(2, bar).map(Color32::a))
+            .collect();
+        let expected = [
+            None,
+            Some(153),
+            Some(179),
+            Some(204),
+            Some(230),
+            Some(255),
+            Some(255),
+            Some(230),
+            Some(255),
+            Some(128),
+            Some(128),
+            Some(153),
+            Some(179),
+            Some(153),
+            Some(153),
+            Some(153),
+        ];
+        assert_eq!(alphas, expected);
+        // Calculating keeps one count per bar.
+        let mut rising = TechnicalRatings::new();
+        rising.calculate(&bars(&(0..40).map(f64::from).collect::<Vec<_>>()));
+        assert_eq!(rising.steps.len(), rising.values().len());
     }
 
     /// A new study guides the strong thresholds dashed and the score's limits solid, in the buy
