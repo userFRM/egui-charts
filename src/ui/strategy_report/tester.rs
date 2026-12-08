@@ -614,6 +614,8 @@ impl StrategyTester {
     }
 
     /// Replace assumptions, cancelling pending work and marking the report stale.
+    /// Invalid settings, including a saved slippage fraction outside `[0, 1)`, leave the
+    /// current assumptions unchanged.
     pub fn set_settings(&mut self, settings: BacktestSettings) -> Result<(), &'static str> {
         super::properties::validate(&settings)?;
         if self.settings != settings {
@@ -1293,6 +1295,12 @@ impl StrategyTester {
                                 &mut self.bar_detail,
                             );
                             if changed {
+                                if let Err(reason) = self.settings.slippage.validate_fraction() {
+                                    self.settings.slippage = before.settings.slippage;
+                                    self.error = Some(reason.into());
+                                    run = false;
+                                    return;
+                                }
                                 edited = true;
                                 previous_settings = Some(before);
                             }
