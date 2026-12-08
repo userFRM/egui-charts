@@ -863,6 +863,47 @@ fn paint_mirrored(
     );
 }
 
+pub(crate) fn cumulative_points(
+    profile: &VolumeProfile,
+    span: &Range<f32>,
+    share: f32,
+    price_to_y: &dyn Fn(f64) -> f32,
+) -> Vec<Pos2> {
+    let Some((exposure, curve)) = profile
+        .exposure
+        .as_ref()
+        .and_then(|e| Some((e, e.cumulative.as_ref()?)))
+    else {
+        return Vec::new();
+    };
+    let zero = (span.start + span.end) * 0.5;
+    let width = (span.end - span.start) * share * 0.5;
+    exposure
+        .rows
+        .iter()
+        .zip(curve.values.iter().skip(curve.first))
+        .map(|(row, net)| {
+            let fraction = if curve.max_abs > 0.0 {
+                net / curve.max_abs
+            } else {
+                0.0
+            };
+            Pos2::new(zero + fraction as f32 * width, price_to_y(row.strike))
+        })
+        .collect()
+}
+
+pub(crate) fn hit_cumulative(points: &[Pos2], point: Pos2, tolerance: f32) -> Option<usize> {
+    if let [only] = points {
+        return (point.distance(*only) <= tolerance).then_some(0);
+    }
+    points.windows(2).enumerate().find_map(|(i, segment)| {
+        let (a, b) = (segment[0], segment[1]);
+        (super::point_to_segment_distance(point, a, b) <= tolerance)
+            .then(|| i + usize::from(point.distance_sq(b) < point.distance_sq(a)))
+    })
+}
+
 fn paint_exposure(
     painter: &egui::Painter,
     profile: &VolumeProfile,
@@ -885,6 +926,7 @@ fn paint_exposure(
             && painter.ctx().layer_id_at(*point) == Some(painter.layer_id())
     });
     let mut hovered = None;
+    let points = cumulative_points(profile, &span, share, price_to_y);
     for (index, rect, down) in exposure_rects(profile, config.display, span, share, price_to_y) {
         let rgba = if down {
             config.down_color
@@ -895,6 +937,16 @@ fn paint_exposure(
         painter.rect_filled(rect, 0.0, color.gamma_multiply(0.35));
         if point.is_some_and(|point| rect.expand(3.0).contains(point)) {
             hovered = Some(index);
+        }
+    }
+    if !points.is_empty() {
+        if let Some(index) = point.and_then(|p| hit_cumulative(&points, p, 3.0)) {
+            hovered = Some(index);
+        }
+        if let [only] = points.as_slice() {
+            painter.circle_filled(*only, 2.0, theme.ui.text);
+        } else {
+            painter.add(egui::Shape::line(points, Stroke::new(1.5, theme.ui.text)));
         }
     }
     if let Some(index) = hovered {
@@ -918,7 +970,16 @@ fn paint_exposure(
                 "Strike {0}",
                 &[("0", row.strike.to_string())],
             ));
-            for (label, value) in [("Calls", row.calls), ("Puts", row.puts), ("Net", row.net)] {
+            let cumulative = snapshot.cumulative.as_ref().map(|curve| {
+                (
+                    "Cumulative net",
+                    curve.values.get(curve.first + index).copied(),
+                )
+            });
+            for (label, value) in [("Calls", row.calls), ("Puts", row.puts), ("Net", row.net)]
+                .into_iter()
+                .chain(cumulative)
+            {
                 ui.label(format!(
                     "{}: {}",
                     crate::localization::text(&ctx, label),
