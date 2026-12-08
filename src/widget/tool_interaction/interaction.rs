@@ -139,16 +139,15 @@ pub fn handle_active_tool<F1, F2>(
                 let p = &i.pointer;
                 (p.primary_pressed(), p.primary_released(), p.primary_down())
             });
-            // egui reports no press as down on the chart in a frame that also has a release.
-            let pressed_again = released && down;
             let mut started = false;
+            // egui reports no press as down on the chart in a frame that also has a release.
             if pressed && (response.is_pointer_button_down_on() || released) {
-                // The stroke in progress ended at the release before this press, which can
-                // release the tool.
-                if pressed_again {
+                // The stroke in progress ends at a release before this press, which can release
+                // the tool.
+                if released {
                     finish_stroke(drawing_manager);
                 }
-                if (!pressed_again || drawing_manager.active_tool.is_some())
+                if (!released || drawing_manager.active_tool.is_some())
                     && let Some(pos) = primary_press_pos(ui).filter(|p| price_rect.contains(*p))
                 {
                     drawing_manager.start_drawing_with_coords(
@@ -511,8 +510,9 @@ mod tests {
     }
 
     /// A freehand click that never moves adds no drawing and keeps the tool. A press, movement
-    /// and release delivered in one frame draw a stroke that can be selected, and a press in the
-    /// frame of the previous stroke's release keeps that stroke and starts the next one.
+    /// and release delivered in one frame draw a stroke that can be selected, a press in the
+    /// frame of the previous stroke's release keeps that stroke and starts the next one, and a
+    /// whole tap in that frame keeps the stroke and adds nothing.
     #[test]
     fn a_freehand_click_adds_nothing_and_a_one_frame_stroke_draws() {
         let (from, to) = (Pos2::new(50.0, 50.0), Pos2::new(150.0, 120.0));
@@ -551,6 +551,21 @@ mod tests {
                         vec![ChartPoint::new(50.0, 50.0), ChartPoint::new(100.0, 100.0)],
                         vec![ChartPoint::new(150.0, 120.0), ChartPoint::new(200.0, 200.0)],
                     ],
+                ),
+                (
+                    vec![
+                        vec![button(from, true)],
+                        vec![Event::PointerMoved(Pos2::new(100.0, 100.0))],
+                        vec![
+                            button(Pos2::new(100.0, 100.0), false),
+                            button(to, true),
+                            button(to, false),
+                        ],
+                    ],
+                    vec![vec![
+                        ChartPoint::new(50.0, 50.0),
+                        ChartPoint::new(100.0, 100.0),
+                    ]],
                 ),
             ]
             .into_iter()
