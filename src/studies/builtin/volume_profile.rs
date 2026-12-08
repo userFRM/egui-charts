@@ -11,6 +11,7 @@
 //! interval that gives it fewer than 5,000 bars from its first open to its last close, through
 //! Feed suggested interval and
 //! [`Instrument::profile_resolutions`](crate::model::Instrument::profile_resolutions).
+//! An instrument that lists no intervals offers its chart interval's detail in their place.
 //! Older saved studies keep advertised fallback off, preserving their source selection;
 //! explicit sources and feed suggestions still apply.
 //! [`ProfileInput`] tells how much of a profile the finer bars cover.
@@ -162,6 +163,9 @@ struct ProfileStudy {
     /// Advertised time intervals, from supported intervals or else native intervals, read
     /// while the instrument suggests no profile resolutions.
     advertised: Vec<Timeframe>,
+    /// The instrument lists neither supported nor native intervals, so the chart interval's
+    /// detail stands for them; false without an instrument.
+    unlisted: bool,
     /// The finer intervals and their data starts stated before the chart emptied the profile
     /// to wait for its full recompute, still stated until it has bars again.
     held: Option<Vec<(Timeframe, Option<DateTime<Utc>>)>>,
@@ -470,6 +474,7 @@ impl ProfileStudy {
             volume_decimals: None,
             resolutions: Vec::new(),
             advertised: Vec::new(),
+            unlisted: false,
             held: None,
             edited: false,
             view: 0..0,
@@ -1157,20 +1162,37 @@ impl ProfileStudy {
             && !self.interval.is_trade_based()
     }
 
+    /// The chart interval's automatic detail in milliseconds (see `DETAIL`).
+    fn detail_ms(&self) -> i64 {
+        DETAIL
+            .iter()
+            .find(|(bound, _)| self.interval.duration_ms() <= *bound)
+            .map_or(3_600_000, |d| d.1)
+    }
+
+    /// The intervals the fallback chooses from: the advertised ones, or the chart interval's
+    /// detail for an instrument that lists none, as a preset interval where one matches.
+    fn candidates(&self) -> impl Iterator<Item = Timeframe> + '_ {
+        let detail = self.unlisted.then(|| {
+            let ms = self.detail_ms();
+            // Every detail is a whole number of seconds from 1 to 3,600.
+            Timeframe::all()
+                .into_iter()
+                .find(|t| t.duration_ms() == ms)
+                .unwrap_or_else(|| Timeframe::Custom(NonZeroU64::new(ms as u64 / 1000).unwrap()))
+        });
+        self.advertised.iter().copied().chain(detail)
+    }
+
     /// The coarsest advertised interval reaching the chart's detail, else the finest shorter
     /// interval. Equal durations keep the first advertised entry.
     fn advertised_source(&self) -> Option<Timeframe> {
         if !self.falls_back() {
             return None;
         }
-        let detail = DETAIL
-            .iter()
-            .find(|(bound, _)| self.interval.duration_ms() <= *bound)
-            .map_or(3_600_000, |d| d.1);
+        let detail = self.detail_ms();
         let shorter = || {
-            self.advertised
-                .iter()
-                .copied()
+            self.candidates()
                 .enumerate()
                 .filter(|(_, t)| self.shorter(*t))
         };
@@ -1194,9 +1216,7 @@ impl ProfileStudy {
         }
         // Fewer than the budget of bars `f` long over `span`: ceil(span / f) < budget.
         let span = self.range_span(range?)?.num_milliseconds();
-        self.advertised
-            .iter()
-            .copied()
+        self.candidates()
             .enumerate()
             .filter(|(_, t)| {
                 self.shorter(*t)
@@ -2795,8 +2815,13 @@ macro_rules! profile_study {
                             .or_else(|| i.native_timeframes.clone())
                     })
                     .unwrap_or_default();
+                let unlisted = instrument.is_some_and(|i| {
+                    i.supported_timeframes.is_none() && i.native_timeframes.is_none()
+                });
                 let hints_changed = self.profile.resolutions != resolutions
-                    || self.profile.advertised != advertised;
+                    || self.profile.advertised != advertised
+                    || self.profile.unlisted != unlisted;
+                self.profile.unlisted = unlisted;
                 self.profile.advertised = advertised;
                 self.profile.resolutions = resolutions;
                 let tick_size = instrument
@@ -6749,6 +6774,35 @@ mod rendering_tests {
         study.interval = Timeframe::Hour1;
         study.feed_source = false;
         assert_eq!(study.advertised_source(), None);
+        // An instrument listing no intervals offers the chart interval's detail; an empty list
+        // offers none, and a chart without an instrument requests nothing.
+        let mut study = VolProfileSession::new(24);
+        let ten_minutes = Timeframe::Custom(NonZeroU64::new(600).unwrap());
+        for (interval, instrument, expected) in [
+            (Timeframe::Hour1, Some(Instrument::new("X")), vec![ten_minutes]),
+            (
+                Timeframe::Hour1,
+                Some(Instrument::new("X").with_native_timeframes([])),
+                vec![],
+            ),
+            (
+                Timeframe::Hour1,
+                Some(Instrument::new("X").with_supported_timeframes([Timeframe::Min5])),
+                vec![Timeframe::Min5],
+            ),
+            (Timeframe::Hour1, None, vec![]),
+            (Timeframe::Day1, Some(Instrument::new("X")), vec![Timeframe::Hour1]),
+        ] {
+            study.set_timeframe(interval);
+            study.set_instrument(instrument.as_ref());
+            study.calculate(&bars);
+            let requested: Vec<_> = study
+                .data_requests()
+                .into_iter()
+                .filter_map(|request| request.timeframe)
+                .collect();
+            assert_eq!(requested, expected, "{interval:?} {instrument:?}");
+        }
     }
     /// Without suggestions a fixed range profile reads the finest advertised interval giving it
     /// fewer than 5,000 bars from its first open to its calendar close; studies saved before

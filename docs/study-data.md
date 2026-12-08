@@ -132,7 +132,8 @@ The fixed range and anchored volume profile drawings add the finer interval that
 [`Instrument::profile_resolutions`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/struct.Instrument.html#structfield.profile_resolutions) suggests for their span and dates to these requests. A connected feed
 loads it back to the first bar of the span. A volume profile study asks for each interval its profiles read, each back to the first profile that reads it. While Source interval follows the chart and Feed suggested interval is on, a study without
 profile resolution suggestions and Advertised interval fallback on selects from `supported_timeframes`, or `native_timeframes` when
-supported intervals are unspecified. It reads the coarsest time interval reaching the detail below,
+supported intervals are unspecified; an instrument that lists neither offers its chart interval's
+detail below in their place. It reads the coarsest time interval reaching the detail below,
 else the finest interval shorter than the chart's. A fixed range profile instead reads the finest
 such interval that gives it fewer than 5,000 bars from the open of its first bar to the close of
 its last, and the chart's bars when none does; fixed range studies saved earlier keep the rule
