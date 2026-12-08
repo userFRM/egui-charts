@@ -2679,16 +2679,20 @@ mod tests {
                 } else {
                     &[
                         if name == "SMI" {
-                            "Upper guide"
+                            "Overbought Line"
                         } else {
                             "Overbought"
                         },
                         if name == "SMI" {
-                            "Lower guide"
+                            "Oversold Line"
                         } else {
                             "Oversold"
                         },
-                        "Middle guide",
+                        if name == "SMI" {
+                            "Middle Line"
+                        } else {
+                            "Middle guide"
+                        },
                         "Fill colour",
                     ]
                 };
@@ -2699,6 +2703,7 @@ mod tests {
                     .chain(
                         (name == "SMI")
                             .then_some([
+                                "SMI-based EMA",
                                 "Upper shading",
                                 "Lower shading",
                                 "First colour",

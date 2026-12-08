@@ -242,9 +242,9 @@ impl Indicator for StochasticMomentumIndex {
             height: None,
             range: None,
             levels: vec![
-                (40.0, palette::MUTED, "Upper guide"),
-                (-40.0, palette::MUTED, "Lower guide"),
-                (0.0, palette::MUTED.gamma_multiply_u8(128), "Middle guide"),
+                (40.0, palette::MUTED, "Overbought Line"),
+                (-40.0, palette::MUTED, "Oversold Line"),
+                (0.0, palette::MUTED.gamma_multiply_u8(128), "Middle Line"),
             ],
             fill_between_levels: true,
         }
@@ -297,7 +297,7 @@ impl Indicator for StochasticMomentumIndex {
     fn line_names(&self) -> Vec<String> {
         vec![
             format!("SMI({},{},{})", self.period, self.smooth1, self.smooth2),
-            format!("Signal({})", self.signal_period),
+            "SMI-based EMA".to_owned(),
         ]
     }
 }
