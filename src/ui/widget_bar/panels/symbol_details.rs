@@ -371,10 +371,26 @@ impl SymbolDetailsPanel {
         }
     }
 
-    /// Sets the latest quote of the shown symbol. Its extended-hours trade shows below the
+    /// Sets the latest quote of the shown symbol, ignoring older timestamps and non-finite
+    /// prices or supplied numeric fields, as
+    /// [`WatchlistPanel::set_quote`](crate::ui::widget_bar::WatchlistPanel::set_quote) does.
+    /// Equal timestamps can correct the shown quote. Its extended-hours trade shows below the
     /// regular price while it is set.
     pub fn set_quote(&mut self, quote: Quote) {
-        self.quote = Some(quote);
+        if quote.is_finite()
+            && self
+                .quote
+                .as_ref()
+                .is_none_or(|shown| quote.time >= shown.time)
+        {
+            self.quote = Some(quote);
+        }
+    }
+
+    /// Forgets the shown quote, so the next one shows whatever its time, such as after the
+    /// host replaced its [`Quotes`](crate::services::Quotes) service.
+    pub fn clear_quote(&mut self) {
+        self.quote = None;
     }
 
     /// Sets the average daily volume of the shown symbol over the last 30 days. With the quote's
@@ -2132,6 +2148,32 @@ mod tests {
         for (offset, label) in [(0, "UTC"), (-5 * 3600, "GMT-5"), (-12600, "GMT-3:30")] {
             assert_eq!(zone_label(offset), label);
         }
+    }
+
+    /// The panel keeps the newest finite quote, as the watchlist does: an older quote or a
+    /// non-finite price leaves the shown one, an equal time corrects it, and after
+    /// `clear_quote` the next quote shows whatever its time.
+    #[test]
+    fn quotes_keep_the_newest_finite_price() {
+        let at = |seconds| chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let mut panel = SymbolDetailsPanel::new();
+        panel.set_instrument(&Instrument::new("AAA"));
+        let valid = Quote::new(100.0, 90.0, at(20));
+        panel.set_quote(valid.clone());
+        for ignored in [
+            Quote::new(88.0, 90.0, at(10)),
+            Quote::new(f64::NAN, 90.0, at(30)),
+        ] {
+            panel.set_quote(ignored.clone());
+            assert_eq!(panel.quote.as_ref(), Some(&valid), "{ignored:?}");
+        }
+        let corrected = Quote::new(101.0, 90.0, at(20));
+        panel.set_quote(corrected.clone());
+        assert_eq!(panel.quote.as_ref(), Some(&corrected));
+        panel.clear_quote();
+        let earlier = Quote::new(88.0, 90.0, at(10));
+        panel.set_quote(earlier.clone());
+        assert_eq!(panel.quote.as_ref(), Some(&earlier));
     }
 
     /// The sections ask once per symbol, ignore answers for another symbol, and say whether they
