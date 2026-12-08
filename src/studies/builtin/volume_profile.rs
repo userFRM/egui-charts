@@ -136,7 +136,7 @@ struct ProfileStudy {
     /// Sum held executions where they exist; session profiles read candles unless Trades is chosen.
     trades: bool,
     /// Count executions by candle direction instead of their aggressor side; on for new
-    /// anchored and auto anchored profiles.
+    /// visible range, periodic, anchored and auto anchored profiles.
     candle_sides: bool,
     /// Paint row colours at their selected opacity beneath price bars.
     exact_opacity: bool,
@@ -432,7 +432,10 @@ impl ProfileStudy {
             advertised_source: true,
             legacy_fallback: false,
             trades: kind != Kind::Session,
-            candle_sides: matches!(kind, Kind::Anchored | Kind::Auto),
+            candle_sides: matches!(
+                kind,
+                Kind::Anchored | Kind::Auto | Kind::Visible | Kind::Periodic
+            ),
             exact_opacity: false,
             adaptive: false,
             sessions: 0,
@@ -6938,12 +6941,19 @@ mod rendering_tests {
         }
     }
     /// Candle classification retains totals and uses the single-bar flat-close rule; new
-    /// anchored profiles count by candle direction, the others by aggressor side.
+    /// visible range, periodic and anchored profiles count by candle direction, fixed range
+    /// profiles by aggressor side.
     #[test]
     fn candle_sides_count_executions_by_bar_direction() {
         use crate::model::{OrderSide, Tick};
         let time = |i| DateTime::UNIX_EPOCH + TimeDelta::minutes(i);
-        for kind in [Kind::Anchored, Kind::Auto, Kind::Fixed, Kind::Visible] {
+        for kind in [
+            Kind::Anchored,
+            Kind::Auto,
+            Kind::Fixed,
+            Kind::Visible,
+            Kind::Periodic,
+        ] {
             for (candles, trades, aggressor, expected) in [
                 (
                     vec![(11.0, 10.0)],
@@ -6987,6 +6997,15 @@ mod rendering_tests {
                     (0.0, 20.0),
                     (20.0, 0.0),
                 ),
+                (
+                    vec![(11.0, 10.0), (11.0, 10.0)],
+                    vec![
+                        (0, 10.0, Some(OrderSide::Buy)),
+                        (1, 10.0, Some(OrderSide::Buy)),
+                    ],
+                    (20.0, 0.0),
+                    (0.0, 20.0),
+                ),
             ] {
                 let bars: Vec<_> = candles
                     .iter()
@@ -6996,7 +7015,10 @@ mod rendering_tests {
                     })
                     .collect();
                 let mut study = ProfileStudy::new(kind, 2);
-                let default = matches!(kind, Kind::Anchored | Kind::Auto);
+                let default = matches!(
+                    kind,
+                    Kind::Anchored | Kind::Auto | Kind::Visible | Kind::Periodic
+                );
                 assert!(
                     study
                         .inputs()

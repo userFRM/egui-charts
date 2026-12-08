@@ -1775,9 +1775,15 @@ impl StudyTemplate {
                     .push(("legacy_clock_periods".to_owned(), InputValue::Toggle(true)));
                 changed = true;
             }
-            // Anchored profiles saved before candle direction became their default counted
-            // executions by aggressor side.
-            if matches!(study, "Vol Profile Anchored" | "Vol Profile Auto Anchored")
+            // Visible range, periodic and anchored profiles saved before candle direction became
+            // their default counted executions by aggressor side.
+            if matches!(
+                study,
+                "Vol Profile VR"
+                    | "Vol Profile Periodic"
+                    | "Vol Profile Anchored"
+                    | "Vol Profile Auto Anchored"
+            )
                 && declares("candle_sides")
                 && !has("candle_sides")
             {
@@ -4520,6 +4526,12 @@ mod tests {
                     ("candle_sides", Toggle(false)),
                 ],
             ),
+            // Saved before visible range profiles counted executions by candle direction.
+            (
+                "Vol Profile VR",
+                vec![("row_count", Length(24))],
+                vec![("row_count", Length(24)), ("candle_sides", Toggle(false))],
+            ),
             // Saved before the levels could extend past their profiles, and before sessions,
             // leaving out the bars outside them and rows in ticks could be chosen.
             (
@@ -4817,6 +4829,7 @@ mod tests {
                     ("restart_yearly", Toggle(false)),
                     ("legacy_clock_periods", Toggle(true)),
                     ("row_ticks", Length(0)),
+                    ("candle_sides", Toggle(false)),
                 ],
             )
         });
@@ -5206,15 +5219,22 @@ mod tests {
             },
         ] {
             let restored = legacy.create().unwrap();
-            assert_eq!(
-                restored
-                    .inputs()
-                    .into_iter()
-                    .find(|input| input.id == "restart_yearly")
-                    .unwrap()
-                    .value,
-                Toggle(false)
-            );
+            // Saved before yearly restarts and before executions counted by candle direction.
+            for (id, expected) in [
+                ("restart_yearly", Toggle(false)),
+                ("candle_sides", Toggle(false)),
+            ] {
+                assert_eq!(
+                    restored
+                        .inputs()
+                        .into_iter()
+                        .find(|input| input.id == id)
+                        .unwrap()
+                        .value,
+                    expected,
+                    "{id}"
+                );
+            }
         }
 
         let hd: StudyTemplate = serde_json::from_str(r#"{"name":"Vol Profile Session HD","inputs":[["sessions",{"Choice":3}],["session_start",{"Length":570}],["session_end",{"Length":960}],["show_values",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolProfileSessionHd.html","plots":[{"color":[255,152,0,255],"width":1.0,"pattern":"Solid","plot_type":"StepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"StepLine","visible":false},{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"StepLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[4,16,0,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
