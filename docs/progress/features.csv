@@ -990,8 +990,8 @@ Trading,Trading panel,Trade button and broker / paper account picker,verified,ho
 Trading,Trading panel,Trading notifications,verified,host,src/ui/trading/mod.rs;src/ui/trading/events.rs;src/ui/trading/format.rs;src/ui_kit/notifications/toast.rs;src/ui_kit/notifications/panel.rs;src/ui/trading/view.rs;src/services/broker.rs,3279;3432;3433;3533;3534
 Workspace,"News, calendar and social",Dividend and IPO calendars,verified,host,src/ui/widget_bar/panels/calendar.rs;src/data/market.rs,
 Workspace,"News, calendar and social",Earnings calendar,verified,host,src/ui/widget_bar/panels/calendar.rs;terminal/src/panels.rs;src/data/market.rs,3586
-Workspace,"News, calendar and social",Economic calendar,incomplete,host,src/ui/widget_bar/panels/calendar.rs;src/data/market.rs,2834
-Workspace,"News, calendar and social",Filtered headline stream,incomplete,host,src/ui/widget_bar/panels/news.rs;src/data/market.rs;src/services/storage.rs,2834
+Workspace,"News, calendar and social",Economic calendar,unverified,host,src/ui/widget_bar/panels/calendar.rs;src/data/market.rs;examples/demo/feeds.rs;examples/demo/controller.rs,2834
+Workspace,"News, calendar and social",Filtered headline stream,unverified,host,src/ui/widget_bar/panels/news.rs;src/data/market.rs;src/services/storage.rs;src/ui/widget_bar/panels/notifications.rs;src/services/notifications.rs;examples/demo/feeds.rs;examples/demo/controller.rs;examples/demo/ideas.rs,2834
 Workspace,"News, calendar and social",Ideas and community feed,incomplete,host,src/ui/ideas.rs;examples/demo/ideas.rs,3590;3586;3962;3937
 Workspace,"News, calendar and social",News alerts,unverified,host,src/services/notifications.rs;src/ui/widget_bar/panels/notifications.rs;examples/demo/marks.rs;examples/demo/layouts.rs;examples/demo/feeds.rs;src/ui/widget_bar/panels/news.rs;src/services/storage.rs;src/data/market.rs;examples/demo/ideas.rs,1931;2834
 Workspace,"News, calendar and social",Private chats,verified,host,src/services/chats.rs;src/ui/widget_bar/panels/chats.rs;examples/demo/feeds.rs;examples/demo/controller.rs,3965
