@@ -10,6 +10,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Session volume profile studies can carry the previous session's value-area boundaries and point of control across the following session, extend untested points of control until their first traded price contact, and show level captions. All three options start disabled, preserving existing saved studies and extension settings.
 
+- Options Volume Profile can weight gamma bars and their readouts by session volume instead of open interest. The call and put walls and provider zero-gamma level keep their original source. ([#4848](https://github.com/userFRM/egui-charts/issues/4848))
+
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
 
 - The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
