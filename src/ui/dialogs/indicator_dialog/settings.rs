@@ -1261,6 +1261,59 @@ mod tests {
         assert_eq!(study(&chart).1, Some(Number(3.0)));
     }
 
+    /// The Time Price Opportunity study offers Hours and the session inputs that depend on it
+    /// only while each profile covers one trading day, so the open dialog hides them once an
+    /// edit joins days and shows them again with their staged values once profiles cover one
+    /// day. Apply keeps them in either state (#4869).
+    #[test]
+    fn tpo_hours_follow_the_profile_period_in_the_open_dialog() {
+        use crate::studies::TimePriceOpportunity;
+        use InputValue::{Choice, Length};
+
+        let mut study = TimePriceOpportunity::default();
+        study.set_input("hours", Choice(2)).unwrap();
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        let id = chart.add_indicator(Box::new(study));
+        let rows = |inputs: &[StudyInput]| {
+            ["hours", "session_start"].map(|id| {
+                let input = inputs.iter().find(|input| input.id == id).unwrap();
+                (input.is_shown(inputs), input.value.clone())
+            })
+        };
+        let custom = |shown| {
+            [
+                (shown, Choice(2)),
+                (shown, InputValue::TimeOfDay(chrono::NaiveTime::MIN)),
+            ]
+        };
+        let mut dialog = IndicatorSettingsDialog::default();
+        assert!(dialog.open_for_chart(&chart, id));
+        for (edit, one_day) in [
+            ([("profile_period", Choice(1))], false),
+            ([("profile_period", Choice(0))], true),
+            ([("profile_periods", Length(2))], false),
+        ] {
+            show_preview(&mut dialog, &mut chart, &edit, None);
+            assert_eq!(rows(&dialog.inputs), custom(one_day), "{edit:?}");
+        }
+        // Applied with two-day profiles, then with one-day profiles from a reopened dialog.
+        for (edit, one_day) in [(None, false), (Some(("profile_periods", Length(1))), true)] {
+            let edits: Vec<_> = edit.into_iter().collect();
+            let (_, applied) = show_preview(&mut dialog, &mut chart, &edits, Some("Apply"));
+            let applied = applied.unwrap();
+            chart.user_action(|chart| {
+                let study = chart.indicator_mut(id).unwrap();
+                study
+                    .apply_settings(&applied.inputs, applied.settings)
+                    .unwrap();
+            });
+            let inputs = chart.indicators().next().unwrap().1.inputs();
+            assert_eq!(rows(&inputs), custom(one_day), "applied {one_day}");
+            assert!(dialog.open_for_chart(&chart, id));
+            assert_eq!(rows(&dialog.inputs), custom(one_day), "reopened {one_day}");
+        }
+    }
+
     /// Edits add and withdraw the inputs they change in the study's list, even for a study that
     /// refuses those it does not list. A row being edited stays, as do inputs listed only once
     /// the study has run, and those listed only until then are not offered. Apply keeps the edit
