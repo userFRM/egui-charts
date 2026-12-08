@@ -46,8 +46,8 @@ use crate::data::{
 };
 use crate::model::{
     Bar, BarClock, CustomProfileSession, CustomProfileSessions, EventKind, Instrument,
-    ProfileResolution, ProfileSession, Session, SessionOverlap, SessionProvider, TimeScaleEvent,
-    Timeframe, TimezoneId,
+    LineStyle, ProfileResolution, ProfileSession, Session, SessionOverlap, SessionProvider,
+    TimeScaleEvent, Timeframe, TimezoneId,
 };
 use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, InputKind, InputValue, PlotStyle, PlotType,
@@ -188,6 +188,18 @@ struct ProfileStudy {
     /// Point of control, value area high and low visibility.
     lines: [bool; 3],
     line_colors: [Color32; 2],
+    /// Colour of the row values; `Color32::PLACEHOLDER` follows the theme.
+    values_color: Color32,
+    /// Point of control, value area high and low widths in points, which extensions take too.
+    level_widths: [usize; 3],
+    /// Point of control, value area high and low line styles, which extensions take too.
+    level_styles: [LineStyle; 3],
+    /// Extended levels are hairlines, as studies saved before level styles drew them.
+    legacy_hairlines: bool,
+    /// Fill each profile's price and time range behind its rows; on for new periodic profiles.
+    show_box: bool,
+    /// Fill of the box; `Color32::PLACEHOLDER` is the theme's foreground at alpha 15.
+    box_color: Color32,
     visible: bool,
 }
 
@@ -358,6 +370,8 @@ const ANCHORS: [(Anchor, &str); 14] = [
     (Anchor::Event(EventKind::Dividend), "Dividends"),
     (Anchor::Event(EventKind::Split), "Splits"),
 ];
+/// The level line styles, in their saved order; new styles go last.
+const LEVEL_STYLES: [LineStyle; 3] = [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted];
 const DISPLAYS: [ProfileDisplay; 3] = [
     ProfileDisplay::Total,
     ProfileDisplay::UpDown,
@@ -484,6 +498,12 @@ impl ProfileStudy {
             show_rows: true,
             lines: [true, false, false],
             line_colors: [Color32::PLACEHOLDER; 2],
+            values_color: Color32::PLACEHOLDER,
+            level_widths: [2, 1, 1],
+            level_styles: [LineStyle::Solid; 3],
+            legacy_hairlines: false,
+            show_box: kind == Kind::Periodic,
+            box_color: Color32::PLACEHOLDER,
             visible: true,
         }
     }
@@ -846,6 +866,15 @@ impl ProfileStudy {
                     InputKind::Toggle,
                 ));
             }
+            inputs.push(
+                StudyInput::new(
+                    "legacy_level_hairlines",
+                    "Extended levels as hairlines",
+                    InputValue::Toggle(self.legacy_hairlines),
+                    InputKind::Toggle,
+                )
+                .shown_when("extend_poc", Vec::new()),
+            );
         }
         if self.kind == Kind::Session {
             for (id, label, on) in [
@@ -934,6 +963,56 @@ impl ProfileStudy {
             ),
         ] {
             inputs.push(StudyInput::new(id, label, value, kind).in_style_tab());
+            if id == "va_down_color" && self.kind == Kind::Periodic {
+                inputs.push(
+                    StudyInput::new(
+                        "show_box",
+                        "Histogram box",
+                        InputValue::Toggle(self.show_box),
+                        InputKind::Toggle,
+                    )
+                    .in_style_tab(),
+                );
+                inputs.push(
+                    StudyInput::new(
+                        "box_color",
+                        "Box colour",
+                        InputValue::Color(self.box_color),
+                        InputKind::Color,
+                    )
+                    .in_style_tab(),
+                );
+            }
+            // Each level's width and style follow its colour.
+            let Some(level) = ["poc_color", "vah_color", "val_color"]
+                .iter()
+                .position(|color| *color == id)
+            else {
+                continue;
+            };
+            let (key, name) = [("poc", "POC"), ("vah", "VAH"), ("val", "VAL")][level];
+            inputs.push(
+                StudyInput::new(
+                    format!("{key}_width"),
+                    format!("{name} width"),
+                    InputValue::Length(self.level_widths[level]),
+                    InputKind::Length(1, 4),
+                )
+                .in_style_tab(),
+            );
+            let style = LEVEL_STYLES
+                .iter()
+                .position(|style| *style == self.level_styles[level])
+                .unwrap();
+            inputs.push(
+                StudyInput::new(
+                    format!("{key}_style"),
+                    format!("{name} style"),
+                    InputValue::Choice(style),
+                    InputKind::Choice(vec!["Solid".into(), "Dashed".into(), "Dotted".into()]),
+                )
+                .in_style_tab(),
+            );
         }
         inputs.push(
             StudyInput::new(
@@ -950,6 +1029,15 @@ impl ProfileStudy {
                 "Values",
                 InputValue::Toggle(self.show_values),
                 InputKind::Toggle,
+            )
+            .in_style_tab(),
+        );
+        inputs.push(
+            StudyInput::new(
+                "values_color",
+                "Values colour",
+                InputValue::Color(self.values_color),
+                InputKind::Color,
             )
             .in_style_tab(),
         );
@@ -1017,6 +1105,16 @@ impl ProfileStudy {
             ("vah_color", InputValue::Color(v)) => self.line_colors[0] = v,
             ("show_val", InputValue::Toggle(v)) => self.lines[2] = v,
             ("val_color", InputValue::Color(v)) => self.line_colors[1] = v,
+            ("values_color", InputValue::Color(v)) => self.values_color = v,
+            ("poc_width", InputValue::Length(v)) => self.level_widths[0] = v,
+            ("vah_width", InputValue::Length(v)) => self.level_widths[1] = v,
+            ("val_width", InputValue::Length(v)) => self.level_widths[2] = v,
+            ("poc_style", InputValue::Choice(v)) => self.level_styles[0] = LEVEL_STYLES[v],
+            ("vah_style", InputValue::Choice(v)) => self.level_styles[1] = LEVEL_STYLES[v],
+            ("val_style", InputValue::Choice(v)) => self.level_styles[2] = LEVEL_STYLES[v],
+            ("legacy_level_hairlines", InputValue::Toggle(v)) => self.legacy_hairlines = v,
+            ("show_box", InputValue::Toggle(v)) => self.show_box = v,
+            ("box_color", InputValue::Color(v)) => self.box_color = v,
             ("row_count", InputValue::Length(v)) => self.rows = v,
             ("value_area", InputValue::Number(v)) => self.value_area = v / 100.0,
             ("row_size", InputValue::Number(v)) => self.row_size = v,
@@ -2180,6 +2278,14 @@ impl ProfileStudy {
         config.show_value_area_high = self.lines[1];
         config.show_value_area_low = self.lines[2];
         config.value_area_line_colors = self.line_colors.map(|color| color.to_srgba_unmultiplied());
+        config.values_color = (self.values_color != Color32::PLACEHOLDER)
+            .then(|| self.values_color.to_srgba_unmultiplied());
+        config.level_widths = self.level_widths.map(|width| width as f32);
+        config.level_styles = self.level_styles;
+        config.show_box = self.show_box;
+        config.box_color = self
+            .show_box
+            .then(|| self.box_color.to_srgba_unmultiplied());
         config.display = self.display;
         config.up_color = self.colors[4].to_srgba_unmultiplied();
         config.down_color = self.colors[5].to_srgba_unmultiplied();
@@ -2484,6 +2590,16 @@ impl ProfileStudy {
                                 price: level.price,
                                 kind: level.kind,
                                 color,
+                                width: if self.legacy_hairlines {
+                                    crate::styles::stroke::HAIRLINE
+                                } else {
+                                    self.level_widths[index] as f32
+                                },
+                                style: if self.legacy_hairlines {
+                                    LineStyle::Solid
+                                } else {
+                                    self.level_styles[index]
+                                },
                             },
                             caption,
                         ));
@@ -5631,9 +5747,11 @@ mod rendering_tests {
     }
 
     /// Extensions use the profile's colour in either theme and stop at the touching bar's
-    /// centre, starting at the first later bar's left edge.
+    /// centre, starting at the first later bar's left edge. They take their level's width and
+    /// style: the point of control 2 points wide by default, and hairlines in studies saved
+    /// before level styles.
     #[test]
-    fn extended_levels_paint_hairlines_in_the_profile_colour_of_either_theme() {
+    fn extended_levels_paint_in_their_level_styles_in_either_theme() {
         let bars = super::tests::level_bars();
         let light = crate::theme::Theme::light();
         let dark = crate::theme::Theme::dark();
@@ -5646,85 +5764,127 @@ mod rendering_tests {
             (&light, None, 120.0),
             (&dark, None, 120.0),
         ] {
-            let mut study = VolProfileSession::new(24);
-            study
-                .set_input("legacy_value_area", InputValue::Toggle(true))
-                .unwrap();
-            study
-                .set_input("row_size", InputValue::Number(2.0))
-                .unwrap();
-            for id in ["extend_poc", "extend_vah", "extend_val"] {
-                study.set_input(id, InputValue::Toggle(true)).unwrap();
-            }
-            if let Some(color) = color {
+            // Hairlines as saved before level styles, the default widths, and a dashed POC 3
+            // points wide.
+            for (legacy, poc_width, dashed) in [(true, 1.0, false), (false, 2.0, false), (false, 3.0, true)] {
+                let mut study = VolProfileSession::new(24);
                 study
-                    .set_input("poc_color", InputValue::Color(color))
+                    .set_input("legacy_value_area", InputValue::Toggle(true))
                     .unwrap();
-            }
-            study.calculate(&bars);
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(plot_width, 200.0));
-            let price = PriceMap::new(
-                PriceTransform::default(),
-                PriceRange::new(96.0, 106.0),
-                0.0,
-                200.0,
-                false,
-            );
-            let coords = ChartMapping::new(rect, 50.0, 0, 6, 0.0, price);
-            let ctx = egui::Context::default();
-            crate::theme::apply_to_egui(&ctx, theme);
-            let indicators: Vec<Box<dyn Indicator>> = vec![Box::new(study)];
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                IndicatorRenderer::render(
-                    &RenderContext::new(ui.painter(), rect),
-                    &indicators,
-                    &bars,
-                    &price,
-                    &coords,
+                study
+                    .set_input("row_size", InputValue::Number(2.0))
+                    .unwrap();
+                for id in ["extend_poc", "extend_vah", "extend_val"] {
+                    study.set_input(id, InputValue::Toggle(true)).unwrap();
+                }
+                if let Some(color) = color {
+                    study
+                        .set_input("poc_color", InputValue::Color(color))
+                        .unwrap();
+                }
+                study
+                    .set_input("legacy_level_hairlines", InputValue::Toggle(legacy))
+                    .unwrap();
+                if dashed {
+                    study
+                        .set_input("poc_width", InputValue::Length(3))
+                        .unwrap();
+                    study
+                        .set_input("poc_style", InputValue::Choice(1))
+                        .unwrap();
+                }
+                study.calculate(&bars);
+                let rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(plot_width, 200.0));
+                let price = PriceMap::new(
+                    PriceTransform::default(),
+                    PriceRange::new(96.0, 106.0),
+                    0.0,
+                    200.0,
+                    false,
                 );
-            });
-            let lines: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::LineSegment { points, stroke } => {
-                        assert_eq!(shape.clip_rect, rect);
-                        Some((
-                            points[0].x,
-                            points[1].x,
-                            points[0].y,
-                            stroke.width,
-                            stroke.color,
-                        ))
-                    }
-                    _ => None,
-                })
+                let coords = ChartMapping::new(rect, 50.0, 0, 6, 0.0, price);
+                let ctx = egui::Context::default();
+                crate::theme::apply_to_egui(&ctx, theme);
+                let indicators: Vec<Box<dyn Indicator>> = vec![Box::new(study)];
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    IndicatorRenderer::render(
+                        &RenderContext::new(ui.painter(), rect),
+                        &indicators,
+                        &bars,
+                        &price,
+                        &coords,
+                    );
+                });
+                let lines: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::LineSegment { points, stroke } => {
+                            assert_eq!(shape.clip_rect, rect);
+                            Some((
+                                points[0].x,
+                                points[1].x,
+                                points[0].y,
+                                stroke.width,
+                                stroke.color,
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                output.drop_without_applying_deltas();
+                let color = color.unwrap_or(theme.ui.text);
+                let [r, g, b, _] = color.to_srgba_unmultiplied();
+                let va = Color32::from_rgba_unmultiplied(r, g, b, 200);
+                let shift = plot_width - 400.0;
+                let expected: Vec<_> = [
+                    (199.0, 324.0, 100.0, poc_width, color),
+                    (199.0, 224.0, 40.0, 1.0, va),
+                    (199.0, 374.0, 160.0, 1.0, va),
+                    (299.0, 374.0, 60.0, poc_width, color),
+                    (299.0, 374.0, 40.0, 1.0, va),
+                    (299.0, 374.0, 80.0, 1.0, va),
+                ]
+                .into_iter()
+                .filter(|(_, right, _, _, _)| right + shift >= 0.0)
                 .collect();
-            output.drop_without_applying_deltas();
-            let color = color.unwrap_or(theme.ui.text);
-            let [r, g, b, _] = color.to_srgba_unmultiplied();
-            let va = Color32::from_rgba_unmultiplied(r, g, b, 200);
-            let expected: Vec<_> = [
-                (199.0, 324.0, 100.0, 1.0, color),
-                (199.0, 224.0, 40.0, 1.0, va),
-                (199.0, 374.0, 160.0, 1.0, va),
-                (299.0, 374.0, 60.0, 1.0, color),
-                (299.0, 374.0, 40.0, 1.0, va),
-                (299.0, 374.0, 80.0, 1.0, va),
-            ]
-            .into_iter()
-            .filter(|(_, right, _, _, _)| right + plot_width - 400.0 >= 0.0)
-            .collect();
-            assert_eq!(lines.len(), expected.len());
-            for ((x0, x1, y, width, color), (left, right, price_y, stroke, ink)) in
-                lines.into_iter().zip(expected)
-            {
-                assert!(
-                    (x0 - (left + plot_width - 400.0)).abs() < 1e-3
-                        && (x1 - (right + plot_width - 400.0)).abs() < 1e-3
-                        && (y - price_y).abs() < 1e-3
-                );
-                assert_eq!((width, color), (stroke, ink));
+                let case = format!("{plot_width} {legacy} {poc_width}");
+                // A dashed point of control is several shorter segments within its extension.
+                let (dashes, lines): (Vec<_>, Vec<_>) = lines
+                    .into_iter()
+                    .partition(|line| dashed && line.4 == color);
+                let (poc, expected): (Vec<_>, Vec<_>) = expected
+                    .into_iter()
+                    .partition(|row| dashed && row.4 == color);
+                for (left, right, price_y, stroke, ink) in poc {
+                    let at_y: Vec<_> = dashes
+                        .iter()
+                        .filter(|line| (line.2 - price_y).abs() < 1e-3)
+                        .collect();
+                    assert!(at_y.len() > 1, "{case}");
+                    for &&(x0, x1, _, width, color) in &at_y {
+                        assert_eq!((width, color), (stroke, ink), "{case}");
+                        assert!(
+                            x0.min(x1) >= left + shift - 1e-3
+                                && x0.max(x1) <= right + shift + 1e-3
+                                && (x1 - x0).abs() < right - left,
+                            "{case}"
+                        );
+                    }
+                }
+                assert_eq!(lines.len(), expected.len(), "{case}");
+                for ((x0, x1, y, width, color), (left, right, price_y, stroke, ink)) in
+                    lines.into_iter().zip(expected)
+                {
+                    assert!(
+                        (x0 - (left + shift)).abs() < 1e-3
+                            && (x1 - (right + shift)).abs() < 1e-3
+                            && (y - price_y).abs() < 1e-3,
+                        "{case}"
+                    );
+                    assert_eq!((width, color), (stroke, ink), "{case}");
+                }
             }
         }
     }
@@ -6983,6 +7143,56 @@ mod rendering_tests {
                 .set_input("row_count", InputValue::Length(1001))
                 .is_err()
         );
+    }
+    /// The values colour, level widths and styles and the periodic box reach the settings each
+    /// profile is painted with; a new periodic profile has its box in the theme's colour, and
+    /// other kinds no box.
+    #[test]
+    fn profile_style_inputs_reach_the_painted_profile() {
+        let time = |i| DateTime::UNIX_EPOCH + TimeDelta::minutes(i);
+        let bars = [
+            Bar::new(time(0), 10.0, 12.0, 9.0, 11.0, 5.0),
+            Bar::new(time(1), 11.0, 13.0, 10.0, 12.0, 5.0),
+        ];
+        let config = |mut study: Box<dyn Indicator>| {
+            study.calculate(&bars);
+            study.volume_profiles(0..bars.len())[0].config
+        };
+        let placeholder = Color32::PLACEHOLDER.to_srgba_unmultiplied();
+        let fresh = config(Box::new(VolProfilePeriodic::new(24)));
+        assert_eq!(fresh.values_color, None);
+        assert_eq!(fresh.level_widths, [2.0, 1.0, 1.0]);
+        assert_eq!(fresh.level_styles, [LineStyle::Solid; 3]);
+        assert!(fresh.show_box);
+        assert_eq!(fresh.box_color, Some(placeholder));
+        let mut edited = VolProfilePeriodic::new(24);
+        for (id, value) in [
+            ("values_color", InputValue::Color(Color32::from_rgb(10, 20, 30))),
+            ("poc_width", InputValue::Length(3)),
+            ("poc_style", InputValue::Choice(1)),
+            ("val_style", InputValue::Choice(2)),
+            (
+                "box_color",
+                InputValue::Color(Color32::from_rgba_unmultiplied(255, 0, 0, 40)),
+            ),
+        ] {
+            edited.set_input(id, value).unwrap();
+        }
+        assert!(edited.set_input("vah_style", InputValue::Choice(3)).is_err());
+        assert!(edited.set_input("vah_width", InputValue::Length(5)).is_err());
+        let edited = config(Box::new(edited));
+        assert_eq!(edited.values_color, Some([10, 20, 30, 255]));
+        assert_eq!(edited.level_widths, [3.0, 1.0, 1.0]);
+        assert_eq!(
+            edited.level_styles,
+            [LineStyle::Dashed, LineStyle::Solid, LineStyle::Dotted]
+        );
+        assert!(edited.show_box);
+        let red = Color32::from_rgba_unmultiplied(255, 0, 0, 40);
+        assert_eq!(edited.box_color, Some(red.to_srgba_unmultiplied()));
+        let session = VolProfileSession::new(24);
+        assert!(!session.inputs().iter().any(|input| input.id == "show_box"));
+        assert_eq!(config(Box::new(session)).box_color, None);
     }
     /// Lookback bars shows for Highest high, Lowest low and Highest volume only, the anchors
     /// that read it.

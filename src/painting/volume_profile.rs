@@ -4,6 +4,7 @@ use crate::data::{
     ProfileDisplay, ProfileLevel, ProfileLevelKind, ProfileSource, VolumeProfile,
     VolumeProfileConfig,
 };
+use crate::model::LineStyle;
 use crate::styles::{stroke, typography};
 use crate::theme::ThemeExt;
 use egui::{Color32, Pos2, Rect, Stroke};
@@ -81,8 +82,9 @@ fn contracts_text(count: f64) -> String {
     format!("{number}{}", &text[digits.len()..])
 }
 
-/// A level carried past its profile, a hairline over `span`: the point of control in the
-/// profile's colour, the value area high and low at the opacity of its value area lines.
+/// A level carried past its profile, a line of the level's width and style over `span`: the
+/// point of control in the profile's colour, the value area high and low at the opacity of its
+/// value area lines.
 pub(crate) fn paint_level(
     painter: &egui::Painter,
     level: &ProfileLevel,
@@ -99,14 +101,45 @@ pub(crate) fn paint_level(
     } else {
         200
     };
-    painter.hline(
-        span.start..=span.end,
+    level_line(
+        painter,
+        (span.start..=span.end).into(),
         y,
-        Stroke::new(
-            stroke::HAIRLINE,
-            Color32::from_rgba_unmultiplied(r, g, b, alpha),
-        ),
+        Stroke::new(level.width, Color32::from_rgba_unmultiplied(r, g, b, alpha)),
+        level.style,
+        false,
     );
+}
+
+/// A horizontal line over `span` at `y`, dashed or dotted as `style` asks. A solid line is one
+/// segment, or one path with `path`, as the point of control has always been drawn.
+fn level_line(
+    painter: &egui::Painter,
+    span: egui::Rangef,
+    y: f32,
+    stroke: Stroke,
+    style: LineStyle,
+    path: bool,
+) {
+    match style.dash_pattern() {
+        Some((dash, gap)) => crate::painting::dashed_line::draw_dashed_line(
+            painter,
+            Pos2::new(span.min, y),
+            Pos2::new(span.max, y),
+            stroke,
+            dash,
+            gap,
+        ),
+        None if path => {
+            painter.add(egui::Shape::line(
+                vec![Pos2::new(span.min, y), Pos2::new(span.max, y)],
+                stroke,
+            ));
+        }
+        None => {
+            painter.hline(span, y, stroke);
+        }
+    }
 }
 
 #[cfg(any(feature = "drawings", test))]
@@ -173,7 +206,7 @@ pub(crate) fn paint_profile_pass(
             right_aligned,
             strip,
             width,
-            stroke::THICK,
+            config.level_widths[0],
             walls_visible,
             volume_decimals,
             false,
@@ -260,13 +293,22 @@ pub(crate) fn paint_profile_pass(
     );
     let mut row_right = right;
     let mut width = right - left;
+    // A drawing's box, or a study's once it has a box colour, behind the rows.
+    if config.show_box
+        && (drawing || config.box_color.is_some())
+        && pass != ProfilePass::Foreground
+    {
+        let [r, g, b, a] = match config.box_color {
+            Some(fill) if !drawing && fill == Color32::PLACEHOLDER.to_srgba_unmultiplied() => {
+                let [r, g, b, _] = painter.ctx().active_theme().ui.text.to_srgba_unmultiplied();
+                [r, g, b, 15]
+            }
+            Some(fill) => fill,
+            None => [color[0], color[1], color[2], 15],
+        };
+        painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
+    }
     if drawing {
-        if config.show_box {
-            let [r, g, b, a] = config
-                .box_color
-                .unwrap_or([color[0], color[1], color[2], 15]);
-            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
-        }
         if pane_edge {
             row_right = painter.clip_rect().right();
             // Rows at the pane's edge scale with the pane, wherever the anchor is.
@@ -1113,14 +1155,23 @@ fn draw_volume_profile_lines(
         None if drawing => theme.ui.text,
         None => Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]),
     };
+    // Drawings keep solid hairline value area lines; a study draws its levels' widths and styles.
+    let style = |i: usize| {
+        if drawing {
+            LineStyle::Solid
+        } else {
+            config.level_styles[i]
+        }
+    };
     if config.show_poc {
-        painter.add(egui::Shape::line(
-            vec![
-                Pos2::new(poc_span.min, poc_y),
-                Pos2::new(poc_span.max, poc_y),
-            ],
+        level_line(
+            painter,
+            poc_span,
+            poc_y,
             Stroke::new(poc_width, poc_color),
-        ));
+            style(0),
+            true,
+        );
     }
 
     let va_color = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], 200);
@@ -1151,10 +1202,18 @@ fn draw_volume_profile_lines(
         } else {
             Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
         };
-        painter.hline(
-            rect.min.x..=rect.max.x,
+        let width = if drawing {
+            stroke::HAIRLINE
+        } else {
+            config.level_widths[i + 1]
+        };
+        level_line(
+            painter,
+            rect.x_range(),
             y,
-            Stroke::new(stroke::HAIRLINE, line_color),
+            Stroke::new(width, line_color),
+            style(i + 1),
+            false,
         );
         if rect.width() >= 50.0 {
             painter.text(
@@ -1178,6 +1237,95 @@ mod tests {
     use crate::theme::ThemeExt;
     use chrono::{TimeZone, Utc};
     use egui::{Color32, Context, Pos2, RawInput, Rect, Shape, Stroke};
+
+    /// A study draws its levels at their widths and styles, its values in their colour and, with
+    /// a box colour, a box behind its rows, in the theme's foreground for the placeholder.
+    #[test]
+    fn study_profiles_paint_level_styles_values_colour_and_box() {
+        use crate::model::LineStyle;
+        let bars = [
+            Bar::new(Utc.timestamp_opt(0, 0).unwrap(), 100.0, 110.0, 100.0, 110.0, 30.0),
+            Bar::new(Utc.timestamp_opt(60, 0).unwrap(), 104.0, 106.0, 104.0, 105.0, 90.0),
+        ];
+        let mut config = VolumeProfileConfig::new(10, 0.7).unwrap();
+        config.level_widths = [3.0, 2.0, 2.0];
+        config.level_styles = [LineStyle::Dashed, LineStyle::Dotted, LineStyle::Solid];
+        config.show_value_area_high = true;
+        config.show_value_area_low = true;
+        config.show_values = true;
+        config.values_color = Some([200, 0, 0, 255]);
+        config.box_color = Some(Color32::PLACEHOLDER.to_srgba_unmultiplied());
+        let profile = VolumeProfile::from_bars(&bars, config).unwrap();
+        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+            let ctx = Context::default();
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let text = ctx.active_theme().ui.text;
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                paint_profile(
+                    ui.painter(),
+                    &profile,
+                    config,
+                    [51, 74, 212, 255],
+                    0.0..300.0,
+                    ProfileStyle::Study {
+                        right_aligned: false,
+                        strip: false,
+                        walls_visible: [true; 2],
+                        width: 0.9,
+                        volume_decimals: None,
+                    },
+                    &|price| (price - 100.0) as f32 * 30.0,
+                );
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let first_rect = shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(rect) => Some(rect),
+                _ => None,
+            });
+            let [r, g, b, _] = text.to_srgba_unmultiplied();
+            let box_fill = Color32::from_rgba_unmultiplied(r, g, b, 15);
+            assert_eq!(
+                first_rect.map(|rect| (rect.rect, rect.fill)),
+                Some((
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(300.0, 300.0)),
+                    box_fill
+                ))
+            );
+            // Segments by width and height: a dashed POC, a dotted VAH and a solid VAL.
+            let mut lines = std::collections::BTreeMap::<(u32, i32), usize>::new();
+            for shape in &shapes {
+                if let Shape::LineSegment { points, stroke } = &shape.shape {
+                    *lines
+                        .entry((stroke.width as u32, points[0].y.round() as i32))
+                        .or_default() += 1;
+                }
+            }
+            let counts = |width| {
+                lines
+                    .iter()
+                    .filter(|((w, _), _)| *w == width)
+                    .map(|(_, count)| *count)
+                    .collect::<Vec<_>>()
+            };
+            assert!(matches!(counts(3)[..], [n] if n > 1), "{lines:?}");
+            let mut levels = counts(2);
+            levels.sort_unstable();
+            assert!(matches!(levels[..], [1, n] if n > 1), "{lines:?}");
+            assert!(!shapes.iter().any(|s| matches!(s.shape, Shape::Path(_))));
+            let values: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(text) if !["VAH", "VAL"].contains(&text.galley.text()) => {
+                        Some(text.fallback_color)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!values.is_empty());
+            assert!(values.iter().all(|&color| color == Color32::from_rgb(200, 0, 0)));
+        }
+    }
 
     /// A study's rows alone show its extent, 1 px apart, with its point of control a 2 px line in
     /// the profile's colour and no label. Study fills stay translucent in every display mode, also

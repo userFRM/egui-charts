@@ -7320,6 +7320,65 @@ mod tests {
         );
     }
 
+    /// The profile box, values colour and level styles are Style tab controls in the demo, and
+    /// switching the box off there reaches the chart.
+    #[test]
+    fn volume_profile_style_controls_reach_the_demo_chart() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui_charts::studies::{IndicatorFactory, InputValue};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        let id = app.chart.add_indicator(
+            IndicatorFactory::new()
+                .create("Vol Profile Periodic")
+                .unwrap(),
+        );
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let click = |app: &mut DemoApp, label: &str| {
+            let nodes = draw(&ctx, app, vec![]);
+            let target_node = control(&nodes, label).0;
+            draw(
+                &ctx,
+                app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data: None,
+                })],
+            );
+        };
+        click(&mut app, "Style");
+        let nodes = draw(&ctx, &mut app, vec![]);
+        for label in [
+            "Histogram box",
+            "Box colour",
+            "Values colour",
+            "POC width",
+            "POC style",
+        ] {
+            control(&nodes, label);
+        }
+        click(&mut app, "Histogram box");
+        click(&mut app, "Apply");
+        assert!(!app.indicator_settings.is_open());
+        let study = app.chart.indicator_mut(id).unwrap();
+        assert!(
+            study
+                .inputs()
+                .iter()
+                .any(|i| i.id == "show_box" && i.value == InputValue::Toggle(false))
+        );
+    }
+
     /// The demo's series and study settings switch on extensions of TPO levels, which the alert
     /// dialog then offers as sources, and switching them off withdraws them.
     #[test]

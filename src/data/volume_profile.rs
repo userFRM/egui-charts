@@ -72,6 +72,8 @@ pub struct StudyProfile {
 /// a traded price range reaches its line. Legacy extensions end at the first later bar that
 /// trades in the profile row (or on the line for the value area high).
 /// Exhaustive, so that a custom study can build it in `studies::Indicator::profile_levels`.
+/// A study draws the line at its level's width and style; `width: 1.0` with
+/// `LineStyle::Solid` draws the hairline levels used before they had styles.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileLevel {
     /// Chart bars the line spans, from the left edge of the first to the centre of the last.
@@ -87,6 +89,10 @@ pub struct ProfileLevel {
     /// theme's foreground. The value area high and low are drawn at the opacity of the profile's
     /// value area lines.
     pub color: [u8; 4],
+    /// Width of the line in points, as the study's width of this level.
+    pub width: f32,
+    /// Style of the line, as the study's style of this level.
+    pub style: crate::model::LineStyle,
 }
 
 /// A level of a volume profile.
@@ -199,11 +205,22 @@ pub struct VolumeProfileConfig {
     pub show_value_area_low: bool,
     /// High and low line colours; placeholder bytes take the profile colour at alpha 200.
     pub value_area_line_colors: [[u8; 4]; 2],
+    /// Width in points of a study's point of control, value area high and value area low lines,
+    /// which their extensions take too; 2, 1 and 1 by default. Volume profile drawings ignore
+    /// this and are not saved with it.
+    #[serde(skip_serializing)]
+    pub level_widths: [f32; 3],
+    /// Style of a study's point of control, value area high and value area low lines and their
+    /// extensions; solid by default. Volume profile drawings ignore this and are not saved with
+    /// it.
+    #[serde(skip_serializing)]
+    pub level_styles: [crate::model::LineStyle; 3],
     /// Fill the price and time range of a volume profile drawing behind its rows. On by
-    /// default. Studies draw no box and ignore this.
+    /// default. A study draws its box only with [`Self::box_color`] set.
     pub show_box: bool,
-    /// Fill of a volume profile drawing's box, unmultiplied RGBA whose alpha is the box's
-    /// opacity; `None` takes the drawing's colour at alpha 15. Studies ignore this.
+    /// Fill of the box, unmultiplied RGBA whose alpha is the box's opacity; `None` takes a
+    /// drawing's colour at alpha 15 and draws no study box. `Color32::PLACEHOLDER` bytes give a
+    /// study's box the theme's foreground at alpha 15.
     pub box_color: Option<[u8; 4]>,
     /// Keep a fixed range drawing growing to the last bar, past its second anchor.
     pub extend_right: bool,
@@ -489,6 +506,8 @@ impl Default for VolumeProfileConfig {
             show_value_area_high: false,
             show_value_area_low: false,
             value_area_line_colors: profile_line_colors(),
+            level_widths: [2.0, 1.0, 1.0],
+            level_styles: [crate::model::LineStyle::Solid; 3],
             show_box: true,
             box_color: None,
             extend_right: false,

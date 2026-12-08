@@ -1792,6 +1792,26 @@ impl StudyTemplate {
                     .push(("candle_sides".to_owned(), InputValue::Toggle(false)));
                 changed = true;
             }
+            // Periodic profiles saved before the histogram box drew none.
+            if study == "Vol Profile Periodic" && declares("show_box") && !has("show_box") {
+                template
+                    .inputs
+                    .push(("show_box".to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
+            // Session and periodic profiles saved before level styles extended their levels as
+            // hairlines.
+            if matches!(
+                study,
+                "Vol Profile Session" | "Vol Profile Session HD" | "Vol Profile Periodic"
+            ) && declares("legacy_level_hairlines")
+                && !has("legacy_level_hairlines")
+            {
+                template
+                    .inputs
+                    .push(("legacy_level_hairlines".to_owned(), InputValue::Toggle(true)));
+                changed = true;
+            }
             // Auto anchored profiles saved without a lookback looked back 100 bars.
             if study == "Vol Profile Auto Anchored" && declares("length") && !has("length") {
                 template
@@ -4545,6 +4565,7 @@ mod tests {
                     ("sessions", Choice(0)),
                     ("hours_only", Toggle(false)),
                     ("row_ticks", Length(0)),
+                    ("legacy_level_hairlines", Toggle(true)),
                 ],
             ),
             // Saved when the deviation took any number from 0 up: restored at the nearer bound.
@@ -4830,6 +4851,8 @@ mod tests {
                     ("legacy_clock_periods", Toggle(true)),
                     ("row_ticks", Length(0)),
                     ("candle_sides", Toggle(false)),
+                    ("show_box", Toggle(false)),
+                    ("legacy_level_hairlines", Toggle(true)),
                 ],
             )
         });
@@ -5219,10 +5242,13 @@ mod tests {
             },
         ] {
             let restored = legacy.create().unwrap();
-            // Saved before yearly restarts and before executions counted by candle direction.
+            // Saved before yearly restarts, executions counted by candle direction, the
+            // histogram box and level styles.
             for (id, expected) in [
                 ("restart_yearly", Toggle(false)),
                 ("candle_sides", Toggle(false)),
+                ("show_box", Toggle(false)),
+                ("legacy_level_hairlines", Toggle(true)),
             ] {
                 assert_eq!(
                     restored
@@ -5245,6 +5271,7 @@ mod tests {
         for (id, expected) in [
             ("volume_source", InputValue::Choice(1)),
             ("hours_only", Toggle(false)),
+            ("legacy_level_hairlines", Toggle(true)),
         ] {
             assert_eq!(
                 study
@@ -5281,6 +5308,7 @@ mod tests {
             ("clip_hours", InputValue::Toggle(false)),
             ("legacy_value_area", InputValue::Toggle(true)),
             ("volume_source", InputValue::Choice(1)),
+            ("legacy_level_hairlines", InputValue::Toggle(true)),
         ] {
             assert_eq!(
                 restored
