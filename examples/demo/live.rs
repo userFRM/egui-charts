@@ -618,6 +618,9 @@ impl LiveFeed {
         if spec.exchange == "Futures" {
             instrument = instrument.with_symbol_type(SymbolType::Futures);
         }
+        if spec.exchange == "Forex" {
+            instrument = instrument.with_pip_size(0.0001);
+        }
         if !sim.continuous
             && let Some(session) = DemoSymbol::session(&sim.symbol)
         {
@@ -4425,6 +4428,50 @@ mod tests {
         assert!(scroll_to(&mut app, "Pre-market").is_some());
         assert!(scroll_to(&mut app, "Electronic trading hours").is_none());
         app.settings_dialog.close();
+    }
+
+    /// The demo's currency pair has a pip size, so a position chosen to show pips writes them
+    /// on its line instead of falling back to ticks.
+    #[test]
+    fn forex_positions_write_profit_in_pips() {
+        use super::super::DemoApp;
+        use super::super::tests::ui_frame;
+        use egui_charts::chart::PnlUnit;
+        use egui_charts::model::OrderSide;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let size = egui::vec2(1440.0, 900.0);
+        app.switch_symbol("FOREXA");
+        let symbol = app.chart.symbol().to_owned();
+        let last = app.chart.bars(SeriesId::MAIN).last().unwrap().close;
+        app.chart
+            .price_scale_mut()
+            .set_range(last * 0.99, last * 1.01);
+        app.paper.set_price(&symbol, last);
+        app.trading.set_service(app.paper.clone());
+        app.trading.poll(&ctx, &mut app.toasts);
+        app.trading.display.position_pnl_unit = PnlUnit::Pips;
+        app.trading.display.instant_orders = true;
+        app.trading.trade(symbol.clone(), OrderSide::Buy);
+        app.trading.poll(&ctx, &mut app.toasts);
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            texts = ui_frame(&ctx, size, vec![], |ui| {
+                app.chart.show(ui);
+                app.trading.show(ui, &mut app.chart);
+            });
+        }
+        let mapping = app.chart.get_chart_mapping();
+        assert!(
+            texts.iter().any(|(text, rect)| text == "0 pips"
+                && mapping.rect.contains(rect.center())
+                && (rect.center().y - mapping.price_to_y(last)).abs() < 2.0),
+            "{texts:?}"
+        );
     }
 
     #[test]

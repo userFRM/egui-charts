@@ -96,6 +96,7 @@ impl SettingsDialog {
 
         ui.add_space(theme.spacing.xxxl);
         self.draw_section_header(ui, "APPEARANCE", theme);
+        let pips = self.pips_offered;
         let trading = &mut self.settings.trading;
         styled_checkbox(ui, &mut trading.bid_ask_labels, "Bid and ask labels", text);
         styled_checkbox(ui, &mut trading.show_positions, "Positions", text);
@@ -108,7 +109,7 @@ impl SettingsDialog {
                 &mut trading.position_pnl,
                 "Profit & loss",
                 text,
-                |ui| pnl_unit_dropdown(ui, "position_pnl_unit", shown, unit, text),
+                |ui| pnl_unit_dropdown(ui, "position_pnl_unit", shown, pips, unit, text),
             );
             trading_option(
                 ui,
@@ -129,7 +130,7 @@ impl SettingsDialog {
                 &mut trading.bracket_pnl,
                 "Brackets profit & loss",
                 text,
-                |ui| pnl_unit_dropdown(ui, "bracket_pnl_unit", shown, unit, text),
+                |ui| pnl_unit_dropdown(ui, "bracket_pnl_unit", shown, pips, unit, text),
             );
         });
         styled_checkbox(ui, &mut trading.extend_lines, "Extend lines left", text);
@@ -316,11 +317,23 @@ fn sound_controls(
     });
 }
 
-/// The profit and loss unit dropdown of a Trading tab row, enabled while `shown`.
-fn pnl_unit_dropdown(ui: &mut Ui, id: &str, shown: bool, unit: &mut PnlUnit, text_color: Color32) {
+/// The profit and loss unit dropdown of a Trading tab row, enabled while `shown`. Pips is
+/// listed with `pips`, for an instrument with a pip size, or while it is the chosen unit.
+fn pnl_unit_dropdown(
+    ui: &mut Ui,
+    id: &str,
+    shown: bool,
+    pips: bool,
+    unit: &mut PnlUnit,
+    text_color: Color32,
+) {
+    let pips = pips || *unit == PnlUnit::Pips;
     ui.add_enabled_ui(shown, |ui| {
         styled_dropdown(ui, id, 140.0, text_color, unit.label(), |ui| {
-            for option in PnlUnit::ALL {
+            for option in PnlUnit::ALL
+                .into_iter()
+                .filter(|o| pips || *o != PnlUnit::Pips)
+            {
                 ui.selectable_value(unit, option, l10n::text(ui.ctx(), option.label()));
             }
         });

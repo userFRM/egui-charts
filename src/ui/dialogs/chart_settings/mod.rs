@@ -85,6 +85,8 @@ pub struct SettingsDialog {
     /// Whether the chart's instrument is futures, whose session backgrounds are one
     /// electronic-hours fill.
     futures_hours: bool,
+    /// Whether the chart's instrument has a pip size, so the Trading tab offers Pips.
+    pips_offered: bool,
     /// The axis font family the dialog was opened with, shown while the settings hold none.
     opened_font_family: Option<egui::FontFamily>,
     /// The precision the dialog was opened with, listed while the list lacks it.
@@ -199,6 +201,7 @@ impl SettingsDialog {
             price_targets_offered: true,
             hours_offered: (true, true),
             futures_hours: false,
+            pips_offered: true,
             opened_font_family: None,
             opened_precision: PrecisionMode::Default,
             loaded_margins: (0.0, 0.0),
@@ -246,7 +249,8 @@ impl SettingsDialog {
     /// The Symbol tab omits Session for an instrument without trading hours and offers overnight
     /// hours with overnight windows or while chosen; no instrument offers regular and extended hours.
     /// A futures instrument's Session backgrounds offer one electronic trading hours row in place
-    /// of the pre-market, post-market and overnight rows.
+    /// of the pre-market, post-market and overnight rows. The Trading tab offers Pips as a profit
+    /// and loss unit only for an instrument with a pip size.
     pub fn set_feed_capabilities(
         &mut self,
         capabilities: Option<&crate::data::FeedCapabilities>,
@@ -282,6 +286,7 @@ impl SettingsDialog {
         self.futures_hours = instrument.is_some_and(|instrument| {
             instrument.symbol_type == Some(crate::model::SymbolType::Futures)
         });
+        self.pips_offered = has_pips(instrument);
         if !self.order_flow_layers.iter().any(|available| *available)
             && self.active_tab == SettingsTab::OrderFlow
         {
@@ -513,6 +518,7 @@ impl SettingsDialog {
         self.futures_hours = chart.instrument().is_some_and(|instrument| {
             instrument.symbol_type == Some(crate::model::SymbolType::Futures)
         });
+        self.pips_offered = has_pips(chart.instrument());
         let action = self.show(ctx, theme);
         if !self.is_open {
             if self.previewed.take().is_some() {
@@ -1157,6 +1163,13 @@ impl SettingsDialog {
             self.template_menu_open = false;
         }
     }
+}
+
+/// Whether `instrument` has a positive, finite pip size to count profit in.
+fn has_pips(instrument: Option<&crate::model::Instrument>) -> bool {
+    instrument
+        .and_then(|instrument| instrument.pip_size)
+        .is_some_and(|pip| pip.is_finite() && pip > 0.0)
 }
 
 /// Resolve theme backgrounds as Ok hands them to the host.

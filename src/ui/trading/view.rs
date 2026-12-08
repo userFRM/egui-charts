@@ -360,6 +360,7 @@ impl Trading {
             formatter: self.formatter.as_deref(),
             tick_size: tick,
             tick_tiers: market.tick_tiers,
+            pip_size: super::dom::pip_size(&market),
         };
         let mut shown_orders = self.orders.clone();
         if let Some(TradingLineAction::Modify(old, request)) = &self.pending
@@ -699,6 +700,7 @@ impl Trading {
                 formatter: self.formatter.as_deref(),
                 tick_size: tick,
                 tick_tiers: market.tick_tiers,
+                pip_size: super::dom::pip_size(&market),
             };
             let mut order = Order::new(
                 OrderId::new("projected"),
