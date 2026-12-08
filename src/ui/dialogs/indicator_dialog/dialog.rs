@@ -1120,7 +1120,7 @@ impl IndicatorDialog {
         let zones = crate::ui::timeframe_toolbar::default_time_zones();
         FormGrid::new("confirm_inputs").show(ui, |ui| {
             for input in &mut pending.inputs {
-                crate::ui::strategy_report::inputs::show_input(ui, input, &[], &zones);
+                crate::ui::strategy_report::inputs::show_input(ui, input, &[], &zones, None);
             }
         });
         let mut symbols = pending
