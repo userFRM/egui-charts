@@ -16,6 +16,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- With autosave on, edits made while a layout rename is being saved are kept under the new name.
+
 - Study settings keep rejected text in the dialog and show why the field cannot be applied. Other edits stay staged, the chart keeps the last valid preview, and Cancel restores the opening settings.
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
