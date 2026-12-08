@@ -571,7 +571,7 @@ mod tests {
         assert_levels(&study, 100, None);
         let year_before = "2024-01-01T00:00:00Z".parse().ok();
         assert_eq!(study.data_start(&daily), year_before);
-        let mut days = bars(&[
+        let days = bars(&[
             ("2024-01-01", 100.0),
             ("2024-01-02", 200.0),
             ("2024-12-31", 10.0),
@@ -590,8 +590,8 @@ mod tests {
         chart.push(minute(100));
         study.update_data(&chart, 100, &[source(&days)]);
         assert_levels(&study, 101, Some([200.0, 10.0]));
-        days[3] = bars(&[("2025-01-01", 5.0)]).remove(0);
-        study.update_data(&chart, 0, &[source(&days)]);
+        let live = [&days[..3], &bars(&[("2025-01-01", 5.0)])].concat();
+        study.update_data(&chart, 0, &[source(&live)]);
         assert_levels(&study, 101, Some([200.0, 5.0]));
         study.set_timeframe(Timeframe::Day1);
         assert!(study.data_requests().is_empty());
