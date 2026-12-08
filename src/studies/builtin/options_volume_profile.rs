@@ -1546,6 +1546,29 @@ impl Indicator for OptionsVolumeProfile {
             Vec::new()
         }
     }
+    // Saved alerts name outputs by line, so each keeps its number; only the outputs that the
+    // layout, measure and switches let hold a value are offered.
+    fn alert_outputs(&self) -> Vec<(usize, String)> {
+        // line_names refreshes the cache, so it comes before the borrow.
+        let names = self.line_names();
+        let cache = self.cache.borrow();
+        let gamma = self.gamma_selected(&cache);
+        let walls = !self.at_expiration && self.walls_drawn(&cache);
+        names
+            .into_iter()
+            .enumerate()
+            .filter(|(line, _)| match line {
+                0 => !gamma,
+                1 => !gamma && self.max_pain.get(),
+                2 => gamma,
+                3 | 4 => walls,
+                5 => gamma && self.zero_gamma.get(),
+                6 | 7 => self.expected_move,
+                8 => self.current_price,
+                _ => false,
+            })
+            .collect()
+    }
     fn plot_style(&self, line: usize) -> PlotStyle {
         PlotStyle {
             // The call and put walls show once their lines are ticked in the style tab.
@@ -3749,6 +3772,132 @@ mod tests {
         let alert = chart.alert_value(&output, 61);
         assert_eq!((hidden, alert), (expected, Some(93.0)), "hidden profile");
     }
+
+    /// Alerts are offered on the outputs that the layout, measure and switches let hold a value,
+    /// under their own numbers: the walls at the edge of the plot, Put/call and Max pain for
+    /// volume or open interest, Gamma exposure and Zero gamma for gamma exposure, and the expected
+    /// move and the current price while they are on. Every output offered holds a value, and
+    /// every one left out holds none.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn alert_sources_offer_only_outputs_that_can_hold_values() {
+        use crate::model::{AlertSource, BarData};
+        use crate::widget::Chart;
+        use InputValue::{Choice, Text, Toggle};
+
+        let feed = ChainFeed::default();
+        let expiry = Utc::now().date_naive().succ_opt().unwrap();
+        let time = Utc::now();
+        let chain = OptionChain::new(
+            &feed,
+            OptionChainQuery::new("SAMPLE", expiry..=expiry),
+            || {},
+        )
+        .unwrap();
+        let rows = [100.0, 110.0]
+            .into_iter()
+            .flat_map(|strike| {
+                [OptionKind::Call, OptionKind::Put].map(|kind| {
+                    let mut row =
+                        OptionQuote::new(format!("{strike}-{kind:?}"), expiry, strike, kind, time);
+                    row.volume = Some(10.0);
+                    row.open_interest = Some(5.0);
+                    row.gamma = Some(0.05);
+                    row.multiplier = Some(100.0);
+                    row.underlying_price = Some(100.0);
+                    (row.bid, row.ask) = (Some(2.0), Some(4.0));
+                    row.implied_volatility = Some(0.2);
+                    row
+                })
+            })
+            .collect();
+        feed.0.lock().unwrap().as_ref().unwrap().push(rows).unwrap();
+        let handle = OptionExposureHandle::new(
+            &feed,
+            OptionExposureQuery::new("SAMPLE", expiry..=expiry, OptionExposureKind::Gamma),
+            || {},
+        )
+        .unwrap();
+        let mut row = OptionExposureRow::new(expiry, 100.0);
+        row.calls = Some(12.0);
+        row.puts = Some(-7.0);
+        row.net = Some(5.0);
+        let mut snapshot =
+            OptionExposure::new(OptionExposureKind::Gamma, time, "host units", vec![row]);
+        snapshot.zero_gamma = Some(105.0);
+        feed.1
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .push(snapshot)
+            .unwrap();
+        let bars = [Bar::new(time, 100.0, 101.0, 99.0, 100.0, 1.0)];
+        for (edits, offered) in [
+            (vec![], vec![0, 8]),
+            (vec![("layout", Choice(0))], vec![0, 3, 4, 8]),
+            (
+                vec![
+                    ("layout", Choice(0)),
+                    ("measure_label", Text("Open interest".into())),
+                    ("max_pain", Toggle(true)),
+                    ("expected_move", Toggle(true)),
+                    ("current_price", Toggle(false)),
+                ],
+                vec![0, 1, 3, 4, 6, 7],
+            ),
+            (
+                vec![
+                    ("layout", Choice(0)),
+                    ("max_pain", Toggle(true)),
+                    ("measure_label", Text("Gamma exposure".into())),
+                    ("zero_gamma", Toggle(true)),
+                ],
+                vec![2, 3, 4, 5, 8],
+            ),
+            (
+                vec![
+                    ("layout", Choice(0)),
+                    ("measure_label", Text("Gamma exposure".into())),
+                    ("zero_gamma", Toggle(true)),
+                    ("measure_label", Text("Volume".into())),
+                ],
+                vec![0, 3, 4, 8],
+            ),
+        ] {
+            let mut profile =
+                OptionsVolumeProfile::from_chain(chain.clone(), "SAMPLE", vec![expiry])
+                    .unwrap()
+                    .with_exposure(handle.clone())
+                    .unwrap();
+            for (input, value) in &edits {
+                profile
+                    .set_input(input, value.clone())
+                    .unwrap_or_else(|error| panic!("{input}: {error}"));
+            }
+            profile.calculate(&bars);
+            let mut chart = Chart::new(BarData::from_bars(bars.to_vec()));
+            let id = chart.add_indicator(Box::new(profile));
+            let source = |output| AlertSource::Study {
+                id: id.0.to_string(),
+                output,
+            };
+            let listed: Vec<_> = chart
+                .alert_sources()
+                .into_iter()
+                .filter_map(|(listed, _)| (0..9).find(|output| listed == source(*output)))
+                .collect();
+            assert_eq!(listed, offered, "{edits:?}");
+            for output in 0..9 {
+                assert_eq!(
+                    chart.alert_value(&source(output), 0).is_some(),
+                    offered.contains(&output),
+                    "{edits:?}: {output}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn saved_expiry_choice_survives_a_rolled_listing() {
         let dates = |days: &[u32]| {
