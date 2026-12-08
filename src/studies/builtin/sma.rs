@@ -10,6 +10,9 @@
 //! SMA(t) = (Close[t] + Close[t-1] + ... + Close[t-N+1]) / N
 //! ```
 //!
+//! A bar without a finite close, such as a missing value of the study it reads, has no value
+//! and is left out of every window, so each window holds the last `N` finite closes.
+//!
 //! # Interpretation
 //!
 //! - Price above SMA: bullish bias.
@@ -37,7 +40,7 @@
 use super::smoothing::{SMOOTHING_COLORS, Smoothed, SmoothingType};
 use crate::model::Bar;
 use crate::studies::palette;
-use crate::studies::stepper::Stepper;
+use crate::studies::stepper::{Stepper, usable_behind};
 use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
 use egui::Color32;
 use std::collections::VecDeque;
@@ -46,8 +49,8 @@ type SmoothedSma = Stepper<(VecDeque<f64>, Smoothed)>;
 
 /// Simple Moving Average indicator.
 ///
-/// Computes the arithmetic mean of closing prices over a rolling window of
-/// `period` bars. This is an overlay indicator (drawn on the price chart).
+/// Computes the arithmetic mean of closing prices over the last `period`
+/// finite closes. This is an overlay indicator (drawn on the price chart).
 #[derive(Clone, Debug)]
 pub struct SMA {
     period: usize,
@@ -92,6 +95,26 @@ impl Default for SMA {
     fn default() -> Self {
         Self::new(9)
     }
+}
+
+/// The mean of the last `period` finite closes up to bar `i`, NaN when bar `i` has no finite
+/// close or fewer than `period` finite closes exist. Out of line so the loop over windows
+/// without missing values keeps its code.
+#[cold]
+#[inline(never)]
+fn mean_of_last_finite(data: &[Bar], i: usize, period: usize) -> f64 {
+    if !data[i].close.is_finite() {
+        return f64::NAN;
+    }
+    let start = usable_behind(period - 1, |bar| bar.close.is_finite())(data, i);
+    let closes = data[start..=i]
+        .iter()
+        .map(|bar| bar.close)
+        .filter(|close| close.is_finite());
+    if closes.clone().count() < period {
+        return f64::NAN;
+    }
+    closes.sum::<f64>() / period as f64
 }
 
 impl Indicator for SMA {
@@ -140,10 +163,15 @@ impl Indicator for SMA {
                     IndicatorValue::None
                 } else {
                     // Summed afresh each bar so long series do not accumulate rounding drift.
-                    let window = &data[i + 1 - period..=i];
-                    IndicatorValue::Single(
-                        window.iter().map(|b| b.close).sum::<f64>() / period as f64,
-                    )
+                    let sum = data[i + 1 - period..=i]
+                        .iter()
+                        .map(|b| b.close)
+                        .sum::<f64>();
+                    IndicatorValue::Single(if sum.is_finite() {
+                        sum / period as f64
+                    } else {
+                        mean_of_last_finite(data, i, period)
+                    })
                 });
             }
             return;
@@ -159,6 +187,10 @@ impl Indicator for SMA {
             from,
             &mut self.values,
             |(window, smoothed), bar| {
+                // A bar without a finite close has no value and stays out of the window.
+                if !bar.close.is_finite() {
+                    return IndicatorValue::None;
+                }
                 window.push_back(bar.close);
                 if window.len() > period {
                     window.pop_front();
@@ -248,43 +280,88 @@ mod tests {
     use super::*;
     use chrono::{Duration, Utc};
 
-    /// Closes 11 to 17 give a 5-bar SMA of 13, 14 and 15, the means of 11 to 15, 12 to 16
-    /// and 13 to 17.
+    /// Each bar averages the last `period` finite closes and a bar without one has no value; a
+    /// full calculation, appends one bar at a time and a correction of a bar agree, with
+    /// smoothing off and on.
     #[test]
-    fn rolling_means_of_five_closes() {
-        let start = Utc::now();
-        let bars: Vec<Bar> = (11..=17)
-            .enumerate()
-            .map(|(i, c)| {
-                let c = f64::from(c);
-                Bar {
-                    time: start + Duration::minutes(i as i64),
-                    open: c,
-                    high: c,
-                    low: c,
-                    close: c,
-                    volume: 1.0,
-                    colors: None,
-                    payload: None,
-                }
-            })
-            .collect();
-
-        let mut sma = SMA::new(5);
-        sma.calculate(&bars);
-
-        let got: Vec<Option<f64>> = sma
-            .values()
-            .to_rows()
-            .iter()
-            .map(|v| match v {
-                IndicatorValue::Single(x) => Some(*x),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            got,
-            [None, None, None, None, Some(13.0), Some(14.0), Some(15.0)]
+    fn means_of_the_last_period_finite_closes() {
+        use crate::studies::InputValue;
+        let nan = f64::NAN;
+        type Row<'a> = (
+            usize,
+            &'a [f64],
+            &'a [Option<f64>],
+            (usize, f64),
+            &'a [Option<f64>],
         );
+        let rows: [Row; 3] = [
+            (
+                5,
+                &[11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0],
+                &[None, None, None, None, Some(13.0), Some(14.0), Some(15.0)],
+                (6, 22.0),
+                &[None, None, None, None, Some(13.0), Some(14.0), Some(16.0)],
+            ),
+            (
+                3,
+                &[1.0, 2.0, 3.0, nan, 5.0, 6.0],
+                &[
+                    None,
+                    None,
+                    Some(2.0),
+                    None,
+                    Some(10.0 / 3.0),
+                    Some(14.0 / 3.0),
+                ],
+                (3, 4.0),
+                &[None, None, Some(2.0), Some(3.0), Some(4.0), Some(5.0)],
+            ),
+            (
+                2,
+                &[1.0, nan, 2.0, 5.0],
+                &[None, None, Some(1.5), Some(3.5)],
+                (1, 3.0),
+                &[None, Some(2.0), Some(2.5), Some(3.5)],
+            ),
+        ];
+        let start = Utc::now();
+        let bar = |i: usize, c: f64| {
+            let time = start + Duration::minutes(i as i64);
+            if c.is_nan() {
+                Bar::whitespace(time)
+            } else {
+                Bar::new(time, c, c, c, c, 1.0)
+            }
+        };
+        for (period, closes, want, (fixed, close), want_after) in rows {
+            let bars: Vec<Bar> = closes.iter().enumerate().map(|(i, &c)| bar(i, c)).collect();
+            let mut corrected = bars.clone();
+            corrected[fixed] = bar(fixed, close);
+            for smoothing in [None, Some(InputValue::Choice(1))] {
+                let new = || {
+                    let mut sma = SMA::new(period);
+                    if let Some(kind) = smoothing.clone() {
+                        sma.set_input("smoothing", kind).unwrap();
+                    }
+                    sma
+                };
+                let line = |sma: &SMA| -> Vec<Option<f64>> {
+                    (0..closes.len())
+                        .map(|i| sma.values().value(0, i))
+                        .collect()
+                };
+                let case = format!("period {period}, closes {closes:?}, smoothing {smoothing:?}");
+                let mut full = new();
+                full.calculate(&bars);
+                assert_eq!(line(&full), want, "calculate: {case}");
+                let mut live = new();
+                for k in 0..bars.len() {
+                    live.update(&bars[..=k], k);
+                }
+                assert_eq!(line(&live), want, "appends: {case}");
+                live.update(&corrected, fixed);
+                assert_eq!(line(&live), want_after, "correction of bar {fixed}: {case}");
+            }
+        }
     }
 }
