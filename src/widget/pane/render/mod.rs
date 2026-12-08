@@ -743,6 +743,10 @@ impl Chart {
             #[cfg(feature = "drawings")]
             let mut marks = vec![None; if layered { members.len() } else { 0 }];
             let mut title_selected = false;
+            // The plot under a right click, with its bar and the value at the click on its scale.
+            // A title keeps its own menu over any plot beneath it, as it does for a left click.
+            let mut right_hit = None;
+            let mut title_right_clicked = false;
             for (paint_row, (entry, indicator, mut panel, legend_row_height, assignment)) in
                 panels.into_iter().enumerate()
             {
@@ -1324,6 +1328,39 @@ impl Chart {
                         }
                     }
                     if !collapsed
+                        && pane_response.secondary_clicked()
+                        && let Some(click_pos) = pane_response.interact_pointer_pos()
+                    {
+                        if id.is_some() && header.contains(click_pos) {
+                            title_right_clicked = true;
+                            right_hit = None;
+                        } else if !title_right_clicked && let Some(element) = study_at(click_pos) {
+                            let (ChartElementId::Indicator(hit) | ChartElementId::Series(hit)) =
+                                element;
+                            // The value on the map the plot was hit on.
+                            let value = if let Some(item) =
+                                self.price_series.iter().find(|item| item.id == hit)
+                            {
+                                self.series_map(item, chart_rect).y_to_price(click_pos.y)
+                            } else if let Some(idx) =
+                                self.study_ids.iter().position(|study| *study == hit)
+                            {
+                                self.pane_study_mapping(
+                                    pane_id,
+                                    studies.indicators()[idx].as_ref(),
+                                    &pane_coords,
+                                )
+                                .y_to_price(click_pos.y)
+                            } else {
+                                drawing_map.y_to_price(click_pos.y)
+                            };
+                            let bar_idx = pane_coords
+                                .x_to_idx(click_pos.x)
+                                .min(self.state.shown().len().saturating_sub(1));
+                            right_hit = Some((element, bar_idx, value));
+                        }
+                    }
+                    if !collapsed
                         && self.host_events.annotation_target.borrow().is_some()
                         && id.is_some_and(|id| self.study_ids.contains(&id))
                         && pointer.and_then(study_at) == id.map(ChartElementId::Indicator)
@@ -1764,6 +1801,15 @@ impl Chart {
                         crate::widget::RightClickTarget::Drawing {
                             drawing_id: id,
                             pos,
+                        }
+                    } else if let Some((element, bar_idx, price)) = right_hit {
+                        // A right click selects the plot whose menu it opens, as on the price pane.
+                        self.selection.select(element, Some(bar_idx));
+                        crate::widget::RightClickTarget::Element {
+                            id: element,
+                            bar_idx,
+                            pos,
+                            price,
                         }
                     } else {
                         crate::widget::RightClickTarget::Background {
