@@ -2229,6 +2229,10 @@ fn sar_strategy_inputs_keep_each_edit_in_either_order() {
         let mut strategy = factory.create("Parabolic SAR").unwrap();
         let mut tester = StrategyTester::default();
         tester.select_strategy("Parabolic SAR").unwrap();
+        // The study's bounds hold for stops after a reversal.
+        let reversal = InputValue::Choice(0);
+        strategy.set_input("orders", reversal.clone()).unwrap();
+        tester.set_input("orders", reversal).unwrap();
         for &(id, value) in edits {
             strategy.set_input(id, Number(value)).unwrap();
             tester.set_input(id, Number(value)).unwrap();
@@ -2251,13 +2255,16 @@ fn sar_strategy_inputs_keep_each_edit_in_either_order() {
                     &Number(0.02),
                     &Number(0.02),
                     &Number(0.2),
-                    &InputValue::Choice(0)
+                    &InputValue::Choice(1)
                 ]
             );
         }
-        let grid: Vec<_> = edits
-            .iter()
-            .map(|&(id, value)| (id.to_owned(), vec![Number(value)]))
+        let grid: Vec<_> = std::iter::once(("orders".to_owned(), vec![InputValue::Choice(0)]))
+            .chain(
+                edits
+                    .iter()
+                    .map(|&(id, value)| (id.to_owned(), vec![Number(value)])),
+            )
             .collect();
         let trials: Vec<_> = optimise(
             || factory.create("Parabolic SAR").unwrap(),
@@ -2274,9 +2281,12 @@ fn sar_strategy_inputs_keep_each_edit_in_either_order() {
             let trial = trials[0].as_ref().unwrap();
             assert_eq!(
                 trial.inputs,
-                edits
-                    .iter()
-                    .map(|&(id, value)| (id.to_owned(), Number(value)))
+                std::iter::once(("orders".to_owned(), InputValue::Choice(0)))
+                    .chain(
+                        edits
+                            .iter()
+                            .map(|&(id, value)| (id.to_owned(), Number(value)))
+                    )
                     .collect::<Vec<_>>()
             );
             // At Max 0.01 SAR stays below 101 on bar 5 (100.79302). At Max 0.02 it

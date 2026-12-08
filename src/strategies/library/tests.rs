@@ -798,8 +798,8 @@ fn study_entries_match_hand_placed_crossings_without_lookahead() {
             inputs: vec![("fast.period", Length(1)), ("slow.period", Length(2))],
             expected: vec![(3, Buy, 12.), (5, Sell, 8.), (7, Buy, 10.)],
         },
-        // The initial up SAR is 10. At reversals 2,3,4,5 the previous extremes
-        // become SAR: 12,8,14,7. The next opens are already through those stops.
+        // Stops after a reversal: the initial up SAR is 10. At reversals 2,3,4,5 the previous
+        // extremes become SAR: 12,8,14,7. The next opens are already through those stops.
         Case {
             name: "Parabolic SAR",
             prices: vec![
@@ -811,15 +811,15 @@ fn study_entries_match_hand_placed_crossings_without_lookahead() {
                 [13., 15., 13., 15.],
                 [15.; 4],
             ],
-            inputs: vec![],
+            inputs: vec![("orders", Choice(0))],
             expected: vec![(3, Sell, 11.), (4, Buy, 9.), (5, Sell, 13.), (6, Buy, 15.)],
         },
-        // The forecast for bar 2 is 9 + 0.02 * (12 - 9) = 9.06, which bar 2 reaches after its
-        // high.
+        // A new strategy uses forecast stops: the forecast for bar 2 is 9 + 0.02 * (12 - 9) =
+        // 9.06, which bar 2 reaches after its high.
         Case {
             name: "Parabolic SAR",
             prices: sar_turn(),
-            inputs: vec![("orders", Choice(1))],
+            inputs: vec![],
             expected: vec![(2, Sell, 9.06)],
         },
         // Stops after a reversal wait for bar 2 to turn below 9 and fill at bar 3's open under
@@ -1355,12 +1355,16 @@ fn parabolic_sar_forecast_inputs_accept_wider_values_independently() {
             expected[index] = value;
             let forecast = [("orders", Choice(1)), (id, Number(value))];
             let reversed = [forecast[1].clone(), forecast[0].clone()];
-            for inputs in [forecast.clone(), reversed] {
+            // A new strategy opens on Forecast stop.
+            for inputs in [forecast.to_vec(), reversed.to_vec(), forecast[1..].to_vec()] {
                 let strategy = configured("Parabolic SAR", &inputs);
                 assert_eq!(read(strategy.as_ref()), expected, "{inputs:?}");
                 assert_eq!(strategy.validate_inputs(), Ok(()), "{inputs:?}");
             }
-            let strategy = configured("Parabolic SAR", &forecast[1..]);
+            let strategy = configured(
+                "Parabolic SAR",
+                &[forecast[1].clone(), ("orders", Choice(0))],
+            );
             assert_eq!(read(strategy.as_ref()), expected, "{id} {value}");
             assert_eq!(
                 strategy.validate_inputs(),
@@ -1386,6 +1390,11 @@ fn parabolic_sar_forecast_inputs_accept_wider_values_independently() {
     );
     assert_eq!(
         configured("Parabolic SAR", &above).validate_inputs(),
+        Ok(())
+    );
+    let reversal = [above[0].clone(), above[1].clone(), ("orders", Choice(0))];
+    assert_eq!(
+        configured("Parabolic SAR", &reversal).validate_inputs(),
         Err("start must not be above max value")
     );
 }
@@ -1419,7 +1428,7 @@ fn parabolic_sar_strategy_plots_current_and_forecast_sar() {
         Row {
             name: "issue fixture",
             prices: issue.clone(),
-            inputs: vec![],
+            inputs: vec![("orders", Choice(0))],
             current: vec![None, Some(9.), Some(12.), Some(12.)],
             forecast: vec![None, Some(9.), Some(12.), Some(12.)],
             entry: None,
@@ -1427,7 +1436,7 @@ fn parabolic_sar_strategy_plots_current_and_forecast_sar() {
         Row {
             name: "rising",
             prices: rising.clone(),
-            inputs: vec![],
+            inputs: vec![("orders", Choice(0))],
             current: vec![None, Some(10.), Some(10.), Some(10.16)],
             forecast: vec![None, Some(10.), Some(10.16), Some(10.4504)],
             entry: None,
@@ -1435,7 +1444,7 @@ fn parabolic_sar_strategy_plots_current_and_forecast_sar() {
         Row {
             name: "rising, Start 0.04",
             prices: rising.clone(),
-            inputs: vec![("initial_af", Number(0.04))],
+            inputs: vec![("orders", Choice(0)), ("initial_af", Number(0.04))],
             current: vec![None, Some(10.), Some(10.), Some(10.24)],
             forecast: vec![None, Some(10.), Some(10.24), Some(10.6208)],
             entry: None,
@@ -1448,7 +1457,7 @@ fn parabolic_sar_strategy_plots_current_and_forecast_sar() {
                 [13., f64::NAN, 12., 13.],
                 [14., 15., 13., 14.],
             ],
-            inputs: vec![],
+            inputs: vec![("orders", Choice(0))],
             current: vec![None, Some(10.), None, Some(10.)],
             forecast: vec![None, Some(10.), None, Some(10.2)],
             entry: None,
@@ -1547,7 +1556,7 @@ fn parabolic_sar_strategy_plots_current_and_forecast_sar() {
     }
     // Plots rebuild after an input edit on the same strategy instance.
     let rising_bars = bars(&rising);
-    let mut edited = configured("Parabolic SAR", &[]);
+    let mut edited = configured("Parabolic SAR", &[("orders", InputValue::Choice(0))]);
     edited.set_timeframe(Timeframe::Min1);
     edited.prepare(&rising_bars);
     edited.set_input("initial_af", Number(0.04)).unwrap();

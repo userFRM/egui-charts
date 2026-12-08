@@ -93,7 +93,8 @@ impl StudyStrategy {
             )],
             // Held here, not in the study, so that setting one never moves another. The
             // factors take forecast-stop values in any order; `validate_inputs` checks the
-            // study's bounds for stops after a reversal.
+            // study's bounds for stops after a reversal. New strategies use forecast stops, as
+            // usual; index 0 keeps meaning stops after a reversal for saved inputs.
             Rule::Sar => {
                 let mut inputs = ParabolicSAR::default().inputs();
                 for input in &mut inputs {
@@ -102,7 +103,7 @@ impl StudyStrategy {
                 inputs.push(StudyInput::new(
                     "orders",
                     "Orders",
-                    InputValue::Choice(0),
+                    InputValue::Choice(1),
                     InputKind::Choice(vec!["Stop after reversal".into(), "Forecast stop".into()]),
                 ));
                 inputs
