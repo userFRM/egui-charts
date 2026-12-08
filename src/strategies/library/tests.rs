@@ -1390,6 +1390,186 @@ fn parabolic_sar_forecast_inputs_accept_wider_values_independently() {
     );
 }
 
+#[cfg(feature = "studies")]
+#[test]
+fn parabolic_sar_strategy_plots_current_and_forecast_sar() {
+    use InputValue::{Choice, Number};
+    use OrderSide::{Buy, Sell};
+    struct Row {
+        name: &'static str,
+        prices: Vec<[f64; 4]>,
+        inputs: Vec<(&'static str, InputValue)>,
+        current: Vec<Option<f64>>,
+        forecast: Vec<Option<f64>>,
+        entry: Option<Entry>,
+    }
+    let issue = vec![
+        [10., 11., 9., 10.],
+        [11., 12., 10., 11.],
+        [11., 12., 8.5, 11.],
+        [11., 11.5, 10., 11.],
+    ];
+    let rising: Vec<_> = (0..4)
+        .map(|i| {
+            let i = i as f64;
+            [11. + i, 12. + i, 10. + i, 11. + i]
+        })
+        .collect();
+    let rows = [
+        Row {
+            name: "issue fixture",
+            prices: issue.clone(),
+            inputs: vec![],
+            current: vec![None, Some(9.), Some(12.), Some(12.)],
+            forecast: vec![None, Some(9.), Some(12.), Some(12.)],
+            entry: None,
+        },
+        Row {
+            name: "rising",
+            prices: rising.clone(),
+            inputs: vec![],
+            current: vec![None, Some(10.), Some(10.), Some(10.16)],
+            forecast: vec![None, Some(10.), Some(10.16), Some(10.4504)],
+            entry: None,
+        },
+        Row {
+            name: "rising, Start 0.04",
+            prices: rising.clone(),
+            inputs: vec![("initial_af", Number(0.04))],
+            current: vec![None, Some(10.), Some(10.), Some(10.24)],
+            forecast: vec![None, Some(10.), Some(10.24), Some(10.6208)],
+            entry: None,
+        },
+        Row {
+            name: "gap",
+            prices: vec![
+                [11., 12., 10., 11.],
+                [12., 13., 11., 12.],
+                [13., f64::NAN, 12., 13.],
+                [14., 15., 13., 14.],
+            ],
+            inputs: vec![],
+            current: vec![None, Some(10.), None, Some(10.)],
+            forecast: vec![None, Some(10.), None, Some(10.2)],
+            entry: None,
+        },
+        Row {
+            name: "forecast-stop mode",
+            prices: issue,
+            inputs: vec![("orders", Choice(1))],
+            current: vec![None, Some(9.), Some(12.), Some(12.)],
+            forecast: vec![None, Some(9.06), Some(11.93), Some(11.93)],
+            entry: Some((2, Sell, 9.06)),
+        },
+        Row {
+            name: "forecast-stop mode, mirrored",
+            prices: vec![
+                [20., 21., 19., 20.],
+                [19., 20., 18., 19.],
+                [19., 21.5, 18., 19.],
+                [19., 20., 18.5, 19.],
+            ],
+            inputs: vec![("orders", Choice(1))],
+            current: vec![None, Some(21.), Some(18.), Some(18.)],
+            forecast: vec![None, Some(20.94), Some(18.07), Some(18.07)],
+            entry: Some((2, Buy, 20.94)),
+        },
+    ];
+    let points_from = |values: &[Option<f64>]| -> Vec<(DateTime<Utc>, f64)> {
+        values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| value.map(|value| (time(i), value)))
+            .collect()
+    };
+    let assert_close =
+        |found: &[(DateTime<Utc>, f64)], expected: &[(DateTime<Utc>, f64)], label: &str| {
+            assert_eq!(
+                found.len(),
+                expected.len(),
+                "{label}: {found:?} vs {expected:?}"
+            );
+            for (&(t, v), &(et, ev)) in found.iter().zip(expected) {
+                assert_eq!(t, et, "{label}");
+                assert!((v - ev).abs() < 1e-9, "{label} at {t}: {v} vs {ev}");
+            }
+        };
+    for row in &rows {
+        let bars = bars(&row.prices);
+        let mut strategy = configured("Parabolic SAR", &row.inputs);
+        strategy.set_timeframe(Timeframe::Min1);
+        strategy.prepare(&bars);
+        let full = strategy.plots();
+        assert_eq!(full.len(), 2, "{}", row.name);
+        assert_eq!(
+            (full[0].id.as_str(), full[0].name.as_str()),
+            ("sar", "Current SAR"),
+            "{}",
+            row.name
+        );
+        assert_eq!(
+            (full[1].id.as_str(), full[1].name.as_str()),
+            ("forecast_sar", "Forecast SAR"),
+            "{}",
+            row.name
+        );
+        assert_close(&full[0].points, &points_from(&row.current), row.name);
+        assert_close(&full[1].points, &points_from(&row.forecast), row.name);
+        if let Some(expected_entry) = row.entry {
+            let backtest = Backtest::new("Parabolic SAR", "TEST", Timeframe::Min1, 10_000.);
+            let report = backtest.run(strategy.as_mut(), &bars, &[]);
+            assert_eq!(entries(&report), [expected_entry], "{}", row.name);
+            assert_eq!(
+                full[1].points[0],
+                (time(1), expected_entry.2),
+                "{}",
+                row.name
+            );
+        }
+        // Causality: every prefix matches the full run's points before its cutoff.
+        for k in 0..=bars.len() {
+            let mut prefix = configured("Parabolic SAR", &row.inputs);
+            prefix.set_timeframe(Timeframe::Min1);
+            prefix.prepare(&bars[..k]);
+            let plots = prefix.plots();
+            assert_eq!(plots.len(), 2, "{} prefix {k}", row.name);
+            for (plot, full_plot) in plots.iter().zip(&full) {
+                assert_eq!((&plot.id, &plot.name), (&full_plot.id, &full_plot.name));
+                let expected: Vec<_> = full_plot
+                    .points
+                    .iter()
+                    .copied()
+                    .filter(|(t, _)| *t < time(k))
+                    .collect();
+                assert_eq!(plot.points, expected, "{} prefix {k} {}", row.name, plot.id);
+            }
+        }
+    }
+    // Plots rebuild after an input edit on the same strategy instance.
+    let rising_bars = bars(&rising);
+    let mut edited = configured("Parabolic SAR", &[]);
+    edited.set_timeframe(Timeframe::Min1);
+    edited.prepare(&rising_bars);
+    edited.set_input("initial_af", Number(0.04)).unwrap();
+    edited.prepare(&rising_bars);
+    let plots = edited.plots();
+    assert_close(
+        &plots[0].points,
+        &points_from(&rows[2].current),
+        "edited current",
+    );
+    assert_close(
+        &plots[1].points,
+        &points_from(&rows[2].forecast),
+        "edited forecast",
+    );
+    // Other built-in strategies publish no plots.
+    let mut macd = configured("MACD", &[]);
+    macd.set_timeframe(Timeframe::Min1);
+    macd.prepare(&rising_bars);
+    assert!(macd.plots().is_empty());
+}
+
 /// ATR(14) is 2 from bar 13: true ranges are all 2, so the distances are 6, 10 and 4.
 /// Mirroring prices around 100 gives the same protection for a short position.
 #[cfg(feature = "studies")]
