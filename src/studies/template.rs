@@ -6343,12 +6343,16 @@ mod tests {
         // one a host recolours itself.
         #[cfg(all(feature = "widget", feature = "drawings"))]
         for study in [later.create().unwrap(), {
-            // A host study with the table rows that pane was stored with.
+            // A host study with the table rows and Wait for interval close that pane was stored
+            // with.
             let mut study = recolored();
             for row in 2..5 {
                 let id = format!("table_rows [{row}]");
                 study.set_input(&id, InputValue::Toggle(false)).unwrap();
             }
+            study
+                .set_input("wait_for_close", InputValue::Toggle(true))
+                .unwrap();
             Box::new(study)
         }] {
             let pane = serde_json::from_str(

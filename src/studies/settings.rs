@@ -320,6 +320,11 @@ pub(crate) const CLOSES_ONLY: [&str; 17] = [
     "SMA/EMA Cross",
 ];
 
+/// The built-in study, by name, that follows the open bar of a longer calculation interval until
+/// Wait for interval close is turned on, and takes no calculation interval shorter than the
+/// chart's.
+const RATINGS: &str = "Technical Ratings";
+
 /// Whether a raw (unwrapped) study takes the hidden close-only switch once wrapped in
 /// [`ConfiguredStudy`].
 #[cfg(feature = "studies")]
@@ -1052,7 +1057,9 @@ impl StudySettingsSnapshot {
 /// EMA, LSMA, DEMA, Elder's Force Index, Ease of Movement, Directional Movement, Klinger
 /// Oscillator, Mass Index, MACD, MA Cross or MA with EMA Cross has a value only on the chart bar
 /// where each bar of that interval closes, and its lines join those values; other studies, and
-/// these saved before they did so, repeat the latest closed value on every chart bar.
+/// these saved before they did so, repeat the latest closed value on every chart bar. Technical
+/// Ratings starts with Wait for interval close off and follows the open bar of a longer interval
+/// until it is turned on.
 pub struct ConfiguredStudy {
     study: Box<dyn Indicator>,
     /// The stable factory key, independent of the wrapped study's display name.
@@ -1271,6 +1278,7 @@ impl ConfiguredStudy {
                 _ => None,
             })
             .unwrap_or_else(|| CLOSES_ONLY.contains(&study.name()));
+        let wait_for_close = study.name() != RATINGS;
         Self {
             study,
             registered,
@@ -1287,7 +1295,7 @@ impl ConfiguredStudy {
             source: None,
             calculation_symbol: String::new(),
             calculation_timeframe: None,
-            wait_for_close: true,
+            wait_for_close,
             closes_only,
             offset: 0,
             clock: crate::model::BarClock::new(Timeframe::Min1),
@@ -1637,7 +1645,7 @@ impl Indicator for ConfiguredStudy {
                     InputValue::Toggle(self.wait_for_close),
                     InputKind::Toggle,
                 )
-                .with_default(InputValue::Toggle(true)),
+                .with_default(InputValue::Toggle(self.study.name() != RATINGS)),
             );
         }
         if self.offers_closes_only() {
@@ -1705,6 +1713,23 @@ impl Indicator for ConfiguredStudy {
                     id: id.into(),
                     reason: "must follow the chart while the source is another study's output"
                         .into(),
+                });
+            }
+            // Ratings are rated on the chart's interval or a longer one. The current interval, one
+            // restored as saved and one set before the chart moved to a longer interval stay.
+            if id == "calculation_timeframe"
+                && self.study.name() == RATINGS
+                && let InputValue::Timeframe(Some(interval)) = value
+                && Some(interval) != self.calculation_timeframe
+                && !super::inputs::restores(id, &value)
+                && let Some(chart) = self.timeframe
+                && !interval.is_trade_based()
+                && !chart.is_trade_based()
+                && interval.duration_ms() < chart.duration_ms()
+            {
+                return Err(super::StudyError::InvalidInput {
+                    id: id.into(),
+                    reason: "must be the chart's interval or a longer one".into(),
                 });
             }
             match (id, value) {
@@ -4125,6 +4150,27 @@ mod tests {
         }
         let mut study = ConfiguredStudy::new(Box::new(super::super::TechnicalRatings::default()));
         study.set_timeframe(Timeframe::Min5);
+        // Ratings follow the open bar of a longer interval by default, and take no interval
+        // shorter than the chart's; other studies wait and take one.
+        let interval = |timeframe| InputValue::Timeframe(Some(timeframe));
+        let mut rsi = ConfiguredStudy::new(Box::new(super::super::RSI::default()));
+        rsi.set_timeframe(Timeframe::Min5);
+        rsi.set_input("calculation_timeframe", interval(Timeframe::Min1)).unwrap();
+        for (study, wait) in [(&study, false), (&rsi, true)] {
+            let input = study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "wait_for_close")
+                .unwrap();
+            assert_eq!((input.value, input.default), (InputValue::Toggle(wait), InputValue::Toggle(wait)));
+        }
+        assert!(matches!(
+            study.set_input("calculation_timeframe", interval(Timeframe::Min1)),
+            Err(super::super::StudyError::InvalidInput { .. })
+        ));
+        for value in [interval(Timeframe::Min5), InputValue::Timeframe(None)] {
+            study.set_input("calculation_timeframe", value).unwrap();
+        }
         let before = study.snapshot_settings();
         for row in ["table_rows [0]", "table_rows [1]"] {
             study.set_input(row, InputValue::Toggle(true)).unwrap();
@@ -4210,6 +4256,17 @@ mod tests {
             .collect();
         assert_eq!(row, ["1h", "Strong Buy", "N/A", "Strong Buy", "12%"]);
         // The table rates the forming hour while the confirmed plot holds the previous hour.
+        study
+            .set_input("wait_for_close", InputValue::Toggle(true))
+            .unwrap();
+        study.update_data(
+            &chart,
+            0,
+            &[
+                source(&requests[0], &hourly[..]),
+                source(&requests[1], &[][..]),
+            ],
+        );
         assert_eq!(study.values().value(2, chart.len() - 1), Some(0.0));
         study
             .set_input("wait_for_close", InputValue::Toggle(false))
@@ -4260,13 +4317,26 @@ mod tests {
         for (id, value) in [
             ("table_rows [0]", InputValue::Toggle(false)),
             ("calculation_timeframe", InputValue::Timeframe(None)),
-            ("wait_for_close", InputValue::Toggle(true)),
+            ("wait_for_close", InputValue::Toggle(false)),
         ] {
             assert_eq!(
                 values.iter().find(|input| input.id == id).unwrap().value,
                 value
             );
         }
+        // An interval set before the chart moved to a longer one stays; a new one is refused.
+        study
+            .set_input("calculation_timeframe", interval(Timeframe::Hour1))
+            .unwrap();
+        study.set_timeframe(Timeframe::Day1);
+        study
+            .set_input("calculation_timeframe", interval(Timeframe::Hour1))
+            .unwrap();
+        assert!(
+            study
+                .set_input("calculation_timeframe", interval(Timeframe::Hour4))
+                .is_err()
+        );
         let breadth = ConfiguredStudy::new(Box::new(super::super::AdvanceDeclineRatio::default()));
         assert!(!ids(&breadth).contains(&"calculation_timeframe".to_owned()));
         let factory = super::super::IndicatorFactory::new();
