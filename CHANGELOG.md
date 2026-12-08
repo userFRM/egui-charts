@@ -12,6 +12,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - `Chart::next_separate_series_scale` returns the first labelled price scale available for a new series, accounting for scales reserved by the primary axis, existing series and shared studies. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
 
+- Hosts can use `Chart::set_historical_option_chain` to seek a locked Options Volume Profile without replacing the study or moving another chart that shares its snapshot. ([#4846](https://github.com/userFRM/egui-charts/issues/4846))
+
 - Session volume profile studies can carry the previous session's value-area boundaries and point of control across the following session, extend untested points of control until their first traded price contact, and show level captions. All three options start disabled, preserving existing saved studies and extension settings.
 
 - Options Volume Profile can weight gamma bars and their readouts by session volume instead of open interest. The call and put walls and provider zero-gamma level keep their original source. ([#4848](https://github.com/userFRM/egui-charts/issues/4848))
@@ -35,6 +37,8 @@ All notable changes to this project are documented in this file. The format is b
 - Footprints show known live quantities from a mid-minute stream immediately, with a partial marker, live side totals and a dashed provisional POC. Session Volume Profile includes these known contributions with its partial note. Certified history replaces provisional rows without counting executions twice.
 
 - Completed time-based footprint aggregates and session totals survive raw tape eviction within their own bar and row budgets. History overlaps replay only the mutable suffix; incomplete coverage stays marked, and reload and replay reset replace the retained prefix.
+
+- SVG snapshots retain Baseline fills and built-in drawings after repeated frames. ([#4762](https://github.com/userFRM/egui-charts/issues/4762))
 
 ### Changed
 
