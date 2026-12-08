@@ -482,15 +482,7 @@ impl WatchlistPanel {
     /// Sets the latest quote of `symbol`, ignoring older timestamps and non-finite prices or
     /// supplied numeric fields. Equal timestamps can correct the current quote.
     pub fn set_quote(&mut self, symbol: &str, quote: Quote) {
-        if !quote.last.is_finite()
-            || !quote.prev_close.is_finite()
-            || [quote.volume, quote.bid, quote.ask]
-                .into_iter()
-                .flatten()
-                .any(|value| !value.is_finite())
-            || quote
-                .extended
-                .is_some_and(|extended| !extended.last.is_finite())
+        if !quote.is_finite()
             || self
                 .quotes
                 .get(symbol)
@@ -625,10 +617,16 @@ impl WatchlistPanel {
         true
     }
 
-    /// Takes quotes from `service` from the next [`poll`](Self::poll) on.
+    /// Takes quotes from `service` from the next [`poll`](Self::poll) on, dropping the quotes
+    /// held so far: a subscription starts from none, so the service's first quotes show whatever
+    /// their time. A host that passes the panel's quotes on to
+    /// [`SymbolDetailsPanel::set_quote`](crate::ui::widget_bar::SymbolDetailsPanel::set_quote)
+    /// clears the quote there with
+    /// [`SymbolDetailsPanel::clear_quote`](crate::ui::widget_bar::SymbolDetailsPanel::clear_quote).
     pub fn set_service(&mut self, service: Arc<dyn Quotes>) {
         self.service = Some(service);
         self.listener = None;
+        self.quotes.clear();
     }
 
     /// Offers sharing operations and shared state on the active list, as `sharing` reports them for
@@ -4784,7 +4782,8 @@ mod tests {
     /// applies the pushes of the current stream, and subscribes again with a new stream when its
     /// symbols change, stopping the old one (whose late pushes must not land) and dropping the
     /// quotes of symbols it no longer quotes. A lagged stream is replaced; unchanged symbols keep
-    /// the stream.
+    /// the stream. Replacing the service drops the old service's quotes, so the new one's first
+    /// quotes show whatever their time.
     #[test]
     fn quotes_follow_the_list_and_the_selected_symbol() {
         type Subscriptions = Vec<(Vec<String>, crate::services::Events<(String, Quote)>)>;
@@ -4865,6 +4864,30 @@ mod tests {
         (0..=10_000).for_each(|_| second.push(("A".into(), quote(1.0))));
         panel.poll(&ctx);
         assert_eq!(stream(2).0, ["A", "B", "D"]);
+
+        // A replaced service starts from none: its earlier-stamped quote shows, and a symbol it has
+        // not quoted shows no price instead of the old service's.
+        let at = |seconds| chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let old = Arc::new(Recorder::default());
+        let mut panel = WatchlistPanel::new(vec![Watchlist::from_text("List", "AAA,BBB")]);
+        panel.set_service(old.clone());
+        panel.poll(&ctx);
+        let (symbols, first) = old.0.lock().unwrap()[0].clone();
+        assert_eq!(symbols, ["AAA", "BBB"]);
+        first.push(("AAA".into(), Quote::new(100.0, 90.0, at(20))));
+        first.push(("BBB".into(), Quote::new(50.0, 45.0, at(20))));
+        panel.poll(&ctx);
+        assert_eq!(panel.quote("BBB").map(|q| q.last), Some(50.0));
+        let new = Arc::new(Recorder::default());
+        panel.set_service(new.clone());
+        panel.poll(&ctx);
+        let (symbols, second) = new.0.lock().unwrap()[0].clone();
+        assert_eq!(symbols, ["AAA", "BBB"]);
+        assert!(!first.is_active());
+        second.push(("AAA".into(), Quote::new(120.0, 90.0, at(10))));
+        panel.poll(&ctx);
+        assert_eq!(panel.quote("AAA").map(|q| q.last), Some(120.0));
+        assert_eq!(panel.quote("BBB"), None);
     }
 
     /// Switching between the compact and wide views keeps the selection and the sort, the wide
