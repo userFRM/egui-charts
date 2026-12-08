@@ -84,9 +84,9 @@ pub enum StudyAction {
     },
 }
 
-/// An action on the series a legend reads, from the controls of its title row.
+/// An action on a bar series from its legend controls: the title row's for the series the
+/// legend reads, or an added series' row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "icons"), allow(dead_code))]
 pub(crate) enum SeriesAction {
     /// Open the series' settings in the host.
     Settings,
@@ -96,7 +96,8 @@ pub(crate) enum SeriesAction {
     Remove,
 }
 
-/// Actions, the bottom edge, and the quantity and preset controls the user chose.
+/// Actions, the bottom edge, the quantity and preset controls the user chose, and the action of
+/// an added series' row.
 type LegendResponse = (
     Option<QuoteSide>,
     Option<StudyAction>,
@@ -104,6 +105,7 @@ type LegendResponse = (
     Option<Rect>,
     Option<SeriesAction>,
     Option<Option<String>>,
+    Option<(crate::chart::selection::SeriesId, SeriesAction)>,
 );
 
 /// An in-pane legend. Historical readout data and current quotes are supplied independently.
@@ -150,6 +152,10 @@ pub struct Legend<'a> {
     /// selection and focus follow its id, so the study that takes a removed study's row draws
     /// its own buttons. The chart sets it; a row without an entry is keyed by its index.
     pub(crate) study_ids: &'a [crate::chart::selection::SeriesId],
+    /// The added series drawn in the legend's pane, each with its chart id, in rows after the
+    /// studies' rows: its name and the value its row reports. A hidden series keeps its row
+    /// without a value, so it can be shown again. The chart sets it.
+    pub(crate) series_rows: &'a [(crate::chart::selection::SeriesId, Box<dyn Indicator>)],
     /// Global index of `bar` in each study's values.
     pub bar_index: usize,
     /// Whether this series has volume.
@@ -178,7 +184,8 @@ pub struct Legend<'a> {
     /// Display study outputs.
     pub show_indicator_values: bool,
     /// The previous session's close and the last price, shown after the bar change as the
-    /// change between them.
+    /// change between them. A compact legend that measures its change from `session_close`
+    /// shows that change in its place.
     pub day_change: Option<(f64, f64)>,
     /// Below 600 points, show the close alone and measure the change from `session_close`.
     /// The chart sets it from `ChartConfig::compact_legend`; on in a standalone legend.
@@ -257,6 +264,7 @@ impl<'a> Legend<'a> {
             study_inputs: &[],
             study_formatters: &[],
             study_ids: &[],
+            series_rows: &[],
             bar_index: 0,
             show_volume: true,
             show_title: true,
@@ -325,7 +333,7 @@ impl<'a> Legend<'a> {
         let theme = ui.active_theme();
         let bounds = plot.shrink2(Vec2::new(theme.spacing.lg, theme.spacing.md));
         if !bounds.is_positive() {
-            return (None, None, plot.top(), None, None, None);
+            return (None, None, plot.top(), None, None, None, None);
         }
         #[cfg_attr(not(feature = "icons"), allow(unused_mut))]
         let mut series_action = None;
@@ -520,11 +528,11 @@ impl<'a> Legend<'a> {
                 bounds.width(),
             );
         }
-        let shown = (compact
+        // A compact legend already shows the change from the previous session's close.
+        let session_change = compact
             && self.session_close.is_some()
-            && (self.show_change || self.show_change_percent))
-            .then_some((reference, self.bar.close));
-        if let Some((reference, last)) = self.day_change.filter(|pair| Some(*pair) != shown) {
+            && (self.show_change || self.show_change_percent);
+        if let Some((reference, last)) = self.day_change.filter(|_| !session_change) {
             let (change, absolute, percent) = change_text(reference, last);
             layout.text(
                 format!("{absolute} ({percent})"),
@@ -630,7 +638,7 @@ impl<'a> Legend<'a> {
                         .paint_at(ui, more.shrink(2.0));
                     egui::Popup::menu(&more_response).show(|ui| {
                         if ui.button(l10n::text(ui.ctx(), "Copy symbol")).clicked() {
-                            ui.ctx().copy_text(self.symbol.to_owned());
+                            ui.ctx().copy_text(self.ticker().to_owned());
                             ui.close();
                         }
                         if ui.button(l10n::text(ui.ctx(), "Copy values")).clicked() {
@@ -744,6 +752,7 @@ impl<'a> Legend<'a> {
             });
 
         let mut study_settings = None;
+        let mut series_row_action = None;
         let collapsed = ui
             .ctx()
             .data_mut(|data| data.get_temp::<bool>(id).unwrap_or(false));
@@ -753,7 +762,9 @@ impl<'a> Legend<'a> {
                 |indices| indices.contains(&index),
             )
         };
-        let has_rows = self.show_volume || (0..self.studies.len()).any(on_pane);
+        let has_rows = self.show_volume
+            || (0..self.studies.len()).any(on_pane)
+            || !self.series_rows.is_empty();
         if !collapsed {
             if self.show_volume
                 && !self
@@ -775,20 +786,29 @@ impl<'a> Legend<'a> {
                 layout.new_row();
                 layout.pos.y += 4.0;
             }
-            for (index, study) in self
+            let series_rows = self
+                .series_rows
+                .iter()
+                .map(|(series, row)| (Row::Series(*series), row));
+            for (kind, study) in self
                 .studies
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| on_pane(*idx))
+                .map(|(index, study)| (Row::Study(index), study))
+                .chain(series_rows)
             {
                 if study.is_volume() && !self.show_volume {
                     continue;
                 }
                 let (row_start, row_end, row_height) = (layout.pos, layout.row_end, layout.height);
-                let controls_id = id.with((
-                    "study",
-                    self.study_ids.get(index).map_or(index, |study| study.0),
-                ));
+                let controls_id = match kind {
+                    Row::Study(index) => id.with((
+                        "study",
+                        self.study_ids.get(index).map_or(index, |study| study.0),
+                    )),
+                    Row::Series(series) => id.with(("series", series.0)),
+                };
                 let held = held_study_controls(ui, controls_id, Some(row_start.y)).map(|held| {
                     let width = controls_width(study.as_ref(), self.show_settings);
                     let end = if held.top() >= row_start.y + row_height {
@@ -856,6 +876,7 @@ impl<'a> Legend<'a> {
                     }
                 } else {
                     if inputs
+                        && let Row::Study(index) = kind
                         && let Some(caption) = self
                             .study_inputs
                             .get(index)
@@ -873,16 +894,24 @@ impl<'a> Legend<'a> {
                         (study.value_format() == crate::scales::StudyFormat::Price)
                             .then_some(precision)
                     });
-                    let formatter = self.study_formatters.get(index).and_then(Option::as_deref);
+                    let formatter = match kind {
+                        Row::Study(index) => {
+                            self.study_formatters.get(index).and_then(Option::as_deref)
+                        }
+                        Row::Series(_) => None,
+                    };
                     for index in study.legend_lines().into_iter().filter(|index| {
                         self.show_indicator_values
                             && study.is_visible()
                             && study.legend_visible(*index)
                     }) {
                         let value = study.plot_value(index, self.bar_index).unwrap_or(f64::NAN);
+                        // A series formats its prices as its own price scale does.
                         let text = if !value.is_finite() {
                             "∅".to_owned()
-                        } else if study.value_format() != crate::scales::StudyFormat::Price {
+                        } else if study.value_format() != crate::scales::StudyFormat::Price
+                            || matches!(kind, Row::Series(_))
+                        {
                             study.format_plot_value(index, value)
                         } else if let Some(formatter) = formatter {
                             formatter.format(value)
@@ -944,17 +973,36 @@ impl<'a> Legend<'a> {
                     study.as_ref(),
                     self.show_settings,
                 );
-                for (response, intent) in responses.iter().zip([
-                    StudyAction::ToggleVisibility(index),
-                    StudyAction::Settings(index),
-                    StudyAction::Remove(index),
-                ]) {
-                    if response.clicked() {
-                        study_settings = Some(intent);
+                match kind {
+                    Row::Study(index) => {
+                        for (response, intent) in responses.iter().zip([
+                            StudyAction::ToggleVisibility(index),
+                            StudyAction::Settings(index),
+                            StudyAction::Remove(index),
+                        ]) {
+                            if response.clicked() {
+                                study_settings = Some(intent);
+                            }
+                        }
+                        if let Some(pos) = menu {
+                            study_settings = Some(StudyAction::Menu { index, pos });
+                        }
                     }
-                }
-                if let Some(pos) = menu {
-                    study_settings = Some(StudyAction::Menu { index, pos });
+                    Row::Series(series) => {
+                        for (response, action) in responses.iter().zip([
+                            SeriesAction::ToggleVisibility,
+                            SeriesAction::Settings,
+                            SeriesAction::Remove,
+                        ]) {
+                            if response.clicked() {
+                                series_row_action = Some((series, action));
+                            }
+                        }
+                        // The menu opens the series' settings, as in the series' own pane.
+                        if menu.is_some() && self.show_settings {
+                            series_row_action = Some((series, SeriesAction::Settings));
+                        }
+                    }
                 }
             }
         }
@@ -1013,7 +1061,19 @@ impl<'a> Legend<'a> {
             quantity,
             series_action,
             preset,
+            series_row_action,
         )
+    }
+
+    /// The ticker the title falls back to and Copy symbol copies: the chart's symbol, else the
+    /// instrument's.
+    fn ticker(&self) -> &'a str {
+        if self.symbol.is_empty() {
+            self.instrument
+                .map_or("", |instrument| instrument.symbol.as_str())
+        } else {
+            self.symbol
+        }
     }
 
     fn title(&self) -> String {
@@ -1022,7 +1082,8 @@ impl<'a> Legend<'a> {
             if self.title_as_description {
                 instrument
                     .and_then(|i| i.description.as_deref())
-                    .unwrap_or(self.symbol)
+                    .filter(|description| !description.is_empty())
+                    .unwrap_or(self.ticker())
             } else {
                 instrument.map_or(self.symbol, |i| i.symbol.as_str())
             },
@@ -1172,6 +1233,14 @@ fn paint_status_glyph(
             }
         }
     }
+}
+
+/// A row of the legend after its title: a study's, by its index in the legend's studies, or an
+/// added series'.
+#[derive(Clone, Copy)]
+enum Row {
+    Study(usize),
+    Series(crate::chart::selection::SeriesId),
 }
 
 struct Layout<'a> {
@@ -1937,6 +2006,92 @@ mod tests {
                 frame(vec![enter(false)]);
                 assert_eq!(action, Some(expected), "visible: {series_visible}");
             }
+        }
+    }
+
+    /// A legend without a symbol titles the series and copies its ticker from the instrument;
+    /// a description still takes the title's place.
+    #[cfg(feature = "icons")]
+    #[test]
+    fn instrument_ticker_titles_and_copies_without_a_symbol() {
+        use egui::{Event, Key, OutputCommand, PointerButton};
+        let bar = Bar::new(
+            Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            100.0,
+            110.0,
+            90.0,
+            95.0,
+            1.0,
+        );
+        for (description, title) in [
+            (None, "ESM26 · CME"),
+            (Some("E-mini S&P 500"), "E-mini S&P 500 · CME"),
+        ] {
+            let mut instrument = Instrument::new("ESM26").with_exchange("CME");
+            instrument.description = description.map(str::to_owned);
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            // Whether the title is painted, the centre of the Copy symbol button and the
+            // commands of one frame.
+            let frame = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut legend = Legend::new("", "", &bar);
+                        legend.instrument = Some(&instrument);
+                        legend.show(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+                    },
+                );
+                let titled = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(text) if text.galley.text() == title)
+                });
+                let copy = output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .and_then(|update| {
+                        update
+                            .nodes
+                            .iter()
+                            .find(|(_, node)| node.label() == Some("Copy symbol"))
+                    })
+                    .and_then(|(_, node)| node.bounds())
+                    .map(|b| Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0));
+                let commands = std::mem::take(&mut output.platform_output.commands);
+                output.drop_without_applying_deltas();
+                (titled, copy, commands)
+            };
+            let key = |key, pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            assert!(frame(vec![]).0, "{title}");
+            // Tab stops: the title, the flag, then the more button, which Enter opens.
+            for _ in 0..3 {
+                frame(vec![key(Key::Tab, true)]);
+                frame(vec![key(Key::Tab, false)]);
+            }
+            frame(vec![key(Key::Enter, true)]);
+            let copy = frame(vec![key(Key::Enter, false)]).1.expect("Copy symbol");
+            let click = |pressed| Event::PointerButton {
+                pos: copy,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![Event::PointerMoved(copy)]);
+            frame(vec![click(true)]);
+            assert_eq!(
+                frame(vec![click(false)]).2,
+                [OutputCommand::CopyText("ESM26".into())],
+                "{title}"
+            );
         }
     }
 }
