@@ -2254,8 +2254,21 @@ impl Indicator for ConfiguredStudy {
     }
     fn set_color(&mut self, line: usize, color: Color32) {
         if let Some(plot) = self.settings.plots.get_mut(line) {
+            let before = plot.color;
             self.study.set_color(line, color);
             plot.color = self.study.plot_style(line).color;
+            // A state drawn in the plot's colour keeps the plot one colour.
+            for variant in self
+                .settings
+                .plot_variants
+                .get_mut(line)
+                .into_iter()
+                .flatten()
+            {
+                if variant.color == before {
+                    variant.color = plot.color;
+                }
+            }
         }
     }
     fn line_style(&self, line: usize) -> IndicatorLineStyle {

@@ -16,6 +16,9 @@
 //! - CMF near +1: Strong accumulation
 //! - CMF near -1: Strong distribution
 //!
+//! The line takes one colour; a host can give values below zero their own with `with_colors`,
+//! which the Style tab shows as Below zero.
+//!
 //! # Example
 //! ```
 //! # let bars: Vec<egui_charts::model::Bar> = (0..60).map(|i| { let p = 100.0 + (i as f64 * 0.3).sin() * 5.0; egui_charts::model::Bar::new(chrono::Utc::now(), p, p + 1.0, p - 1.0, p + 0.5, 1_000.0) }).collect();
@@ -45,10 +48,10 @@ pub struct ChaikinMoneyFlow {
 }
 
 impl ChaikinMoneyFlow {
-    /// Create a new CMF indicator
+    /// Create a CMF over `period` bars (typically 20), drawn in one colour.
     ///
     /// # Arguments
-    /// * `period` - Lookback period (typically 20 or 21)
+    /// * `period` - Length (typically 20 or 21)
     pub fn new(period: usize) -> Self {
         Self {
             period: period.max(1),
@@ -56,12 +59,13 @@ impl ChaikinMoneyFlow {
             first_volume: None,
             notice: None,
             positive_color: palette::DARK_GREEN,
-            negative_color: palette::RED,
+            negative_color: palette::DARK_GREEN,
             visible: true,
         }
     }
 
-    /// Set colors for positive and negative values
+    /// Draw values at or above zero in `positive` and values below zero in `negative`. The Style
+    /// tab shows `negative` as Below zero.
     pub fn with_colors(mut self, positive: Color32, negative: Color32) -> Self {
         self.positive_color = positive;
         self.negative_color = negative;
@@ -125,7 +129,7 @@ impl ChaikinMoneyFlow {
 
 impl Indicator for ChaikinMoneyFlow {
     crate::studies::inputs::study_inputs!(self;
-        period: length("Period", 1, usize::MAX)
+        period: length("Length", 1, usize::MAX)
     ; {});
 
     fn name(&self) -> &str {
@@ -204,12 +208,35 @@ impl Indicator for ChaikinMoneyFlow {
     }
 
     fn set_colors(&mut self, colors: Vec<Color32>) {
-        if !colors.is_empty() {
-            self.positive_color = colors[0];
+        if let Some(&color) = colors.first() {
+            self.positive_color = color;
+            self.negative_color = colors.get(1).copied().unwrap_or(color);
         }
-        if colors.len() > 1 {
-            self.negative_color = colors[1];
+    }
+
+    /// Below zero keeps following the line colour while the two match.
+    fn set_color(&mut self, line: usize, color: Color32) {
+        match line {
+            0 if self.negative_color == self.positive_color => self.set_colors(vec![color]),
+            0 => self.positive_color = color,
+            1 => self.negative_color = color,
+            _ => {}
         }
+    }
+
+    fn plot_color(&self, _line: usize, bar: usize) -> Option<Color32> {
+        (self.values.value(0, bar)? < 0.0).then_some(self.negative_color)
+    }
+
+    fn plot_variants(&self, _line: usize) -> Vec<crate::studies::PlotVariant> {
+        vec![crate::studies::PlotVariant::new(
+            "Below zero",
+            self.negative_color,
+        )]
+    }
+
+    fn plot_variant(&self, _line: usize, bar: usize) -> Option<usize> {
+        (self.values.value(0, bar)? < 0.0).then_some(0)
     }
 
     fn pane(&self) -> crate::studies::StudyPane {
@@ -320,5 +347,117 @@ mod tests {
         for i in 0..data.len() {
             assert_eq!(cmf.values().value(0, i), expected(i), "bar {i}");
         }
+    }
+
+    /// The chart paints values below zero in the colour given to `with_colors` or saved as Below
+    /// zero, while default, factory, recoloured and older saved studies keep one line colour.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn sign_colours_paint_below_zero_and_defaults_stay_one_colour() {
+        use crate::model::BarData;
+        use crate::studies::{ConfiguredStudy, IndicatorFactory, InputValue, StudyTemplate};
+        use crate::widget::{Chart, SeriesId, test_frames::shapes};
+        use chrono::{TimeZone, Utc};
+        use egui::Shape;
+        use egui::epaint::ColorMode;
+
+        let data: Vec<Bar> = [11.5, 11.5, 10.5, 10.5, 11.5, 11.5]
+            .into_iter()
+            .enumerate()
+            .map(|(day, close)| {
+                let time = Utc
+                    .timestamp_opt(1_700_000_000 + day as i64 * 86_400, 0)
+                    .unwrap();
+                Bar::new(time, close, 12.0, 10.0, close, 1000.0)
+            })
+            .collect();
+        // CMF(1) is (2 * close - high - low) / (high - low).
+        let mut cmf = ChaikinMoneyFlow::new(1);
+        cmf.calculate(&data);
+        assert_eq!(
+            (0..6)
+                .map(|bar| cmf.values().value(0, bar))
+                .collect::<Vec<_>>(),
+            [0.5, 0.5, -0.5, -0.5, 0.5, 0.5].map(Some)
+        );
+        let [a, b, c] = [
+            Color32::from_rgb(10, 200, 10),
+            Color32::from_rgb(200, 10, 10),
+            Color32::from_rgb(10, 10, 200),
+        ];
+        let green = palette::DARK_GREEN;
+        let boxed = |study: ChaikinMoneyFlow| -> Box<dyn Indicator> { Box::new(study) };
+        let mut factory = IndicatorFactory::new().create("CMF").unwrap();
+        factory.set_input("period", InputValue::Length(1)).unwrap();
+        // Saved before the line had a below-zero state, with the line colour edited to `c`.
+        let older: StudyTemplate = serde_json::from_str(
+            r#"{"name":"CMF","inputs":[["period",{"Length":1}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}],["closes_only",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChaikinMoneyFlow.html","plots":[{"color":[10,10,200,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[4,10,4,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        )
+        .unwrap();
+        let saved = StudyTemplate::from_study(&ConfiguredStudy::new(boxed(
+            ChaikinMoneyFlow::new(1).with_colors(a, b),
+        )));
+        let saved: StudyTemplate =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let rows = vec![
+            (
+                "with colours",
+                boxed(ChaikinMoneyFlow::new(1).with_colors(a, b)),
+                false,
+                [a, b],
+            ),
+            (
+                "default",
+                boxed(ChaikinMoneyFlow::new(1)),
+                false,
+                [green; 2],
+            ),
+            ("factory", factory, false, [green; 2]),
+            ("recoloured", boxed(ChaikinMoneyFlow::new(1)), true, [c; 2]),
+            ("older save", older.create().unwrap(), false, [c; 2]),
+            ("saved colours", saved.create().unwrap(), false, [a, b]),
+        ];
+        let mut failures = Vec::new();
+        for (row, study, recolour, [above, below]) in rows {
+            let mut chart = Chart::new(BarData::from_bars(data.clone()));
+            assert!(chart.set_series_visible(SeriesId::MAIN, false));
+            let id = chart.add_indicator(study);
+            if recolour {
+                chart.indicator_mut(id).unwrap().set_color(0, c);
+            }
+            let paths: Vec<(Color32, Vec<f32>)> =
+                shapes(&egui::Context::default(), &mut chart, 0.0, Vec::new())
+                    .into_iter()
+                    .filter_map(|shape| match shape {
+                        Shape::Path(path) if path.points.len() > 1 => match path.stroke.color {
+                            ColorMode::Solid(color) if [a, b, c, green].contains(&color) => {
+                                Some((color, path.points.iter().map(|point| point.y).collect()))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+            let ys = || paths.iter().flat_map(|(_, ys)| ys.iter().copied());
+            let high = ys().fold(f32::INFINITY, f32::min);
+            let low = ys().fold(f32::NEG_INFINITY, f32::max);
+            let reaches = |color, y| paths.iter().any(|(c, ys)| *c == color && ys.contains(&y));
+            let runs_along = |color, y| {
+                paths
+                    .iter()
+                    .any(|(c, ys)| *c == color && ys.windows(2).any(|pair| pair == [y, y]))
+            };
+            let painted = reaches(above, high)
+                && reaches(below, low)
+                && if above == below {
+                    paths.iter().all(|(color, _)| *color == above)
+                } else {
+                    !runs_along(above, low) && !runs_along(below, high)
+                };
+            if !painted {
+                failures.push((row, paths));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 }

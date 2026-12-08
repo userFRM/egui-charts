@@ -640,6 +640,12 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             vec![(Length(1), false), (Length(2), true)],
         ),
         (
+            "CMF",
+            "period",
+            "Length",
+            vec![(Length(0), false), (Length(1), true)],
+        ),
+        (
             "Volatility Stop",
             "multiplier",
             "Multiplier",
