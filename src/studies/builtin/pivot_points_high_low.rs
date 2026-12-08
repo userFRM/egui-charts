@@ -397,11 +397,7 @@ impl Indicator for PivotPointsHighLow {
     }
 
     fn plot_text(&self, line: usize, bar: usize) -> Option<String> {
-        if !self
-            .labelled_from
-            .get(line)
-            .is_some_and(|&from| bar >= from)
-        {
+        if self.labelled_from.get(line).is_none_or(|&from| bar < from) {
             return None;
         }
         let value = self.values.value(line, bar)?;
