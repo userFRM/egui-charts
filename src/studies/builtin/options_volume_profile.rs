@@ -16,6 +16,7 @@ use crate::studies::{
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use egui::Color32;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -27,6 +28,9 @@ struct CachedProfile {
     day: Option<NaiveDate>,
     supplied: Option<Arc<OptionExposure>>,
     exposure: Option<Arc<ExposureProfile>>,
+    zero_gamma: Option<f64>,
+    turnover_available: bool,
+    provider_only: bool,
     walls: [Option<f64>; 2],
     net: Option<f64>,
     ratio: Option<f64>,
@@ -49,6 +53,7 @@ struct CachedProfile {
 
 /// Every measure, in the order a chain that reports them all lists them.
 const MEASURES: [&str; 3] = ["Volume", "Open interest", "Gamma exposure"];
+const TURNOVER: &str = "Session volume (turnover)";
 
 /// The most listed strikes Strikes around price draws on each side of the price.
 const MAX_STRIKES_AROUND: usize = 1_000;
@@ -182,6 +187,7 @@ pub struct OptionsVolumeProfile {
     expiry_bars: Vec<(NaiveDate, usize)>,
     open_interest: Cell<bool>,
     gamma: Cell<bool>,
+    turnover: bool,
     // The Sides choice of each of MEASURES, as its input lists it.
     sides: [usize; 3],
     put_call: bool,
@@ -203,6 +209,7 @@ pub struct OptionsVolumeProfile {
     waiting_inputs: RefCell<Vec<(String, InputValue)>>,
     expected_move: bool,
     move_iv: bool,
+    expiry_instants: BTreeMap<NaiveDate, DateTime<Utc>>,
     as_of: Option<DateTime<Utc>>,
     last_close: Option<f64>,
     symbol: String,
@@ -265,6 +272,7 @@ impl OptionsVolumeProfile {
             expiry_bars: Vec::new(),
             open_interest: Cell::new(false),
             gamma: Cell::new(false),
+            turnover: false,
             sides: SIDES.map(|(.., default)| default),
             put_call: true,
             show_values: false,
@@ -279,6 +287,7 @@ impl OptionsVolumeProfile {
             waiting_inputs: RefCell::default(),
             expected_move: false,
             move_iv: false,
+            expiry_instants: BTreeMap::new(),
             as_of: None,
             last_close: None,
             symbol,
@@ -300,9 +309,11 @@ impl OptionsVolumeProfile {
     /// their combined intrinsic payout over listed strikes, choosing the lower strike on ties.
     /// Rows are as tall as the largest common divisor of the selected strikes, so each strike
     /// is a row centre, and coarser only where the 10,000-row limit requires.
-    /// Gamma uses [`OptionExposure::gamma`]. Missing contracts are counted in the readout.
-    /// Attach a provider observation with [`Self::with_exposure`]; its signs and net values
-    /// take precedence, even if empty.
+    /// Gamma defaults to [`OptionExposure::gamma`], or the signs and values of a provider
+    /// observation attached with [`Self::with_exposure`]. Session volume (turnover) weights each
+    /// contract's snapshot gamma by contracts traded instead of open interest. Only the bars
+    /// and their readouts change: walls keep the original exposure source, and zero gamma is
+    /// provider-only. Missing inputs are not zero; turnover is not a measure of dealer positions.
     /// Each measure keeps its own Sides choice: volume and open interest draw split call and
     /// put bars by default, or calls minus puts, calls plus puts, calls plus puts by
     /// expiration, each expiration a segment of its strike's row in a colour of its own, named
@@ -351,7 +362,8 @@ impl OptionsVolumeProfile {
     /// A historical fallback bar has closed when its successor opens by the query's `as_of`;
     /// the last bar is eligible from its own opening time. Option last trades
     /// never replace missing bid/ask mids.
-    /// A date cutoff uses the last selected expiry. Dates end at the next UTC midnight.
+    /// A date cutoff uses the last selected expiry. Unless the host sets its exact UTC cutoff
+    /// with [`Self::with_expiry_instant`], that expiry ends at the next UTC midnight.
     /// Nearest-expiry selection and band ageing follow UTC time for live chains and the
     /// chain query's `as_of` instant for historical ones.
     /// Missing inputs or an expired date remove both bounds and their expiry/method label.
@@ -399,6 +411,7 @@ impl OptionsVolumeProfile {
             expiry_bars: Vec::new(),
             open_interest: Cell::new(false),
             gamma: Cell::new(false),
+            turnover: false,
             sides: SIDES.map(|(.., default)| default),
             put_call: true,
             show_values: true,
@@ -413,6 +426,7 @@ impl OptionsVolumeProfile {
             waiting_inputs: RefCell::default(),
             expected_move: false,
             move_iv: false,
+            expiry_instants: BTreeMap::new(),
             symbol,
             matching_symbol: true,
             config,
@@ -433,6 +447,24 @@ impl OptionsVolumeProfile {
             ],
             visible: true,
         })
+    }
+
+    /// Set the exact UTC cutoff of the expected move for one listed expiry. Call again for
+    /// another expiry or to replace its cutoff. This does not change how expiries are selected
+    /// or where their profiles are drawn. Unspecified dates still end at the next UTC midnight.
+    /// Returns `None` for a volume-only profile or a date not listed by the chain profile.
+    pub fn with_expiry_instant(
+        mut self,
+        expiry: NaiveDate,
+        instant: DateTime<Utc>,
+    ) -> Option<Self> {
+        let ProfileSource::Chain(_, dates) = &self.source else {
+            return None;
+        };
+        dates.binary_search(&expiry).ok()?;
+        self.expiry_instants.insert(expiry, instant);
+        self.cache.get_mut().move_time = None;
+        Some(self)
     }
 
     /// Prefer this shared gamma subscription over the chain's computed gamma once it answers.
@@ -536,6 +568,7 @@ impl OptionsVolumeProfile {
                             .as_ref()
                             .is_some_and(|profile| !profile.rows.is_empty())
                             || cache.supplied.is_some()
+                            || cache.turnover_available
                             || self.gamma.get()
                     }
                     _ => false,
@@ -601,12 +634,31 @@ impl OptionsVolumeProfile {
                     }
                     _ => dates.first().copied(),
                 };
-                if self.expected_move && (!same_rows || cache.move_time != Some(now.timestamp())) {
-                    cache.expected_move = move_expiry.and_then(|date| {
-                        expected_move(&rows, date, now, self.move_iv, self.last_close)
-                            .map(|band| (date, band))
+                if self.expected_move {
+                    let active = move_expiry.and_then(|date| {
+                        let end =
+                            self.expiry_instants.get(&date).copied().or_else(|| {
+                                Some(date.succ_opt()?.and_hms_opt(0, 0, 0)?.and_utc())
+                            })?;
+                        (now < end).then_some((date, end))
                     });
-                    cache.move_time = Some(now.timestamp());
+                    if let Some((date, end)) = active {
+                        if !same_rows || cache.move_time != Some(now.timestamp()) {
+                            cache.expected_move = expected_move(
+                                &rows,
+                                date,
+                                end - now,
+                                self.move_iv,
+                                self.last_close,
+                            )
+                            .map(|band| (date, band));
+                            cache.move_time = Some(now.timestamp());
+                        }
+                    } else {
+                        // The cutoff can fall inside the cached second, even without new quotes.
+                        cache.expected_move = None;
+                        cache.move_time = None;
+                    }
                 }
                 let supplied = self
                     .exposure
@@ -639,9 +691,11 @@ impl OptionsVolumeProfile {
                         .filter(|row| dates.binary_search(&row.expiry).is_ok())
                         .collect()
                 };
-                let exposure_of = |dates: &[NaiveDate], selected: &[&OptionQuote]| {
+                let exposure_of = |dates: &[NaiveDate],
+                                   selected: &[&OptionQuote],
+                                   turnover: bool| {
                     if dates.is_empty() {
-                        return None;
+                        return (None, [None; 2], None);
                     }
                     let snapshot = if let Some(supplied) = &supplied {
                         let mut snapshot = (**supplied).clone();
@@ -657,12 +711,35 @@ impl OptionsVolumeProfile {
                             .ok()
                             .flatten()
                     };
-                    snapshot.and_then(|snapshot| exposure_profile(snapshot, supplied.is_some()))
+                    let reference = snapshot.and_then(|s| exposure_profile(s, supplied.is_some()));
+                    let walls = exposure_walls(reference.as_ref());
+                    let zero = reference.as_ref().and_then(|p| p.snapshot.zero_gamma);
+                    let display = if turnover {
+                        turnover_profile(selected)
+                    } else {
+                        reference
+                    };
+                    (display.map(Arc::new), walls, zero)
                 };
                 let selected = selected_of(&dates);
-                cache.exposure = exposure_of(&dates, &selected);
+                cache.awaiting_chain = selected.is_empty();
+                cache.volume_available =
+                    !selected.is_empty() && selected.iter().all(|row| row.volume.is_some());
+                cache.interest_available =
+                    !selected.is_empty() && selected.iter().all(|row| row.open_interest.is_some());
+                cache.turnover_available = selected.iter().any(|row| turnover_known(row));
+                // A feed may list contracts without supplying any chain Greeks.
+                cache.provider_only =
+                    supplied.is_some() && selected.iter().all(|row| row.gamma.is_none());
+                let turnover = self.turnover
+                    && !cache.provider_only
+                    && (self.gamma.get() || !cache.volume_available && !cache.interest_available);
+                (cache.exposure, cache.walls, cache.zero_gamma) =
+                    exposure_of(&dates, &selected, turnover);
                 cache.net = cache.exposure.as_ref().and_then(|snapshot| {
-                    if snapshot.rows.is_empty() {
+                    if snapshot.rows.is_empty()
+                        || turnover && snapshot.snapshot.missing_contracts != 0
+                    {
                         return None;
                     }
                     snapshot
@@ -672,12 +749,6 @@ impl OptionsVolumeProfile {
                         .sum::<Option<f64>>()
                         .filter(|net| net.is_finite())
                 });
-                cache.walls = exposure_walls(cache.exposure.as_deref());
-                cache.awaiting_chain = selected.is_empty();
-                cache.volume_available =
-                    !selected.is_empty() && selected.iter().all(|row| row.volume.is_some());
-                cache.interest_available =
-                    !selected.is_empty() && selected.iter().all(|row| row.open_interest.is_some());
                 cache.pain_available =
                     cache.interest_available && selected.iter().all(|row| row.multiplier.is_some());
                 cache.pain = if self.max_pain.get() && cache.pain_available {
@@ -753,7 +824,11 @@ impl OptionsVolumeProfile {
                     .into_iter()
                     .map(|(bar, dates)| {
                         let selected = selected_of(&dates);
-                        let exposure = gamma.then(|| exposure_of(&dates, &selected)).flatten();
+                        let (exposure, gamma_walls, _) = if gamma {
+                            exposure_of(&dates, &selected, turnover)
+                        } else {
+                            (None, [None; 2], None)
+                        };
                         let figures = figures_of(&selected, exposure.as_deref());
                         let profile = rows_of(&dates, &selected, &figures, exposure.as_ref()).map(
                             |mut profile| {
@@ -768,7 +843,7 @@ impl OptionsVolumeProfile {
                                 if walls {
                                     profile.walls = Some(OptionWalls {
                                         strikes: if gamma {
-                                            exposure_walls(exposure.as_deref())
+                                            gamma_walls
                                         } else {
                                             option_walls(&figures)
                                         },
@@ -838,14 +913,10 @@ fn strike_window(
 fn expected_move(
     rows: &[OptionQuote],
     expiry: NaiveDate,
-    now: DateTime<Utc>,
+    remaining: chrono::TimeDelta,
     implied: bool,
     last_close: Option<f64>,
 ) -> Option<[f64; 2]> {
-    let end = expiry.succ_opt()?.and_hms_opt(0, 0, 0)?.and_utc();
-    if now >= end {
-        return None;
-    }
     let price = underlying_price(rows, expiry).or(last_close)?;
     let rows = || rows.iter().filter(|row| row.expiry == expiry);
     let strike = rows()
@@ -870,7 +941,7 @@ fn expected_move(
             (Some(a), Some(b)) => a * 0.5 + b * 0.5,
             (a, b) => a.or(b)?,
         };
-        let days = (end - now).num_milliseconds() as f64 / 86_400_000.0;
+        let days = remaining.as_seconds_f64() / 86_400.0;
         price * iv * (days / 365.0).sqrt()
     } else {
         let mid = |row: &OptionQuote| {
@@ -885,7 +956,7 @@ fn expected_move(
 
 /// A chain snapshot's exposure by strike, with the note its readout shows: the unit, whose signs
 /// it uses, its time, the model and any missing contracts. `None` for an unrepresentable sum.
-fn exposure_profile(snapshot: OptionExposure, supplied: bool) -> Option<Arc<ExposureProfile>> {
+fn exposure_profile(snapshot: OptionExposure, supplied: bool) -> Option<ExposureProfile> {
     let rows = aggregate_exposure(&snapshot.rows, supplied)?;
     let signs = if supplied {
         "Provider signs"
@@ -906,11 +977,41 @@ fn exposure_profile(snapshot: OptionExposure, supplied: bool) -> Option<Arc<Expo
             snapshot.missing_contracts
         ));
     }
-    Some(Arc::new(ExposureProfile {
+    Some(ExposureProfile {
         snapshot,
         rows,
         note,
-    }))
+    })
+}
+
+fn turnover_known(row: &OptionQuote) -> bool {
+    row.volume.is_some()
+        && row.gamma.is_some()
+        && row.multiplier.is_some()
+        && row.underlying_price.is_some()
+}
+
+fn turnover_profile(selected: &[&OptionQuote]) -> Option<ExposureProfile> {
+    let mut snapshot = OptionExposure::weighted_gamma(selected.iter().copied(), true).ok()??;
+    snapshot.model = Some(TURNOVER.into());
+    let mut profile = exposure_profile(snapshot, false)?;
+    if profile.snapshot.missing_contracts != 0 {
+        // A known contract on the other side or in another expiry cannot fill a missing input.
+        for quote in selected.iter().filter(|row| !turnover_known(row)) {
+            if let Ok(index) = profile
+                .rows
+                .binary_search_by(|row| row.strike.total_cmp(&quote.strike))
+            {
+                let row = &mut profile.rows[index];
+                match quote.kind {
+                    OptionKind::Call => row.calls = None,
+                    OptionKind::Put => row.puts = None,
+                }
+                row.net = None;
+            }
+        }
+    }
+    Some(profile)
 }
 
 /// The strikes with the largest call and the largest put exposure in size, the lower strike on
@@ -1477,10 +1578,7 @@ impl Indicator for OptionsVolumeProfile {
         if self.gamma_selected(&cache) {
             return match line {
                 2 => cache.net,
-                5 if self.zero_gamma.get() => cache
-                    .exposure
-                    .as_ref()
-                    .and_then(|profile| profile.snapshot.zero_gamma),
+                5 if self.zero_gamma.get() => cache.zero_gamma,
                 _ => None,
             };
         }
@@ -1635,6 +1733,7 @@ impl Indicator for OptionsVolumeProfile {
             .as_ref()
             .is_some_and(|snapshot| !snapshot.rows.is_empty())
             || cache.supplied.is_some()
+            || cache.turnover_available
             || self.gamma.get()
         {
             measures.push("Gamma exposure".into());
@@ -1668,6 +1767,15 @@ impl Indicator for OptionsVolumeProfile {
                 .shown_when("measure", Vec::new()),
             );
         }
+        inputs.push(
+            StudyInput::new(
+                "gamma_weight",
+                "Weight",
+                InputValue::Choice(usize::from(self.turnover)),
+                InputKind::Choice(vec!["Open interest".into(), TURNOVER.into()]),
+            )
+            .with_default(InputValue::Choice(0)),
+        );
         for ((id, choices, default), choice) in SIDES.into_iter().zip(self.sides) {
             inputs.push(
                 StudyInput::new(
@@ -1790,6 +1898,10 @@ impl Indicator for OptionsVolumeProfile {
                 Some(measure) if listed.is_some() || measure != self.drawn_measure(&cache) => {
                     at(measure).into_iter().collect()
                 }
+                None if input.id == "gamma_weight" => at(2)
+                    .filter(|_| !cache.awaiting_chain && !cache.provider_only)
+                    .into_iter()
+                    .collect(),
                 None if matches!(input.id.as_str(), "put_call" | "show_values")
                     && listed.is_some() =>
                 {
@@ -1954,6 +2066,7 @@ impl Indicator for OptionsVolumeProfile {
             ("volume_sides", InputValue::Choice(choice)) => self.sides[0] = choice,
             ("interest_sides", InputValue::Choice(choice)) => self.sides[1] = choice,
             ("gamma_sides", InputValue::Choice(choice)) => self.sides[2] = choice,
+            ("gamma_weight", InputValue::Choice(choice)) => self.turnover = choice == 1,
             ("put_call", InputValue::Toggle(shown)) => self.put_call = shown,
             ("show_values", InputValue::Toggle(shown)) => self.show_values = shown,
             ("current_price", InputValue::Toggle(shown)) => self.current_price = shown,
@@ -2023,6 +2136,87 @@ mod tests {
         }
         fn option_exposure(&self, _: OptionExposureQuery, sink: OptionExposureSink) {
             *self.1.lock().unwrap() = Some(sink);
+        }
+    }
+
+    #[test]
+    fn expected_move_ends_at_the_selected_cutoff_for_both_methods() {
+        use chrono::TimeDelta;
+
+        let expiry = NaiveDate::from_ymd_opt(2024, 4, 1).unwrap();
+        let next = expiry.succ_opt().unwrap();
+        let exact = expiry.and_hms_milli_opt(20, 0, 0, 500).unwrap().and_utc();
+        let midnight = next.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let next_end = next.and_hms_opt(16, 0, 0).unwrap().and_utc();
+        for cutoff in [exact, midnight] {
+            for remaining in [
+                TimeDelta::hours(1),
+                TimeDelta::nanoseconds(1),
+                TimeDelta::zero(),
+                -TimeDelta::nanoseconds(1),
+            ] {
+                let as_of = cutoff - remaining;
+                let feed = ChainFeed::default();
+                let mut query = OptionChainQuery::new("SAMPLE", expiry..=next);
+                query.as_of = Some(as_of);
+                let chain = OptionChain::new(&feed, query, || {}).unwrap();
+                let rows = [expiry, next].into_iter().flat_map(|date| {
+                    [OptionKind::Call, OptionKind::Put].map(move |kind| {
+                        let mut row =
+                            OptionQuote::new(format!("{date}-{kind:?}"), date, 100.0, kind, as_of);
+                        row.underlying_price = Some(100.0);
+                        row.bid = Some(1.0);
+                        row.ask = Some(3.0);
+                        row.implied_volatility = Some(0.20);
+                        row
+                    })
+                });
+                feed.0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .push(rows.collect())
+                    .unwrap();
+                let mut study = edge_profile(chain, "SAMPLE", vec![expiry, next])
+                    .unwrap()
+                    .with_expiry_instant(next, next_end)
+                    .unwrap();
+                if cutoff == exact {
+                    study = study.with_expiry_instant(expiry, exact).unwrap();
+                }
+                study.calculate(&[Bar::new(as_of, 100.0, 101.0, 99.0, 100.0, 1.0)]);
+                study
+                    .set_input("expected_move", InputValue::Toggle(true))
+                    .unwrap();
+                // Choosing the date explicitly keeps it selected even after midnight.
+                study.set_input("expiry", InputValue::Choice(1)).unwrap();
+                for method in [0, 1] {
+                    study
+                        .set_input("move_method", InputValue::Choice(method))
+                        .unwrap();
+                    let present = remaining > TimeDelta::zero();
+                    assert_eq!(!study.fills().is_empty(), present);
+                    assert_eq!(study.plot_label().is_some(), present);
+                    let width = if method == 0 {
+                        4.0 // Call midpoint + put midpoint, independent of remaining time.
+                    } else {
+                        20.0 * (remaining.as_seconds_f64() / 31_536_000.0).sqrt()
+                    };
+                    for (line, bound) in [(6, 100.0 - width), (7, 100.0 + width)] {
+                        let value = study.plot_value(line, 0);
+                        if present {
+                            assert!((value.unwrap() - bound).abs() < 1e-10);
+                        } else {
+                            assert_eq!(value, None);
+                        }
+                    }
+                }
+                // Through date uses the last selected expiry, never the nearer cutoff.
+                study.set_input("expiry", InputValue::Choice(3)).unwrap();
+                let width = 20.0 * ((next_end - as_of).as_seconds_f64() / 31_536_000.0).sqrt();
+                assert!((study.plot_value(7, 0).unwrap() - 100.0 - width).abs() < 1e-10);
+            }
         }
     }
 
@@ -2290,6 +2484,152 @@ mod tests {
         study.set_chart_symbol("OTHER");
         assert_eq!(study.plot_value(7, 0), None);
         assert!(study.plot_label().is_none());
+    }
+
+    #[test]
+    fn turnover_weights_display_not_walls_or_provider_levels() {
+        use InputValue::Choice;
+        use OptionKind::{Call, Put};
+        let feed = ChainFeed::default();
+        let expiry = Utc::now().date_naive().succ_opt().unwrap();
+        let time = expiry.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let query = OptionChainQuery::new("SAMPLE", expiry..=expiry);
+        let chain = OptionChain::new(&feed, query, || {}).unwrap();
+        let sink = feed.0.lock().unwrap().clone().unwrap();
+        let mut rows: Vec<_> = [
+            (100.0, Call, 0.02, 10.0, 2.0),
+            (100.0, Put, 0.02, 5.0, 20.0),
+            (105.0, Call, 0.01, 3.0, 22.0),
+            (105.0, Put, 0.01, 7.0, 1.0),
+        ]
+        .into_iter()
+        .map(|(strike, kind, gamma, interest, volume)| {
+            let mut row =
+                OptionQuote::new(format!("{strike}-{kind:?}"), expiry, strike, kind, time);
+            row.underlying_price = Some(100.0);
+            row.multiplier = Some(100.0);
+            row.gamma = Some(gamma);
+            row.open_interest = Some(interest);
+            row.volume = Some(volume);
+            row
+        })
+        .collect();
+        sink.push(rows.clone()).unwrap();
+        let factory = profile_factory(chain.clone(), vec![expiry]);
+        let mut study = edge_profile(chain, "SAMPLE", vec![expiry]).unwrap();
+        study.set_input("measure", Choice(2)).unwrap();
+        let bars = [Bar::new(time, 100.0, 105.0, 100.0, 100.0, 1.0)];
+        study.calculate(&bars);
+        // Every expected notional is a whole currency unit; allow only floating-point roundoff.
+        let whole = |value: f64| {
+            assert!((value - value.round()).abs() < 1e-9);
+            value.round()
+        };
+        let strikes = |study: &dyn Indicator| {
+            let plot = study.volume_profiles(0..1).remove(0);
+            plot.profile
+                .exposure
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.strike,
+                        r.calls.map(whole),
+                        r.puts.map(whole),
+                        r.net.map(whole),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let levels = |study: &dyn Indicator| [3, 4, 5].map(|i| study.plot_value(i, 0));
+        let walls = [Some(100.0), Some(100.0), None];
+        assert_eq!(
+            strikes(&study),
+            [
+                (100.0, Some(2000.0), Some(-1000.0), Some(1000.0)),
+                (105.0, Some(300.0), Some(-700.0), Some(-400.0)),
+            ]
+        );
+        assert_eq!(study.plot_value(2, 0).map(whole), Some(600.0));
+        assert_eq!(levels(&study), walls);
+        let turnover = [
+            (100.0, Some(400.0), Some(-4000.0), Some(-3600.0)),
+            (105.0, Some(2200.0), Some(-100.0), Some(2100.0)),
+        ];
+        study.set_input("gamma_weight", Choice(1)).unwrap();
+        for sides in [0, 1] {
+            study.set_input("gamma_sides", Choice(sides)).unwrap();
+            assert_eq!(strikes(&study), turnover);
+            assert_eq!(study.plot_value(2, 0), Some(-1500.0));
+            assert_eq!(levels(&study), walls);
+        }
+        let saved = crate::studies::StudyTemplate::from_study(&study);
+        assert_eq!(strikes(&*saved.create_with(&factory).unwrap()), turnover);
+        study.set_input("layout", Choice(1)).unwrap();
+        let plot = study.volume_profiles(0..1).remove(0);
+        assert_eq!(
+            plot.profile.walls.as_ref().unwrap().strikes,
+            [Some(100.0); 2]
+        );
+        assert_eq!(strikes(&study), turnover);
+        study.set_input("layout", Choice(0)).unwrap();
+        study.set_input("measure", Choice(0)).unwrap();
+        let plot = study.volume_profiles(0..1).remove(0);
+        assert_eq!(plot.profile.up(), [2.0, 22.0]);
+        assert_eq!(plot.profile.down(), [20.0, 1.0]);
+        study.set_input("measure", Choice(2)).unwrap();
+
+        rows[0].volume = None;
+        rows[1].volume = Some(0.0);
+        rows[3].gamma = None;
+        sink.push(rows.clone()).unwrap();
+        assert_eq!(
+            strikes(&study),
+            [
+                (100.0, None, Some(0.0), None),
+                (105.0, Some(2200.0), None, None),
+            ]
+        );
+        assert_eq!(study.plot_value(2, 0), None);
+        assert!(study.line_names()[2].contains("2 missing contracts"));
+
+        let query = OptionExposureQuery::new("SAMPLE", expiry..=expiry, OptionExposureKind::Gamma);
+        let handle = OptionExposureHandle::new(&feed, query, || {}).unwrap();
+        study = study.with_exposure(handle).unwrap();
+        let mut row = OptionExposureRow::new(expiry, 105.0);
+        (row.calls, row.puts, row.net) = (Some(-4.0), Some(2.0), Some(13.0));
+        let mut provider =
+            OptionExposure::new(OptionExposureKind::Gamma, time, "host units", vec![row]);
+        provider.zero_gamma = Some(102.0);
+        feed.1
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .push(provider)
+            .unwrap();
+        study
+            .set_input("zero_gamma", InputValue::Toggle(true))
+            .unwrap();
+        let provided = [(105.0, Some(-4.0), Some(2.0), Some(13.0))];
+        let references = [Some(105.0), Some(105.0), Some(102.0)];
+        assert_eq!(levels(&study), references);
+        assert_eq!(strikes(&study)[1].1, Some(2200.0));
+        study.set_input("gamma_weight", Choice(0)).unwrap();
+        assert_eq!(strikes(&study), provided);
+        study.set_input("gamma_weight", Choice(1)).unwrap();
+        rows.iter_mut().for_each(|quote| quote.gamma = None);
+        for quotes in [rows, Vec::new()] {
+            sink.push(quotes).unwrap();
+            let inputs = study.inputs();
+            let weight = inputs.iter().find(|i| i.id == "gamma_weight").unwrap();
+            assert!(!weight.is_shown(&inputs));
+            assert_eq!(strikes(&study), provided);
+            assert_eq!(study.plot_value(2, 0), Some(13.0));
+            assert_eq!(levels(&study), references);
+        }
     }
 
     /// The four contracts in the issue give +5/-6 net, and walls at 100/110; a later

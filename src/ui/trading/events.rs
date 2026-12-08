@@ -8,8 +8,8 @@ use crate::chart::TradingLineAction;
 use crate::data::FeedError;
 use crate::localization as l10n;
 use crate::model::{
-    OrderId, OrderPreview, OrderRequest, OrderStatus, OrderType, Position, TimeInForce,
-    TradingRules,
+    Capabilities, OrderId, OrderPreview, OrderRequest, OrderStatus, OrderType, Position,
+    TimeInForce, TradingRules,
 };
 use crate::services::{AccountEvent, HistoryKind, HistoryPage};
 use crate::ui_kit::notifications::{Toast, ToastKind, Toasts};
@@ -163,27 +163,9 @@ impl Trading {
         }
     }
 
-    pub(super) fn apply(
-        &mut self,
-        ctx: &egui::Context,
-        mut event: AccountEvent,
-        toasts: &mut Toasts,
-    ) {
+    pub(super) fn apply(&mut self, ctx: &egui::Context, event: AccountEvent, toasts: &mut Toasts) {
         if !valid_event(&event) {
             return;
-        }
-        if let AccountEvent::Account(account) = &mut event
-            && account.capabilities.read_only
-        {
-            // All trading surfaces, including pending edits and orders waiting for rules,
-            // see the same effective permissions. The account stream and its history stay live.
-            account.capabilities = crate::model::Capabilities {
-                read_only: true,
-                ..Default::default()
-            };
-            self.ticket.open = false;
-            self.quoted = None;
-            self.calculator = None;
         }
         // What the broker pushes while connecting or not live restates the account: only what
         // happens on a live stream is news.
@@ -195,38 +177,10 @@ impl Trading {
         self.account_panel.record(&event);
         match event {
             AccountEvent::Account(account) => {
-                for (key, position, order, purpose) in std::mem::take(&mut self.placing) {
-                    let sent = Sent::Place(order, purpose);
-                    if let Some(reason) = sent.refused(&account.capabilities) {
-                        self.refuse(sent, reason);
-                    } else if let Sent::Place(order, _) = sent {
-                        self.placing.push((key, position, order, purpose));
-                    }
-                }
-                if !account.capabilities.preview {
-                    self.preview = None;
-                }
-                if matches!(self.pending, Some(TradingLineAction::Modify(_, _)))
-                    && !account.capabilities.modify
-                    || matches!(self.pending, Some(TradingLineAction::Close(_)))
-                        && (!account.capabilities.close
-                            || self.close_quantity.is_some() && !account.capabilities.partial_close)
-                    || matches!(self.pending, Some(TradingLineAction::Reverse(_)))
-                        && !account.capabilities.reverse
-                    || matches!(&self.pending,
-                        Some(TradingLineAction::Exit(_, exit))
-                        if !account.capabilities.position_exits
-                            || !account.capabilities.accepts(&exit.order_type))
-                {
-                    self.pending = None;
-                }
-                if !account.capabilities.position_exits
-                    || !account.capabilities.limit && !account.capabilities.stop
-                {
-                    self.protecting = None;
-                }
+                self.update_capabilities(account.capabilities);
                 self.account = Some(account);
             }
+            AccountEvent::Capabilities(capabilities) => self.update_capabilities(capabilities),
             AccountEvent::Order(order) => {
                 if matches!(&self.pending,
                     Some(TradingLineAction::Cancel(old) | TradingLineAction::Modify(old, _))
@@ -494,6 +448,47 @@ impl Trading {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Both report forms replace the same permissions, including for actions already in flight.
+    fn update_capabilities(&mut self, mut caps: Capabilities) {
+        if caps.read_only {
+            caps = Capabilities {
+                read_only: true,
+                ..Default::default()
+            };
+            self.ticket.open = false;
+            self.pending = None;
+            self.quoted = None;
+            self.calculator = None;
+        }
+        self.capabilities = Some(caps);
+        for (key, position, order, purpose) in std::mem::take(&mut self.placing) {
+            let sent = Sent::Place(order, purpose);
+            if let Some(reason) = sent.refused(&caps) {
+                self.refuse(sent, reason);
+            } else if let Sent::Place(order, _) = sent {
+                self.placing.push((key, position, order, purpose));
+            }
+        }
+        if !caps.preview {
+            self.preview = None;
+        }
+        if !caps.modify {
+            self.account_panel.editing = None;
+        }
+        if matches!(self.pending, Some(TradingLineAction::Modify(_, _))) && !caps.modify
+            || matches!(self.pending, Some(TradingLineAction::Close(_)))
+                && (!caps.close || self.close_quantity.is_some() && !caps.partial_close)
+            || matches!(self.pending, Some(TradingLineAction::Reverse(_))) && !caps.reverse
+            || matches!(&self.pending, Some(TradingLineAction::Exit(_, exit))
+                if !caps.position_exits || !caps.accepts(&exit.order_type))
+        {
+            self.pending = None;
+        }
+        if !caps.position_exits || !caps.limit && !caps.stop {
+            self.protecting = None;
         }
     }
 
@@ -1811,6 +1806,48 @@ mod tests {
             assert_eq!(details.quantity, "10");
             assert!(!details.executed);
         }
+    }
+
+    #[test]
+    fn permissions_and_financial_reports_share_only_the_current_stream() {
+        let ctx = egui::Context::default();
+        let mut toasts = Toasts::new();
+        let mut trading = Trading::default();
+        let broker = Arc::new(Recorder {
+            state_only: true,
+            ..Default::default()
+        });
+        trading.set_service(broker.clone());
+        trading.poll(&ctx, &mut toasts);
+        let writable = Capabilities {
+            market: true,
+            ..Default::default()
+        };
+        let read_only = Capabilities {
+            read_only: true,
+            ..Default::default()
+        };
+        let report = |cash| AccountEvent::Account(Account::new("USD", cash, writable));
+        trading.apply(&ctx, report(25.0), &mut toasts);
+        trading.apply(&ctx, AccountEvent::Capabilities(read_only), &mut toasts);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            trading.apply(&ctx, report(invalid), &mut toasts);
+            assert_eq!(trading.capabilities(), read_only);
+            assert_eq!(trading.account.as_ref().unwrap().balance, 25.0);
+        }
+        trading.apply(&ctx, report(0.0), &mut toasts);
+        assert_eq!(trading.capabilities(), writable);
+        assert_eq!(trading.account.as_ref().unwrap().balance, 0.0);
+
+        trading.listen();
+        trading.poll(&ctx, &mut toasts);
+        assert_eq!(trading.capabilities(), Capabilities::default());
+        assert!(trading.account.is_none());
+        trading.apply(&ctx, AccountEvent::Capabilities(read_only), &mut toasts);
+        trading.set_service(broker);
+        trading.poll(&ctx, &mut toasts);
+        assert_eq!(trading.capabilities(), Capabilities::default());
+        assert!(trading.account.is_none());
     }
 
     #[test]
