@@ -39,6 +39,9 @@
 //! Strong Sell  score < -0.5
 //! ```
 //!
+//! Alerts fire when the summary crosses under -0.1 (Sell), over 0.1 (Buy), under -0.5 (Strong
+//! Sell) or over 0.5 (Strong Buy).
+//!
 //! The six outputs are the moving-average, oscillator and summary scores followed by their
 //! coverages; the coverages are hidden by default. The rating basis decides which groups the
 //! summary averages: both by default, or only the moving averages or only the oscillators.
@@ -881,6 +884,36 @@ impl Indicator for TechnicalRatings {
 
     fn table(&self) -> Option<&StudyTable> {
         Some(&self.table)
+    }
+
+    fn alert_conditions(&self) -> Vec<String> {
+        ["Sell", "Buy", "Strong Sell", "Strong Buy"]
+            .map(str::to_owned)
+            .into()
+    }
+
+    /// Sell, Buy, Strong Sell and Strong Buy: the summary crossing under -0.1, over 0.1, under
+    /// -0.5 and over 0.5 on the bar where it does. A value on a threshold has not crossed it.
+    fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
+        let (level, over) = match condition {
+            0 => (-0.1, false),
+            1 => (0.1, true),
+            2 => (-0.5, false),
+            3 => (0.5, true),
+            _ => return None,
+        };
+        let value = self.values.value(2, bar)?;
+        let before = self.values.value(2, bar.checked_sub(1)?)?;
+        Some(if over {
+            before <= level && value > level
+        } else {
+            before >= level && value < level
+        })
+    }
+
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        let name = self.alert_conditions().into_iter().nth(condition)?;
+        Some(format!("Ratings changed to \"{name}\""))
     }
 
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
@@ -1912,6 +1945,37 @@ mod tests {
                 assert_eq!(study.values().value(line, 7), Some(want));
             }
         }
+    }
+
+    /// Each alert holds on the bar where the summary crosses its threshold, never on a bar
+    /// without a previous value. Summaries from bar 1: 0.1, 0.2, 0.2, 0.5, 0.6, -0.5, -0.6, 0.0,
+    /// 0.11; bar 0 has none.
+    #[test]
+    fn alerts_fire_on_the_bar_the_summary_crosses_a_threshold() {
+        let mut study = TechnicalRatings::new();
+        study.values.push(IndicatorValue::None);
+        for summary in [0.1, 0.2, 0.2, 0.5, 0.6, -0.5, -0.6, 0.0, 0.11] {
+            study.values.push_lines(&[0.0, 0.0, summary, 1.0, 1.0, 1.0]);
+        }
+        assert_eq!(
+            study.alert_conditions(),
+            ["Sell", "Buy", "Strong Sell", "Strong Buy"]
+        );
+        let fired: Vec<Vec<usize>> = (0..4)
+            .map(|condition| {
+                (0..10)
+                    .filter(|&bar| study.alert_condition(condition, bar) == Some(true))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(fired, [vec![6], vec![2, 9], vec![7], vec![5]]);
+        assert!((0..4).all(|condition| study.alert_condition(condition, 1).is_none()));
+        assert_eq!(study.alert_condition(4, 5), None);
+        assert_eq!(
+            study.alert_condition_message(1).as_deref(),
+            Some("Ratings changed to \"Buy\"")
+        );
+        assert_eq!(study.alert_condition_message(4), None);
     }
 
     /// A new study guides the strong thresholds dashed and the score's limits solid, in the buy
