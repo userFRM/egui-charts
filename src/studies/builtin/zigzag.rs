@@ -51,7 +51,8 @@ impl ZigZagChange {
 }
 
 /// One swing pivot in source-bar order. The last confirmed pivot can still give way to a more
-/// extreme one of its side, and a projected pivot after it can move or disappear.
+/// extreme one of its side, and the projected pivots after it can move, disappear or take its
+/// place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ZigZagPivot {
@@ -79,9 +80,11 @@ pub struct ZigZagPivot {
 ///   differs from the last pivot's by at least `deviation_percent` of it. Pivots can be fewer
 ///   than `depth` bars apart.
 /// - With projected pivots, on by default, the latest bars, too recent to confirm a pivot, can
-///   hold a projected one: the bar of the other side that already beats the bars before it, is
-///   not passed by those after it and differs from the last pivot by the deviation. It moves or
-///   disappears as bars arrive and changes none of the confirmed pivots.
+///   hold projected ones: each bar that already beats the bars before it and is not passed by
+///   those after it is taken as the rule above takes a pivot. A projected pivot beyond the last
+///   confirmed one of its side takes its place, as the price passed it without first reversing
+///   by the deviation, and the line runs from the pivot before it. Projected pivots move or
+///   disappear as bars arrive and change none of the confirmed pivots.
 /// - With the extension to the last bar, on by default, a last segment runs from the last pivot,
 ///   projected or not, to the close of the latest bar whose prices in the chosen mode are finite,
 ///   straight across the bars between as a leg is. It is no pivot and has no label, and there is
@@ -90,8 +93,9 @@ pub struct ZigZagPivot {
 /// - Labels show each pivot's price and its change from the previous pivot in parentheses, as a
 ///   price difference or a percentage, with the volume of the leg that ends at it on a second
 ///   line, written with the precision chosen in the study's settings or else the instrument's
-///   volume decimals. The legs whose ends can still move, from the pivot before the last
-///   confirmed one on, are drawn dashed.
+///   volume decimals. The line after the last confirmed pivot drawn, to the projected pivots and
+///   the latest close, moves with the latest bars and is drawn dashed; the legs between
+///   confirmed pivots keep the line's pattern.
 #[derive(Clone, Debug)]
 pub struct ZigZag {
     /// Min percentage change to register a swing
@@ -121,8 +125,8 @@ pub struct ZigZag {
     extend_to_last_bar: bool,
     /// Whether the latest bars may add a projected pivot after the last confirmed one.
     projected_pivots: bool,
-    /// Whether the last of `pivots` is a projected pivot.
-    projected: bool,
+    /// How many of the last of `pivots` are projected pivots.
+    projected: usize,
     /// The instrument's price decimals and those of the study's presentation settings.
     precision: Option<usize>,
     label_precision: Option<usize>,
@@ -185,7 +189,7 @@ impl ZigZag {
             volume_labels: true,
             extend_to_last_bar: true,
             projected_pivots: true,
-            projected: false,
+            projected: 0,
             precision: None,
             label_precision: None,
             volume_decimals: None,
@@ -194,7 +198,8 @@ impl ZigZag {
     }
 
     /// The pivots the study draws, in source-bar order: the confirmed ones, then the projected
-    /// one when projected pivots are on and the latest bars hold one. Every pivot before the last
+    /// ones when projected pivots are on and the latest bars hold any. A projected pivot takes
+    /// the last confirmed one's place when the price has passed it. Every pivot before the last
     /// confirmed one is final.
     pub fn pivots(&self) -> &[ZigZagPivot] {
         &self.pivots
@@ -246,8 +251,9 @@ impl ZigZag {
         self
     }
 
-    /// Whether the latest bars, too recent to confirm a pivot, can add a projected one after the
-    /// last confirmed pivot. It is on by default and changes none of the confirmed pivots.
+    /// Whether the latest bars, too recent to confirm a pivot, can add projected ones after the
+    /// last confirmed pivot, or in its place when the price has passed it. It is on by default
+    /// and changes none of the confirmed pivots.
     pub fn with_projected_pivots(mut self, project: bool) -> Self {
         self.projected_pivots = project;
         self
@@ -374,12 +380,20 @@ impl ZigZag {
         fixed
     }
 
-    /// Resume the study's pivot detection, then add the projected pivot when there is one.
+    /// Resume the study's pivot detection, then add the projected pivots, in place of the last
+    /// confirmed one when the price has passed it.
     fn update_pivots(&mut self, data: &[Bar], from: usize) -> usize {
         // The last confirmed pivot can still give way to a more extreme one of its side.
         let fixed = self.resume(data, from, 1, Self::confirm);
-        let projection = self.projected_pivots.then(|| self.projection()).flatten();
-        self.projected = projection.is_some();
+        let (passed, projection) = if self.projected_pivots {
+            self.projection()
+        } else {
+            (false, Vec::new())
+        };
+        if passed {
+            self.pivots.pop();
+        }
+        self.projected = projection.len();
         self.pivots.extend(projection);
         fixed
     }
@@ -496,47 +510,66 @@ impl ZigZag {
         if k < 2 * half {
             return;
         }
-        let c = k - half;
-        // A bar that is both a pivot high and a pivot low holds its high.
-        for is_high in [true, false] {
-            let Some(price) = self.pivot_price(c, half, k, is_high) else {
-                continue;
-            };
-            let last = self.completed.last().copied();
-            let same_side = last.is_some_and(|(_, side)| side == is_high);
-            let registers = match last {
-                None => true,
-                // A more extreme pivot of the same side takes the last one's place.
-                Some(((_, previous), _)) if same_side => beyond(price, previous, is_high),
-                Some(((_, previous), _)) => self.reaches(price, previous, is_high),
-            };
-            if registers {
-                if same_side {
-                    self.completed.pop();
-                }
-                self.completed.push(((c, price), is_high));
-                return;
+        let last = self.completed.last().copied();
+        if let Some((pivot, same_side)) = self.register(last, k - half, half, k) {
+            if same_side {
+                self.completed.pop();
             }
+            self.completed.push(pivot);
         }
     }
 
-    /// The pivot that the latest bars, too recent to confirm one, project: the bar of the other
-    /// side than the last confirmed pivot that beats the `half` bars before it, is passed by none
-    /// after it and differs from that pivot by the deviation. Of two such bars, fewer than `half`
-    /// apart, the later would beat the earlier, so at most one qualifies.
-    fn projection(&self) -> Option<ZigZagPivot> {
-        let &((_, last), last_high) = self.completed.last()?;
+    /// The pivot that the bar at `c` in `prices` adds after `last` among the bars through `end`,
+    /// and whether it takes the place of `last`, a pivot of its side that it passes.
+    fn register(
+        &self,
+        last: Option<((usize, f64), bool)>,
+        c: usize,
+        half: usize,
+        end: usize,
+    ) -> Option<(((usize, f64), bool), bool)> {
+        // A bar that is both a pivot high and a pivot low holds its high.
+        [true, false].into_iter().find_map(|is_high| {
+            let price = self.pivot_price(c, half, end, is_high)?;
+            let same_side = last.is_some_and(|(_, side)| side == is_high);
+            let registers = match last {
+                None => true,
+                Some(((_, previous), _)) if same_side => beyond(price, previous, is_high),
+                Some(((_, previous), _)) => self.reaches(price, previous, is_high),
+            };
+            registers.then_some((((c, price), is_high), same_side))
+        })
+    }
+
+    /// The pivots that the latest bars, too recent to confirm one, project: each bar with `half`
+    /// bars before it but fewer after registers as `confirm` would register it among the bars it
+    /// has, after the last confirmed pivot and the pivots projected before it. Returns whether
+    /// the first takes the last confirmed pivot's place, which the price passed without first
+    /// reversing by the deviation, and the projected pivots. Of two bars of one side, fewer than
+    /// `half` apart, the later would beat the earlier, so each side projects one pivot at most.
+    fn projection(&self) -> (bool, Vec<ZigZagPivot>) {
+        let (mut passed, mut projected) = (false, Vec::new());
+        let Some(&(mut last)) = self.completed.last() else {
+            return (passed, projected);
+        };
         let (half, end) = (self.half(), self.prices.len() - 1);
-        let is_high = !last_high;
         // The bars with `half` bars before them but fewer after; the last pivot comes earlier.
-        ((end + 1).saturating_sub(half).max(half)..=end).find_map(|j| {
-            let price = self.pivot_price(j, half, end, is_high)?;
-            self.reaches(price, last, is_high).then(|| ZigZagPivot {
-                bar_index: self.finite[self.prices[j].0],
+        for j in (end + 1).saturating_sub(half).max(half)..=end {
+            let Some((pivot, same_side)) = self.register(Some(last), j, half, end) else {
+                continue;
+            };
+            if same_side && projected.pop().is_none() {
+                passed = true;
+            }
+            let ((point, price), is_high) = pivot;
+            projected.push(ZigZagPivot {
+                bar_index: self.finite[self.prices[point].0],
                 price,
                 is_high,
-            })
-        })
+            });
+            last = pivot;
+        }
+        (passed, projected)
     }
 
     #[cfg(feature = "drawings")]
@@ -739,11 +772,12 @@ impl Indicator for ZigZag {
         self.label_precision = precision;
     }
 
-    /// The pivot before the last confirmed one: the last confirmed pivot can still give way to a
-    /// more extreme one of its side, and a projection or an extension may follow it.
+    /// The last confirmed pivot drawn: the legs between confirmed pivots keep the line's pattern,
+    /// while the legs to projected pivots and the extension after it move with the latest bars.
     fn provisional_after(&self, line: usize) -> Option<usize> {
-        let confirmed = self.pivots.len() - usize::from(self.projected);
-        (line == 0 && confirmed > 0).then(|| self.pivots[confirmed.saturating_sub(2)].bar_index)
+        let confirmed = self.pivots.len() - self.projected;
+        let pivot = self.pivots.get(confirmed.saturating_sub(1));
+        pivot.filter(|_| line == 0).map(|pivot| pivot.bar_index)
     }
 
     fn values(&self) -> &IndicatorValues {
@@ -929,19 +963,19 @@ mod tests {
             [true, false]
         );
 
-        // From the pivot before the last confirmed one on, the legs can still move: bars 5 and 7
-        // confirm the high at bar 3 and the low at bar 5, the latest bars project a high, and bar
-        // 10 confirms the high at bar 8.
+        // From the last confirmed pivot on, the line can still move: bars 5 and 7 confirm the
+        // high at bar 3 and the low at bar 5, the latest bars project a high, and bar 10 confirms
+        // the high at bar 8.
         let mut zigzag = study();
         zigzag.calculate(&data[..5]);
         assert_eq!(zigzag.provisional_after(0), None);
         zigzag.update(&data[..8], 5);
-        assert_eq!(zigzag.provisional_after(0), Some(3));
+        assert_eq!(zigzag.provisional_after(0), Some(5));
         zigzag.update(&data, 8);
-        assert_eq!(zigzag.provisional_after(0), Some(3));
+        assert_eq!(zigzag.provisional_after(0), Some(5));
         data.push(make_bar(106.0, 104.0, 104.0));
         zigzag.update(&data, 10);
-        assert_eq!(zigzag.provisional_after(0), Some(5));
+        assert_eq!(zigzag.provisional_after(0), Some(8));
         assert_eq!(zigzag.provisional_after(1), None);
     }
 
@@ -1086,9 +1120,100 @@ mod tests {
         }
     }
 
-    /// The default study, at 5% and 10 pivot legs, finds 26, 29 and 27 pivots on three seeded
-    /// random walks of 400 bars, as the usual pivot-legs rule does, and none ends in a projected
-    /// pivot.
+    /// At 4 pivot legs and 5%, a low of 90 at bar 2 and a high of 110 at bar 5 are confirmed, and
+    /// the price reaches 120 at bar 8 without falling 5% from 110 (107 is 2.73% below it): the
+    /// projection runs from the low at bar 2 to bar 8, (120 - 90) above it, in place of the high
+    /// at bar 5, which keeps no label. The mirrored series falls from 110 to 90 and then to 80.
+    /// After the high at bar 8 a price of 100, 16.67% below 120, is projected too. Without
+    /// projected pivots the confirmed pivots stay, and the dashes start at the last one.
+    #[test]
+    fn the_projection_moves_on_past_a_passed_pivot() {
+        let rising = [100.0, 95.0, 90.0, 95.0, 100.0, 110.0, 107.0, 108.0, 120.0];
+        let falling = rising.map(|price| 200.0 - price);
+        let reversing = [rising.as_slice(), &[100.0]].concat();
+        for (name, prices, projected, pivots, labels, at_5, dashed_after) in [
+            (
+                "rising then reversing",
+                &reversing[..],
+                true,
+                &[(2, false), (8, true), (9, false)][..],
+                &[(2, "90.00"), (8, "120.00 (+30.00)"), (9, "100.00 (-20.00)")][..],
+                105.0,
+                2,
+            ),
+            (
+                "rising",
+                &rising[..],
+                true,
+                &[(2, false), (8, true)][..],
+                &[(2, "90.00"), (8, "120.00 (+30.00)")][..],
+                105.0,
+                2,
+            ),
+            (
+                "falling",
+                &falling[..],
+                true,
+                &[(2, true), (8, false)][..],
+                &[(2, "110.00"), (8, "80.00 (-30.00)")][..],
+                95.0,
+                2,
+            ),
+            (
+                "rising without projected pivots",
+                &rising[..],
+                false,
+                &[(2, false), (5, true)][..],
+                &[(2, "90.00"), (5, "110.00 (+20.00)")][..],
+                110.0,
+                5,
+            ),
+            (
+                "falling without projected pivots",
+                &falling[..],
+                false,
+                &[(2, true), (5, false)][..],
+                &[(2, "110.00"), (5, "90.00 (-20.00)")][..],
+                90.0,
+                5,
+            ),
+        ] {
+            let data: Vec<Bar> = prices.iter().map(|&p| make_bar(p, p, p)).collect();
+            let study = ZigZag::new(5.0, 4)
+                .with_projected_pivots(projected)
+                .with_extend_to_last_bar(false)
+                .with_labels(true, Some(ZigZagChange::Price), false);
+            let mut full = study.clone();
+            full.calculate(&data);
+            let mut live = study;
+            live.calculate(&data[..data.len() - 1]);
+            live.update(&data, data.len() - 1);
+            for (way, zigzag) in [("full", &full), ("live", &live)] {
+                let got: Vec<_> = (zigzag.pivots().iter())
+                    .map(|pivot| (pivot.bar_index, pivot.is_high))
+                    .collect();
+                assert_eq!(got, pivots, "{name}, {way}");
+                let got: Vec<_> = (zigzag.labels().iter())
+                    .map(|label| (label.bar, label.text.as_str()))
+                    .collect();
+                assert_eq!(got, labels, "{name}, {way}");
+                assert_eq!(zigzag.values().value(0, 5), Some(at_5), "{name}, {way}");
+                assert_eq!(
+                    zigzag.provisional_after(0),
+                    Some(dashed_after),
+                    "{name}, {way}"
+                );
+            }
+            assert_eq!(
+                format!("{:?}", live.values().to_rows()),
+                format!("{:?}", full.values().to_rows()),
+                "{name}"
+            );
+        }
+    }
+
+    /// The default study without projected pivots, at 5% and 10 pivot legs, confirms 26, 29 and
+    /// 27 pivots on three seeded random walks of 400 bars, as the usual pivot-legs rule does.
     #[test]
     fn pivot_legs_find_the_usual_pivots_on_random_walks() {
         let walk = |mut seed: u64| -> Vec<Bar> {
@@ -1150,7 +1275,7 @@ mod tests {
                 (390, true),
             ),
         ] {
-            let mut zigzag = ZigZag::default();
+            let mut zigzag = ZigZag::default().with_projected_pivots(false);
             zigzag.calculate(&walk(seed));
             let pivots: Vec<_> = (zigzag.pivots().iter())
                 .map(|pivot| (pivot.bar_index, pivot.is_high))

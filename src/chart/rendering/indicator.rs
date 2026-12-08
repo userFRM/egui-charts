@@ -1419,8 +1419,8 @@ mod tests {
 
     /// The label at the last bar reaches past the plot unless it is moved back, and the axis tags
     /// start right of the plot. The Zig Zag series has a pivot low of 100 on every bar 1 mod 4 and
-    /// a pivot high of 110 on every bar 3 mod 4: the last confirmed pivot is the low at bar 97, the
-    /// latest bars project the high at bar 99, and the last final pivot is the high at bar 95.
+    /// a pivot high of 110 on every bar 3 mod 4: the last confirmed pivot is the low at bar 97 and
+    /// the latest bars project the high at bar 99, so only the leg between them is dashed.
     #[test]
     fn study_labels_stay_in_the_plot_and_provisional_legs_are_dashed() {
         let mut chart = chart(&[100.0, 101.0], &[110.0, 111.0]);
@@ -1472,7 +1472,7 @@ mod tests {
             text.len() == 6 && rect.left() >= price.left() && rect.right() <= price.right()
         }));
         let (from, to) = (
-            chart.index_to_x(95.0).unwrap(),
+            chart.index_to_x(97.0).unwrap(),
             chart.index_to_x(99.0).unwrap(),
         );
         assert!(shapes.iter().any(|shape| matches!(
@@ -1487,6 +1487,68 @@ mod tests {
             _ => None,
         });
         assert!(solid_points.flatten().all(|point| point.x <= from + 0.5));
+
+        // Highs rise by 2 to 110 at bar 5, fall to 100 at bar 10 and rise to 110 at bar 15, lows
+        // one below: at 10 pivot legs and 5% the high at bar 5 and the low at bar 10 are
+        // confirmed, and the latest bars project the high at bar 15. The leg between the
+        // confirmed pivots stays solid; only the leg to the projected one is dashed.
+        let highs = [
+            100.0, 102.0, 104.0, 106.0, 108.0, 110.0, 108.0, 106.0, 104.0, 102.0, 100.0, 102.0,
+            104.0, 106.0, 108.0, 110.0, 108.0,
+        ];
+        for projected in [false, true] {
+            let bars = (0..highs.len())
+                .map(|i| {
+                    let time = chrono::Utc
+                        .timestamp_opt(1_700_000_000 + i as i64 * 86_400, 0)
+                        .unwrap();
+                    let (high, low) = (highs[i], highs[i] - 1.0);
+                    crate::model::Bar::new(time, low, high, low, low, 1.0)
+                })
+                .collect();
+            let mut chart = crate::widget::Chart::new(crate::model::BarData::from_bars(bars));
+            chart.add_indicator(Box::new(
+                crate::studies::ZigZag::new(5.0, 10)
+                    .with_projected_pivots(projected)
+                    .with_extend_to_last_bar(false)
+                    .with_labels(false, None, false),
+            ));
+            let ctx = Context::default();
+            let shapes = crate::widget::test_frames::shapes(&ctx, &mut chart, 0.0, Vec::new());
+            let x = |bar: f64| chart.index_to_x(bar).unwrap();
+            let solid: Vec<_> = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::Path(path)
+                        if path.stroke.color == egui::epaint::ColorMode::Solid(blue) =>
+                    {
+                        Some(&path.points)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let dashes: Vec<_> = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::LineSegment { points, stroke } if stroke.color == blue => Some(points),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                solid.iter().any(|point| (point.x - x(5.0)).abs() < 0.5)
+                    && solid.iter().any(|point| (point.x - x(10.0)).abs() < 0.5)
+                    && solid.iter().all(|point| point.x <= x(10.0) + 0.5),
+                "projected {projected}: {solid:?}"
+            );
+            assert_eq!(!dashes.is_empty(), projected, "{dashes:?}");
+            assert!(
+                dashes
+                    .iter()
+                    .all(|points| points[0].x >= x(10.0) - 0.5 && points[1].x <= x(15.0) + 0.5),
+                "projected {projected}: {dashes:?}"
+            );
+        }
     }
 
     #[test]
