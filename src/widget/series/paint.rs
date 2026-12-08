@@ -845,8 +845,12 @@ mod tests {
                     }
                     focused.expect("Tab must reach a hidden remove control")
                 } else {
-                    let (_, removes) =
-                        run(&ctx, &mut chart, 0.2, vec![Event::PointerMoved(rows[1].center())]);
+                    let (_, removes) = run(
+                        &ctx,
+                        &mut chart,
+                        0.2,
+                        vec![Event::PointerMoved(rows[1].center())],
+                    );
                     let pos = removes
                         .iter()
                         .find(|remove| second(remove))
