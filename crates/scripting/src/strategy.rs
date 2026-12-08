@@ -190,7 +190,7 @@ impl Strategy for ScriptStrategy {
         for call in outcome.orders {
             match call {
                 OrderCall::Entry {
-                    id,
+                    tag,
                     side,
                     qty,
                     limit,
@@ -202,27 +202,27 @@ impl Strategy for ScriptStrategy {
                         (None, Some(stop)) => OrderType::Stop(stop),
                         (Some(limit), Some(stop)) => OrderType::StopLimit { stop, limit },
                     };
-                    context.entry(id, side, qty, order);
+                    context.entry(tag, side, qty, order);
                 }
                 OrderCall::Exit {
-                    id,
+                    tag,
                     qty,
                     profit,
                     loss,
-                } => context.exit(id, qty, profit, loss),
+                } => context.exit(tag, qty, profit, loss),
                 OrderCall::Relative {
-                    id,
+                    tag,
                     side,
                     profit,
                     loss,
-                } => context.exit_relative(id, side, profit, loss),
+                } => context.exit_relative(tag, side, profit, loss),
                 OrderCall::Trailing {
-                    id,
+                    tag,
                     side,
                     loss,
                     activation,
                     offset,
-                } => context.exit_trailing(id, side, loss, activation, offset),
+                } => context.exit_trailing(tag, side, loss, activation, offset),
                 OrderCall::Cancel { id } => context.cancel(&id),
             }
         }

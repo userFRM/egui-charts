@@ -15,6 +15,7 @@ use ::rhai::{
 };
 use chrono::{Datelike, Timelike};
 use egui_charts::model::OrderSide;
+use egui_charts::strategies::OrderTag;
 use std::fmt::Write;
 
 /// Deepest nesting of script function calls.
@@ -602,8 +603,10 @@ pub(crate) const HELPERS: &[Helper] = &[
         name: "entry",
         group: Group::Orders,
         signature: "entry(id, side, options)",
-        summary: "An entry; options is a map of qty, the quantity, limit, a limit price, and stop, a \
-                  stop price, each optional. With a limit and a stop it is a stop-limit order.",
+        summary: "An entry; options is a map of qty, the quantity, limit, a limit price, stop, a \
+                  stop price, comment, the text its fills carry, and alert_message, the message \
+                  an alert on its fills shows, each optional. With a limit and a stop it is a \
+                  stop-limit order.",
         register: |engine, name| {
             engine.register_fn(
                 name,
@@ -630,7 +633,8 @@ pub(crate) const HELPERS: &[Helper] = &[
         group: Group::Orders,
         signature: "exit_order(id, options)",
         summary: "An exit; options is a map of qty, the quantity to close, profit, a take-profit \
-                  price, and loss, a stop-loss price, each optional.",
+                  price, loss, a stop-loss price, comment, the text its fills carry, and \
+                  alert_message, the message an alert on its fills shows, each optional.",
         register: |engine, name| {
             engine.register_fn(
                 name,
@@ -653,22 +657,31 @@ pub(crate) const HELPERS: &[Helper] = &[
                  id: ImmutableString,
                  side: ImmutableString,
                  profit: Dynamic,
-                 loss: Dynamic|
-                 -> Result<()> {
-                    let side = order_side(&context, &side)?;
-                    let profit = number(&context, "profit", &profit)?;
-                    let loss = number(&context, "loss", &loss)?;
-                    let id = id.to_string();
-                    order(
-                        &context,
-                        OrderCall::Relative {
-                            id,
-                            side,
-                            profit,
-                            loss,
-                        },
-                    );
-                    Ok(())
+                 loss: Dynamic| {
+                    relative(&context, OrderTag::new(id.as_str()), &side, &profit, &loss)
+                },
+            );
+        },
+    },
+    Helper {
+        name: "exit_relative",
+        group: Group::Orders,
+        signature: "exit_relative(id, side, profit, loss, options)",
+        summary: "exit_relative(id, side, profit, loss) with options, a map of comment, the text \
+                  its fills carry, and alert_message, the message an alert on its fills shows; \
+                  each optional.",
+        register: |engine, name| {
+            engine.register_fn(
+                name,
+                |context: NativeCallContext,
+                 id: ImmutableString,
+                 side: ImmutableString,
+                 profit: Dynamic,
+                 loss: Dynamic,
+                 options: Map| {
+                    let call = "exit_relative";
+                    let ([], tag) = order_options(&context, call, &id, [], options)?;
+                    relative(&context, tag, &side, &profit, &loss)
                 },
             );
         },
@@ -687,7 +700,30 @@ pub(crate) const HELPERS: &[Helper] = &[
                  side: ImmutableString,
                  activation: Dynamic,
                  offset: Dynamic| {
-                    trailing(&context, &id, &side, &activation, &offset, None)
+                    let tag = OrderTag::new(id.as_str());
+                    trailing(&context, tag, &side, &activation, &offset, None)
+                },
+            );
+        },
+    },
+    Helper {
+        name: "exit_trailing",
+        group: Group::Orders,
+        signature: "exit_trailing(id, side, activation, offset, options)",
+        summary: "exit_trailing(id, side, activation, offset) with options, a map of comment, the \
+                  text its fills carry, and alert_message, the message an alert on its fills \
+                  shows; each optional.",
+        register: |engine, name| {
+            engine.register_fn(
+                name,
+                |context: NativeCallContext,
+                 id: ImmutableString,
+                 side: ImmutableString,
+                 activation: Dynamic,
+                 offset: Dynamic,
+                 options: Map| {
+                    let ([], tag) = order_options(&context, "exit_trailing", &id, [], options)?;
+                    trailing(&context, tag, &side, &activation, &offset, None)
                 },
             );
         },
@@ -707,7 +743,31 @@ pub(crate) const HELPERS: &[Helper] = &[
                  activation: Dynamic,
                  offset: Dynamic,
                  loss: Dynamic| {
-                    trailing(&context, &id, &side, &activation, &offset, Some(&loss))
+                    let tag = OrderTag::new(id.as_str());
+                    trailing(&context, tag, &side, &activation, &offset, Some(&loss))
+                },
+            );
+        },
+    },
+    Helper {
+        name: "exit_trailing",
+        group: Group::Orders,
+        signature: "exit_trailing(id, side, activation, offset, loss, options)",
+        summary: "exit_trailing(id, side, activation, offset, loss) with options, a map of \
+                  comment, the text its fills carry, and alert_message, the message an alert on \
+                  its fills shows; each optional.",
+        register: |engine, name| {
+            engine.register_fn(
+                name,
+                |context: NativeCallContext,
+                 id: ImmutableString,
+                 side: ImmutableString,
+                 activation: Dynamic,
+                 offset: Dynamic,
+                 loss: Dynamic,
+                 options: Map| {
+                    let ([], tag) = order_options(&context, "exit_trailing", &id, [], options)?;
+                    trailing(&context, tag, &side, &activation, &offset, Some(&loss))
                 },
             );
         },
@@ -1338,12 +1398,12 @@ fn hold(context: &NativeCallContext, name: &str, condition: &Dynamic) -> Result<
 /// Place an entry on the strategy context.
 fn entry(context: &NativeCallContext, id: &str, side: &str, options: Map) -> Result<()> {
     let side = order_side(context, side)?;
-    let [qty, limit, stop] = order_options(context, "entry", ["qty", "limit", "stop"], options)?;
-    let id = id.to_owned();
+    let keys = ["qty", "limit", "stop"];
+    let ([qty, limit, stop], tag) = order_options(context, "entry", id, keys, options)?;
     order(
         context,
         OrderCall::Entry {
-            id,
+            tag,
             side,
             qty,
             limit,
@@ -1356,13 +1416,36 @@ fn entry(context: &NativeCallContext, id: &str, side: &str, options: Map) -> Res
 /// Place an exit on the strategy context.
 fn exit(context: &NativeCallContext, id: &str, options: Map) -> Result<()> {
     let keys = ["qty", "profit", "loss"];
-    let [qty, profit, loss] = order_options(context, "exit_order", keys, options)?;
-    let id = id.to_owned();
+    let ([qty, profit, loss], tag) = order_options(context, "exit_order", id, keys, options)?;
     order(
         context,
         OrderCall::Exit {
-            id,
+            tag,
             qty,
+            profit,
+            loss,
+        },
+    );
+    Ok(())
+}
+
+/// Place an exit at profit and loss distances from the average entry price on the strategy
+/// context.
+fn relative(
+    context: &NativeCallContext,
+    tag: OrderTag,
+    side: &str,
+    profit: &Dynamic,
+    loss: &Dynamic,
+) -> Result<()> {
+    let side = order_side(context, side)?;
+    let profit = number(context, "profit", profit)?;
+    let loss = number(context, "loss", loss)?;
+    order(
+        context,
+        OrderCall::Relative {
+            tag,
+            side,
             profit,
             loss,
         },
@@ -1375,7 +1458,7 @@ fn exit(context: &NativeCallContext, id: &str, options: Map) -> Result<()> {
 /// does.
 fn trailing(
     context: &NativeCallContext,
-    id: &str,
+    tag: OrderTag,
     side: &str,
     activation: &Dynamic,
     offset: &Dynamic,
@@ -1396,11 +1479,10 @@ fn trailing(
     let activation = distance("activation", activation, true)?;
     let offset = distance("offset", offset, false)?;
     let loss = loss.map(|loss| distance("loss", loss, false)).transpose()?;
-    let id = id.to_owned();
     order(
         context,
         OrderCall::Trailing {
-            id,
+            tag,
             side,
             loss,
             activation,
@@ -1422,27 +1504,50 @@ fn order_side(context: &NativeCallContext, side: &str) -> Result<OrderSide> {
     }
 }
 
-/// The values of the options of `call`, in the order of `keys`: `None` for one not given, and an
-/// error for a key outside `keys` or a value that is not a number.
+/// The options every order call with options takes besides its numbers: the texts its fills
+/// carry.
+const TEXTS: [&str; 2] = ["comment", "alert_message"];
+
+/// The values of the number options of `call`, in the order of `keys`, `None` for one not given,
+/// and the tag of order `id` with the `comment` and `alert_message` options as its texts; an
+/// error for a key outside `keys` and [`TEXTS`], a number option that is not a number, an int or
+/// a series, or a text that is not a string.
 fn order_options<const N: usize>(
     context: &NativeCallContext,
     call: &str,
+    id: &str,
     keys: [&str; N],
     options: Map,
-) -> Result<[Option<f64>; N]> {
+) -> Result<([Option<f64>; N], OrderTag)> {
     let mut values = [None; N];
+    let mut tag = OrderTag::new(id);
     for (key, value) in &options {
-        let Some(at) = keys.iter().position(|known| *known == key.as_str()) else {
-            let (last, first) = keys.split_last().expect("a call has options");
+        if let Some(at) = keys.iter().position(|known| *known == key.as_str()) {
+            values[at] = Some(number(context, key, value)?);
+            continue;
+        }
+        if !TEXTS.contains(&key.as_str()) {
+            let known: Vec<_> = keys.iter().chain(&TEXTS).copied().collect();
+            let (last, first) = known.split_last().expect("TEXTS is not empty");
             let known = format!("{} and {last}", first.join(", "));
             return Err(refused(
                 context,
                 format!("{call} takes the options {known}; got {key}"),
             ));
+        }
+        let Some(text) = value.read_lock::<ImmutableString>() else {
+            let kind = syntax::type_name(value);
+            return Err(refused(
+                context,
+                format!("{key} takes a string; got {kind}"),
+            ));
         };
-        values[at] = Some(number(context, key, value)?);
+        tag = match key.as_str() {
+            "comment" => tag.with_comment(text.as_str()),
+            _ => tag.with_alert_message(text.as_str()),
+        };
     }
-    Ok(values)
+    Ok((values, tag))
 }
 
 /// The value a number, an int or a series stands for on the current bar, or an error naming

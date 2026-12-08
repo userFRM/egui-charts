@@ -401,17 +401,24 @@ The orders are functions, so their names stay free for a script's own variables 
   default; `options` is a map of `qty`, the quantity to close, `profit`, a take-profit price, and
   `loss`, a stop-loss price. Rhai's own `exit` ends the script.
 - `exit_relative(id, side, profit, loss)` closes the position on `side` at the distances `profit`
-  and `loss` from its average entry price.
+  and `loss` from its average entry price; `exit_relative(id, side, profit, loss, options)` takes
+  the text options below.
 - `exit_trailing(id, side, activation, offset)` closes the position on `side` with a stop that
   trails `offset` behind the best price once the price has moved `activation` in its favour from
   the average entry price, and `exit_trailing(id, side, activation, offset, loss)` adds a fixed
   stop at the distance `loss`; the stop the price reaches first closes the position. Both fill
   and slip as stops, as `StrategyContext::exit_trailing` does. `activation` takes 0 or more,
-  `offset` and `loss` more than 0.
+  `offset` and `loss` more than 0. Both forms take the text options below as a last argument.
 - `cancel(id)` cancels the working order `id`.
 
-An option key outside a call's list, a value that is not a number, an int or a series, a side
-other than `"long"` and `"short"`, and a distance of `exit_trailing` outside its bounds or
+Every call with options also takes `comment`, the text the order's fills carry, and
+`alert_message`, the message an alert on its fills shows when it has none of its own, each a
+string and optional, as in `entry("Long", "long", #{ qty: 10, comment: "Breakout", alert_message:
+"Bought {{ticker}}" })`. A fill alert reads them in its `{{comment}}` and `{{alert_message}}`
+placeholders; placing an order again with only other texts keeps it working with the new texts.
+
+An option key outside a call's list, a number option that is not a number, an int or a series, a
+text option that is not a string, a side other than `"long"` and `"short"`, and a distance of `exit_trailing` outside its bounds or
 infinite are runtime errors at the call. The backtester's rules apply to what is placed: an order
 with the id of a working order replaces it, and one with a missing or infinite price or quantity
 is ignored, so an entry at `#{ limit: sma(close, 20) }` waits out the average's first bars.

@@ -1,6 +1,7 @@
 //! What a strategy's decision reads and the orders its bar places, without a type of a front end.
 
 use egui_charts::model::OrderSide;
+use egui_charts::strategies::OrderTag;
 
 /// The readings of one decision, copied from the strategy context.
 #[derive(Clone, Copy, Debug)]
@@ -11,30 +12,31 @@ pub(crate) struct Readings {
     pub after_fill: bool,
 }
 
-/// One order call of a bar, replayed on the strategy context in call order.
+/// One order call of a bar, with the id and texts of its order, replayed on the strategy context
+/// in call order.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum OrderCall {
     Entry {
-        id: String,
+        tag: OrderTag,
         side: OrderSide,
         qty: Option<f64>,
         limit: Option<f64>,
         stop: Option<f64>,
     },
     Exit {
-        id: String,
+        tag: OrderTag,
         qty: Option<f64>,
         profit: Option<f64>,
         loss: Option<f64>,
     },
     Relative {
-        id: String,
+        tag: OrderTag,
         side: OrderSide,
         profit: f64,
         loss: f64,
     },
     Trailing {
-        id: String,
+        tag: OrderTag,
         side: OrderSide,
         loss: Option<f64>,
         activation: f64,

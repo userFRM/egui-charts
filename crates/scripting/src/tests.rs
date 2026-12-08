@@ -4109,7 +4109,8 @@ fn bars_run_again_keep_the_readings_they_were_decided_with() {
 }
 
 /// Orders and readings reach the backtester as the script calls them, checked by hand on six
-/// bars; an error or a limit ends the orders and withholds the report with its line and bar.
+/// bars, and the texts of every order form reach its fills; an error or a limit ends the orders
+/// and withholds the report with its line and bar.
 #[test]
 fn script_orders_and_readings_reach_the_backtest() {
     use egui_charts::strategies::Strategy;
@@ -4221,7 +4222,22 @@ fn script_orders_and_readings_reach_the_backtest() {
             Limits::default(),
             Err((
                 1,
-                "column 1: entry takes the options qty, limit and stop; got size, on bar 0",
+                "column 1: entry takes the options qty, limit, stop, comment and alert_message; \
+                 got size, on bar 0",
+            )),
+        ),
+        (
+            "entry(\"Long\", \"long\", #{ comment: 1 });",
+            Limits::default(),
+            Err((1, "column 1: comment takes a string; got int, on bar 0")),
+        ),
+        (
+            "exit_relative(\"B\", \"long\", 1.0, 2.0, #{ qty: 1 });",
+            Limits::default(),
+            Err((
+                1,
+                "column 1: exit_relative takes the options comment and alert_message; got qty, \
+                 on bar 0",
             )),
         ),
         (
@@ -4311,6 +4327,64 @@ fn script_orders_and_readings_reach_the_backtest() {
                 assert!(error.to_string().ends_with(end), "{source}: {error}");
             }
         }
+    }
+
+    // The fills as order id, comment, alert message, price and minute, in a live run whose bar 5
+    // forms; every fill is on bars 2 to 4.
+    type Fills = Vec<(String, Option<String>, Option<String>, f64, i64)>;
+    let fill = |id: &str, comment: Option<&str>, message: Option<&str>, price, minute| {
+        let text = |text: Option<&str>| text.map(str::to_owned);
+        (id.to_owned(), text(comment), text(message), price, minute)
+    };
+    let enter = "if bar_index == 1 { entry(\"Long\", \"long\", #{ qty: 10 }); }\n";
+    let long = fill("Long", None, None, 103.0, 2);
+    for (source, expected) in [
+        // The bracket fills at 104 on bar 2's path 103, 103, 105, 104, as in the table above.
+        (
+            "if bar_index == 1 { entry(\"Long\", \"long\", #{ qty: 10, comment: \"Buy\", \
+             alert_message: \"Bought {{ticker}}\" }); exit_relative(\"Bracket\", \"long\", 1.0, \
+             50.0, #{ comment: \"Target\", alert_message: \"Took profit\" }); }"
+                .to_owned(),
+            vec![
+                fill("Long", Some("Buy"), Some("Bought {{ticker}}"), 103.0, 2),
+                fill("Bracket", Some("Target"), Some("Took profit"), 104.0, 2),
+            ],
+        ),
+        // A market exit fills at bar 4's open.
+        (
+            format!(
+                "{enter}if bar_index == 3 {{ exit_order(\"Close\", #{{ comment: \"Out\", \
+                 alert_message: \"Sold\" }}); }}"
+            ),
+            vec![
+                long.clone(),
+                fill("Close", Some("Out"), Some("Sold"), 106.0, 4),
+            ],
+        ),
+        (
+            format!(
+                "{enter}if bar_index == 1 {{ exit_trailing(\"Trail\", \"long\", 1.0, 2.0, \
+                 #{{ comment: \"Trail\" }}); }}"
+            ),
+            vec![long.clone(), fill("Trail", Some("Trail"), None, 105.0, 4)],
+        ),
+        (
+            format!(
+                "{enter}if bar_index == 1 {{ exit_trailing(\"Trail\", \"long\", 10.0, 1.0, 1.5, \
+                 #{{ alert_message: \"Stopped\" }}); }}"
+            ),
+            vec![long.clone(), fill("Trail", None, Some("Stopped"), 101.5, 4)],
+        ),
+    ] {
+        let mut strategy = compile(&source).strategy();
+        let fills: Fills = (backtest().update(&mut strategy, &ladder, &[]).iter())
+            .map(|fill| {
+                let minute = (fill.time - ladder[0].time).num_minutes();
+                let (comment, message) = (fill.comment.clone(), fill.alert_message.clone());
+                (fill.order_id.clone(), comment, message, fill.price, minute)
+            })
+            .collect();
+        assert_eq!(fills, expected, "{source}");
     }
 
     // With a decision after each fill, the entry fills at bar 2's open, 103, and the decision
