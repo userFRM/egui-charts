@@ -1983,6 +1983,17 @@ impl StudyTemplate {
                 changed = true;
             }
         }
+        // All Candlestick Patterns saved before its label limit labelled every detection.
+        if builtin_source
+            && study == "All Candlestick Patterns"
+            && declares("recent_labels")
+            && !has("recent_labels")
+        {
+            template
+                .inputs
+                .push(("recent_labels".to_owned(), InputValue::Toggle(false)));
+            changed = true;
+        }
         // Chart patterns saved without the switch, or with it on, keep their original rules, with
         // the swing and span defaults of their family then, and inputs added since set so as not
         // to change what they find. Their paths stay hidden, in the styles they take once shown.

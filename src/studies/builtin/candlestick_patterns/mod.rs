@@ -85,7 +85,10 @@
 //! pattern family, such as Engulfing, covering both its sides; Abandoned Baby, Doji, Dragonfly
 //! Doji, Engulfing and Hammer are on by default. The pattern type marks both sides (the default)
 //! or only the bullish or only the bearish patterns; neutral patterns are marked under every
-//! type while their toggle is on. Studies saved with one toggle per side keep them.
+//! type while their toggle is on. Studies saved with one toggle per side keep them. Keep only
+//! the 50 latest labels, on for new studies, hides older marks, text and hover targets while
+//! their detections and alerts remain; each side's label on a bar counts as one, so a bar with
+//! a bullish and a neutral label counts two. Studies saved before the choice keep every label.
 //!
 //! Each pattern also has its own study, registered under its label, such as "Doji" or
 //! "Engulfing - Bearish". It draws two lines: its marks, named and styled as its side's line
@@ -96,12 +99,13 @@
 //! on by default, can instead tint the whole span immediately, as older saves do. A live bar that stops
 //! completing a pattern removes its tint. The marks
 //! carry only that pattern's abbreviation and hover text. Keep only the 50 latest labels,
-//! on for new single studies, hides older marks, text and hover targets across the whole history,
+//! on for new studies, hides older marks, text and hover targets across the whole history,
 //! while their detections, alerts and Background remain. Older saves keep all their labels.
 //! A pattern whose rule
 //! reads the trend offers the trend rule, SMA50 by default. A rule that reads the body average
 //! offers Body average: From the first 14 candles (the default) or From the first candle.
-//! Studies saved with a choice keep it; studies saved before the choice use the 14-candle seed. Abandoned Baby, whose rule reads
+//! Studies saved with a choice keep it; studies saved before the choice use the 14-candle seed.
+//! Abandoned Baby, whose rule reads
 //! no body average, restores a saved Body average without it. Single-study marks, labels and
 //! hover targets sit 0.6 ATR(30) beyond the completing candle's low or high once 30 usable
 //! candles give ATR(30). A candle after a bar without finite prices takes its own range as its
@@ -226,7 +230,7 @@ const ON_BY_DEFAULT: [&str; 7] = [
 const COLORS: [Color32; 3] = [palette::BLUE, palette::RED, palette::GRAY];
 /// The line of a single pattern study that tints the pattern's candles.
 const BACKGROUND: usize = 1;
-/// Labels retained by a single study with its recent-label limit on.
+/// Labels kept by a study with its label limit on.
 const RECENT_LABELS: usize = 50;
 /// ATR period and multiple used to place single-pattern marks.
 const MARK_ATR: usize = 30;
@@ -305,12 +309,13 @@ pub struct CandlestickPatterns {
     atr_marks: bool,
     /// Reveal later formation candles as following source bars arrive.
     trailing_tint: bool,
-    /// Keep only the latest single-pattern labels, leaving detections and tint intact.
+    /// Keep only the latest labels, leaving detections and tint intact.
     recent_labels: bool,
     /// Wait for ATR(30) before showing a single-pattern label.
     atr_ready: bool,
-    /// Labelled source bars and mark values, oldest first, including hidden history.
-    labels: Vec<(usize, f64)>,
+    /// Labelled source bars, their output lines and mark values, oldest first, including hidden
+    /// history.
+    labels: Vec<(usize, usize, f64)>,
     /// First source bar shown under the label limit after the last run.
     shown_from: usize,
     values: IndicatorValues,
@@ -342,7 +347,7 @@ impl CandlestickPatterns {
     /// Saved input id of the single study's Background reveal timing.
     pub(crate) const BACKGROUND_REVEAL_ID: &str = "background_reveal";
 
-    /// Detect every pattern with the given trend rule.
+    /// Detect every pattern with the given trend rule, keeping the 50 latest labels.
     pub fn new(trend: PatternTrend) -> Self {
         Self {
             trend,
@@ -357,7 +362,7 @@ impl CandlestickPatterns {
             first_body: false,
             atr_marks: false,
             trailing_tint: false,
-            recent_labels: false,
+            recent_labels: true,
             atr_ready: false,
             labels: Vec::new(),
             shown_from: 0,
@@ -432,7 +437,8 @@ impl CandlestickPatterns {
 
     /// The patterns one line labels at a source bar: those of its side.
     fn labelled(&self, line: usize, bar: usize) -> Vec<&'static Pattern> {
-        if self.only.is_some() && (line == BACKGROUND || self.values.value(0, bar).is_none()) {
+        // A hidden label has no text or hover target.
+        if (self.only.is_some() && line == BACKGROUND) || self.values.value(line, bar).is_none() {
             return Vec::new();
         }
         [Bullish, Bearish, Neutral]
@@ -572,6 +578,15 @@ impl Indicator for CandlestickPatterns {
                 .with_default(InputValue::Choice(0)),
             );
             inputs.push(body_average());
+            inputs.push(
+                StudyInput::new(
+                    "recent_labels",
+                    "Keep only the 50 latest labels",
+                    InputValue::Toggle(self.recent_labels),
+                    InputKind::Toggle,
+                )
+                .with_default(InputValue::Toggle(true)),
+            );
             if self.sided {
                 // These ids, including the space, are stored in existing charts and templates.
                 inputs.extend(PATTERNS.iter().zip(self.patterns).enumerate().map(
@@ -763,7 +778,7 @@ impl Indicator for CandlestickPatterns {
             .copied()
             .min();
         self.spans.truncate(start);
-        let kept = self.labels.partition_point(|&(bar, _)| bar < start);
+        let kept = self.labels.partition_point(|&(bar, _, _)| bar < start);
         self.labels.truncate(kept);
         let own = self.only.map(|k| PATTERNS[k].side.line());
         let shown = self.shown();
@@ -949,29 +964,34 @@ impl Indicator for CandlestickPatterns {
                             f64::NAN
                         };
                         if mark.is_finite() {
-                            self.labels.push((at, mark));
+                            self.labels.push((at, 0, mark));
                         }
                         IndicatorValue::Multiple(vec![mark, f64::NAN])
                     }
-                    None => IndicatorValue::Multiple(marks.to_vec()),
+                    None => {
+                        // Each side's caption counts as one label, in line order within a bar.
+                        for (line, &mark) in marks.iter().enumerate() {
+                            if mark.is_finite() {
+                                self.labels.push((at, line, mark));
+                            }
+                        }
+                        IndicatorValue::Multiple(marks.to_vec())
+                    }
                 }
             });
-        if let Some(k) = self.only {
-            if self.recent_labels {
-                let first = self
-                    .labels
-                    .len()
-                    .checked_sub(RECENT_LABELS)
-                    .map_or(0, |oldest| self.labels[oldest].0);
-                // Earlier labels stay hidden; only changed limits and recalculated bars need work.
-                let lowest = self.shown_from.min(first).min(start);
-                let from = self.labels.partition_point(|&(bar, _)| bar < lowest);
-                for &(bar, mark) in &self.labels[from..] {
-                    self.values
-                        .set_value(0, bar, if bar >= first { mark } else { f64::NAN });
-                }
-                self.shown_from = first;
+        if self.recent_labels {
+            let cut = self.labels.len().saturating_sub(RECENT_LABELS);
+            let first = self.labels.get(cut).map_or(0, |&(bar, _, _)| bar);
+            // Earlier labels stay hidden; only changed limits and recalculated bars need work.
+            let lowest = self.shown_from.min(first).min(start);
+            let from = self.labels.partition_point(|&(bar, _, _)| bar < lowest);
+            for (k, &(bar, line, mark)) in self.labels.iter().enumerate().skip(from) {
+                self.values
+                    .set_value(line, bar, if k >= cut { mark } else { f64::NAN });
             }
+            self.shown_from = first;
+        }
+        if let Some(k) = self.only {
             let reveal = if self.trailing_tint {
                 PATTERNS[k].bars - 1
             } else {
@@ -1480,6 +1500,100 @@ mod tests {
 
     /// ATR(30) first exists on usable candle 30; earlier detections keep their alerts and tint
     /// but never acquire a label retroactively.
+    /// All Candlestick Patterns keeps its 50 latest labels, counting each side's label on a bar
+    /// once; detections stay, and saves from before the limit keep every label.
+    #[test]
+    fn all_candlestick_patterns_keep_their_fifty_latest_labels() {
+        use crate::studies::StudyTemplate;
+        let doji = PATTERNS.iter().position(|p| p.label == "Doji").unwrap();
+        let (data, completions) = repeated("Doji");
+        let shown = |study: &dyn Indicator, len: usize| {
+            (0..len)
+                .filter(|&bar| study.values().value(2, bar).is_some())
+                .collect::<Vec<_>>()
+        };
+        let mut study = CandlestickPatterns::default().with_patterns(|label| label == "Doji");
+        study.calculate(&data);
+        for (k, &bar) in completions.iter().enumerate() {
+            assert_eq!(study.alert_condition(doji, bar), Some(true), "{k}");
+            assert_eq!(study.values().value(2, bar).is_some(), k >= 10, "mark {k}");
+            let text = study.plot_text(2, bar);
+            assert_eq!(text.as_deref(), (k >= 10).then_some("D"), "text {k}");
+            assert_eq!(study.plot_tooltip(2, bar).is_some(), k >= 10, "hover {k}");
+        }
+        let mut unlimited = study.clone();
+        unlimited
+            .set_input("recent_labels", InputValue::Toggle(false))
+            .unwrap();
+        unlimited.calculate(&data);
+        assert_eq!(shown(&unlimited, data.len()), completions);
+        // Saved before the limit: every label.
+        let mut older = StudyTemplate::from_study(&study);
+        older.inputs.retain(|(id, _)| id != "recent_labels");
+        let mut restored = older.create().unwrap();
+        let input = restored
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == "recent_labels")
+            .unwrap();
+        assert_eq!(input.value, InputValue::Toggle(false));
+        restored.calculate(&data);
+        assert_eq!(shown(restored.as_ref(), data.len()), completions);
+        // A new label hides the oldest shown one; withdrawing it brings that one back.
+        let mut appended = data.clone();
+        let formation = CASES.iter().find(|row| row.0 == "Doji").unwrap().3;
+        appended.extend(formation.iter().copied().map(candle));
+        study.update(&appended, data.len());
+        let last = appended.len() - 1;
+        let expected: Vec<_> = completions[11..].iter().copied().chain([last]).collect();
+        assert_eq!(shown(&study, appended.len()), expected, "append");
+        let fresh = |data: &[Bar]| {
+            let mut fresh = StudyTemplate::from_study(&study).create().unwrap();
+            fresh.calculate(data);
+            format!("{:?}", fresh.values())
+        };
+        assert_eq!(format!("{:?}", study.values()), fresh(&appended));
+        appended[last] = separator();
+        study.update(&appended, last);
+        assert_eq!(
+            shown(&study, appended.len()),
+            completions[10..],
+            "withdrawal"
+        );
+        assert_eq!(format!("{:?}", study.values()), fresh(&appended));
+
+        // Thirteen Tri-Stars give 39 Doji labels and 13 Tri-Star labels: the two oldest Doji
+        // labels are hidden, though no bar of the first formation drops out entirely.
+        let mut data = walk((0..60).map(|i| 100.0 + f64::from(i % 2)));
+        let mut formations = Vec::new();
+        for _ in 0..13 {
+            formations.push(data.len());
+            for ohlc in [
+                (100.0, 101.0, 99.0, 100.0),
+                (98.0, 99.0, 97.0, 98.0),
+                (100.0, 101.0, 99.0, 100.0),
+            ] {
+                data.push(candle(ohlc));
+            }
+            data.extend(std::iter::repeat_with(separator).take(10));
+        }
+        let mut study = CandlestickPatterns::new(PatternTrend::NoDetection)
+            .with_patterns(|label| label == "Doji" || label.starts_with("Tri-Star"));
+        study.calculate(&data);
+        let labels: Vec<_> = (0..data.len())
+            .flat_map(|bar| (0..3).map(move |line| (line, bar)))
+            .filter(|&(line, bar)| study.values().value(line, bar).is_some())
+            .collect();
+        let mut expected: Vec<_> = formations
+            .iter()
+            .flat_map(|&first| [(2, first), (2, first + 1), (0, first + 2), (2, first + 2)])
+            .collect();
+        expected.sort_by_key(|&(line, bar)| (bar, line));
+        assert_eq!(expected.len(), 52);
+        expected.retain(|&label| label != (2, formations[0]) && label != (2, formations[0] + 1));
+        assert_eq!(labels, expected);
+    }
+
     #[test]
     fn single_patterns_wait_for_atr_before_labelling() {
         for (label, abbr) in LABEL_CASES {
@@ -2756,10 +2870,10 @@ mod tests {
         ];
         let inputs = combined.inputs();
         let ids: Vec<&str> = inputs.iter().map(|input| input.id.as_str()).collect();
-        let mut expected_ids = vec!["trend", "pattern_type", "body_average"];
+        let mut expected_ids = vec!["trend", "pattern_type", "body_average", "recent_labels"];
         expected_ids.extend(expected_families.iter().map(|(id, _, _)| *id));
         assert_eq!(ids, expected_ids);
-        for (input, &(id, label, on)) in inputs[3..].iter().zip(&expected_families) {
+        for (input, &(id, label, on)) in inputs[4..].iter().zip(&expected_families) {
             assert_eq!(input.id, id);
             assert_eq!(input.label, label, "{id}");
             assert_eq!(input.value, InputValue::Toggle(on), "{id}");
@@ -2950,6 +3064,12 @@ mod tests {
                 .unwrap();
             assert_eq!(input.value, InputValue::Toggle(k != 7), "patterns [{k}]");
         }
+        // Saved before the label limit: every label.
+        assert!(
+            old_inputs.iter().any(
+                |input| input.id == "recent_labels" && input.value == InputValue::Toggle(false)
+            )
+        );
         let flat = walk((0..14).map(|i| 100.0 + f64::from(i % 2)));
         let dragonfly = with(flat.clone(), &[(100.0, 100.0625, 96.0, 100.0625)]);
         assert_eq!(
