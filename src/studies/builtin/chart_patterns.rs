@@ -1866,7 +1866,8 @@ impl State {
 /// distance from tops to neckline for multiple tops or bottoms, head to neckline at the head
 /// for head and shoulders, and depth below the breakout rim for a cup. Bullish targets add
 /// that height; bearish targets subtract it. Before breakout, rectangles and symmetrical
-/// triangles draw both projections from their current boundaries with Awaiting tooltips.
+/// triangles draw both projections from their current boundaries, and pennants the pole height
+/// from their breakout line, with Awaiting tooltips.
 /// From the next bar after breakout, a high (low) reaching the target settles a bullish (bearish)
 /// formation as Reached. A low (high) passing the channel's opposite extreme for flags, pennants
 /// and wedges, or the last opposite pivot for rectangles and triangles, last top or bottom,
@@ -2721,14 +2722,32 @@ impl Indicator for ChartPatterns {
                     3 => false,
                     _ => true,
                 };
-                let targets = if formation.status == Developing && formation.direction.is_none() {
-                    let (upper, lower) = (formation.boundaries[0], formation.boundaries[1]);
-                    let height = upper[0].1 - lower[0].1;
-                    [Some(upper[1].1 + height), Some(lower[1].1 - height)]
-                } else {
-                    [formation.target, None]
+                let pennant = matches!(
+                    formation.kind,
+                    FormationKind::BullPennant | FormationKind::BearPennant
+                );
+                let targets = match (formation.status, formation.direction) {
+                    (Developing, None) => {
+                        let (upper, lower) = (formation.boundaries[0], formation.boundaries[1]);
+                        let height = upper[0].1 - lower[0].1;
+                        [Some(upper[1].1 + height), Some(lower[1].1 - height)]
+                    }
+                    // A pennant projects its pole from its breakout line before it breaks out.
+                    (Developing, Some(direction)) if pennant => {
+                        let pole = (formation.anchors[1].1 - formation.anchors[0].1).abs();
+                        let target = match direction {
+                            PatternDirection::Bullish => formation.boundaries[0][1].1 + pole,
+                            PatternDirection::Bearish => formation.boundaries[1][1].1 - pole,
+                        };
+                        [Some(target), None]
+                    }
+                    _ => [formation.target, None],
                 };
-                for target in targets.into_iter().flatten().filter(|_| target_shown) {
+                for target in targets
+                    .into_iter()
+                    .flatten()
+                    .filter(|target| target_shown && target.is_finite())
+                {
                     let (status, color) = match formation.status {
                         Developing | Awaiting | InProgress => ("Awaiting", palette::WARM_ORANGE),
                         Reached => ("Reached", palette::UP),
@@ -3741,6 +3760,60 @@ mod tests {
                             assert_eq!(drawing.chart_points[1], drawing.chart_points[0]);
                         }
                     }
+                }
+            }
+        }
+        // A pennant whose five points are known projects its pole of 30 from its breakout line,
+        // 122 (138 mirrored) on the last bar, before it breaks out, following Price targets.
+        let pennant = [105.0, 100.0, 130.0, 116.0, 126.0, 119.0, 122.0];
+        for (kind, prices, target) in [
+            (FormationKind::BullPennant, pennant.to_vec(), 152.0),
+            (FormationKind::BearPennant, mirror(&pennant), 108.0),
+        ] {
+            for targets in 0..4 {
+                let mut study = ChartPatterns::only(kind);
+                study.set_input("strength", InputValue::Length(3)).unwrap();
+                study
+                    .set_input("price_targets", InputValue::Choice(targets))
+                    .unwrap();
+                let bars = path(&prices);
+                let formation = found(&mut study, &bars).remove(0);
+                assert_eq!(
+                    (formation.kind, formation.status, formation.target),
+                    (kind, FormationStatus::Developing, None)
+                );
+                let projected: Vec<_> = study
+                    .drawings()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| study.drawing_plot(*i) == Some(3))
+                    .map(|(_, drawing)| drawing)
+                    .collect();
+                assert_eq!(
+                    projected.len(),
+                    usize::from(targets != 3),
+                    "{kind:?} {targets}"
+                );
+                if targets == 0 {
+                    let drawing = projected[0];
+                    let ends: Vec<_> = drawing
+                        .chart_points
+                        .iter()
+                        .map(|p| (p.bar_idx, p.price))
+                        .collect();
+                    assert_eq!(ends.len(), 2);
+                    for ((bar, price), want) in ends.into_iter().zip([25.0, 30.0]) {
+                        assert!(bar == want && (price - target).abs() < 1e-9, "{kind:?}");
+                    }
+                    assert_eq!(drawing.text.as_deref(), Some("Target"));
+                    assert_eq!(
+                        drawing.text_color,
+                        Some(palette::WARM_ORANGE.to_srgba_unmultiplied())
+                    );
+                    assert_eq!(
+                        drawing.label.as_deref(),
+                        Some(format!("{}\nTarget {target:.2}\nAwaiting", kind.label()).as_str())
+                    );
                 }
             }
         }
