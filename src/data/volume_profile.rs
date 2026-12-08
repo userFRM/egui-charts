@@ -600,6 +600,9 @@ pub struct VolumeProfile {
     // Each row holds its strike's puts over calls, for an options profile of put/call ratios.
     #[cfg(any(feature = "studies", feature = "widget"))]
     pub(crate) ratio_rows: bool,
+    // Calls to the right and puts to the left of one zero line, for an options profile.
+    #[cfg(any(feature = "studies", feature = "widget"))]
+    pub(crate) mirrored: bool,
     // The walls of an options profile drawn at its expiration.
     #[cfg(any(feature = "studies", feature = "widget"))]
     pub(crate) walls: Option<OptionWalls>,
@@ -935,6 +938,8 @@ impl VolumeProfile {
             #[cfg(any(feature = "studies", feature = "widget"))]
             ratio_rows: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
+            mirrored: false,
+            #[cfg(any(feature = "studies", feature = "widget"))]
             walls: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
             expiry_tag: None,
@@ -1015,6 +1020,8 @@ impl VolumeProfile {
             expiry_parts: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
             ratio_rows: false,
+            #[cfg(any(feature = "studies", feature = "widget"))]
+            mirrored: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             walls: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
@@ -1197,6 +1204,8 @@ impl VolumeProfile {
             expiry_parts: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
             ratio_rows: false,
+            #[cfg(any(feature = "studies", feature = "widget"))]
+            mirrored: false,
             #[cfg(any(feature = "studies", feature = "widget"))]
             walls: None,
             #[cfg(any(feature = "studies", feature = "widget"))]
