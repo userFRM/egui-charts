@@ -103,6 +103,16 @@ const MAX_EVENTS: usize = 1000;
 /// The local date and time of an event anchor in inputs, to the second.
 const EVENT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
+fn event_in_zone(text: &str, zone: &TimezoneId) -> Result<DateTime<Utc>, String> {
+    let local = NaiveDateTime::parse_from_str(text, EVENT_FORMAT)
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M"))
+        .map_err(|_| "must read YYYY-MM-DD HH:MM:SS")?;
+    zone.from_local_datetime(&local)
+        .earliest()
+        .map(|time| time.with_timezone(&Utc))
+        .ok_or_else(|| "names a time that does not exist in the event time zone".into())
+}
+
 /// The index in a slot input id such as `band_2`.
 fn slot(id: &str, prefix: &str) -> Option<usize> {
     id.strip_prefix(prefix)?.parse().ok()
@@ -418,6 +428,16 @@ impl Indicator for VolumeWeightedAvgPrice {
                 InputValue::Text(local.format(EVENT_FORMAT).to_string()),
                 InputKind::Text,
             )
+            .with_text_validator(|text, inputs| {
+                let zone = inputs
+                    .iter()
+                    .find_map(|input| match (&*input.id, &input.value) {
+                        ("event_time_zone", InputValue::TimeZone(name)) => TimezoneId::named(name),
+                        _ => None,
+                    })
+                    .ok_or("names no known event time zone")?;
+                event_in_zone(text, &zone).map(drop)
+            })
             .with_default(InputValue::Text(String::new()))
         }));
         inputs
@@ -497,21 +517,13 @@ impl Indicator for VolumeWeightedAvgPrice {
                 self.bands[slot(id, "band_").unwrap()] = value;
             }
             (id, InputValue::Text(text)) if slot(id, "event_").is_some() => {
-                let local = NaiveDateTime::parse_from_str(&text, EVENT_FORMAT)
-                    .or_else(|_| NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M"))
-                    .map_err(|_| crate::studies::StudyError::InvalidInput {
-                        id: id.into(),
-                        reason: "must read YYYY-MM-DD HH:MM:SS".into(),
+                self.event_anchors[slot(id, "event_").unwrap()] =
+                    event_in_zone(&text, &self.event_zone).map_err(|reason| {
+                        crate::studies::StudyError::InvalidInput {
+                            id: id.into(),
+                            reason,
+                        }
                     })?;
-                self.event_anchors[slot(id, "event_").unwrap()] = self
-                    .event_zone
-                    .from_local_datetime(&local)
-                    .earliest()
-                    .ok_or_else(|| crate::studies::StudyError::InvalidInput {
-                        id: id.into(),
-                        reason: "names a time that does not exist in the event time zone".into(),
-                    })?
-                    .with_timezone(&Utc);
             }
             _ => return Err(crate::studies::StudyError::rejected(&self.inputs(), id)),
         }

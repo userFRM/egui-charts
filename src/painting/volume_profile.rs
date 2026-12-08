@@ -222,6 +222,20 @@ pub(crate) fn paint_profile_pass(
         );
         return;
     }
+    if profile.mirrored {
+        paint_mirrored(
+            painter,
+            profile,
+            config,
+            span,
+            share,
+            right_aligned,
+            walls_visible,
+            pass,
+            price_to_y,
+        );
+        return;
+    }
     let Some((poc, (va_low, va_high))) = profile.poc_and_value_area(config.value_area()) else {
         if !drawing {
             paint_option_walls(
@@ -548,9 +562,9 @@ pub(crate) fn paint_profile_pass(
 /// (figures, key lines, exposure bars). Rows start at the base, so the call wall's pennant lies
 /// just outside the profile, in the room the expiration beside it leaves past its rows, figures
 /// and key, beside that expiration's put wall pennant at the same strike instead of over it.
-/// Exposure bars grow from the zero line, so an exposure wall's pennant stays inside the profile,
-/// pointing at its row from the other side where its own has no room. Neither covers its own
-/// profile.
+/// Exposure and mirrored bars grow from a zero line, so their walls' pennants stay inside the
+/// profile, pointing at their rows from the other side where their own have no room. Neither
+/// covers its own profile.
 fn paint_option_walls(
     painter: &egui::Painter,
     profile: &VolumeProfile,
@@ -621,11 +635,12 @@ fn paint_option_walls(
         } else {
             (past, before)
         };
-        let (tip, away) = if profile.exposure.is_some() && !inside(own) && inside(other) {
-            other
-        } else {
-            own
-        };
+        let (tip, away) =
+            if (profile.exposure.is_some() || profile.mirrored) && !inside(own) && inside(other) {
+                other
+            } else {
+                own
+            };
         let [tip_x, end] = [tip, tip + away * PENNANT_DEPTH].map(x);
         let mut points = vec![
             Pos2::new(tip_x, y),
@@ -717,6 +732,135 @@ pub(crate) fn exposure_rects(
         }
     }
     rects
+}
+
+/// The bars of a mirrored options profile: from one zero line at the centre of `span`, each
+/// row's calls to the right and its puts to the left, as tall as the row, on one scale whose
+/// largest figure takes half of `share` of the span. A side without contracts has no bar.
+/// Painting and selection both use these rectangles, each with its row and whether it holds
+/// the puts.
+pub(crate) fn mirrored_rects(
+    profile: &VolumeProfile,
+    span: Range<f32>,
+    share: f32,
+    price_to_y: &dyn Fn(f64) -> f32,
+) -> Vec<(usize, Rect, bool)> {
+    let max = profile
+        .up
+        .iter()
+        .chain(&profile.down)
+        .copied()
+        .fold(0.0, f64::max);
+    if max <= 0.0 {
+        return Vec::new();
+    }
+    let zero = (span.start + span.end) * 0.5;
+    let half = (span.end - span.start) * share * 0.5;
+    let y_at_row = |row: usize| price_to_y(profile.low + row as f64 * profile.row_height);
+    let mut rects = Vec::new();
+    for row in 0..profile.volume.len() {
+        // The upper row edge is lower down on an inverted scale.
+        let (a, b) = (y_at_row(row), y_at_row(row + 1));
+        for (puts, value) in [(false, profile.up[row]), (true, profile.down[row])] {
+            if value <= 0.0 {
+                continue;
+            }
+            let width = (value / max) as f32 * half;
+            let x = if puts {
+                zero - width..=zero
+            } else {
+                zero..=zero + width
+            };
+            rects.push((row, Rect::from_x_y_ranges(x, a.min(b)..=a.max(b)), puts));
+        }
+    }
+    rects
+}
+
+/// A mirrored options profile: the zero line and the bars of [`mirrored_rects`], each side's
+/// figure past the end of its bar, and the walls clear of all of them.
+fn paint_mirrored(
+    painter: &egui::Painter,
+    profile: &VolumeProfile,
+    config: VolumeProfileConfig,
+    span: Range<f32>,
+    share: f32,
+    right_aligned: bool,
+    walls_visible: [bool; 2],
+    pass: ProfilePass,
+    price_to_y: &dyn Fn(f64) -> f32,
+) {
+    let zero = (span.start + span.end) * 0.5;
+    let (a, b) = (price_to_y(profile.low()), price_to_y(profile.high()));
+    let zero_line = Rect::from_x_y_ranges(zero..=zero, a.min(b)..=a.max(b));
+    let rects = mirrored_rects(profile, span.clone(), share, price_to_y);
+    if config.show_rows && pass != ProfilePass::Foreground {
+        let theme = painter.ctx().active_theme();
+        painter.vline(
+            zero,
+            zero_line.y_range(),
+            Stroke::new(1.0, theme.ui.text_muted),
+        );
+        for &(_, rect, puts) in &rects {
+            let [r, g, b, a] = if puts {
+                config.down_color
+            } else {
+                config.up_color
+            };
+            // Keep the separator to one physical pixel at every display density.
+            let gap = (rect.height() * 0.5).min(1.0 / painter.pixels_per_point());
+            painter.rect_filled(
+                rect.with_max_y(rect.max.y - gap),
+                0.0,
+                Color32::from_rgba_unmultiplied(r, g, b, a).gamma_multiply(0.35),
+            );
+        }
+    }
+    if pass == ProfilePass::Rows {
+        return;
+    }
+    let mut taken: Vec<Rect> = rects.iter().map(|(_, rect, _)| *rect).collect();
+    taken.push(zero_line);
+    if config.show_values {
+        let font = egui::FontId::proportional(typography::XS);
+        let color = config
+            .values_color
+            .map_or(painter.ctx().active_theme().ui.text, |[r, g, b, a]| {
+                Color32::from_rgba_unmultiplied(r, g, b, a)
+            });
+        for &(row, rect, puts) in &rects {
+            let count = if puts {
+                profile.down[row]
+            } else {
+                profile.up[row]
+            };
+            let galley = painter.layout_no_wrap(contracts_text(count), font.clone(), color);
+            let size = galley.size();
+            // Past the bar's end, else over it, 2 short of the span's edge.
+            let offset = (rect.width() + 2.0).min((span.end - span.start) * 0.5 - 2.0 - size.x);
+            if rect.height() < size.y || offset < 2.0 {
+                continue;
+            }
+            let x = if puts {
+                zero - offset - size.x
+            } else {
+                zero + offset
+            };
+            let min = Pos2::new(x, rect.center().y - size.y * 0.5);
+            taken.push(Rect::from_min_size(min, size));
+            painter.galley(min, galley, color);
+        }
+    }
+    paint_option_walls(
+        painter,
+        profile,
+        span,
+        right_aligned,
+        price_to_y,
+        walls_visible,
+        &[],
+        &taken,
+    );
 }
 
 fn paint_exposure(

@@ -74,14 +74,21 @@ impl ParabolicSAR {
         self
     }
 
-    /// Whether each bar of `bars` is in an uptrend, `None` where the SAR has no value, replaying
+    /// For each bar of `bars`, its SAR, the SAR the next bar is tested against (known at this
+    /// bar's close) and whether the trend is up, or `None` where the SAR has no value, replaying
     /// the steps [`calculate`](Indicator::calculate) runs on `bars`.
     #[cfg(feature = "strategies")]
-    pub(crate) fn trends(&self, bars: &[Bar]) -> Vec<Option<bool>> {
+    pub(crate) fn steps(&self, bars: &[Bar]) -> Vec<Option<Forecast>> {
         let mut state = State::default();
         bars.iter()
             .map(|bar| {
-                step(self.initial_af, self.af_step, self.max_af, &mut state, bar).map(|_| state.up)
+                let current = step(self.initial_af, self.af_step, self.max_af, &mut state, bar)?;
+                let (previous, before) = (state.previous?, state.before_previous?);
+                Some(Forecast {
+                    current,
+                    next: next_sar(&state, previous, before),
+                    up: state.up,
+                })
             })
             .collect()
     }
@@ -138,7 +145,11 @@ impl ParabolicSAR {
                     };
                 }
                 next = sar + af * (ep - sar);
-                Some(Forecast { next, up })
+                Some(Forecast {
+                    current: sar,
+                    next,
+                    up,
+                })
             })
             .collect()
     }
@@ -161,14 +172,26 @@ struct State {
     up: bool,
 }
 
-/// One bar of [`ParabolicSAR::forecasts`].
+/// One bar of [`ParabolicSAR::steps`] or [`ParabolicSAR::forecasts`].
 #[cfg(feature = "strategies")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Forecast {
-    /// The SAR forecast for the next bar, where the stop against the trend waits.
+    /// The bar's SAR.
+    pub current: f64,
+    /// The SAR the next bar is tested against, known at this bar's close.
     pub next: f64,
     /// Whether the trend is up after this bar.
     pub up: bool,
+}
+
+/// The clamped SAR candidate the next bar is tested against.
+fn next_sar(state: &State, previous: [f64; 3], before: [f64; 2]) -> f64 {
+    let candidate = state.sar + state.af * (state.ep - state.sar);
+    if state.up {
+        candidate.min(previous[1]).min(before[1])
+    } else {
+        candidate.max(previous[0]).max(before[0])
+    }
 }
 
 /// One bar of the SAR: its value, or `None` on the first bar with finite prices and on bars
@@ -180,12 +203,10 @@ fn step(initial_af: f64, af_step: f64, max_af: f64, state: &mut State, bar: &Bar
     let current = [bar.high, bar.low, bar.close];
     let previous = state.previous.replace(current)?;
     if let Some(before) = state.before_previous {
-        let mut next = state.sar + state.af * (state.ep - state.sar);
+        let next = next_sar(state, previous, before);
         let reversal = if state.up {
-            next = next.min(previous[1]).min(before[1]);
             bar.low < next
         } else {
-            next = next.max(previous[0]).max(before[0]);
             bar.high > next
         };
         if reversal {
