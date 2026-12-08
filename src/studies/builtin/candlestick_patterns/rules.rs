@@ -8,6 +8,30 @@ const EQUAL: f64 = 0.05;
 const FACTOR: f64 = 2.0;
 /// Bars in the body average.
 pub(super) const BODY_AVERAGE: usize = 14;
+/// Values this close compare equal in every rule, so a price exactly on a bound in decimal is on
+/// it whatever its binary rounding.
+const TIE: f64 = 1e-10;
+
+/// `a` above `b` by more than [`TIE`].
+fn above(a: f64, b: f64) -> bool {
+    a > b + TIE
+}
+/// `a` below `b` by more than [`TIE`].
+fn below(a: f64, b: f64) -> bool {
+    a < b - TIE
+}
+/// `a` at least `b`, within [`TIE`].
+fn at_least(a: f64, b: f64) -> bool {
+    a >= b - TIE
+}
+/// `a` at most `b`, within [`TIE`].
+fn at_most(a: f64, b: f64) -> bool {
+    a <= b + TIE
+}
+/// `a` and `b` within [`TIE`] of each other; equal infinities stay equal.
+fn same(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= TIE
+}
 
 /// One bar with its body average and trend, the inputs every rule reads.
 #[derive(Clone, Copy, Debug)]
@@ -44,58 +68,61 @@ impl Candle {
         self.high - self.low
     }
     fn white(&self) -> bool {
-        self.open < self.close
+        below(self.open, self.close)
     }
     fn black(&self) -> bool {
-        self.open > self.close
+        above(self.open, self.close)
     }
     fn long(&self) -> bool {
-        self.body() > self.average
+        above(self.body(), self.average)
     }
     fn small(&self) -> bool {
-        self.body() < self.average
+        below(self.body(), self.average)
     }
     fn has_upper(&self) -> bool {
-        self.upper() > SHADOW * self.body()
+        above(self.upper(), SHADOW * self.body())
     }
     fn has_lower(&self) -> bool {
-        self.lower() > SHADOW * self.body()
+        above(self.lower(), SHADOW * self.body())
     }
     fn doji_body(&self) -> bool {
-        self.range() > 0.0 && self.body() <= self.range() * DOJI_BODY
+        above(self.range(), 0.0) && at_most(self.body(), self.range() * DOJI_BODY)
     }
     fn doji(&self) -> bool {
         let (upper, lower) = (self.upper(), self.lower());
         // Each shadow differs from the other by less than its own length.
         self.doji_body()
-            && (upper == lower || ((upper - lower).abs() < lower && (lower - upper).abs() < upper))
+            && (same(upper, lower)
+                || (below((upper - lower).abs(), lower) && below((lower - upper).abs(), upper)))
     }
     fn marubozu(&self) -> bool {
-        self.long() && self.upper() <= SHADOW * self.body() && self.lower() <= SHADOW * self.body()
+        self.long()
+            && at_most(self.upper(), SHADOW * self.body())
+            && at_most(self.lower(), SHADOW * self.body())
     }
     /// The hammer and hanging man shape.
     fn hammer(&self) -> bool {
         self.small()
-            && self.body() > 0.0
-            && self.bottom() > (self.high + self.low) / 2.0
-            && self.lower() >= FACTOR * self.body()
+            && above(self.body(), 0.0)
+            && above(self.bottom(), (self.high + self.low) / 2.0)
+            && at_least(self.lower(), FACTOR * self.body())
             && !self.has_upper()
     }
     /// The inverted hammer and shooting star shape.
     fn inverted_hammer(&self) -> bool {
         self.small()
-            && self.body() > 0.0
-            && self.top() < (self.high + self.low) / 2.0
-            && self.upper() >= FACTOR * self.body()
+            && above(self.body(), 0.0)
+            && below(self.top(), (self.high + self.low) / 2.0)
+            && at_least(self.upper(), FACTOR * self.body())
             && !self.has_lower()
     }
     fn spinning_top(&self) -> bool {
-        self.lower() >= self.range() * 0.34
-            && self.upper() >= self.range() * 0.34
+        at_least(self.lower(), self.range() * 0.34)
+            && at_least(self.upper(), self.range() * 0.34)
             && !self.doji_body()
     }
     fn equal(&self, a: f64, b: f64) -> bool {
-        (a - b).abs() <= self.average * EQUAL
+        at_most((a - b).abs(), self.average * EQUAL)
     }
 }
 
@@ -183,7 +210,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         3,
         |c| {
             matches!(c, [p2, p1, b] if p2.up && p2.white() && p1.doji_body()
-            && p2.high < p1.low && b.black() && p1.low > b.high)
+            && below(p2.high, p1.low) && b.black() && above(p1.low, b.high))
         },
     ),
     pattern(
@@ -194,7 +221,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         3,
         |c| {
             matches!(c, [p2, p1, b] if p2.down && p2.black() && p1.doji_body()
-            && p2.low > p1.high && b.white() && p1.high < b.low)
+            && above(p2.low, p1.high) && b.white() && below(p1.high, b.low))
         },
     ),
     pattern(
@@ -204,8 +231,8 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         Bearish,
         2,
         |c| {
-            matches!(c, [p, b] if p.up && p.white() && p.long() && b.black() && b.open >= p.high
-            && b.close < p.middle() && b.close > p.open)
+            matches!(c, [p, b] if p.up && p.white() && p.long() && b.black() && at_least(b.open, p.high)
+            && below(b.close, p.middle()) && above(b.close, p.open))
         },
     ),
     trendless(
@@ -214,7 +241,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "The open and close are almost equal, between shadows of similar length.",
         Neutral,
         1,
-        |c| matches!(c, [b] if b.doji() && b.upper() > b.body() && b.lower() > b.body()),
+        |c| matches!(c, [b] if b.doji() && above(b.upper(), b.body()) && above(b.lower(), b.body())),
     ),
     pattern(
         "Doji Star - Bearish",
@@ -222,7 +249,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "In an uptrend, a doji gaps above the body of a long white candle.",
         Bearish,
         2,
-        |c| matches!(c, [p, b] if b.up && p.white() && p.long() && b.doji_body() && b.bottom() > p.top()),
+        |c| matches!(c, [p, b] if b.up && p.white() && p.long() && b.doji_body() && above(b.bottom(), p.top())),
     ),
     pattern(
         "Doji Star - Bullish",
@@ -230,7 +257,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "In a downtrend, a doji gaps below the body of a long black candle.",
         Bullish,
         2,
-        |c| matches!(c, [p, b] if b.down && p.black() && p.long() && b.doji_body() && b.top() < p.bottom()),
+        |c| matches!(c, [p, b] if b.down && p.black() && p.long() && b.doji_body() && below(b.top(), p.bottom())),
     ),
     pattern(
         "Downside Tasuki Gap - Bearish",
@@ -240,7 +267,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         3,
         |c| {
             matches!(c, [p2, p1, b] if b.down && p2.long() && p2.black() && p1.small() && p1.black()
-            && p1.top() < p2.bottom() && b.white() && b.close >= p1.top() && b.close <= p2.bottom())
+            && below(p1.top(), p2.bottom()) && b.white() && at_least(b.close, p1.top()) && at_most(b.close, p2.bottom()))
         },
     ),
     pattern(
@@ -249,7 +276,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "In a downtrend, the open and close are almost equal at the high, above a long lower shadow.",
         Bullish,
         1,
-        |c| matches!(c, [b] if b.down && b.doji_body() && b.upper() <= b.body()),
+        |c| matches!(c, [b] if b.down && b.doji_body() && at_most(b.upper(), b.body())),
     ),
     pattern(
         "Engulfing - Bearish",
@@ -259,7 +286,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         2,
         |c| {
             matches!(c, [p, b] if b.up && b.black() && b.long() && p.white() && p.small()
-            && b.close <= p.open && b.open >= p.close && (b.close < p.open || b.open > p.close))
+            && at_most(b.close, p.open) && at_least(b.open, p.close) && (below(b.close, p.open) || above(b.open, p.close)))
         },
     ),
     pattern(
@@ -270,7 +297,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         2,
         |c| {
             matches!(c, [p, b] if b.down && b.white() && b.long() && p.black() && p.small()
-            && b.close >= p.open && b.open <= p.close && (b.close > p.open || b.open < p.close))
+            && at_least(b.close, p.open) && at_most(b.open, p.close) && (above(b.close, p.open) || below(b.open, p.close)))
         },
     ),
     pattern(
@@ -297,8 +324,8 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         5,
         |c| {
             matches!(c, [p4, inner @ .., b] if p4.down && p4.long() && p4.black()
-            && inner.iter().all(|p| p.small() && p.white() && p.open > p4.low && p.close < p4.high)
-            && b.long() && b.black() && b.close < p4.close)
+            && inner.iter().all(|p| p.small() && p.white() && above(p.open, p4.low) && below(p.close, p4.high))
+            && b.long() && b.black() && below(b.close, p4.close))
         },
     ),
     pattern(
@@ -307,7 +334,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "In a downtrend, the high stays below the previous low, leaving a gap.",
         Bearish,
         2,
-        |c| matches!(c, [p, b] if p.down && p.range() != 0.0 && b.range() != 0.0 && b.high < p.low),
+        |c| matches!(c, [p, b] if p.down && !same(p.range(), 0.0) && !same(b.range(), 0.0) && below(b.high, p.low)),
     ),
     trendless(
         "Gravestone Doji - Bearish",
@@ -315,7 +342,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "The open and close are almost equal at the low, under a long upper shadow.",
         Bearish,
         1,
-        |c| matches!(c, [b] if b.doji_body() && b.lower() <= b.body()),
+        |c| matches!(c, [b] if b.doji_body() && at_most(b.lower(), b.body())),
     ),
     pattern(
         "Hammer - Bullish",
@@ -379,7 +406,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "A long black body with almost no shadows gaps below a long white body with almost no shadows.",
         Bearish,
         2,
-        |c| matches!(c, [p, b] if p.white() && p.marubozu() && b.black() && b.marubozu() && p.low > b.high),
+        |c| matches!(c, [p, b] if p.white() && p.marubozu() && b.black() && b.marubozu() && above(p.low, b.high)),
     ),
     trendless(
         "Kicking - Bullish",
@@ -387,7 +414,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "A long white body with almost no shadows gaps above a long black body with almost no shadows.",
         Bullish,
         2,
-        |c| matches!(c, [p, b] if p.black() && p.marubozu() && b.white() && b.marubozu() && p.high < b.low),
+        |c| matches!(c, [p, b] if p.black() && p.marubozu() && b.white() && b.marubozu() && below(p.high, b.low)),
     ),
     trendless(
         "Long Lower Shadow - Bullish",
@@ -395,7 +422,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "The lower shadow is longer than three quarters of the range.",
         Bullish,
         1,
-        |c| matches!(c, [b] if b.lower() > b.range() * 0.75),
+        |c| matches!(c, [b] if above(b.lower(), b.range() * 0.75)),
     ),
     trendless(
         "Long Upper Shadow - Bearish",
@@ -403,7 +430,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "The upper shadow is longer than three quarters of the range.",
         Bearish,
         1,
-        |c| matches!(c, [b] if b.upper() > b.range() * 0.75),
+        |c| matches!(c, [b] if above(b.upper(), b.range() * 0.75)),
     ),
     trendless(
         "Marubozu Black - Bearish",
@@ -445,7 +472,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         2,
         |c| {
             matches!(c, [p, b] if b.down && p.black() && p.long() && b.white() && b.small()
-            && b.open < p.close && b.range() != 0.0 && b.equal(b.close, p.low))
+            && below(b.open, p.close) && !same(b.range(), 0.0) && b.equal(b.close, p.low))
         },
     ),
     pattern(
@@ -455,8 +482,8 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         Bullish,
         2,
         |c| {
-            matches!(c, [p, b] if p.down && p.black() && p.long() && b.white() && b.open <= p.low
-            && b.close > p.middle() && b.close < p.open)
+            matches!(c, [p, b] if p.down && p.black() && p.long() && b.white() && at_most(b.open, p.low)
+            && above(b.close, p.middle()) && below(b.close, p.open))
         },
     ),
     pattern(
@@ -467,8 +494,8 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         5,
         |c| {
             matches!(c, [p4, inner @ .., b] if p4.up && p4.long() && p4.white()
-            && inner.iter().all(|p| p.small() && p.black() && p.open < p4.high && p.close > p4.low)
-            && b.long() && b.white() && b.close > p4.close)
+            && inner.iter().all(|p| p.small() && p.black() && below(p.open, p4.high) && above(p.close, p4.low))
+            && b.long() && b.white() && above(b.close, p4.close))
         },
     ),
     pattern(
@@ -477,7 +504,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         "In an uptrend, the low stays above the previous high, leaving a gap.",
         Bullish,
         2,
-        |c| matches!(c, [p, b] if p.up && p.range() != 0.0 && b.range() != 0.0 && b.low > p.high),
+        |c| matches!(c, [p, b] if p.up && !same(p.range(), 0.0) && !same(b.range(), 0.0) && above(b.low, p.high)),
     ),
     pattern(
         "Shooting Star - Bearish",
@@ -510,9 +537,9 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         Bearish,
         3,
         |c| {
-            matches!(c, [p2, p1, b] if [p2, p1, b].iter().all(|x| x.long() && x.black() && x.lower() < x.range() * SHADOW)
-            && b.close < p1.close && p1.close < p2.close
-            && b.open > p1.close && b.open < p1.open && p1.open > p2.close && p1.open < p2.open)
+            matches!(c, [p2, p1, b] if [p2, p1, b].iter().all(|x| x.long() && x.black() && below(x.lower(), x.range() * SHADOW))
+            && below(b.close, p1.close) && below(p1.close, p2.close)
+            && above(b.open, p1.close) && below(b.open, p1.open) && above(p1.open, p2.close) && below(p1.open, p2.open))
         },
     ),
     trendless(
@@ -522,9 +549,9 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         Bullish,
         3,
         |c| {
-            matches!(c, [p2, p1, b] if [p2, p1, b].iter().all(|x| x.long() && x.white() && x.upper() < x.range() * SHADOW)
-            && b.close > p1.close && p1.close > p2.close
-            && b.open < p1.close && b.open > p1.open && p1.open < p2.close && p1.open > p2.open)
+            matches!(c, [p2, p1, b] if [p2, p1, b].iter().all(|x| x.long() && x.white() && below(x.upper(), x.range() * SHADOW))
+            && above(b.close, p1.close) && above(p1.close, p2.close)
+            && below(b.open, p1.close) && above(b.open, p1.open) && below(p1.open, p2.close) && above(p1.open, p2.open))
         },
     ),
     pattern(
@@ -535,7 +562,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         3,
         |c| {
             matches!(c, [p2, p1, b] if p2.doji() && p1.doji() && b.doji() && p2.up
-            && p1.bottom() > p2.top() && p1.bottom() > b.top())
+            && above(p1.bottom(), p2.top()) && above(p1.bottom(), b.top()))
         },
     ),
     pattern(
@@ -546,7 +573,7 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         3,
         |c| {
             matches!(c, [p2, p1, b] if p2.doji() && p1.doji() && b.doji() && p2.down
-            && p1.top() < p2.bottom() && p1.top() < b.bottom())
+            && below(p1.top(), p2.bottom()) && below(p1.top(), b.bottom()))
         },
     ),
     pattern(
@@ -579,26 +606,26 @@ pub(super) const PATTERNS: [Pattern; 44] = [
         3,
         |c| {
             matches!(c, [p2, p1, b] if b.up && p2.long() && p2.white() && p1.small() && p1.white()
-            && p1.bottom() > p2.top() && b.black() && b.close >= p2.top() && b.close <= p1.bottom())
+            && above(p1.bottom(), p2.top()) && b.black() && at_least(b.close, p2.top()) && at_most(b.close, p1.bottom()))
         },
     ),
 ];
 
 /// `b`'s range, shadows included, within `p`'s body.
 fn inside(p: &Candle, b: &Candle) -> bool {
-    b.high <= p.top() && b.low >= p.bottom()
+    at_most(b.high, p.top()) && at_least(b.low, p.bottom())
 }
 
 /// The evening star rule after the middle bar's body test.
 fn evening_star(p2: &Candle, p1: &Candle, b: &Candle) -> bool {
     b.up && p2.long()
         && p2.white()
-        && p1.bottom() > p2.top()
+        && above(p1.bottom(), p2.top())
         && b.long()
         && b.black()
-        && b.bottom() <= p2.middle()
-        && b.bottom() > p2.bottom()
-        && p1.bottom() > b.top()
+        && at_most(b.bottom(), p2.middle())
+        && above(b.bottom(), p2.bottom())
+        && above(p1.bottom(), b.top())
 }
 
 /// The morning star rule after the middle bar's body test.
@@ -606,10 +633,10 @@ fn morning_star(p2: &Candle, p1: &Candle, b: &Candle) -> bool {
     b.down
         && p2.long()
         && p2.black()
-        && p1.top() < p2.bottom()
+        && below(p1.top(), p2.bottom())
         && b.long()
         && b.white()
-        && b.top() >= p2.middle()
-        && b.top() < p2.top()
-        && p1.top() < b.bottom()
+        && at_least(b.top(), p2.middle())
+        && below(b.top(), p2.top())
+        && below(p1.top(), b.bottom())
 }

@@ -13,7 +13,10 @@
 //! above the average and small below it. A bar is white when its close is above its open and
 //! black when below. A doji body is at most 5% of a nonzero range; a doji has a doji body and
 //! shadows within twice each other's length. A shadow is present when it exceeds 5% of the
-//! body. Prices are equal when they differ by at most 5% of the body average.
+//! body. Prices are equal when they differ by at most 5% of the body average. Every rule treats
+//! values within 1e-10 of each other as equal, so a price exactly on a bound in decimal, such as
+//! a shadow of exactly 34% of the range, meets an at-least or at-most bound and fails an above,
+//! below or longer-than one.
 //!
 //! The trend rule decides whether a bar is in a downtrend or an uptrend: `Sma50` compares
 //! the close with SMA(close, 50) (below is down, above is up), `Sma50Sma200` also requires
@@ -2024,6 +2027,69 @@ mod tests {
         ("Upside Tasuki Gap - Bullish", 0, "UTG",
             &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)], &[]),
     ];
+
+    /// Prices exactly on a rule's bound in decimal meet at-least and at-most bounds and fail
+    /// above, below and longer-than ones, whatever their binary rounding.
+    #[test]
+    fn pattern_rules_treat_values_within_1e_10_as_equal() {
+        // Bodies of 0.01 seed a body average under which the Piercing study's 0.30 body is long.
+        let small: Vec<Bar> = (0..14)
+            .map(|_| candle((16.5, 16.52, 16.49, 16.51)))
+            .collect();
+        let cases: [(&str, &str, &[Bar], &[Ohlc], bool); 5] = [
+            // Upper shadow 0.17, exactly 34% of the 0.50 range.
+            (
+                "Spinning Top Black",
+                "STB",
+                &[],
+                &[(19.26, 19.43, 18.93, 19.23)],
+                true,
+            ),
+            // Body 0.03, exactly 5% of the 0.60 range: a doji body.
+            (
+                "Spinning Top White",
+                "STW",
+                &[],
+                &[(63.61, 63.88, 63.28, 63.64)],
+                false,
+            ),
+            // The close 16.26 is exactly the middle of the previous body, not above it.
+            (
+                "Piercing - Bullish",
+                "P",
+                &small,
+                &[(16.41, 16.46, 16.07, 16.11), (16.01, 16.31, 15.96, 16.26)],
+                false,
+            ),
+            // The first body 0.01 is exactly 5% of its 0.20 range: a doji body.
+            (
+                "Tri-Star - Bullish",
+                "3S",
+                &[],
+                &[
+                    (73.92, 74.02, 73.82, 73.91),
+                    (73.72, 73.82, 73.64, 73.72),
+                    (73.92, 74.02, 73.80, 73.92),
+                ],
+                true,
+            ),
+            // Upper shadow 0.15, exactly 75% of the 0.20 range, not longer.
+            (
+                "Long Upper Shadow - Bearish",
+                "LUS",
+                &[],
+                &[(87.14, 87.29, 87.09, 87.13)],
+                false,
+            ),
+        ];
+        for (label, abbr, before, bars, marked) in cases {
+            assert_eq!(
+                text(PatternTrend::NoDetection, before, bars, label, 0),
+                marked.then(|| abbr.to_owned()),
+                "{label}"
+            );
+        }
+    }
 
     /// Each pattern's own study, after bars of body 1 that set the body average and without
     /// a trend filter, marks its abbreviation on its own line and rejects each near miss.
