@@ -2036,6 +2036,13 @@ impl StudyTemplate {
                     changed = true;
                 }
             }
+            // Saves from before the refined rules keep their rules.
+            if declares("refined_rules") && !has("refined_rules") {
+                template
+                    .inputs
+                    .push(("refined_rules".to_owned(), InputValue::Toggle(false)));
+                changed = true;
+            }
             // A single formation's earlier saves drop the inputs its rule never read.
             let listed = template.inputs.len();
             template.inputs.retain(|(id, _)| {

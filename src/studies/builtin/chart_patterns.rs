@@ -363,6 +363,9 @@ struct Config {
     /// low, and a head and shoulders fails on a close beyond its right shoulder; studies saved
     /// before restore with it off, and the original calculation never applies it.
     held_boundaries: bool,
+    /// Whether flags and pennants pull back at most `rollback` until their breakout; studies saved
+    /// before restore with it off, and the original calculation never applies it.
+    refined_rules: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
     /// progress and every intersecting formation is drawn.
@@ -409,6 +412,7 @@ impl Config {
             price_tolerance: false,
             handle_line: true,
             held_boundaries: true,
+            refined_rules: true,
             original_calculation: false,
         }
     }
@@ -416,6 +420,11 @@ impl Config {
     /// Whether closes must stay within the boundaries before breakout.
     fn holds(&self) -> bool {
         self.held_boundaries && !self.original_calculation
+    }
+
+    /// Whether the rules of `refined_rules` apply.
+    fn refined(&self) -> bool {
+        self.refined_rules && !self.original_calculation
     }
 
     /// Whether tolerance and depth are percentages of the price rather than of the height.
@@ -527,6 +536,9 @@ struct Candidate {
     /// above its line. While that pivot lies below (above) the right rim, its line is the
     /// breakout boundary in place of the rim.
     handle: Option<Swing>,
+    /// The price a low of a bull flag or pennant, or a high of a bear one, may not pass before its
+    /// breakout; NaN when no such limit applies.
+    rollback: f64,
 }
 
 impl Candidate {
@@ -566,7 +578,8 @@ impl Candidate {
         self.from = if line.is_some() { 2 } else { 0 };
     }
 
-    fn resolve(&self, close: f64, seq: usize) -> Option<Outcome> {
+    fn resolve(&self, bar: &PatternBar) -> Option<Outcome> {
+        let (close, seq) = (bar.close, bar.position);
         let upper = self.upper.at(seq);
         let lower = self.lower.at(seq);
         // Lines that have met leave nothing to break out of.
@@ -576,6 +589,13 @@ impl Candidate {
             Some(self.on_up)
         } else if close < lower {
             Some(self.on_down)
+        } else if match self.kind.expected() {
+            // A pullback beyond the rollback before the breakout drops the formation.
+            Some(PatternDirection::Bullish) => bar.low < self.rollback,
+            Some(PatternDirection::Bearish) => bar.high > self.rollback,
+            None => false,
+        } {
+            Some(Outcome::Expire)
         } else {
             None
         }
@@ -703,6 +723,8 @@ fn flag(
         let falling = |line: Line| (line.slope < 0.0) == bull && line.slope != 0.0;
         falling(upper) && falling(lower) && (end / start - 1.0).abs() <= SLACK
     };
+    let side = if bull { 1.0 } else { -1.0 };
+    let pole = (w[1].price - w[0].price).abs();
     shaped.then_some(Candidate {
         kind: match (bull, pennant) {
             (true, false) => FormationKind::BullFlag,
@@ -710,7 +732,7 @@ fn flag(
             (true, true) => FormationKind::BullPennant,
             (false, true) => FormationKind::BearPennant,
         },
-        height: (w[1].price - w[0].price).abs(),
+        height: pole,
         fail: if bull {
             [w[2].price.min(w[4].price), f64::NAN]
         } else {
@@ -734,6 +756,12 @@ fn flag(
         },
         max_length: config.max_length,
         handle: None,
+        rollback: if config.refined() {
+            // Percentages scale the pole last, so a finite limit stays finite.
+            w[1].price - side * (pole * (config.rollback / 100.0))
+        } else {
+            f64::NAN
+        },
     })
 }
 
@@ -902,6 +930,7 @@ fn channel(
         },
         max_length: config.max_length,
         handle: None,
+        rollback: f64::NAN,
     })
 }
 
@@ -1074,6 +1103,7 @@ fn multiple(
         shown,
         max_length: config.max_length,
         handle: None,
+        rollback: f64::NAN,
     })
 }
 
@@ -1157,6 +1187,7 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
         shown,
         max_length: config.max_length,
         handle: None,
+        rollback: f64::NAN,
     })
 }
 
@@ -1263,6 +1294,7 @@ fn cup(
         shown,
         max_length: config.max_length,
         handle: None,
+        rollback: f64::NAN,
     })
 }
 
@@ -1497,9 +1529,10 @@ impl State {
             }
             events.found = self.detect(rules, scope, enabled, share * MAX_PENDING);
         }
+        let current = *self.bars.back().unwrap();
         let mut i = 0;
         while i < self.pending.len() {
-            match self.pending[i].resolve(bar.close, seq) {
+            match self.pending[i].resolve(&current) {
                 None => i += 1,
                 Some(Outcome::Expire) => {
                     self.pending.remove(i);
@@ -1669,7 +1702,7 @@ impl State {
                     .bars
                     .iter()
                     .skip(tip.position - first.position)
-                    .any(|bar| candidate.resolve(bar.close, bar.position).is_some());
+                    .any(|bar| candidate.resolve(bar).is_some());
                 if open > 0.0 && open.is_finite() && !resolved {
                     formations.push(candidate.formation(
                         Some(direction),
@@ -1725,7 +1758,7 @@ impl State {
                         .bars
                         .iter()
                         .skip(tip.position - first.position)
-                        .any(|bar| candidate.resolve(bar.close, bar.position).is_some());
+                        .any(|bar| candidate.resolve(bar).is_some());
                     if open > 0.0 && open.is_finite() && !resolved {
                         formations.push(candidate.formation(
                             candidate.kind.expected(),
@@ -1765,7 +1798,7 @@ impl State {
 ///
 /// | Formation | Pivots | Rule |
 /// |---|---|---|
-/// | Bull flag | low, high, low, high, low | pole from the first to the second rises at least `pole` percent; the highs and the lows after the pole fall along nearly parallel lines (the end width within a quarter of the start width); every bar after the pole's top up to the last pivot closes between the lines and reaches at most `deviation` percent of the width beyond them, and their lowest low is at most `rollback` percent of the pole below its top |
+/// | Bull flag | low, high, low, high, low | pole from the first to the second rises at least `pole` percent; the highs and the lows after the pole fall along nearly parallel lines (the end width within a quarter of the start width); every bar after the pole's top up to the last pivot closes between the lines and reaches at most `deviation` percent of the width beyond them, and their lowest low is at most `rollback` percent of the pole below its top; until its breakout no low lies more than `rollback` percent of the pole below its top |
 /// | Bear flag | mirror | the pole falls and the flag rises |
 /// | Bull pennant | as the bull flag | the highs fall, the lows rise and the end width is at most three quarters of the start width |
 /// | Bear pennant | as the bear flag | the same converging lines |
@@ -1851,6 +1884,9 @@ impl State {
 /// horizontal through its highest high and lowest low, and a head and shoulders fails on a close
 /// beyond its right shoulder; studies saved before restore with it off, and the original
 /// calculation never applies it.
+///
+/// With `refined_rules` off, as studies saved before these rules restore, or
+/// `original_calculation` on, a flag's or pennant's pullback is read up to its last pivot only.
 ///
 /// # Outputs
 ///
@@ -2370,6 +2406,16 @@ impl Indicator for ChartPatterns {
                 d.held_boundaries,
             )));
         }
+        // Studies saved before the refined rules restore with them off; no control shows it.
+        inputs.push(
+            toggle(
+                "refined_rules",
+                "Refined formation rules",
+                c.refined_rules,
+                d.refined_rules,
+            )
+            .shown_when("original_calculation", Vec::<usize>::new()),
+        );
         inputs.push(pd(toggle(
             "original_calculation",
             "Original calculation",
@@ -2428,6 +2474,7 @@ impl Indicator for ChartPatterns {
             ("price_tolerance", InputValue::Toggle(on)) => self.config.price_tolerance = on,
             ("handle_line", InputValue::Toggle(on)) => self.config.handle_line = on,
             ("held_boundaries", InputValue::Toggle(on)) => self.config.held_boundaries = on,
+            ("refined_rules", InputValue::Toggle(on)) => self.config.refined_rules = on,
             ("original_calculation", InputValue::Toggle(on)) => {
                 self.config.original_calculation = on;
             }
@@ -3071,7 +3118,9 @@ mod tests {
             f64,
         );
         #[rustfmt::skip]
-        let rows: [Row; 25] = [
+        let rows: [Row; 27] = [
+            ("a low beyond the rollback after the last pivot", vec![105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 123.0, 121.0, 135.0], 3, Some((34, 121.4, 103.0, 121.4)), vec![], false, 1.0),
+            ("a high beyond the rollback after the last pivot", mirror(&[105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 123.0, 121.0, 135.0]), 3, Some((34, 157.0, 138.6, 138.6)), vec![], false, 1.0),
             ("low at the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.2, 136.0)), vec![percent("deviation", 12.5)], true, 1.0),
             ("low beyond the deviation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199, 136.0)), vec![percent("deviation", 12.5)], false, 1.0),
             ("low beyond the deviation, original calculation", WIDE.to_vec(), 3, Some((12, 136.0, 130.199, 136.0)), vec![percent("deviation", 12.5), original()], true, 1.0),
@@ -4339,6 +4388,7 @@ mod tests {
                     "trend_height",
                     "second_top",
                     "price_tolerance",
+                    "refined_rules",
                     "original_calculation",
                     "recent",
                 ] as &[&str],
@@ -4350,6 +4400,7 @@ mod tests {
                     "deviation",
                     "rollback",
                     "in_progress",
+                    "refined_rules",
                     "original_calculation",
                     "recent",
                 ],
@@ -4363,6 +4414,7 @@ mod tests {
                     "tops_tolerance",
                     "intermediate_tolerance",
                     "price_tolerance",
+                    "refined_rules",
                     "original_calculation",
                     "recent",
                 ],
@@ -5340,8 +5392,9 @@ mod tests {
     }
 
     /// Saves from before tolerance and depth measured the formation's height, and cups broke out
-    /// on their handle's trend line, restore with the price rule on and the handle line off; fresh
-    /// templates restore with the height rule and handle line on.
+    /// on their handle's trend line, restore with the price rule on and the handle line off, and
+    /// saves from before the refined rules with them off; fresh templates restore with the height
+    /// rule, the handle line and the refined rules on.
     #[test]
     fn saves_before_height_measures_keep_the_price_rule_and_the_rim() {
         use crate::studies::StudyTemplate;
@@ -5376,6 +5429,10 @@ mod tests {
             Some(Toggle(true))
         );
         assert_eq!(value(restored.as_ref(), "handle_line"), Some(Toggle(false)));
+        assert_eq!(
+            value(restored.as_ref(), "refined_rules"),
+            Some(Toggle(false))
+        );
         assert_eq!(
             value(restored.as_ref(), "pattern_defaults"),
             Some(Toggle(false))
@@ -5413,6 +5470,10 @@ mod tests {
         );
         assert_eq!(
             value(restored_fresh.as_ref(), "handle_line"),
+            Some(Toggle(true))
+        );
+        assert_eq!(
+            value(restored_fresh.as_ref(), "refined_rules"),
             Some(Toggle(true))
         );
         assert_eq!(
