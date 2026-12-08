@@ -24,6 +24,9 @@
 //! of `p`. Hidden divergences are off by default. The defaults are an RSI of 14, 5 bars on
 //! each side of a pivot and 5 to 60 bars between pivots.
 //!
+//! Values read in the chart symbol's price format unless a precision is chosen, and only the RSI
+//! shows its latest value on the price scale.
+//!
 //! # Alerts
 //!
 //! Conditions 0 to 3, Regular bullish divergence, Hidden bullish divergence, Regular bearish
@@ -547,10 +550,6 @@ impl Indicator for RsiDivergence {
         self.values.value(line, bar).map(|_| mark.to_string())
     }
 
-    fn precision(&self) -> Option<usize> {
-        Some(2)
-    }
-
     fn values(&self) -> &IndicatorValues {
         &self.values
     }
@@ -594,6 +593,17 @@ impl Indicator for RsiDivergence {
         false
     }
 
+    /// Readings follow the chart symbol's price format unless the Style tab chooses a precision.
+    fn value_format(&self) -> crate::scales::StudyFormat {
+        crate::scales::StudyFormat::Price
+    }
+
+    /// Only the RSI shows its latest value on the price scale; the divergence segments and their
+    /// marks stay in the pane.
+    fn plot_tagged(&self, line: usize) -> bool {
+        line == 0
+    }
+
     fn is_visible(&self) -> bool {
         self.visible
     }
@@ -627,6 +637,10 @@ impl Indicator for RsiDivergence {
 mod tests {
     use super::*;
     use crate::studies::StudyTemplate;
+
+    /// Saved while the study held one colour per kind of divergence, with Hidden Bullish styled
+    /// gold and the Regular Bearish Label brown, apart from their kind.
+    const SAVED: &str = r#"{"name":"RSI Divergence Indicator","inputs":[["period",{"Length":14}],["right",{"Length":5}],["left",{"Length":5}],["max_range",{"Length":60}],["min_range",{"Length":5}],["bullish",{"Toggle":true}],["hidden_bullish",{"Toggle":false}],["bearish",{"Toggle":true}],["hidden_bearish",{"Toggle":false}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.RsiDivergence.html","plots":[{"color":[41,98,255,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[255,215,0,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[242,54,69,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[48,11,14,51],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[165,42,42,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[242,54,69,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true}],"precision":2,"hidden_intervals":[],"interval_range":"All","levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[3,15,25,26],"untagged_plots":[0,1,2,3,4,5,6,7,8],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
 
     /// Closes step by one about 11, every high 20 and low 0 but a high of 19 on bar 6 and a low
     /// of -1 on bar 7, so an RSI of 2 is 50, 75, 37.5, 68.75, 84.375, 42.1875 and 71.09375 from
@@ -840,11 +854,8 @@ mod tests {
     /// Plot inputs decide which divergences alert.
     #[test]
     fn a_colour_list_names_each_plot_in_turn() {
-        // Saved while the study held one colour per kind of divergence, with Hidden Bullish
-        // styled gold and the Regular Bearish Label brown, apart from their kind.
-        let saved = r#"{"name":"RSI Divergence Indicator","inputs":[["period",{"Length":14}],["right",{"Length":5}],["left",{"Length":5}],["max_range",{"Length":60}],["min_range",{"Length":5}],["bullish",{"Toggle":true}],["hidden_bullish",{"Toggle":false}],["bearish",{"Toggle":true}],["hidden_bearish",{"Toggle":false}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.RsiDivergence.html","plots":[{"color":[41,98,255,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[255,215,0,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[242,54,69,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[48,11,14,51],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[165,42,42,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[242,54,69,255],"width":2.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true}],"precision":2,"hidden_intervals":[],"interval_range":"All","levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[3,15,25,26],"untagged_plots":[0,1,2,3,4,5,6,7,8],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
         let restored = || {
-            serde_json::from_str::<StudyTemplate>(saved)
+            serde_json::from_str::<StudyTemplate>(SAVED)
                 .unwrap()
                 .create()
                 .unwrap()
@@ -910,5 +921,43 @@ mod tests {
             expected[line] = Color32::WHITE;
             assert_eq!(plots(study.as_ref()), expected, "recoloured plot {line}");
         }
+    }
+
+    /// A new study reads in the symbol's decimals unless a precision is chosen and shows only
+    /// the RSI on the price scale, while one saved before keeps its two decimals and no values on
+    /// the scale.
+    #[test]
+    fn new_studies_read_symbol_decimals_and_tag_the_rsi_while_saves_keep_theirs() {
+        use crate::model::Instrument;
+        use crate::studies::ConfiguredStudy;
+        let mut study = ConfiguredStudy::new(Box::new(RsiDivergence::default()));
+        for (tick, precision, want) in [
+            (None, None, "55.12"),
+            (Some(0.0001), None, "55.1235"),
+            (Some(1.0), None, "55"),
+            (Some(0.0001), Some(1), "55.1"),
+        ] {
+            let instrument = tick.map(|tick| Instrument::new("T").with_tick_size(tick));
+            study.set_instrument(instrument.as_ref());
+            let mut settings = study.settings();
+            settings.precision = precision;
+            study.apply_settings(&[], settings).unwrap();
+            assert_eq!(
+                study.format_value(55.123456),
+                want,
+                "{tick:?}, {precision:?}"
+            );
+        }
+        let tagged = |study: &dyn Indicator| -> Vec<usize> {
+            (0..9).filter(|&line| study.plot_tagged(line)).collect()
+        };
+        assert_eq!(tagged(&study), [0]);
+        let mut saved = serde_json::from_str::<StudyTemplate>(SAVED)
+            .unwrap()
+            .create()
+            .unwrap();
+        saved.set_instrument(Some(&Instrument::new("T").with_tick_size(0.0001)));
+        assert_eq!(saved.format_value(55.123456), "55.12");
+        assert_eq!(tagged(saved.as_ref()), Vec::<usize>::new());
     }
 }
