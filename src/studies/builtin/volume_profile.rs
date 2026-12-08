@@ -1555,7 +1555,8 @@ impl ProfileStudy {
     /// The choice of the Sessions input and the calendar it divides intraday bars by: `None` for
     /// the trading day, on daily and longer bars, which carry a trading date rather than hours,
     /// for regular or extended hours without instrument hours, and for the pre-market,
-    /// post-market and segment choices without extended hours.
+    /// post-market and segment choices without extended hours; `refresh_ranges` draws no profile
+    /// for the pre-market or post-market of a symbol without extended hours.
     fn session_clock(&self) -> Option<(ProfileSession, BarClock)> {
         if self.interval.duration_ms() >= Timeframe::Day1.duration_ms() {
             return None;
@@ -1991,6 +1992,17 @@ impl ProfileStudy {
                             choice.profiled(data, pair[0]..pair[1], &sessions, self.hours_only)
                         })
                         .collect()
+                }
+                // The pre-market or post-market alone of a symbol without extended hours holds no
+                // profile; the choice stays and applies again on a symbol that has them.
+                None if matches!(self.sessions, 4 | 5)
+                    && !self
+                        .hours
+                        .1
+                        .as_ref()
+                        .is_some_and(|hours| !hours.extended_windows.is_empty()) =>
+                {
+                    Vec::new()
                 }
                 None => self.period_ranges(AnchorPeriod::Session),
             },
@@ -4386,8 +4398,9 @@ mod tests {
     /// regular or extended hours', or the custom start's in its own zone or the exchange's, east
     /// or west of UTC, across a clock change and in an hour it skips. Bars outside the hours join
     /// the session before them unless left out; the pre-market, post-market and segment choices
-    /// profile only their own bars, and fall back to the trading day without extended hours.
-    /// Daily bars and an instrument without hours keep the trading day.
+    /// profile only their own bars. Without extended hours the pre-market and post-market draw
+    /// nothing, kept through a symbol change, and segments fall back to the trading day. Daily
+    /// bars and an instrument without hours keep the trading day.
     #[cfg(feature = "timezones")]
     #[test]
     fn session_profiles_start_at_the_chosen_hours() {
@@ -4595,10 +4608,21 @@ mod tests {
                 "05 00:00-05 04:30, 05 05:00-06 04:30, 06 05:00-07 04:30, 07 05:00-08 04:30, \
                  08 05:00-09 03:30, 09 04:00-10 03:30, 10 04:00-10 23:30",
             ),
+            // A symbol without the pre-market or post-market has no profile for it.
+            (4, None, false, &regular_only, ""),
+            (5, None, false, &regular_only, ""),
+            (4, None, false, &zoned, ""),
         ] {
             let study = calculated(sessions, custom, hours_only, instrument);
             assert_eq!(spans(&study), expected, "sessions {sessions} {hours_only}");
         }
+        let mut study = calculated(4, None, false, &regular_only);
+        study.set_instrument(Some(&exchange));
+        study.calculate(&bars);
+        assert_eq!(
+            spans(&study),
+            "05 09:00-05 14:00, 06 09:00-06 14:00, 09 08:00-09 13:00, 10 08:00-10 13:00"
+        );
         // A zone no build knows is refused and changes nothing.
         let mut study = calculated(3, Some((570, 960, "+05:30")), false, &exchange);
         assert!(
