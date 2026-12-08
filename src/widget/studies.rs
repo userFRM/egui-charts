@@ -2,7 +2,9 @@
 
 use super::{Chart, ChartElementId, SeriesId};
 use crate::model::Bar;
-use crate::studies::{Indicator, InputKind, InputValue, RefusedStudy, StudyError, StudySource};
+use crate::studies::{
+    Indicator, InputKind, InputValue, RefusedStudy, StudyError, StudyInput, StudySource,
+};
 use web_time::Instant;
 
 impl Chart {
@@ -968,7 +970,8 @@ fn held_events(
 /// the interval and the symbol; not flags, colours, text, zero values, list sizes, painted
 /// widths, body average starts, times of day, Style tab inputs, choices set to None or another
 /// study's output, which mean nothing without their labels. The volume study names its moving
-/// average itself.
+/// average itself. Some built-in studies leave out further inputs, as their usual status line
+/// does (`left_out_of_caption`).
 fn derived_caption(study: &dyn Indicator) -> String {
     if study.is_volume() {
         return String::new();
@@ -979,10 +982,11 @@ fn derived_caption(study: &dyn Indicator) -> String {
         _ => None,
     };
     let source = study.source();
+    let name = study.name();
     let inputs = study.inputs();
     #[cfg(feature = "studies")]
     let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs)
-        || matches!(study.name(), "Rising Wedge" | "Falling Wedge");
+        || matches!(name, "Rising Wedge" | "Falling Wedge");
     #[cfg(not(feature = "studies"))]
     let pattern_filters = false;
     let mut caption: Vec<_> = inputs
@@ -1023,6 +1027,7 @@ fn derived_caption(study: &dyn Indicator) -> String {
                 && !matches!(input.kind, InputKind::Length(0, 1439))
                 && (source.is_none() || input.id != "source")
         })
+        .filter(|input| !left_out_of_caption(name, input))
         .filter_map(|input| match (&input.kind, &input.value) {
             (InputKind::Choice(choices), InputValue::Choice(index)) => choices
                 .get(*index)
@@ -1061,6 +1066,29 @@ fn derived_caption(study: &dyn Indicator) -> String {
         caption.insert(caption.len().min(1), source);
     }
     caption.join(" ")
+}
+
+/// Whether the usual status line leaves `input` out of the caption of the built-in study
+/// `name`: Bollinger BandWidth's extrema lengths, every Gaps input, MACD's average types and
+/// VWAP's band multipliers, whatever their values, and the crossing picks of the moving average
+/// cross and multi-line presets, with the average type, source and method of those presets
+/// while they keep their defaults.
+fn left_out_of_caption(name: &str, input: &StudyInput) -> bool {
+    let id = input.id.as_str();
+    match name {
+        "BBW" => matches!(id, "expansion" | "contraction"),
+        "Gaps" => matches!(id, "max_gaps" | "deviation" | "trail_length"),
+        "MACD" => matches!(id, "oscillator_average" | "signal_average"),
+        "VWAP" => id
+            .strip_prefix("band_")
+            .is_some_and(|slot| slot.parse::<usize>().is_ok()),
+        "MA Cross" | "EMA Cross" | "SMA/EMA Cross" | "Double MA" | "Triple MA" => {
+            matches!(id, "cross_first" | "cross_second")
+                || ((id == "method" || id.starts_with("kind_") || id.starts_with("source_"))
+                    && input.value == input.default)
+        }
+        _ => false,
+    }
 }
 
 /// Updates one study with its source column, keeping values indexed by the input bars.
@@ -2598,7 +2626,15 @@ mod tests {
         };
         for (name, expected) in [
             ("RSI", "14 close SMA 14"),
-            ("VWAP", "Session 1"),
+            ("VWAP", "Session"),
+            ("BBW", "20 close 2"),
+            ("Gaps", ""),
+            ("MACD", "12 close 26 9"),
+            ("MA Cross", "9 21"),
+            ("SMA/EMA Cross", "10 10"),
+            ("EMA Cross", "9 26"),
+            ("Double MA", "14 21"),
+            ("Triple MA", "14 21 35"),
             ("Cumulative Volume Delta", "Session"),
             ("Vol Profile Session", "24 70 Up / down Trading day"),
             ("Time Weighted Average Price", "Session"),
@@ -2686,7 +2722,7 @@ mod tests {
             assert_eq!(chart.indicator_inputs(id), Some(expected), "{input}");
         }
         let vwap = chart.add_indicator(factory.create("VWAP").unwrap());
-        assert_eq!(chart.indicator_inputs(vwap), Some("Session 1"));
+        assert_eq!(chart.indicator_inputs(vwap), Some("Session"));
         chart
             .indicator_mut(vwap)
             .unwrap()
@@ -2695,7 +2731,29 @@ mod tests {
                 InputValue::Source(StudySource::Price(PriceSource::Close)),
             )
             .unwrap();
-        assert_eq!(chart.indicator_inputs(vwap), Some("Session close 1"));
+        assert_eq!(chart.indicator_inputs(vwap), Some("Session close"));
+        // Extrema lengths and band multipliers stay out once edited; a preset names its average
+        // type, source and method once they differ from its own (#3568).
+        for (name, input, value, expected) in [
+            ("BBW", "expansion", InputValue::Length(50), "20 close 2"),
+            ("VWAP", "band_0", InputValue::Number(2.5), "Session"),
+            ("MA Cross", "kind_0", InputValue::Choice(1), "9 EMA 21"),
+            ("MA Cross", "source_1", InputValue::Choice(0), "9 21 Open"),
+            (
+                "Double MA",
+                "method",
+                InputValue::Choice(1),
+                "14 21 Exponential",
+            ),
+        ] {
+            let id = chart.add_indicator(factory.create(name).unwrap());
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input(input, value)
+                .unwrap();
+            assert_eq!(chart.indicator_inputs(id), Some(expected), "{name} {input}");
+        }
         let cvd = chart.add_indicator(factory.create("Cumulative Volume Delta").unwrap());
         chart
             .indicator_mut(cvd)

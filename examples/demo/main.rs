@@ -322,9 +322,9 @@ mod tests {
             };
             open_settings(&mut h);
             for label in [
-                "Period",
-                "Highest expansion lookback",
-                "Lowest contraction lookback",
+                "Length",
+                "Highest Expansion Length",
+                "Lowest Contraction Length",
             ] {
                 h.get_by_label(label).set_value_accesskit(2.0);
                 h.run_steps(2);
@@ -347,16 +347,16 @@ mod tests {
             open_settings(&mut h);
             assert!(h.query_by_label("Original values").is_none());
             for invalid in [0.0, 51.0] {
-                h.get_by_label("Std dev").set_value_accesskit(invalid);
+                h.get_by_label("StdDev").set_value_accesskit(invalid);
                 h.run_steps(2);
                 press(&mut h, "Apply");
                 let InputValue::Number(current) = value(&h, "std_dev") else {
-                    panic!("Std dev is numeric")
+                    panic!("StdDev is numeric")
                 };
                 assert!((0.001..=50.0).contains(&current));
                 open_settings(&mut h);
             }
-            h.get_by_label("Std dev").set_value_accesskit(2.0);
+            h.get_by_label("StdDev").set_value_accesskit(2.0);
             h.run_steps(2);
             press(&mut h, "Style");
             if h.query_by_role_and_label(Role::SpinButton, "Precision")

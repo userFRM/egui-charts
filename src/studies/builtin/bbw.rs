@@ -138,10 +138,10 @@ impl Indicator for BollingerBandsWidth {
     }
 
     crate::studies::inputs::study_inputs!(self;
-        period: length("Period", 1, usize::MAX),
-        std_dev: number("Std dev", 0.001, 50.0),
-        expansion: length("Highest expansion lookback", 1, usize::MAX),
-        contraction: length("Lowest contraction lookback", 1, usize::MAX),
+        period: length("Length", 1, usize::MAX),
+        std_dev: number("StdDev", 0.001, 50.0),
+        expansion: length("Highest Expansion Length", 1, usize::MAX),
+        contraction: length("Lowest Contraction Length", 1, usize::MAX),
         original_values: toggle("Original values") if original_values in Vec::new()
     ; {});
 
@@ -426,7 +426,7 @@ mod tests {
                 assert_eq!(held.value, Number(deviation));
                 assert_eq!(held.default, Number(2.0));
                 let InputKind::Number(min, max) = held.kind else {
-                    panic!("Std dev is numeric")
+                    panic!("StdDev is numeric")
                 };
                 assert_eq!(
                     (min, max),
