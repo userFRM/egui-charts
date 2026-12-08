@@ -656,12 +656,16 @@ impl ProfileStudy {
                 ),
                 InputKind::Choice(ANCHORS.iter().map(|(_, label)| (*label).into()).collect()),
             ));
-            inputs.push(StudyInput::new(
-                "length",
-                "Lookback bars",
-                InputValue::Length(self.length),
-                InputKind::Length(1, usize::MAX),
-            ));
+            // Only the extremes found in the bars look back.
+            inputs.push(
+                StudyInput::new(
+                    "length",
+                    "Lookback bars",
+                    InputValue::Length(self.length),
+                    InputKind::Length(1, usize::MAX),
+                )
+                .shown_when("anchor", [1, 2, 3]),
+            );
         }
         if self.kind == Kind::Session {
             // Executions are read only for Trades, so their candle-direction option goes with it.
@@ -6907,6 +6911,18 @@ mod rendering_tests {
                 .map(|p| p.bars)
                 .collect();
             assert_eq!(ranges, [expected], "{length:?}");
+        }
+    }
+    /// Lookback bars shows for Highest high, Lowest low and Highest volume only, the anchors
+    /// that read it.
+    #[test]
+    fn auto_anchored_lookback_shows_only_for_extreme_anchors() {
+        for (i, (_, label)) in ANCHORS.iter().enumerate() {
+            let mut study = VolProfileAutoAnchored::default();
+            study.set_input("anchor", InputValue::Choice(i)).unwrap();
+            let inputs = study.inputs();
+            let length = inputs.iter().find(|input| input.id == "length").unwrap();
+            assert_eq!(length.is_shown(&inputs), (1..=3).contains(&i), "{label}");
         }
     }
     /// Candle classification retains totals and uses the single-bar flat-close rule; new
