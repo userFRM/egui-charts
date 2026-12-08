@@ -66,7 +66,7 @@ pub use feed::checkpoint::{
 };
 pub use pane::{IndicatorCoordParams, IndicatorPane, IndicatorPaneConfig, PaneInteraction};
 #[cfg(feature = "ui")]
-pub(crate) use readout::SeriesFingerprint;
+pub(crate) use readout::{SeriesFingerprint, TableFormat};
 use std::collections::BTreeMap;
 
 // Re-export from logic layer
