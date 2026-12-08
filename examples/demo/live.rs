@@ -655,6 +655,12 @@ impl LiveFeed {
         tape
     }
 
+    /// Lists the retained trades again on the next [`Self::drain_tape`], after a replay replaced
+    /// them in Time and Sales.
+    pub(super) fn rewind_tape(&self) {
+        self.state().tape = 0;
+    }
+
     /// The last displayed trade and previous session close, on the chart's session and price basis.
     pub(super) fn day_change(&self) -> Option<(f64, f64)> {
         let sim = self.state();

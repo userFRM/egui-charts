@@ -296,9 +296,15 @@ impl LayoutMenu {
                     self.revisions
                         .save(&*storage, name, document.clone(), &self.inbox, 0);
                 }
-                Request::Rename(_, name, document, _) => {
-                    self.revisions
-                        .save(&*storage, name, document.clone(), &self.inbox, 0);
+                Request::Rename(old, name, document, _) => {
+                    self.revisions.save_renamed_layout(
+                        &*storage,
+                        old,
+                        name,
+                        document.clone(),
+                        &self.inbox,
+                        0,
+                    );
                 }
                 Request::Delete(name) => {
                     storage.delete(StoreKind::Layouts, name, self.inbox.reply(0));
@@ -338,17 +344,24 @@ impl LayoutMenu {
         self.request(Request::Open(name.to_owned()));
     }
 
-    /// Renames the current layout to `name` by saving `layout`, the current layout, under it
-    /// and then deleting the old one. With [`set_sharing`](Self::set_sharing), the sharing of a
-    /// layout the service reports shared is first moved through [`Sharing::rename`]. The old
+    /// Renames the current layout to `name`. The destination write receives the source name
+    /// (see [`Storage::save_renamed_layout`]); deletion is separate. If the layout is shared,
+    /// the menu first asks [`Sharing::rename`] to move its sharing to the new name. The old
     /// layout is deleted only once the service no longer reports it shared, so a service that
     /// cannot move the sharing keeps the old layout, still shared.
+    ///
+    /// The menu keeps the old name as [`curr_layout`](Self::curr_layout) until storage keeps the
+    /// new one. A [`save`](Self::save) of the old name or another rename made in the meantime
+    /// then applies to the new name; if storage refuses or fails the rename, they apply to the
+    /// old one.
     pub fn rename(&mut self, name: &str, layout: &SavedLayout) {
         if name.trim().is_empty() {
             self.error = Some("Enter a layout name".into());
             return;
         }
-        let old = self.curr_layout.clone().unwrap_or_default();
+        let Some(old) = self.curr_layout.clone() else {
+            return self.save(name, layout);
+        };
         match layout.to_json() {
             Ok(document) => {
                 self.request(Request::Rename(old, name.to_owned(), document, self.edits));
@@ -512,15 +525,10 @@ impl LayoutMenu {
                         }
                     }
                     Request::Rename(old, name, document, edits) => {
-                        let Some(written) = self.revisions.saved(
-                            &*storage,
-                            &name,
-                            &document,
-                            answer,
-                            &self.inbox,
-                            0,
-                        ) else {
-                            self.pending = Some(Request::Rename(old, name, document, edits));
+                        let Some(written) = self.revisions.write_result(&name, answer) else {
+                            // Retry the rename itself: a plain store may also keep layout metadata.
+                            self.requests
+                                .push_front(Request::Rename(old, name, document, edits));
                             continue;
                         };
                         match written {
@@ -536,6 +544,16 @@ impl LayoutMenu {
                                     *starred = name.clone();
                                 }
                                 if old != name {
+                                    // Saves and renames queued while the rename waited named the
+                                    // layout by its old name, which the menu still showed.
+                                    for request in &mut self.requests {
+                                        if let Request::Save(queued, ..)
+                                        | Request::Rename(queued, ..) = request
+                                            && *queued == old
+                                        {
+                                            queued.clone_from(&name);
+                                        }
+                                    }
                                     self.renamed.push_back((old, name.clone(), false));
                                 }
                                 self.kept(&name, edits);
@@ -726,6 +744,11 @@ impl LayoutMenu {
     /// layout, it is saved up to them.
     fn kept(&mut self, name: &str, edits: u64) {
         if self.curr_layout.as_deref() == Some(name) {
+            // A rename changes the current name on acknowledgment, not when it captures the edits.
+            if self.observed_layout != self.curr_layout {
+                self.observed_layout.clone_from(&self.curr_layout);
+                self.changed = None;
+            }
             self.saved_edits = Some(edits);
             self.retry_at = None;
         }
@@ -1312,6 +1335,9 @@ impl ListItemContent for MenuRow<'_> {
 }
 
 #[cfg(test)]
+mod rename_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::data::Reply;
@@ -1550,27 +1576,40 @@ mod tests {
             let stored = host.0.lock().unwrap()["A"].clone();
             assert_eq!(SavedLayout::from_json(&stored).unwrap().mode, latest.mode);
         }
-        // An autosave behind a rename in flight would bring the old name back after the rename
-        // deletes it.
-        let host = Arc::new(Host::default());
-        let mut menu = opened(&host);
-        at(0.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 5)));
-        menu.rename("Delayed", &layout);
-        for time in [1.0, 3.5] {
-            at(time, &mut |ctx| {
+        // Never autosave the old name during a rename. Only the snapshot at edit 5 was written.
+        for autosave in [true, false] {
+            let host = Arc::new(Host::default());
+            let mut menu = opened(&host);
+            menu.autosave = autosave;
+            at(0.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 5)));
+            menu.rename("Delayed", &layout);
+            for time in [1.0, 3.5] {
+                at(time, &mut |ctx| assert!(!menu.autosave_due(ctx, 6)));
+            }
+            host.1.lock().unwrap().take().unwrap().send(Ok(()));
+            menu.poll(&ctx);
+            menu.poll(&ctx);
+            at(4.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 6)));
+            at(6.1, &mut |ctx| {
                 if menu.autosave_due(ctx, 6) {
-                    menu.save("A", &layout);
+                    menu.save("Delayed", &latest);
                 }
             });
+            if let Some(reply) = host.1.lock().unwrap().take() {
+                reply.send(Ok(()));
+            }
+            menu.poll(&ctx);
+            at(9.0, &mut |ctx| assert!(!menu.autosave_due(ctx, 6)));
+            assert_eq!(
+                host.0.lock().unwrap().keys().collect::<Vec<_>>(),
+                ["Delayed"]
+            );
+            assert_eq!(menu.layouts, ["Delayed"]);
+            menu.open("Delayed");
+            let (_, reopened) = menu.poll(&ctx).unwrap();
+            let expected = if autosave { latest.mode } else { layout.mode };
+            assert_eq!(reopened.mode, expected);
         }
-        host.1.lock().unwrap().take().unwrap().send(Ok(()));
-        menu.poll(&ctx);
-        menu.poll(&ctx);
-        assert_eq!(
-            host.0.lock().unwrap().keys().collect::<Vec<_>>(),
-            ["Delayed"]
-        );
-        assert_eq!(menu.layouts, ["Delayed"]);
         // A save that fails under the name of another stored layout is tried again too, with no
         // edit since the layout was opened.
         let host = Arc::new(Host::default());
@@ -1588,6 +1627,74 @@ mod tests {
         });
         host.2.store(false, Ordering::Relaxed);
         at(1.25, &mut |ctx| assert!(menu.autosave_due(ctx, 5)));
+    }
+
+    /// A Save layout or a second Rename… made while a rename waits for storage names the layout
+    /// by the old name the menu still shows; once storage keeps the rename it goes to the new
+    /// name, and when storage fails the rename it stays with the old one.
+    #[test]
+    fn requests_made_while_a_rename_waits_follow_it_once_storage_keeps_it() {
+        use crate::widget::ChartLayoutMode::{Four, Single, TwoHorizontal};
+        let ctx = egui::Context::default();
+        let layout = |mode| SavedLayout {
+            mode,
+            charts: Vec::new(),
+            sizing: None,
+            link_groups: None,
+            tab_split: None,
+        };
+        // The second request (Save layout, or Rename… to the name given), whether storage keeps
+        // the rename of `A` to `Delayed`, and the one layout left, holding the second request's
+        // grid and current.
+        for (rename_to, kept, left) in [
+            (None, true, "Delayed"),
+            (Some("C"), true, "C"),
+            (None, false, "A"),
+        ] {
+            let host = Arc::new(Host::default());
+            host.0
+                .lock()
+                .unwrap()
+                .insert("A".into(), layout(TwoHorizontal).to_json().unwrap());
+            let mut menu = LayoutMenu::new();
+            menu.set_storage(host.clone());
+            menu.open("A");
+            assert!(menu.poll(&ctx).is_some());
+            menu.rename("Delayed", &layout(Single));
+            menu.poll(&ctx);
+            assert_eq!(menu.curr_layout.as_deref(), Some("A"));
+            match rename_to {
+                Some(name) => menu.rename(name, &layout(Four)),
+                None => {
+                    let shown = menu.curr_layout.clone().unwrap();
+                    menu.save(&shown, &layout(Four));
+                }
+            }
+            let mut answer = if kept {
+                Ok(())
+            } else {
+                // A failed write keeps nothing.
+                host.0.lock().unwrap().remove("Delayed");
+                Err(FeedError::Network("offline".into()))
+            };
+            for _ in 0..4 {
+                if let Some(reply) = host.1.lock().unwrap().take() {
+                    reply.send(std::mem::replace(&mut answer, Ok(())));
+                }
+                menu.poll(&ctx);
+            }
+            assert_eq!(menu.take_error().is_some(), !kept);
+            let stored: Vec<_> = host
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, doc)| (name.clone(), SavedLayout::from_json(doc).unwrap().mode))
+                .collect();
+            assert_eq!(stored, [(left.to_owned(), Four)]);
+            assert_eq!(menu.curr_layout.as_deref(), Some(left));
+            assert_eq!(menu.layouts, [left]);
+        }
     }
 
     #[test]

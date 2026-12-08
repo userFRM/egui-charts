@@ -344,10 +344,10 @@ impl PriceSeries {
     }
 }
 
-/// A host series as a member of a pane below or above the price pane, which supplies the
-/// pane's legend row and its controls. The chart type renderer draws the bars, so the study
-/// holds no values to plot; its output reports the close at the crosshair, or the last close,
-/// at every bar.
+/// A host series' row in a legend, in a pane of its own or in the price pane's status line,
+/// which supplies the row's name, value and controls. The chart type renderer draws the bars, so
+/// the study holds no values to plot; its output reports the close at the crosshair, or the
+/// last close, at every bar.
 #[derive(Clone)]
 pub(in crate::widget) struct SeriesLegend {
     name: String,
@@ -359,6 +359,8 @@ pub(in crate::widget) struct SeriesLegend {
     precision: Option<usize>,
     /// Groups the thousands of built-in prices, from the series' price scale.
     thousands_sep: Option<char>,
+    /// Whether the series is shown: a hidden one keeps its row, without a value.
+    visible: bool,
 }
 
 impl SeriesLegend {
@@ -383,6 +385,7 @@ impl SeriesLegend {
             precision,
             thousands_sep,
             values: IndicatorValues::default(),
+            visible: item.visible,
         }
     }
 }
@@ -437,6 +440,10 @@ impl Indicator for SeriesLegend {
     }
 
     fn set_visible(&mut self, _visible: bool) {}
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
 
     fn clone_box(&self) -> Box<dyn Indicator> {
         Box::new(self.clone())
@@ -966,20 +973,27 @@ impl Chart {
     }
 
     /// `value`, read at `pos`, as the chart's context menus write it: a price of the main series
-    /// in its pane, else a value of the first series or study of the pane at `pos`. A bar series
-    /// writes it as [`Self::format_series_price`] does, and as a price on a percentage or
-    /// indexed scale too, since the menus act on prices: with its formatter, else at its scale's
-    /// precision, else by magnitude. A study writes it as its crosshair label does. `None` while
-    /// the series has no drawn pane.
+    /// in its pane, else a value of the first series or study of the pane at `pos`, as
+    /// [`Self::format_menu_value`] writes it. `None` while the series has no drawn pane.
     #[cfg(feature = "ui")]
     pub(crate) fn format_menu_price(&self, pos: egui::Pos2, value: f64) -> Option<String> {
-        use crate::scales::PriceFormatter as _;
         let id = match self.pane_at_position(pos) {
             Some(pane) if Some(pane) != self.series_pane(SeriesId::MAIN) => {
                 self.pane_series_iter(pane).next()?
             }
             _ => SeriesId::MAIN,
         };
+        self.format_menu_value(id, value)
+    }
+
+    /// `value` as the chart's context menus write a value of bar series or study `id`. A bar
+    /// series writes it as [`Self::format_series_price`] does, and as a price on a percentage or
+    /// indexed scale too, since the menus act on prices: with its formatter, else at its scale's
+    /// precision, else by magnitude. A study writes it as its crosshair label does. `None` while
+    /// the series has no drawn pane.
+    #[cfg(feature = "ui")]
+    pub(crate) fn format_menu_value(&self, id: SeriesId, value: f64) -> Option<String> {
+        use crate::scales::PriceFormatter as _;
         if let Some((_, study)) = self.indicators().find(|(study, _)| *study == id) {
             return Some(study.format_value(value));
         }

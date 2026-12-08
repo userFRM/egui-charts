@@ -153,6 +153,48 @@ impl Chart {
         Ok(())
     }
 
+    /// Switch one historical Options Volume Profile to the host's snapshot for a replay seek.
+    /// Pass a historical chain for the same underlying covering all the profile's listed expiries.
+    /// The chain query's `as_of` sets the profile clock; the host selects quotes by publication
+    /// time, including corrections. An unanswered or empty chain clears the rows and readouts.
+    /// Any exposure subscription from the old binding is detached; gamma uses the new quotes.
+    ///
+    /// This updates data even for a locked study, without editing its settings, moving other
+    /// consumers of the old chain or fetching quotes. [`Self::set_replay_time`] alone does not
+    /// change a profile's binding. Returns `false` for an unknown id, another kind of study,
+    /// a live or volume-only profile, or an incompatible query.
+    #[cfg(feature = "studies")]
+    pub fn set_historical_option_chain(
+        &mut self,
+        id: SeriesId,
+        chain: crate::data::OptionChain,
+    ) -> bool {
+        let Some(at) = self.study_ids.iter().position(|study| *study == id) else {
+            return false;
+        };
+        let study = &mut self.studies.indicators_mut()[at];
+        if !study
+            .concrete_mut::<crate::studies::ConfiguredStudy>()
+            .is_some_and(|study| study.rebind_historical_option_chain(chain))
+        {
+            return false;
+        }
+        study.calculate(&self.state.data().bars);
+        // A rewind queued the old values for clearing; this profile already uses the new bars.
+        self.pending_from[at] = None;
+        self.stale[at] = false;
+        self.study_captions[at].take();
+        // Price-based chart readouts use a second copy, calculated on the rendered bars.
+        if let Some(element) = self.element_studies.studies.indicators_mut().get_mut(at) {
+            *element = study.clone_box();
+            element.calculate(&self.element_studies.bars);
+            self.element_studies.pending_from[at] = None;
+            self.element_studies.stale[at] = false;
+        }
+        self.readout_revision = crate::model::next_revision();
+        true
+    }
+
     /// `indicator` set to this chart's interval, instrument and events, not yet computed.
     pub(super) fn configure_indicator(
         &self,
@@ -958,10 +1000,14 @@ fn derived_caption(study: &dyn Indicator) -> String {
         // restored studies keep their caption.
         .filter(|input| {
             input.is_shown(&inputs)
-                // Leave Time aggregation, the Original fork and the tick rule out to keep earlier captions.
+                // Leave these choices out at their original default to keep earlier captions.
                 && (!matches!(
                     input.id.as_str(),
-                    "aggregation" | "fork_type" | "classification"
+                    "aggregation"
+                        | "fork_type"
+                        | "classification"
+                        | "gamma_weight"
+                        | "gamma_wall_rule"
                 ) || input.value != InputValue::Choice(0))
                 && !input.style
                 && !matches!(

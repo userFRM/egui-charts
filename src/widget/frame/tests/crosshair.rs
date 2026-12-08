@@ -1032,6 +1032,7 @@ fn held_values_follow_press_release_and_switch() {
             crate::theme::apply_to_egui(&ctx, &theme);
             let mut chart = chart(&[100.0], &[110.0, 120.0]);
             chart.config.bullish_color = egui::Color32::BLUE;
+            chart.config.background_color = egui::Color32::WHITE;
             chart.config.show_ohlc_info = true;
             chart.chart_options.crosshair.style = crate::config::CrosshairStyle::Hidden;
             chart.chart_options.tooltip.on_long_press = true;
@@ -1094,7 +1095,7 @@ fn held_values_follow_press_release_and_switch() {
                 );
                 assert_eq!(chart.axis_hover, None, "touch {touch}, step {step}");
                 assert!(painted.iter().any(|shape| matches!(shape, Shape::Text(text)
-                    if text.galley.text() == "O 100.00" && text.galley.job.sections[1].format.color == egui::Color32::BLUE)));
+                    if text.galley.text() == "O 100.00" && text.fallback_color == egui::Color32::BLUE)));
                 if expected {
                     assert_eq!(
                         labels.iter().any(|label| label.starts_with("Volume:")),
@@ -1240,20 +1241,25 @@ fn added_series_row_follows_the_held_readout() {
     };
     // Bar 50 closes at 110 and its series bar at 250; bar 99 at 120 and 299.
     for (time, events, close, series) in [
-        (1.0, touch(Start), "C 120.00", "CMP  299.00"),
-        (1.81, vec![], "C 110.00", "CMP  250.00"),
-        (2.0, touch(End), "C 110.00", "CMP  250.00"),
-        (2.1, vec![], "C 110.00", "CMP  250.00"),
+        (1.0, touch(Start), "C 120.00", "299.00"),
+        (1.81, vec![], "C 110.00", "250.00"),
+        (2.0, touch(End), "C 110.00", "250.00"),
+        (2.1, vec![], "C 110.00", "250.00"),
     ] {
-        let texts: Vec<_> = shapes(&ctx, &mut chart, time, events)
+        let shapes = shapes(&ctx, &mut chart, time, events);
+        // The status line's texts, left of the price axis' labels.
+        let right = chart.get_rendered_price_rect().right();
+        let texts: Vec<_> = shapes
             .into_iter()
             .filter_map(|shape| match shape {
-                Shape::Text(text) => Some(text.galley.text().to_owned()),
+                Shape::Text(text) if text.pos.x < right => Some(text.galley.text().to_owned()),
                 _ => None,
             })
             .collect();
         assert!(
-            texts.iter().any(|text| text == close) && texts.iter().any(|text| text == series),
+            [close, "CMP", series]
+                .iter()
+                .all(|wanted| texts.iter().any(|text| text == wanted)),
             "time {time}: {texts:?}"
         );
     }
@@ -1686,6 +1692,8 @@ fn hovered_series_draw_above_the_others_when_enabled() {
     let ctx = egui::Context::default();
     let mut chart = chart(&[100.0], &[200.0]);
     chart.chart_options.tooltip.enabled = false;
+    // The steps count the studies and the added series only.
+    chart.config_mut().show_volume = false;
     let mut study_ids = Vec::new();
     for (level, color) in levels {
         study_ids.push(
