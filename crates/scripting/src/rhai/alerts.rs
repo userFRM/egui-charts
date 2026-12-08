@@ -3,7 +3,7 @@
 
 use super::syntax::{Token, pieces};
 use crate::ScriptError;
-use crate::runtime::program::{AlertDecl, RAISED, Span};
+use crate::runtime::program::{AlertDecl, RAISED, RaiseFrequency, Span};
 use ::rhai::AST;
 use egui_charts::model::Alert;
 
@@ -16,9 +16,15 @@ const NAMED: &str = "the name is a string in double quotes, without escapes";
 /// Why a message is refused that is not read as written.
 const WRITTEN: &str = "the message is a string in double quotes without escapes, or a raw string";
 
+/// Why the frequency of a `raise_alert` call is refused.
+pub(crate) const FREQUENCY: &str =
+    "the frequency is \"all\", \"once_per_bar\" or \"once_per_bar_close\", written in the call";
+
 /// The alert calls of `source`, which compiled into `ast`, by name in order of first appearance,
-/// each with its default message, then [`RAISED`] when it calls `raise_alert` as a function and
-/// defines no function of that name, or the first malformed call. A declared alert may take the
+/// each with its default message, then [`RAISED`] with the frequency of the calls when it calls
+/// `raise_alert` as a function and defines no function of that name, or the first malformed call.
+/// The calls of `raise_alert` give one frequency, a call without one `"once_per_bar"`, because
+/// they raise one condition, which an alert watches at one frequency. A declared alert may take the
 /// name [`RAISED`], as scripts saved before `raise_alert` could, unless the script also raises. A
 /// script that defines a function named `alert` calls its own and declares none; `x.alert(...)` is
 /// a method call and declares none.
@@ -36,13 +42,29 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
         let method = at > 1 && symbol(at - 1, '.') && !symbol(at - 2, '.');
         tokens[at].0 == Token::Word(name) && symbol(at + 1, '(') && !method
     };
+    let refused = |at: usize, message: &str| {
+        let span = tokens.get(at).map_or(Span::default(), |token| token.1);
+        Err(ScriptError::at(message.to_owned(), span, None))
+    };
+    // The argument from `start` ends at a `,` or the `)` of the call outside its own brackets. A
+    // bare closure `|a, b| ...` as the argument, which fails at the call anyway, ends at its `,`.
+    let argument_end = |mut end: usize| {
+        let mut depth = 0;
+        while let Some((token, ..)) = tokens.get(end) {
+            match token {
+                Token::Symbol(')' | ']' | '}') if depth == 0 => break,
+                Token::Symbol(',') if depth == 0 => break,
+                Token::Symbol('(' | '[' | '{') => depth += 1,
+                Token::Symbol(')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        end
+    };
     let declares = !defines("alert");
     let raises = !defines("raise_alert") && (0..tokens.len()).any(|at| calls(at, "raise_alert"));
     for at in (0..tokens.len()).filter(|&at| declares && calls(at, "alert")) {
-        let refused = |at: usize, message: &str| {
-            let span = tokens.get(at).map_or(Span::default(), |token| token.1);
-            Err(ScriptError::at(message.to_owned(), span, None))
-        };
         // Rhai unescapes a string only after a `\`, so the text written is the value passed.
         let name = match tokens.get(at + 2) {
             Some((Token::Text(text), _, range))
@@ -75,20 +97,7 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
                 &format!("a script declares at most {MAX_ALERTS} alerts"),
             );
         }
-        // The condition ends at a `,` or the `)` of the call outside its own brackets. A bare
-        // closure `|a, b| ...` as the condition, which fails at the call anyway, ends at its `,`.
-        let mut end = at + 4;
-        let mut depth = 0;
-        while let Some((token, ..)) = tokens.get(end) {
-            match token {
-                Token::Symbol(')' | ']' | '}') if depth == 0 => break,
-                Token::Symbol(',') if depth == 0 => break,
-                Token::Symbol('(' | '[' | '{') => depth += 1,
-                Token::Symbol(')' | ']' | '}') => depth -= 1,
-                _ => {}
-            }
-            end += 1;
-        }
+        let end = argument_end(at + 4);
         // Rhai takes a `,` before the `)` as no argument.
         let message = if symbol(end, ',') && !symbol(end + 1, ')') {
             let at = end + 1;
@@ -134,15 +143,55 @@ pub(crate) fn declared(source: &str, ast: &AST) -> Result<Vec<AlertDecl>, Script
             None => alerts.push(AlertDecl {
                 name: name.to_owned(),
                 message: message.map(|(_, message)| message.to_owned()),
-                raised: false,
+                raised: None,
             }),
         }
     }
-    if raises {
+    let mut raised = None;
+    for at in (0..tokens.len()).filter(|&at| raises && calls(at, "raise_alert")) {
+        let end = argument_end(at + 2);
+        // Rhai takes a `,` before the `)` as no argument; an error points at the call then.
+        let (frequency, at) = if symbol(end, ',') && !symbol(end + 1, ')') {
+            let at = end + 1;
+            // A frequency such as `"all" + x` is no string written in the call.
+            let frequency = match tokens.get(at) {
+                Some((Token::Text(text), _, range))
+                    if source[range.clone()].starts_with('"')
+                        && !text.contains('\\')
+                        && (symbol(at + 1, ')') || symbol(at + 1, ',')) =>
+                {
+                    RaiseFrequency::parse(text)
+                }
+                _ => None,
+            };
+            let Some(frequency) = frequency else {
+                return refused(at, FREQUENCY);
+            };
+            if symbol(at + 1, ',') && !symbol(at + 2, ')') {
+                return refused(at + 1, "raise_alert takes a message and a frequency");
+            }
+            (frequency, at)
+        } else {
+            (RaiseFrequency::OncePerBar, at)
+        };
+        match raised {
+            Some(earlier) if earlier != frequency => {
+                let earlier = RaiseFrequency::name(earlier);
+                return refused(
+                    at,
+                    &format!(
+                        "raise_alert calls give one frequency; an earlier call gives {earlier:?}"
+                    ),
+                );
+            }
+            _ => raised = Some(frequency),
+        }
+    }
+    if let Some(frequency) = raised {
         alerts.push(AlertDecl {
             name: RAISED.to_owned(),
             message: None,
-            raised: true,
+            raised: Some(frequency),
         });
     }
     Ok(alerts)

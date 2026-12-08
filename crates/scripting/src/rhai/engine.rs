@@ -3,11 +3,13 @@
 //! histories, the colour type, and the helpers, the orders of strategies, the alerts and the
 //! drawings among them.
 
+use super::alerts;
 use super::drawings::{self, ColorValue};
 use super::syntax::{self, PRICES};
 use crate::runtime::orders::{OrderCall, Readings};
+use crate::runtime::program::{RaiseFrequency, Span};
 use crate::runtime::series::{Feed, Field, SeriesRef};
-use crate::runtime::{self, bindings, program::Span};
+use crate::runtime::{self, bindings};
 use ::rhai::packages::{Package, StandardPackage};
 use ::rhai::{
     Array, Dynamic, Engine, EvalAltResult, FLOAT, INT, ImmutableString, Map, NativeCallContext,
@@ -678,7 +680,8 @@ pub(crate) const HELPERS: &[Helper] = &[
                  side: ImmutableString,
                  profit: Dynamic,
                  loss: Dynamic,
-                 options: Map| {
+                 options: Map|
+                 -> Result<()> {
                     let call = "exit_relative";
                     let ([], tag) = order_options(&context, call, &id, [], options)?;
                     relative(&context, tag, &side, &profit, &loss)
@@ -721,7 +724,8 @@ pub(crate) const HELPERS: &[Helper] = &[
                  side: ImmutableString,
                  activation: Dynamic,
                  offset: Dynamic,
-                 options: Map| {
+                 options: Map|
+                 -> Result<()> {
                     let ([], tag) = order_options(&context, "exit_trailing", &id, [], options)?;
                     trailing(&context, tag, &side, &activation, &offset, None)
                 },
@@ -765,7 +769,8 @@ pub(crate) const HELPERS: &[Helper] = &[
                  activation: Dynamic,
                  offset: Dynamic,
                  loss: Dynamic,
-                 options: Map| {
+                 options: Map|
+                 -> Result<()> {
                     let ([], tag) = order_options(&context, "exit_trailing", &id, [], options)?;
                     trailing(&context, tag, &side, &activation, &offset, Some(&loss))
                 },
@@ -865,64 +870,28 @@ pub(crate) const HELPERS: &[Helper] = &[
                   on it delivers the messages of the bar's calls, one per line. In a strategy it \
                   raises a strategy alert with the bar's messages instead.",
         register: |engine, name| {
+            engine.register_fn(name, |context: NativeCallContext, message: Dynamic| {
+                raise(&context, &message, RaiseFrequency::OncePerBar)
+            });
+        },
+    },
+    Helper {
+        name: "raise_alert",
+        group: Group::Alerts,
+        signature: "raise_alert(message, frequency)",
+        summary: "raise_alert(message) with how often an alert on the calls fires: \
+                  \"once_per_bar\", the default, \"all\" or \"once_per_bar_close\", a string \
+                  written in the call. The calls of a script give one frequency.",
+        register: |engine, name| {
             engine.register_fn(
                 name,
-                |context: NativeCallContext, message: Dynamic| -> Result<()> {
-                    let Some(message) = message
-                        .read_lock::<ImmutableString>()
-                        .map(|message| message.to_string())
+                |context: NativeCallContext, message: Dynamic, frequency: Dynamic| -> Result<()> {
+                    let frequency = frequency.read_lock::<ImmutableString>();
+                    let Some(frequency) = frequency.and_then(|name| RaiseFrequency::parse(&name))
                     else {
-                        let kind = syntax::type_name(&message);
-                        return Err(refused(
-                            &context,
-                            format!("raise_alert takes a string; got {kind}"),
-                        ));
+                        return Err(refused(&context, alerts::FREQUENCY.into()));
                     };
-                    let span = span(context.call_position());
-                    let raised = runtime::with(|run| {
-                        run.mark(span);
-                        if !run.spec.raises() {
-                            return None;
-                        }
-                        if run.decision.is_none() {
-                            return Some(Ok(run.raise(&message)));
-                        }
-                        // A strategy alerts on the decided bar only: the earlier bars of a
-                        // decision run again, and their orders are dropped too. It keeps no
-                        // message after its decision, so the bar's text is bounded instead of
-                        // counted against the memory limit.
-                        if run.bar + 1 < run.columns.bars.len() {
-                            return Some(Ok(false));
-                        }
-                        let before = run.raised.as_ref().map_or(0, |raised| raised.len() + 1);
-                        if before + message.len() > MAX_STRING_SIZE {
-                            return Some(Err(format!(
-                                "raise_alert messages of one bar take at most {MAX_STRING_SIZE} \
-                                 bytes"
-                            )));
-                        }
-                        match &mut run.raised {
-                            Some(raised) => {
-                                raised.push('\n');
-                                raised.push_str(&message);
-                            }
-                            None => run.raised = Some(message),
-                        }
-                        Some(Ok(false))
-                    })
-                    .flatten();
-                    match raised {
-                        Some(Ok(false)) => Ok(()),
-                        // The memory limit stopped the run; the stop carries the report.
-                        Some(Ok(true)) => Err(refused(&context, String::new())),
-                        Some(Err(error)) => Err(refused(&context, error)),
-                        None => Err(refused(
-                            &context,
-                            "raise_alert raises only when called as raise_alert(...) in a script \
-                             that defines no function raise_alert"
-                                .into(),
-                        )),
-                    }
+                    raise(&context, &message, frequency)
                 },
             );
         },
@@ -1420,6 +1389,69 @@ fn hold(context: &NativeCallContext, name: &str, condition: &Dynamic) -> Result<
         run.mark(span);
     });
     Ok(())
+}
+
+/// Raise the script's raised alert condition with `message` at `frequency`, as a call of
+/// `raise_alert` does: in a study on the bar being calculated, in a strategy as a strategy alert
+/// of the decided bar.
+fn raise(context: &NativeCallContext, message: &Dynamic, frequency: RaiseFrequency) -> Result<()> {
+    let Some(message) = (message.read_lock::<ImmutableString>()).map(|message| message.to_string())
+    else {
+        let kind = syntax::type_name(message);
+        return Err(refused(
+            context,
+            format!("raise_alert takes a string; got {kind}"),
+        ));
+    };
+    let span = span(context.call_position());
+    let raised = runtime::with(|run| {
+        run.mark(span);
+        let declared = run.spec.raised_frequency()?;
+        // Only a call through a function pointer, which the compile-time check cannot see, gets
+        // here with another frequency.
+        if frequency != declared {
+            let earlier = declared.name();
+            return Some(Err(format!(
+                "raise_alert calls give one frequency; an earlier call gives {earlier:?}"
+            )));
+        }
+        if run.decision.is_none() {
+            return Some(Ok(run.raise(&message)));
+        }
+        // A strategy alerts on the decided bar only: the earlier bars of a decision run again,
+        // and their orders are dropped too. It keeps no message after its decision, so the bar's
+        // text is bounded instead of counted against the memory limit.
+        if run.bar + 1 < run.columns.bars.len() {
+            return Some(Ok(false));
+        }
+        let before = run.raised.as_ref().map_or(0, |raised| raised.len() + 1);
+        if before + message.len() > MAX_STRING_SIZE {
+            return Some(Err(format!(
+                "raise_alert messages of one bar take at most {MAX_STRING_SIZE} bytes"
+            )));
+        }
+        match &mut run.raised {
+            Some(raised) => {
+                raised.push('\n');
+                raised.push_str(&message);
+            }
+            None => run.raised = Some(message),
+        }
+        Some(Ok(false))
+    })
+    .flatten();
+    match raised {
+        Some(Ok(false)) => Ok(()),
+        // The memory limit stopped the run; the stop carries the report.
+        Some(Ok(true)) => Err(refused(context, String::new())),
+        Some(Err(error)) => Err(refused(context, error)),
+        None => Err(refused(
+            context,
+            "raise_alert raises only when called as raise_alert(...) in a script that defines no \
+             function raise_alert"
+                .into(),
+        )),
+    }
 }
 
 /// Place an entry on the strategy context.

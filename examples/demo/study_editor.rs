@@ -1561,6 +1561,7 @@ mod tests {
         ));
         assert_eq!(name.to_string(), "Positive close: Close above zero");
         assert_eq!(name.default_message(), Some("{{ticker}} closed above zero"));
+        assert_eq!(name.default_frequency(), None);
         assert!(matches!(
             raised,
             AlertSource::StudyCondition { condition: 1, .. }
@@ -1570,6 +1571,10 @@ mod tests {
             "Positive close: Any raise_alert call"
         );
         assert_eq!(raised_name.default_message(), None);
+        assert_eq!(
+            raised_name.default_frequency(),
+            Some(AlertFrequency::OncePerBar)
+        );
         let study = inputs
             .studies
             .iter()
@@ -1608,6 +1613,13 @@ mod tests {
                 assert_eq!(chosen.source, source);
                 assert_eq!(chosen.condition, AlertCondition::Holds);
                 assert_eq!(chosen.message, message);
+                // The raised condition starts at its calls' frequency, once per bar by default.
+                let frequency = if number == 1 {
+                    AlertFrequency::OncePerBar
+                } else {
+                    AlertFrequency::Once
+                };
+                assert_eq!(chosen.frequency, frequency);
                 activate(&mut app, &ctx, "Frequency");
                 activate(&mut app, &ctx, "Once per bar close");
                 click(&mut app, &ctx, "Save alert");

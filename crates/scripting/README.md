@@ -456,7 +456,8 @@ which the chart's alert dialog offers as a condition of the study, beside its pl
 `alert(name, condition, message)` also gives the condition the message an alert on it starts
 with: choosing the condition in the alert dialog fills it in, and its placeholders, such as
 `{{ticker}}` and `{{close}}`, are filled in when the alert fires.
-`raise_alert(message)` raises one more condition with a message the script builds as it runs.
+`raise_alert(message)` raises one more condition with a message the script builds as it runs, and
+`raise_alert(message, frequency)` also says how often an alert on its calls fires.
 
 ```rust
 use egui_charts::model::Bar;
@@ -536,6 +537,15 @@ call. A script that calls `raise_alert` cannot also declare an alert named "Any 
 script without such a call may, but adding one is refused at the declared name until that alert is
 renamed.
 
+The frequency is `"once_per_bar"`, the default, `"all"` or `"once_per_bar_close"`. Like a declared
+alert's name, it is read when the script compiles: a string in double quotes written in the call,
+without escapes. All calls of a script give one frequency, a call without one counting as
+`"once_per_bar"`, because they raise one condition, which an alert watches at one frequency; a call
+that gives another is refused at its line and column. An alert created on the raised condition in
+the alert dialog or the Quick alert form starts at "Once per bar", "Every time" or "Once per bar
+close" to match, as `Indicator::alert_condition_frequency` gives it, and the user can still change
+it; a saved alert keeps the frequency it was saved with.
+
 `alert` is a function, so the name stays free for a script's own variables, inputs and keys, and a
 script that defines its own function `alert` calls it and declares no condition. Alerts do not
 count as plots: a study script still needs one.
@@ -552,10 +562,12 @@ a limit raises none, nor does any later bar of the run, and, as for any strategy
 such as `Backtest::run` and bars before the start time raise none.
 
 In a strategy, the `raise_alert` calls of the bar a decision runs on raise one strategy alert after
-the declared conditions, with their messages one per line, through `StrategyContext::alert`. It
-alerts at the first decision of the bar whose calls run, whatever their text, so with
+the declared conditions, with their messages one per line, through `StrategyContext::alert`. Once
+per bar it alerts at the first decision of the bar whose calls run, whatever their text, so with
 recalculation on every update a message built from the forming close, as `"Close " + close`,
-alerts once with the close of that update. An empty message raises nothing, and the earlier bars a
+alerts once with the close of that update. With `"all"` every decision whose calls run alerts,
+with `StrategyAlertFrequency::EveryCall`, and with `"once_per_bar_close"` only the decision of the
+closed bar. An empty message raises nothing, and the earlier bars a
 decision runs again raise nothing, as they place no orders. A strategy keeps no message after its
 decision, so the messages do not count against the memory limit; instead the messages of one bar
 take at most 10,000 bytes together, and a call past that is a runtime error. As for declared

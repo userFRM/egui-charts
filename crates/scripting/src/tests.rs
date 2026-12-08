@@ -1801,6 +1801,38 @@ fn scripts_are_refused_at_their_line_and_column() {
             7,
             "names the condition of raise_alert",
         ),
+        // `raise_alert(` is 12 characters, `"x"` 13 to 15 and the frequency starts at 18.
+        (
+            "raise_alert(\"x\", \"every\");\nplot(\"x\", 1.0);",
+            1,
+            18,
+            "the frequency is \"all\", \"once_per_bar\" or \"once_per_bar_close\"",
+        ),
+        (
+            "let f = \"all\";\nraise_alert(\"x\", f);\nplot(\"x\", 1.0);",
+            2,
+            18,
+            "the frequency is \"all\", \"once_per_bar\" or \"once_per_bar_close\"",
+        ),
+        (
+            "raise_alert(\"x\", \"all\");\nraise_alert(\"y\");\nplot(\"x\", 1.0);",
+            2,
+            1,
+            "raise_alert calls give one frequency; an earlier call gives \"all\"",
+        ),
+        (
+            "raise_alert(\"x\");\nraise_alert(\"y\", \"all\");\nplot(\"x\", 1.0);",
+            2,
+            18,
+            "raise_alert calls give one frequency; an earlier call gives \"once_per_bar\"",
+        ),
+        // The `,` after `"all"`.
+        (
+            "raise_alert(\"x\", \"all\", 1);\nplot(\"x\", 1.0);",
+            1,
+            23,
+            "raise_alert takes a message and a frequency",
+        ),
         // The `)` where the condition belongs.
         (
             "alert(\"x\");\nplot(\"x\", 1.0);",
@@ -2979,6 +3011,26 @@ fn raised_alerts_carry_the_messages_of_their_bar() {
         Some("{{ticker}} rose to {{close}}")
     );
     assert_eq!(study.alert_condition_message(1), None);
+    // An alert on the raised condition starts at its calls' frequency, once per bar by default.
+    use egui_charts::model::AlertFrequency;
+    assert_eq!(study.alert_condition_frequency(0), None);
+    assert_eq!(
+        study.alert_condition_frequency(1),
+        Some(AlertFrequency::OncePerBar)
+    );
+    for (frequency, expected) in [
+        ("all", AlertFrequency::EveryTime),
+        ("once_per_bar", AlertFrequency::OncePerBar),
+        ("once_per_bar_close", AlertFrequency::OncePerBarClose),
+    ] {
+        let source = format!("raise_alert(\"x\", \"{frequency}\");\nplot(\"x\", close);");
+        let raised = compile(&source).study();
+        assert_eq!(
+            raised.alert_condition_frequency(0),
+            Some(expected),
+            "{frequency}"
+        );
+    }
     // Closes 101 above 100, 100.5 below 101, and 102.5 above 100.5 after a close of 100.5.
     assert_eq!(
         messages(&study, 1),
@@ -4341,7 +4393,7 @@ fn script_orders_and_readings_reach_the_backtest() {
     // The fills as order id, comment, alert message, price and minute, in a live run whose bar 5
     // forms; every fill is on bars 2 to 4.
     type Fills = Vec<(String, Option<String>, Option<String>, f64, i64)>;
-    let fill = |id: &str, comment: Option<&str>, message: Option<&str>, price, minute| {
+    let fill = |id: &str, comment: Option<&str>, message: Option<&str>, price: f64, minute: i64| {
         let text = |text: Option<&str>| text.map(str::to_owned);
         (id.to_owned(), text(comment), text(message), price, minute)
     };
@@ -4382,7 +4434,7 @@ fn script_orders_and_readings_reach_the_backtest() {
                 "{enter}if bar_index == 1 {{ exit_trailing(\"Trail\", \"long\", 10.0, 1.0, 1.5, \
                  #{{ alert_message: \"Stopped\" }}); }}"
             ),
-            vec![long.clone(), fill("Trail", None, Some("Stopped"), 101.5, 4)],
+            vec![long, fill("Trail", None, Some("Stopped"), 101.5, 4)],
         ),
     ] {
         let mut strategy = compile(&source).strategy();
@@ -4435,7 +4487,7 @@ fn script_orders_and_readings_reach_the_backtest() {
 /// A strategy script's alert calls raise strategy alerts in a live run beside its fills: on a bar
 /// whose last call of a message gives true, once however many decisions of the bar hold it, for
 /// the decided bar alone when a decision runs earlier bars again, and none from the bar of a
-/// runtime error on; its raise_alert messages after them.
+/// runtime error on; its raise_alert messages after them, at their frequency.
 #[test]
 fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     // (open, close) of six one-minute bars, the high and low at the ends of the body.
@@ -4478,6 +4530,9 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
     );
     // The raised messages alert after the declared conditions of their decision.
     let raised = format!("{messaged}\nraise_alert(\"Close \" + close);");
+    let raised_all = format!("{messaged}\nraise_alert(\"Close \" + close, \"all\");");
+    let raised_at_close =
+        format!("{messaged}\nraise_alert(\"Close \" + close, \"once_per_bar_close\");");
     let failing = "alert(\"Up close\", close > open);\n\
                    if bar_index == 2 { entry(\"Long\", \"up\"); }";
     let dip = "if bar_index == 2 && position() == 0.0 {\n\
@@ -4519,6 +4574,41 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
         (13, 5, 104.0, "Close 104.0"),
         (15, 5, 104.5, UP),
     ];
+    // Every decision raises its message, update 4's "Close 101.0" too, though update 1 sent the
+    // same text on bar 1.
+    let every_call: Raised = &[
+        (1, 0, 100.0, "Close 100.0"),
+        (1, 1, 101.0, UP),
+        (1, 1, 101.0, "Close 101.0"),
+        (3, 1, 101.5, "Close 101.5"),
+        (4, 1, 101.0, "Close 101.0"),
+        (4, 2, 103.0, UP),
+        (4, 2, 103.0, "Close 103.0"),
+        (6, 2, 103.5, "Close 103.5"),
+        (7, 2, 103.0, "Close 103.0"),
+        (7, 3, 102.0, "Close 102.0"),
+        (9, 3, 101.5, "Close 101.5"),
+        (10, 3, 102.0, "Close 102.0"),
+        (10, 4, 104.0, UP),
+        (10, 4, 104.0, "Close 104.0"),
+        (12, 4, 104.5, "Close 104.5"),
+        (13, 4, 104.0, "Close 104.0"),
+        (13, 5, 104.0, "Close 104.0"),
+        (15, 5, 104.5, UP),
+        (15, 5, 104.5, "Close 104.5"),
+    ];
+    // Only the decision of each closed bar raises its message.
+    let closed_bars: Raised = &[
+        (1, 0, 100.0, "Close 100.0"),
+        (1, 1, 101.0, UP),
+        (4, 1, 101.0, "Close 101.0"),
+        (4, 2, 103.0, UP),
+        (7, 2, 103.0, "Close 103.0"),
+        (10, 3, 102.0, "Close 102.0"),
+        (10, 4, 104.0, UP),
+        (13, 4, 104.0, "Close 104.0"),
+        (15, 5, 104.5, UP),
+    ];
     // Bar 2's decision stops at the error after its alert call ran.
     let errored: Raised = &[(4, 1, 101.0, UP)];
     // The limit fills at 101.75 while bar 3 falls to 101.5. The decision after the fill leaves
@@ -4537,6 +4627,15 @@ fn script_alert_calls_raise_strategy_alerts_once_per_bar() {
         (holding, false, false, closed_only, long(103.0), None),
         (waiting, true, false, each_update, vec![], None),
         (raised.as_str(), true, false, per_bar, vec![], None),
+        (raised_all.as_str(), true, false, every_call, vec![], None),
+        (
+            raised_at_close.as_str(),
+            true,
+            false,
+            closed_bars,
+            vec![],
+            None,
+        ),
         (messaged.as_str(), true, false, each_update, vec![], None),
         (failing, false, false, errored, vec![], wrong_side),
         (dip, true, true, after_fill, long(101.75), None),

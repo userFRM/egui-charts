@@ -1,6 +1,7 @@
 //! What a script declares, independent of the language it was written in.
 
 use ecolor::Color32;
+use egui_charts::model::AlertFrequency;
 use egui_charts::scales::StudyFormat;
 use egui_charts::studies::{FillBoundary, Indicator, InputKind, InputValue, PlotType, StudyScale};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -131,7 +132,52 @@ pub(crate) struct HistoryDecl {
 pub(crate) struct AlertDecl {
     pub name: String,
     pub message: Option<String>,
-    pub raised: bool,
+    /// The frequency of the calls of `raise_alert` when they raise this condition rather than an
+    /// `alert` call.
+    pub raised: Option<RaiseFrequency>,
+}
+
+/// How often an alert on the calls of `raise_alert` fires, from their frequency argument.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RaiseFrequency {
+    /// `"all"`: on every calculation or decision whose calls run.
+    All,
+    /// `"once_per_bar"`, the default: on the first calculation or decision of each bar whose calls
+    /// run.
+    #[default]
+    OncePerBar,
+    /// `"once_per_bar_close"`: on the closed bar only.
+    OncePerBarClose,
+}
+
+impl RaiseFrequency {
+    /// Each frequency as a script writes it.
+    pub const NAMES: [(&'static str, Self); 3] = [
+        ("all", Self::All),
+        ("once_per_bar", Self::OncePerBar),
+        ("once_per_bar_close", Self::OncePerBarClose),
+    ];
+
+    /// The frequency `text` names.
+    pub fn parse(text: &str) -> Option<Self> {
+        (Self::NAMES.iter()).find_map(|&(name, frequency)| (name == text).then_some(frequency))
+    }
+
+    /// The name a script writes.
+    pub fn name(self) -> &'static str {
+        (Self::NAMES.iter())
+            .find_map(|&(name, frequency)| (frequency == self).then_some(name))
+            .expect("every frequency has a name")
+    }
+
+    /// The frequency an alert on the raised condition starts with.
+    pub fn alert(self) -> AlertFrequency {
+        match self {
+            Self::All => AlertFrequency::EveryTime,
+            Self::OncePerBar => AlertFrequency::OncePerBar,
+            Self::OncePerBarClose => AlertFrequency::OncePerBarClose,
+        }
+    }
 }
 
 /// Which drawing helpers a script calls, read when it compiles, so the study states before it
@@ -192,7 +238,14 @@ impl ScriptSpec {
 
     /// Whether the script calls `raise_alert`, whose condition is the last of `alerts`.
     pub fn raises(&self) -> bool {
-        self.alerts.last().is_some_and(|alert| alert.raised)
+        self.alerts
+            .last()
+            .is_some_and(|alert| alert.raised.is_some())
+    }
+
+    /// The frequency of the calls of `raise_alert`, `None` for a script that does not raise.
+    pub fn raised_frequency(&self) -> Option<RaiseFrequency> {
+        self.alerts.last()?.raised
     }
 
     /// The alert conditions the script declares with `alert`, the first of `alerts`.

@@ -5,14 +5,14 @@
 use crate::runtime::bindings;
 use crate::runtime::data::{self, History, Patch};
 use crate::runtime::drawings::{self, Drawings};
-use crate::runtime::program::DrawingCalls;
+use crate::runtime::program::{DrawingCalls, RaiseFrequency};
 use crate::runtime::worker::{Poll, Runner};
 use crate::runtime::{ChartContext, Outcome, Request, RunState};
 use crate::{Script, ScriptError};
 use chrono::{DateTime, Utc};
 use ecolor::Color32;
 use egui_charts::data::OrderFlowInput;
-use egui_charts::model::Bar;
+use egui_charts::model::{AlertFrequency, Bar};
 use egui_charts::studies::{
     Calculation, CustomIndicator, IndicatorMarker, IndicatorValues, InputValue, Resume, ResumeRun,
     StudyData, StudyDataRequest, StudyFill, StudyInput, StudyLabel, StudySegment, StudyZone,
@@ -631,6 +631,12 @@ impl Resume for ScriptState {
     fn alert_condition_message(&self, condition: usize) -> Option<String> {
         let alert = self.script.compiled.spec.alerts.get(condition)?;
         alert.message.clone()
+    }
+
+    /// The frequency of the script's `raise_alert` calls for the condition they raise.
+    fn alert_condition_frequency(&self, condition: usize) -> Option<AlertFrequency> {
+        let alert = self.script.compiled.spec.alerts.get(condition)?;
+        alert.raised.map(RaiseFrequency::alert)
     }
 
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {

@@ -5,7 +5,7 @@
 use crate::runtime::Request;
 use crate::runtime::limits::{Clock, SLICE, Stop};
 use crate::runtime::orders::{OrderCall, Readings};
-use crate::runtime::program::Span;
+use crate::runtime::program::{RaiseFrequency, Span};
 use crate::runtime::worker::Runner;
 use crate::study::{first_change, same_bar};
 use crate::{Script, ScriptError};
@@ -26,7 +26,7 @@ use web_time::Instant;
 /// its message through [`StrategyContext::alert`], at most once per bar, which
 /// [`Backtest::new_alerts`](egui_charts::strategies::Backtest::new_alerts) returns in a live run.
 /// The `raise_alert` calls of the decided bar raise one strategy alert with their messages, one
-/// per line, at the first decision of the bar whose calls run. A runtime error or a time or memory limit ends the strategy's orders and alerts from that bar
+/// per line, at their frequency. A runtime error or a time or memory limit ends the strategy's orders and alerts from that bar
 /// until the next run: the backtester cancels its working orders, so none fills later, and
 /// withholds the run's report with the error as its reason, through [`Strategy::failure`], and
 /// [`Script::last_error`] reports it at its line and column. Natively the script runs on a thread
@@ -248,16 +248,25 @@ impl Strategy for ScriptStrategy {
                 }
             }
         }
-        // The decided bar's raise_alert messages, one per line, alert at the first decision of
-        // the bar whose calls run, whatever their text: a message built from the forming close
-        // changes with each update.
-        if let Some((_, message)) = outcome.raised.last().filter(|(bar, _)| *bar == last)
+        // The decided bar's raise_alert messages, one per line. Once per bar they alert at the
+        // first decision of the bar whose calls run, whatever their text: a message built from
+        // the forming close changes with each update.
+        if let Some(frequency) = spec.raised_frequency()
+            && let Some((_, message)) = outcome.raised.last().filter(|(bar, _)| *bar == last)
             && !message.is_empty()
         {
-            self.raised.retain(|raised| *raised >= keep);
-            if !self.raised.contains(&time) {
-                self.raised.push(time);
-                context.alert(message.as_str(), StrategyAlertFrequency::OncePerBar);
+            match frequency {
+                RaiseFrequency::All => context.alert(message, StrategyAlertFrequency::EveryCall),
+                RaiseFrequency::OncePerBar => {
+                    self.raised.retain(|raised| *raised >= keep);
+                    if !self.raised.contains(&time) {
+                        self.raised.push(time);
+                        context.alert(message, StrategyAlertFrequency::OncePerBar);
+                    }
+                }
+                RaiseFrequency::OncePerBarClose => {
+                    context.alert(message, StrategyAlertFrequency::OncePerBarClose);
+                }
             }
         }
     }
