@@ -847,7 +847,13 @@ macro_rules! impl_ma_preset {
                 self.inner.plot_style(line)
             }
             fn plot_tagged(&self, line: usize) -> bool {
-                self.inner.plot_tagged(line)
+                // Multi MA tags every average, however many it draws; ribbons of more than four
+                // do not.
+                if matches!($name, "Multi MA") {
+                    line < self.inner.line_count()
+                } else {
+                    self.inner.plot_tagged(line)
+                }
             }
             fn marker_style(&self) -> Option<crate::studies::PlotStyle> {
                 self.inner.marker_style()
@@ -969,6 +975,7 @@ mod tests {
             assert_eq!(study.name(), name);
             assert_eq!(study.line_names(), names, "{name}");
             assert_eq!(study.colors(), colors, "{name}");
+            assert!((0..averages).all(|line| study.plot_tagged(line)), "{name}");
             let inputs = study.inputs();
             if matches!(name, "Multi MA" | "MA Ribbon") {
                 let count = inputs
