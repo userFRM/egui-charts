@@ -675,6 +675,14 @@ pub struct TradingSettings {
     pub reverse_button: bool,
     /// Extend trading lines to the left edge of the pane instead of starting at their labels.
     pub extend_lines: bool,
+    /// Width in points of the order, bracket and position lines. 1, the default, also for
+    /// settings saved without it.
+    pub line_width: f32,
+    /// How far lines reach left from the pane's right edge while
+    /// [`extend_lines`](Self::extend_lines) is off, as a share of the pane width from 0 to 1.
+    /// A line always reaches its label, so 0, the default and the value for settings saved
+    /// without it, starts each line at its label.
+    pub line_length: f32,
     /// Horizontal placement of order and position labels.
     pub label_alignment: TradingLabelAlignment,
     /// Separate overlapping order and position labels vertically, keeping their lines, tags
@@ -715,6 +723,8 @@ impl Default for TradingSettings {
             position_pnl_unit: PnlUnit::Money,
             reverse_button: true,
             extend_lines: true,
+            line_width: 1.0,
+            line_length: 0.0,
             label_alignment: TradingLabelAlignment::Right,
             separate_labels: false,
             include_in_image: false,

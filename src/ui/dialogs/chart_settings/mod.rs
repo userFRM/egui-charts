@@ -85,6 +85,8 @@ pub struct SettingsDialog {
     /// Whether the chart's instrument is futures, whose session backgrounds are one
     /// electronic-hours fill.
     futures_hours: bool,
+    /// Whether the chart's instrument has a pip size, so the Trading tab offers Pips.
+    pips_offered: bool,
     /// The axis font family the dialog was opened with, shown while the settings hold none.
     opened_font_family: Option<egui::FontFamily>,
     /// The precision the dialog was opened with, listed while the list lacks it.
@@ -199,6 +201,7 @@ impl SettingsDialog {
             price_targets_offered: true,
             hours_offered: (true, true),
             futures_hours: false,
+            pips_offered: true,
             opened_font_family: None,
             opened_precision: PrecisionMode::Default,
             loaded_margins: (0.0, 0.0),
@@ -246,7 +249,8 @@ impl SettingsDialog {
     /// The Symbol tab omits Session for an instrument without trading hours and offers overnight
     /// hours with overnight windows or while chosen; no instrument offers regular and extended hours.
     /// A futures instrument's Session backgrounds offer one electronic trading hours row in place
-    /// of the pre-market, post-market and overnight rows.
+    /// of the pre-market, post-market and overnight rows. The Trading tab offers Pips as a profit
+    /// and loss unit only for an instrument with a pip size.
     pub fn set_feed_capabilities(
         &mut self,
         capabilities: Option<&crate::data::FeedCapabilities>,
@@ -282,6 +286,7 @@ impl SettingsDialog {
         self.futures_hours = instrument.is_some_and(|instrument| {
             instrument.symbol_type == Some(crate::model::SymbolType::Futures)
         });
+        self.pips_offered = has_pips(instrument);
         if !self.order_flow_layers.iter().any(|available| *available)
             && self.active_tab == SettingsTab::OrderFlow
         {
@@ -513,6 +518,7 @@ impl SettingsDialog {
         self.futures_hours = chart.instrument().is_some_and(|instrument| {
             instrument.symbol_type == Some(crate::model::SymbolType::Futures)
         });
+        self.pips_offered = has_pips(chart.instrument());
         let action = self.show(ctx, theme);
         if !self.is_open {
             if self.previewed.take().is_some() {
@@ -1157,6 +1163,13 @@ impl SettingsDialog {
             self.template_menu_open = false;
         }
     }
+}
+
+/// Whether `instrument` has a positive, finite pip size to count profit in.
+fn has_pips(instrument: Option<&crate::model::Instrument>) -> bool {
+    instrument
+        .and_then(|instrument| instrument.pip_size)
+        .is_some_and(|pip| pip.is_finite() && pip > 0.0)
 }
 
 /// Resolve theme backgrounds as Ok hands them to the host.
@@ -3357,6 +3370,59 @@ mod tests {
         }
     }
 
+    /// The Range rows of the Symbol tab show the chart's last price source and choose it, as
+    /// Scales and lines does: Ok applies it, layouts save it and undo takes it back. The series
+    /// settings carry the same source, and settings without one keep the chart's.
+    #[test]
+    fn range_price_line_source_is_chosen_in_the_symbol_tab() {
+        use crate::chart::series::SeriesSettings;
+        use crate::model::{ChartType, PriceLineSource};
+        use crate::widget::{ChartLayoutMode, SavedLayout};
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0, 120.0]);
+        chart.set_chart_type(ChartType::Range);
+        chart.main_series_style.price_line_source = PriceLineSource::LastVisible;
+        let mut dialog = SettingsDialog::new();
+        dialog.open(ChartSettingsState::from_chart(&chart));
+        dialog.active_tab = SettingsTab::Symbol;
+        let SettingsAction::Apply(settings) =
+            click_through(&mut dialog, &["Newest bar in view", "Newest bar", "Ok"])
+        else {
+            panic!("Ok must apply the settings");
+        };
+        assert_eq!(
+            settings.scales_and_lines.price_line_source,
+            Some(PriceLineSource::LastBar)
+        );
+        chart.user_action(|chart| settings.apply_to_chart(chart).unwrap());
+        let source = |chart: &crate::widget::Chart| chart.main_series_style.price_line_source;
+        assert_eq!(source(&chart), PriceLineSource::LastBar);
+        let json = SavedLayout::new(ChartLayoutMode::Single, vec![chart.snapshot().unwrap()])
+            .to_json()
+            .unwrap();
+        let mut restored = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        restored
+            .restore(&SavedLayout::from_json(&json).unwrap().charts[0])
+            .unwrap();
+        assert_eq!(source(&restored), PriceLineSource::LastBar);
+        assert!(chart.undo());
+        assert_eq!(source(&chart), PriceLineSource::LastVisible);
+
+        assert_eq!(
+            chart.series_settings().price_line_source,
+            Some(PriceLineSource::LastVisible)
+        );
+        chart.apply_series_settings(&SeriesSettings {
+            price_line_source: Some(PriceLineSource::LastBar),
+            ..chart.series_settings()
+        });
+        assert_eq!(source(&chart), PriceLineSource::LastBar);
+        chart.apply_series_settings(&SeriesSettings {
+            chart_type: ChartType::Range,
+            ..Default::default()
+        });
+        assert_eq!(source(&chart), PriceLineSource::LastBar, "None keeps it");
+    }
+
     /// Time scale controls display a host pattern by its sample, and choose the date, clock,
     /// weekday names and whether an interval change keeps the left edge. Invalid host patterns
     /// stay listed without a formatting panic.
@@ -3457,6 +3523,14 @@ mod tests {
             }
             if let Some(document) = literal {
                 saved = serde_json::from_str(document).unwrap();
+                let trading = serde_json::from_value::<ChartSettingsState>(saved.clone())
+                    .unwrap()
+                    .trading;
+                assert_eq!(
+                    (trading.line_width, trading.line_length),
+                    (1.0, 0.0),
+                    "older trading lines stay 1 point wide from their labels"
+                );
             }
             let mut options = crate::config::ChartOptions::default();
             options.crosshair.horz_line_visible = false;
