@@ -325,6 +325,8 @@ pub struct WatchlistPanel {
     usd_rates: Vec<(String, f64)>,
     /// Shows the wide view's prices in US dollars.
     usd_prices: bool,
+    /// Orders the wide view's dividends by payment date instead of ex-date.
+    dividends_by_payment: bool,
     /// Offers Add note in a row's menu.
     add_note: bool,
     groups: HashMap<String, InstrumentGroups>,
@@ -430,6 +432,7 @@ impl WatchlistPanel {
             summary: false,
             usd_rates: Vec::new(),
             usd_prices: false,
+            dividends_by_payment: false,
             add_note: false,
             groups: HashMap::new(),
             host_columns: Vec::new(),
@@ -996,6 +999,7 @@ impl WatchlistPanel {
             summary,
             usd_rates,
             usd_prices,
+            dividends_by_payment,
             groups,
             host_columns,
             flag_filter,
@@ -1387,6 +1391,27 @@ impl WatchlistPanel {
                     ui.checkbox(summary, l10n::text(ui.ctx(), "Summary"));
                     ui.checkbox(usd_prices, l10n::text(ui.ctx(), "Prices in USD"));
                 }
+                if *section == WatchlistSection::Dividends {
+                    ui.separator();
+                    ui.label(l10n::text(ui.ctx(), "Dividend date"));
+                    let dates = [(false, "Ex-date"), (true, "Payment date")];
+                    egui::ComboBox::from_id_salt("watchlist_dividend_date")
+                        .selected_text(l10n::text(
+                            ui.ctx(),
+                            dates[usize::from(*dividends_by_payment)].1,
+                        ))
+                        .show_ui(ui, |ui| {
+                            for (choice, label) in dates {
+                                ui.selectable_value(
+                                    dividends_by_payment,
+                                    choice,
+                                    l10n::text(ui.ctx(), label),
+                                );
+                            }
+                        })
+                        .response
+                        .accessible_name(l10n::text(ui.ctx(), "Dividend date"));
+                }
             });
             if !matches!(section, WatchlistSection::Table(_)) {
                 // The selected symbol's rows, or those of every shown symbol without one.
@@ -1396,7 +1421,9 @@ impl WatchlistPanel {
                     }
                     _ => shown_symbols.iter().map(String::as_str).collect(),
                 };
-                if let Some(symbol) = detail_rows(ui, *section, details, &focus) {
+                if let Some(symbol) =
+                    detail_rows(ui, *section, details, &focus, *dividends_by_payment)
+                {
                     *selected = Some(symbol.clone());
                     action = WatchlistAction::SelectSymbol(symbol);
                 }
@@ -2242,33 +2269,56 @@ fn record(
     }
 }
 
-/// Rows of the wide view's section, for the symbols in `focus`; returns the symbol the user
-/// clicked.
+/// Rows of the wide view's section, for the symbols in `focus`, with dividends in order of
+/// payment date `by_payment`, else of ex-date; returns the symbol the user clicked.
 fn detail_rows(
     ui: &mut Ui,
     section: WatchlistSection,
     details: &WatchlistDetails,
     focus: &[&str],
+    by_payment: bool,
 ) -> Option<String> {
     let in_focus = |symbol: &str| focus.contains(&symbol);
     let mut picked = None;
     egui::ScrollArea::both()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let events = |ui: &mut Ui, id: &str, events: &[CalendarEvent]| -> Option<String> {
+            // Dividends also list their payment date.
+            let events = |ui: &mut Ui, id: &str, events: &[CalendarEvent], dividends: bool| {
                 let mut clicked = None;
                 let mut rows: Vec<&CalendarEvent> = events
                     .iter()
                     .filter(|event| event.symbol.as_deref().is_some_and(in_focus))
                     .collect();
                 rows.sort_by_key(|event| event.time);
+                if dividends && by_payment {
+                    // Stable, so equal dates keep ex-date order, with undated payouts last.
+                    rows.sort_by_key(|event| (event.payment_time.is_none(), event.payment_time));
+                }
+                let dates: &[&str] = if dividends {
+                    &["Ex-date", "Payment date"]
+                } else {
+                    &["Date"]
+                };
                 egui::Grid::new(id).striped(true).show(ui, |ui| {
-                    for heading in ["Date", "Symbol", "Name", "Actual", "Forecast", "Prior"] {
-                        ui.label(RichText::new(l10n::text(ui.ctx(), heading)).strong());
+                    for heading in dates
+                        .iter()
+                        .chain(&["Symbol", "Name", "Actual", "Forecast", "Prior"])
+                    {
+                        ui.label(RichText::new(l10n::text(ui.ctx(), *heading)).strong());
                     }
                     ui.end_row();
                     for event in rows {
                         ui.label(event.time.format("%Y-%m-%d").to_string());
+                        if dividends {
+                            ui.label(
+                                event
+                                    .payment_time
+                                    .map(|time| time.format("%Y-%m-%d").to_string())
+                                    .or_else(|| event.payment_date.clone())
+                                    .unwrap_or_else(|| "-".into()),
+                            );
+                        }
                         let symbol = event.symbol.clone().unwrap_or_default();
                         if ui.link(&symbol).clicked() {
                             clicked = Some(symbol);
@@ -2294,14 +2344,14 @@ fn detail_rows(
                     "Earnings",
                     &details.earnings,
                     |list| !has_event(list),
-                    |ui, list| picked = events(ui, "watchlist_earnings", list),
+                    |ui, list| picked = events(ui, "watchlist_earnings", list, false),
                 ),
                 WatchlistSection::Dividends => detail_section(
                     ui,
                     "Dividends",
                     &details.dividends,
                     |list| !has_event(list),
-                    |ui, list| picked = events(ui, "watchlist_dividends", list),
+                    |ui, list| picked = events(ui, "watchlist_dividends", list, true),
                 ),
                 WatchlistSection::News => {
                     let about =
@@ -5088,6 +5138,84 @@ mod tests {
         let painted = texts(&compact);
         assert!(painted.contains(&"100.00".into()), "{painted:?}");
         assert!(!painted.contains(&"N/A".into()), "{painted:?}");
+    }
+
+    /// The Dividends tab lists each payout's ex-date and payment date, or the host's payment text
+    /// without one, and orders the payouts by the date its Dividend date menu chooses, with
+    /// undated payments last.
+    #[test]
+    fn dividends_follow_the_chosen_date() {
+        use crate::data::{CalendarEvent, CalendarKind};
+        use crate::ui::widget_bar::MarketDetail;
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let date = |day: &str| -> chrono::DateTime<chrono::Utc> {
+            format!("2026-{day}T12:00:00Z").parse().unwrap()
+        };
+        let payout = |symbol: &str, ex: &str, paid: Option<&str>| {
+            let mut event =
+                CalendarEvent::new(symbol, CalendarKind::Dividends, date(ex), "Dividend");
+            event.symbol = Some(symbol.into());
+            event.payment_time = paid.map(date);
+            event
+        };
+        let mut undated = payout("CCC", "11-01", None);
+        undated.payment_date = Some("Dec 15".into());
+        let details = WatchlistDetails {
+            dividends: MarketDetail::Ready(vec![
+                payout("AAA", "11-02", Some("11-30")),
+                payout("BBB", "11-05", Some("11-20")),
+                undated,
+            ]),
+            ..Default::default()
+        };
+        let panel = WatchlistPanel::new(vec![Watchlist::from_text("List", "AAA,BBB,CCC")]);
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(vec2(1000.0, 600.0))
+            .build_ui_state(
+                move |ui, panel: &mut WatchlistPanel| {
+                    panel.show_wide(ui, &details);
+                },
+                panel,
+            );
+        let texts = |h: &Harness<'_, WatchlistPanel>| {
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let order = |h: &Harness<'_, WatchlistPanel>| {
+            texts(h)
+                .into_iter()
+                .filter(|s| ["AAA", "BBB", "CCC"].contains(&s.as_str()))
+                .collect::<Vec<_>>()
+        };
+        h.run();
+        h.get_by_role_and_label(Role::Button, "Dividends").click();
+        h.run();
+        assert_eq!(order(&h), ["CCC", "AAA", "BBB"]);
+        let painted = texts(&h);
+        for shown in [
+            "Ex-date",
+            "Payment date",
+            "2026-11-30",
+            "2026-11-20",
+            "Dec 15",
+        ] {
+            assert!(painted.contains(&shown.into()), "{shown}: {painted:?}");
+        }
+        h.get_by_role_and_label(Role::ComboBox, "Dividend date")
+            .click();
+        h.run();
+        h.get_by_role_and_label(Role::Button, "Payment date")
+            .click();
+        h.run();
+        assert_eq!(order(&h), ["BBB", "AAA", "CCC"]);
     }
 
     /// The Vol column and its summaries write volumes with the instrument's volume decimals, and

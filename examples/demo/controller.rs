@@ -3914,6 +3914,9 @@ impl DemoApp {
                 format!("{symbol} dividend"),
             );
             payout.forecast = Some("0.42".into());
+            // Paid in an order other than the ex-dates', so the two orders differ.
+            payout.payment_time =
+                Some(payout.time + chrono::Duration::days(30 - 3 * (n as i64 % 20)));
             dividends.push(payout);
             let mut story = NewsStory::new(
                 format!("{symbol}-story"),
@@ -6421,7 +6424,7 @@ mod tests {
 
     /// The advanced watchlist groups the catalogue's symbols under their exchange, type and
     /// currency, also a symbol added later, and lists a symbol outside the catalogue under Other.
-    /// It offers the column presets the demo supplies and prices in US dollars.
+    /// It offers the column presets the demo supplies, prices in US dollars and payment dates.
     #[test]
     fn advanced_watchlist_groups_symbols_by_their_catalogue_details() {
         use eframe::App as _;
@@ -6570,6 +6573,19 @@ mod tests {
         click(&mut app, Role::Button, "Overview");
         click(&mut app, Role::CheckBox, "Prices in USD");
         assert!(app.watchlist.usd_prices());
+        // The chart symbol's payout, paid as the demo dates it.
+        let symbol = app.chart.symbol().to_owned();
+        let n = app.watchlist.symbols().position(|s| s == symbol).unwrap() as i64 % 20;
+        let paid = chrono::Utc::now() + chrono::Duration::days(2 * (n + 1) + 30 - 3 * n);
+        click(&mut app, Role::Button, "Dividends");
+        click(&mut app, Role::ComboBox, "Dividend date");
+        click(&mut app, Role::Button, "Payment date");
+        let shown = painted(&mut app);
+        assert!(shown.contains(&"Payment date".to_owned()), "{shown:?}");
+        assert!(
+            shown.contains(&paid.format("%Y-%m-%d").to_string()),
+            "{shown:?}"
+        );
     }
 
     /// Notes open from the chart menu, a watchlist row's menu, Alt+N and All notes, each on its

@@ -218,6 +218,9 @@ pub struct CalendarEvent {
     pub dividend_yield: Option<String>,
     /// Scheduled payment date, for dividends.
     pub payment_date: Option<String>,
+    /// When a dividend is paid, for dividends. The advanced watchlist orders payouts by it and
+    /// shows it as a date; [`payment_date`](Self::payment_date) is shown where it is `None`.
+    pub payment_time: Option<DateTime<Utc>>,
     /// Planned capital raise, for an IPO.
     pub deal_amount: Option<String>,
     /// Number of shares offered, for an IPO.
@@ -253,6 +256,7 @@ impl CalendarEvent {
             surprise: None,
             dividend_yield: None,
             payment_date: None,
+            payment_time: None,
             deal_amount: None,
             shares_offered: None,
             exchange: None,
