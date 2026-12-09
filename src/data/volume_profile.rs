@@ -1600,9 +1600,7 @@ pub(crate) fn whole_tick_rows(low: f64, high: f64, rows: usize) -> Option<u64> {
                 let count = top - first;
                 (count <= GRID_ROWS as f64).then_some((ticks as u64, (count - rows as f64).abs()))
             })
-            .min_by(|(a, error_a), (b, error_b)| {
-                error_a.total_cmp(error_b).then_with(|| b.cmp(a))
-            })
+            .min_by(|(a, error_a), (b, error_b)| error_a.total_cmp(error_b).then_with(|| b.cmp(a)))
             .map(|(ticks, _)| ticks)
     };
     // Rows of s ticks span at most span / s + 2 grid rows, so the second always fits.
@@ -2334,8 +2332,7 @@ mod tests {
             executed.levels.insert(level, row);
         }
         executed.ask = 20_000.0;
-        let profile =
-            VolumeProfile::of_executions(&executed, &config, 0.01, 0.01, true).unwrap();
+        let profile = VolumeProfile::of_executions(&executed, &config, 0.01, 0.01, true).unwrap();
         assert_eq!(profile.volume().len(), 10_000);
         assert_eq!(profile.row_height(), 0.02);
     }

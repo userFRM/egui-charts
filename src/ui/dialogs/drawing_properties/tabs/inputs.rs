@@ -501,12 +501,7 @@ impl InputsTab {
                             }
                         }
                     }
-                    number(
-                        ui,
-                        "Value area (%)",
-                        &mut percent,
-                        0.0..=100.0,
-                    );
+                    number(ui, "Value area (%)", &mut percent, 0.0..=100.0);
                     let label = ui.label(l10n::text(ui.ctx(), "Volume"));
                     ui.label_inputs_by(label.id, |ui| {
                         ui.combo_select(

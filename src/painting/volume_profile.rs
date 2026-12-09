@@ -294,9 +294,7 @@ pub(crate) fn paint_profile_pass(
     let mut row_right = right;
     let mut width = right - left;
     // A drawing's box, or a study's once it has a box colour, behind the rows.
-    if config.show_box
-        && (drawing || config.box_color.is_some())
-        && pass != ProfilePass::Foreground
+    if config.show_box && (drawing || config.box_color.is_some()) && pass != ProfilePass::Foreground
     {
         let [r, g, b, a] = match config.box_color {
             Some(fill) if !drawing && fill == Color32::PLACEHOLDER.to_srgba_unmultiplied() => {
@@ -1263,8 +1261,22 @@ mod tests {
     fn study_profiles_paint_level_styles_values_colour_and_box() {
         use crate::model::LineStyle;
         let bars = [
-            Bar::new(Utc.timestamp_opt(0, 0).unwrap(), 100.0, 110.0, 100.0, 110.0, 30.0),
-            Bar::new(Utc.timestamp_opt(60, 0).unwrap(), 104.0, 106.0, 104.0, 105.0, 90.0),
+            Bar::new(
+                Utc.timestamp_opt(0, 0).unwrap(),
+                100.0,
+                110.0,
+                100.0,
+                110.0,
+                30.0,
+            ),
+            Bar::new(
+                Utc.timestamp_opt(60, 0).unwrap(),
+                104.0,
+                106.0,
+                104.0,
+                105.0,
+                90.0,
+            ),
         ];
         let mut config = VolumeProfileConfig::new(10, 0.7).unwrap();
         config.level_widths = [3.0, 2.0, 2.0];
@@ -1335,14 +1347,19 @@ mod tests {
             let values: Vec<_> = shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    Shape::Text(text) if !["VAH", "VAL"].contains(&text.galley.text()) => {
+                    // Row figures, not the level captions or the source note.
+                    Shape::Text(text) if text.galley.text().contains(char::is_numeric) => {
                         Some(text.fallback_color)
                     }
                     _ => None,
                 })
                 .collect();
             assert!(!values.is_empty());
-            assert!(values.iter().all(|&color| color == Color32::from_rgb(200, 0, 0)));
+            assert!(
+                values
+                    .iter()
+                    .all(|&color| color == Color32::from_rgb(200, 0, 0))
+            );
         }
     }
 

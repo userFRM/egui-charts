@@ -45,9 +45,9 @@ use crate::data::{
     VolumeProfileConfig, grid_row,
 };
 use crate::model::{
-    Bar, BarClock, CustomProfileSession, CustomProfileSessions, EventKind, Instrument,
-    LineStyle, ProfileResolution, ProfileSession, Session, SessionOverlap, SessionProvider,
-    TimeScaleEvent, Timeframe, TimezoneId,
+    Bar, BarClock, CustomProfileSession, CustomProfileSessions, EventKind, Instrument, LineStyle,
+    ProfileResolution, ProfileSession, Session, SessionOverlap, SessionProvider, TimeScaleEvent,
+    Timeframe, TimezoneId,
 };
 use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, InputKind, InputValue, PlotStyle, PlotType,
@@ -3517,6 +3517,14 @@ mod tests {
                 .unwrap();
             Box::new(study)
         };
+        // Visible range profiles counting executions by their aggressor side.
+        let aggressor_visible = || -> Box<dyn Indicator> {
+            let mut study = VolProfileVisible::new(24);
+            study
+                .set_input("candle_sides", InputValue::Toggle(false))
+                .unwrap();
+            Box::new(study)
+        };
         let mut height = fixed(24, &bars[2], &bars[3]);
         height
             .set_input("row_size", InputValue::Number(1.6))
@@ -3694,7 +3702,7 @@ mod tests {
             ),
             (
                 "executions of a dropped bar before the first bar",
-                Box::new(VolProfileVisible::new(24)),
+                aggressor_visible(),
                 bars[2..].to_vec(),
                 dropped,
                 minute.clone(),
@@ -3712,7 +3720,7 @@ mod tests {
             ),
             (
                 "a bar before sharing the first bar's slot",
-                Box::new(VolProfileVisible::new(24)),
+                aggressor_visible(),
                 shared.clone(),
                 trades.clone(),
                 minute.clone(),
@@ -3721,7 +3729,7 @@ mod tests {
             ),
             (
                 "a bar after sharing the last bar's slot",
-                Box::new(VolProfileVisible::new(24)),
+                aggressor_visible(),
                 shared,
                 trades.clone(),
                 minute.clone(),
@@ -3739,7 +3747,7 @@ mod tests {
             ),
             (
                 "unordered bar opens keep the estimate",
-                Box::new(VolProfileVisible::new(24)),
+                aggressor_visible(),
                 vec![
                     bars[3].clone(),
                     bar("2026-03-07T00:02:00Z"),
@@ -5766,7 +5774,9 @@ mod rendering_tests {
         ] {
             // Hairlines as saved before level styles, the default widths, and a dashed POC 3
             // points wide.
-            for (legacy, poc_width, dashed) in [(true, 1.0, false), (false, 2.0, false), (false, 3.0, true)] {
+            for (legacy, poc_width, dashed) in
+                [(true, 1.0, false), (false, 2.0, false), (false, 3.0, true)]
+            {
                 let mut study = VolProfileSession::new(24);
                 study
                     .set_input("legacy_value_area", InputValue::Toggle(true))
@@ -5786,12 +5796,8 @@ mod rendering_tests {
                     .set_input("legacy_level_hairlines", InputValue::Toggle(legacy))
                     .unwrap();
                 if dashed {
-                    study
-                        .set_input("poc_width", InputValue::Length(3))
-                        .unwrap();
-                    study
-                        .set_input("poc_style", InputValue::Choice(1))
-                        .unwrap();
+                    study.set_input("poc_width", InputValue::Length(3)).unwrap();
+                    study.set_input("poc_style", InputValue::Choice(1)).unwrap();
                 }
                 study.calculate(&bars);
                 let rect =
@@ -5858,17 +5864,19 @@ mod rendering_tests {
                     .into_iter()
                     .partition(|row| dashed && row.4 == color);
                 for (left, right, price_y, stroke, ink) in poc {
+                    // The profile's own dashed POC lies at the same height, left of the extension.
                     let at_y: Vec<_> = dashes
                         .iter()
-                        .filter(|line| (line.2 - price_y).abs() < 1e-3)
+                        .filter(|line| {
+                            (line.2 - price_y).abs() < 1e-3
+                                && line.0.min(line.1) >= left + shift - 1e-3
+                        })
                         .collect();
                     assert!(at_y.len() > 1, "{case}");
                     for &&(x0, x1, _, width, color) in &at_y {
                         assert_eq!((width, color), (stroke, ink), "{case}");
                         assert!(
-                            x0.min(x1) >= left + shift - 1e-3
-                                && x0.max(x1) <= right + shift + 1e-3
-                                && (x1 - x0).abs() < right - left,
+                            x0.max(x1) <= right + shift + 1e-3 && (x1 - x0).abs() < right - left,
                             "{case}"
                         );
                     }
@@ -7167,7 +7175,10 @@ mod rendering_tests {
         assert_eq!(fresh.box_color, Some(placeholder));
         let mut edited = VolProfilePeriodic::new(24);
         for (id, value) in [
-            ("values_color", InputValue::Color(Color32::from_rgb(10, 20, 30))),
+            (
+                "values_color",
+                InputValue::Color(Color32::from_rgb(10, 20, 30)),
+            ),
             ("poc_width", InputValue::Length(3)),
             ("poc_style", InputValue::Choice(1)),
             ("val_style", InputValue::Choice(2)),
@@ -7178,8 +7189,16 @@ mod rendering_tests {
         ] {
             edited.set_input(id, value).unwrap();
         }
-        assert!(edited.set_input("vah_style", InputValue::Choice(3)).is_err());
-        assert!(edited.set_input("vah_width", InputValue::Length(5)).is_err());
+        assert!(
+            edited
+                .set_input("vah_style", InputValue::Choice(3))
+                .is_err()
+        );
+        assert!(
+            edited
+                .set_input("vah_width", InputValue::Length(5))
+                .is_err()
+        );
         let edited = config(Box::new(edited));
         assert_eq!(edited.values_color, Some([10, 20, 30, 255]));
         assert_eq!(edited.level_widths, [3.0, 1.0, 1.0]);

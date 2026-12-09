@@ -6220,10 +6220,12 @@ mod tests {
                 );
                 // No pennant covers the other profile's rows, figures or pennants: a call wall's
                 // lies above its strike's line and a put wall's below, so two at one strike touch.
-                // From a week at the default spacing, no tag covers them or the other's tags.
+                // From a week at the default spacing, no tag covers them or the other's tags where
+                // rows are taller than a tag; profiles do not see each other's tags or pennants.
                 for (index, (_, _, tags, labels, _, _)) in painted.iter().enumerate() {
                     let (_, _, pennants, others, figures, rows) = &painted[1 - index];
-                    for (_, label) in labels.iter().flatten().filter(|_| spacing >= 6.0) {
+                    let clear = spacing >= 6.0 && tall == 50.0;
+                    for (_, label) in labels.iter().flatten().filter(|_| clear) {
                         assert!(
                             rows.iter()
                                 .chain(figures)

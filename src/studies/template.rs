@@ -1783,8 +1783,7 @@ impl StudyTemplate {
                     | "Vol Profile Periodic"
                     | "Vol Profile Anchored"
                     | "Vol Profile Auto Anchored"
-            )
-                && declares("candle_sides")
+            ) && declares("candle_sides")
                 && !has("candle_sides")
             {
                 template
@@ -1807,9 +1806,10 @@ impl StudyTemplate {
             ) && declares("legacy_level_hairlines")
                 && !has("legacy_level_hairlines")
             {
-                template
-                    .inputs
-                    .push(("legacy_level_hairlines".to_owned(), InputValue::Toggle(true)));
+                template.inputs.push((
+                    "legacy_level_hairlines".to_owned(),
+                    InputValue::Toggle(true),
+                ));
                 changed = true;
             }
             // Auto anchored profiles saved without a lookback looked back 100 bars.
