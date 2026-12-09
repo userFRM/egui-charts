@@ -19289,6 +19289,7 @@ mod tests {
             (Tool::ShortPos, "Entry price"),
             (Tool::FixedRangeVolumeProfile, "VA values colour"),
             (Tool::AnchoredVolumeProfile, "VA values colour"),
+            (Tool::AnchoredVWAP, "Status line"),
             (Tool::RegressionTrend, "Upper deviation"),
             (Tool::BarsPattern, "Mirrored"),
         ] {
