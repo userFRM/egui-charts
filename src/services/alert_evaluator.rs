@@ -667,9 +667,17 @@ impl AlertEvaluator {
                         .and_then(|(_, study)| study.alert_condition(*condition, at))
                         .map(|holds| if holds { 1.0 } else { 0.0 }),
                     #[cfg(feature = "ui")]
-                    AlertSource::Drawing(_) => {
+                    AlertSource::Drawing(name) => {
                         let (run, reader, from, bars) = context;
-                        let scale = if run.inputs.logarithmic {
+                        // The drawing's part of a level's name comes before `#`, which ids escape.
+                        let drawing = name.split_once('#').map_or(name.as_str(), |(id, _)| id);
+                        let logarithmic = run
+                            .inputs
+                            .drawing_logarithmic
+                            .get(drawing)
+                            .copied()
+                            .unwrap_or(run.inputs.logarithmic);
+                        let scale = if logarithmic {
                             crate::scales::PriceScaleMode::Logarithmic
                         } else {
                             crate::scales::PriceScaleMode::Normal
@@ -2363,6 +2371,115 @@ mod tests {
                     assert_eq!(engine.alerts()[1], unrelated);
                 }
             }
+        }
+    }
+
+    /// Each drawing an alert tests reads on the scale of the pane painting it, whichever condition
+    /// names it, also after storage; inputs saved without per-drawing scales read every drawing on
+    /// the one saved scale, as before.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn each_drawing_an_alert_tests_reads_on_its_own_panes_scale() {
+        use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
+        use crate::model::{AlertComparison, AlertCondition, AlertRule, BarData};
+        use crate::scales::PriceScaleMode;
+
+        /// Closes 10 and 34 at minutes 0 and 1.
+        struct Closes;
+        impl Datafeed for Closes {
+            fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::new(vec![bar(0, 10.0), bar(1, 34.0)], true)));
+            }
+            fn subscribe(&self, _: Subscription) {}
+            fn unsubscribe(&self, _: SubscriptionId) {}
+        }
+
+        let bars = [bar(0, 10.0), bar(1, 34.0)];
+        let mut chart = crate::Chart::new(BarData::from_bars(bars.to_vec()));
+        chart.set_symbol("SYM");
+        chart.config_mut().right_axis_scale_mode = PriceScaleMode::Logarithmic;
+        let sma = chart.add_indicator(Box::new(crate::studies::SMA::new(2)));
+        assert!(chart.move_indicator_to_pane(sma, sma));
+        let line = |id, end, pane| {
+            let mut drawing = Drawing::new(id, DrawingToolType::TrendLine);
+            drawing.chart_points = vec![ChartPoint::new(0.0, 10.0), ChartPoint::new(2.0, end)];
+            drawing.completed = true;
+            drawing.pane = pane;
+            drawing
+        };
+        // At bar 1 line 7 is 55 on a linear scale and 10^1.5 = 31.62 on the logarithmic main
+        // pane; line 8 is 25 on its linear SMA pane and sqrt(10 * 40) = 20 on a logarithmic one.
+        chart.drawings_mut().drawings = vec![line(7, 100.0, None), line(8, 40.0, Some(sma.0))];
+        let ctx = egui::Context::default();
+        let factory = IndicatorFactory::new();
+        let fired = |alert: Alert| {
+            let mut evaluator = AlertEvaluator::new(Arc::new(Closes));
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let sink = delivered.clone();
+            let engine = AlertEngine::new()
+                .with_alerts(vec![alert])
+                .on_trigger(move |_, event| {
+                    if let crate::services::AlertEvent::TriggeredForSymbol { message, .. } = event {
+                        sink.lock().unwrap().push(message.clone());
+                    }
+                });
+            for _ in 0..6 {
+                let live = AlertData {
+                    request: AlertFeed::history_request("SYM", Timeframe::Min1),
+                    bars: &bars,
+                    history_complete: true,
+                    drawings: &chart.drawings().drawings,
+                    signals: Vec::new(),
+                    exchange: None,
+                };
+                let errors = evaluator.poll(
+                    &engine,
+                    &factory,
+                    &[live],
+                    &ctx,
+                    DateTime::from_timestamp(1_000, 0).unwrap(),
+                );
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+            delivered.lock().unwrap().clone()
+        };
+        // The price, 34, above 0 or above line 7; and SMA(2), 22, below line 8.
+        for first in [
+            AlertCondition::Above(0.0),
+            AlertCondition::Compare {
+                other: AlertSource::Drawing("7".into()),
+                comparison: AlertComparison::Above,
+            },
+        ] {
+            let mut alert = Alert::new("SYM", first);
+            alert.timeframe = Some(Timeframe::Min1);
+            alert.message = "{{close}}".into();
+            alert.additional_conditions = vec![AlertRule::new(
+                AlertSource::Study {
+                    id: sma.0.to_string(),
+                    output: 0,
+                },
+                AlertCondition::Compare {
+                    other: AlertSource::Drawing("8".into()),
+                    comparison: AlertComparison::Below,
+                },
+            )];
+            chart.prepare_alert(&mut alert);
+            assert_eq!(fired(alert.clone()), ["34"]);
+            let mut saved = serde_json::to_value(&alert).unwrap();
+            assert_eq!(
+                fired(serde_json::from_value(saved.clone()).unwrap()),
+                ["34"]
+            );
+            // Saved before scales were kept per drawing: line 8 reads 20 on the main pane's scale.
+            assert!(
+                saved["inputs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("drawing_logarithmic")
+                    .is_some()
+            );
+            assert!(fired(serde_json::from_value(saved).unwrap()).is_empty());
         }
     }
 

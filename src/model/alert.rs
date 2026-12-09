@@ -303,8 +303,16 @@ pub struct AlertInputs {
     /// Creation window for studies whose calculation depends on visible bars, inclusive.
     pub visible: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// Drawing levels interpolate logarithmically: the scale of the pane that paints the drawing
-    /// the first condition names, or the main series' scale.
+    /// the first condition names, or the main series' scale. A drawing listed in
+    /// [`drawing_logarithmic`](Self::drawing_logarithmic) reads its own entry instead.
     pub logarithmic: bool,
+    /// Whether each drawing of the chart the inputs were captured from is painted on a
+    /// logarithmic scale, the scale of its own pane, by the drawing's part of the names
+    /// [`AlertSource::Drawing`] gives its levels: the text before any `#`. A drawing not listed,
+    /// such as another symbol's or any drawing in inputs saved without this map, reads
+    /// [`logarithmic`](Self::logarithmic).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drawing_logarithmic: BTreeMap<String, bool>,
     /// Independent calculation definitions, including study dependencies.
     pub studies: Vec<AlertStudy>,
     /// How a footprint alert reads imbalances, captured from the chart it was created on.
@@ -327,6 +335,7 @@ impl Default for AlertInputs {
             start: None,
             visible: None,
             logarithmic: false,
+            drawing_logarithmic: BTreeMap::new(),
             studies: Vec::new(),
             footprint: None,
         }
@@ -339,7 +348,7 @@ impl AlertInputs {
     /// and `other` carry calendars for different symbols, `other`'s drawing and TPO sources are
     /// skipped so another symbol's drawings or TPO levels cannot overwrite or enter this alert's
     /// saved source list. On the same symbol, existing drawing names refresh from `other` even
-    /// when their label changed, while other saved names whose English text equals the offered
+    /// when their label changed, and so do the scales `drawing_logarithmic` keeps, while other saved names whose English text equals the offered
     /// name take the offered one so names saved as finished text are translated from then on.
     pub fn add_sources_from(&mut self, other: &Self) {
         let same_symbol = self
@@ -372,6 +381,10 @@ impl AlertInputs {
                 Some(_) => {}
                 None => self.sources.push((source.clone(), name.clone())),
             }
+        }
+        if same_symbol {
+            self.drawing_logarithmic
+                .extend(other.drawing_logarithmic.clone());
         }
     }
 }

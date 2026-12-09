@@ -50,9 +50,10 @@ impl Chart {
 
     /// Capture calculation inputs for alert creation, independently of later chart changes.
     /// Copies and edits retain the inputs already carried by the alert, refreshing drawing names
-    /// from the chart holding the alert's symbol while leaving another symbol's or watchlist's
-    /// saved drawings untouched. A new alert on the chart's symbol interpolates drawing levels
-    /// on the scale of the pane that paints the drawing its first condition names.
+    /// and scales from the chart holding the alert's symbol while leaving another symbol's or
+    /// watchlist's saved drawings untouched. Each drawing's levels resolve on the scale of the
+    /// pane that paints the drawing, captured with the alert's inputs and refreshed when it is
+    /// edited on the chart holding its symbol.
     pub fn prepare_alert(&self, alert: &mut crate::model::Alert) {
         alert.timeframe = alert.timeframe.or(self.timeframe());
         let same_symbol = alert.watchlist.is_none()
@@ -65,6 +66,8 @@ impl Chart {
                 inputs
                     .sources
                     .retain(|(source, _)| !source.is_symbol_local());
+                // Another symbol's drawings reuse the numbers of this chart's.
+                inputs.drawing_logarithmic.clear();
             }
             if alert.symbol != self.symbol()
                 || alert.timeframe != self.timeframe()
@@ -76,10 +79,9 @@ impl Chart {
             }
             alert.inputs = Some(Box::new(inputs));
         }
-        // The evaluator resolves every drawing level of an alert on this one scale. Another
+        // `logarithmic` keeps the scale of the first condition's drawing, which drawings missing
+        // from `drawing_logarithmic` read, as alerts saved before it read every drawing. Another
         // symbol's drawings reuse the numbers of this chart's, so only its own symbol is looked up.
-        // shortcut: one scale per alert, so a later condition's drawing in a pane on another
-        // scale resolves on the first one's; upgrade when inputs carry a scale per drawing.
         if alert.id.is_none()
             && alert.symbol == self.symbol()
             && alert.watchlist.is_none()
@@ -99,6 +101,8 @@ impl Chart {
 
     /// A snapshot for an inline alert form. Capture again when the form is shown; submitting it
     /// copies this view into the alert, so storage never needs the chart to recover its inputs.
+    /// It holds the scale the pane painting each drawing uses, on which the alert reads that
+    /// drawing's levels.
     pub fn alert_inputs(&self) -> crate::model::AlertInputs {
         let bars = self.bars(SeriesId::MAIN);
         let (left, right) = self.state.visible_range();
@@ -126,6 +130,18 @@ impl Chart {
                 .zip(bars.get(right.min(bars.len()).saturating_sub(1)))
                 .map(|(first, last)| (first.time, last.time)),
             logarithmic: self.config().right_axis_scale_mode == PriceScaleMode::Logarithmic,
+            drawing_logarithmic: self
+                .drawings()
+                .drawings
+                .iter()
+                .filter_map(|drawing| match drawing.alert_source(0) {
+                    AlertSource::Drawing(id) => Some((
+                        id,
+                        self.drawing_subject(drawing.id).0 == PriceScaleMode::Logarithmic,
+                    )),
+                    _ => None,
+                })
+                .collect(),
             studies: self
                 .indicators()
                 .map(|(id, study)| crate::model::AlertStudy {
@@ -1261,7 +1277,8 @@ mod tests {
             },
         );
         chart.prepare_alert(&mut other);
-        assert!(other.inputs.unwrap().logarithmic);
+        let inputs = other.inputs.unwrap();
+        assert!(inputs.logarithmic && inputs.drawing_logarithmic.is_empty());
         #[cfg(feature = "ui")]
         {
             let study = AlertSource::Study {

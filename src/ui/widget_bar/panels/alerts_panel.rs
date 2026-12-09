@@ -629,6 +629,7 @@ impl AlertsPanel {
                     inputs
                         .sources
                         .retain(|(source, _)| !source.is_symbol_local());
+                    inputs.drawing_logarithmic.clear();
                 }
                 if alert.symbol != self.symbol
                     || alert.timeframe != *timeframe
@@ -2860,6 +2861,90 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// An inline alert on a drawing in a linear study pane under a logarithmic price pane reads
+    /// the drawing on the study pane's scale.
+    #[cfg(feature = "alert-engine")]
+    #[test]
+    fn an_inline_alert_reads_a_study_pane_drawing_on_that_panes_scale() {
+        use crate::data::{Datafeed, HistoryPage, HistoryRequest, Subscription, SubscriptionId};
+        use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
+        use crate::model::{Bar, BarData, Timeframe};
+        use crate::services::{AlertData, AlertEvaluator, AlertFeed};
+        use chrono::DateTime;
+
+        /// Closes 10 and 34 at minutes 0 and 1.
+        struct Closes;
+        impl Datafeed for Closes {
+            fn history(&self, _: HistoryRequest, reply: Reply<HistoryPage>) {
+                reply.send(Ok(HistoryPage::new(vec![bar(0), bar(1)], true)));
+            }
+            fn subscribe(&self, _: Subscription) {}
+            fn unsubscribe(&self, _: SubscriptionId) {}
+        }
+        fn bar(minute: i64) -> Bar {
+            let close = [10.0, 34.0][minute as usize];
+            let time = DateTime::from_timestamp(minute * 60, 0).unwrap();
+            Bar::new(time, close, close, close, close, 10.0)
+        }
+
+        let bars = [bar(0), bar(1)];
+        let mut chart = crate::Chart::new(BarData::from_bars(bars.to_vec()));
+        chart.set_symbol("SYM");
+        chart.config_mut().right_axis_scale_mode = crate::scales::PriceScaleMode::Logarithmic;
+        let sma = chart.add_indicator(Box::new(crate::studies::SMA::new(2)));
+        assert!(chart.move_indicator_to_pane(sma, sma));
+        // At bar 1 the line is 25 on its linear pane and sqrt(10 * 40) = 20 on a logarithmic one.
+        let mut line = Drawing::new(8, DrawingToolType::TrendLine);
+        line.chart_points = vec![ChartPoint::new(0.0, 10.0), ChartPoint::new(2.0, 40.0)];
+        line.completed = true;
+        line.pane = Some(sma.0);
+        chart.drawings_mut().drawings = vec![line];
+
+        let host = Arc::new(Host::default());
+        let mut panel = AlertsPanel::default();
+        panel.set_service(host.clone());
+        panel.set_symbol("SYM");
+        panel.set_inputs(chart.alert_inputs(), Some(Timeframe::Min1));
+        let mut draft = panel.draft.clone();
+        draft.source = AlertSource::Drawing("8".into());
+        draft.condition = AlertCondition::Above(22.0);
+        draft.message = "{{value}}".into();
+        assert!(panel.save_with(draft, DRAFT_REPLY).is_some());
+        let saved = host.saved.lock().unwrap().pop().unwrap();
+
+        let mut evaluator = AlertEvaluator::new(Arc::new(Closes));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let engine = crate::services::AlertEngine::new()
+            .with_alerts(vec![saved])
+            .on_trigger(move |_, event| {
+                if let crate::services::AlertEvent::TriggeredForSymbol { message, .. } = event {
+                    sink.lock().unwrap().push(message.clone());
+                }
+            });
+        let ctx = egui::Context::default();
+        let factory = crate::studies::IndicatorFactory::new();
+        for _ in 0..6 {
+            let live = AlertData {
+                request: AlertFeed::history_request("SYM", Timeframe::Min1),
+                bars: &bars,
+                history_complete: true,
+                drawings: &chart.drawings().drawings,
+                signals: Vec::new(),
+                exchange: None,
+            };
+            let errors = evaluator.poll(
+                &engine,
+                &factory,
+                &[live],
+                &ctx,
+                DateTime::from_timestamp(1_000, 0).unwrap(),
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(*delivered.lock().unwrap(), ["25"]);
     }
 
     #[cfg(feature = "alert-engine")]
