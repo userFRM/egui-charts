@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Options Volume Profile can draw the cumulative net gamma exposure by strike for the selected expiries in Gamma exposure mode, using the selected weight. The curve is off by default, including in saved studies, and stops before a strike whose contribution is unknown. ([#4931](https://github.com/userFRM/egui-charts/issues/4931))
+
 - Hosts can supply an exact UTC cutoff for each expiry in Options Volume Profile. The implied-volatility band uses the time left until that instant, and both expected-move methods hide the band at expiry. Date-only inputs still use the next UTC midnight. ([#4845](https://github.com/userFRM/egui-charts/issues/4845))
 
 - Layout storage can now copy host-owned data from the original layout name when writing a renamed layout. Existing stores keep their save behavior; revision checks still apply to the destination and deleting the source still waits for sharing.
@@ -25,6 +27,8 @@ All notable changes to this project are documented in this file. The format is b
 - The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
 
 ### Fixed
+
+- Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
 
 - Small price and volume values in the chart legend keep their direction colour when readable and adjust the text, not the candle, on low-contrast backgrounds. ([#4911](https://github.com/userFRM/egui-charts/issues/4911))
 

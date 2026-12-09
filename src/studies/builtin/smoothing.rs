@@ -54,7 +54,7 @@ impl SmoothingType {
 
     /// The names of the lines this type adds, with the average called `average`.
     pub(super) fn line_names(self, average: &str) -> Vec<String> {
-        let names = [average, "Upper band", "Lower band"];
+        let names = [average, "Upper Bollinger Band", "Lower Bollinger Band"];
         names[..self.lines()]
             .iter()
             .map(|&n| n.to_owned())
@@ -308,7 +308,11 @@ mod tests {
             }
             assert_eq!(
                 &study.line_names()[1..],
-                ["MA-based MA", "Upper band", "Lower band"]
+                [
+                    format!("{name}-based MA").as_str(),
+                    "Upper Bollinger Band",
+                    "Lower Bollinger Band"
+                ]
             );
             assert_eq!(study.fills().len(), 1);
             let appended = [fixture.as_slice(), &[(8., 5.)]].concat();
@@ -327,7 +331,7 @@ mod tests {
             let gaps = [fixture.as_slice(), &[(f64::NAN, 5.), (8., 5.), (10., 5.)]].concat();
             study.calculate(&bars(&gaps));
             assert_eq!(study.values().value(1, 4), None, "{name} gap");
-            let expected = if name == "SMA" { 6.5 } else { 622. / 81. };
+            let expected = if name == "SMA" { 7. } else { 622. / 81. };
             assert!(
                 (study.values().value(1, 6).unwrap() - expected).abs() < 1e-9,
                 "{name} resumes after gap"

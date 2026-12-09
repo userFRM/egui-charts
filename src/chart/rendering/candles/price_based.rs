@@ -61,6 +61,11 @@ impl<B: PriceBuilder> Built<B> {
         }
     }
 
+    /// Every kept element, oldest first.
+    pub(super) fn elements(&self) -> &[B::Element] {
+        &self.elements
+    }
+
     /// The elements in the visible slots, or none when the build has no such range.
     pub(super) fn shown(&self, start: usize, len: usize) -> &[B::Element] {
         self.elements.get(start..start + len).unwrap_or_default()

@@ -1552,6 +1552,7 @@ impl Ladder {
                     };
                     let mut options = crate::chart::TradingLineOptions::new(market.currency, tick);
                     options.tick_tiers = market.tick_tiers;
+                    options.pip_size = pip_size(market);
                     pnl_text(
                         &ctx,
                         market.pnl_unit,
@@ -1667,7 +1668,9 @@ impl Ladder {
                 }
             }
             field(&mut thirds[1], |ui| {
-                number(ui, "dom_quantity", quantity, quantity_decimals);
+                // No caption sits next to the field, so it carries its name itself.
+                number(ui, "dom_quantity", quantity, quantity_decimals)
+                    .accessible_name(l10n::text(ui.ctx(), "Quantity"));
             });
         });
 
@@ -1719,6 +1722,15 @@ impl Ladder {
         }
         action
     }
+}
+
+/// The price of one pip of the market's symbol: its pip value over the value of one price
+/// unit, which is the instrument's pip size unless the broker's rules set the pip value.
+pub(super) fn pip_size(market: &Market<'_>) -> Option<f64> {
+    market
+        .pip_value
+        .map(|value| value / market.rules.point_value)
+        .filter(|pip| pip.is_finite() && *pip > 0.0)
 }
 
 /// `label` centred in a bordered box the width of `ui`.
@@ -3876,31 +3888,40 @@ mod tests {
             assert!(ladder.locked);
         }
     }
-    /// Both position displays write the same money, tick or percentage result, including below zero.
+    /// Both position displays write the same money, pip, tick or percentage result, including
+    /// below zero, and write pips as ticks without a pip size.
     #[test]
     fn ladder_position_profit_follows_the_position_line_unit() {
-        use crate::chart::{PnlUnit, TradingLineOptions, render_trading_lines};
+        use crate::chart::PnlUnit::{self, Money, Percent, Pips, Ticks};
+        use crate::chart::{TradingLineOptions, render_trading_lines};
         use crate::model::{Capabilities, Position, TradingRules};
-        for (quantity, average, last, unit, broker_pnl, expected) in [
-            (2.0, 99.0, Some(100.0), PnlUnit::Money, None, "+2.00 USD"),
-            (2.0, 99.0, Some(100.0), PnlUnit::Ticks, None, "+4 ticks"),
-            (2.0, 99.0, Some(100.0), PnlUnit::Percent, None, "+1.01%"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Money, None, "-2.00 USD"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Ticks, None, "-4 ticks"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Percent, None, "-1.01%"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Money, None, "+1.00 USD"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Ticks, None, "+4 ticks"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Percent, None, "+10.00%"),
-            (1.0, 0.0, Some(0.25), PnlUnit::Percent, None, "-"),
+        let (es, fx, pips) = (0.25, 0.00001, Some(0.0001));
+        for (quantity, average, last, tick, pip, unit, broker_pnl, expected) in [
+            (2.0, 99.0, Some(100.0), es, None, Money, None, "+2.00 USD"),
+            (2.0, 99.0, Some(100.0), es, None, Ticks, None, "+4 ticks"),
+            (2.0, 99.0, Some(100.0), es, None, Percent, None, "+1.01%"),
+            (-2.0, 99.0, Some(100.0), es, None, Money, None, "-2.00 USD"),
+            (-2.0, 99.0, Some(100.0), es, None, Ticks, None, "-4 ticks"),
+            (-2.0, 99.0, Some(100.0), es, None, Percent, None, "-1.01%"),
+            (1.0, -10.0, Some(-9.0), es, None, Money, None, "+1.00 USD"),
+            (1.0, -10.0, Some(-9.0), es, None, Ticks, None, "+4 ticks"),
+            (1.0, -10.0, Some(-9.0), es, None, Percent, None, "+10.00%"),
+            (1.0, 0.0, Some(0.25), es, None, Percent, None, "-"),
             (
                 2.0,
                 99.0,
                 Some(100.0),
-                PnlUnit::Money,
+                es,
+                None,
+                Money,
                 Some(12.5),
                 "+12.50 USD",
             ),
-            (2.0, 99.0, None, PnlUnit::Ticks, Some(12.5), "+25 ticks"),
+            (2.0, 99.0, None, es, None, Ticks, Some(12.5), "+25 ticks"),
+            (1.0, 1.1, Some(1.101), fx, pips, Pips, None, "+10 pips"),
+            (-1.0, 1.1, Some(1.101), fx, pips, Pips, None, "-10 pips"),
+            (1.0, 1.1, Some(1.10105), fx, pips, Pips, None, "+10.5 pips"),
+            (2.0, 99.0, Some(100.0), es, None, Pips, None, "+4 ticks"),
         ] {
             let mut position = Position::new("ES", quantity, average);
             position.unrealized_pnl = broker_pnl;
@@ -3909,11 +3930,11 @@ mod tests {
             let market = Market {
                 symbol: "ES",
                 formatter: None,
-                pip_value: None,
+                pip_value: pip.map(|pip| pip * rules.point_value),
                 last,
                 bid: None,
                 ask: None,
-                tick: 0.25,
+                tick,
                 tick_tiers: &[],
                 decimals: 2,
                 currency: "USD",
@@ -3959,7 +3980,8 @@ mod tests {
                 chart.show(ui);
             })
             .drop_without_applying_deltas();
-            let mut options = TradingLineOptions::new("USD", 0.25);
+            let mut options = TradingLineOptions::new("USD", tick);
+            options.pip_size = pip;
             options.pnl = Some(unit);
             options.last_price = last;
             let line = labels(ctx.run_ui(input(), |ui| {
@@ -3980,7 +4002,7 @@ mod tests {
             let draw_ladder = |market: &Market<'_>| {
                 labels(ctx.run_ui(input(), |ui| {
                     Ladder {
-                        centre: Some((average / 0.25).round() as i64),
+                        centre: Some((average / tick).round() as i64),
                         ..Default::default()
                     }
                     .draw(
@@ -4004,9 +4026,12 @@ mod tests {
             });
             assert!(ladder.contains(&quantity.to_string()));
             assert!(!ladder.iter().any(|s| s.contains(" @ ") || s == "Flat"));
-            let pnl = ladder
-                .iter()
-                .find(|s| s.ends_with(" USD") || s.ends_with(" ticks") || s.ends_with('%'));
+            let pnl = ladder.iter().find(|s| {
+                s.ends_with(" USD")
+                    || s.ends_with(" ticks")
+                    || s.ends_with(" pips")
+                    || s.ends_with('%')
+            });
             assert_eq!(
                 pnl.map(String::as_str),
                 (unit == PnlUnit::Money && broker_pnl.is_some()).then_some(expected)

@@ -1206,6 +1206,7 @@ mod v1 {
         drawing.gann = None;
         drawing.pitchfork = None;
         drawing.volume_profile = None;
+        drawing.vwap = None;
         // Version 1 feeds keep the range and noise the former loader supplied.
         if let Some(feed) = drawing.ghost_feed.as_mut() {
             (feed.average_range_ticks, feed.noise_ticks) = (10.0, 5.0);

@@ -8224,7 +8224,7 @@ mod tests {
                                     1.0,
                                 ),
                                 Bar::new(
-                                    "2024-12-30T00:00:00Z".parse().unwrap(),
+                                    "2025-01-01T00:00:00Z".parse().unwrap(),
                                     11.0,
                                     15.0,
                                     8.0,
@@ -16905,7 +16905,8 @@ mod tests {
     }
 
     /// The demo exposes the Columns close switch, the own-colour rows of Range, Renko and Line
-    /// Break, and the forming colours of candles and Line Break.
+    /// Break, the forming colours of candles, Line Break, Kagi and Point and Figure and Range's
+    /// price line source.
     #[test]
     fn chart_settings_columns_range_renko_and_line_break_rows_reach_the_demo_chart() {
         let ctx = egui::Context::default();
@@ -16937,6 +16938,8 @@ mod tests {
             ChartType::Range,
             ChartType::Renko,
             ChartType::LineBreak,
+            ChartType::Kagi,
+            ChartType::PointAndFigure,
             ChartType::Candles,
         ] {
             app.state.chart_type = kind;
@@ -16974,6 +16977,21 @@ mod tests {
                         "Falling bar colour",
                         "Thin bars",
                         "Phantom bars",
+                        "Last price follows",
+                    ] {
+                        require(&mut app, &mut labels, label);
+                    }
+                }
+                ChartType::Kagi => {
+                    for label in ["Thick line colour", "Thin line colour", "Forming line"] {
+                        require(&mut app, &mut labels, label);
+                    }
+                }
+                ChartType::PointAndFigure => {
+                    for label in [
+                        "Rising column colour",
+                        "Falling column colour",
+                        "Forming boxes",
                     ] {
                         require(&mut app, &mut labels, label);
                     }
@@ -19037,9 +19055,11 @@ mod tests {
         };
         let expected_drag =
             expected - 45.0 / f64::from(map.rect.height()) * (range.max - range.min);
+        // The drag saves the tick nearest the pointer's price.
         assert!(
-            (level - expected_drag).abs() < 1e-6,
-            "{level} expected {expected_drag}"
+            (level - expected_drag).abs() <= tick / 2.0 + 1e-6
+                && ((level / tick).round() * tick - level).abs() < 1e-9,
+            "{level} expected the tick nearest {expected_drag}"
         );
         assert_eq!(
             app.chart.get_time_scale_state(),
@@ -19391,6 +19411,7 @@ mod tests {
             (Tool::ShortPos, "Entry price"),
             (Tool::FixedRangeVolumeProfile, "VA values colour"),
             (Tool::AnchoredVolumeProfile, "VA values colour"),
+            (Tool::AnchoredVWAP, "Status line"),
             (Tool::RegressionTrend, "Upper deviation"),
             (Tool::BarsPattern, "Mirrored"),
         ] {
@@ -24083,6 +24104,8 @@ mod tests {
         let edited = [
             ("layout", InputValue::Choice(0)),
             ("measure", InputValue::Choice(1)),
+            ("interest_sides", InputValue::Choice(5)),
+            ("gamma_wall_rule", InputValue::Choice(1)),
             ("strikes_around_price", InputValue::Length(5)),
             ("put_call", InputValue::Toggle(false)),
             ("current_price", InputValue::Toggle(false)),
