@@ -48,6 +48,14 @@ columns, such as 5D, 1W, 3M, YTD or 2Y; its six plots keep the chart symbol's st
 A row shows the description of the instrument the host resolves or supplies for its symbol, and
 the ticker without one; hovering a change shows the date of the close it is measured from.
 
+On every interval but one month, Seasonality declares the chart symbol's monthly bars, from the
+December before its starting year, and measures each month's change from their closes, so past
+years fill without scrolling back. It counts completed months only, leaving out the month of the
+latest monthly or chart bar. Until the monthly bars hold a completed month, as when the host
+supplies none, it reads the chart's loaded bars, dating daily and longer bars by their UTC date
+and intraday bars by their trading day in the exchange's time zone. Monthly charts use their own
+bars.
+
 With Use Daily Bars enabled on an intraday chart, Pivot Points Standard and Projected Pivot
 Points request the symbol's daily bars. A connected feed loads through the full period before
 the oldest retained pivot period, including yearly and aligned multi-year periods. Its start
@@ -196,7 +204,7 @@ periods for each symbol and Seasonality's years and summary rows. The shared cha
 paints them in the study pane and in image exports, at the position and size each table states,
 with scrolling when the table exceeds the space it has.
 [`Indicator::projections`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/trait.Indicator.html#method.projections) exposes fractional price boxes for future whitespace, included in
-selection and autoscaling; Seasonality ends its current projection at the next UTC month boundary,
-using the same interpolation and final observed bar spacing as the time axis. Its heatmap
-uses the latest available changes, while each price projection keeps the earlier-year statistics
-that were available at that month's opening.
+selection and autoscaling; Seasonality ends its current projection at the next month boundary
+of the chart's trading days, using the same interpolation and final observed bar spacing as the
+time axis. Its heatmap lists the completed months, while each price projection keeps the
+earlier-year statistics that were available at that month's opening.

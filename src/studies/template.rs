@@ -5189,17 +5189,20 @@ mod tests {
                 );
             }
             assert_eq!(study.settings(), saved.settings);
-            // January 2021 rises 12%, past the cutoff: the full positive colour.
-            let bars = [(2020, 12, 100.0), (2021, 1, 112.0)].map(|(year, month, close)| {
-                Bar::new(
-                    Utc.with_ymd_and_hms(year, month, 28, 0, 0, 0).unwrap(),
-                    close,
-                    close,
-                    close,
-                    close,
-                    1.0,
-                )
-            });
+            // January 2021 rises 12%, past the cutoff: the full positive colour. It is complete
+            // once February starts.
+            let bars = [(2020, 12, 100.0), (2021, 1, 112.0), (2021, 2, 112.0)].map(
+                |(year, month, close)| {
+                    Bar::new(
+                        Utc.with_ymd_and_hms(year, month, 28, 0, 0, 0).unwrap(),
+                        close,
+                        close,
+                        close,
+                        close,
+                        1.0,
+                    )
+                },
+            );
             study.calculate(&bars);
             let table = study.table().unwrap();
             assert_eq!(

@@ -22,13 +22,20 @@
 //! boxes use 10% to 50% opacity up to the cutoff, dashed sign-coloured borders by default and
 //! signed two-decimal average captions when the visible box fits them. Older saves retain
 //! their historical bands and open-left remaining-month projection. A month
-//! without a previous close or without a change in an earlier year has no value. Months are
-//! calendar months of the bar's UTC date, the date a feed gives a daily or longer bar.
+//! without a previous close or without a change in an earlier year has no value.
 //!
-//! The heatmap includes each loaded year and monthly average, sample standard deviation
-//! and percentage positive, an unchanged month counting as positive. Its current month uses the
-//! latest close; projections use only earlier years. The final projection extends through the
-//! remaining calendar-month slots of the time axis, without adding bars to the source history.
+//! On every interval but one month the study requests the chart symbol's monthly bars, from the
+//! December before the starting year, and measures the months from their closes; until they
+//! hold a completed month it reads the chart's bars. Months are calendar months of a monthly,
+//! daily or longer bar's UTC date, the date a feed gives such a bar, and of an intraday bar's
+//! trading day in the exchange's time zone.
+//!
+//! The heatmap lists the change of each completed month by year, a year's row appearing with its
+//! first completed month, and each calendar month's average, sample standard deviation and
+//! percentage positive over those changes, an unchanged month counting as positive; the month in
+//! progress is left out. Projections use only earlier years. The final projection extends
+//! through the remaining calendar-month slots of the time axis, without adding bars to the source
+//! history.
 //!
 //! A new study shows the heatmap in a pane of its own and keeps the Expected and Previous close
 //! lines and the boxes on the price chart; moved to the price pane, it draws everything there.
@@ -69,16 +76,17 @@
 //! assert_eq!(study.values().value(4, 3), Some(1.0));
 //! ```
 
+use super::anchor_period::ExchangeDays;
 use super::performance::{LABEL_FILL, share};
-use crate::model::Bar;
 use crate::model::LineStyle;
+use crate::model::{Bar, Instrument, Timeframe};
 use crate::studies::palette;
 use crate::studies::stepper::Stepper;
 use crate::studies::{
-    Indicator, IndicatorValue, IndicatorValues, PlotStyle, PlotType, StudyCell, StudyProjection,
-    StudyTable, TablePosition,
+    Indicator, IndicatorValue, IndicatorValues, PlotStyle, PlotType, StudyCell, StudyData,
+    StudyDataRequest, StudyProjection, StudyTable, TablePosition,
 };
-use chrono::{Datelike, Months};
+use chrono::{Datelike, Months, NaiveDate, NaiveTime};
 use egui::Color32;
 use std::collections::BTreeMap;
 
@@ -126,6 +134,14 @@ pub struct Seasonality {
     /// The table's height in percent of the pane, 0 to fit its rows.
     table_height: f64,
     visible: bool,
+    /// The chart's interval, from `set_timeframe`; `None` until a chart sets one.
+    timeframe: Option<Timeframe>,
+    /// The instrument's time zone and session, which date intraday bars.
+    days: ExchangeDays,
+    /// Month and close of each requested monthly bar, in time order; empty without them.
+    monthly: Vec<((i32, u32), f64)>,
+    /// The completed months of `monthly` the history and values were calculated from.
+    completed: Vec<((i32, u32), f64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +149,8 @@ struct State {
     source: usize,
     latest_source: Option<usize>,
     month: Option<((i32, u32), f64)>,
+    /// Bars with a close in `month`.
+    month_bars: usize,
     previous_close: Option<f64>,
     row: [f64; 5],
 }
@@ -143,6 +161,7 @@ impl Default for State {
             source: 0,
             latest_source: None,
             month: None,
+            month_bars: 0,
             previous_close: None,
             row: [f64::NAN; 5],
         }
@@ -189,6 +208,10 @@ impl Seasonality {
             table_width: 100.0,
             table_height: 95.0,
             visible: true,
+            timeframe: None,
+            days: ExchangeDays::default(),
+            monthly: Vec::new(),
+            completed: Vec::new(),
         }
     }
 
@@ -211,6 +234,23 @@ impl Seasonality {
     pub(in crate::studies) fn set_month_boxes(&mut self, enabled: bool) {
         self.month_boxes = enabled;
     }
+
+    /// The chart symbol's monthly bars, on every interval but one month, whose own bars are
+    /// monthly. None before a chart sets the interval.
+    fn monthly_request(&self) -> Option<StudyDataRequest> {
+        self.timeframe
+            // A custom 30-day interval lasts as long as `Month1` but is not calendar months.
+            .filter(|timeframe| match timeframe {
+                Timeframe::Month1 => false,
+                Timeframe::Months(count) => count.get() != 1,
+                _ => true,
+            })
+            .map(|_| StudyDataRequest {
+                symbol: String::new(),
+                timeframe: Some(Timeframe::Month1),
+                metric: None,
+            })
+    }
 }
 
 /// Match the time axis: interpolate within history, extrapolate the last distinct spacing.
@@ -228,6 +268,19 @@ fn month_end_index(data: &[Bar], end: chrono::DateTime<chrono::Utc>) -> f64 {
         (data[right].time - data[left].time).as_seconds_f64() / (right - left) as f64
     };
     right as f64 + (end - data[right].time).as_seconds_f64() / step
+}
+
+/// Whether the chart's bars are shorter than a day, which dates them by the exchange's trading
+/// day rather than their UTC date. Unknown intervals count as a day or longer.
+fn intraday(timeframe: Option<Timeframe>) -> bool {
+    timeframe.is_some_and(|timeframe| timeframe.duration_ms() < Timeframe::Day1.duration_ms())
+}
+
+/// The year and zero-based month of a chart bar: of its exchange trading day on intraday charts,
+/// of its UTC date when `daily`.
+fn month_of(days: &ExchangeDays, daily: bool, bar: &Bar) -> (i32, u32) {
+    let day = days.day(bar, daily);
+    (day.year(), day.month0())
 }
 
 /// A month's change in percent from the previous month's close, divided by the close's
@@ -309,6 +362,57 @@ impl Indicator for Seasonality {
         ))
     }
 
+    /// The interval decides whether monthly bars are requested and how chart bars are dated.
+    fn set_timeframe(&mut self, timeframe: Timeframe) {
+        self.timeframe = Some(timeframe);
+        // Monthly charts read their own bars; drop monthly bars of an earlier interval.
+        if self.monthly_request().is_none() {
+            self.monthly.clear();
+        }
+    }
+
+    /// The instrument's time zone and session date intraday bars. Returns whether the dating
+    /// changed.
+    fn set_instrument(&mut self, instrument: Option<&Instrument>) -> bool {
+        self.days.set(instrument)
+    }
+
+    /// The chart symbol's monthly bars on every interval but one month.
+    fn data_requests(&self) -> Vec<StudyDataRequest> {
+        self.monthly_request().into_iter().collect()
+    }
+
+    /// The month before the starting year, whose close the first January change is measured
+    /// from.
+    fn data_start(&self, _: &StudyDataRequest) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.start_year
+            .checked_sub(1)
+            .and_then(|year| NaiveDate::from_ymd_opt(year, 12, 1))
+            .map(|day| day.and_time(NaiveTime::MIN).and_utc())
+    }
+
+    fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
+        self.monthly.clear();
+        if let Some(source) = self
+            .monthly_request()
+            .and_then(|request| sources.iter().find(|source| source.request == request))
+        {
+            for bar in source.bars.iter().filter(|bar| bar.close.is_finite()) {
+                let date = bar.time.date_naive();
+                let key = (date.year(), date.month0());
+                match self.monthly.last_mut() {
+                    Some((last, close)) if *last == key => *close = bar.close,
+                    _ => self.monthly.push((key, bar.close)),
+                }
+            }
+            // Months out of time order count as none supplied.
+            if !self.monthly.is_sorted_by_key(|(key, _)| *key) {
+                self.monthly.clear();
+            }
+        }
+        self.update(data, from);
+    }
+
     crate::studies::inputs::study_inputs!(self;
         start_year: integer("Starting year", 0, 9999),
         ignored_months: text("Ignored months", |text, _| ignored_months(text).map(drop)),
@@ -349,15 +453,28 @@ impl Indicator for Seasonality {
     }
 
     fn calculate(&mut self, data: &[Bar]) {
-        self.update(data, 0);
+        self.update_data(data, 0, &[]);
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
         let len = self.values.len();
-        if len > 0 && from == len && data.len() == len {
+        let daily = !intraday(self.timeframe);
+        // The month in progress is the later of the last monthly bar's and the last chart bar's.
+        let current = (self.monthly.last().map(|(month, _)| *month))
+            .max(data.last().map(|bar| month_of(&self.days, daily, bar)));
+        let complete = self
+            .monthly
+            .partition_point(|(month, _)| Some(*month) < current);
+        // A month completing, or the first monthly bars, recalculates every bar.
+        let changed = self.monthly[..complete] != self.completed[..];
+        if changed {
+            self.completed.clear();
+            self.completed.extend_from_slice(&self.monthly[..complete]);
+        }
+        if !changed && len > 0 && from == len && data.len() == len {
             return;
         }
-        let start = if len > 0 && from >= len - 1 && data.len() >= len {
+        let start = if !changed && len > 0 && from >= len - 1 && data.len() >= len {
             from.min(len)
         } else {
             0
@@ -367,6 +484,12 @@ impl Indicator for Seasonality {
                 history.clear();
             }
             self.year_counts.clear();
+            for pair in self.completed.windows(2) {
+                let ((year, month), change) = (pair[1].0, month_change(pair[0].1, pair[1].1));
+                if year >= self.start_year && change.is_finite() {
+                    self.history[month as usize].push((year, change));
+                }
+            }
         } else if start < len {
             for (history, &len) in self.history.iter_mut().zip(&self.before_last_history) {
                 history.truncate(len);
@@ -380,8 +503,10 @@ impl Indicator for Seasonality {
             }
         }
         self.before_last_year = None;
+        // Monthly bars give the history and the closes; otherwise the chart's bars do.
+        let monthly = !self.completed.is_empty();
         self.stepper
-            .run(data, from, &mut self.values, |state, bar| {
+            .run(data, start, &mut self.values, |state, bar| {
                 let source = state.source;
                 state.source += 1;
                 let last = source + 1 == data.len();
@@ -393,8 +518,7 @@ impl Indicator for Seasonality {
                     return IndicatorValue::None;
                 }
                 state.latest_source = Some(source);
-                let date = bar.time.date_naive();
-                let key = (date.year(), date.month0());
+                let key = month_of(&self.days, daily, bar);
                 if key.0 >= self.start_year {
                     *self.year_counts.entry(key.0).or_default() += 1;
                     if last {
@@ -402,7 +526,10 @@ impl Indicator for Seasonality {
                     }
                 }
                 let new_month = state.month.is_none_or(|(other, _)| other != key);
-                if let Some((done, last)) = state.month.filter(|(other, _)| *other != key) {
+                state.month_bars = if new_month { 1 } else { state.month_bars + 1 };
+                if let Some((done, last)) = state.month.filter(|(other, _)| *other != key)
+                    && !monthly
+                {
                     let change = state.previous_close.map(|base| month_change(base, last));
                     if let Some(change) =
                         change.filter(|c| c.is_finite() && done.0 >= self.start_year)
@@ -414,7 +541,14 @@ impl Indicator for Seasonality {
                 state.month = Some((key, bar.close));
                 if new_month {
                     state.row = [f64::NAN; 5];
-                    if let Some(base) = state.previous_close {
+                    // The close of the last month completed before this one.
+                    let base = if monthly {
+                        let before = self.completed.partition_point(|(month, _)| *month < key);
+                        before.checked_sub(1).map(|at| self.completed[at].1)
+                    } else {
+                        state.previous_close
+                    };
+                    if let Some(base) = base {
                         let past: Vec<f64> = self.history[key.1 as usize]
                             .iter()
                             .filter(|&&(year, _)| {
@@ -448,21 +582,23 @@ impl Indicator for Seasonality {
             self.values.set_value(4, 0, f64::NAN);
         }
         let state = self.stepper.state();
-        let developing = state
-            .month
-            .filter(|((year, _), _)| *year >= self.start_year)
-            .and_then(|((year, month), last)| {
-                state
-                    .previous_close
-                    .map(|base| month_change(base, last))
-                    .filter(|c| c.is_finite())
-                    .map(|change| (month as usize, year, change))
-            });
-        let mut years: BTreeMap<i32, [Option<f64>; 12]> = self
-            .year_counts
-            .keys()
-            .map(|&year| (year, [None; 12]))
-            .collect();
+        // A year's row appears with its first completed month, of the monthly bars or of the
+        // chart's bars, whose last month is in progress.
+        let mut years: BTreeMap<i32, [Option<f64>; 12]> = if monthly {
+            (self.completed.iter())
+                .map(|((year, _), _)| *year)
+                .filter(|year| *year >= self.start_year)
+                .map(|year| (year, [None; 12]))
+                .collect()
+        } else {
+            (self.year_counts.iter())
+                .filter(|&(&year, &count)| {
+                    state.month.is_none_or(|((current, _), _)| current != year)
+                        || count != state.month_bars
+                })
+                .map(|(&year, _)| (year, [None; 12]))
+                .collect()
+        };
         let fill = |value: f64, full: f64| {
             let reached = (value.abs() / full).min(1.0);
             let opacity = if self.original_cells {
@@ -480,17 +616,13 @@ impl Indicator for Seasonality {
         let mut summaries = [Vec::new(), Vec::new(), Vec::new()];
         let mut summary_colors = [Vec::new(), Vec::new(), Vec::new()];
         for (month, history) in self.history.iter().enumerate() {
-            let current = developing
-                .filter(|&(at, _, _)| at == month)
-                .map(|(_, year, change)| (year, change));
-            for (year, change) in history.iter().copied().chain(current) {
+            for &(year, change) in history {
                 years.entry(year).or_insert([None; 12])[month] = Some(change);
             }
             let changes = || {
                 history
                     .iter()
                     .copied()
-                    .chain(current)
                     .filter(|&(year, _)| !self.ignored.contains(&(year, month as u32)))
             };
             let n = changes().count() as f64;
@@ -568,19 +700,20 @@ impl Indicator for Seasonality {
         if self.month_boxes {
             for &year in self.year_counts.keys() {
                 for month in 1..=12 {
-                    let Some(start) = chrono::NaiveDate::from_ymd_opt(year, month, 1) else {
+                    let Some(first_day) = NaiveDate::from_ymd_opt(year, month, 1) else {
                         continue;
                     };
-                    let Some(end) = start.checked_add_months(Months::new(1)) else {
+                    // The month's bars trade after the close before its first day, as dated.
+                    let (Some(start), Some(end)) = (
+                        self.days.close_before(first_day, daily),
+                        first_day
+                            .checked_add_months(Months::new(1))
+                            .and_then(|next| self.days.close_before(next, daily)),
+                    ) else {
                         continue;
                     };
-                    let (Some(start), Some(end)) =
-                        (start.and_hms_opt(0, 0, 0), end.and_hms_opt(0, 0, 0))
-                    else {
-                        continue;
-                    };
-                    let first = data.partition_point(|bar| bar.time < start.and_utc());
-                    let last = data.partition_point(|bar| bar.time < end.and_utc());
+                    let first = data.partition_point(|bar| bar.time < start);
+                    let last = data.partition_point(|bar| bar.time < end);
                     let Some((i, expected, base, average)) = (first..last).find_map(|i| {
                         let expected = self.values.value(0, i)?;
                         let base = self.values.value(1, i)?;
@@ -590,7 +723,7 @@ impl Indicator for Seasonality {
                     }) else {
                         continue;
                     };
-                    let to = month_end_index(data, end.and_utc());
+                    let to = month_end_index(data, end);
                     if to.is_finite() && to > i as f64 {
                         self.projection.push(StudyProjection {
                             bars: i as f64..to,
@@ -605,14 +738,14 @@ impl Indicator for Seasonality {
             }
         } else if let Some(i) = self.stepper.state().latest_source
             && let (Some(expected), Some(base)) = (self.values.value(0, i), self.values.value(1, i))
-            && let Some(end) = data[i]
-                .time
-                .date_naive()
+            && let Some(end) = self
+                .days
+                .day(&data[i], daily)
                 .with_day(1)
                 .and_then(|day| day.checked_add_months(Months::new(1)))
-                .and_then(|day| day.and_hms_opt(0, 0, 0))
+                .and_then(|day| self.days.close_before(day, daily))
         {
-            let to = month_end_index(data, end.and_utc());
+            let to = month_end_index(data, end);
             if to.is_finite() && to > i as f64 {
                 self.projection.push(StudyProjection {
                     bars: i as f64..to,
@@ -897,6 +1030,8 @@ mod tests {
             (2022, 1, 110.8128),
             (2022, 3, 115.245312),
             (2023, 1, 149.8189056),
+            // February 2023 is in progress, so January 2023 is complete.
+            (2023, 2, 149.8189056),
         ]
         .into_iter()
         .map(|(year, month, close)| {
@@ -1358,7 +1493,8 @@ mod tests {
         );
     }
 
-    /// Latest table metrics include the developing month; projections use earlier years only.
+    /// Table cells and summaries count completed months only, a year's row appearing with its
+    /// first; projections use earlier years only.
     #[test]
     fn seasonality_heatmap_and_remaining_month_use_calendar_changes() {
         let bars: Vec<_> = [
@@ -1423,41 +1559,42 @@ mod tests {
             )
         })
         .collect();
-        // January changes of 0%, 5% and 12% are all positive, including the developing month.
-        for (data, rows) in [
+        // The month in progress, January 2024 or 2023 or February 2024, is in no cell and no
+        // summary, and a year whose only month it is has no row. January changes of 0% and 5%
+        // are positive.
+        for (data, years, rows) in [
             (
                 bars.as_slice(),
+                ["2022", "2023"].as_slice(),
                 [
                     ("2023", 1, Some(10.0)),
                     ("2023", 2, Some(-10.0)),
-                    ("2024", 1, Some(5.0)),
-                    ("Average", 1, Some(7.5)),
-                    ("Standard deviation", 1, Some(3.5355339059327378)),
+                    ("Average", 1, Some(10.0)),
+                    ("Standard deviation", 1, None),
                     ("Standard deviation", 2, None),
                     ("Positive", 1, Some(100.0)),
                     ("2022", 12, None),
-                    ("2024", 2, None),
                 ]
                 .as_slice(),
             ),
             (
                 unchanged.as_slice(),
+                ["2020", "2021", "2022"].as_slice(),
                 [
                     ("2021", 1, Some(0.0)),
                     ("2022", 1, Some(5.0)),
-                    ("2023", 1, Some(12.0)),
+                    ("Average", 1, Some(2.5)),
                     ("Positive", 1, Some(100.0)),
                 ]
                 .as_slice(),
             ),
-            // A rise from -100 to -90 is +10% and a fall from -90 to -100 is -11.11%, for a
-            // complete month and for the month in progress.
+            // A rise from -100 to -90 is +10% and a fall from -90 to -100 is -11.11%.
             (
                 &negative[..5],
+                ["2022", "2023"].as_slice(),
                 [
                     ("2023", 1, Some(10.0)),
                     ("2023", 2, Some(-100.0 / 9.0)),
-                    ("2024", 1, Some(10.0)),
                     ("Average", 1, Some(10.0)),
                     ("Positive", 1, Some(100.0)),
                     ("Positive", 2, Some(0.0)),
@@ -1466,9 +1603,10 @@ mod tests {
             ),
             (
                 &negative[..],
+                ["2022", "2023", "2024"].as_slice(),
                 [
                     ("2024", 1, Some(10.0)),
-                    ("2024", 2, Some(-100.0 / 9.0)),
+                    ("2024", 2, None),
                     ("Average", 2, Some(-100.0 / 9.0)),
                 ]
                 .as_slice(),
@@ -1476,6 +1614,15 @@ mod tests {
         ] {
             study.calculate(data);
             let table = study.table().expect("Seasonality heatmap");
+            let labels: Vec<_> = table.rows[..table.rows.len() - 3]
+                .iter()
+                .map(|row| row[0].clone())
+                .collect();
+            let years: Vec<_> = years
+                .iter()
+                .map(|&year| StudyCell::Text(year.into()))
+                .collect();
+            assert_eq!(labels, years);
             let percent = |label: &str, month| {
                 let row = table
                     .rows
@@ -1663,5 +1810,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Away from a monthly chart the study requests the chart symbol's monthly bars from the
+    /// December before its starting year and measures months from them, leaving out the month
+    /// in progress; without them it dates the chart's bars by the exchange's trading day.
+    #[test]
+    fn seasonality_reads_monthly_bars_and_dates_chart_bars_by_exchange() {
+        use crate::model::{BarClock, TimezoneId};
+
+        let bar = |time: &str, close: f64| {
+            Bar::new(time.parse().unwrap(), close, close, close, close, 1.0)
+        };
+        let request = StudyDataRequest {
+            symbol: String::new(),
+            timeframe: Some(Timeframe::Month1),
+            metric: None,
+        };
+        let mut study = Seasonality::new();
+        study.set_timeframe(Timeframe::Min1);
+        assert_eq!(study.data_requests(), [request.clone()]);
+        assert_eq!(
+            study.data_start(&request),
+            "2014-12-01T00:00:00Z".parse().ok()
+        );
+        let monthly = [
+            bar("2020-12-01T00:00:00Z", 100.0),
+            bar("2021-01-01T00:00:00Z", 110.0),
+            bar("2021-12-01T00:00:00Z", 200.0),
+            bar("2022-01-01T00:00:00Z", 240.0),
+            bar("2022-12-01T00:00:00Z", 300.0),
+            // January 2023 is in progress.
+            bar("2023-01-01T00:00:00Z", 330.0),
+        ];
+        let minutes = [
+            bar("2023-01-09T15:00:00Z", 330.0),
+            bar("2023-01-09T15:01:00Z", 330.0),
+        ];
+        study.update_data(
+            &minutes,
+            0,
+            &[StudyData {
+                request: request.clone(),
+                bars: &monthly,
+                clock: BarClock::new(Timeframe::Month1),
+                instrument: None,
+                timeframe: Timeframe::Month1,
+                chart: None,
+            }],
+        );
+        // December 2022 closed at 300 and the Januaries of 2021 and 2022 rose 10% and 20%.
+        let values: Vec<_> = (0..5).map(|line| study.values().value(line, 1)).collect();
+        for (value, expected) in values.iter().zip([345.0, 300.0, 15.0, 50f64.sqrt(), 2.0]) {
+            assert!(
+                value.is_some_and(|value| (value - expected).abs() < 1e-9),
+                "{values:?}"
+            );
+        }
+        let table = study.table().unwrap();
+        let labels: Vec<_> = table.rows.iter().map(|row| row[0].clone()).collect();
+        let expected: Vec<_> = [
+            "2020",
+            "2021",
+            "2022",
+            "Average",
+            "Standard deviation",
+            "Positive",
+        ]
+        .map(|label| StudyCell::Text(label.into()))
+        .into();
+        assert_eq!(labels, expected);
+        for (row, change) in [(1, 10.0), (2, 20.0)] {
+            assert!(
+                matches!(table.rows[row][1], StudyCell::Percent(Some(value))
+                    if (value - change).abs() < 1e-9),
+                "{:?}",
+                table.rows[row]
+            );
+        }
+        // A monthly chart reads its own bars; a 30-day interval does not follow the calendar.
+        study.set_timeframe(Timeframe::Month1);
+        assert!(study.data_requests().is_empty());
+        study.set_timeframe(Timeframe::Custom(
+            std::num::NonZeroU64::new(30 * 86_400).unwrap(),
+        ));
+        assert_eq!(study.data_requests(), [request]);
+
+        // Hourly bars of an exchange nine hours east of UTC: 16:00 UTC on 31 January is
+        // already 1 February there.
+        let mut study = Seasonality::new();
+        study.set_timeframe(Timeframe::Hour1);
+        let redated = study.set_instrument(Some(
+            &Instrument::new("TOKYO").with_time_zone(TimezoneId::fixed_offset(9 * 3600).unwrap()),
+        ));
+        study.calculate(&[
+            bar("2023-12-29T03:00:00Z", 100.0),
+            bar("2024-01-31T05:00:00Z", 105.0),
+            bar("2024-01-31T16:00:00Z", 110.0),
+            bar("2024-02-29T05:00:00Z", 99.0),
+            bar("2024-03-01T01:00:00Z", 99.0),
+        ]);
+        let row = &study.table().unwrap().rows[1];
+        assert_eq!(row[0], StudyCell::Text("2024".into()));
+        for (month, change) in [(1, 5.0), (2, 99.0 / 1.05 - 100.0)] {
+            assert!(
+                matches!(row[month], StudyCell::Percent(Some(value))
+                    if (value - change).abs() < 1e-9),
+                "{row:?}"
+            );
+        }
+        assert!(redated);
     }
 }
