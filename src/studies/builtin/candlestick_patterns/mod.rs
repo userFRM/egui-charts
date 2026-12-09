@@ -2987,6 +2987,7 @@ mod tests {
             "trend".to_owned(),
             "pattern_type".to_owned(),
             "body_average".to_owned(),
+            "recent_labels".to_owned(),
         ];
         expected_split.extend((0..PATTERNS.len()).map(|k| format!("patterns [{k}]")));
         assert_eq!(split_ids, expected_split);
