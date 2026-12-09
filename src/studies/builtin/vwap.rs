@@ -4,7 +4,8 @@
 //! session, a calendar period or a host-supplied event. It restarts at the first bar of each period and is
 //! commonly used as an execution benchmark. With another study's output as its source, a bar
 //! where that output is missing has no value and the period starts again at the next bar, except
-//! with an event anchor.
+//! with an event anchor. While no loaded bar has volume, the chart shows a notice that the
+//! symbol's data has no volume.
 //!
 //! # Interpretation
 //! - Price above VWAP: Bullish bias
@@ -221,6 +222,10 @@ pub struct VolumeWeightedAvgPrice {
     event_zone: TimezoneId,
     /// The earnings, dividends and splits the chart holds for its symbol.
     chart_events: Vec<(EventKind, DateTime<Utc>)>,
+    /// The first loaded bar with volume, if any.
+    first_volume: Option<usize>,
+    /// The notice that the symbol's data has no volume, while no loaded bar has volume.
+    notice: Option<crate::studies::StudyTable>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -251,6 +256,8 @@ impl VolumeWeightedAvgPrice {
             event_anchors: Vec::new(),
             event_zone: TimezoneId::utc(),
             chart_events: Vec::new(),
+            first_volume: None,
+            notice: None,
         }
     }
 
@@ -629,6 +636,10 @@ impl Indicator for VolumeWeightedAvgPrice {
         )
     }
 
+    fn table(&self) -> Option<&crate::studies::StudyTable> {
+        self.notice.as_ref()
+    }
+
     fn is_incremental(&self) -> bool {
         true
     }
@@ -704,6 +715,24 @@ impl VolumeWeightedAvgPrice {
         });
         let from = if daily != self.daily { 0 } else { from };
         self.daily = daily;
+        // A volume in the unchanged prefix still counts; otherwise search the changed bars.
+        if self.first_volume.is_none_or(|at| at >= from) {
+            self.first_volume = data[from..]
+                .iter()
+                .position(|bar| bar.volume.is_finite() && bar.volume > 0.0)
+                .map(|at| at + from);
+        }
+        let wanted = !data.is_empty() && self.first_volume.is_none();
+        if wanted != self.notice.is_some() {
+            self.notice = wanted.then(|| crate::studies::StudyTable {
+                title: "VWAP".to_owned(),
+                columns: vec!["Volume".to_owned()],
+                rows: vec![vec![crate::studies::StudyCell::Text(
+                    "This symbol's data has no volume".into(),
+                )]],
+                ..crate::studies::StudyTable::default()
+            });
+        }
         let (zone, windows) = self.instrument_session.as_ref().map_or(
             (&self.time_zone, self.windows.as_slice()),
             |(zone, windows)| (zone, windows.as_slice()),
@@ -1695,5 +1724,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn history_without_volume_shows_a_notice() {
+        use crate::studies::StudyCell;
+        let mut data: Vec<_> = (0..6)
+            .map(|hour| {
+                let time = Utc.with_ymd_and_hms(2026, 3, 2, hour, 0, 0).unwrap();
+                Bar::new(time, 10.0, 11.0, 9.0, 10.0, 0.0)
+            })
+            .collect();
+        let mut study = VolumeWeightedAvgPrice::default();
+        study.calculate(&data);
+        assert_eq!(
+            study.table().unwrap().rows,
+            [vec![StudyCell::Text(
+                "This symbol's data has no volume".into()
+            )]]
+        );
+        assert!((0..6).all(|at| study.values().value(0, at).is_none()));
+        data.push(Bar {
+            time: Utc.with_ymd_and_hms(2026, 3, 2, 6, 0, 0).unwrap(),
+            volume: 5.0,
+            ..data[0].clone()
+        });
+        study.update(&data, 6);
+        assert_eq!(study.table(), None);
     }
 }
