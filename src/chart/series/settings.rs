@@ -74,6 +74,11 @@ pub struct SeriesSettings {
     pub show_price_line: bool,
     /// Show previous close line
     pub show_prev_close_line: bool,
+    /// The bar whose close the main series' last price line and label show.
+    /// [`Chart::series_settings`](crate::widget::Chart::series_settings) fills in the chart's;
+    /// `None`, the default, keeps the chart's choice when applied, and the Range rows of the
+    /// Symbol tab show it as the newest bar.
+    pub price_line_source: Option<crate::model::PriceLineSource>,
     /// Invert the price scale
     pub invert_scale: bool,
 
@@ -122,6 +127,7 @@ impl Default for SeriesSettings {
             price_scale_mode: PriceScaleMode::Normal,
             show_price_line: true,
             show_prev_close_line: false,
+            price_line_source: None,
             invert_scale: false,
             alerts: SeriesAlerts::default(),
             chart_alert_color: crate::studies::palette::WARM_ORANGE,

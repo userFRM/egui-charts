@@ -1667,7 +1667,9 @@ impl Ladder {
                 }
             }
             field(&mut thirds[1], |ui| {
-                number(ui, "dom_quantity", quantity, quantity_decimals);
+                // No caption sits next to the field, so it carries its name itself.
+                number(ui, "dom_quantity", quantity, quantity_decimals)
+                    .accessible_name(l10n::text(ui.ctx(), "Quantity"));
             });
         });
 
