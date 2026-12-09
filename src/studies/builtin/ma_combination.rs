@@ -122,7 +122,8 @@ fn shared(lines: &[AverageLine]) -> usize {
 /// only when the last nonzero difference changes sign. With Mark touches, a mark appears on
 /// every bar whose difference sign (below, equal, above) differs from the previous bar's, so a
 /// touch is marked where it starts and where it ends. A missing value breaks the comparison
-/// in both modes.
+/// in both modes. Equality on the first bar the two averages are compared, at the start or
+/// after a missing value, is not a touch.
 ///
 /// Its inputs hold the number of averages, the crossing pair and the colouring by direction,
 /// then the length, formula and price of each average, so that a template recreates it.
@@ -635,7 +636,11 @@ impl Indicator for MACombination {
                 if let Some((first, second)) = pair {
                     if lines[first].is_finite() && lines[second].is_finite() {
                         let direction = lines[first].partial_cmp(&lines[second]).unwrap();
-                        if self.touch_crosses || direction != std::cmp::Ordering::Equal {
+                        // Equality where the comparison starts is no touch: the averages met
+                        // from no side.
+                        if direction != std::cmp::Ordering::Equal
+                            || (self.touch_crosses && state.1.is_some())
+                        {
                             if let Some(previous) = state.1.filter(|p| *p != direction) {
                                 cross = lines[first];
                                 if !crosses_plot {
@@ -1168,7 +1173,8 @@ mod tests {
         assert_eq!(study.values().value(2, 8), Some(339. / 32.));
         assert!(study.markers().is_empty());
     }
-    /// A touch marks both its entry and exit; a return to the same side is not a strict cross.
+    /// A touch marks both its entry and exit; a return to the same side is not a strict cross;
+    /// equality where both averages start is no touch.
     #[test]
     fn cross_presets_mark_touches_and_draw_their_own_crosses() {
         use crate::studies::{ConfiguredStudy, Indicator, PlotType, StudyTemplate};
@@ -1200,6 +1206,7 @@ mod tests {
                 &[(5, 2.)],
                 &[(4, 3.5), (5, 2.)],
             ),
+            ("SMA/EMA Cross", &[3., 3., 4., 5., 6.], &[], &[]),
         ];
         for &(name, closes, strict, touches) in rows {
             let bars: Vec<_> = closes.iter().copied().map(make_bar).collect();
