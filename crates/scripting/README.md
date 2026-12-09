@@ -331,7 +331,10 @@ bar of the chart they read the latest bar of the history that has closed when th
 `NAME.close[1]` is what `NAME.close` was on the chart bar before. The latest chart bar is still
 forming and reads the newest bar of the history, but of a longer interval the latest that has closed
 by that chart bar's open, unless the study's Wait for interval close input is off. A field is `na`
-where there is no such bar, and on every bar while the chart has not supplied the history.
+where there is no such bar, and on every bar while the chart has not supplied the history. In a
+strategy, a decision on a closed bar reads the latest bar of the history closed by that bar's close,
+and a decision on a forming bar the latest closed by its open, whatever the interval; the strategy
+tester requests the histories from its host with the bars it runs on.
 
 A field given to a streaming helper, as in `sma(day.close, 2)`, or two fields of one history given
 to a crossing run the helper over the bars of that history, one input a bar, also bars on which the
@@ -439,8 +442,9 @@ closed bar's decision that takes longer continues on the next poll, and faster o
 yield after 4 ms of decisions, so a slow script keeps the window responsive. `Backtest::run` and
 the decisions right after a fill or on historical ticks wait for the script.
 
-A strategy script cannot read other histories: the strategy tester refuses one that declares
-`bars`, and `Backtest::run` gives such a script `na` for their fields. A study of a strategy script,
+A strategy script reads its `bars` declarations from the histories `Backtest::data` supplies, `na`
+where none is supplied, and the strategy tester asks its host for them; it cannot call a study that
+reads lower candles or executions, which the tester refuses. A study of a strategy script,
 from `Script::study`, checks its orders and ignores them, and its readings are those of a flat
 account: 0, `na`, `na` and false.
 

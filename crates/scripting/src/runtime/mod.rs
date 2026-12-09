@@ -955,6 +955,7 @@ impl<P: Program> RunState<P> {
 
     /// Prepare the run to start at bar `start`, at bar 0 with nothing kept of an earlier run.
     fn start_at(&mut self, start: usize) {
+        let forming = (self.run.decided.last()).map(|readings| readings.forming);
         let run = &mut self.run;
         if start == 0 {
             self.slots = self.program.slots(&self.inputs, run.columns.fed.is_some());
@@ -965,7 +966,7 @@ impl<P: Program> RunState<P> {
             self.failed = None;
         }
         run.columns.truncate(start, run.instances.len());
-        run.columns.align();
+        run.columns.align(forming);
         run.drawn_bytes.truncate(start);
         run.sites_counted = run.sites.len();
     }

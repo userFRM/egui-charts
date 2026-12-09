@@ -23,7 +23,8 @@ use crate::{
     localization as l10n,
     model::{Bar, BarClock, Signal, StrategyReport, Timeframe},
     strategies::{
-        Backtest, BacktestSettings, Strategy, StrategyFactory, StrategyPlot, StrategyProperties,
+        Backtest, BacktestSettings, Strategy, StrategyData, StrategyFactory, StrategyPlot,
+        StrategyProperties,
     },
     studies::{InputValue, StudyInput},
     theme::ThemeExt,
@@ -32,7 +33,8 @@ use crate::{
 
 /// History needed for one run. Answer with [`StrategyTester::set_history`],
 /// [`StrategyTester::set_history_with_rates`] when it names exchange rates,
-/// [`StrategyTester::set_history_with_calculation`] when it names calculation bars, or
+/// [`StrategyTester::set_history_with_calculation`] when it names calculation bars,
+/// [`StrategyTester::set_history_with_data`] when it names other histories, or
 /// [`StrategyTester::history_failed`]; the library never fetches it itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -59,6 +61,10 @@ pub struct StrategyHistoryRequest {
     /// instrument's own bars from the one containing `start`, or earlier for warm-up, through
     /// [`StrategyTester::set_history_with_calculation`].
     pub calculation_timeframe: Option<Timeframe>,
+    /// Other histories the strategy reads, each with its symbol and interval resolved against
+    /// this request's. Supply each from `start`, or earlier for warm-up, through
+    /// [`StrategyTester::set_history_with_data`].
+    pub data: Vec<StudyDataRequest>,
     /// Exchange rates from the instrument's currency into the account currency, when they
     /// differ. Answer with [`StrategyTester::set_history_with_rates`]; without them the run
     /// reports them unavailable.
@@ -70,7 +76,7 @@ impl StrategyHistoryRequest {
     /// the instrument's currency. Assign [`lower_timeframe`](Self::lower_timeframe) for finer
     /// fills, [`end`](Self::end) to bound the run and [`exchange_rate`](Self::exchange_rate)
     /// for another account currency, and [`calculation_timeframe`](Self::calculation_timeframe)
-    /// for the bars a strategy calculates on.
+    /// and [`data`](Self::data) for the bars a strategy calculates on.
     ///
     /// ```
     /// use egui_charts::model::Timeframe;
@@ -99,6 +105,7 @@ impl StrategyHistoryRequest {
             lower_timeframe: None,
             bar_detail: BarDetail::Default,
             calculation_timeframe: None,
+            data: Vec::new(),
             exchange_rate: None,
         }
     }
@@ -805,10 +812,30 @@ impl StrategyTester {
         &mut self,
         request: &StrategyHistoryRequest,
         bars: Vec<Bar>,
-        mut lower: Vec<Bar>,
+        lower: Vec<Bar>,
         rates: Vec<Bar>,
         calculation: Vec<Bar>,
     ) -> Result<(), &'static str> {
+        self.set_history_with_data(request, bars, lower, rates, calculation, Vec::new())
+    }
+
+    /// Supply the histories, rates, calculation bars and other histories named by the pending
+    /// request, as [`Self::set_history_with_calculation`] does. Each of the request's
+    /// [`data`](StrategyHistoryRequest::data) needs an answer with bars; answers it does not name
+    /// are ignored. A continuation replaces each held history's bars from its reply's first bar on.
+    pub fn set_history_with_data(
+        &mut self,
+        request: &StrategyHistoryRequest,
+        bars: Vec<Bar>,
+        mut lower: Vec<Bar>,
+        rates: Vec<Bar>,
+        calculation: Vec<Bar>,
+        mut data: Vec<StrategyData>,
+    ) -> Result<(), &'static str> {
+        let missing = request.data.iter().any(|named| {
+            !(data.iter()).any(|answer| answer.request == *named && !answer.bars.is_empty())
+        });
+        data.retain(|answer| !answer.bars.is_empty() && request.data.contains(&answer.request));
         if self
             .follow_request
             .as_ref()
@@ -817,6 +844,7 @@ impl StrategyTester {
             if bars.is_empty()
                 || (request.requires_lower() && lower.is_empty())
                 || (request.calculation_timeframe.is_some() && calculation.is_empty())
+                || missing
             {
                 return Err("Requested history is empty");
             }
@@ -842,6 +870,19 @@ impl StrategyTester {
                 held.retain(|bar| bar.time < first);
                 held.extend(calculation);
             }
+            for answer in data {
+                let held = &mut follow.engine.data;
+                match held.iter_mut().find(|held| held.request == answer.request) {
+                    Some(held) => {
+                        let first = answer.bars.iter().map(|bar| bar.time).min();
+                        held.bars
+                            .retain(|bar| first.is_some_and(|first| bar.time < first));
+                        held.bars.extend(answer.bars);
+                        held.clock = answer.clock;
+                    }
+                    None => held.push(answer),
+                }
+            }
             let mut lower = std::mem::take(&mut follow.lower);
             request.drop_partial_cover(&bars, &mut lower);
             self.follow_job = Some(continue_job(follow, bars, lower, Rc::new(Cell::new(0))));
@@ -856,6 +897,7 @@ impl StrategyTester {
         if bars.is_empty()
             || (request.requires_lower() && lower.is_empty())
             || (request.calculation_timeframe.is_some() && calculation.is_empty())
+            || missing
         {
             return Err("Requested history is empty");
         }
@@ -867,6 +909,7 @@ impl StrategyTester {
         if request.calculation_timeframe.is_some() {
             engine.calculation_bars = calculation;
         }
+        engine.data = data;
         self.start_job(engine, bars, lower, optimise, Some(request))
     }
 
@@ -1078,16 +1121,20 @@ impl StrategyTester {
         } else {
             self.changed();
         }
-        let calculation = {
+        let (calculation, data) = {
             let mut strategy = self.configured_strategy()?;
             strategy.set_timeframe(timeframe);
-            strategy.calculation_timeframe()
+            let data = (strategy.data_requests().iter())
+                .map(|request| crate::strategies::resolved_request(request, symbol, timeframe))
+                .collect::<Vec<_>>();
+            (strategy.calculation_timeframe(), data)
         };
         let exchange_rate = self.engine(symbol, timeframe).exchange_rate_request();
         if self.settings.start_time.is_some()
             || lower.is_some()
             || exchange_rate.is_some()
             || calculation.is_some()
+            || !data.is_empty()
         {
             let mut request = StrategyHistoryRequest::new(
                 self.revision,
@@ -1106,6 +1153,7 @@ impl StrategyTester {
                 self.bar_detail
             };
             request.calculation_timeframe = calculation;
+            request.data = data;
             request.exchange_rate = exchange_rate;
             self.pending = Some((request.clone(), optimise));
             Ok(Some(StrategyTesterAction::RequestHistory(request)))
@@ -1591,13 +1639,25 @@ impl StrategyTester {
         bars.extend_from_slice(tail);
         let exchange_rate = follow.engine.exchange_rate_request();
         let calculation = follow.strategy.calculation_timeframe();
-        // Bars past a historical end need no finer fills, exchange rates or calculation bars.
-        let needs_history =
-            (follow.lower_timeframe.is_some() || exchange_rate.is_some() || calculation.is_some())
-                && follow.host + first
-                    < self
-                        .settings
-                        .bars_before_end(follow.engine.timeframe, &bars);
+        let data: Vec<_> = (follow.strategy.data_requests().iter())
+            .map(|request| {
+                crate::strategies::resolved_request(
+                    request,
+                    &follow.engine.symbol,
+                    follow.engine.timeframe,
+                )
+            })
+            .collect();
+        // Bars past a historical end need no finer fills, exchange rates, calculation bars or
+        // other histories.
+        let needs_history = (follow.lower_timeframe.is_some()
+            || exchange_rate.is_some()
+            || calculation.is_some()
+            || !data.is_empty())
+            && follow.host + first
+                < self
+                    .settings
+                    .bars_before_end(follow.engine.timeframe, &bars);
         if needs_history {
             self.revision = self.revision.wrapping_add(1);
             let mut request = StrategyHistoryRequest::new(
@@ -1610,6 +1670,7 @@ impl StrategyTester {
             request.lower_timeframe = follow.lower_timeframe;
             request.bar_detail = follow.bar_detail;
             request.calculation_timeframe = calculation;
+            request.data = data;
             request.exchange_rate = exchange_rate;
             self.stale = true;
             let follow = self.follow.take().expect("an idle continuation");

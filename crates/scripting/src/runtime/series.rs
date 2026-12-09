@@ -2,6 +2,7 @@
 
 use super::data::History;
 use egui_charts::model::{Bar, PriceSource};
+use egui_charts::studies::StudyData;
 
 /// A column a script reads with history: a price field of the chart's bars, the column the
 /// chart feeds into the `source` input, a series the script declares, the line of a study it
@@ -157,15 +158,28 @@ impl Columns {
     }
 
     /// Find the bar of each other history that each bar after those already aligned reads, the
-    /// last bar read as the latest chart bar, which is still forming.
-    pub fn align(&mut self) {
+    /// last bar read as the latest chart bar, which is still forming. `forming` is whether a
+    /// strategy's decision on the last bar is on a forming bar, `None` in a study: a decision
+    /// reads only bars closed at its time, by the close of a closed bar as every earlier bar
+    /// does, and by the open of a forming one.
+    pub fn align(&mut self, forming: Option<bool>) {
         let len = self.bars.len();
         for (history, aligned) in self.histories.iter().zip(&mut self.aligned) {
             let data = history.as_ref().map(History::data);
+            // Read without chart bars, a time is the close the history's bars are closed by.
+            let by_time = history.as_ref().map(|history| StudyData {
+                chart: None,
+                ..history.data()
+            });
             let times = self.bars.iter().map(|bar| bar.time).enumerate();
             for (bar, time) in times.skip(aligned.len()) {
-                let last = bar + 1 == len;
-                let at = data.as_ref().and_then(|data| data.closed_at(time, last));
+                let at = match (bar + 1 == len, forming) {
+                    (true, Some(true)) => by_time
+                        .as_ref()
+                        .and_then(|data| data.closed_at(time, false)),
+                    (last, forming) => (data.as_ref())
+                        .and_then(|data| data.closed_at(time, last && forming.is_none())),
+                };
                 aligned.push(at.unwrap_or(usize::MAX));
             }
         }

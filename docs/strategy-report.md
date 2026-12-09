@@ -105,6 +105,12 @@ pass the same instrument calendar to [`StrategyTester::set_bar_clock`](https://u
 bar closed by its close. Without supplied calculation bars, Technical Ratings places no orders
 on another Indicator timeframe. Its default remains the chart interval, which needs no extra history.
 
+A strategy naming [`data_requests`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/strategies/trait.Strategy.html#method.data_requests), such as a script declaring `bars`, reads those
+histories from [`Backtest::data`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/strategies/struct.Backtest.html#structfield.data). The tester names them in
+`StrategyHistoryRequest::data`, and the host answers through `set_history_with_data` or reports a
+failure with `history_failed`. A decision on a closed bar reads the last bar of each history closed
+by its close, and one on a forming bar the last closed by its open.
+
 Long and short exposure fund separately. [`long_funding`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/strategies/struct.BacktestSettings.html#structfield.long_funding) and [`short_funding`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/strategies/struct.BacktestSettings.html#structfield.short_funding)
 are the fractions of absolute position market value that equity must cover, one over leverage
 when unset. Zero disables that side's checks and values above one are accepted. An entry is
@@ -309,12 +315,12 @@ chart bar at or before its last host bar also ends continuation and marks it sta
 newer host history is needed. Chart bars that close later within the host history are
 already part of the run.
 
-Runs with finer fill bars, currency conversion or another calculation interval request the finer
-bars, exchange rates or calculation bars for each new chart bar with [`StrategyTesterAction::RequestHistory`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/strategy_report/enum.StrategyTesterAction.html#variant.RequestHistory) and stay stale while
-waiting. Answer through `set_history`, `set_history_with_rates` or `set_history_with_calculation`;
-continuation uses the reply's finer bars, rates and calculation bars with the chart history
-captured when requested. A calculation reply starts with the bar containing the requested start,
-so it can update the last held interval bar. A failed
+Runs with finer fill bars, currency conversion, another calculation interval or other histories
+request the finer bars, exchange rates, calculation bars or histories for each new chart bar with [`StrategyTesterAction::RequestHistory`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/ui/strategy_report/enum.StrategyTesterAction.html#variant.RequestHistory) and stay stale while
+waiting. Answer through `set_history`, `set_history_with_rates`, `set_history_with_calculation`
+or `set_history_with_data`; continuation uses the reply's finer bars, rates, calculation bars and
+histories with the chart history captured when requested. A calculation or history reply starts
+with the bar containing the requested start, so it can update the last held interval bar. A failed
 request ends continuation and preserves the last report as stale. The host supplies these
 data; the library fetches no market history or rates. End dates still bound the run.
 Optimisation results do not continue. Form edits, symbol or interval changes, Run and

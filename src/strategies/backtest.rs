@@ -11,7 +11,7 @@ mod live;
 pub(crate) use live::same_bars;
 pub use live::{StrategyAlert, StrategyFill};
 
-use crate::data::StudyDataRequest;
+use crate::data::{StudyChart, StudyData, StudyDataRequest};
 use crate::model::range_bar::price_path;
 use crate::model::same_currency;
 use crate::model::{
@@ -588,6 +588,26 @@ pub trait Strategy {
         let _ = (bars, closed);
     }
 
+    /// The other histories this strategy reads besides the chart bars, such as another symbol's
+    /// daily bars, under its current inputs, in the order [`set_data`](Self::set_data) receives
+    /// them. An empty symbol is the chart's symbol and an absent interval the chart's interval.
+    /// Read it after [`set_timeframe`](Self::set_timeframe) and setting the inputs; supply the bars
+    /// in [`Backtest::data`]. Returns none by default.
+    fn data_requests(&self) -> Vec<StudyDataRequest> {
+        Vec::new()
+    }
+
+    /// Receives one history for each of [`data_requests`](Self::data_requests), in their order,
+    /// before preparation, dated on the chart's bars with interval close awaited. Read a bar's
+    /// history only through [`StudyData::closed_at`] to avoid looking ahead: at a closed chart
+    /// bar, `closed_at(bar.time, false)` is the last bar closed by that bar's close; a forming
+    /// one reads only bars closed by its open, which `closed_at(bar.time, false)` gives with
+    /// [`chart`](StudyData::chart) set to `None`. A history [`Backtest::data`] does not answer
+    /// has no bars. Does nothing by default.
+    fn set_data(&mut self, data: &[StudyData<'_>]) {
+        let _ = data;
+    }
+
     /// Computes what the strategy needs from the whole run once, before the first bar, such as
     /// its studies. A value at a bar must depend only on that bar and earlier ones, as a study's
     /// does, or the run looks ahead. Reset any decision state here so a corrected history can
@@ -1143,11 +1163,75 @@ pub struct Backtest {
     /// interval, in any order, stamped as [`Self::bar_clock`] places them. A strategy that names
     /// an interval receives no bars without them.
     pub calculation_bars: Vec<Bar>,
+    /// The host's answers to [`Strategy::data_requests`], in any order. A strategy reading a
+    /// history no answer matches receives it without bars.
+    pub data: Vec<StrategyData>,
     /// The instrument's calendar, including its zone and exchange session, used to place chart
     /// and calculation bars. Each chart bar reads only calculation bars closed by its close.
     /// The clock's interval is ignored. `None` uses UTC boundaries without a session.
     pub bar_clock: Option<BarClock>,
     live: Option<Box<live::LiveState>>,
+}
+
+/// A history a strategy reads besides the chart bars: the host's answer to one of
+/// [`Strategy::data_requests`], kept in [`Backtest::data`].
+///
+/// ```
+/// use egui_charts::data::StudyDataRequest;
+/// use egui_charts::model::{Bar, BarClock, Timeframe};
+/// use egui_charts::strategies::{Backtest, StrategyData};
+///
+/// let request = StudyDataRequest {
+///     symbol: "SPY".into(),
+///     timeframe: Some(Timeframe::Day1),
+///     metric: None,
+/// };
+/// let time = "2026-01-05T00:00:00Z".parse()?;
+/// let bars = vec![Bar::new(time, 100.0, 101.0, 99.0, 100.5, 1_000.0)];
+/// let mut backtest = Backtest::new("Run", "AAPL", Timeframe::Hour1, 10_000.0);
+/// backtest.data.push(StrategyData::new(request, bars, BarClock::new(Timeframe::Day1)));
+/// assert_eq!(backtest.data[0].bars.len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct StrategyData {
+    /// The request this answers, as [`Strategy::data_requests`] or the strategy tester's history
+    /// request names it. An empty symbol or absent interval is the backtest's own.
+    pub request: StudyDataRequest,
+    /// The history's bars, in any order; bars with a non-finite price are left out.
+    pub bars: Vec<Bar>,
+    /// The calendar of the history's instrument, including its zone and exchange session, which
+    /// places its bars and their closes. Its interval is ignored.
+    pub clock: BarClock,
+}
+
+impl StrategyData {
+    /// The answer to `request`: its `bars` on the calendar `clock`.
+    pub fn new(request: StudyDataRequest, bars: Vec<Bar>, clock: BarClock) -> Self {
+        Self {
+            request,
+            bars,
+            clock,
+        }
+    }
+}
+
+/// `request` with an empty symbol as `symbol` and an absent interval as `timeframe`.
+pub(crate) fn resolved_request(
+    request: &StudyDataRequest,
+    symbol: &str,
+    timeframe: Timeframe,
+) -> StudyDataRequest {
+    StudyDataRequest {
+        symbol: if request.symbol.is_empty() {
+            symbol.to_owned()
+        } else {
+            request.symbol.clone()
+        },
+        timeframe: Some(request.timeframe.unwrap_or(timeframe)),
+        metric: request.metric.clone(),
+    }
 }
 
 impl Backtest {
@@ -1166,6 +1250,7 @@ impl Backtest {
             instrument_currency: None,
             exchange_rates: Vec::new(),
             calculation_bars: Vec::new(),
+            data: Vec::new(),
             bar_clock: None,
             settings: BacktestSettings {
                 initial_capital,
@@ -1207,7 +1292,8 @@ impl Backtest {
     /// candle path. Pass `&[]` to use chart bars alone.
     ///
     /// A strategy naming a [`calculation_timeframe`](Strategy::calculation_timeframe) receives
-    /// [`Self::calculation_bars`] with each chart bar's last closed one before preparation.
+    /// [`Self::calculation_bars`] with each chart bar's last closed one before preparation, and
+    /// one naming [`data_requests`](Strategy::data_requests) receives [`Self::data`].
     ///
     /// With a start time, `prepare` still receives every bar that closes by the end time, or none
     /// with historical tick decisions, whose calculations refresh through `prepare_update`.
@@ -1266,6 +1352,7 @@ impl Backtest {
         lower.dedup_by_key(|bar| bar.time);
         strategy.set_timeframe(self.timeframe);
         let calculation = self.supply_calculation(strategy, &bars[..last]);
+        self.supply_data(strategy);
         strategy.prepare(
             if settings.recalculate_on_history && !settings.chart_type.transforms_data() {
                 &[]
@@ -1316,6 +1403,57 @@ impl Backtest {
             report.unavailable = Some(failure);
         }
         report
+    }
+
+    /// Supplies [`Self::data`] for the strategy's [`Strategy::data_requests`], dated on the
+    /// chart's bars with interval close awaited.
+    fn supply_data(&self, strategy: &mut dyn Strategy) {
+        let requests = strategy.data_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let clock = self
+            .bar_clock
+            .clone()
+            .unwrap_or_else(|| BarClock::new(self.timeframe));
+        let chart = StudyChart {
+            clock: clock.for_timeframe(self.timeframe),
+            wait_for_close: true,
+        };
+        let histories: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let resolved = resolved_request(request, &self.symbol, self.timeframe);
+                let answer = (self.data.iter()).find(|data| {
+                    resolved_request(&data.request, &self.symbol, self.timeframe) == resolved
+                });
+                let mut bars: Vec<Bar> = answer.map_or_else(Vec::new, |answer| {
+                    (answer.bars.iter())
+                        .filter(|bar| valid_bar(bar))
+                        .cloned()
+                        .collect()
+                });
+                bars.sort_by_key(|bar| bar.time);
+                bars.dedup_by_key(|bar| bar.time);
+                let timeframe = resolved.timeframe.unwrap_or(self.timeframe);
+                let clock = answer.map_or_else(
+                    || BarClock::new(timeframe),
+                    |answer| answer.clock.for_timeframe(timeframe),
+                );
+                (bars, clock, timeframe)
+            })
+            .collect();
+        let data: Vec<_> = (requests.into_iter().zip(&histories))
+            .map(|(request, (bars, clock, timeframe))| StudyData {
+                request,
+                bars,
+                clock: clock.clone(),
+                instrument: None,
+                timeframe: *timeframe,
+                chart: Some(chart.clone()),
+            })
+            .collect();
+        strategy.set_data(&data);
     }
 
     /// Maps chart closes and historical opens using the instrument's schedule alone.

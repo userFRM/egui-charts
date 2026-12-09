@@ -3,6 +3,7 @@
 //! hold on the bar.
 
 use crate::runtime::Request;
+use crate::runtime::data::{History, Patch};
 use crate::runtime::limits::{Clock, SLICE, Stop};
 use crate::runtime::orders::{OrderCall, Readings};
 use crate::runtime::program::Span;
@@ -12,7 +13,7 @@ use crate::{Script, ScriptError};
 use chrono::{DateTime, Utc};
 use egui_charts::model::{Bar, OrderType, Timeframe};
 use egui_charts::strategies::{Strategy, StrategyAlertFrequency, StrategyContext};
-use egui_charts::studies::{InputValue, StudyInput};
+use egui_charts::studies::{InputValue, StudyData, StudyDataRequest, StudyInput};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -39,6 +40,8 @@ pub struct ScriptStrategy {
     runner: Option<Runner>,
     /// The bars as the last decision sent them.
     bars: Vec<Bar>,
+    /// The history of each `bars` declaration, as the backtester supplied it.
+    histories: Vec<Option<History>>,
     /// Whether the next decision starts over from bar 0.
     reset: bool,
     /// The error or stop that ended this run's orders.
@@ -66,6 +69,7 @@ impl ScriptStrategy {
             inputs: crate::study::inputs(script),
             runner: None,
             bars: Vec::new(),
+            histories: Vec::new(),
             reset: true,
             failure: None,
             spent: Duration::ZERO,
@@ -106,10 +110,50 @@ impl Strategy for ScriptStrategy {
     }
 
     fn validate_inputs(&self) -> Result<(), &'static str> {
-        if !self.script.compiled.spec.reads_histories() {
-            Ok(())
+        let spec = &self.script.compiled.spec;
+        let relayed = (spec.studies.iter())
+            .any(|call| crate::runtime::bindings::relayed(&**call.prototype.lock()));
+        if relayed {
+            Err("a strategy script cannot call a study that reads lower candles or executions")
         } else {
-            Err("a strategy script cannot read other histories")
+            Ok(())
+        }
+    }
+
+    /// One request per `bars` declaration, in declaration order.
+    fn data_requests(&self) -> Vec<StudyDataRequest> {
+        crate::runtime::data::requests(&self.script.compiled.spec, &self.inputs)
+    }
+
+    /// Keeps the histories; a changed one starts the next decision over from bar 0.
+    fn set_data(&mut self, data: &[StudyData<'_>]) {
+        let declared = self.script.compiled.spec.histories.len();
+        let histories: Vec<_> = (0..declared)
+            .map(|at| {
+                data.get(at).map(|data| History {
+                    bars: data.bars.to_vec(),
+                    clock: data.clock.clone(),
+                    timeframe: data.timeframe,
+                    chart: data.chart.clone(),
+                    instrument: data.instrument.cloned(),
+                })
+            })
+            .collect();
+        let same = |held: &Option<History>, new: &Option<History>| match (held, new) {
+            (Some(held), Some(new)) => {
+                held.bars.len() == new.bars.len()
+                    && (held.bars.iter().zip(&new.bars)).all(|(held, new)| same_bar(held, new))
+                    && held.clock == new.clock
+                    && held.timeframe == new.timeframe
+                    && held.chart == new.chart
+            }
+            (held, new) => held.is_none() && new.is_none(),
+        };
+        let changed = histories.len() != self.histories.len()
+            || (self.histories.iter().zip(&histories)).any(|(held, new)| !same(held, new));
+        if changed {
+            self.histories = histories;
+            self.reset = true;
         }
     }
 
@@ -240,7 +284,15 @@ impl ScriptStrategy {
             from,
             bars: bars[from..].to_vec(),
             fed: None,
-            histories: Vec::new(),
+            // A request without a reset keeps the histories the worker holds.
+            histories: (self.histories.iter())
+                .map(|history| {
+                    self.reset.then(|| Patch {
+                        from: 0,
+                        history: history.clone(),
+                    })
+                })
+                .collect(),
             inputs: self
                 .inputs
                 .iter()
@@ -253,6 +305,7 @@ impl ScriptStrategy {
                 equity: context.equity(),
                 price: context.price(),
                 after_fill: context.is_after_fill(),
+                forming: context.is_forming_bar(),
             }),
             chart: Default::default(),
             native: Vec::new(),

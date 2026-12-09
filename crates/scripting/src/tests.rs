@@ -4076,6 +4076,65 @@ fn slow_script_decisions_leave_cooperative_runs_responsive() {
     );
 }
 
+/// A strategy script reads the histories it declares, as the backtester supplies them, and each
+/// decision reads only their bars closed at its time: by the close of a closed bar and by the open
+/// of a forming one, checked by hand on 30-minute bars.
+#[test]
+fn strategy_scripts_read_other_histories_closed_at_each_decision() {
+    use egui_charts::strategies::{Backtest, Strategy, StrategyData};
+    let time = |minutes: i64| chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(minutes);
+    let chart: Vec<_> = (0..8)
+        .map(|at| Bar::from_value(time(30 * at), 100.0))
+        .collect();
+    let request = |timeframe| StudyDataRequest {
+        symbol: "SPY".into(),
+        timeframe: Some(timeframe),
+        metric: None,
+    };
+    // Hours from 00:00 closing at 10, 20, 30 and 40; half hours from 00:00 at 1 to 8.
+    let hours = (0..4).map(|at| Bar::from_value(time(60 * at), 10.0 * (at + 1) as f64));
+    let halves = (0..8).map(|at| Bar::from_value(time(30 * at), (at + 1) as f64));
+    let mut backtest = Backtest::new("Run", "TEST", Timeframe::Min30, 10_000.0);
+    backtest.data = vec![
+        StrategyData::new(
+            request(Timeframe::Hour1),
+            hours.collect(),
+            BarClock::new(Timeframe::Hour1),
+        ),
+        StrategyData::new(
+            request(Timeframe::Min30),
+            halves.collect(),
+            BarClock::new(Timeframe::Min30),
+        ),
+    ];
+    // (decided bar, historical tick decisions, field, quantity of the one trade). Bar 1 closes
+    // at 01:00 with hour 0 and bar 3 at 02:00 with hour 1. Under historical ticks the decision at
+    // bar 3's open, 01:30, places the entry, which fills at the next price point, and reads hour
+    // 0 and the half hour of 01:00, the last closed by then; later decisions on the bar find the
+    // position open.
+    for (bar, ticks, field, quantity) in [
+        (1, false, "hourly", 10.0),
+        (3, false, "hourly", 20.0),
+        (3, true, "hourly", 10.0),
+        (3, true, "halves", 3.0),
+    ] {
+        let source = format!(
+            "bars hourly = history(\"SPY\", \"1h\");\nbars halves = history(\"SPY\", \"30min\");\n\
+             if bar_index == {bar} {{ entry(\"Long\", \"long\", #{{ qty: {field}.close }}); }}"
+        );
+        let mut strategy = compile(&source).strategy();
+        assert_eq!(strategy.validate_inputs(), Ok(()));
+        assert_eq!(
+            strategy.data_requests(),
+            [request(Timeframe::Hour1), request(Timeframe::Min30)]
+        );
+        backtest.settings.recalculate_on_history = ticks;
+        let report = backtest.run(&mut strategy, &chart, &[]);
+        let quantities: Vec<_> = report.trades.iter().map(|trade| trade.quantity).collect();
+        assert_eq!(quantities, [quantity], "{source}");
+    }
+}
+
 /// A decision that runs earlier bars again runs each with the readings it was last decided with,
 /// so a state that reads them is rebuilt as it was: after a fill on a forming bar decided on
 /// before, after a called study revised earlier bars, and for a declared history, which runs the
@@ -4161,7 +4220,7 @@ fn script_orders_and_readings_reach_the_backtest() {
         let source = format!("if {call} > 0.0 {{ entry(\"Long\", \"long\"); }}");
         assert_eq!(
             compile(&source).strategy().validate_inputs(),
-            Err("a strategy script cannot read other histories"),
+            Err("a strategy script cannot call a study that reads lower candles or executions"),
             "{call}"
         );
     }

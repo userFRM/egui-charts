@@ -9,6 +9,8 @@ pub(crate) struct Readings {
     pub equity: f64,
     pub price: f64,
     pub after_fill: bool,
+    /// The decided bar is still forming.
+    pub forming: bool,
 }
 
 /// One order call of a bar, replayed on the strategy context in call order.

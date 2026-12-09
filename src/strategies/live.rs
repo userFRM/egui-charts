@@ -84,6 +84,7 @@ pub(super) struct LiveState {
     instrument_currency: Option<String>,
     exchange_rates: Vec<Bar>,
     calculation_bars: Vec<Bar>,
+    data: Vec<StrategyData>,
     bar_clock: Option<BarClock>,
     rate: f64,
     unconverted: bool,
@@ -146,8 +147,8 @@ impl Backtest {
     /// to a live run.
     ///
     /// A correction before the previous forming bar, removed history, changed settings, inputs or
-    /// instrument currency, calculation bars or bar clock, or changed exchange rates while
-    /// amounts convert, rebuilds from the start using `Strategy::prepare` to reset decision state.
+    /// instrument currency, calculation bars, other histories or bar clock, or changed exchange
+    /// rates while amounts convert, rebuilds from the start using `Strategy::prepare` to reset decision state.
     /// Replayed fills before the previous
     /// forming bar are not returned again. An observed forming bar can be
     /// revised freely without a rebuild. Start a new `Backtest` for a different strategy instance.
@@ -171,7 +172,7 @@ impl Backtest {
     /// The first call leaves [`Self::report`] equal to [`Self::run`] over the same bars; later
     /// calls process appended bars and return their fills. Corrections to processed bars or
     /// finer bars, removed history, changed settings, inputs, instrument currency, calculation
-    /// bars or bar clock, or changed exchange rates while amounts convert, rebuild the run
+    /// bars, other histories or bar clock, or changed exchange rates while amounts convert, rebuild the run
     /// without returning replayed fills again. Identical calls do nothing.
     /// [`BacktestSettings::end_time`] bounds the run as in [`Self::run`]; there is no forming-bar
     /// decision, regardless of `recalculate_on_every_update`. Dropping an unfinished future
@@ -235,6 +236,12 @@ impl Backtest {
                 || live.report.timeframe != self.timeframe
                 || live.bar_clock != self.bar_clock
                 || !same_bars(&live.calculation_bars, &self.calculation_bars)
+                || live.data.len() != self.data.len()
+                || (live.data.iter().zip(&self.data)).any(|(held, data)| {
+                    held.request != data.request
+                        || held.clock != data.clock
+                        || !same_bars(&held.bars, &data.bars)
+                })
                 || live.instrument_currency != self.instrument_currency
                 || (self.conversion().is_some()
                     && !same_bars(&live.exchange_rates, &self.exchange_rates))
@@ -274,6 +281,7 @@ impl Backtest {
                 instrument_currency: self.instrument_currency.clone(),
                 exchange_rates: self.exchange_rates.clone(),
                 calculation_bars: self.calculation_bars.clone(),
+                data: self.data.clone(),
                 bar_clock: self.bar_clock.clone(),
                 rate: if self.conversion().is_some() {
                     f64::NAN
@@ -322,6 +330,7 @@ impl Backtest {
         };
         strategy.set_timeframe(self.timeframe);
         let calculation = self.supply_calculation(strategy, decision_bars);
+        self.supply_data(strategy);
         if rebuild {
             strategy.prepare(calculation_bars);
         } else {

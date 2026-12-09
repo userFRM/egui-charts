@@ -3,6 +3,7 @@
 use super::{Bar, DemoApp, DemoSymbol, SeriesId, Timeframe, panel_frame};
 use egui_charts::model::{BarClock, OrderSide, StrategyExit, StrategyReport, StrategyTrade};
 use egui_charts::services::{Events, SignalEvent, Signals};
+use egui_charts::strategies::StrategyData;
 use egui_charts::ui::strategy_report::{
     BarDetail, StrategyHistoryRequest, StrategyReportAction, StrategyTesterAction,
 };
@@ -193,21 +194,62 @@ impl StrategyPlots {
     }
 }
 
-type StrategyHistory = (Vec<Bar>, Vec<Bar>, Vec<Bar>);
+type StrategyHistory = (Vec<Bar>, Vec<Bar>, Vec<Bar>, Vec<StrategyData>);
 
 impl DemoApp {
     /// The UTC calendar used by synthetic history, with the selected exchange session.
     fn strategy_clock(&self, timeframe: Timeframe) -> BarClock {
+        self.strategy_clock_of(self.chart.symbol(), timeframe)
+    }
+
+    /// [`Self::strategy_clock`] with `symbol`'s exchange session.
+    fn strategy_clock_of(&self, symbol: &str, timeframe: Timeframe) -> BarClock {
         let mut clock = BarClock::new(timeframe);
         if self.chart.bar_clock().has_session() {
             clock = clock.with_session(
                 crate::sampledata::us_equity_zone(),
-                crate::sampledata::DemoSymbol::session(self.chart.symbol())
+                crate::sampledata::DemoSymbol::session(symbol)
                     .unwrap_or_else(crate::sampledata::us_equity_session),
                 self.chart.extended_hours(),
             );
         }
         clock
+    }
+
+    /// The completed bars of another history a strategy reads, from the synthetic market on the
+    /// chart's session and price basis.
+    fn strategy_data(
+        &self,
+        wanted: &egui_charts::data::StudyDataRequest,
+        chart: Timeframe,
+    ) -> Result<StrategyData, String> {
+        let symbol = DemoSymbol::catalog()
+            .iter()
+            .find(|spec| spec.symbol.eq_ignore_ascii_case(&wanted.symbol))
+            .ok_or_else(|| format!("No synthetic history for {}.", wanted.symbol))?
+            .symbol;
+        let timeframe = wanted.timeframe.unwrap_or(chart);
+        if timeframe.is_trade_based() {
+            return Err("Synthetic backtest history requires a time interval.".into());
+        }
+        let (session, _) = self.live.view(self.chart.extended_hours());
+        let feed = self
+            .live
+            .detached_for(symbol, session, self.chart.conversion());
+        if feed.loading() {
+            return Err(format!(
+                "{symbol} history is still loading. Run again when it finishes."
+            ));
+        }
+        let clock = self.strategy_clock_of(symbol, timeframe);
+        let mut bars = feed.snapshot(timeframe, clock.clone(), self.chart.extended_hours());
+        bars.retain(|bar| bar.time < clock.bar_open(feed.now()));
+        if bars.is_empty() {
+            return Err(format!(
+                "{symbol} history has no completed {timeframe} bars in this session."
+            ));
+        }
+        Ok(StrategyData::new(wanted.clone(), bars, clock))
     }
 
     /// Supplies completed bars on the chart's session and adjustment basis, with warm-up history.
@@ -296,7 +338,10 @@ impl DemoApp {
             .map(|timeframe| history(timeframe, "Calculation", false))
             .transpose()?
             .unwrap_or_default();
-        Ok((bars, lower, calculation))
+        let data = (request.data.iter())
+            .map(|wanted| self.strategy_data(wanted, request.timeframe))
+            .collect::<Result<_, _>>()?;
+        Ok((bars, lower, calculation, data))
     }
 
     pub(super) fn run_sample_backtest(&mut self) {
@@ -437,16 +482,15 @@ impl DemoApp {
                     }
                     StrategyTesterAction::RequestHistory(request) => {
                         match self.strategy_history(&request) {
-                            Ok((bars, lower, calculation)) => {
-                                if let Err(error) =
-                                    self.strategy_report.set_history_with_calculation(
-                                        &request,
-                                        bars,
-                                        lower,
-                                        exchange_rates(request.exchange_rate.as_ref()),
-                                        calculation,
-                                    )
-                                {
+                            Ok((bars, lower, calculation, data)) => {
+                                if let Err(error) = self.strategy_report.set_history_with_data(
+                                    &request,
+                                    bars,
+                                    lower,
+                                    exchange_rates(request.exchange_rate.as_ref()),
+                                    calculation,
+                                    data,
+                                ) {
                                     self.strategy_report.history_failed(&request, error);
                                 }
                             }
@@ -854,7 +898,7 @@ mod tests {
             })
             .expect("tester requests host history");
         request.lower_timeframe = Some(Timeframe::Min1);
-        let (bars, lower, _) = app.strategy_history(&request).unwrap();
+        let (bars, lower, ..) = app.strategy_history(&request).unwrap();
         let hours = egui_charts::data::resample(&lower, Timeframe::Min1, Timeframe::Hour1).unwrap();
         assert_eq!(&bars[1..], &hours[1..]);
         assert!(lower.len() > bars.len() * 50);
@@ -866,12 +910,12 @@ mod tests {
         );
         // High bar detail takes the finer history there is.
         request.bar_detail = BarDetail::High;
-        let (_, lower, _) = app.strategy_history(&request).unwrap();
+        let (_, lower, ..) = app.strategy_history(&request).unwrap();
         assert!(lower.first().is_some_and(|bar| bar.time > request.start));
         request.bar_detail = BarDetail::Default;
         request.lower_timeframe = None;
         request.calculation_timeframe = Some(Timeframe::Hour4);
-        let (.., calculation) = app.strategy_history(&request).unwrap();
+        let (.., calculation, _) = app.strategy_history(&request).unwrap();
         assert!(
             calculation
                 .first()
@@ -879,7 +923,7 @@ mod tests {
         );
         // A continuation can begin inside a still-forming four-hour bar.
         request.start = now - chrono::TimeDelta::hours(1);
-        let (.., calculation) = app.strategy_history(&request).unwrap();
+        let (.., calculation, _) = app.strategy_history(&request).unwrap();
         let containing = app.strategy_clock(Timeframe::Hour4).bar_open(request.start);
         assert!(calculation.iter().any(|bar| bar.time == containing));
         // A High run on the hourly chart fills on the demo's 10-minute bars. Its report then

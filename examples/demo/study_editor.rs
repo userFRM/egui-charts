@@ -1509,6 +1509,58 @@ mod tests {
     /// Add alert and Quick alert offer the declared and raised conditions, deliver default and
     /// per-bar messages, and restore each saved alert and its study after a restart, as well as a
     /// script saved before `raise_alert` that declares its condition's name.
+    /// The tester asks the demo host for the history a strategy script declares and runs on its
+    /// answer, and shows a history the host cannot supply.
+    #[test]
+    fn editor_strategy_scripts_backtest_on_other_histories() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-10-27T19:29:50Z".parse().unwrap(),
+            true,
+        );
+        app.execute_search_command(&ctx, "sample-study");
+        for _ in 0..4 {
+            super::super::tests::finish_feed(&app.live);
+            render(&mut app, &ctx, Vec::new());
+        }
+        let shown = |app: &mut DemoApp, wanted: &str| {
+            (render(app, &ctx, Vec::new()).iter()).any(|(text, _)| text == wanted)
+        };
+        let script = "bars index = history(\"INDEXA\", \"1h\");\nif position() == 0.0 && index.close > 0.0 {\n    entry(\"Long\", \"long\");\n}";
+        app.sample_study
+            .editor
+            .open_document("Index script", script);
+        click(&mut app, &ctx, "Apply");
+        assert_eq!(app.strategy_report.strategy(), "Index script");
+        // The synthetic market generates the other symbol's history over a few frames.
+        let loading = "INDEXA history is still loading. Run again when it finishes.";
+        for _ in 0..50 {
+            click(&mut app, &ctx, "Run");
+            if !shown(&mut app, loading) {
+                break;
+            }
+            for _ in 0..20 {
+                render(&mut app, &ctx, Vec::new());
+            }
+        }
+        for _ in 0..1_000 {
+            if !app.strategy_report.is_stale() {
+                break;
+            }
+            render(&mut app, &ctx, Vec::new());
+        }
+        let report = app.strategy_report.report().expect("a report");
+        assert_eq!(report.unavailable, None);
+        assert!(!report.trades.is_empty());
+
+        let missing = script.replace("INDEXA", "NOPE");
+        edit(&mut app, &ctx, script, &missing);
+        click(&mut app, &ctx, "Apply");
+        click(&mut app, &ctx, "Run");
+        assert!(shown(&mut app, "No synthetic history for NOPE."));
+    }
+
     #[test]
     fn editor_alerts_fire_on_script_conditions() {
         use egui_charts::model::{AlertCondition, AlertFrequency, AlertSource};
