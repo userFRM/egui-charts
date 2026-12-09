@@ -1145,6 +1145,40 @@ impl StudyTemplate {
                     fill.visible = false;
                 }
             }
+            // An auto anchored VWAP with one multiplier drew its pairs at one, two and three times
+            // it, shown or hidden by their plot styles alone, before each pair had its own switch
+            // and multiplier.
+            "VWAP Auto Anchored"
+                if has("band_multiplier")
+                    && declares("band_multiplier_2")
+                    && !has("band_multiplier_2") =>
+            {
+                let multiplier = match value("band_multiplier") {
+                    Some(InputValue::Number(m)) if m.is_finite() => *m,
+                    _ => 1.0,
+                };
+                let drawn = |pair: usize| {
+                    [2 * pair - 1, 2 * pair].iter().any(|&plot| {
+                        self.settings
+                            .plots
+                            .get(plot)
+                            .is_some_and(|style| style.visible)
+                    })
+                };
+                template.inputs.extend([
+                    ("show_band_1".to_owned(), InputValue::Toggle(true)),
+                    ("show_band_2".to_owned(), InputValue::Toggle(drawn(2))),
+                    (
+                        "band_multiplier_2".to_owned(),
+                        InputValue::Number((2.0 * multiplier).min(f64::MAX)),
+                    ),
+                    ("show_band_3".to_owned(), InputValue::Toggle(drawn(3))),
+                    (
+                        "band_multiplier_3".to_owned(),
+                        InputValue::Number((3.0 * multiplier).min(f64::MAX)),
+                    ),
+                ]);
+            }
             // An Elliott Wave saved before its swings could be sized by price counted bars, showed
             // the developing wave and drew no projections or impulse drawings. One saved before
             // Invert pattern found impulses in both directions and no corrections, and one saved
@@ -3886,9 +3920,18 @@ mod tests {
                     saved.name
                 );
             }
-            // Inputs added since restore what the save drew: Zig Zag labels in the line colour.
+            // Inputs added since restore what the save drew: Zig Zag labels in the line colour,
+            // and the bands of one auto anchored multiplier at two and three times it, the hidden
+            // pairs off.
             let upgraded = match saved.name.as_str() {
                 "ZigZag" => vec![("labels_in_line_color", InputValue::Toggle(true))],
+                "VWAP Auto Anchored" => vec![
+                    ("show_band_1", InputValue::Toggle(true)),
+                    ("show_band_2", InputValue::Toggle(false)),
+                    ("show_band_3", InputValue::Toggle(false)),
+                    ("band_multiplier_2", InputValue::Number(2.0)),
+                    ("band_multiplier_3", InputValue::Number(3.0)),
+                ],
                 _ => Vec::new(),
             };
             for (id, value) in upgraded {
@@ -5981,6 +6024,42 @@ mod tests {
         assert!(restored.fills().is_empty());
         let length = restored.inputs().into_iter().find(|i| i.id == "length");
         assert_eq!(length.unwrap().value, InputValue::Length(30));
+
+        // The same study saved on origin/main 1b270ce51 with one multiplier of 1.5 and its second
+        // pair shown: the pairs restore at 1.5, 3 and 4.5, the second on and the third off, so
+        // the second pair still draws three deviations from the VWAP.
+        let saved = r#"{"name":"VWAP Auto Anchored","inputs":[["anchor",{"Choice":0}],["length",{"Length":5}],["source",{"Choice":5}],["percentage_bands",{"Toggle":false}],["band_multiplier",{"Number":1.0}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VwapAutoAnchored.html","plots":[{"color":[30,136,229,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[128,128,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[128,128,0,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[0,137,123,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[0,137,123,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[2,9,14,16],"untagged_plots":[3,4,5,6],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[{"color":[4,9,4,13],"inverted_color":null,"visible":true,"independent":true}],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let saved = saved
+            .replace(
+                r#"["band_multiplier",{"Number":1.0}]"#,
+                r#"["band_multiplier",{"Number":1.5}]"#,
+            )
+            .replacen(r#""visible":false"#, r#""visible":true"#, 2);
+        let saved: StudyTemplate = serde_json::from_str(&saved).unwrap();
+        let mut restored = saved.create().unwrap();
+        let inputs = restored.inputs();
+        for (id, value) in [
+            ("band_multiplier", InputValue::Number(1.5)),
+            ("band_multiplier_2", InputValue::Number(3.0)),
+            ("band_multiplier_3", InputValue::Number(4.5)),
+            ("show_band_1", InputValue::Toggle(true)),
+            ("show_band_2", InputValue::Toggle(true)),
+            ("show_band_3", InputValue::Toggle(false)),
+        ] {
+            let input = inputs.iter().find(|input| input.id == id);
+            assert_eq!(input.map(|input| &input.value), Some(&value), "{id}");
+        }
+        assert!(restored.plot_style(3).visible && !restored.plot_style(5).visible);
+        // Closes 10, 8, 9, 7.5 and 8.5 at equal volume in one month: the VWAP is 8.6 and the
+        // variance 3.7 / 5.
+        let bars =
+            crate::studies::builtin::hlc_bars(&[10.0, 8.0, 9.0, 7.5, 8.5].map(|c| (c, c, c)));
+        restored.set_timeframe(crate::model::Timeframe::Day1);
+        restored.calculate(&bars);
+        let value = |line| restored.values().value(line, 4).unwrap();
+        assert!((value(0) - 8.6).abs() < 1e-9);
+        assert!((value(3) - value(0) - 3.0 * 0.74_f64.sqrt()).abs() < 1e-9);
+        assert_eq!(restored.values().value(5, 4), None);
 
         // A Rank Correlation as the release before its levels saved it draws none of them and
         // fills no band, one saved before it had an average draws none, and one saved since draws

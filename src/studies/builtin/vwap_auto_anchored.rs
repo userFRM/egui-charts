@@ -13,8 +13,9 @@
 //! # Calculation
 //! VWAP = Sum(Source * Volume) / Sum(Volume) from the anchor bar, Source = (High + Low + Close) / 3
 //! by default; no value until volume trades from the anchor bar.
-//! Band = VWAP +/- k * multiplier * unit for k = 1, 2 and 3, where the unit is sigma,
-//! sigma^2 = Sum(Volume * (Source - VWAP)^2) / Sum(Volume), or one percent of the absolute VWAP.
+//! Band k = VWAP +/- multiplier k * unit for k = 1, 2 and 3, drawn while its switch is on, where
+//! the unit is sigma, sigma^2 = Sum(Volume * (Source - VWAP)^2) / Sum(Volume), or one percent of
+//! the absolute VWAP.
 //!
 //! # Example
 //! ```
@@ -30,13 +31,19 @@
 //! ```
 
 use super::anchor_period::{AnchorPeriod, ExchangeDays};
-use super::vwap::BAND_COLORS;
 use crate::model::math::WeightedPrices;
 use crate::model::{Bar, EventKind, Instrument, PriceSource, TimeScaleEvent, Timeframe};
 use crate::studies::stepper::Stepper;
 use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
 use chrono::{DateTime, Utc};
 use egui::Color32;
+
+/// The colours of the three band pairs: green, olive and teal.
+const BAND_COLORS: [Color32; 3] = [
+    crate::studies::palette::GREEN,
+    Color32::from_rgb(128, 128, 0),
+    Color32::from_rgb(0, 137, 123),
+];
 
 /// How [`VwapAutoAnchored`] finds its anchor bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,10 +130,10 @@ impl Anchor {
     }
 }
 
-/// VWAP from an automatically found anchor bar to the latest bar, with three pairs of bands
-/// at one, two and three times a multiple of the volume-weighted standard deviation of the
-/// source, or of one percent of the absolute VWAP. The first pair is drawn and filled between
-/// its lines at 5% opacity; the second and third start hidden.
+/// VWAP from an automatically found anchor bar to the latest bar, with three pairs of bands,
+/// each at its own multiple of the volume-weighted standard deviation of the source, or of one
+/// percent of the absolute VWAP, and drawn while its switch is on. The first pair, at 1, is on
+/// and filled between its lines at 5% opacity; the second and third, at 2 and 3, start off.
 ///
 /// Periods are counted in exchange trading days, as
 /// [`VolumeWeightedAvgPrice`](super::VolumeWeightedAvgPrice) counts them. The chart supplies
@@ -141,7 +148,13 @@ pub struct VwapAutoAnchored {
     length: usize,
     source: PriceSource,
     percentage_bands: bool,
+    /// The multiplier of the first pair.
     band_multiplier: f64,
+    band_multiplier_2: f64,
+    band_multiplier_3: f64,
+    show_band_1: bool,
+    show_band_2: bool,
+    show_band_3: bool,
     interval: Timeframe,
     days: ExchangeDays,
     values: IndicatorValues,
@@ -180,32 +193,32 @@ struct State {
 struct Sums(WeightedPrices);
 
 impl Sums {
-    /// Adds a bar and returns the VWAP, then the upper and lower band at one, two and three
-    /// band widths: `multiplier` deviations of the price, or percent of the absolute VWAP.
+    /// Adds a bar and returns the VWAP, then the upper and lower band of each pair at its
+    /// multiplier of deviations of the price, or of percent of the absolute VWAP. A NaN
+    /// multiplier, for a pair switched off, leaves that pair without values.
     fn add(
         &mut self,
         price: f64,
         volume: f64,
         percentage: bool,
-        multiplier: f64,
+        multipliers: [f64; 3],
     ) -> IndicatorValue {
         self.0.add(price, volume);
         // No volume has traded from the anchor yet, so there is no average.
         let (Some(vwap), Some(sigma)) = (self.0.mean(), self.0.deviation()) else {
             return IndicatorValue::None;
         };
-        let width = multiplier
-            * if percentage {
-                vwap.abs() / 100.0
-            } else {
-                sigma
-            };
+        let unit = if percentage {
+            vwap.abs() / 100.0
+        } else {
+            sigma
+        };
         IndicatorValue::Multiple(
             std::iter::once(vwap)
                 .chain(
-                    [1.0, 2.0, 3.0]
+                    multipliers
                         .into_iter()
-                        .flat_map(|k| [vwap + k * width, vwap - k * width]),
+                        .flat_map(|m| [vwap + m * unit, vwap - m * unit]),
                 )
                 .collect(),
         )
@@ -213,15 +226,21 @@ impl Sums {
 }
 
 impl VwapAutoAnchored {
-    /// Anchor Auto, length 20, source hlc3, standard deviation bands at a multiplier of 1.
+    /// Anchor Auto, length 14, source hlc3, standard deviation bands at multipliers 1, 2 and 3,
+    /// the first pair on.
     pub fn new() -> Self {
         Self {
             anchor: Anchor::Bars(AutoAnchor::Auto),
             chart_events: Vec::new(),
-            length: 20,
+            length: 14,
             source: PriceSource::HLC3,
             percentage_bands: false,
             band_multiplier: 1.0,
+            band_multiplier_2: 2.0,
+            band_multiplier_3: 3.0,
+            show_band_1: true,
+            show_band_2: false,
+            show_band_3: false,
             interval: Timeframe::Min1,
             days: ExchangeDays::default(),
             values: IndicatorValues::new(),
@@ -229,7 +248,7 @@ impl VwapAutoAnchored {
             intraday: false,
             shown_start: 0,
             shown_indices: Vec::new(),
-            colors: std::iter::once(Color32::from_rgb(30, 136, 229))
+            colors: std::iter::once(crate::studies::palette::LIGHT_BLUE)
                 .chain(BAND_COLORS.into_iter().flat_map(|color| [color, color]))
                 .collect(),
             visible: true,
@@ -289,7 +308,12 @@ impl Indicator for VwapAutoAnchored {
         length: length("Length", 1, usize::MAX),
         source: choice("Source", PriceSource::all()),
         percentage_bands: toggle("Percentage bands"),
-        band_multiplier: number("Bands multiplier", 0.0, f64::MAX)
+        show_band_1: toggle("Band #1"),
+        band_multiplier: number("Bands multiplier #1", 0.0, f64::MAX, 0.5) if show_band_1 in vec![1],
+        show_band_2: toggle("Band #2"),
+        band_multiplier_2: number("Bands multiplier #2", 0.0, f64::MAX, 0.5) if show_band_2 in vec![1],
+        show_band_3: toggle("Band #3"),
+        band_multiplier_3: number("Bands multiplier #3", 0.0, f64::MAX, 0.5) if show_band_3 in vec![1]
     ; {});
 
     fn name(&self) -> &str {
@@ -319,7 +343,13 @@ impl Indicator for VwapAutoAnchored {
             None
         };
         let price_source = self.source;
-        let (percentage, multiplier) = (self.percentage_bands, self.band_multiplier);
+        let percentage = self.percentage_bands;
+        let multipliers = [
+            (self.show_band_1, self.band_multiplier),
+            (self.show_band_2, self.band_multiplier_2),
+            (self.show_band_3, self.band_multiplier_3),
+        ]
+        .map(|(on, multiplier)| if on { multiplier } else { f64::NAN });
         let usable = |bar: &Bar| {
             price_source
                 .compute(bar.open, bar.high, bar.low, bar.close)
@@ -351,7 +381,7 @@ impl Indicator for VwapAutoAnchored {
                             state.start = source;
                             state.sums = Sums::default();
                         }
-                        return state.sums.add(price, bar.volume, percentage, multiplier);
+                        return state.sums.add(price, bar.volume, percentage, multipliers);
                     }
                     let Some(period) = period else {
                         state.candidates.push_back(Point {
@@ -375,7 +405,7 @@ impl Indicator for VwapAutoAnchored {
                         state.start = source;
                         state.sums = Sums::default();
                     }
-                    state.sums.add(price, bar.volume, percentage, multiplier)
+                    state.sums.add(price, bar.volume, percentage, multipliers)
                 });
             if period.is_none() || self.intraday == self.stepper.state().intraday {
                 break;
@@ -401,7 +431,7 @@ impl Indicator for VwapAutoAnchored {
                     }
                     let price = price_source.compute(bar.open, bar.high, bar.low, bar.close);
                     self.values
-                        .set(i, sums.add(price, bar.volume, percentage, multiplier));
+                        .set(i, sums.add(price, bar.volume, percentage, multipliers));
                 }
             }
             self.shown_start = start;
@@ -425,7 +455,7 @@ impl Indicator for VwapAutoAnchored {
             for point in candidates.iter().skip(start) {
                 self.values.set(
                     point.source,
-                    sums.add(point.price, point.volume, percentage, multiplier),
+                    sums.add(point.price, point.volume, percentage, multipliers),
                 );
                 self.shown_indices.push(point.source);
             }
@@ -479,14 +509,14 @@ impl Indicator for VwapAutoAnchored {
         }
     }
 
-    /// The second and third band pairs start hidden.
+    /// Every plot starts visible; the band switches decide which pairs have values.
     fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
         crate::studies::PlotStyle {
             color: self.colors.get(line).copied().unwrap_or(Color32::WHITE),
             width: self.line_style(line).width,
             pattern: crate::model::LineStyle::Solid,
             plot_type: crate::studies::PlotType::Line,
-            visible: line < 3,
+            visible: true,
         }
     }
 
@@ -532,13 +562,8 @@ impl Indicator for VwapAutoAnchored {
     }
 
     fn line_names(&self) -> Vec<String> {
-        let unit = if self.percentage_bands { "%" } else { "σ" };
         std::iter::once("VWAP".to_string())
-            .chain([1.0, 2.0, 3.0].into_iter().flat_map(|k| {
-                // Single precision reads short: three times 0.1 as 0.3.
-                let k = (k * self.band_multiplier) as f32;
-                [format!("Upper {k}{unit}"), format!("Lower {k}{unit}")]
-            }))
+            .chain((1..=3).flat_map(|k| [format!("Upper Band #{k}"), format!("Lower Band #{k}")]))
             .collect()
     }
 }
@@ -673,7 +698,8 @@ mod tests {
     }
 
     /// One session of hourly bars with typical prices 100 to 103 and volumes 0, 0, 1000 and 0:
-    /// nothing until volume trades, then 102 on every line, kept by the last bar without volume.
+    /// nothing until volume trades, then 102 on the VWAP and the first band pair, kept by the last
+    /// bar without volume.
     #[test]
     fn no_value_until_volume_trades_from_the_anchor() {
         let bars: Vec<_> = [(100.0, 0.0), (101.0, 0.0), (102.0, 1000.0), (103.0, 0.0)]
@@ -690,15 +716,19 @@ mod tests {
         study.calculate(&bars);
         let got: Vec<_> = (0..4).map(|bar| study.values().value(0, bar)).collect();
         assert_eq!(got, [None, None, Some(102.0), Some(102.0)]);
-        for line in 1..7 {
+        // The first band pair, the one a new study draws.
+        for line in 1..3 {
             assert_eq!(study.values().value(line, 3), Some(102.0), "line {line}");
         }
     }
 
     /// Typical prices 6000 and 6000.0001 at equal volume in one session: the VWAP is
-    /// 6000.00005 and the deviation 0.00005, so the bands sit 0.00005, 0.0001 and 0.00015 away.
+    /// 6000.00005 and the deviation 0.00005. A new study draws the first pair 0.00005 away and
+    /// leaves the others without values; each pair follows its own switch and multiplier, under
+    /// names and colours that do not change with them.
     #[test]
-    fn bands_keep_a_spread_far_below_the_price() {
+    fn band_pairs_follow_their_switches_and_keep_a_spread_far_below_the_price() {
+        use crate::studies::InputValue::{Number, Toggle};
         let bars: Vec<_> = [6000.0, 6000.0001]
             .into_iter()
             .zip(0..)
@@ -708,15 +738,69 @@ mod tests {
                 Bar::new(time, price, price, price, price, 1000.0)
             })
             .collect();
+        let names = [
+            "VWAP",
+            "Upper Band #1",
+            "Lower Band #1",
+            "Upper Band #2",
+            "Lower Band #2",
+            "Upper Band #3",
+            "Lower Band #3",
+        ];
         let mut study = VwapAutoAnchored::new().with_anchor(AutoAnchor::Session);
         study.set_timeframe(Timeframe::Hour1);
-        study.calculate(&bars);
-        let want = [
-            6000.00005, 6000.0001, 6000.0, 6000.00015, 5999.99995, 6000.0002, 5999.9999,
+        assert_eq!(study.line_names(), names);
+        assert_eq!(
+            study.colors(),
+            [
+                (33, 150, 243),
+                (76, 175, 80),
+                (76, 175, 80),
+                (128, 128, 0),
+                (128, 128, 0),
+                (0, 137, 123),
+                (0, 137, 123),
+            ]
+            .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+        );
+        let none = f64::NAN;
+        let switched = [
+            ("show_band_1", Toggle(false)),
+            ("show_band_2", Toggle(true)),
+            ("band_multiplier_2", Number(0.5)),
+            ("show_band_3", Toggle(true)),
         ];
-        for (line, want) in want.into_iter().enumerate() {
-            let got = study.values().value(line, 1).unwrap();
-            assert!((got - want).abs() < 1e-9, "line {line}: {got}, want {want}");
+        for (edits, want) in [
+            (
+                &[][..],
+                [6000.00005, 6000.0001, 6000.0, none, none, none, none],
+            ),
+            (
+                &switched[..],
+                [
+                    6000.00005,
+                    none,
+                    none,
+                    6000.000075,
+                    6000.000025,
+                    6000.0002,
+                    5999.9999,
+                ],
+            ),
+        ] {
+            for (id, value) in edits {
+                study.set_input(id, value.clone()).unwrap();
+            }
+            study.calculate(&bars);
+            for (line, want) in want.into_iter().enumerate() {
+                let got = study.values().value(line, 1);
+                assert!(
+                    got.map_or(want.is_nan(), |got| (got - want).abs() < 1e-9),
+                    "line {line}: {got:?}, want {want}"
+                );
+            }
         }
+        study.set_input("percentage_bands", Toggle(true)).unwrap();
+        assert_eq!(study.line_names(), names);
     }
 }

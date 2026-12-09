@@ -1296,11 +1296,22 @@ fn staple_studies_match_published_definitions() {
         .collect();
     let mut monthly = PivotPoints::new().with_method(PivotMethod::Woodie);
     monthly.set_timeframe(crate::model::Timeframe::Day1);
-    let auto = |anchor| Box::new(VwapAutoAnchored::new().with_anchor(anchor));
-    let mut auto_percent = VwapAutoAnchored::new();
+    // Length 20 with all three band pairs, as the rows were first computed.
+    let auto = |anchor| {
+        let mut study = VwapAutoAnchored::new().with_anchor(anchor).with_length(20);
+        for pair in ["show_band_2", "show_band_3"] {
+            study
+                .set_input(pair, crate::studies::InputValue::Toggle(true))
+                .unwrap();
+        }
+        study
+    };
+    let mut auto_percent = auto(AutoAnchor::Auto);
     for (id, value) in [
         ("percentage_bands", crate::studies::InputValue::Toggle(true)),
         ("band_multiplier", crate::studies::InputValue::Number(1.5)),
+        ("band_multiplier_2", crate::studies::InputValue::Number(3.0)),
+        ("band_multiplier_3", crate::studies::InputValue::Number(4.5)),
     ] {
         auto_percent.set_input(id, value).unwrap();
     }
@@ -1330,14 +1341,22 @@ fn staple_studies_match_published_definitions() {
             Box::new(TimeWeightedAvgPrice::default()),
             bars.clone(),
         ),
+        ("AutoVWAP", Box::new(auto(AutoAnchor::Auto)), bars.clone()),
         (
-            "AutoVWAP",
-            Box::new(VwapAutoAnchored::default()),
+            "AutoVWAP-HH",
+            Box::new(auto(AutoAnchor::HighestHigh)),
             bars.clone(),
         ),
-        ("AutoVWAP-HH", auto(AutoAnchor::HighestHigh), bars.clone()),
-        ("AutoVWAP-LL", auto(AutoAnchor::LowestLow), bars.clone()),
-        ("AutoVWAP-HV", auto(AutoAnchor::HighestVolume), bars.clone()),
+        (
+            "AutoVWAP-LL",
+            Box::new(auto(AutoAnchor::LowestLow)),
+            bars.clone(),
+        ),
+        (
+            "AutoVWAP-HV",
+            Box::new(auto(AutoAnchor::HighestVolume)),
+            bars.clone(),
+        ),
         // Bands at 1.5, 3 and 4.5 percent of the VWAP.
         ("AutoVWAP-pct", Box::new(auto_percent), bars.clone()),
     ]);

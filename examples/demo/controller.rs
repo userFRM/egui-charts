@@ -9302,6 +9302,36 @@ mod tests {
                 );
             }
         }
+        // The second band pair, off on a new study, draws once switched on in the dialog.
+        let last = app.chart.bars(SeriesId::MAIN).len() - 1;
+        assert_eq!(
+            app.chart.indicator_mut(id).unwrap().values().value(3, last),
+            None
+        );
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let nodes = draw(&ctx, &mut app, vec![]);
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::ScrollIntoView,
+                target_tree: TreeId::ROOT,
+                target_node: control(&nodes, "Band #2").0,
+                data: None,
+            })],
+        );
+        draw(&ctx, &mut app, vec![]);
+        let nodes = draw(&ctx, &mut app, vec![]);
+        click(&mut app, control(&nodes, "Band #2").0);
+        let nodes = draw(&ctx, &mut app, vec![]);
+        click(&mut app, control(&nodes, "Apply").0);
+        assert!(!app.indicator_settings.is_open());
+        settle(&mut app, &ctx);
+        let study = app.chart.indicator_mut(id).unwrap();
+        assert!(study.values().value(3, last).is_some());
     }
 
     /// The Style tab offers a plot the character its study declares, also for a plot saved as

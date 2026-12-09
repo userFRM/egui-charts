@@ -451,6 +451,13 @@ fn catalogue_studies_open_with_their_usual_lengths() {
         ("Pivot Points Standard", "daily_bars", Toggle(true)),
         ("Projected Pivot Points", "show_prices", Toggle(true)),
         ("Projected Pivot Points", "daily_bars", Toggle(true)),
+        ("VWAP Auto Anchored", "length", Length(14)),
+        ("VWAP Auto Anchored", "show_band_1", Toggle(true)),
+        ("VWAP Auto Anchored", "show_band_2", Toggle(false)),
+        ("VWAP Auto Anchored", "show_band_3", Toggle(false)),
+        ("VWAP Auto Anchored", "band_multiplier", Number(1.0)),
+        ("VWAP Auto Anchored", "band_multiplier_2", Number(2.0)),
+        ("VWAP Auto Anchored", "band_multiplier_3", Number(3.0)),
     ];
     let factory = IndicatorFactory::new();
     for (name, id, value) in rows {

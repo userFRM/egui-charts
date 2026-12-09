@@ -1129,7 +1129,13 @@ mod tests {
         let sigma = (6000.0001_f64 - 6000.0) * (1000.0_f64 * 1e12).sqrt() / (1000.0 + 1e12);
         let studies: [Box<dyn Indicator>; 2] = [
             Box::new(VolumeWeightedAvgPrice::new().with_std_dev_bands([1.0, 2.0, 3.0])),
-            Box::new(VwapAutoAnchored::new().with_anchor(AutoAnchor::Session)),
+            Box::new({
+                let mut study = VwapAutoAnchored::new().with_anchor(AutoAnchor::Session);
+                for pair in ["show_band_2", "show_band_3"] {
+                    study.set_input(pair, InputValue::Toggle(true)).unwrap();
+                }
+                study
+            }),
         ];
         for mut study in studies {
             study.set_timeframe(Timeframe::Min1);
