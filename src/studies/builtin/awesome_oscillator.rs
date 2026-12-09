@@ -193,15 +193,25 @@ impl Indicator for AwesomeOscillator {
             .into()
     }
 
+    /// Changes to increasing bars holds where the bar to bar change becomes positive (above 0 after
+    /// a change at or below 0), and Changes to decreasing bars where it becomes negative (below 0
+    /// after a change at or above 0). A flat bar is neither.
     fn alert_condition(&self, condition: usize, bar: usize) -> Option<bool> {
         let value = self.values.value(0, bar)?;
         let previous = self.values.value(0, bar.checked_sub(1)?)?;
         let before = self.values.value(0, bar.checked_sub(2)?)?;
-        let rising = value > previous;
-        let rose = previous > before;
+        let (change, prior) = (value - previous, previous - before);
         match condition {
-            0 => Some(rising && !rose),
-            1 => Some(!rising && rose),
+            0 => Some(change > 0.0 && prior <= 0.0),
+            1 => Some(change < 0.0 && prior >= 0.0),
+            _ => None,
+        }
+    }
+
+    fn alert_condition_message(&self, condition: usize) -> Option<String> {
+        match condition {
+            0 => Some("Awesome Oscillator turned green".to_owned()),
+            1 => Some("Awesome Oscillator turned red".to_owned()),
             _ => None,
         }
     }
@@ -245,5 +255,72 @@ impl Indicator for AwesomeOscillator {
 
     fn line_names(&self) -> Vec<String> {
         vec![format!("AO({}, {})", self.fast_period, self.slow_period)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two conditions follow the sign of the bar to bar change, so a flat bar is no change,
+    /// and each starts its alert with a message naming the new colour.
+    #[test]
+    fn colour_change_alerts_follow_the_sign_of_the_bar_to_bar_change() {
+        // Medians and, per condition (increasing, decreasing), the result on each bar. With Fast
+        // 1 and Slow 2, AO is half the change of the median.
+        type Row = ([f64; 6], [[Option<bool>; 6]; 2]);
+        let rows: [Row; 2] = [
+            // AO -, 0, 1, 1, 0, -1: changes +1, 0, -1, -1 from bar 2.
+            (
+                [100.0, 100.0, 102.0, 104.0, 104.0, 102.0],
+                [
+                    [None, None, None, Some(false), Some(false), Some(false)],
+                    [None, None, None, Some(false), Some(true), Some(false)],
+                ],
+            ),
+            // AO -, 0, -1, -1, 0, 1: changes -1, 0, +1, +1 from bar 2.
+            (
+                [104.0, 104.0, 102.0, 100.0, 100.0, 102.0],
+                [
+                    [None, None, None, Some(false), Some(true), Some(false)],
+                    [None, None, None, Some(false), Some(false), Some(false)],
+                ],
+            ),
+        ];
+        for (medians, expected) in rows {
+            let bars: Vec<_> = medians
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    Bar::new(
+                        chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(i as i64),
+                        m,
+                        m + 1.0,
+                        m - 1.0,
+                        m,
+                        1.0,
+                    )
+                })
+                .collect();
+            let mut ao = AwesomeOscillator::new(1, 2);
+            ao.calculate(&bars);
+            for (condition, expected) in expected.iter().enumerate() {
+                let actual: Vec<_> = (0..bars.len())
+                    .map(|bar| ao.alert_condition(condition, bar))
+                    .collect();
+                assert_eq!(actual, expected, "{medians:?}, condition {condition}");
+            }
+            assert_eq!(ao.alert_condition(2, 4), None);
+        }
+        let ao = AwesomeOscillator::default();
+        assert_eq!(
+            ao.alert_condition_message(0).as_deref(),
+            Some("Awesome Oscillator turned green")
+        );
+        assert_eq!(
+            ao.alert_condition_message(1).as_deref(),
+            Some("Awesome Oscillator turned red")
+        );
+        assert_eq!(ao.alert_condition_message(2), None);
     }
 }
