@@ -344,7 +344,9 @@ pub struct Drawing {
     /// trends take [`RegressionTrendConfig::drawing_default`]; `None` uses the defaults, as
     /// trends saved without settings do.
     pub regression_trend: Option<RegressionTrendConfig>,
-    /// Bands of the anchored VWAP. Older drawings use the defaults.
+    /// Bands, lines and readouts of the anchored VWAP. New drawings take
+    /// [`VwapConfig::drawing_default`]; `None` uses the defaults, as drawings saved without
+    /// settings do.
     #[serde(default)]
     pub vwap: Option<VwapConfig>,
 
@@ -844,7 +846,7 @@ impl Drawing {
             .then(VolumeProfileConfig::drawing_default),
             regression_trend: (tool_type == DrawingToolType::RegressionTrend)
                 .then(RegressionTrendConfig::drawing_default),
-            vwap: None,
+            vwap: (tool_type == DrawingToolType::AnchoredVWAP).then(VwapConfig::drawing_default),
             pitchfork: matches!(
                 tool_type,
                 DrawingToolType::Pitchfork
