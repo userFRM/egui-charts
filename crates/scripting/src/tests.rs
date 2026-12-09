@@ -2218,6 +2218,7 @@ fn reference_names_compile_as_listed() {
                         "options" => "#{}",
                         "profit" | "loss" | "activation" | "offset" => "1.0",
                         "name" | "message" => "\"m\"",
+                        "frequency" => "\"all\"",
                         "condition" => "true",
                         "r" | "g" => "10",
                         "alpha" => "0.5",
