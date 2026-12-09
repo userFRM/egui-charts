@@ -72,7 +72,8 @@ impl VwapBand {
 }
 
 /// How one line of an anchored VWAP band is drawn: whether it shows, its colour, pattern,
-/// width, plot and opacity, and whether its latest value is marked.
+/// width, plot and opacity, whether a dotted line marks its latest value, and where its value
+/// shows.
 ///
 /// ```
 /// use egui_charts::drawings::{VwapBand, VwapBandLine, VwapConfig, VwapPlotType};
@@ -85,9 +86,10 @@ impl VwapBand {
 /// line.line_style = LineStyle::Dashed;
 /// line.plot_type = VwapPlotType::StepLine;
 /// line.track_price = true;
+/// line.status_line = false;
 /// let mut band = VwapBand::new(true, 1.5).unwrap();
 /// band.lower = line;
-/// let mut config = VwapConfig::default();
+/// let mut config = VwapConfig::drawing_default();
 /// config.executions = true;
 /// config.bands[1] = band;
 /// ```
@@ -103,8 +105,15 @@ pub struct VwapBandLine {
     width: f32,
     /// How the line is drawn.
     pub plot_type: VwapPlotType,
-    /// Whether a dotted line across the pane and a price axis tag mark the line's latest value.
+    /// Whether a dotted line across the pane marks the line's latest value.
     pub track_price: bool,
+    /// Whether a price axis tag shows the line's latest value, with or without the dotted line.
+    /// A line saved without this choice takes its [`track_price`](Self::track_price).
+    pub price_scale: bool,
+    /// Whether the status line shows the line's value at the bar under the crosshair.
+    pub status_line: bool,
+    /// Whether the data window shows the line's value at the bar under the crosshair.
+    pub data_window: bool,
     opacity: f32,
 }
 
@@ -118,6 +127,12 @@ struct VwapBandLineFields {
     width: f32,
     plot_type: VwapPlotType,
     track_price: bool,
+    /// A line saved before this choice tags its latest value while it tracks it.
+    price_scale: Option<bool>,
+    #[serde(default)]
+    status_line: bool,
+    #[serde(default)]
+    data_window: bool,
     opacity: f32,
 }
 
@@ -130,6 +145,9 @@ impl TryFrom<VwapBandLineFields> for VwapBandLine {
             line_style: fields.line_style,
             plot_type: fields.plot_type,
             track_price: fields.track_price,
+            price_scale: fields.price_scale.unwrap_or(fields.track_price),
+            status_line: fields.status_line,
+            data_window: fields.data_window,
             ..Self::new(fields.color)
         };
         line.with_width(fields.width)
@@ -140,7 +158,8 @@ impl TryFrom<VwapBandLineFields> for VwapBandLine {
 }
 
 impl VwapBandLine {
-    /// A shown, solid, opaque line of 1 px in `color`, without a latest-value mark.
+    /// A shown, solid, opaque line of 1 px in `color`, without a latest-value mark or a value in
+    /// the status line or data window.
     pub fn new(color: [u8; 4]) -> Self {
         Self {
             visible: true,
@@ -149,6 +168,9 @@ impl VwapBandLine {
             width: 1.0,
             plot_type: VwapPlotType::Line,
             track_price: false,
+            price_scale: false,
+            status_line: false,
+            data_window: false,
             opacity: 1.0,
         }
     }
@@ -316,7 +338,7 @@ impl VwapFill {
 /// The settings of an anchored VWAP drawing; a drawing without them uses the default, and a
 /// saved one restores missing settings from it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "VwapConfigFields")]
 #[non_exhaustive]
 pub struct VwapConfig {
     /// The bands, each drawn when enabled.
@@ -335,18 +357,103 @@ pub struct VwapConfig {
     pub show_line: bool,
     /// How the VWAP line is drawn.
     pub plot_type: VwapPlotType,
-    /// Whether a dotted line across the pane and a price axis tag mark the latest VWAP.
+    /// Whether a dotted line across the pane marks the latest VWAP.
     pub track_price: bool,
-    /// Decimal places of the latest VWAP's price axis tag, from 0 through 8; `None` follows
-    /// the price scale.
-    #[serde(deserialize_with = "precision")]
+    /// Whether a price axis tag shows the latest VWAP, with or without the dotted line. Settings
+    /// saved without this choice take [`track_price`](Self::track_price).
+    pub price_scale: bool,
+    /// Whether the status line shows the VWAP at the bar under the crosshair.
+    pub status_line: bool,
+    /// Whether the data window shows the VWAP at the bar under the crosshair.
+    pub data_window: bool,
+    /// Decimal places of the drawing's values on the price axis, in the status line and in the
+    /// data window, from 0 through 8; `None` follows the price scale.
     pub precision: Option<u8>,
     /// Fill between the first band's lines, drawn while that band is enabled. A drawing saved
     /// without one fills in the colour of the first band's upper line, as it was drawn.
-    #[serde(default = "VwapFill::following_band")]
     pub band_fill: VwapFill,
     /// Wash over the pane's height from the anchor bar to the last bar, under the bands.
     pub background: VwapFill,
+}
+
+/// Stored settings of an anchored VWAP drawing. Missing settings take the default's; a VWAP line
+/// saved without its price scale choice tags its latest value while it tracks it, as it did before
+/// the choice.
+#[derive(Deserialize)]
+#[serde(default)]
+struct VwapConfigFields {
+    bands: [VwapBand; 3],
+    source: PriceSource,
+    executions: bool,
+    band_mode: VwapBandMode,
+    show_line: bool,
+    plot_type: VwapPlotType,
+    track_price: bool,
+    price_scale: Option<bool>,
+    status_line: bool,
+    data_window: bool,
+    #[serde(deserialize_with = "precision")]
+    precision: Option<u8>,
+    /// A drawing saved without one fills in the colour of the first band's upper line, as it
+    /// was drawn.
+    #[serde(default = "VwapFill::following_band")]
+    band_fill: VwapFill,
+    background: VwapFill,
+}
+
+impl Default for VwapConfigFields {
+    fn default() -> Self {
+        let VwapConfig {
+            bands,
+            source,
+            executions,
+            band_mode,
+            show_line,
+            plot_type,
+            track_price,
+            price_scale: _,
+            status_line,
+            data_window,
+            precision,
+            band_fill,
+            background,
+        } = VwapConfig::default();
+        Self {
+            bands,
+            source,
+            executions,
+            band_mode,
+            show_line,
+            plot_type,
+            track_price,
+            price_scale: None,
+            status_line,
+            data_window,
+            precision,
+            band_fill,
+            background,
+        }
+    }
+}
+
+impl From<VwapConfigFields> for VwapConfig {
+    fn from(fields: VwapConfigFields) -> Self {
+        Self {
+            bands: fields.bands,
+            source: fields.source,
+            executions: fields.executions,
+            band_mode: fields.band_mode,
+            show_line: fields.show_line,
+            plot_type: fields.plot_type,
+            track_price: fields.track_price,
+            price_scale: fields.price_scale.unwrap_or(fields.track_price),
+            status_line: fields.status_line,
+            data_window: fields.data_window,
+            precision: fields.precision,
+            band_fill: fields.band_fill,
+            background: fields.background,
+        }
+    }
 }
 
 fn precision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
@@ -364,12 +471,46 @@ impl VwapConfig {
     pub fn is_valid(&self) -> bool {
         self.precision.is_none_or(|places| places <= 8)
     }
+
+    /// The settings a new anchored VWAP drawing takes: the [default](Self::default) with every
+    /// line's latest value on the price scale and every line's value in the status line and the
+    /// data window, the bands that are off included.
+    pub fn drawing_default() -> Self {
+        let mut config = Self {
+            price_scale: true,
+            status_line: true,
+            data_window: true,
+            ..Self::default()
+        };
+        for line in config
+            .bands
+            .iter_mut()
+            .flat_map(|band| [&mut band.upper, &mut band.lower])
+        {
+            (line.price_scale, line.status_line, line.data_window) = (true, true, true);
+        }
+        config
+    }
+
+    /// The VWAP line as a band line in `color`: shown while `show_line`, with the VWAP's
+    /// tracking and output switches, solid, 1 px and opaque.
+    pub(crate) fn vwap_line(&self, color: [u8; 4]) -> VwapBandLine {
+        VwapBandLine {
+            visible: self.show_line,
+            track_price: self.track_price,
+            price_scale: self.price_scale,
+            status_line: self.status_line,
+            data_window: self.data_window,
+            ..VwapBandLine::new(color)
+        }
+    }
 }
 
 impl Default for VwapConfig {
     /// The VWAP of the typical price as a line, with the green band one standard deviation away
     /// filled green at 5%; the olive and teal bands two and three away, the green background at
-    /// 5% and the latest-value line are off.
+    /// 5% and the latest-value line are off, and no line shows its value on the price scale, in
+    /// the status line or in the data window, as drawings saved before these choices did.
     fn default() -> Self {
         let band = |index: usize, enabled| VwapBand {
             enabled,
@@ -385,6 +526,9 @@ impl Default for VwapConfig {
             show_line: true,
             plot_type: VwapPlotType::Line,
             track_price: false,
+            price_scale: false,
+            status_line: false,
+            data_window: false,
             precision: None,
             band_fill: VwapFill {
                 color: Some(BAND_COLORS[0]),
@@ -405,7 +549,8 @@ mod tests {
 
     /// A drawing saved with bands only restores every later setting at its default, except its
     /// band fill, which keeps following the first band's colour, so it paints as before, and
-    /// each band's colour styles both its lines; out-of-range settings are refused.
+    /// each band's colour styles both its lines; a line saved before its price scale choice keeps
+    /// its axis tag while it tracks its price; out-of-range settings are refused.
     #[test]
     fn saved_settings_restore_and_are_checked() {
         let saved = r#"{"bands":[{"enabled":true,"multiplier":1.0,"color":[76,175,80,255]},{"enabled":false,"multiplier":2.0,"color":[128,128,0,255]},{"enabled":false,"multiplier":3.0,"color":[0,137,123,255]}]}"#;
@@ -419,6 +564,39 @@ mod tests {
         let config: VwapConfig = serde_json::from_str(saved).unwrap();
         assert!(!config.executions);
         assert_eq!(config, VwapConfig::default());
+        // Lines saved before their price scale choice keep an axis tag while they track their
+        // price, and show their value in neither the status line nor the data window; a saved
+        // choice is kept.
+        let outputs = |config: &VwapConfig| {
+            std::iter::once((config.price_scale, config.status_line, config.data_window))
+                .chain(
+                    config
+                        .bands
+                        .iter()
+                        .flat_map(|band| [band.upper, band.lower])
+                        .map(|line| (line.price_scale, line.status_line, line.data_window)),
+                )
+                .collect::<Vec<_>>()
+        };
+        let mut tracked: serde_json::Value = serde_json::from_str(saved).unwrap();
+        tracked["track_price"] = true.into();
+        tracked["bands"][2]["lower"]["track_price"] = true.into();
+        let config: VwapConfig = serde_json::from_value(tracked.clone()).unwrap();
+        let mut tagged = vec![(false, false, false); 7];
+        (tagged[0].0, tagged[6].0) = (true, true);
+        assert_eq!(outputs(&config), tagged);
+        tracked["price_scale"] = false.into();
+        tracked["bands"][2]["lower"]["price_scale"] = false.into();
+        let config: VwapConfig = serde_json::from_value(tracked).unwrap();
+        assert_eq!(outputs(&config), vec![(false, false, false); 7]);
+        assert!(config.track_price && config.bands[2].lower.track_price);
+        // A new drawing shows every line's value in all three places, and keeps it once saved.
+        let placed = VwapConfig::drawing_default();
+        assert_eq!(outputs(&placed), vec![(true, true, true); 7]);
+        assert_eq!(
+            serde_json::from_value::<VwapConfig>(serde_json::to_value(placed).unwrap()).unwrap(),
+            placed
+        );
         for bad in [
             r#"{"precision":9}"#,
             r#"{"band_fill":{"visible":true,"color":null,"opacity":1.5}}"#,
