@@ -2188,8 +2188,8 @@ impl ProfileStudy {
 
     /// One row height for the chart-bar envelope of every session in view, rounded up to 1, 2 or
     /// 5 times a power of ten ticks, or of price without a tick size. Session HD instead takes
-    /// the envelope of the bars in view, the sessions' when those have no range, and no finer
-    /// than gives the widest session in view 1,000 rows.
+    /// the envelope of the sessions' bars in view, the whole sessions' when those have no range,
+    /// and no finer than gives the widest session in view 1,000 rows.
     fn adaptive_height(&self, ranges: &[Range<usize>]) -> Option<f64> {
         let envelope = |bars: &[Bar]| {
             bars.iter()
@@ -2212,8 +2212,19 @@ impl ProfileStudy {
         }
         let mut raw = (high - low) / rows;
         if self.hd && !ranges.is_empty() {
-            let view = self.view.start.min(self.data.len())..self.view.end.min(self.data.len());
-            let (lo, hi) = envelope(&self.data[view]);
+            // Only the sessions' own bars: pre-market, post-market or custom hours hold part of
+            // the bars in view.
+            let (lo, hi) = ranges
+                .iter()
+                .filter_map(|range| {
+                    let view = range.start.max(self.view.start)..range.end.min(self.view.end);
+                    self.data.get(view)
+                })
+                .map(envelope)
+                .fold(
+                    (f64::INFINITY, f64::NEG_INFINITY),
+                    |(low, high), (lo, hi)| (low.min(lo), high.max(hi)),
+                );
             let zoomed = (hi - lo) / rows;
             if zoomed.is_finite() && zoomed > 0.0 {
                 raw = zoomed;
@@ -4010,6 +4021,27 @@ mod tests {
             let first = &profiles[0].profile;
             assert!((first.row_height() - height).abs() < 1e-12, "{view:?}");
             assert_eq!(first.volume().len(), rows, "{view:?}");
+        }
+        // Hours holding only part of the bars in view size rows from their own bars: 00:00 to
+        // 06:00 UTC trade from 100 to 106, 6 / 24 rounded up to 50 ticks, while the day spans 24.
+        let mut custom = VolProfileSessionHd::default();
+        custom.set_timeframe(Timeframe::Hour1);
+        custom.set_instrument(Some(&Instrument::new("X").with_tick_size(0.01)));
+        for (id, value) in [
+            ("sessions", InputValue::Choice(3)),
+            ("session_start", InputValue::Length(0)),
+            ("session_end", InputValue::Length(360)),
+            ("hours_only", InputValue::Toggle(true)),
+        ] {
+            custom.set_input(id, value).unwrap();
+        }
+        custom.calculate(&hourly);
+        for (view, height) in [(0..120, 0.5), (1..3, 0.1), (0..120, 0.5)] {
+            custom.set_visible_range(view.clone());
+            let profiles = custom.volume_profiles(view.clone());
+            assert_eq!(profiles[0].bars, 0..6, "{view:?}");
+            let got = profiles[0].profile.row_height();
+            assert!((got - height).abs() < 1e-12, "{view:?}: {got}");
         }
     }
 
