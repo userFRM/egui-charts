@@ -36,6 +36,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Study settings keep rejected text in the dialog and show why the field cannot be applied. Other edits stay staged, the chart keeps the last valid preview, and Cancel restores the opening settings.
 
+- The terminal's date range buttons, 1D through All, keep the chart's configured right margin after the newest bar instead of leaving half an empty slot. ([#4803](https://github.com/userFRM/egui-charts/issues/4803))
+
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
 - The strategy tester rejects price-fraction slippage of 1 or more without replacing the previous settings. Backtests restored with an invalid fraction report the error instead of filling at zero or negative prices. ([#4725](https://github.com/userFRM/egui-charts/issues/4725))
