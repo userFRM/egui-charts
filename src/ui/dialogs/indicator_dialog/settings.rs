@@ -14,6 +14,7 @@ use crate::ui::dialogs::symbol_search::SymbolSearchDialog;
 use crate::ui_kit::buttons::{ButtonSize, IconButton};
 use crate::ui_kit::{FormGrid, dialog::DialogFooter, modal::Modal};
 use crate::widget::SeriesId;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Tab {
@@ -52,6 +53,7 @@ impl StudyEdit {
 pub struct IndicatorSettingsDialog {
     edit: Option<StudyEdit>,
     inputs: Vec<StudyInput>,
+    text_errors: BTreeMap<String, String>,
     /// Inputs as staged that the previewed study no longer lists, for when it lists them again.
     withdrawn: Vec<StudyInput>,
     /// Ids of the inputs the study has listed right after a preview, before it ran again.
@@ -120,6 +122,27 @@ fn preview(study: &mut dyn Indicator, edit: &StudyEdit) -> Result<(), StudyError
             applied => return applied,
         }
     }
+}
+
+fn text_errors(inputs: &[StudyInput]) -> BTreeMap<String, String> {
+    inputs
+        .iter()
+        .filter_map(|input| {
+            input
+                .text_error(inputs)
+                .map(|reason| (input.id.clone(), reason))
+        })
+        .collect()
+}
+
+fn row_shown(input: &StudyInput, rows: &[StudyInput], errors: &BTreeMap<String, String>) -> bool {
+    // A changed choice must not hide the only way to correct a draft. Never expose a storage-only row.
+    input.is_shown(rows)
+        || (errors.contains_key(&input.id)
+            && input
+                .shown_when
+                .as_ref()
+                .is_some_and(|(_, choices)| !choices.is_empty()))
 }
 
 /// A line pattern picker named for screen readers.
@@ -240,6 +263,7 @@ impl IndicatorSettingsDialog {
             settings,
         });
         self.inputs = study.inputs();
+        self.text_errors = text_errors(&self.inputs);
         self.withdrawn.clear();
         self.listed.clear();
         self.offered.clear();
@@ -300,7 +324,9 @@ impl IndicatorSettingsDialog {
             }
             let gone =
                 |input: &mut StudyInput| self.listed.contains(&input.id) && !lists(&input.id);
+            let withdrawn = self.withdrawn.len();
             self.withdrawn.extend(self.inputs.extract_if(.., gone));
+            let mut rows_changed = self.withdrawn.len() != withdrawn;
             let mut offered = staged.to_vec();
             let mut at = 0;
             for input in &listed {
@@ -309,6 +335,7 @@ impl IndicatorSettingsDialog {
                     at = row;
                 } else if let Some(row) = self.withdrawn.iter().position(same) {
                     self.inputs.insert(at, self.withdrawn.remove(row));
+                    rows_changed = true;
                 } else if !self.listed.contains(&input.id)
                     // Apply would refuse a calculation input added here once a later edit
                     // withdraws it. Offset is 0 by then, which always applies.
@@ -316,6 +343,7 @@ impl IndicatorSettingsDialog {
                 {
                     offered.push((input.id.clone(), input.value.clone()));
                     self.inputs.insert(at, input.clone());
+                    rows_changed = true;
                 } else {
                     continue;
                 }
@@ -323,6 +351,9 @@ impl IndicatorSettingsDialog {
             }
             if offered.len() > staged.len() {
                 self.offered.push(offered);
+            }
+            if rows_changed {
+                self.text_errors = text_errors(&self.inputs);
             }
         }
         self.listed.extend(listed.into_iter().map(|input| input.id));
@@ -468,7 +499,19 @@ impl IndicatorSettingsDialog {
         pending.inputs = self
             .inputs
             .iter()
-            .map(|input| (input.id.clone(), input.value.clone()))
+            .filter_map(|input| {
+                if self.text_errors.contains_key(&input.id) {
+                    // Keep previewing the last accepted text while other edits take effect.
+                    return self
+                        .previewed
+                        .as_ref()?
+                        .inputs
+                        .iter()
+                        .find(|(id, _)| id == &input.id)
+                        .cloned();
+                }
+                Some((input.id.clone(), input.value.clone()))
+            })
             .collect();
         // The study holds the last preview. An input the edit unlists keeps what it held there.
         let mut changed = pending.clone();
@@ -479,8 +522,22 @@ impl IndicatorSettingsDialog {
         }
         if self.previewed.as_ref() != Some(&pending)
             && let Some(study) = chart.preview_indicator_mut(id)
-            && preview(study, &changed).is_ok()
         {
+            match preview(study, &changed) {
+                Ok(()) => {}
+                Err(StudyError::InvalidInput { id, reason })
+                    if self
+                        .inputs
+                        .iter()
+                        .any(|row| row.id == id && matches!(row.kind, InputKind::Text)) =>
+                {
+                    // A host can also reject text only in its setter.
+                    self.text_errors.insert(id, reason);
+                    ctx.request_repaint();
+                    return None;
+                }
+                Err(_) => return None,
+            }
             // Inputs can change the number of plots and the declared guide values.
             pending.settings = study.settings();
             self.edit.as_mut()?.settings = pending.settings.clone();
@@ -499,6 +556,7 @@ impl IndicatorSettingsDialog {
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
+        let mut inputs_changed = false;
         let title = l10n::format_text(ctx, "{name} settings", &[("name", self.study.as_str())]);
         // The input whose row asked for the symbol search, and the symbol to search from.
         let mut search_for = None;
@@ -539,6 +597,7 @@ impl IndicatorSettingsDialog {
                                     .clicked()
                             {
                                 let inputs = self.inputs.iter_mut().chain(&mut self.withdrawn);
+                                inputs_changed = true;
                                 for input in inputs.filter(|input| !input.style) {
                                     input.value = input.default.clone();
                                 }
@@ -552,10 +611,17 @@ impl IndicatorSettingsDialog {
                             let shown: Vec<_> = self
                                 .inputs
                                 .iter()
-                                .map(|input| input.is_shown(&self.inputs))
+                                .map(|input| row_shown(input, &self.inputs, &self.text_errors))
+                                .collect();
+                            let active: Vec<_> = self
+                                .inputs
+                                .iter()
+                                .map(|input| input.is_active(&self.inputs))
                                 .collect();
                             FormGrid::new("study_inputs").show(ui, |ui| {
-                                for (input, shown) in self.inputs.iter_mut().zip(shown) {
+                                for ((input, shown), active) in
+                                    self.inputs.iter_mut().zip(shown).zip(active)
+                                {
                                     if study_source
                                         && matches!(
                                             input.id.as_str(),
@@ -589,19 +655,29 @@ impl IndicatorSettingsDialog {
                                         }
                                         continue;
                                     }
-                                    if crate::ui::strategy_report::inputs::show_input(
-                                        ui,
-                                        input,
-                                        if input.id == "source" {
-                                            self.sources.as_slice()
-                                        } else {
-                                            &[]
-                                        },
-                                        zones,
-                                    ) && let (
-                                        InputKind::Choice(choices),
-                                        InputValue::Choice(choice),
-                                    ) = (&input.kind, &input.value)
+                                    let error = self.text_errors.get(&input.id).map(String::as_str);
+                                    let mut changed = false;
+                                    // Greys the whole row, which may span several grid cells.
+                                    ui.add_enabled(active, |ui: &mut egui::Ui| {
+                                        changed = crate::ui::strategy_report::inputs::show_input(
+                                            ui,
+                                            input,
+                                            if input.id == "source" {
+                                                self.sources.as_slice()
+                                            } else {
+                                                &[]
+                                            },
+                                            zones,
+                                            error,
+                                        );
+                                        ui.response()
+                                    });
+                                    inputs_changed |= changed;
+                                    if changed
+                                        && let (
+                                            InputKind::Choice(choices),
+                                            InputValue::Choice(choice),
+                                        ) = (&input.kind, &input.value)
                                         && let Some(label) = choices.get(*choice)
                                     {
                                         choice_labels.push((input.id.clone(), label.clone()));
@@ -634,11 +710,20 @@ impl IndicatorSettingsDialog {
                             let shown: Vec<_> = self
                                 .inputs
                                 .iter()
-                                .map(|input| input.style && input.is_shown(&self.inputs))
+                                .map(|input| {
+                                    input.style && row_shown(input, &self.inputs, &self.text_errors)
+                                })
+                                .collect();
+                            let active: Vec<_> = self
+                                .inputs
+                                .iter()
+                                .map(|input| input.is_active(&self.inputs))
                                 .collect();
                             if shown.contains(&true) {
                                 FormGrid::new("study_style_inputs").show(ui, |ui| {
-                                    for (input, shown) in self.inputs.iter_mut().zip(shown) {
+                                    for ((input, shown), active) in
+                                        self.inputs.iter_mut().zip(shown).zip(active)
+                                    {
                                         if !shown {
                                             continue;
                                         }
@@ -667,16 +752,23 @@ impl IndicatorSettingsDialog {
                                                 search_for = Some((input.id.clone(), query));
                                             }
                                         } else {
-                                            crate::ui::strategy_report::inputs::show_input(
-                                                ui,
-                                                input,
-                                                if input.id == "source" {
-                                                    self.sources.as_slice()
-                                                } else {
-                                                    &[]
-                                                },
-                                                zones,
-                                            );
+                                            let error =
+                                                self.text_errors.get(&input.id).map(String::as_str);
+                                            ui.add_enabled(active, |ui: &mut egui::Ui| {
+                                                inputs_changed |=
+                                                    crate::ui::strategy_report::inputs::show_input(
+                                                        ui,
+                                                        input,
+                                                        if input.id == "source" {
+                                                            self.sources.as_slice()
+                                                        } else {
+                                                            &[]
+                                                        },
+                                                        zones,
+                                                        error,
+                                                    );
+                                                ui.response()
+                                            });
                                         }
                                     }
                                 });
@@ -1015,7 +1107,12 @@ impl IndicatorSettingsDialog {
                             }
                         }
                     });
-                let valid = self.inputs.iter().all(|input| input.accepts(&input.value))
+                if inputs_changed {
+                    self.text_errors = text_errors(&self.inputs);
+                    ctx.request_repaint();
+                }
+                let valid = self.text_errors.is_empty()
+                    && self.inputs.iter().all(|input| input.accepts(&input.value))
                     && edit
                         .settings
                         .levels
@@ -1049,6 +1146,7 @@ impl IndicatorSettingsDialog {
                 // A symbol the input refuses would disable Apply.
                 if input.accepts(&value) {
                     input.value = value;
+                    self.text_errors = text_errors(&self.inputs);
                 }
             }
         }
@@ -1070,6 +1168,9 @@ impl IndicatorSettingsDialog {
         None
     }
 }
+
+#[cfg(test)]
+mod text_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1180,6 +1281,59 @@ mod tests {
         show_preview(&mut dialog, &mut chart, &one, Some("Reset inputs"));
         show_preview(&mut dialog, &mut chart, &[("band_count", Length(3))], None);
         assert_eq!(study(&chart).1, Some(Number(3.0)));
+    }
+
+    /// The Time Price Opportunity study offers Hours and the session inputs that depend on it
+    /// only while each profile covers one trading day, so the open dialog hides them once an
+    /// edit joins days and shows them again with their staged values once profiles cover one
+    /// day. Apply keeps them in either state (#4869).
+    #[test]
+    fn tpo_hours_follow_the_profile_period_in_the_open_dialog() {
+        use crate::studies::TimePriceOpportunity;
+        use InputValue::{Choice, Length};
+
+        let mut study = TimePriceOpportunity::default();
+        study.set_input("hours", Choice(2)).unwrap();
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        let id = chart.add_indicator(Box::new(study));
+        let rows = |inputs: &[StudyInput]| {
+            ["hours", "session_start"].map(|id| {
+                let input = inputs.iter().find(|input| input.id == id).unwrap();
+                (input.is_shown(inputs), input.value.clone())
+            })
+        };
+        let custom = |shown| {
+            [
+                (shown, Choice(2)),
+                (shown, InputValue::TimeOfDay(chrono::NaiveTime::MIN)),
+            ]
+        };
+        let mut dialog = IndicatorSettingsDialog::default();
+        assert!(dialog.open_for_chart(&chart, id));
+        for (edit, one_day) in [
+            ([("profile_period", Choice(1))], false),
+            ([("profile_period", Choice(0))], true),
+            ([("profile_periods", Length(2))], false),
+        ] {
+            show_preview(&mut dialog, &mut chart, &edit, None);
+            assert_eq!(rows(&dialog.inputs), custom(one_day), "{edit:?}");
+        }
+        // Applied with two-day profiles, then with one-day profiles from a reopened dialog.
+        for (edit, one_day) in [(None, false), (Some(("profile_periods", Length(1))), true)] {
+            let edits: Vec<_> = edit.into_iter().collect();
+            let (_, applied) = show_preview(&mut dialog, &mut chart, &edits, Some("Apply"));
+            let applied = applied.unwrap();
+            chart.user_action(|chart| {
+                let study = chart.indicator_mut(id).unwrap();
+                study
+                    .apply_settings(&applied.inputs, applied.settings)
+                    .unwrap();
+            });
+            let inputs = chart.indicators().next().unwrap().1.inputs();
+            assert_eq!(rows(&inputs), custom(one_day), "applied {one_day}");
+            assert!(dialog.open_for_chart(&chart, id));
+            assert_eq!(rows(&dialog.inputs), custom(one_day), "reopened {one_day}");
+        }
     }
 
     /// Edits add and withdraw the inputs they change in the study's list, even for a study that
@@ -4422,5 +4576,36 @@ mod tests {
                 "the Style tab lists the plots in their order"
             );
         }
+    }
+
+    /// Gaps shows its trail length greyed out with its value while the limit is off, and lets it
+    /// be edited once the limit is switched on.
+    #[test]
+    fn gap_trail_length_is_editable_only_with_its_limit() {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut dialog = IndicatorSettingsDialog::default();
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        let id = chart.add_indicator(Box::new(crate::studies::Gaps::default()));
+        assert!(dialog.open_for_chart(&chart, id));
+        let mut harness = Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .with_size(egui::Vec2::new(1440.0, 900.0))
+            .build_ui(|ui| {
+                dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), &mut chart);
+            });
+        harness.run();
+        let length = "Max gap trail length (bars)";
+        let field = harness.get_by_role_and_label(Role::SpinButton, length);
+        assert!(field.accesskit_node().is_disabled());
+        assert_eq!(field.value().as_deref(), Some("300"));
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Limit max gap trail length")
+            .click();
+        harness.run();
+        let field = harness.get_by_role_and_label(Role::SpinButton, length);
+        assert!(!field.accesskit_node().is_disabled());
     }
 }

@@ -8,6 +8,36 @@ use crate::chart::rendering::StudyValue;
 #[cfg(feature = "ui")]
 pub(crate) type SeriesFingerprint = (usize, String, bool, u64, Option<(i64, [u64; 4])>);
 
+/// What the data table writes its price cells with besides their values: the thousands
+/// separator, the display format of the main series and of each visible added series, and each
+/// host price formatter with the series or study it formats, `None` for the chart's.
+#[cfg(feature = "ui")]
+pub(crate) type TableFormat = (
+    Option<char>,
+    Vec<Option<crate::model::SeriesDisplayFormat>>,
+    Vec<(Option<SeriesId>, TableFormatter)>,
+);
+
+/// A host price formatter in the data table's key, equal only to itself. The table holds it
+/// while it shows the cells it wrote, so a formatter set after it is dropped cannot take its
+/// address and pass for it.
+#[cfg(feature = "ui")]
+pub(crate) struct TableFormatter(std::sync::Arc<dyn crate::scales::PriceFormatter>);
+
+#[cfg(feature = "ui")]
+impl PartialEq for TableFormatter {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Debug for TableFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableFormatter")
+    }
+}
+
 impl Chart {
     /// The table is current while this is unchanged: the history revision, a revision moved
     /// by edits of the last bar, study edits, host-fed study data, the instrument and the
@@ -47,17 +77,10 @@ impl Chart {
             .collect()
     }
 
-    /// What the table writes its price cells with besides their values: the thousands
-    /// separator, the display format of the main series and of each visible added series, and
-    /// the host's price formatters by address. The table is current while this is unchanged too.
+    /// What the table writes its price cells with besides their values, as [`TableFormat`]
+    /// lists it. The table is current while this is unchanged too.
     #[cfg(feature = "ui")]
-    pub(crate) fn data_table_format(
-        &self,
-    ) -> (
-        Option<char>,
-        Vec<Option<crate::model::SeriesDisplayFormat>>,
-        Vec<usize>,
-    ) {
+    pub(crate) fn data_table_format(&self) -> TableFormat {
         (
             self.config.thousands_sep,
             std::iter::once(SeriesId::MAIN)
@@ -71,9 +94,14 @@ impl Chart {
                 .collect(),
             self.price_formatter
                 .iter()
-                .chain(self.series_formatters.values())
-                .chain(self.study_formatters.values())
-                .map(|formatter| std::sync::Arc::as_ptr(formatter).cast::<()>().addr())
+                .map(|formatter| (None, formatter))
+                .chain(
+                    self.series_formatters
+                        .iter()
+                        .chain(&self.study_formatters)
+                        .map(|(id, formatter)| (Some(*id), formatter)),
+                )
+                .map(|(id, formatter)| (id, TableFormatter(formatter.clone())))
                 .collect(),
         )
     }
@@ -260,6 +288,77 @@ impl Chart {
         }
         rows
     }
+
+    /// The rows of the visible anchored VWAP drawings of the price pane at the shown bar `index`,
+    /// one list per drawing with a line `shows` picks, in drawing order. Each row names the tool
+    /// as its study and the line as its plot, in the line's colour without its opacity. The host
+    /// price formatter a price study inherits writes its value; without one, the value has the
+    /// drawing's precision, else the price scale's, else its own decimals.
+    #[cfg(feature = "drawings")]
+    pub(crate) fn drawing_rows_at(
+        &self,
+        index: usize,
+        shows: impl Fn(&crate::drawings::VwapBandLine) -> bool + Copy,
+    ) -> Vec<Vec<StudyValue>> {
+        let bars = self.state.shown();
+        if index >= bars.len() {
+            return Vec::new();
+        }
+        let formatter = self.inherited_study_formatter(crate::scales::StudyFormat::Price);
+        // Built-in labels write '.' as the decimal point, so '.' and digits group nothing.
+        let separator = self
+            .config
+            .thousands_sep
+            .filter(|separator| *separator != '.' && !separator.is_ascii_digit());
+        self.drawings
+            .drawings
+            .iter()
+            .filter(|drawing| {
+                drawing.tool_type == crate::drawings::DrawingToolType::AnchoredVWAP
+                    && drawing.pane.is_none()
+                    && self.drawings.shows(drawing)
+            })
+            .map(|drawing| {
+                let decimals = drawing
+                    .vwap
+                    .and_then(|config| config.precision)
+                    .or(self.readout_price_decimals());
+                drawing
+                    .anchored_vwap_lines(
+                        bars,
+                        self.state.revision(),
+                        self.drawing_executions(),
+                        index,
+                        shows,
+                    )
+                    .into_iter()
+                    .map(|(plot, value, line)| {
+                        let precision = decimals.map_or_else(
+                            || value.map_or(2, crate::scales::price_decimals),
+                            usize::from,
+                        );
+                        let [r, g, b, _] = line.color;
+                        StudyValue {
+                            formatted: value.map(|value| match &formatter {
+                                Some(formatter) => formatter.format(value),
+                                None => crate::scales::group_thousands(
+                                    format!("{value:.precision$}"),
+                                    separator,
+                                ),
+                            }),
+                            study: drawing.tool_type.as_str().to_owned(),
+                            plot,
+                            value,
+                            precision,
+                            format: crate::scales::StudyFormat::Price,
+                            color: egui::Color32::from_rgb(r, g, b),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|rows| !rows.is_empty())
+            .collect()
+    }
 }
 
 #[cfg(all(test, feature = "studies"))]
@@ -319,5 +418,89 @@ mod tests {
                 .unwrap()
                 .ends_with(" lots")
         );
+    }
+
+    /// The status line and the data window list an anchored VWAP of the price pane with the
+    /// values its lines have at the bar they read, each line as its own switches say; a drawing
+    /// saved before the switches lists none. Bars 98 and 99 each trade 1 at typical prices
+    /// 320 / 3 and 340 / 3, so from bar 98 the VWAP at the last bar is 110 and the deviation
+    /// 10 / 3: band 1's lines are at 113.33 and 106.67.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn anchored_vwap_lines_list_in_the_status_line_and_data_window() {
+        use crate::drawings::{ChartPoint, Drawing, DrawingToolType, VwapConfig};
+        use crate::ui::widget_bar::DataWindowInfo;
+        use crate::widget::test_frames::shapes;
+        use egui::{Color32, Shape};
+        let mut quiet = VwapConfig::drawing_default();
+        quiet.bands[0].lower.status_line = false;
+        quiet.data_window = false;
+        let all = [
+            ("Anchored VWAP: VWAP", "110.00"),
+            ("Anchored VWAP: Upper band 1", "113.33"),
+            ("Anchored VWAP: Lower band 1", "106.67"),
+        ];
+        for (name, vwap, status, rows) in [
+            (
+                "new",
+                Some(VwapConfig::drawing_default()),
+                [true; 4],
+                &all[..],
+            ),
+            ("quiet", Some(quiet), [true, true, true, false], &all[1..]),
+            ("saved before", None, [false; 4], &[][..]),
+        ] {
+            let ctx = egui::Context::default();
+            let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0, 120.0]);
+            let mut drawing = Drawing::new(1, DrawingToolType::AnchoredVWAP);
+            drawing.completed = true;
+            drawing.color = [0, 150, 136, 128];
+            drawing.chart_points = vec![ChartPoint::new(98.0, 110.0)];
+            drawing.vwap = vwap.map(|config| VwapConfig {
+                precision: Some(2),
+                ..config
+            });
+            chart.drawings_mut().drawings.push(drawing);
+            shapes(&ctx, &mut chart, 0.0, vec![]);
+            let painted = shapes(&ctx, &mut chart, 0.1, vec![]);
+            // The price axis tags the same values right of the plot.
+            let plot = chart.last_rendered_price_rect;
+            let texts: Vec<_> = painted
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::Text(text) if text.pos.x < plot.right() => {
+                        Some((text.galley.text(), text.galley.job.sections[0].format.color))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (text, shown) in ["Anchored VWAP", "110.00", "113.33", "106.67"]
+                .into_iter()
+                .zip(status)
+            {
+                assert_eq!(
+                    texts.iter().any(|(painted, _)| *painted == text),
+                    shown,
+                    "{name}: status line {text}"
+                );
+            }
+            assert!(
+                texts
+                    .iter()
+                    .filter(|(text, _)| *text == "110.00")
+                    .all(|(_, color)| *color == Color32::from_rgb(0, 150, 136))
+            );
+            let listed: Vec<_> = DataWindowInfo::from_chart(&chart)
+                .studies
+                .iter()
+                .filter(|row| row.study == "Anchored VWAP")
+                .map(|row| (row.label(), row.formatted_value()))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(label, value)| (label.to_string(), value.to_string()))
+                .collect();
+            assert_eq!(listed, rows, "{name}: data window");
+        }
     }
 }

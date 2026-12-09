@@ -66,7 +66,7 @@ pub use feed::checkpoint::{
 };
 pub use pane::{IndicatorCoordParams, IndicatorPane, IndicatorPaneConfig, PaneInteraction};
 #[cfg(feature = "ui")]
-pub(crate) use readout::SeriesFingerprint;
+pub(crate) use readout::{SeriesFingerprint, TableFormat};
 use std::collections::BTreeMap;
 
 // Re-export from logic layer
@@ -671,7 +671,10 @@ pub enum RightClickTarget {
         bar_idx: usize,
         /// Screen position of the click (menu anchor).
         pos: Pos2,
-        /// Price under the cursor at the click position.
+        /// Value under the cursor on the hit element's scale: an added series' own scale, a
+        /// study's own scale in a pane without the main series, and the main series' scale for
+        /// the main series, volume and the studies in its pane. A study's menu opened from its
+        /// legend carries the study's value at `bar_idx`.
         price: f64,
     },
     /// A drawing object was hit. The drawing is identified by its
@@ -988,8 +991,9 @@ impl Chart {
     /// are in the old mode's units. An ATR or percentage size whose method is unchanged keeps
     /// its resolved value. A changed TPO period length, profile period or its count drops the
     /// TPO merges and splits carried over from the chart, which were made for the old values;
-    /// [`Chart::set_chart_type_params`] sets them as given. Call this when the user changes
-    /// series appearance in a settings dialog.
+    /// [`Chart::set_chart_type_params`] sets them as given. A price line source in `settings`
+    /// becomes the main series' own; `None` keeps it. Call this when the user changes series
+    /// appearance in a settings dialog.
     pub fn apply_series_settings(&mut self, settings: &SeriesSettings) {
         let mut params = settings.chart_type_params.clone();
         params.drop_stale_tpo_edits(&self.chart_type_params);
@@ -1026,6 +1030,9 @@ impl Chart {
         self.config.show_price_line = settings.show_price_line;
         self.config.show_prev_close_line = settings.show_prev_close_line;
         self.main_series_style.alerts = settings.alerts;
+        if let Some(source) = settings.price_line_source {
+            self.main_series_style.price_line_source = source;
+        }
         self.apply_chart_type_params(params);
         if self.state.price_scale().options().mode != settings.price_scale_mode {
             self.state.price_scale_mut().reset();
@@ -1041,8 +1048,8 @@ impl Chart {
     /// [`Self::apply_series_settings`]. The active chart type selects the dialog's controls and
     /// where the candle colors are read from and written to; applying keeps the chart's type.
     /// Its `bullish_color` and `bearish_color` are the candle colours, also on chart types with
-    /// colours of their own. Its price source is the one the active chart type draws. Its
-    /// `chart_alert_color` is the
+    /// colours of their own. Its price source is the one the active chart type draws. Its price
+    /// line source is the main series' own. Its `chart_alert_color` is the
     /// default alert colour; set it to the host's chart-wide alert colour before opening the dialog.
     pub fn series_settings(&self) -> SeriesSettings {
         let mut settings = SeriesSettings {
@@ -1057,6 +1064,7 @@ impl Chart {
             price_source: self.main_price_source(),
             show_price_line: self.config.show_price_line,
             show_prev_close_line: self.config.show_prev_close_line,
+            price_line_source: Some(self.main_series_style.price_line_source),
             alerts: self.main_series_style.alerts,
             price_scale_mode: self.state.price_scale().options().mode,
             invert_scale: self.state.price_scale().options().invert_scale,

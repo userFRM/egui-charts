@@ -749,13 +749,6 @@ pub(crate) fn render_footprint_read(
                             fills[2] = Some((ask, imbalance_colors[1].gamma_multiply(0.5)));
                         }
                     }
-                    let inks = if !steps {
-                        [config.text_color; 2]
-                    } else if ladder || *mode == FootprintMode::Volume {
-                        [contrasting_text(shades[side]); 2]
-                    } else {
-                        shades.map(contrasting_text)
-                    };
                     for &(fill, color) in fills.iter().flatten() {
                         mesh.add_colored_rect(fill.intersect(mapping.rect), color);
                     }
@@ -844,12 +837,16 @@ pub(crate) fn render_footprint_read(
                                 }
                                 // A number overhanging its profile bar lies partly on the
                                 // background, where a colour picked for the fill can vanish.
-                                let inks = if fill.left() <= at.x
-                                    && at.x + galley.size().x <= fill.right()
+                                let ink = |shade| contrasting_text(text_background.blend(shade));
+                                let inks = if !steps
+                                    || at.x < fill.left()
+                                    || at.x + galley.size().x > fill.right()
                                 {
-                                    inks
-                                } else {
                                     [config.text_color; 2]
+                                } else if ladder || *mode == FootprintMode::Volume {
+                                    [ink(shades[side]); 2]
+                                } else {
+                                    shades.map(ink)
                                 };
                                 if inks[0] == inks[1] {
                                     painter.galley_with_override_text_color(at, galley, inks[0]);
@@ -1486,7 +1483,8 @@ pub(crate) fn step_color(color: Color32, step: usize, background: Color32) -> Co
 
 /// Black or white, whichever reads on `fill`.
 fn contrasting_text(fill: Color32) -> Color32 {
-    if fill.intensity() > 0.6 {
+    use crate::theme::contrast;
+    if contrast(Color32::BLACK, fill) > contrast(Color32::WHITE, fill) {
         Color32::BLACK
     } else {
         Color32::WHITE
@@ -2746,16 +2744,8 @@ mod tests {
                     "{background:?} {step}: {shade:?}"
                 );
             }
+            assert!(crate::theme::contrast(contrasting_text(shade), shade) >= 4.5);
         }
-        assert_eq!(
-            contrasting_text(step_color(sell, 0, Color32::WHITE)),
-            Color32::BLACK
-        );
-        assert_eq!(
-            contrasting_text(step_color(sell, 1, Color32::WHITE)),
-            Color32::WHITE
-        );
-        assert_eq!(contrasting_text(Color32::WHITE), Color32::BLACK);
     }
 
     /// The quiet row's share is 40/40000 in view, or 40/20000 at an entered volume.
@@ -5473,8 +5463,47 @@ mod tests {
         assert_ne!(color_at(&quads, pos2(edge - 1.0, y)), Some(own));
     }
 
+    #[test]
+    fn volume_step_ladder_numbers_read_on_the_painted_shade() {
+        let rows = [
+            (104.0, 10.0, 50.0),
+            (103.0, 10.0, 20.0),
+            (102.0, 50.0, 50.0),
+            (101.0, 20.0, 10.0),
+            (100.0, 30.0, 10.0),
+        ];
+        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+            for buy in [None, Some(Color32::from_black_alpha(32))] {
+                let config = FootprintConfig {
+                    auto_row_height: None,
+                    text_color: theme.ui.text,
+                    ask_step_colors: [buy; 4],
+                    ..Default::default()
+                };
+                let (shapes, _) = paint_themed(&rows, 120.0, &theme, &config);
+                let fills = quads(&shapes);
+                let mut count = 0;
+                for clipped in &shapes {
+                    if let Shape::Text(text) = &clipped.shape
+                        && text.galley.text() == "20"
+                    {
+                        let at = text.pos + text.galley.size() * 0.5;
+                        let fill = theme.chart.bg.blend(color_at(&fills, at).unwrap());
+                        let ink = text.override_text_color.unwrap();
+                        assert!(
+                            crate::theme::contrast(ink, fill) >= 4.5,
+                            "{ink:?} on {fill:?}"
+                        );
+                        count += 1;
+                    }
+                }
+                assert_eq!(count, 2, "one sell and one buy cell in the second quarter");
+            }
+        }
+    }
+
     /// Under the volume step colouring a sell × buy cell is split into a sell half and a buy half.
-    /// On a light chart a half in the weakest quarter needs black text and a half above it white.
+    /// Each half needs ink chosen for its own fill, not its neighbour's.
     /// Rows (sell, buy) 104: 10, 50; 103: 10, 20; 102: 50, 50 (POC); 101: 20, 10; 100: 30, 10. Both
     /// ranges are 10 to 50, so every row but the POC has one half in the weakest quarter and one
     /// above it. White on the weakest sell shade (249, 155, 162) is 2.05:1, on the weakest buy
@@ -5517,7 +5546,7 @@ mod tests {
                 ends += 1;
                 let fill = color_at(&quads, pos2(x, y)).expect("a cell under the number");
                 let ratio = crate::theme::contrast(ink, fill);
-                if ratio < 3.0 {
+                if ratio < 4.5 {
                     unreadable.push((text.galley.text().to_owned(), ink, fill, ratio));
                 }
             }
@@ -5526,7 +5555,7 @@ mod tests {
         assert_eq!(ends, 10, "both ends of every number are painted");
         assert!(
             unreadable.is_empty(),
-            "numbers under 3:1 on their half: {unreadable:?}"
+            "numbers under 4.5:1 on their half: {unreadable:?}"
         );
     }
 
