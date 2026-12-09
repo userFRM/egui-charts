@@ -3357,6 +3357,59 @@ mod tests {
         }
     }
 
+    /// The Range rows of the Symbol tab show the chart's last price source and choose it, as
+    /// Scales and lines does: Ok applies it, layouts save it and undo takes it back. The series
+    /// settings carry the same source, and settings without one keep the chart's.
+    #[test]
+    fn range_price_line_source_is_chosen_in_the_symbol_tab() {
+        use crate::chart::series::SeriesSettings;
+        use crate::model::{ChartType, PriceLineSource};
+        use crate::widget::{ChartLayoutMode, SavedLayout};
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0, 120.0]);
+        chart.set_chart_type(ChartType::Range);
+        chart.main_series_style.price_line_source = PriceLineSource::LastVisible;
+        let mut dialog = SettingsDialog::new();
+        dialog.open(ChartSettingsState::from_chart(&chart));
+        dialog.active_tab = SettingsTab::Symbol;
+        let SettingsAction::Apply(settings) =
+            click_through(&mut dialog, &["Newest bar in view", "Newest bar", "Ok"])
+        else {
+            panic!("Ok must apply the settings");
+        };
+        assert_eq!(
+            settings.scales_and_lines.price_line_source,
+            Some(PriceLineSource::LastBar)
+        );
+        chart.user_action(|chart| settings.apply_to_chart(chart).unwrap());
+        let source = |chart: &crate::widget::Chart| chart.main_series_style.price_line_source;
+        assert_eq!(source(&chart), PriceLineSource::LastBar);
+        let json = SavedLayout::new(ChartLayoutMode::Single, vec![chart.snapshot().unwrap()])
+            .to_json()
+            .unwrap();
+        let mut restored = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        restored
+            .restore(&SavedLayout::from_json(&json).unwrap().charts[0])
+            .unwrap();
+        assert_eq!(source(&restored), PriceLineSource::LastBar);
+        assert!(chart.undo());
+        assert_eq!(source(&chart), PriceLineSource::LastVisible);
+
+        assert_eq!(
+            chart.series_settings().price_line_source,
+            Some(PriceLineSource::LastVisible)
+        );
+        chart.apply_series_settings(&SeriesSettings {
+            price_line_source: Some(PriceLineSource::LastBar),
+            ..chart.series_settings()
+        });
+        assert_eq!(source(&chart), PriceLineSource::LastBar);
+        chart.apply_series_settings(&SeriesSettings {
+            chart_type: ChartType::Range,
+            ..Default::default()
+        });
+        assert_eq!(source(&chart), PriceLineSource::LastBar, "None keeps it");
+    }
+
     /// Time scale controls display a host pattern by its sample, and choose the date, clock,
     /// weekday names and whether an interval change keeps the left edge. Invalid host patterns
     /// stay listed without a formatting panic.
