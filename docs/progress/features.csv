@@ -903,8 +903,8 @@ Terminal,Alerts,Indicator alerts on study plots and declared conditions,incomple
 Terminal,Alerts,Inline alert creation forms in the alerts panel,unverified,host,terminal/src/alerts.rs,
 Terminal,Alerts,Notification: in-app popup when an alert fires,incomplete,host,terminal/src/alerts.rs,3767
 Terminal,Chart settings and themes,Alerts tab,incomplete,host,terminal/src/alerts.rs;terminal/src/studies.rs,3767
-Terminal,Compare and overlay,Compare on a new price scale,unverified,host,terminal/src/compare.rs,
-Terminal,Compare and overlay,Compare symbol,unverified,host,terminal/src/compare.rs,
+Terminal,Compare and overlay,Compare on a new price scale,unverified,host,terminal/src/compare.rs,4750
+Terminal,Compare and overlay,Compare symbol,unverified,host,terminal/src/compare.rs,4750
 Terminal,Crosshair and interaction,"Chart, series and drawing context menus",incomplete,host,terminal/src/drawings.rs;terminal/src/studies.rs;terminal/src/panels.rs;terminal/src/trading.rs;terminal/src/commands.rs,3479
 Terminal,Crosshair and interaction,Hover tooltip and floating data window,incomplete,host,terminal/src/drawings.rs,4034
 Terminal,Datafeed API,Quotes for watchlist and details,incomplete,host,terminal/src/panels.rs,3285

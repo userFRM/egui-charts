@@ -222,9 +222,22 @@ impl Terminal {
             scale,
             ..Default::default()
         });
-        if placement == ComparePlacement::NewPane {
-            let pane = chart.add_pane();
-            chart.move_series_to_pane(id, pane);
+        match placement {
+            ComparePlacement::NewPane => {
+                let pane = chart.add_pane();
+                chart.move_series_to_pane(id, pane);
+            }
+            // Adding a series puts it in the original price pane. Overlay comparisons must
+            // instead join the main series wherever the user moved it, while keeping the
+            // scale selected above.
+            _ => {
+                if let Some(pane) = chart
+                    .series_pane(SeriesId::MAIN)
+                    .filter(|pane| chart.series_pane(id) != Some(*pane))
+                {
+                    chart.move_series_to_pane(id, pane);
+                }
+            }
         }
     }
 
@@ -424,6 +437,79 @@ mod tests {
             assert_eq!(terminal.chart().symbol(), "AAPL");
             assert!(
                 terminal.chart().bars(SeriesId::MAIN) == main,
+                "{placement:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn comparisons_follow_the_main_series_to_its_new_pane() {
+        for placement in [
+            ComparePlacement::SamePercentScale,
+            ComparePlacement::NewPriceScale,
+            ComparePlacement::NewPane,
+        ] {
+            let mut terminal = terminal();
+            settle(&mut terminal);
+            let destination = terminal.chart_mut().add_pane();
+            assert!(terminal.chart_mut().move_series_to_pane(SeriesId::MAIN, destination));
+            let main_scale = terminal.chart().series_scale(SeriesId::MAIN);
+
+            assert!(
+                terminal
+                    .run(Action::Compare(CompareAction::AddSymbol(
+                        "EURUSD".into(),
+                        placement,
+                    )))
+                    .is_none()
+            );
+            settle(&mut terminal);
+
+            let [(id, _)] = <[_; 1]>::try_from(compared(&terminal)).expect("one comparison");
+            let chart = terminal.chart();
+            assert!(!chart.bars(id).is_empty(), "{placement:?} is fed");
+            match placement {
+                ComparePlacement::SamePercentScale => {
+                    assert_eq!(chart.series_pane(id), Some(destination), "{placement:?}");
+                    assert_eq!(chart.series_scale(id), main_scale);
+                    assert!(std::ptr::eq(
+                        chart.series_price_scale(id).unwrap(),
+                        chart.series_price_scale(SeriesId::MAIN).unwrap(),
+                    ));
+                }
+                ComparePlacement::NewPriceScale => {
+                    assert_eq!(chart.series_pane(id), Some(destination), "{placement:?}");
+                    assert_ne!(chart.series_scale(id), main_scale);
+                }
+                ComparePlacement::NewPane => {
+                    let comparison_pane = chart.series_pane(id).unwrap();
+                    assert_ne!(comparison_pane, destination);
+                    assert_ne!(comparison_pane, PaneId::MAIN);
+                }
+                _ => unreachable!(),
+            }
+
+            let close = terminal.chart().bars(id).last().unwrap().close;
+            let rendered = frame(&mut terminal, SIZE, vec![]);
+            let labels: Vec<_> = rendered.painted_texts().collect();
+            if placement == ComparePlacement::SamePercentScale {
+                assert!(labels.iter().any(|text| text.contains('%')), "{labels:?}");
+            } else {
+                // The moved series still gets a price axis in the pane that owns it.
+                assert!(
+                    labels.iter().filter_map(|text| text.replace(',', "").parse::<f64>().ok())
+                        .any(|price| (price - close).abs() < 0.000_05),
+                    "no painted comparison price near {close:.5}: {labels:?}"
+                );
+            }
+
+            // Adding and placing the comparison is one undoable action. Undo removes the
+            // comparison without moving the main series back to its old pane.
+            assert!(terminal.chart_mut().undo());
+            assert!(terminal.chart().series_order(id).is_none(), "{placement:?}");
+            assert_eq!(
+                terminal.chart().series_pane(SeriesId::MAIN),
+                Some(destination),
                 "{placement:?}"
             );
         }
