@@ -70,6 +70,10 @@ pub struct StudyInput {
     /// The choice or toggle input this one applies with and its accepted values (0/1 for a
     /// toggle). An editor hides it under other values and keeps its value. `None` always shows it.
     pub shown_when: Option<(String, Vec<usize>)>,
+    /// The choice or toggle input that makes this one editable and its accepted values (0/1 for
+    /// a toggle). The study settings dialog shows it greyed out under other values and keeps its
+    /// value. `None`, or an id no listed input has, keeps it editable.
+    pub active_when: Option<(String, Vec<usize>)>,
     /// Asked for by the indicator browser before it adds the study. Studies restored from a
     /// layout, a template or the clipboard, or created through the API, keep their values.
     pub confirm: bool,
@@ -93,6 +97,7 @@ impl StudyInput {
             step: None,
             style: false,
             shown_when: None,
+            active_when: None,
             confirm: false,
             text_validator: None,
         }
@@ -144,6 +149,13 @@ impl StudyInput {
         self
     }
 
+    /// Let this input be edited only while `id` holds one of `choices`, with toggles counted as
+    /// 0 or 1; see [`is_active`](Self::is_active).
+    pub fn active_when(mut self, id: impl Into<String>, choices: impl Into<Vec<usize>>) -> Self {
+        self.active_when = Some((id.into(), choices.into()));
+        self
+    }
+
     /// Ask for this input when the study is added from the indicator browser. A
     /// [`Symbol`](InputKind::Symbol) input left empty there reads the chart symbol; the browser
     /// adds the study once one of the confirmed symbol inputs it shows names a symbol.
@@ -182,6 +194,22 @@ impl StudyInput {
             input = parent;
         }
         false
+    }
+
+    /// Whether an editor listing `inputs`, this one among them, lets this input be edited.
+    pub fn is_active(&self, inputs: &[StudyInput]) -> bool {
+        let Some((id, choices)) = &self.active_when else {
+            return true;
+        };
+        match inputs
+            .iter()
+            .find(|input| input.id == *id)
+            .map(|input| &input.value)
+        {
+            Some(InputValue::Choice(choice)) => choices.contains(choice),
+            Some(InputValue::Toggle(on)) => choices.contains(&usize::from(*on)),
+            _ => true,
+        }
     }
 
     /// Check a value against this input's schema. Setters must also validate values.
@@ -425,11 +453,12 @@ macro_rules! input_assign {
 
 #[cfg(feature = "studies")]
 macro_rules! study_inputs {
-    ($this:ident; $($field:ident $([$index:literal])? : $kind:ident($($args:expr),*) $(if $choice:ident $([$choice_index:literal])? in $shown:expr)?),+ $(,)? ; $($changed:ident $(, $previous:ident)? =>)? $after:block) => {
+    ($this:ident; $($field:ident $([$index:literal])? : $kind:ident($($args:expr),*) $(active_when($active:ident, $active_on:expr))? $(if $choice:ident $([$choice_index:literal])? in $shown:expr)?),+ $(,)? ; $($changed:ident $(, $previous:ident)? =>)? $after:block) => {
         fn inputs(&$this) -> Vec<crate::studies::StudyInput> {
             let defaults = Self::default();
             vec![$(crate::studies::inputs::holding(crate::studies::inputs::input_spec!(stringify!($field $([$index])?), $this.$field $([$index])?, $kind($($args),*)))
                 .with_default(crate::studies::inputs::input_spec!(stringify!($field $([$index])?), defaults.$field $([$index])?, $kind($($args),*)).value)
+                $(.active_when(stringify!($active), $active_on))?
                 $(.shown_when(stringify!($choice $([$choice_index])?), $shown))?),+]
         }
 
