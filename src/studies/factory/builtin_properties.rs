@@ -889,6 +889,20 @@ fn degenerate_lengths_and_hostile_bars_are_survivable() {
             })
     };
     for mut study in builtins_with(|k| 12 + 3 * k, |v| v) {
+        // A single candlestick pattern study takes the candle after an unusable bar's own range
+        // as its true range, so its label offsets differ from the series without the bar; only
+        // its Background must match.
+        let tint_only = CandlestickPatterns::single(study.name()).is_some();
+        let values = |study: &mut Box<dyn Indicator>, bars: &[Bar]| {
+            let rows = values(study, bars)?;
+            Some(if tint_only {
+                rows.iter()
+                    .map(|v| IndicatorValue::Multiple(parts(v).into_iter().skip(1).collect()))
+                    .collect()
+            } else {
+                rows
+            })
+        };
         let Some(full) = values(&mut study, &long) else {
             continue;
         };
