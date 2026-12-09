@@ -22,6 +22,8 @@ pub enum PriceSource {
     HLC3,
     /// (Open + High + Low + Close) / 4
     OHLC4,
+    /// (High + Low + Close + Close) / 4, the weighted close
+    HLCC4,
 }
 
 impl PriceSource {
@@ -35,11 +37,13 @@ impl PriceSource {
             Self::HL2 => "HL/2",
             Self::HLC3 => "HLC/3",
             Self::OHLC4 => "OHLC/4",
+            Self::HLCC4 => "HLCC/4",
         }
     }
 
-    /// All available price sources
-    pub fn all() -> [Self; 7] {
+    /// All available price sources, in the order saved choice indices count them: a new
+    /// source is appended, so an index saved earlier keeps its source.
+    pub fn all() -> [Self; 8] {
         [
             Self::Open,
             Self::High,
@@ -48,6 +52,7 @@ impl PriceSource {
             Self::HL2,
             Self::HLC3,
             Self::OHLC4,
+            Self::HLCC4,
         ]
     }
 
@@ -61,6 +66,26 @@ impl PriceSource {
             Self::HL2 => (high + low) / 2.0,
             Self::HLC3 => (high + low + close) / 3.0,
             Self::OHLC4 => (open + high + low + close) / 4.0,
+            Self::HLCC4 => (high + low + close + close) / 4.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PriceSource;
+
+    /// Study choice inputs save an index into `all()`, so the weighted close comes last and
+    /// every earlier index keeps its source.
+    #[test]
+    fn weighted_close_is_appended_after_the_saved_sources() {
+        use PriceSource::*;
+        assert_eq!(
+            PriceSource::all(),
+            [Open, High, Low, Close, HL2, HLC3, OHLC4, HLCC4]
+        );
+        // (10.5 + 2.25 + 5.125 + 5.125) / 4 = 23 / 4.
+        assert_eq!(HLCC4.compute(1.0, 10.5, 2.25, 5.125), 5.75);
+        assert_eq!(HLCC4.label(), "HLCC/4");
     }
 }

@@ -1183,10 +1183,10 @@ mod tests {
         }
     }
 
-    /// Every input of the Order tab is named after the caption drawn for it, in the plain,
-    /// compact, levels and trailing forms, so the accessibility check passes; the time in force
-    /// menu is found and opened by its name. A field added or changed without a name, or tied
-    /// to the wrong caption, fails the check or the list of names.
+    /// Every input of the Order tab and of the depth ladder is named after the caption drawn
+    /// for it, in the plain, compact, levels, trailing and DOM forms, so the accessibility check
+    /// passes; the time in force menu is found and opened by its name. A field added or changed
+    /// without a name, or tied to the wrong caption, fails the check or the list of names.
     #[test]
     fn the_ticket_names_its_fields_in_every_form() {
         use super::super::{Bracket, BracketMode, PresetLevel};
@@ -1207,7 +1207,7 @@ mod tests {
             bool,
             &'a [&'a str],
         );
-        let rows: [Row; 4] = [
+        let rows: [Row; 5] = [
             (
                 "plain",
                 |capabilities| capabilities.brackets = false,
@@ -1270,6 +1270,16 @@ mod tests {
                 false,
                 &["Trailing distance", "Activation price", "Units"],
             ),
+            (
+                "dom",
+                |_| {},
+                OrderTicket {
+                    tab: Tab::Dom,
+                    ..base()
+                },
+                false,
+                &["Quantity"],
+            ),
         ];
         for (row, capabilities, ticket, compact, names) in rows {
             let mut harness = egui_kittest::Harness::builder()
@@ -1301,6 +1311,13 @@ mod tests {
             }
             if compact {
                 continue;
+            }
+            if harness.state().0.tab == Tab::Dom {
+                // The ladder shows its time in force menu under Details.
+                harness
+                    .get_by_role_and_label(Role::Button, "Details")
+                    .click();
+                harness.run();
             }
             harness
                 .get_by_role_and_label(Role::ComboBox, "Time in force")
