@@ -1061,39 +1061,75 @@ mod tests {
     fn builtin_study_template_sets_apply_with_their_studies_and_panes() {
         use crate::studies::InputValue;
 
-        // The set's name, its studies with the offset of their first plot, and the chart's
-        // panes as positions in the set, the price pane first, where the main series leads.
+        // The set's name, its studies with the offset of their first plot and the length of an
+        // average, and the chart's panes as positions in the set, the price pane first, where
+        // the main series leads.
         type Row = (
             &'static str,
-            &'static [(&'static str, isize)],
+            &'static [(&'static str, isize, Option<usize>)],
             &'static [&'static [usize]],
         );
         let expected: [Row; 6] = [
             (
                 "Bill Williams' 3 Lines",
-                &[("Volume", 0), ("Williams Alligator", 8)],
+                &[
+                    ("Volume", 0, None),
+                    ("SMA", 8, Some(13)),
+                    ("SMA", 5, Some(8)),
+                    ("SMA", 3, Some(5)),
+                ],
+                &[&[0, 1, 2, 3]],
+            ),
+            (
+                "Displaced EMA",
+                &[("Volume", 0, None), ("EMA", 5, Some(9))],
                 &[&[0, 1]],
             ),
-            ("Displaced EMA", &[("Volume", 0), ("EMA", 5)], &[&[0, 1]]),
             (
                 "MA Exp Ribbon",
-                &[("Volume", 0), ("MA Ribbon", 0)],
-                &[&[0, 1]],
+                &[
+                    ("Volume", 0, None),
+                    ("EMA", 0, Some(20)),
+                    ("EMA", 0, Some(25)),
+                    ("EMA", 0, Some(30)),
+                    ("EMA", 0, Some(35)),
+                    ("EMA", 0, Some(40)),
+                    ("EMA", 0, Some(45)),
+                    ("EMA", 0, Some(50)),
+                    ("EMA", 0, Some(55)),
+                ],
+                &[&[0, 1, 2, 3, 4, 5, 6, 7, 8]],
             ),
             (
                 "Oscillators",
-                &[("Volume", 0), ("RSI", 0), ("StochRSI", 0), ("CCI", 0)],
+                &[
+                    ("Volume", 0, None),
+                    ("RSI", 0, None),
+                    ("StochRSI", 0, None),
+                    ("CCI", 0, None),
+                ],
                 &[&[0], &[1], &[2], &[3]],
             ),
             (
                 "Swing Trading",
-                &[("Volume", 0), ("BB", 0), ("MACD", 0), ("Stochastic", 0)],
-                &[&[0, 1], &[2], &[3]],
+                &[
+                    ("Volume", 0, None),
+                    ("ZigZag", 0, None),
+                    ("Pivot Points Standard", 0, None),
+                    ("Pivot Points High Low", 0, None),
+                ],
+                &[&[0, 1, 2, 3]],
             ),
             (
                 "Volume Based",
-                &[("Volume", 0), ("OBV", 0), ("MFI", 0)],
-                &[&[0], &[1], &[2]],
+                &[
+                    ("Volume", 0, None),
+                    ("CCI", 0, None),
+                    ("OBV", 0, None),
+                    ("ROC", 0, None),
+                    ("CMF", 0, None),
+                ],
+                &[&[0], &[1], &[2], &[3], &[4]],
             ),
         ];
         let sets = StudyTemplateSet::builtin();
@@ -1113,9 +1149,22 @@ mod tests {
                 .collect();
             let declared: Vec<_> = studies
                 .iter()
-                .map(|&(study, offset)| (study.to_owned(), offset))
+                .map(|&(study, offset, _)| (study.to_owned(), offset))
                 .collect();
             assert_eq!(shown, declared, "{name}");
+            for ((_, study), &(_, _, length)) in chart.indicators().zip(studies) {
+                if let Some(length) = length {
+                    assert_eq!(
+                        study
+                            .inputs()
+                            .iter()
+                            .find(|input| input.id == "period")
+                            .map(|input| &input.value),
+                        Some(&InputValue::Length(length)),
+                        "{name}"
+                    );
+                }
+            }
             let layout: Vec<_> = chart
                 .panes()
                 .into_iter()

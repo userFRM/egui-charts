@@ -133,7 +133,8 @@ impl MARibbon {
         }
     }
     /// Twelve exponential averages of lengths 5 through 60, coloured by their own direction,
-    /// the slowest 3 px wide over a fading fill: the ribbon of the MA Exp Ribbon template.
+    /// the slowest 3 px wide over a fading fill: the ribbon MA Ribbon drew before it opened with
+    /// four averages; saved twelve-plot ribbons restore with it.
     ///
     ///     let _ = egui_charts::studies::MARibbon::exponential();
     pub fn exponential() -> Self {

@@ -13406,49 +13406,36 @@ mod tests {
             &'static [&'static str],
             &'static [&'static [usize]],
         );
+        let three_lines: &[&str] = &["Volume", "SMA", "SMA", "SMA"];
+        let ribbon: &[&str] = &[
+            "Volume", "EMA", "EMA", "EMA", "EMA", "EMA", "EMA", "EMA", "EMA",
+        ];
+        let swing: &[&str] = &[
+            "Volume",
+            "ZigZag",
+            "Pivot Points Standard",
+            "Pivot Points High Low",
+        ];
+        let volume: &[&str] = &["Volume", "CCI", "OBV", "ROC", "CMF"];
         let cases: [Row; 10] = [
-            (
-                "Bill Williams' 3 Lines",
-                &["Volume", "Williams Alligator"],
-                &[&[0, 1]],
-            ),
+            ("Bill Williams' 3 Lines", three_lines, &[&[0, 1, 2, 3]]),
             ("Displaced EMA", &["Volume", "EMA"], &[&[0, 1]]),
-            ("MA Exp Ribbon", &["Volume", "MA Ribbon"], &[&[0, 1]]),
+            ("MA Exp Ribbon", ribbon, &[&[0, 1, 2, 3, 4, 5, 6, 7, 8]]),
             (
                 "Oscillators",
                 &["Volume", "RSI", "StochRSI", "CCI"],
                 &[&[0], &[1], &[2], &[3]],
             ),
-            (
-                "Swing Trading",
-                &["Volume", "BB", "MACD", "Stochastic"],
-                &[&[0, 1], &[2], &[3]],
-            ),
-            (
-                "Volume Based",
-                &["Volume", "OBV", "MFI"],
-                &[&[0], &[1], &[2]],
-            ),
-            (
-                "Williams Alligator",
-                &["Volume", "Williams Alligator"],
-                &[&[0, 1]],
-            ),
+            ("Swing Trading", swing, &[&[0, 1, 2, 3]]),
+            ("Volume Based", volume, &[&[0], &[1], &[2], &[3], &[4]]),
+            ("Williams Alligator", three_lines, &[&[0, 1, 2, 3]]),
             (
                 "Moving average ribbon",
-                &["Volume", "MA Ribbon"],
-                &[&[0, 1]],
+                ribbon,
+                &[&[0, 1, 2, 3, 4, 5, 6, 7, 8]],
             ),
-            (
-                "Swing trading",
-                &["Volume", "BB", "MACD", "Stochastic"],
-                &[&[0, 1], &[2], &[3]],
-            ),
-            (
-                "Volume analysis",
-                &["Volume", "OBV", "MFI"],
-                &[&[0], &[1], &[2]],
-            ),
+            ("Swing trading", swing, &[&[0, 1, 2, 3]]),
+            ("Volume analysis", volume, &[&[0], &[1], &[2], &[3], &[4]]),
         ];
         for (name, studies, panes) in cases {
             app.handle_top_toolbar(

@@ -2,10 +2,11 @@
 
 use crate::model::Timeframe;
 use crate::studies::{
-    BollingerBands, CCI, ConfiguredStudy, EMA, Indicator, IndicatorFactory, InputValue, MACD,
-    MARibbon, MoneyFlowIndex, OnBalanceVolume, RSI, Stochastic, StochasticRSI, StudyInput,
-    StudyScale, StudySettings, TechnicalRatings, Volume, WilliamsAlligator,
+    CCI, ChaikinMoneyFlow, ConfiguredStudy, EMA, Indicator, IndicatorFactory, InputValue, MARibbon,
+    OnBalanceVolume, PivotPoints, PivotPointsHighLow, RSI, RateOfChange, SMA, StochasticRSI,
+    StudyInput, StudyScale, StudySettings, TechnicalRatings, Volume, ZigZag, palette,
 };
+use egui::Color32;
 
 /// Serializable inputs and presentation of one study. Hosts may resolve `name` through their
 /// own study factory when they supply custom studies.
@@ -139,29 +140,55 @@ impl StudyTemplateSet {
     /// beside the user's own sets and apply as it applies those, for example with
     /// `Chart::apply_chosen_study_template_set`:
     ///
-    /// - "Bill Williams' 3 Lines": [`WilliamsAlligator`].
+    /// - "Bill Williams' 3 Lines": three [`SMA`]s of 13, 8 and 5 bars drawn 8, 5 and 3 bars
+    ///   ahead.
     /// - "Displaced EMA": an [`EMA`] drawn 5 bars ahead.
-    /// - "MA Exp Ribbon": [`MARibbon::exponential`].
+    /// - "MA Exp Ribbon": eight [`EMA`]s of 20 to 55 bars in steps of 5.
     /// - "Oscillators": [`RSI`], [`StochasticRSI`] and [`CCI`].
-    /// - "Swing Trading": [`BollingerBands`], [`MACD`] and [`Stochastic`].
-    /// - "Volume Based": [`OnBalanceVolume`] and [`MoneyFlowIndex`].
+    /// - "Swing Trading": [`ZigZag`], [`PivotPoints`] and [`PivotPointsHighLow`].
+    /// - "Volume Based": [`CCI`], [`OnBalanceVolume`], [`RateOfChange`] and
+    ///   [`ChaikinMoneyFlow`].
     ///
     /// Each set starts with a [`Volume`] study, so that applying it keeps the chart's volume,
-    /// and its studies take their default inputs, apart from the displaced EMA's offset. The
-    /// overlays are drawn on the price pane and every other study has a pane of its own. No set
-    /// keeps a symbol or an interval.
+    /// and its studies take their default inputs, apart from the displaced averages' offsets and
+    /// the averages' lengths and colours. The overlays are drawn on the price pane and every
+    /// other study has a pane of its own. No set keeps a symbol or an interval.
     pub fn builtin() -> Vec<(&'static str, Self)> {
-        let mut displaced = ConfiguredStudy::new(Box::new(EMA::default()));
-        displaced
-            .set_input("plot_offset", InputValue::Integer(5))
-            .expect("an EMA reads a price, so it takes an offset");
+        let displaced = |study: Box<dyn Indicator>, offset: i32| -> Box<dyn Indicator> {
+            let mut study = ConfiguredStudy::new(study);
+            study
+                .set_input("plot_offset", InputValue::Integer(offset))
+                .expect("a moving average reads a price, so it takes an offset");
+            Box::new(study)
+        };
+        // The jaw, teeth and lips of the Alligator, drawn with plain moving averages.
+        let three_lines = [
+            (13, 8, palette::ACCENT),
+            (8, 5, palette::PINK),
+            (5, 3, Color32::from_rgb(102, 187, 106)),
+        ]
+        .map(|(length, offset, color)| {
+            displaced(Box::new(SMA::new(length).with_color(color)), offset)
+        });
+        // Fastest first, from yellow to red.
+        let ribbon = [
+            (20, Color32::from_rgb(246, 195, 9)),
+            (25, Color32::from_rgb(246, 169, 9)),
+            (30, Color32::from_rgb(246, 143, 10)),
+            (35, Color32::from_rgb(246, 117, 10)),
+            (40, Color32::from_rgb(246, 90, 11)),
+            (45, Color32::from_rgb(246, 64, 11)),
+            (50, Color32::from_rgb(246, 38, 12)),
+            (55, Color32::from_rgb(246, 12, 12)),
+        ]
+        .map(|(length, color)| Box::new(EMA::new(length).with_color(color)) as Box<dyn Indicator>);
         let sets: [(&'static str, Vec<Box<dyn Indicator>>); 6] = [
+            ("Bill Williams' 3 Lines", three_lines.into()),
             (
-                "Bill Williams' 3 Lines",
-                vec![Box::new(WilliamsAlligator::default())],
+                "Displaced EMA",
+                vec![displaced(Box::new(EMA::default()), 5)],
             ),
-            ("Displaced EMA", vec![Box::new(displaced)]),
-            ("MA Exp Ribbon", vec![Box::new(MARibbon::exponential())]),
+            ("MA Exp Ribbon", ribbon.into()),
             (
                 "Oscillators",
                 vec![
@@ -173,16 +200,18 @@ impl StudyTemplateSet {
             (
                 "Swing Trading",
                 vec![
-                    Box::new(BollingerBands::default()),
-                    Box::new(MACD::default()),
-                    Box::new(Stochastic::default()),
+                    Box::new(ZigZag::default()),
+                    Box::new(PivotPoints::default()),
+                    Box::new(PivotPointsHighLow::default()),
                 ],
             ),
             (
                 "Volume Based",
                 vec![
+                    Box::new(CCI::default()),
                     Box::new(OnBalanceVolume::default()),
-                    Box::new(MoneyFlowIndex::default()),
+                    Box::new(RateOfChange::default()),
+                    Box::new(ChaikinMoneyFlow::default()),
                 ],
             ),
         ];
@@ -3779,18 +3808,6 @@ mod tests {
     /// restore without those inputs, and Parabolic SAR, saved with two identical plots, with one.
     #[test]
     fn templates_saved_before_symbol_and_offset_restore_unchanged() {
-        let ribbon = StudyTemplateSet::builtin_named("MA Exp Ribbon").unwrap();
-        assert_eq!(
-            ribbon
-                .studies
-                .iter()
-                .find(|study| study.name == "MA Ribbon")
-                .unwrap()
-                .create()
-                .unwrap()
-                .line_count(),
-            12
-        );
         let factory = IndicatorFactory::new();
         // Two bars per session over more than 52 weeks warm up every saved study.
         let bars: Vec<_> = (0..800)
