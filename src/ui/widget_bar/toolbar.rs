@@ -192,6 +192,13 @@ pub struct WidgetBar {
     pub widgets: Vec<WidgetBarWidget>,
     /// Active host widget. Selecting a built-in entry clears it, and vice versa.
     pub active_widget: Option<u64>,
+    /// Host entries that switch something the host shows outside the bar's panel, such as an
+    /// editor below the chart, by id, with whether it is shown. Such an entry is drawn selected
+    /// while its value is `true`, beside the active entry, and a click on it returns
+    /// [`WidgetBarAction::WidgetClicked`] without changing [`active_icon`](Self::active_icon) or
+    /// [`active_widget`](Self::active_widget); the host shows or hides what it switches and
+    /// updates the value. Empty by default.
+    pub switches: HashMap<u64, bool>,
     /// Badge counts keyed by built-in bar entry.
     pub notification_counts: std::collections::HashMap<RightBarIcon, u32>,
     /// Controls the host hid.
@@ -207,6 +214,7 @@ impl std::fmt::Debug for WidgetBar {
             .field("active_icon", &self.active_icon)
             .field("widgets", &self.widgets)
             .field("active_widget", &self.active_widget)
+            .field("switches", &self.switches)
             .field("notification_counts", &self.notification_counts)
             .field("hidden", &self.hidden)
             .finish_non_exhaustive()
@@ -237,6 +245,7 @@ impl Default for WidgetBar {
             active_icon: None,
             widgets: Vec::new(),
             active_widget: None,
+            switches: HashMap::new(),
             notification_counts: std::collections::HashMap::new(),
             hidden: HashSet::new(),
             panels: HashMap::new(),
@@ -393,7 +402,8 @@ impl WidgetBar {
                                 id,
                                 &widget.icon,
                                 &widget.tooltip,
-                                self.active_widget == Some(widget.id),
+                                self.active_widget == Some(widget.id)
+                                    || self.switches.get(&widget.id) == Some(&true),
                                 0,
                                 false,
                                 rect.center().x,
@@ -444,6 +454,7 @@ impl WidgetBar {
                 };
                 self.active_widget = None;
             }
+            WidgetBarAction::WidgetClicked(id) if self.switches.contains_key(&id) => {}
             WidgetBarAction::WidgetClicked(id) => {
                 self.active_widget = if self.active_widget == Some(id) {
                     None
@@ -957,6 +968,32 @@ mod tests {
                         (active_icon, active_widget)
                     );
                 }
+                // A switch entry reports its clicks and is drawn selected beside the active ones.
+                bar.switches.insert(7, false);
+                bar.active_widget = Some(42);
+                bar.active_icon = Some(RightBarIcon::Alerts);
+                let pos = icons[3].center();
+                frame(&mut bar, vec![Event::PointerMoved(pos)]);
+                frame(&mut bar, vec![button(pos, true)]);
+                let (got, ..) = frame(&mut bar, vec![button(pos, false)]);
+                assert_eq!(got, WidgetBarAction::WidgetClicked(7));
+                assert_eq!(
+                    (bar.active_icon, bar.active_widget),
+                    (Some(RightBarIcon::Alerts), Some(42))
+                );
+                bar.switches.insert(7, true);
+                let (_, shapes, _) = frame(&mut bar, vec![Event::PointerGone]);
+                for icon in [icons[0], icons[3]] {
+                    assert!(
+                        shapes.iter().any(|s| matches!(&s.shape,
+                            Shape::Rect(r) if r.fill == selected_fill
+                                && r.rect.contains(icon.center()))),
+                        "selected {icon:?}"
+                    );
+                }
+                bar.switches.clear();
+                bar.active_icon = None;
+                bar.active_widget = None;
                 let pos = icons[0].center();
                 frame(&mut bar, vec![Event::PointerMoved(pos)]);
                 frame(&mut bar, vec![button(pos, true)]);
