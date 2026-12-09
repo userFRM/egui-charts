@@ -1562,8 +1562,8 @@ impl StudyTemplate {
                 changed = true;
             }
         }
-        // Wedges saved before their price path draw none and nothing in progress; hidden, the
-        // path keeps the styles it takes once shown.
+        // Wedges saved before their price path draw none and nothing in progress, and keep every
+        // mark and their New pattern rule; hidden, the path keeps the styles it takes once shown.
         if builtin_source
             && matches!(study, "Rising Wedge" | "Falling Wedge")
             && declares("in_progress")
@@ -1572,6 +1572,11 @@ impl StudyTemplate {
             template
                 .inputs
                 .push(("in_progress".to_owned(), InputValue::Toggle(false)));
+            if !has("legacy_drawings") {
+                template
+                    .inputs
+                    .push(("legacy_drawings".to_owned(), InputValue::Toggle(true)));
+            }
             let settings = &mut template.settings;
             if (4..6).contains(&settings.plots.len()) {
                 let declared = crate::studies::RisingWedge::default();
@@ -2050,11 +2055,14 @@ impl StudyTemplate {
                 changed = true;
             }
             // Saves from before tolerance and depth measured the formation's height, and cups
-            // broke out on their handle's line, keep the price measure and the rim.
+            // broke out on their handle's line, keep the price measure and the rim; those from
+            // before the outer path legs, early pennant targets, hidden marks and the current New
+            // pattern rule keep their drawings and alerts.
             for (id, earlier) in [
                 ("price_tolerance", InputValue::Toggle(true)),
                 ("handle_line", InputValue::Toggle(false)),
                 ("held_boundaries", InputValue::Toggle(false)),
+                ("legacy_drawings", InputValue::Toggle(true)),
             ] {
                 if declares(id) && !has(id) {
                     template.inputs.push((id.to_owned(), earlier));

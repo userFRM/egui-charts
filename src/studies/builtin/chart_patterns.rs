@@ -297,7 +297,7 @@ pub enum FormationStatus {
     /// A formation whose last point is not yet a pivot, the most extreme bar since the pivot
     /// before standing in for it, and for a flag or pennant possibly its fourth point too: it
     /// moves or disappears with later bars, never confirms or marks a bar, and raises New pattern
-    /// only.
+    /// only, and with `legacy_drawings` on no alert at all.
     InProgress,
 }
 
@@ -322,7 +322,8 @@ pub struct Formation {
     /// or for a double or triple top or bottom or a head and shoulders from the pivot before
     /// its first anchor, through its anchors, a cup's rims and low joined by a curve sampled at
     /// up to 8 bars per side, and for a double or triple top or bottom or a head and shoulders
-    /// that broke out, on to its breakout boundary on the breakout bar.
+    /// that broke out, on to its breakout boundary on the breakout bar. With `legacy_drawings`
+    /// on, as studies saved before restore, from `trend_start` through the anchors only.
     pub path: Vec<(usize, f64)>,
     /// Boundary segments as bar index and price at each end. They end at the breakout bar, the
     /// failure bar for a failure before breakout, or the last bar while developing. A cup bounded
@@ -388,6 +389,12 @@ struct Config {
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
     /// progress and every intersecting formation is drawn.
     original_calculation: bool,
+    /// Whether drawings and New pattern follow studies saved before the price path ran on past the
+    /// anchors: the path joins `trend_start` and the anchors only, a pennant draws no target before
+    /// its breakout, every breakout is marked whatever the display filters draw, and New pattern
+    /// is raised when the last pivot of a new formation becomes known. Studies saved before
+    /// restore with it on.
+    legacy_drawings: bool,
 }
 
 impl Config {
@@ -431,6 +438,7 @@ impl Config {
             handle_line: true,
             held_boundaries: true,
             original_calculation: false,
+            legacy_drawings: false,
         }
     }
 
@@ -532,6 +540,9 @@ struct Candidate {
     /// The pivot before the first anchor of a double or triple top or bottom or a head and
     /// shoulders, where its path starts; `None` for other kinds or when no pivot precedes it.
     before: Option<Swing>,
+    /// Whether the path joins `trend` and the anchors only, without `before`, a cup's curve or
+    /// the leg to the neckline, as studies saved before those were drawn restore.
+    legacy_path: bool,
     /// Index of the anchor the drawn boundaries start at.
     from: usize,
     upper: Line,
@@ -639,16 +650,19 @@ impl Candidate {
             boundaries.push([(left.index, rim), (right.index, rim)]);
         }
         let anchors: Vec<_> = self.anchors.iter().map(|p| (p.index, p.price)).collect();
+        let before = self.before.filter(|_| !self.legacy_path);
         let mut path: Vec<_> = self
             .trend
-            .or(self.before)
+            .or(before)
             .map(|p| (p.index, p.price))
             .into_iter()
             .collect();
-        if matches!(
-            self.kind,
-            FormationKind::CupAndHandle | FormationKind::InvertedCupAndHandle
-        ) {
+        if !self.legacy_path
+            && matches!(
+                self.kind,
+                FormationKind::CupAndHandle | FormationKind::InvertedCupAndHandle
+            )
+        {
             let (left, low, right) = (anchors[0], anchors[1], anchors[2]);
             path.extend(curve(low, left).into_iter().rev());
             path.extend(curve(low, right).into_iter().skip(1));
@@ -762,6 +776,7 @@ fn flag(
         anchors: w,
         trend: None,
         before: None,
+        legacy_path: config.legacy_drawings,
         from: 1,
         upper,
         lower,
@@ -925,6 +940,7 @@ fn channel(
         anchors: w,
         trend: None,
         before: None,
+        legacy_path: config.legacy_drawings,
         from: 0,
         upper,
         lower,
@@ -1132,6 +1148,7 @@ fn multiple(
             [w[w.len() - 1].price, f64::NAN]
         },
         before: pivots.len().checked_sub(w.len() + 1).map(|i| pivots[i]),
+        legacy_path: config.legacy_drawings,
         anchors: w,
         trend,
         from: 0,
@@ -1216,6 +1233,7 @@ fn head_and_shoulders(config: &Config, pivots: &VecDeque<Swing>, top: bool) -> O
             [right.price, f64::NAN]
         },
         before: pivots.len().checked_sub(w.len() + 1).map(|i| pivots[i]),
+        legacy_path: config.legacy_drawings,
         anchors: w,
         trend,
         from: 1,
@@ -1325,6 +1343,7 @@ fn cup(
         anchors: w,
         trend,
         before: None,
+        legacy_path: config.legacy_drawings,
         from: 0,
         upper,
         lower,
@@ -1438,7 +1457,8 @@ struct Tracked {
 struct Events {
     /// One bit per kind that broke out bullish and bearish.
     marks: [u32; 2],
-    /// A formation was drawn for the first time: found, or in progress.
+    /// A formation was drawn for the first time: found, or in progress; with `legacy_drawings`, a
+    /// formation was found.
     found: bool,
     failed: bool,
     reached: bool,
@@ -1616,7 +1636,10 @@ impl State {
                         PatternDirection::Bullish => candidate.upper.at(seq),
                         PatternDirection::Bearish => candidate.lower.at(seq),
                     };
-                    if candidate.kind.crosses_neckline() && neckline.is_finite() {
+                    if !candidate.legacy_path
+                        && candidate.kind.crosses_neckline()
+                        && neckline.is_finite()
+                    {
                         formation.path.push((index, neckline));
                     }
                     if reached {
@@ -1641,9 +1664,10 @@ impl State {
                 }
             }
         }
-        if rules.kinds[..scope.kinds().len()]
-            .iter()
-            .any(|c| c.in_progress && !c.original_calculation)
+        if !rules.swing.legacy_drawings
+            && rules.kinds[..scope.kinds().len()]
+                .iter()
+                .any(|c| c.in_progress && !c.original_calculation)
         {
             for formation in self.in_progress(rules, scope, enabled) {
                 let slot = scope.kinds().iter().position(|&k| k == formation.kind);
@@ -1691,7 +1715,9 @@ impl State {
             }
             self.used[slot] = Some(last);
             let a = &candidate.anchors;
-            detected |= self.announce(slot, [a[0].index, a[1].index, a[a.len() - 2].index]);
+            // Studies saved before raise New pattern for every formation found.
+            detected |= rules.swing.legacy_drawings
+                || self.announce(slot, [a[0].index, a[1].index, a[a.len() - 2].index]);
             self.pending.push(candidate);
             if self.pending.len() > limit {
                 self.pending.remove(0);
@@ -1961,6 +1987,12 @@ impl State {
 /// beyond its right shoulder; studies saved before restore with it off, and the original
 /// calculation never applies it.
 ///
+/// With `legacy_drawings` on, as studies saved before the outer legs and the current New pattern
+/// rule restore (it is never shown), a formation's price path runs from `trend_start` through its
+/// anchors only, a pennant draws no target before its breakout, every breakout is marked whatever
+/// the display filters draw, and New pattern is raised on the bar the last pivot of a new
+/// formation becomes known, never for a formation in progress.
+///
 /// # Outputs
 ///
 /// Line 0 marks a bullish confirmation at the low of its bar, line 1 a bearish one at the
@@ -2094,6 +2126,7 @@ impl ChartPatterns {
                 rules.kinds[slot] = Config {
                     in_progress: c.in_progress,
                     recent: c.recent,
+                    legacy_drawings: c.legacy_drawings,
                     ..Config::of(Scope::One(kind))
                 };
             }
@@ -2210,9 +2243,9 @@ impl ChartPatterns {
             .copied()
             .unwrap_or(0);
         // Formations the display filters hide leave no mark; one no longer held is marked only
-        // while every formation is drawn.
+        // while every formation is drawn. Studies saved before mark every breakout.
         #[cfg(feature = "drawings")]
-        if line < 2 {
+        if line < 2 && !self.config.legacy_drawings {
             if let Ok(at) = self.mark_filter.binary_search_by_key(&bar, |&(b, ..)| b) {
                 let (_, drawn, undrawn) = self.mark_filter[at];
                 bits &= if self.pattern_filter == 0 {
@@ -2512,6 +2545,17 @@ impl Indicator for ChartPatterns {
             c.original_calculation,
             d.original_calculation,
         )));
+        // Studies saved before the outer legs, early pennant targets, hidden marks and the current
+        // New pattern rule restore with it on; it is never shown.
+        inputs.push(
+            toggle(
+                "legacy_drawings",
+                "Legacy drawings and alerts",
+                c.legacy_drawings,
+                d.legacy_drawings,
+            )
+            .shown_when("legacy_drawings", Vec::new()),
+        );
         inputs.push(toggle("recent", "Latest 600 bars only", c.recent, d.recent));
         // A study of one formation has no toggle to switch it off.
         if combined {
@@ -2567,6 +2611,7 @@ impl Indicator for ChartPatterns {
             ("original_calculation", InputValue::Toggle(on)) => {
                 self.config.original_calculation = on;
             }
+            ("legacy_drawings", InputValue::Toggle(on)) => self.config.legacy_drawings = on,
             (_, InputValue::Toggle(on)) => {
                 let slot = id
                     .strip_prefix("patterns[")
@@ -2815,7 +2860,7 @@ impl Indicator for ChartPatterns {
                         [Some(upper[1].1 + height), Some(lower[1].1 - height)]
                     }
                     // A pennant projects its pole from its breakout line before it breaks out.
-                    (Developing, Some(direction)) if pennant => {
+                    (Developing, Some(direction)) if pennant && !rules.swing.legacy_drawings => {
                         let pole = (formation.anchors[1].1 - formation.anchors[0].1).abs();
                         let target = match direction {
                             PatternDirection::Bullish => formation.boundaries[0][1].1 + pole,
@@ -4641,6 +4686,7 @@ mod tests {
                     "second_top",
                     "price_tolerance",
                     "original_calculation",
+                    "legacy_drawings",
                     "recent",
                 ] as &[&str],
             ),
@@ -4652,6 +4698,7 @@ mod tests {
                     "rollback",
                     "in_progress",
                     "original_calculation",
+                    "legacy_drawings",
                     "recent",
                 ],
             ),
@@ -4665,6 +4712,7 @@ mod tests {
                     "intermediate_tolerance",
                     "price_tolerance",
                     "original_calculation",
+                    "legacy_drawings",
                     "recent",
                 ],
             ),
@@ -6054,5 +6102,80 @@ mod tests {
                 assert_eq!(marked, expected, "{kind:?}");
             }
         }
+    }
+
+    /// Studies saved before the outer path legs, early pennant targets, hidden marks and New
+    /// pattern on first drawing restore drawing and alerting as they did: a double top's path joins
+    /// its anchors only, a pennant draws no target before its breakout, and a Bull Flag shown with
+    /// Patterns Only awaiting keeps its mark once it reached its target and raises New pattern
+    /// when it is found, not while it is in progress.
+    #[test]
+    fn saves_before_the_outer_legs_keep_their_drawings_and_alerts() {
+        use crate::studies::StudyTemplate;
+        // Saves captured on origin/main 14d943a31: each study's inputs, with the settings every
+        // chart pattern study saved there.
+        let settings = r#"{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ChartPatterns.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dashed","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[0,1,2,3,4,5],"price_line_plots":[],"plot_variants":[[],[],[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]}"#;
+        let restore = |name: &str, inputs: &str| {
+            let saved: StudyTemplate = serde_json::from_str(&format!(
+                r#"{{"name":"{name}","inputs":{inputs},"settings":{settings},"visible":true,"scale":"Main"}}"#
+            ))
+            .unwrap();
+            saved.create().unwrap()
+        };
+        let new_pattern = |study: &dyn Indicator, bars: &[Bar]| -> Vec<usize> {
+            (0..bars.len())
+                .filter(|&bar| study.alert_condition(0, bar) == Some(true))
+                .collect()
+        };
+
+        // Three-bar pivots without a trend rule: the path skips the pivot before and the leg to
+        // the neckline, and the formation is new once its last top is a pivot.
+        let mut double = restore(
+            "Double Top",
+            r#"[["pattern_filter",{"Choice":0}],["price_targets",{"Choice":0}],["strength",{"Length":3}],["min_length",{"Length":10}],["max_length",{"Length":200}],["tolerance",{"Number":10.0}],["in_progress",{"Toggle":true}],["depth",{"Number":3.0}],["trend_height",{"Number":0.0}],["second_top",{"Choice":0}],["price_tolerance",{"Toggle":false}],["original_calculation",{"Toggle":false}],["recent",{"Toggle":true}]]"#,
+        );
+        let bars = path(&DOUBLE_TOP_TREND);
+        double.calculate(&bars);
+        #[cfg(feature = "drawings")]
+        {
+            let legs: Vec<Vec<_>> = (0..double.drawings().len())
+                .filter(|&i| double.drawing_plot(i) == Some(4))
+                .map(|i| {
+                    let points = &double.drawings()[i].chart_points;
+                    points.iter().map(|p| (p.bar_idx, p.price)).collect()
+                })
+                .collect();
+            assert_eq!(
+                legs,
+                [
+                    [(10.0, 120.0), (15.0, 105.0)],
+                    [(15.0, 105.0), (20.0, 119.0)]
+                ]
+            );
+        }
+        assert_eq!(new_pattern(double.as_ref(), &bars), [23]);
+
+        let mut pennant = restore(
+            "Bull Pennant",
+            r#"[["pattern_filter",{"Choice":0}],["price_targets",{"Choice":0}],["strength",{"Length":3}],["min_length",{"Length":8}],["max_length",{"Length":600}],["pole",{"Number":5.0}],["deviation",{"Number":10.0}],["rollback",{"Number":50.0}],["in_progress",{"Toggle":true}],["original_calculation",{"Toggle":false}],["recent",{"Toggle":true}]]"#,
+        );
+        pennant.calculate(&path(&[105.0, 100.0, 130.0, 116.0, 126.0, 119.0, 122.0]));
+        #[cfg(feature = "drawings")]
+        {
+            let plots: Vec<_> = (0..pennant.drawings().len())
+                .filter_map(|i| pennant.drawing_plot(i))
+                .collect();
+            assert!(plots.contains(&2) && !plots.contains(&3), "{plots:?}");
+        }
+
+        let mut flag = restore(
+            "Bull Flag",
+            r#"[["pattern_filter",{"Choice":2}],["price_targets",{"Choice":0}],["strength",{"Length":3}],["min_length",{"Length":8}],["max_length",{"Length":600}],["pole",{"Number":5.0}],["deviation",{"Number":10.0}],["rollback",{"Number":50.0}],["in_progress",{"Toggle":true}],["original_calculation",{"Toggle":false}],["recent",{"Toggle":true}]]"#,
+        );
+        let bars = path(&[BULL_FLAG.as_slice(), &[160.0]].concat());
+        flag.calculate(&bars);
+        assert_eq!(flag.plot_text(0, 28).as_deref(), Some("BF"));
+        assert_eq!(flag.plot_tooltip(0, 28).as_deref(), Some("Bull Flag"));
+        assert_eq!(new_pattern(flag.as_ref(), &bars), [28]);
     }
 }

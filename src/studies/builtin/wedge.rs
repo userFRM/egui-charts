@@ -55,11 +55,13 @@
 //! and again when its first, second or next-to-last pivot changes, Pattern failed and Target
 //! reached when those outcomes are known (an Indefinable one raises neither) and Pattern breakout
 //! on the breakout bar; display filters change none of them, and a breakout whose wedge Patterns
-//! hides draws no mark or name. Numerical outputs remain causal in
-//! either presentation. Bars with a non-finite high, low or close are skipped. The defaults are 5
-//! bars on each side of a pivot, 2 touches, a convergence of 10 percent, at most 100 bars, 5
-//! confirmed wedges, Patterns and Price targets All, and In Progress, Latest 600 bars only and
-//! Require closes inside the boundaries on.
+//! hides draws no mark or name. Wedges saved before restore with In Progress off, their price path
+//! hidden and the hidden `legacy_drawings` input on, which marks and names every breakout whatever
+//! Patterns draws and raises New pattern each time a wedge is found. Numerical outputs remain
+//! causal in either presentation. Bars with a non-finite high, low or close are skipped. The
+//! defaults are 5 bars on each side of a pivot, 2 touches, a convergence of 10 percent, at most
+//! 100 bars, 5 confirmed wedges, Patterns and Price targets All, and In Progress, Latest 600 bars
+//! only and Require closes inside the boundaries on.
 
 use super::chart_patterns::FormationStatus;
 use super::swings::{Swing, Swings};
@@ -143,6 +145,9 @@ pub struct Wedge<const RISING: bool> {
     price_targets: PriceTargets,
     recent: bool,
     held_boundaries: bool,
+    /// Whether marks and New pattern follow wedges saved before: every breakout is marked
+    /// whatever Patterns draws, and New pattern is raised each time a wedge is found.
+    legacy_drawings: bool,
     events: Vec<Events>,
     values: IndicatorValues,
     stepper: Stepper<State>,
@@ -293,6 +298,7 @@ impl<const RISING: bool> Wedge<RISING> {
             price_targets: PriceTargets::All,
             recent: true,
             held_boundaries: true,
+            legacy_drawings: false,
             events: Vec::new(),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
@@ -628,6 +634,7 @@ impl<const RISING: bool> Wedge<RISING> {
         #[cfg(feature = "drawings")]
         {
             self.draw_pattern
+                && !self.legacy_drawings
                 && self.pattern_filter != PatternFilter::All
                 && self.drawn_breakouts.binary_search(&bar).is_err()
         }
@@ -675,7 +682,9 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
             ]
         ) if draw_pattern in [1],
         recent: toggle("Latest 600 bars only"),
-        held_boundaries: toggle("Require closes inside the boundaries")
+        held_boundaries: toggle("Require closes inside the boundaries"),
+        // Wedges saved before hidden marks and the current New pattern rule restore with it on.
+        legacy_drawings: toggle("Legacy drawings and alerts") if legacy_drawings in Vec::new()
     ; {});
 
     fn name(&self) -> &str {
@@ -808,7 +817,8 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                             || Self::closes_inside(candidate, &state.closes, newest)
                     });
                 if let Some(key) = state.candidate.as_ref().map(|c| identity(&c.anchors)) {
-                    event.found = state.announce(key);
+                    // Wedges saved before raise New pattern each time one is found.
+                    event.found = self.legacy_drawings || state.announce(key);
                 }
             }
             let mut row = [f64::NAN; 6];
@@ -901,7 +911,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                 && state.candidate.is_none()
                 && let Some(preview) = self.in_progress_wedge(state, cutoff)
             {
-                event.found |= state.announce(identity(&preview.anchors));
+                event.found |= !self.legacy_drawings && state.announce(identity(&preview.anchors));
                 #[cfg(feature = "drawings")]
                 {
                     state.preview = Some(preview);
@@ -1676,6 +1686,12 @@ mod tests {
                 2,
                 true,
             ),
+            // The same save with Patterns Only awaiting.
+            (
+                r#"{"name":"Rising Wedge","inputs":[["left",{"Length":1}],["right",{"Length":1}],["touches",{"Length":2}],["convergence",{"Length":0}],["max_bars",{"Length":100}],["history",{"Length":5}],["draw_pattern",{"Toggle":true}],["pattern_filter",{"Choice":2}],["price_targets",{"Choice":3}],["recent",{"Toggle":false}],["held_boundaries",{"Toggle":false}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/type.RisingWedge.html","plots":[{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[76,175,80,255],"width":2.0,"pattern":"Solid","plot_type":"Line","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Dotted","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[2,3],"price_line_plots":[],"plot_variants":[[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#,
+                2,
+                true,
+            ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(literal).unwrap();
             // Pane identities have no saved styles; their omitted inputs migrate independently.
@@ -1853,10 +1869,16 @@ mod tests {
                     assert_eq!(touch_input.default, InputValue::Length(2));
                     assert!(inputs.iter().any(|i| i.id == "draw_pattern"
                         && i.value == InputValue::Toggle(expected_draw_pattern)));
+                    // Patterns restores as saved, All where the save omits it.
+                    let patterns = saved
+                        .inputs
+                        .iter()
+                        .find(|(id, _)| id == "pattern_filter")
+                        .map_or(InputValue::Choice(0), |(_, value)| value.clone());
                     assert!(
                         inputs
                             .iter()
-                            .any(|i| i.id == "pattern_filter" && i.value == InputValue::Choice(0))
+                            .any(|i| i.id == "pattern_filter" && i.value == patterns)
                     );
                     assert!(
                         inputs
@@ -1892,6 +1914,12 @@ mod tests {
                             assert!(study.drawing_replaces_plot(0));
                             assert!(study.drawing_replaces_plot(1));
                         }
+                        // A wedge that reached its target on bar 11 keeps its named mark,
+                        // whichever wedges Patterns draws.
+                        study.calculate(&flat_bars(&[
+                            12.0, 10.0, 15.0, 20.0, 17.0, 14.0, 19.0, 23.0, 21.0, 20.0, 17.5, 10.0,
+                        ]));
+                        assert_eq!(study.plot_text(2, 10).as_deref(), Some(study.name()));
                         let mut long_closes = vec![
                             12.0, 10.0, 15.0, 20.0, 17.0, 14.0, 19.0, 23.0, 21.0, 20.0, 17.5,
                         ];
@@ -1914,9 +1942,11 @@ mod tests {
                             12.0, 10.0, 15.0, 20.0, 17.0, 14.0, 19.0, 23.0, 21.0, 25.0, 26.0,
                         ]);
                         study.calculate(&failed);
+                        // Only Patterns All draws a wedge that failed before its breakout.
                         #[cfg(feature = "drawings")]
                         {
-                            assert_eq!(earlier(&*study), 2);
+                            let all = patterns == InputValue::Choice(0);
+                            assert_eq!(earlier(&*study), if all { 2 } else { 0 });
                             assert!(
                                 !study
                                     .drawings()
