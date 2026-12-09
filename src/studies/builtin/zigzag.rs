@@ -90,8 +90,8 @@ pub struct ZigZagPivot {
 /// - Labels show each pivot's price and its change from the previous pivot in parentheses, as a
 ///   price difference or a percentage, with the volume of the leg that ends at it on a second
 ///   line, written with the precision chosen in the study's settings or else the instrument's
-///   volume decimals. The legs whose ends can still move, from the pivot before the last
-///   confirmed one on, are drawn dashed.
+///   volume decimals. Labels above highs are green and below lows red. The legs whose ends can
+///   still move, from the pivot before the last confirmed one on, are drawn dashed.
 #[derive(Clone, Debug)]
 pub struct ZigZag {
     /// Min percentage change to register a swing
@@ -129,6 +129,9 @@ pub struct ZigZag {
     /// The instrument's volume decimals, for leg volumes without a chosen precision.
     volume_decimals: Option<usize>,
     labels: Vec<StudyLabel>,
+    /// Whether labels take the line colour, as they did before they had colours of their own: on
+    /// for older saves.
+    labels_in_line_color: bool,
 }
 
 #[cfg(feature = "drawings")]
@@ -190,6 +193,7 @@ impl ZigZag {
             label_precision: None,
             volume_decimals: None,
             labels: Vec::new(),
+            labels_in_line_color: false,
         }
     }
 
@@ -320,7 +324,13 @@ impl ZigZag {
                     } else {
                         LabelPlacement::Below
                     },
-                    plot: 0,
+                    plot: if self.labels_in_line_color {
+                        0
+                    } else if pivot.is_high {
+                        1
+                    } else {
+                        2
+                    },
                 });
             }
         }
@@ -647,8 +657,28 @@ impl Indicator for ZigZag {
         price_labels: toggle("Show price"),
         change_labels: toggle("Show change"),
         change_mode: choice("Change as", [ZigZagChange::Price, ZigZagChange::Percent]),
-        volume_labels: toggle("Show leg volume")
+        volume_labels: toggle("Show leg volume"),
+        labels_in_line_color: toggle("Labels in line colour") if labels_in_line_color in Vec::new()
     ; {});
+
+    /// Plots 1 and 2, past the line, colour the labels above highs and below lows.
+    fn plot_style(&self, line: usize) -> crate::studies::PlotStyle {
+        crate::studies::PlotStyle {
+            color: [self.color, palette::GREEN, palette::RED]
+                .get(line)
+                .copied()
+                .unwrap_or(Color32::WHITE),
+            width: self.line_style(line).width,
+            pattern: crate::model::LineStyle::Solid,
+            plot_type: crate::studies::PlotType::Line,
+            visible: true,
+        }
+    }
+
+    /// The label plots show and hide with the line.
+    fn plot_output(&self, _line: usize) -> usize {
+        0
+    }
 
     fn name(&self) -> &str {
         "ZigZag"

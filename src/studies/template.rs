@@ -1409,8 +1409,9 @@ impl StudyTemplate {
                     }
                 }
             }
-            // Zig Zag took deviations from 0 up, and drew no labels and stopped at its last pivot
-            // before either had a setting; the automatic drawings share its deviation.
+            // Zig Zag took deviations from 0 up, drew no labels and stopped at its last pivot
+            // before either had a setting, and drew its labels in the line colour before they had
+            // colours of their own; the automatic drawings share its deviation.
             "ZigZag"
             | "Auto Trend Line"
             | "Auto Parallel Channel"
@@ -1418,7 +1419,10 @@ impl StudyTemplate {
             | "Auto Fibonacci Extension"
             | "Auto Pitchfork"
                 if refused_deviation.is_some()
-                    || (study == "ZigZag" && !has("extend_to_last_bar")) =>
+                    || (study == "ZigZag" && !has("extend_to_last_bar"))
+                    || (study == "ZigZag"
+                        && declares("labels_in_line_color")
+                        && !has("labels_in_line_color")) =>
             {
                 if let Some(deviation) = refused_deviation {
                     for (id, value) in &mut template.inputs {
@@ -1442,6 +1446,14 @@ impl StudyTemplate {
                             template.inputs.push((id.to_owned(), value));
                         }
                     }
+                }
+                if study == "ZigZag"
+                    && declares("labels_in_line_color")
+                    && !has("labels_in_line_color")
+                {
+                    template
+                        .inputs
+                        .push(("labels_in_line_color".to_owned(), InputValue::Toggle(true)));
                 }
             }
             // The former Zig Zag construction's inputs and single plot give way to the
@@ -3874,6 +3886,22 @@ mod tests {
                     saved.name
                 );
             }
+            // Inputs added since restore what the save drew: Zig Zag labels in the line colour.
+            let upgraded = match saved.name.as_str() {
+                "ZigZag" => vec![("labels_in_line_color", InputValue::Toggle(true))],
+                _ => Vec::new(),
+            };
+            for (id, value) in upgraded {
+                assert_eq!(
+                    inputs
+                        .iter()
+                        .find(|input| input.id == id)
+                        .map(|input| &input.value),
+                    Some(&value),
+                    "{} {id}",
+                    saved.name
+                );
+            }
             if follows {
                 assert_eq!(
                     inputs
@@ -3925,6 +3953,7 @@ mod tests {
                     ("change_labels", InputValue::Toggle(false)),
                     ("change_mode", InputValue::Choice(1)),
                     ("volume_labels", InputValue::Toggle(false)),
+                    ("labels_in_line_color", InputValue::Toggle(true)),
                 ] {
                     fresh.set_input(id, value).unwrap();
                 }

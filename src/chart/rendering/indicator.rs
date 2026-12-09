@@ -1445,18 +1445,50 @@ mod tests {
             );
         }
 
-        let blue = crate::studies::palette::BLUE;
-        let mut chart = crate::widget::test_frames::chart(
-            &[104.0, 100.0, 104.0, 106.0],
-            &[106.0, 104.0, 106.0, 110.0],
+        use crate::studies::palette::{BLUE, GREEN, RED};
+        // The high's label is green and the low's red; an older save keeps both in the line
+        // colour, and hiding the line hides them.
+        let zigzag = |line_colour: bool, line_visible: bool| {
+            let mut chart = crate::widget::test_frames::chart(
+                &[104.0, 100.0, 104.0, 106.0],
+                &[106.0, 104.0, 106.0, 110.0],
+            );
+            let mut study = crate::studies::ConfiguredStudy::new(Box::new(
+                crate::studies::ZigZag::new(5.0, 1).with_labels(true, None, false),
+            ));
+            let mut settings = study.settings();
+            settings.plots[0].visible = line_visible;
+            let inputs = [(
+                "labels_in_line_color".to_owned(),
+                crate::studies::InputValue::Toggle(line_colour),
+            )];
+            study.apply_settings(&inputs, settings).unwrap();
+            chart.add_indicator(Box::new(study));
+            let ctx = Context::default();
+            let shapes = crate::widget::test_frames::shapes(&ctx, &mut chart, 0.0, Vec::new());
+            (chart, shapes)
+        };
+        let label = |text: &str| matches!(text, "100.00" | "110.00");
+        let (_, hidden) = zigzag(false, false);
+        // The price axis writes the same prices in its own colour.
+        assert!(
+            [BLUE, GREEN, RED]
+                .into_iter()
+                .all(|color| painted_labels(&hidden, color, label).is_empty())
         );
-        chart.add_indicator(Box::new(
-            crate::studies::ZigZag::new(5.0, 1).with_labels(true, None, false),
-        ));
-        let ctx = Context::default();
-        let shapes = crate::widget::test_frames::shapes(&ctx, &mut chart, 0.0, Vec::new());
+        let (_, line_coloured) = zigzag(true, true);
+        let texts: Vec<_> = painted_labels(&line_coloured, BLUE, label)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert!(texts.contains(&"100.00".to_owned()) && texts.contains(&"110.00".to_owned()));
+        let (chart, shapes) = zigzag(false, true);
         let price = chart.get_rendered_price_rect();
-        let labels = painted_labels(&shapes, blue, |text| matches!(text, "100.00" | "110.00"));
+        let high = painted_labels(&shapes, GREEN, |text| text == "110.00");
+        let low = painted_labels(&shapes, RED, |text| text == "100.00");
+        assert!(!high.is_empty() && !low.is_empty(), "{high:?} {low:?}");
+        let labels: Vec<_> = high.into_iter().chain(low).collect();
+        let blue = BLUE;
         let bottom = |text: &str| {
             let rects = labels.iter().filter(|(label, _)| label == text);
             rects
