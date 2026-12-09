@@ -2766,7 +2766,7 @@ mod tests {
             close: true,
             reverse: true,
             position_exits: true,
-            ..Capabilities::default()
+            ..Capabilities::none()
         };
         for row in 0..27 {
             let mut capabilities = full;

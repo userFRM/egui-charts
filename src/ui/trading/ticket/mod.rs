@@ -1707,7 +1707,7 @@ mod tests {
                 limit: true,
                 stop: true,
                 brackets: true,
-                ..Capabilities::default()
+                ..Capabilities::none()
             },
             rules,
             rules_ready: true,
@@ -2466,7 +2466,7 @@ mod tests {
     #[test]
     fn money_exits_without_a_quantity_keep_their_value_when_switching_modes() {
         let rules = TradingRules::new("ES");
-        let mut capabilities = Capabilities::default();
+        let mut capabilities = Capabilities::none();
         (capabilities.market, capabilities.brackets) = (true, true);
         let market = Market {
             symbol: "ES",
@@ -2609,7 +2609,7 @@ mod tests {
     #[test]
     fn pending_entries_are_sized_by_risk_and_ladder_orders_carry_the_brackets() {
         let rules = TradingRules::new("ES");
-        let mut capabilities = Capabilities::default();
+        let mut capabilities = Capabilities::none();
         (capabilities.limit, capabilities.stop, capabilities.brackets) = (true, true, true);
         capabilities.take_profit_levels = true;
         capabilities.take_profit_level_stops = true;
@@ -2755,7 +2755,7 @@ mod tests {
         rules.min_quantity = 0.5;
         rules.max_quantity = Some(10.0);
         rules.point_value = 50.0;
-        let mut capabilities = Capabilities::default();
+        let mut capabilities = Capabilities::none();
         (
             capabilities.market,
             capabilities.limit,
@@ -3426,7 +3426,7 @@ mod tests {
                 brackets: true,
                 take_profit_levels: true,
                 take_profit_level_stops: true,
-                ..Capabilities::default()
+                ..Capabilities::none()
             },
             rules,
             rules_ready: true,
@@ -3879,7 +3879,7 @@ mod tests {
         }
         let mut rules = TradingRules::new("EURUSD");
         rules.min_quantity = 1_000.0;
-        let mut capabilities = Capabilities::default();
+        let mut capabilities = Capabilities::none();
         (
             capabilities.market,
             capabilities.brackets,

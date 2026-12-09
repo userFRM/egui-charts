@@ -1345,7 +1345,7 @@ mod tests {
                 // Read-only overrides other advertised permissions; the control is cancel-only.
                 market: read_only,
                 modify: read_only,
-                ..Default::default()
+                ..Capabilities::none()
             };
             let order = Order::new(
                 OrderId::new("working"),
@@ -2874,7 +2874,7 @@ mod tests {
                 close,
                 reverse,
                 preview,
-                ..Capabilities::default()
+                ..Capabilities::none()
             };
             trading.apply(
                 &egui::Context::default(),
@@ -2909,7 +2909,7 @@ mod tests {
                 0.0,
                 Capabilities {
                     preview: true,
-                    ..Capabilities::default()
+                    ..Capabilities::none()
                 },
             )),
             &mut toasts,
@@ -2947,7 +2947,7 @@ mod tests {
             take_profit_levels: true,
             take_profit_level_stops: true,
             preview: true,
-            ..Capabilities::default()
+            ..Capabilities::none()
         };
         let order = |order_type| OrderRequest::new("SYM", OrderSide::Buy, 1.0, order_type);
         let limit = order(OrderType::Limit(99.0));
@@ -3135,7 +3135,7 @@ mod tests {
             brackets: true,
             take_profit_levels: true,
             take_profit_level_stops: true,
-            ..Capabilities::default()
+            ..Capabilities::none()
         };
         let bare = OrderRequest::new("SYM", OrderSide::Buy, 1.0, OrderType::Limit(99.0));
         let mut protected = bare.clone();
@@ -3769,7 +3769,7 @@ mod tests {
                         take_profit_levels: true,
                         take_profit_level_stops: true,
                         preview: true,
-                        ..Capabilities::default()
+                        ..Capabilities::none()
                     },
                 ))],
                 ..Recorder::default()
@@ -3968,7 +3968,7 @@ mod tests {
                         market: true,
                         limit: true,
                         modify: true,
-                        ..Capabilities::default()
+                        ..Capabilities::none()
                     },
                 );
                 account.available_funds = funds;

@@ -701,7 +701,7 @@ mod tests {
 
         for (buffer, shown) in [(None, false), (Some(-250.5), true)] {
             let mut trading = Trading::default();
-            let mut account = Account::new("USD", 1_000.0, Capabilities::default());
+            let mut account = Account::new("USD", 1_000.0, Capabilities::none());
             account.margin = Some(200.0);
             account.margin_buffer = buffer;
             trading.apply(
@@ -908,7 +908,7 @@ mod tests {
                 10_000.0,
                 Capabilities {
                     read_only: true,
-                    ..Default::default()
+                    ..Capabilities::none()
                 },
             ))],
             ..Default::default()
@@ -1090,7 +1090,7 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
             limit: true,
             modify: true,
             close: true,
-            ..Default::default()
+            ..Capabilities::none()
         });
         assert!(trading.is_connected());
         let mut h = Harness::builder()
@@ -1134,7 +1134,7 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
     fn read_only_account_dismisses_an_open_cancel_confirmation() {
         for withdraw in [false, true] {
             // No new order types: cancelling a working order is still allowed by default.
-            let (mut trading, broker) = working_order_account(Capabilities::default());
+            let (mut trading, broker) = working_order_account(Capabilities::none());
             trading.account_panel.tab = Tab::Orders;
             {
                 let mut panel = Harness::builder()
@@ -1171,7 +1171,7 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
                         1000.0,
                         Capabilities {
                             read_only: true,
-                            ..Default::default()
+                            ..Capabilities::none()
                         },
                     )),
                     &mut Toasts::new(),

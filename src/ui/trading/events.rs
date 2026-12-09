@@ -456,7 +456,7 @@ impl Trading {
         if caps.read_only {
             caps = Capabilities {
                 read_only: true,
-                ..Default::default()
+                ..Capabilities::none()
             };
             self.ticket.open = false;
             self.pending = None;
@@ -913,7 +913,7 @@ mod tests {
                     limit: true,
                     stop_limit: true,
                     modify: true,
-                    ..Default::default()
+                    ..Capabilities::none()
                 };
                 events.push(AccountEvent::Account(crate::model::Account::new(
                     "USD",
@@ -1821,11 +1821,11 @@ mod tests {
         trading.poll(&ctx, &mut toasts);
         let writable = Capabilities {
             market: true,
-            ..Default::default()
+            ..Capabilities::none()
         };
         let read_only = Capabilities {
             read_only: true,
-            ..Default::default()
+            ..Capabilities::none()
         };
         let report = |cash| AccountEvent::Account(Account::new("USD", cash, writable));
         trading.apply(&ctx, report(25.0), &mut toasts);
@@ -1841,12 +1841,12 @@ mod tests {
 
         trading.listen();
         trading.poll(&ctx, &mut toasts);
-        assert_eq!(trading.capabilities(), Capabilities::default());
+        assert_eq!(trading.capabilities(), Capabilities::none());
         assert!(trading.account.is_none());
         trading.apply(&ctx, AccountEvent::Capabilities(read_only), &mut toasts);
         trading.set_service(broker);
         trading.poll(&ctx, &mut toasts);
-        assert_eq!(trading.capabilities(), Capabilities::default());
+        assert_eq!(trading.capabilities(), Capabilities::none());
         assert!(trading.account.is_none());
     }
 
@@ -1854,7 +1854,7 @@ mod tests {
     fn invalid_broker_numbers_do_not_replace_account_state() {
         let mut trading = Trading::default();
         let mut toasts = Toasts::new();
-        let account = Account::new("USD", 1000.0, Capabilities::default());
+        let account = Account::new("USD", 1000.0, Capabilities::none());
         let order = Order::new(
             OrderId::new("7"),
             OrderRequest::new("SYM", OrderSide::Buy, 2.0, OrderType::Limit(100.0)),
@@ -1880,7 +1880,7 @@ mod tests {
             invalid_stop.request.take_profit_levels = vec![level];
             for event in [
                 AccountEvent::Order(invalid_stop),
-                AccountEvent::Account(Account::new("USD", bad, Capabilities::default())),
+                AccountEvent::Account(Account::new("USD", bad, Capabilities::none())),
                 AccountEvent::Account({
                     let mut invalid = account.clone();
                     invalid.margin_buffer = Some(bad);

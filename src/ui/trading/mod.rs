@@ -518,10 +518,11 @@ impl Trading {
         }
     }
 
-    /// The order types and features the account accepts; none before the broker reports them.
-    /// A read-only account has no effective order permissions, including cancellation.
+    /// The order types and features the account accepts; [`Capabilities::none`] before the
+    /// broker reports them. A read-only account has no effective order permissions, including
+    /// cancellation.
     pub fn capabilities(&self) -> Capabilities {
-        self.capabilities.unwrap_or_default()
+        self.capabilities.unwrap_or_else(Capabilities::none)
     }
 
     /// Refresh the Hide menu's position, order and execution checks from [`display`](Self::display).
@@ -764,7 +765,7 @@ mod tests {
                 partial_close: self.partial_close,
                 position_exits: !self.without_position_exits,
                 take_profit_level_stops: self.brackets,
-                ..Capabilities::default()
+                ..Capabilities::none()
             };
             if !self.state_only {
                 events.push(AccountEvent::Account(Account::new(
@@ -926,7 +927,7 @@ mod tests {
                     );
                 }
                 if response == "withdrawn" {
-                    let account = Account::new("USD", 0.0, Capabilities::default());
+                    let account = Account::new("USD", 0.0, Capabilities::none());
                     let event = AccountEvent::Account(account);
                     trading.apply(&egui::Context::default(), event, &mut Toasts::new());
                 }
@@ -940,7 +941,7 @@ mod tests {
                         reverse: operation != "reverse",
                         position_exits: !operation.ends_with("loss")
                             && !operation.ends_with("profit"),
-                        ..Capabilities::default()
+                        ..Capabilities::none()
                     };
                     let event = AccountEvent::Account(Account::new("USD", 0.0, capabilities));
                     trading.apply(&egui::Context::default(), event, &mut Toasts::new());

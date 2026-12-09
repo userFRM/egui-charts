@@ -27,7 +27,7 @@ fn stop_limit_orders_keep_their_requests_and_host_text_through_menu_rows() {
                     limit: false,
                     stop: false,
                     stop_limit: true,
-                    ..Default::default()
+                    ..Capabilities::none()
                 },
             );
             menus.set_order_formatter(Some(Arc::new(Lots)));
@@ -3596,7 +3596,7 @@ fn limit_order_keys_return_the_menu_limit_row_at_the_pointer() {
             |_, menus| {
                 let stop = Capabilities {
                     stop: true,
-                    ..Capabilities::default()
+                    ..Capabilities::none()
                 };
                 menus.set_order_entries(1.0, stop);
             },
@@ -3940,7 +3940,7 @@ fn long_press_asks_for_the_menu_limit_row_only_with_its_option_on() {
             |_, menus| {
                 let stop = Capabilities {
                     stop: true,
-                    ..Capabilities::default()
+                    ..Capabilities::none()
                 };
                 menus.set_order_entries(1.0, stop);
             },

@@ -685,7 +685,7 @@ mod tests {
         menu.order_quantity = 3.0;
         let stop_only = Capabilities {
             stop: true,
-            ..Capabilities::default()
+            ..Capabilities::none()
         };
         let all = Capabilities {
             stop_limit: true,
@@ -693,7 +693,7 @@ mod tests {
         };
         let stop_limit_only = Capabilities {
             stop_limit: true,
-            ..Capabilities::default()
+            ..Capabilities::none()
         };
         // Below 25 prices move in 0.02, so the limit lies at 24.98.
         let tiers = [(10.0, 0.02), (25.0, 0.05)];

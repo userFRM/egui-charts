@@ -711,26 +711,30 @@ impl JournalEntry {
 }
 
 /// The order types the account accepts. The terminal hides the controls for the others. By
-/// default the account accepts none; set the fields it accepts:
+/// default the account accepts market, limit and stop orders and nothing else; set the other
+/// fields it accepts, or start from [`none`](Self::none) and turn each on:
 ///
 /// ```
-/// use egui_charts::model::Capabilities;
+/// use egui_charts::model::{Capabilities, OrderType};
 ///
 /// let mut capabilities = Capabilities::default();
-/// capabilities.market = true;
-/// capabilities.limit = true;
+/// capabilities.stop_limit = true;
+///
+/// let mut limits_only = Capabilities::none();
+/// limits_only.limit = true;
+/// assert!(!limits_only.accepts(&OrderType::Market));
 /// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Capabilities {
     /// The account streams data but permits no order actions, even if other flags are set.
     /// Defaults to `false`: an account accepting no new orders may still cancel working orders.
     pub read_only: bool,
-    /// Accepts market orders.
+    /// Accepts market orders. On by default.
     pub market: bool,
-    /// Accepts limit orders.
+    /// Accepts limit orders. On by default.
     pub limit: bool,
-    /// Accepts stop orders.
+    /// Accepts stop orders. On by default.
     pub stop: bool,
     /// Accepts stop-limit orders.
     pub stop_limit: bool,
@@ -775,7 +779,42 @@ pub struct Capabilities {
     pub modify: bool,
 }
 
+impl Default for Capabilities {
+    /// Accepts market, limit and stop orders.
+    fn default() -> Self {
+        Self {
+            market: true,
+            limit: true,
+            stop: true,
+            ..Self::none()
+        }
+    }
+}
+
 impl Capabilities {
+    /// Accepts no order type and permits no operation: the capabilities of a controller with no
+    /// account.
+    pub fn none() -> Self {
+        Self {
+            read_only: false,
+            market: false,
+            limit: false,
+            stop: false,
+            stop_limit: false,
+            trailing_stop: false,
+            brackets: false,
+            take_profit_levels: false,
+            take_profit_level_stops: false,
+            max_take_profit_levels: None,
+            close: false,
+            partial_close: false,
+            reverse: false,
+            position_exits: false,
+            preview: false,
+            modify: false,
+        }
+    }
+
     /// Whether the account accepts orders of this type.
     pub fn accepts(&self, order_type: &OrderType) -> bool {
         if self.read_only {
@@ -871,6 +910,54 @@ impl TradingRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default accepts market, limit and stop orders and differs from `none` in nothing
+    /// else; `none` and a read-only account accept no order type.
+    #[test]
+    fn default_capabilities_accept_market_limit_and_stop_orders() {
+        let trailing = OrderType::TrailingStop {
+            distance: TrailDistance::Ticks {
+                ticks: 4,
+                tick_size: 0.25,
+            },
+            activation: None,
+        };
+        let rows = [
+            (OrderType::Market, true),
+            (OrderType::Limit(100.0), true),
+            (OrderType::Stop(100.0), true),
+            (
+                OrderType::StopLimit {
+                    stop: 100.0,
+                    limit: 101.0,
+                },
+                false,
+            ),
+            (trailing, false),
+        ];
+        let read_only = Capabilities {
+            read_only: true,
+            ..Capabilities::default()
+        };
+        for (order_type, by_default) in rows {
+            assert_eq!(
+                Capabilities::default().accepts(&order_type),
+                by_default,
+                "{order_type:?}"
+            );
+            assert!(!Capabilities::none().accepts(&order_type), "{order_type:?}");
+            assert!(!read_only.accepts(&order_type), "{order_type:?}");
+        }
+        assert_eq!(
+            Capabilities {
+                market: false,
+                limit: false,
+                stop: false,
+                ..Capabilities::default()
+            },
+            Capabilities::none()
+        );
+    }
 
     #[test]
     fn saved_positions_distinguish_an_unknown_price_from_zero() {

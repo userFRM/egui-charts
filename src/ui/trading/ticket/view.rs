@@ -1367,7 +1367,7 @@ mod tests {
                         &mut false,
                     );
                 },
-                (ticket, Capabilities::default()),
+                (ticket, Capabilities::none()),
             );
         harness.run();
         assert_eq!(harness.state().0.kind, Kind::Market);
@@ -1375,7 +1375,7 @@ mod tests {
             limit: true,
             stop: true,
             brackets: true,
-            ..Capabilities::default()
+            ..Capabilities::none()
         };
         for (capabilities, tab, order) in [
             (limit_and_stop, "Limit", "Buy 1 ES @ 100.00 LIMIT"),
@@ -1442,7 +1442,7 @@ mod tests {
                         stop: true,
                         stop_limit: true,
                         brackets: true,
-                        ..Capabilities::default()
+                        ..Capabilities::none()
                     },
                     ladder: None,
                     ladder_unavailable: None,
@@ -1544,7 +1544,7 @@ mod tests {
     #[test]
     fn ladder_clicks_place_limits_inside_the_market_and_stops_beyond_it() {
         let rules = TradingRules::new("ES");
-        let mut capabilities = Capabilities::default();
+        let mut capabilities = Capabilities::none();
         (capabilities.market, capabilities.limit, capabilities.stop) = (true, true, true);
         let working = [Order::new(
             OrderId::new("bid"),
@@ -1863,7 +1863,7 @@ mod tests {
                     limit: true,
                     stop: true,
                     modify,
-                    ..Default::default()
+                    ..Capabilities::none()
                 },
                 rules: &rules,
                 rules_ready: true,
@@ -2252,7 +2252,7 @@ mod tests {
                 trailing_stop: true,
                 take_profit_levels: true,
                 max_take_profit_levels: Some(3),
-                ..Capabilities::default()
+                ..Capabilities::none()
             };
             let account = AccountEvent::Account(Account::new("USD", 0.0, capabilities));
             trading.apply(&ctx, account, &mut Toasts::new());

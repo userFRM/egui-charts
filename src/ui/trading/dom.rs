@@ -287,7 +287,7 @@ impl DepthPanel {
             currency: "",
             balance: None,
             available_funds: None,
-            capabilities: Capabilities::default(),
+            capabilities: Capabilities::none(),
             rules: &rules,
             rules_ready: false,
             offline: None,
@@ -1786,7 +1786,7 @@ mod tests {
                     currency: "USD",
                     balance: None,
                     available_funds: None,
-                    capabilities: Capabilities::default(),
+                    capabilities: Capabilities::none(),
                     rules: &rules,
                     rules_ready: true,
                     offline: None,
@@ -1896,7 +1896,7 @@ mod tests {
                 market: true,
                 limit: true,
                 stop: true,
-                ..Default::default()
+                ..Capabilities::none()
             },
             rules: &rules,
             rules_ready: true,
@@ -2423,7 +2423,7 @@ mod tests {
                         currency: "USD",
                         balance: None,
                         available_funds: None,
-                        capabilities: Capabilities::default(),
+                        capabilities: Capabilities::none(),
                         rules: &rules,
                         rules_ready: true,
                         offline: None,
@@ -2713,7 +2713,7 @@ mod tests {
                 currency: "USD",
                 balance: None,
                 available_funds: None,
-                capabilities: Capabilities::default(),
+                capabilities: Capabilities::none(),
                 rules: &rules,
                 rules_ready: true,
                 offline: None,
@@ -2879,7 +2879,7 @@ mod tests {
                                 limit: true,
                                 stop: true,
                                 modify: true,
-                                ..Default::default()
+                                ..Capabilities::none()
                             },
                             rules: &rules,
                             rules_ready: true,
@@ -3135,7 +3135,7 @@ mod tests {
                     currency: "USD",
                     balance: None,
                     available_funds: None,
-                    capabilities: Capabilities::default(),
+                    capabilities: Capabilities::none(),
                     rules: &rules,
                     rules_ready: true,
                     offline: None,
@@ -3305,7 +3305,7 @@ mod tests {
                 limit: true,
                 stop: true,
                 modify: true,
-                ..Default::default()
+                ..Capabilities::none()
             },
             rules: &rules,
             rules_ready: true,
@@ -3567,7 +3567,7 @@ mod tests {
                 stop: true,
                 stop_limit: true,
                 modify: true,
-                ..Default::default()
+                ..Capabilities::none()
             },
             rules: &rules,
             rules_ready: true,
@@ -3759,7 +3759,7 @@ mod tests {
             currency: "USD",
             balance: None,
             available_funds: None,
-            capabilities: Capabilities::default(),
+            capabilities: Capabilities::none(),
             rules: &rules,
             rules_ready: true,
             offline: None,
@@ -3921,7 +3921,7 @@ mod tests {
                 currency: "USD",
                 balance: None,
                 available_funds: None,
-                capabilities: Capabilities::default(),
+                capabilities: Capabilities::none(),
                 rules: &rules,
                 rules_ready: true,
                 offline: None,

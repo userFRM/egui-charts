@@ -46,7 +46,7 @@ use crate::model::{
 ///
 /// impl Broker for Paper {
 ///     fn connect(&self, events: Events<AccountEvent>) {
-///         let mut capabilities = Capabilities::default();
+///         let mut capabilities = Capabilities::none();
 ///         capabilities.market = true;
 ///         events.push(AccountEvent::Account(Account::new("USD", 10_000.0, capabilities)));
 ///         // Market orders fill at once, so no order is working; a position is pushed when one is
