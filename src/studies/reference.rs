@@ -4,7 +4,7 @@
 //! `reference/expected.txt` holds one line per compared output line: the row name, the line index and one
 //! token per fixture bar, `-` where the study has no value. The values were computed once in exact
 //! rational arithmetic, with square roots to 40 digits, from the published definitions (Wilder 1978
-//! for RSI, ATR, the directional indicators, the Commodity Selection Index and Parabolic SAR; Appel for MACD, PPO and
+//! for RSI, ATR, the directional indicators, and the Commodity Selection Index; Appel for MACD, PPO and
 //! the Percentage Volume Oscillator; Bollinger; Lambert
 //! 1980 for CCI; Quong and Soudack for MFI; Chande 1995 for Aroon; Hull; Chaikin; Lane; Williams;
 //! Donchian; Hosoda; ordinary least squares; population standard deviation; Granville for OBV;
@@ -59,6 +59,9 @@
 //!   switched off, the largest rise of a high above the line or fall of a low below it.
 //! - McGinley for the McGinley Dynamic; Appel's MACD over simple averages; Wilder's true range under
 //!   simple, exponential and weighted averages.
+//! - Wilder for Parabolic SAR, started on the second bar by a strict close comparison, each bar
+//!   tested for a reversal before the SAR is limited to the two previous bars, and a reversal
+//!   starting from the farther of the old extreme and the bar's own high or low.
 //!
 //! Where a definition leaves a convention open, the expected series follows the one the study
 //! documents (EMA and MACD seed each exponential average with the mean of its first values, PPO and the Percentage Volume Oscillator
@@ -1350,7 +1353,7 @@ fn staple_studies_match_published_definitions() {
     studies.retain(|(name, _, _)| available(name));
     for (name, study, data) in &mut studies {
         study.calculate(data);
-        if name.starts_with("RVOL-") {
+        if name.starts_with("RVOL-") || name.starts_with("PSAR") {
             let line = |study: &dyn Indicator| {
                 (0..study.values().len())
                     .map(|at| study.plot_value(0, at))
@@ -1363,7 +1366,10 @@ fn staple_studies_match_published_definitions() {
                 incremental.update(&data[..end], end - 1);
                 assert_eq!(line(incremental.as_ref()), expected[..end], "{name} {end}");
                 let mut corrected = data[..end].to_vec();
+                // A wider bar can turn the SAR; relative volume reads the doubled volume.
                 corrected[end - 1].volume *= 2.0;
+                corrected[end - 1].high += 1.0;
+                corrected[end - 1].low -= 1.0;
                 incremental.update(&corrected, end - 1);
                 let mut fresh = study.clone_box();
                 fresh.calculate(&corrected);
