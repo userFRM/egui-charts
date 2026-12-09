@@ -717,6 +717,10 @@ impl DemoApp {
             );
         });
         widget_bar.widgets.clear();
+        widget_bar.widgets.push(study_editor::editor_widget());
+        widget_bar
+            .switches
+            .insert(study_editor::EDITOR_WIDGET, false);
         if let Some(preferences) = cc
             .storage
             .and_then(|storage| eframe::get_value(storage, "interval_preferences"))
@@ -736,7 +740,11 @@ impl DemoApp {
 
         let alert_live = Arc::new(live.fork());
         alert_live.set_view(SessionType::RTH, false);
-        let sample_study = study_editor::SampleStudyEditor::new(storage.clone(), &cc.egui_ctx);
+        let sample_study = study_editor::SampleStudyEditor::new(
+            storage.clone(),
+            &cc.egui_ctx,
+            (cc.storage).and_then(|storage| eframe::get_value(storage, "script_editor")),
+        );
         let mut studies = sample_study.study_factory(theme.ui.accent);
         live::register_options_profile(&mut studies, &live);
         let indicator_dialog = Box::new(IndicatorDialog::new().with_factory(studies));
@@ -2119,6 +2127,7 @@ impl eframe::App for DemoApp {
         storage.remove_string("api_samples");
         eframe::set_value(storage, "event_visibility", self.chart.event_visibility());
         eframe::set_value(storage, "open_panel", &self.open_panel);
+        eframe::set_value(storage, "script_editor", &self.sample_study.draft());
         eframe::set_value(storage, "depth_panel", &self.depth);
         eframe::set_value(
             storage,
@@ -2561,6 +2570,11 @@ impl DemoApp {
                                             let panel = SidePanel::from_widget(widget.id);
                                             let open = match panel {
                                                 Some(_) => self.open_panel == panel,
+                                                None if widget.id
+                                                    == study_editor::EDITOR_WIDGET =>
+                                                {
+                                                    self.sample_study.open
+                                                }
                                                 None => {
                                                     self.widget_bar.active_widget == Some(widget.id)
                                                 }
@@ -2701,7 +2715,9 @@ impl DemoApp {
                         _ => {}
                     }
                 }
-                if let Some(id) = widget_action {
+                if widget_action == Some(study_editor::EDITOR_WIDGET) {
+                    self.toggle_script_editor();
+                } else if let Some(id) = widget_action {
                     self.open_panel = None;
                     self.widget_bar.active_widget =
                         (self.widget_bar.active_widget != Some(id)).then_some(id);
@@ -3243,9 +3259,15 @@ impl DemoApp {
                 ..egui::Margin::ZERO
             }))
             .show(ui, |ui| {
+                // Selected however the editor was opened or closed.
+                (self.widget_bar.switches)
+                    .insert(study_editor::EDITOR_WIDGET, self.sample_study.open);
                 let action = self.widget_bar.show(ui);
                 match action {
                     WidgetBarAction::Clicked(icon) => self.toggle_panel(icon),
+                    WidgetBarAction::WidgetClicked(study_editor::EDITOR_WIDGET) => {
+                        self.toggle_script_editor();
+                    }
                     WidgetBarAction::WidgetClicked(id) => {
                         let panel = SidePanel::from_widget(id);
                         self.open_panel = panel.filter(|panel| self.open_panel != Some(*panel));
@@ -13246,7 +13268,8 @@ mod tests {
                         assert_eq!(restored.live.detectors().settings(), settings);
                         assert!(restored.open_panel == (!named).then_some(SidePanel::OrderFlow));
                         assert!(!restored.api_samples);
-                        assert!(restored.widget_bar.widgets.is_empty());
+                        let ids = restored.widget_bar.widgets.iter().map(|widget| widget.id);
+                        assert!(ids.eq([study_editor::EDITOR_WIDGET]));
                         let markers = restored.chart.markers(SeriesId::MAIN);
                         assert_eq!(markers.len(), 1, "named={named}, legacy={legacy}");
                         assert_eq!(markers[0].text.as_deref(), Some("Fill"));
@@ -13258,7 +13281,7 @@ mod tests {
                         assert_eq!(restored.chart.event_visibility(), &events);
                         restored.execute_search_command(&cc.egui_ctx, "signals");
                         assert!(restored.api_samples);
-                        assert_eq!(restored.widget_bar.widgets.len(), 2);
+                        assert_eq!(restored.widget_bar.widgets.len(), 3);
                         assert_eq!(restored.chart.markers(SeriesId::MAIN).len(), 2);
                     }
                 }

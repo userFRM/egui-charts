@@ -608,7 +608,8 @@ impl DemoApp {
                 if self.api_samples {
                     self.widget_bar.widgets.extend(super::sample_widgets());
                 } else {
-                    self.widget_bar.widgets.clear();
+                    (self.widget_bar.widgets)
+                        .retain(|widget| widget.id == super::study_editor::EDITOR_WIDGET);
                     self.widget_bar.active_widget = None;
                     if self.open_panel == Some(super::SidePanel::TimeAndSales) {
                         self.open_panel = None;
@@ -1468,7 +1469,11 @@ mod tests {
                         click_at_width(&mut app, &ctx, &label, width);
                         egui::Popup::close_all(&ctx);
                         assert!(app.open_panel == panel.filter(|_| opening), "{label}");
-                        if panel.is_none() {
+                        if widget == Some(super::super::study_editor::EDITOR_WIDGET) {
+                            // The editor opens below the chart, beside any side panel.
+                            assert_eq!(app.sample_study.open, opening);
+                            assert!(app.widget_bar.active_widget.is_none());
+                        } else if panel.is_none() {
                             assert_eq!(
                                 app.widget_bar.active_widget,
                                 widget.filter(|_| opening),

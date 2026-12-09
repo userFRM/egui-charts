@@ -3,7 +3,9 @@
 //! tester, and both saved locally.
 
 use super::DemoApp;
-use egui_charts::services::StoreKind;
+use egui_charts::data::ReplyReader;
+use egui_charts::model::StudySource;
+use egui_charts::services::{Storage, StoreKind};
 use egui_charts::strategies::{Strategy, StrategyFactory};
 use egui_charts::studies::{
     Calculation, ConfiguredStudy, CustomIndicator, Indicator, IndicatorFactory, IndicatorValue,
@@ -13,7 +15,8 @@ use egui_charts::ui::dialogs::templates::TemplateStore;
 use egui_charts::ui::study_editor::{
     Completion, Diagnostic, Severity, StudyEditor, StudyEditorAction,
 };
-use egui_charts::widget::SeriesId;
+use egui_charts::ui::widget_bar::{WidgetBarSection, WidgetBarWidget};
+use egui_charts::widget::{SavedLayout, SeriesId};
 use egui_charts_scripting::{Profile, Reference, Script, TokenClass, line_range};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -23,7 +26,7 @@ use std::sync::Arc;
 const TITLE: &str = "Sample close difference";
 /// A sample study the demo offers as premium, to show the browser's Premium section.
 const PREMIUM_TITLE: &str = "Sample premium close difference";
-const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. An alert keeps the version of the script it was created with. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
+const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart or updates its studies there in place, keeping their inputs, styles and the studies that read them, and saves it locally; Save also updates them; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. An alert keeps the version of the script it was created with. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
     pub open: bool,
@@ -48,6 +51,30 @@ pub(super) struct SampleStudyEditor {
     profiling: bool,
     /// The profile shown as line notes.
     noted: Option<Profile>,
+    /// The Save or Apply waiting for the user to confirm that it replaces another saved script.
+    replace_asked: Option<StudyEditorAction>,
+}
+
+/// The right toolbar entry that opens and closes the script editor.
+pub(super) const EDITOR_WIDGET: u64 = 8;
+
+/// The right toolbar entry of the script editor, named as its quick search command.
+pub(super) fn editor_widget() -> WidgetBarWidget {
+    WidgetBarWidget::new(
+        EDITOR_WIDGET,
+        egui_charts::icons::icons::CODE,
+        "Script editor",
+        WidgetBarSection::Bottom,
+    )
+}
+
+/// The editor's document as the demo keeps it between sessions, unsaved edits included.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ScriptDraft {
+    title: String,
+    text: String,
+    /// The text as last opened or saved, so the restored document is modified as it was.
+    saved: String,
 }
 
 /// The stored form of a script.
@@ -57,8 +84,13 @@ struct ScriptDocument {
 }
 
 impl SampleStudyEditor {
-    /// The editor of the scripts saved in `storage`, opened on the first bundled example.
-    pub(super) fn new(storage: Arc<super::storage::DemoStorage>, ctx: &egui::Context) -> Self {
+    /// The editor of the scripts saved in `storage`, opened on `draft`, the document kept from the
+    /// last session, or else on the first bundled example.
+    pub(super) fn new(
+        storage: Arc<super::storage::DemoStorage>,
+        ctx: &egui::Context,
+        draft: Option<ScriptDraft>,
+    ) -> Self {
         let mut store = TemplateStore::<ScriptDocument>::new(StoreKind::Scripts);
         store.set_storage(storage);
         // The demo's storage answers at once, so one poll reads every saved script.
@@ -77,7 +109,10 @@ impl SampleStudyEditor {
                 .map(|(title, text)| (title.to_string(), text.to_string()))
                 .collect(),
         );
-        editor.open_document(examples[0].0, examples[0].1);
+        match draft {
+            Some(draft) => editor.open_modified(draft.title, draft.saved, draft.text),
+            None => editor.open_document(examples[0].0, examples[0].1),
+        }
         Self {
             open: false,
             editor,
@@ -91,6 +126,16 @@ impl SampleStudyEditor {
             applied: None,
             profiling: false,
             noted: None,
+            replace_asked: None,
+        }
+    }
+
+    /// The editor's document to keep for the next session.
+    pub(super) fn draft(&self) -> ScriptDraft {
+        ScriptDraft {
+            title: self.editor.title().to_owned(),
+            text: self.editor.text().to_owned(),
+            saved: self.editor.saved_text().to_owned(),
         }
     }
 
@@ -214,10 +259,10 @@ fn done(doing: &str) -> &'static str {
     }
 }
 
-/// What `script` changes of the shape the charts, layouts, templates and alerts holding the study
-/// `saved` restore it with: its plot count, the ids and accepted values of the inputs a chart saves
-/// for it, or its alert conditions in order, which saved alerts know by position. `None` when the
-/// shape is the same.
+/// What `script` changes of the shape the layouts, layout tabs, other charts and study templates
+/// holding the study `saved` restore it with: its plot count, the ids and accepted values of the
+/// inputs a chart saves for it, or its alert conditions in order. `None` when the shape is the
+/// same.
 fn changed_shape(saved: &Script, script: &Script) -> Option<String> {
     let shape = |script: &Script| {
         let study = ConfiguredStudy::new(Box::new(script.study()));
@@ -238,11 +283,91 @@ fn changed_shape(saved: &Script, script: &Script) -> Option<String> {
     .into_iter()
     .filter_map(|(changed, what)| changed.then_some(what))
     .collect();
-    match changed.as_slice() {
-        [] => None,
-        [what] => Some((*what).to_owned()),
-        [first @ .., last] => Some(format!("{} and {last}", first.join(", "))),
+    (!changed.is_empty()).then(|| listed(&changed))
+}
+
+/// `items` joined as "a, b and c".
+fn listed(items: &[impl AsRef<str>]) -> String {
+    let items: Vec<_> = items.iter().map(AsRef::as_ref).collect();
+    match items.as_slice() {
+        [] => String::new(),
+        [item] => (*item).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
+}
+
+/// `next`, a new version of the script study `previous` on a chart, wrapped for its settings and
+/// carrying what the new version still offers: the value of each input with the same id that it
+/// accepts, the style of each plot at the same position, the levels, fills and gradients when it
+/// declares as many, the precision, legend and background choices. Another study's output chosen
+/// as its source comes back apart, since a replacement cannot read one; the chart takes it again
+/// once the study is replaced.
+fn carried(
+    previous: &dyn Indicator,
+    next: Box<dyn Indicator>,
+) -> (Box<dyn Indicator>, Option<StudySource>) {
+    let mut next: Box<dyn Indicator> = Box::new(ConfiguredStudy::new(next));
+    let offered: Vec<_> = (next.inputs().into_iter()).map(|input| input.id).collect();
+    let mut source = None;
+    let mut pending: Vec<_> = (previous.inputs().into_iter())
+        .filter_map(|input| match input.value {
+            InputValue::Source(read @ StudySource::Study { .. }) => {
+                source = Some(read);
+                None
+            }
+            value => offered.contains(&input.id).then_some((input.id, value)),
+        })
+        .collect();
+    // An input can change the range another accepts, so retry until a pass sets none.
+    loop {
+        let remaining = pending.len();
+        pending.retain(|(id, value)| next.set_input(id, value.clone()).is_err());
+        if pending.len() == remaining {
+            break;
+        }
+    }
+    let old = previous.settings();
+    let mut settings = next.settings();
+    settings.show_legend_values = old.show_legend_values;
+    settings.show_legend_inputs = old.show_legend_inputs;
+    settings.precision = old.precision;
+    settings.background_visible = old.background_visible;
+    settings.hidden_intervals = old.hidden_intervals.clone();
+    settings.timeframe_visibility = old.timeframe_visibility.clone();
+    if settings.background.is_some() && old.background.is_some() {
+        settings.background = old.background;
+    }
+    let plots = settings.plots.len();
+    for (at, style) in old.plots.iter().enumerate().take(plots) {
+        settings.plots[at] = style.clone();
+        if let (Some(variants), Some(old)) = (
+            settings.plot_variants.get_mut(at),
+            old.plot_variants.get(at),
+        ) && variants.len() == old.len()
+        {
+            *variants = old.clone();
+        }
+    }
+    settings.untagged_plots = (old.untagged_plots.iter().copied())
+        .filter(|plot| *plot < plots)
+        .collect();
+    settings.price_line_plots = (old.price_line_plots.iter().copied())
+        .filter(|plot| *plot < plots)
+        .collect();
+    if old.levels.len() == settings.levels.len() {
+        settings.levels = old.levels.clone();
+        settings.fill_between_levels = old.fill_between_levels;
+        settings.level_fill_color = old.level_fill_color;
+    }
+    if old.fills.len() == settings.fills.len() {
+        settings.fills = old.fills.clone();
+    }
+    if old.gradients.len() == settings.gradients.len() {
+        settings.gradients = old.gradients.clone();
+    }
+    // A refused style keeps the new version's, with the inputs carried above.
+    let _ = next.apply_settings(&[], settings);
+    (next, source)
 }
 
 /// The colours of a script's words for the editor, from the theme.
@@ -270,6 +395,16 @@ fn colours(text: &str, visuals: &egui::Visuals) -> Vec<(Range<usize>, egui::Colo
 }
 
 impl DemoApp {
+    /// Opens the script editor as quick search does, or closes it.
+    pub(super) fn toggle_script_editor(&mut self) {
+        if self.sample_study.open {
+            self.sample_study.open = false;
+        } else {
+            self.sample_scene = None;
+            self.sample_study.open = true;
+        }
+    }
+
     pub(super) fn show_sample_study(&mut self, ui: &mut egui::Ui) {
         self.sample_study.store.poll(ui.ctx());
         self.check_script(ui.ctx());
@@ -295,7 +430,9 @@ impl DemoApp {
             editor.editor.set_highlighter(Arc::new(colours));
         }
         let mut action = StudyEditorAction::None;
+        // The document to open, and whether it was picked after Open rather than reloaded.
         let mut load = None;
+        let mut confirmed = None;
         egui::Panel::bottom("sample_study_editor")
             .resizable(true)
             .default_size(250.0)
@@ -304,7 +441,7 @@ impl DemoApp {
                 ui.horizontal(|ui| {
                     ui.heading("Script editor");
                     if ui.button("Reload saved").clicked() {
-                        load = Some(editor.editor.title().trim().to_owned());
+                        load = Some((editor.editor.title().trim().to_owned(), false));
                     }
                     ui.checkbox(&mut editor.profiling, "Profile lines");
                     if ui.button("Close editor").clicked() {
@@ -319,12 +456,29 @@ impl DemoApp {
                 if !editor.message.is_empty() {
                     ui.label(&editor.message);
                 }
+                if let Some(
+                    StudyEditorAction::Save { title, .. } | StudyEditorAction::Apply { title, .. },
+                ) = &editor.replace_asked
+                {
+                    let title = title.trim().to_owned();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "A saved script is named {title}. Replace it with this text?"
+                        ));
+                        if ui.button("Replace saved script").clicked() {
+                            confirmed = editor.replace_asked.take();
+                        }
+                        if ui.button("Keep saved script").clicked() {
+                            editor.replace_asked = None;
+                        }
+                    });
+                }
                 if editor.choosing {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Open local document:");
                         for name in editor.store.entries().keys() {
                             if ui.button(name).clicked() {
-                                load = Some(name.clone());
+                                load = Some((name.clone(), true));
                             }
                         }
                         if ui.button("Cancel open").clicked() {
@@ -334,8 +488,14 @@ impl DemoApp {
                 }
                 action = editor.editor.show(ui);
             });
-        if let Some(name) = load {
+        if let Some((name, picked)) = load {
             match editor.store.entries().get(&name) {
+                // Reload saved is the command that discards the edits; a pick asks first.
+                Some(document) if picked => {
+                    editor.editor.request_open(name, document.source.clone());
+                    editor.choosing = false;
+                    editor.message.clear();
+                }
                 Some(document) => {
                     editor.editor.open_document(name, document.source.clone());
                     editor.choosing = false;
@@ -344,10 +504,31 @@ impl DemoApp {
                 None => editor.message = "Save this document locally before reloading it.".into(),
             }
         }
-        self.handle_sample_study(action);
+        self.handle_sample_study(action, false);
+        if let Some(action) = confirmed {
+            self.handle_sample_study(action, true);
+        }
     }
 
-    fn handle_sample_study(&mut self, action: StudyEditorAction) {
+    /// Acts on what the user asked of the editor; `replace` when they confirmed that a Save or
+    /// Apply replaces another saved script.
+    fn handle_sample_study(&mut self, action: StudyEditorAction, replace: bool) {
+        if let StudyEditorAction::Open
+        | StudyEditorAction::Save { .. }
+        | StudyEditorAction::Apply { .. } = action
+        {
+            self.sample_study.replace_asked = None;
+        }
+        // A saved script other than the editor's document, whose text the user would lose.
+        if let StudyEditorAction::Save { title, .. } | StudyEditorAction::Apply { title, .. } =
+            &action
+            && !replace
+            && (self.sample_study.store.entries().get(title.trim()))
+                .is_some_and(|document| document.source != self.sample_study.editor.saved_text())
+        {
+            self.sample_study.replace_asked = Some(action);
+            return;
+        }
         match action {
             StudyEditorAction::Open => self.sample_study.choosing = true,
             StudyEditorAction::Save { title, text } => {
@@ -360,6 +541,17 @@ impl DemoApp {
                         Err(error) if self.sample_study.scripts.contains_key(title) => Err(
                             format!("Not saved: {title} is in use and this text does not compile ({error}). Fix it, or save it under another title."),
                         ),
+                        Ok(script) if !script.places_orders() => {
+                            let script = script.with_profiling(self.sample_study.profiling);
+                            let updated = (self.update_applied_studies(title, &script))
+                                .map_err(|reason| format!("Not saved: {reason}"))?;
+                            self.store_script(title, &text, Some(script.clone()))?;
+                            if updated > 0 {
+                                self.sample_study.applied = Some(script);
+                                self.sample_study.noted = None;
+                            }
+                            Ok(())
+                        }
                         script => self.store_script(title, &text, script.ok()),
                     }
                 });
@@ -411,8 +603,9 @@ impl DemoApp {
     /// built-in study, the native sample, a feed's metric or a built-in strategy. A title saved
     /// as a study cannot take a strategy or the reverse, since the charts, layouts and tester
     /// holding it would no longer open it, and a saved study cannot take other plots, inputs or
-    /// alerts, which they restore with. `script` is the compiled text, `None` when it does not
-    /// compile.
+    /// alerts while the layouts, layout tabs, other charts and study templates holding it restore
+    /// it with them. The active chart's studies are updated in place instead. `script` is the
+    /// compiled text, `None` when it does not compile.
     fn check_title(&self, title: &str, doing: &str, script: Option<&Script>) -> Result<(), String> {
         let saved = self.sample_study.scripts.get(title);
         let orders = script.map(Script::places_orders);
@@ -442,14 +635,126 @@ impl DemoApp {
             ))
         } else if let (Some(saved), Some(script)) = (saved, script)
             && let Some(changed) = changed_shape(saved, script)
+            && let holders = self.study_holders(title)
+            && !holders.is_empty()
         {
             Err(format!(
-                "Not {}: {title} is in use by saved charts and this text changes its {changed}; saving it under another title keeps both.",
-                done(doing)
+                "Not {}: {title} is held by {}, and this text changes its {changed}; saving it under another title keeps both.",
+                done(doing),
+                listed(&holders),
             ))
         } else {
             Ok(())
         }
+    }
+
+    /// What restores the study `title` with its saved shape: stored layouts, layout tabs, other
+    /// charts of this layout and study templates, as they are named in a refusal.
+    fn study_holders(&self, title: &str) -> Vec<String> {
+        let holds = |chart: &egui_charts::Chart| {
+            (chart.indicators()).any(|(_, study)| study.registered_name() == title)
+        };
+        let mut holders = Vec::new();
+        let (names, reply) = ReplyReader::new();
+        self.storage.list(StoreKind::Layouts, reply);
+        let mut names = names.take().and_then(Result::ok).unwrap_or_default();
+        names.sort();
+        let mut stored = Vec::new();
+        for name in names {
+            let (json, reply) = ReplyReader::new();
+            self.storage.load(StoreKind::Layouts, &name, reply);
+            // A layout that cannot be read cannot open either.
+            let Some(Ok(Some(json))) = json.take() else {
+                continue;
+            };
+            let Ok(layout) = SavedLayout::from_json(&json) else {
+                continue;
+            };
+            let charts = layout.charts.iter();
+            if charts
+                .flat_map(|chart| &chart.studies)
+                .any(|saved| saved.study.name == title)
+            {
+                holders.push(format!("the layout {name}"));
+            }
+            stored.push(name);
+        }
+        for (at, tab) in self.layout_tabs.iter().enumerate() {
+            if at != self.layout_tab
+                && !stored.contains(&tab.name)
+                && tab.charts().any(|chart| holds(chart))
+            {
+                holders.push(format!("the layout tab {}", tab.name));
+            }
+        }
+        for extra in &self.extra_charts {
+            if holds(&extra.chart) {
+                let symbol = extra.chart.symbol();
+                let chart = if symbol.is_empty() {
+                    "another chart in this layout".to_owned()
+                } else {
+                    format!("the chart of {symbol} in this layout")
+                };
+                if !holders.contains(&chart) {
+                    holders.push(chart);
+                }
+            }
+        }
+        for (name, set) in self.study_templates.templates.entries() {
+            if set.studies.iter().any(|study| study.name == title) {
+                holders.push(format!("the study template {name}"));
+            }
+        }
+        holders
+    }
+
+    /// Replaces each study of `title` on the active chart with `script`'s study, carrying what the
+    /// new version still offers, as one undo step; the number replaced. Refuses, leaving the chart
+    /// as it was, when a study reads a plot the new version drops or a replacement is refused.
+    fn update_applied_studies(&mut self, title: &str, script: &Script) -> Result<usize, String> {
+        let ids: Vec<_> = (self.chart.indicators())
+            .filter(|(_, study)| study.registered_name() == title)
+            .map(|(id, _)| id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let plots = script.study().line_count();
+        for (_, study) in self.chart.indicators() {
+            if let Some(StudySource::Study { id, plot }) = study.source()
+                && ids.contains(&SeriesId(id))
+                && plot >= plots
+            {
+                return Err(format!(
+                    "{} reads plot {} of {title}, which this text removes.",
+                    study.name(),
+                    plot + 1
+                ));
+            }
+        }
+        let mut replaced = 0;
+        let result = self.chart.user_action(|chart| {
+            for id in &ids {
+                let (_, previous) = (chart.indicators())
+                    .find(|(candidate, _)| candidate == id)
+                    .ok_or("A study of the script was removed.")?;
+                let (next, source) = carried(previous, Box::new(script.study()));
+                chart.try_replace_indicator(*id, next)?;
+                replaced += 1;
+                if let Some(source) = source {
+                    (chart.set_indicator_source(*id, source)).map_err(|error| error.to_string())?;
+                }
+            }
+            Ok::<_, String>(())
+        });
+        if let Err(reason) = result {
+            // Everything replaced so far is one undo step.
+            if replaced > 0 {
+                self.chart.undo();
+            }
+            return Err(reason);
+        }
+        Ok(ids.len())
     }
 
     /// Saves `text` as the script `title` and registers `script`, when it compiled, in the study
@@ -536,17 +841,19 @@ impl DemoApp {
             editor.editor.apply_result(Err(message));
             return;
         }
-        self.chart.user_action(|chart| {
-            let previous: Vec<_> = chart
-                .indicators()
-                .filter(|(_, study)| study.registered_name() == title)
-                .map(|(id, _)| id)
-                .collect();
-            for id in previous {
-                chart.remove_series(id);
+        match self.update_applied_studies(&title, &script) {
+            Ok(0) => {
+                self.chart
+                    .user_action(|chart| chart.add_indicator(Box::new(study)));
             }
-            chart.add_indicator(Box::new(study));
-        });
+            Ok(_) => {}
+            Err(reason) => {
+                let editor = &mut self.sample_study.editor;
+                editor.set_diagnostics(Vec::new());
+                editor.apply_result(Err(format!("Not applied: {reason}")));
+                return;
+            }
+        }
         if let Err(message) = self.store_script(&title, &text, Some(script.clone())) {
             self.sample_study.message = message;
         }
@@ -809,6 +1116,41 @@ mod tests {
         panic!("the scripts did not finish calculating");
     }
 
+    /// Saves `layout` as `name` and renders frames until it is in storage.
+    fn saved_layout(
+        app: &mut DemoApp,
+        ctx: &egui::Context,
+        name: &str,
+        layout: &egui_charts::widget::SavedLayout,
+    ) {
+        app.top_toolbar.layout_menu.save(name, layout);
+        for _ in 0..100 {
+            if app.layout_is_saved(name) {
+                return;
+            }
+            render(app, ctx, Vec::new());
+        }
+        panic!("the layout {name} was not saved");
+    }
+
+    /// The drawn texts of one frame.
+    fn drawn(app: &mut DemoApp, ctx: &egui::Context) -> Vec<String> {
+        let texts = render(app, ctx, Vec::new()).into_iter();
+        texts.map(|(text, _)| text).collect()
+    }
+
+    /// The editor's title, text and whether it is modified.
+    fn document(app: &DemoApp) -> (String, String, bool) {
+        let editor = &app.sample_study.editor;
+        let (title, text) = (editor.title().to_owned(), editor.text().to_owned());
+        (title, text, editor.is_modified())
+    }
+
+    /// The stored text of the script `title`.
+    fn stored(app: &DemoApp, title: &str) -> String {
+        app.sample_study.store.entries()[title].source.clone()
+    }
+
     /// The id of the only study named `name` on `chart`.
     fn study_id(chart: &egui_charts::Chart, name: &str) -> SeriesId {
         let mut ids = (chart.indicators())
@@ -915,7 +1257,9 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text == LOOKBACK)
         );
-        // Nor one with other plots, inputs or alerts, which the charts holding it restore with.
+        // Nor one with other plots, inputs or alerts, while a layout holding it restores it with
+        // them.
+        saved_layout(&mut app, &ctx, "Kept", &layout);
         let renamed = LOOKBACK.replace("lookback", "bars_back");
         for (text, button, refused, changed) in [
             (
@@ -948,7 +1292,7 @@ mod tests {
             edit(&mut app, &ctx, LOOKBACK, &text);
             click(&mut app, &ctx, button);
             let message = format!(
-                "{refused}: Close difference is in use by saved charts and this text changes its {changed}; saving it under another title keeps both."
+                "{refused}: Close difference is held by the layout Kept, and this text changes its {changed}; saving it under another title keeps both."
             );
             assert!(
                 render(&mut app, &ctx, Vec::new())
@@ -1245,6 +1589,254 @@ mod tests {
             assert_eq!(study.source(), Some(link));
             assert_eq!(study.values().value(0, 0), Some(30.0), "{called}");
         }
+    }
+
+    #[test]
+    fn open_asks_before_replacing_unsaved_text_which_survives_a_restart() {
+        let ctx = egui::Context::default();
+        let mut app = editor_app(&ctx);
+        app.sample_study.editor.open_document("Other", LOOKBACK);
+        click(&mut app, &ctx, "Save");
+        let close = "plot(\"Close\", close);";
+        let open = "plot(\"Open\", open);";
+        app.sample_study.editor.open_document("Third", close);
+        edit(&mut app, &ctx, close, open);
+        let edited = ("Third".to_owned(), open.to_owned(), true);
+        assert_eq!(document(&app), edited);
+        click(&mut app, &ctx, "Open");
+        click(&mut app, &ctx, "Other");
+        click(&mut app, &ctx, "Keep editing");
+        assert_eq!(document(&app), edited);
+        click(&mut app, &ctx, "Open");
+        click(&mut app, &ctx, "Other");
+        click(&mut app, &ctx, "Discard changes");
+        assert_eq!(document(&app), ("Other".into(), LOOKBACK.into(), false));
+
+        let draft = format!("{LOOKBACK}\n// draft");
+        edit(&mut app, &ctx, LOOKBACK, &draft);
+        // The restarted application has storage: its first-visit choice is already answered.
+        let answered = super::super::owndata::store::Saved {
+            asked: true,
+            ..Default::default()
+        };
+        answered.save(&app.storage);
+        let mut saved = Memory::default();
+        app.save(&mut saved);
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.storage = Some(&saved);
+        let restored = DemoApp::new(&cc);
+        assert_eq!(document(&restored), ("Other".into(), draft, true));
+        assert_eq!(restored.sample_study.editor.saved_text(), LOOKBACK);
+    }
+
+    #[test]
+    fn saving_over_another_saved_script_asks_first() {
+        let question = "A saved script is named Other. Replace it with this text?";
+        for button in ["Save", "Apply"] {
+            let ctx = egui::Context::default();
+            let mut app = editor_app(&ctx);
+            *app.chart =
+                egui_charts::Chart::new(BarData::from_bars(minute_bars([100.0, 103.0, 101.0])));
+            let press = |app: &mut DemoApp| {
+                click(app, &ctx, button);
+                calculated(app, &ctx);
+            };
+            let (a, b, c) = (
+                "plot(\"A\", close);",
+                "plot(\"B\", open);",
+                "plot(\"C\", open);",
+            );
+            app.sample_study.editor.open_document("Other", a);
+            press(&mut app);
+            assert_eq!(stored(&app, "Other"), a, "{button}");
+            assert!(!drawn(&mut app, &ctx).iter().any(|text| text == question));
+            app.sample_study.editor.open_document("Third", b);
+            edit(&mut app, &ctx, "Third", "Other");
+            press(&mut app);
+            assert!(drawn(&mut app, &ctx).iter().any(|text| text == question));
+            assert_eq!(stored(&app, "Other"), a, "{button}");
+            click(&mut app, &ctx, "Keep saved script");
+            assert!(!drawn(&mut app, &ctx).iter().any(|text| text == question));
+            assert_eq!(stored(&app, "Other"), a, "{button}");
+            press(&mut app);
+            click(&mut app, &ctx, "Replace saved script");
+            calculated(&mut app, &ctx);
+            assert_eq!(stored(&app, "Other"), b, "{button}");
+            assert!(!app.sample_study.editor.is_modified(), "{button}");
+            // The document saved under its own title stays one click.
+            edit(&mut app, &ctx, b, c);
+            press(&mut app);
+            assert!(!drawn(&mut app, &ctx).iter().any(|text| text == question));
+            assert_eq!(stored(&app, "Other"), c, "{button}");
+        }
+    }
+
+    #[test]
+    fn a_new_version_updates_the_applied_studies_in_place() {
+        use egui_charts::studies::StudySource;
+        let doubled =
+            LOOKBACK.replace("close - close[lookback]", "(close - close[lookback]) * 2.0");
+        let broken = doubled.replace("close[lookback]) * 2.0);", "close[");
+        for button in ["Apply", "Save"] {
+            let ctx = egui::Context::default();
+            let mut app = editor_app(&ctx);
+            *app.chart = egui_charts::Chart::new(BarData::from_bars(minute_bars([
+                100.0, 103.0, 101.0, 106.0,
+            ])));
+            app.sample_study
+                .editor
+                .open_document("Close difference", LOOKBACK);
+            click(&mut app, &ctx, "Apply");
+            calculated(&mut app, &ctx);
+            let id = study_id(&app.chart, "Close difference");
+            let study = app.chart.indicator_mut(id).unwrap();
+            study.set_input("lookback", InputValue::Length(2)).unwrap();
+            let mut settings = study.settings();
+            settings.plots[0].color = egui::Color32::RED;
+            study.apply_settings(&[], settings).unwrap();
+            let factory = IndicatorFactory::new();
+            let ma = app.chart.add_indicator(factory.create("SMA").unwrap());
+            let link = StudySource::Study { id: id.0, plot: 0 };
+            app.chart.set_indicator_source(ma, link).unwrap();
+            calculated(&mut app, &ctx);
+            let before = [None, None, Some(1.0), Some(3.0)];
+            assert_eq!(values(&app.chart, id), before, "{button}");
+
+            edit(&mut app, &ctx, LOOKBACK, &doubled);
+            click(&mut app, &ctx, button);
+            calculated(&mut app, &ctx);
+            assert_eq!(study_id(&app.chart, "Close difference"), id, "{button}");
+            let (_, study) = (app.chart.indicators()).find(|(at, _)| *at == id).unwrap();
+            let lookback = study
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "lookback");
+            assert_eq!(lookback.unwrap().value, InputValue::Length(2), "{button}");
+            assert_eq!(study.settings().plots[0].color, egui::Color32::RED);
+            let (_, sma) = (app.chart.indicators()).find(|(at, _)| *at == ma).unwrap();
+            assert_eq!(sma.source(), Some(link), "{button}");
+            let after = [None, None, Some(2.0), Some(6.0)];
+            assert_eq!(values(&app.chart, id), after, "{button}");
+            // One undo brings back the earlier version.
+            app.chart.undo();
+            calculated(&mut app, &ctx);
+            assert_eq!(values(&app.chart, id), before, "{button}");
+
+            // A text that does not compile leaves the running version.
+            edit(&mut app, &ctx, &doubled, &broken);
+            click(&mut app, &ctx, button);
+            calculated(&mut app, &ctx);
+            let refused = match button {
+                "Apply" => "line 2, column",
+                _ => "Not saved: Close difference is in use",
+            };
+            assert!(
+                drawn(&mut app, &ctx)
+                    .iter()
+                    .any(|text| text.starts_with(refused)),
+                "{button}"
+            );
+            assert_eq!(values(&app.chart, id), before, "{button}");
+        }
+    }
+
+    #[test]
+    fn shape_changes_wait_only_for_what_holds_the_study() {
+        let ctx = egui::Context::default();
+        let mut app = editor_app(&ctx);
+        app.sample_study.editor.open_document("Spread", LOOKBACK);
+        click(&mut app, &ctx, "Save");
+        let plus = format!("{LOOKBACK}\nplot(\"Close\", close);");
+        // Nothing holds the study: its shape changes and changes back.
+        edit(&mut app, &ctx, LOOKBACK, &plus);
+        click(&mut app, &ctx, "Save");
+        assert!(
+            drawn(&mut app, &ctx)
+                .iter()
+                .any(|text| text == "Saved locally: Spread")
+        );
+        assert_eq!(stored(&app, "Spread"), plus);
+        edit(&mut app, &ctx, &plus, LOOKBACK);
+        click(&mut app, &ctx, "Save");
+        assert_eq!(stored(&app, "Spread"), LOOKBACK);
+
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+        let layout = app.capture_layout().unwrap();
+        saved_layout(&mut app, &ctx, "Swing", &layout);
+        let refused = |app: &mut DemoApp, holders: &str| {
+            edit(app, &ctx, LOOKBACK, &plus);
+            click(app, &ctx, "Save");
+            let message = format!(
+                "Not saved: Spread is held by {holders}, and this text changes its plots; saving it under another title keeps both."
+            );
+            assert!(drawn(app, &ctx).contains(&message), "{message}");
+            assert_eq!(stored(app, "Spread"), LOOKBACK);
+            click(app, &ctx, "Reload saved");
+        };
+        refused(&mut app, "the layout Swing");
+        let set = app.chart.study_template_set();
+        app.study_templates.templates.save("Momentum", set).unwrap();
+        refused(&mut app, "the layout Swing and the study template Momentum");
+
+        app.top_toolbar.layout_menu.delete("Swing");
+        app.study_templates.templates.delete("Momentum").unwrap();
+        for _ in 0..100 {
+            if !app.layout_is_saved("Swing") {
+                break;
+            }
+            render(&mut app, &ctx, Vec::new());
+        }
+        assert!(!app.layout_is_saved("Swing"));
+        app.ensure_chart_slots(ChartLayoutMode::TwoHorizontal);
+        refused(&mut app, "the chart of STOCKA in this layout");
+    }
+
+    #[test]
+    fn the_right_toolbar_opens_and_closes_the_script_editor() {
+        use egui_charts::ui::widget_bar::RightBarIcon;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.live.set_paused(true);
+        // Whether the toolbar entry is drawn selected.
+        let selected = |app: &mut DemoApp| {
+            ctx.enable_accesskit();
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let update = output.platform_output.accesskit_update.as_ref();
+            let nodes = &update.expect("an AccessKit update").nodes;
+            let (_, node) = super::super::tests::control(nodes, "Script editor");
+            let selected = node.toggled() == Some(egui::accesskit::Toggled::True);
+            output.drop_without_applying_deltas();
+            selected
+        };
+        assert!(!selected(&mut app));
+        activate(&mut app, &ctx, "Script editor");
+        assert!(app.sample_study.open);
+        assert!(selected(&mut app));
+        // The editor stays open beside a side panel, and its entry stays selected.
+        app.toggle_panel(RightBarIcon::Alerts);
+        let side = app.open_panel;
+        assert!(side.is_some());
+        assert!(selected(&mut app));
+        assert!(app.sample_study.open);
+        activate(&mut app, &ctx, "Script editor");
+        assert!(!app.sample_study.open);
+        assert!(app.open_panel == side);
+        assert!(!selected(&mut app));
+        // However the editor opens or closes, the entry follows.
+        app.execute_search_command(&ctx, "sample-study");
+        assert!(selected(&mut app));
+        click(&mut app, &ctx, "Close editor");
+        assert!(!selected(&mut app));
     }
 
     #[test]

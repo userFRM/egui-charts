@@ -47,6 +47,12 @@ impl LayoutTab {
             change: 0.0,
         }
     }
+
+    /// The charts of the tab's parked workspace, none while it is the open tab.
+    pub(super) fn charts(&self) -> impl Iterator<Item = &Chart> {
+        let workspace = self.workspace.iter();
+        workspace.flat_map(|w| std::iter::once(&*w.chart).chain(w.extra.iter().map(|c| &*c.chart)))
+    }
 }
 
 impl DemoApp {
@@ -1382,12 +1388,16 @@ mod tests {
             let ctx = egui::Context::default();
             let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
             app.live.set_paused(true);
-            assert!(app.widget_bar.widgets.is_empty());
+            let editor_only = |app: &DemoApp| {
+                let ids = app.widget_bar.widgets.iter().map(|widget| widget.id);
+                ids.eq([super::super::study_editor::EDITOR_WIDGET])
+            };
+            assert!(editor_only(&app));
             app.execute_search_command(&ctx, "samples");
-            assert_eq!(app.widget_bar.widgets.len(), 2);
+            assert_eq!(app.widget_bar.widgets.len(), 3);
             app.widget_bar.active_widget = Some(2);
             app.execute_search_command(&ctx, "samples");
-            assert!(app.widget_bar.widgets.is_empty());
+            assert!(editor_only(&app));
             assert_eq!(app.widget_bar.active_widget, None);
             app.execute_search_command(&ctx, "samples");
 
