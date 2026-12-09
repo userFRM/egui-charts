@@ -18961,9 +18961,11 @@ mod tests {
         };
         let expected_drag =
             expected - 45.0 / f64::from(map.rect.height()) * (range.max - range.min);
+        // The drag saves the tick nearest the pointer's price.
         assert!(
-            (level - expected_drag).abs() < 1e-6,
-            "{level} expected {expected_drag}"
+            (level - expected_drag).abs() <= tick / 2.0 + 1e-6
+                && ((level / tick).round() * tick - level).abs() < 1e-9,
+            "{level} expected the tick nearest {expected_drag}"
         );
         assert_eq!(
             app.chart.get_time_scale_state(),
@@ -19315,6 +19317,7 @@ mod tests {
             (Tool::ShortPos, "Entry price"),
             (Tool::FixedRangeVolumeProfile, "VA values colour"),
             (Tool::AnchoredVolumeProfile, "VA values colour"),
+            (Tool::AnchoredVWAP, "Status line"),
             (Tool::RegressionTrend, "Upper deviation"),
             (Tool::BarsPattern, "Mirrored"),
         ] {
