@@ -628,7 +628,7 @@ impl OrderTicket {
 
     /// The collapsible exits: a take profit and a stop loss, each with a toggle and the way its
     /// distance is entered, then for an account that accepts them the further take-profit levels,
-    /// each with its share of the quantity.
+    /// each with its share of the quantity, the first one included.
     fn exits(
         &mut self,
         ui: &mut Ui,
@@ -870,10 +870,11 @@ impl OrderTicket {
         let offered = levels_accepted(&market.capabilities) && self.take_profit.0;
         let several = offered && !self.levels.is_empty();
         let level_stops = several && market.capabilities.take_profit_level_stops;
-        let mut rest = 100.0 - self.levels.iter().map(|level| level.share).sum::<f64>();
+        let rest = 100.0 - self.levels.iter().map(|level| level.share).sum::<f64>();
+        let first = self.first_share.unwrap_or(rest);
         let (title, first_per_point) = if several {
             let title = l10n::format_text(ui.ctx(), "Take profit {0}", &[("0", "1".to_owned())]);
-            (title, level_per_point(0, rest))
+            (title, level_per_point(0, first))
         } else {
             (l10n::text(ui.ctx(), "Take profit"), per_point)
         };
@@ -891,7 +892,12 @@ impl OrderTicket {
             },
         );
         if several {
-            ui.add_enabled_ui(false, |ui| share_field(ui, 0, &mut rest));
+            let mut share = first;
+            share_field(ui, 0, &mut share);
+            // `number` writes only on an edit, so an untouched field keeps following the rest.
+            if share.to_bits() != first.to_bits() {
+                self.first_share = Some(share);
+            }
         }
         if level_stops {
             stop_fields(ui, 1, first_per_point, &mut self.first_level_stop_loss);
@@ -960,6 +966,10 @@ impl OrderTicket {
             {
                 self.stop_loss = (true, stop);
             }
+            // The one take profit left closes the whole order.
+            if self.levels.is_empty() {
+                self.first_share = None;
+            }
         }
         if market
             .capabilities
@@ -974,7 +984,10 @@ impl OrderTicket {
                 .levels
                 .last()
                 .map_or(self.take_profit.1, |level| level.take_profit);
-            let share = (rest / 2.0 * 100.0).round() / 100.0;
+            let share = (first / 2.0 * 100.0).round() / 100.0;
+            if let Some(entered) = &mut self.first_share {
+                *entered -= share;
+            }
             let price = request.and_then(|request| {
                 let last = request.take_profit_levels.last();
                 last.map(|level| level.price).or(request.take_profit)

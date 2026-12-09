@@ -13,7 +13,7 @@ use crate::chart::TradingLineAction;
 use crate::localization as l10n;
 use crate::model::{
     Capabilities, Order, OrderBook, OrderId, OrderPreview, OrderRequest, OrderSide, OrderType,
-    Position, TakeProfitLevel, Tick, TimeInForce, TradingRules, TrailDistance,
+    Position, TakeProfitLevel, Tick, TimeInForce, TradingRules, TrailDistance, rounding_tolerance,
 };
 use crate::scales::{TickGrid, decimals, to_step};
 
@@ -161,6 +161,11 @@ pub struct OrderPreset {
     /// The first level's own stop loss, for an account that accepts level stops.
     #[serde(default)]
     pub first_level_stop_loss: Option<Bracket>,
+    /// The first level's share of the quantity in percent, or `None` for what the other levels
+    /// leave, as presets saved without it restore. Read only with
+    /// [`take_profit_levels`](Self::take_profit_levels).
+    #[serde(default)]
+    pub first_level_share: Option<f64>,
     /// The stop loss, if the preset sets one.
     pub stop_loss: Option<Bracket>,
     /// How the preset sizes the order, or `None` to keep the ticket's quantity. Presets saved
@@ -244,6 +249,7 @@ impl OrderPreset {
             take_profit: None,
             take_profit_levels: Vec::new(),
             first_level_stop_loss: None,
+            first_level_share: None,
             stop_loss: None,
             sizing: Some(PresetSizing::Units),
             exits: true,
@@ -346,13 +352,15 @@ impl OrderPreset {
 /// let mut level = PresetLevel::new(Bracket::new(BracketMode::Ticks, 16.0), 50.0);
 /// level.stop_loss = Some(Bracket::new(BracketMode::Ticks, 4.0));
 /// preset.take_profit_levels.push(level);
+/// preset.first_level_share = Some(25.0);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PresetLevel {
     /// The take profit.
     pub take_profit: Bracket,
-    /// The share of the order's quantity it closes, in percent. The first level closes the rest.
+    /// The share of the order's quantity it closes, in percent. The first level closes
+    /// [`first_level_share`](OrderPreset::first_level_share), or the rest without it.
     pub share: f64,
     /// Its own stop loss, for accounts accepting
     /// [level stops](crate::model::Capabilities::take_profit_level_stops). Otherwise the order's
@@ -598,11 +606,14 @@ pub(crate) struct OrderTicket {
     trail: (TrailUnit, f64),
     /// Whether the trailing stop waits for an activation price, and that price.
     activation: (bool, f64),
-    /// The take-profit levels after the first. The first level, `take_profit`, takes the rest
-    /// of the quantity.
+    /// The take-profit levels after the first. The first level, `take_profit`, closes
+    /// `first_share` or, without one, the rest of the quantity.
     levels: Vec<PresetLevel>,
     /// The first take-profit level's own stop loss.
     first_level_stop_loss: Option<Bracket>,
+    /// The first take-profit level's share of the quantity in percent, once entered. `None`
+    /// while it closes what the other levels leave.
+    first_share: Option<f64>,
     stop_loss: (bool, Bracket),
     time_in_force: TimeInForce,
     expires: Option<chrono::DateTime<chrono::Utc>>,
@@ -650,6 +661,7 @@ impl Default for OrderTicket {
             take_profit: (false, bracket),
             levels: Vec::new(),
             first_level_stop_loss: None,
+            first_share: None,
             stop_loss: (false, bracket),
             time_in_force: TimeInForce::Day,
             expires: None,
@@ -734,6 +746,19 @@ impl OrderTicket {
             .first()
             .and_then(|level| level.stop_loss)
             .map(at_price);
+        let covered: f64 = request
+            .take_profit_levels
+            .iter()
+            .map(|level| level.quantity)
+            .sum();
+        // Levels making the whole order reopen with the first taking the rest, as they were sent.
+        self.first_share = request
+            .take_profit_levels
+            .first()
+            .filter(|_| {
+                (covered - request.quantity).abs() > rounding_tolerance(request.quantity, 1e-9)
+            })
+            .map(|first| first.quantity / request.quantity * 100.0);
         for (target, value) in [
             (&mut self.take_profit, first),
             (&mut self.stop_loss, request.stop_loss),
@@ -911,8 +936,9 @@ impl OrderTicket {
 
     /// The enabled take profits of an order of `quantity` entering at `entry`: one price, or
     /// for an account that accepts levels and a ticket with more than one, the levels, each
-    /// rounded down to the quantity step with the rest on the first. Fails like `exit`, or when
-    /// a share is not above 0 or a level falls below the minimum quantity.
+    /// rounded down to the quantity step; the first takes the rest unless its own share is
+    /// entered and the shares do not make 100%. Fails like `exit`, when a share is not above 0,
+    /// when the levels close more than the quantity or a level falls below the minimum quantity.
     fn take_profits(
         &self,
         ctx: &egui::Context,
@@ -939,20 +965,35 @@ impl OrderTicket {
         }
         let rules = market.rules;
         let stops = capabilities.take_profit_level_stops;
-        let mut levels = Vec::with_capacity(self.levels.len() + 1);
-        levels.push((self.take_profit.1, 0.0, self.first_level_stop_loss));
-        for level in &self.levels {
-            if !level.share.is_finite() || level.share <= 0.0 {
-                return Err("Enter a share above 0% for each take-profit level".into());
-            }
-            levels.push((
-                level.take_profit,
-                round_down(quantity * level.share / 100.0, rules.quantity_step),
-                level.stop_loss,
-            ));
+        let entered =
+            (self.first_share.into_iter()).chain(self.levels.iter().map(|level| level.share));
+        if entered
+            .clone()
+            .any(|share| !share.is_finite() || share <= 0.0)
+        {
+            return Err("Enter a share above 0% for each take-profit level".into());
         }
-        let extra: f64 = levels.iter().map(|(_, quantity, _)| quantity).sum();
-        levels[0].1 = to_step(quantity - extra, rules.quantity_step, f64::round);
+        // An entered first share closes its own part unless the shares make the whole order:
+        // then, as without one, it takes what the rounded-down others leave.
+        let own_first = (self.first_share).filter(|_| (entered.sum::<f64>() - 100.0).abs() > 1e-9);
+        let part = |share: f64| round_down(quantity * share / 100.0, rules.quantity_step);
+        let mut levels = Vec::with_capacity(self.levels.len() + 1);
+        levels.push((
+            self.take_profit.1,
+            own_first.map_or(0.0, part),
+            self.first_level_stop_loss,
+        ));
+        for level in &self.levels {
+            levels.push((level.take_profit, part(level.share), level.stop_loss));
+        }
+        if own_first.is_none() {
+            let extra: f64 = levels.iter().map(|(_, quantity, _)| quantity).sum();
+            levels[0].1 = to_step(quantity - extra, rules.quantity_step, f64::round);
+        }
+        let closed: f64 = levels.iter().map(|(_, quantity, _)| quantity).sum();
+        if closed - quantity > rounding_tolerance(quantity, 1e-9) {
+            return Err("The take-profit levels close more than the order's quantity".into());
+        }
         let levels = levels
             .into_iter()
             .map(|(bracket, quantity, stop)| {
@@ -1207,6 +1248,7 @@ impl OrderTicket {
                 .map_or((false, self.take_profit.1), |bracket| (true, bracket));
             self.levels.clone_from(&preset.take_profit_levels);
             self.first_level_stop_loss = preset.first_level_stop_loss;
+            self.first_share = preset.first_level_share;
             self.stop_loss = preset
                 .stop_loss
                 .map_or((false, self.stop_loss.1), |bracket| (true, bracket));
@@ -1398,6 +1440,9 @@ impl OrderTicket {
             first_level_stop_loss: self
                 .first_level_stop_loss
                 .filter(|_| self.preset_fields.exits && self.take_profit.0),
+            first_level_share: self.first_share.filter(|_| {
+                self.preset_fields.exits && self.take_profit.0 && !self.levels.is_empty()
+            }),
             stop_loss: (self.preset_fields.exits && self.stop_loss.0).then_some(self.stop_loss.1),
             sizing: self.preset_fields.quantity.then_some(match self.sizing {
                 Sizing::Units => PresetSizing::Units,
@@ -1476,17 +1521,29 @@ fn reward(request: &OrderRequest, entry: f64) -> Option<f64> {
     )
 }
 
-/// The distance to each part's stop times its quantity, or none if a part has no stop:
-/// the risk per unit of point value.
+/// The distance to each part's stop times its quantity, the part no level closes at the
+/// order's stop loss, or none if a part has no stop: the risk per unit of point value.
 fn risk(request: &OrderRequest, entry: f64) -> Option<f64> {
     if request.take_profit_levels.is_empty() {
         return Some((request.stop_loss? - entry).abs() * request.quantity);
     }
-    request
+    let covered: f64 = request
+        .take_profit_levels
+        .iter()
+        .map(|level| level.quantity)
+        .sum();
+    let rest = request.quantity - covered;
+    let rest = if rest > rounding_tolerance(request.quantity, 1e-9) {
+        (request.stop_loss? - entry).abs() * rest
+    } else {
+        0.0
+    };
+    let levels: Option<f64> = request
         .take_profit_levels
         .iter()
         .map(|level| Some((level.stop_loss.or(request.stop_loss)? - entry).abs() * level.quantity))
-        .sum()
+        .sum();
+    Some(levels? + rest)
 }
 
 /// `quantity` rounded down to a whole multiple of `step`, at the step's decimals.
@@ -3718,6 +3775,119 @@ mod tests {
                 Ok(request),
                 "{row}"
             );
+        }
+    }
+
+    /// Each level's share, the first included, is typed in the form, and the levels may close
+    /// part of the order: the coverage mark shows the part, the risk counts it at the order's
+    /// stop loss, and a preset or a reopened order keeps the shares. More than the whole order
+    /// is refused.
+    #[test]
+    fn take_profit_levels_close_the_share_entered_for_each() {
+        use crate::theme::ThemeExt;
+        use egui_kittest::kittest::{NodeT as _, Queryable};
+        fn type_into(
+            harness: &mut egui_kittest::Harness<'_, OrderTicket>,
+            label: &str,
+            value: &str,
+        ) {
+            let field = harness.get_by_label(label);
+            assert!(!field.accesskit_node().is_disabled(), "{label} disabled");
+            field.focus();
+            // A focused field keeps repainting for its cursor, so the frames are counted.
+            harness.run_steps(2);
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness.get_by_label(label).type_text(value);
+            harness.run_steps(2);
+        }
+        let mut rules = TradingRules::new("ES");
+        (rules.quantity_step, rules.min_quantity, rules.point_value) = (1.0, 1.0, 50.0);
+        let ticks = |value| Bracket::new(BracketMode::Ticks, value);
+        let part = [
+            TakeProfitLevel::new(4001.0, 2.0),
+            TakeProfitLevel::new(4002.0, 3.0),
+        ];
+        // first share, second share, order stop loss -> levels and stop loss sent, risk in money.
+        for (first, second, stop_loss, expected) in [
+            ("20", "30", None, Ok((None, None))),
+            (
+                "20",
+                "30",
+                Some(ticks(16.0)),
+                Ok((Some(3996.0), Some(2000.0))),
+            ),
+            (
+                "80",
+                "30",
+                None,
+                Err("The take-profit levels close more than the order's quantity"),
+            ),
+        ] {
+            let ticket = OrderTicket {
+                symbol: "ES".into(),
+                quantity: 10.0,
+                take_profit: (true, ticks(4.0)),
+                levels: vec![PresetLevel::new(ticks(8.0), 50.0)],
+                stop_loss: (stop_loss.is_some(), stop_loss.unwrap_or(ticks(1.0))),
+                ..OrderTicket::default()
+            };
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(egui::vec2(340.0, 1600.0))
+                .with_accessibility_check(false)
+                .build_ui_state(
+                    |ui, ticket: &mut OrderTicket| {
+                        ticket.show(
+                            ui,
+                            &level_market(&rules),
+                            &mut std::collections::BTreeMap::new(),
+                            &mut false,
+                            &mut false,
+                            &mut false,
+                        );
+                    },
+                    ticket,
+                );
+            harness.run();
+            type_into(&mut harness, "Take profit 1, % of the quantity", first);
+            type_into(&mut harness, "Take profit 2, % of the quantity", second);
+            harness.run();
+            let market = level_market(&rules);
+            let ctx = harness.ctx.clone();
+            let actual = harness.state().request(&ctx, &market);
+            let Ok((stop_loss, expected_risk)) = expected else {
+                assert_eq!(actual, Err(expected.unwrap_err().to_owned()));
+                continue;
+            };
+            let mut request = OrderRequest::new("ES", OrderSide::Buy, 10.0, OrderType::Market);
+            request.take_profit_levels = part.to_vec();
+            request.stop_loss = stop_loss;
+            assert_eq!(actual, Ok(request.clone()));
+            assert_eq!(
+                risk(&request, 4000.0).map(|risk| risk * 50.0),
+                expected_risk
+            );
+            // Half of the coverage mark's width: 5 of the 10 units have a take profit.
+            let theme = ctx.active_theme();
+            assert!(harness.output().shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Rect(rect) if rect.fill == theme.ui.take_profit
+                    && rect.rect.height() == 3.0
+                    && rect.rect.width() == 5.0
+            )));
+            let preset = harness.state().preset(&ctx, "Part".into(), &market);
+            let preset: OrderPreset =
+                serde_json::from_str(&serde_json::to_string(&preset).unwrap()).unwrap();
+            assert_eq!(preset.first_level_share, Some(20.0));
+            let mut applied = OrderTicket {
+                symbol: "ES".into(),
+                ..OrderTicket::default()
+            };
+            applied.apply(&preset, &market);
+            assert_eq!(applied.request(&ctx, &market), Ok(request.clone()));
+            let mut reopened = OrderTicket::default();
+            reopened.open(&request);
+            assert_eq!(reopened.request(&ctx, &market), Ok(request));
         }
     }
 

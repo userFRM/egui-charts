@@ -295,14 +295,15 @@ pub struct OrderRequest {
     pub take_profit: Option<f64>,
     /// Several take profits, each closing its own quantity, for an account that accepts
     /// [take-profit levels](Capabilities::take_profit_levels), in the order given. Their
-    /// quantities add up to [`quantity`](Self::quantity). Empty for one take profit or none,
-    /// which [`take_profit`](Self::take_profit) holds. No more than
-    /// [`max_take_profit_levels`](Capabilities::max_take_profit_levels).
+    /// quantities add up to at most [`quantity`](Self::quantity); the rest has no take profit.
+    /// Empty for one take profit or none, which [`take_profit`](Self::take_profit) holds. No more
+    /// than [`max_take_profit_levels`](Capabilities::max_take_profit_levels).
     pub take_profit_levels: Vec<TakeProfitLevel>,
     /// The price at which a stop-loss order closes the filled quantity, for an account that
     /// accepts [brackets](Capabilities::brackets): below the entry for a buy, above for a sell.
     /// With [`take_profit_levels`](Self::take_profit_levels) it closes the quantity of the levels
-    /// without a [stop loss of their own](TakeProfitLevel::stop_loss).
+    /// without a [stop loss of their own](TakeProfitLevel::stop_loss) and the part no level
+    /// covers.
     pub stop_loss: Option<f64>,
     /// How long the order stays working.
     pub time_in_force: TimeInForce,

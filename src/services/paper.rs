@@ -48,10 +48,11 @@ const MAX_TAKE_PROFIT_LEVELS: usize = 4;
 /// order. It takes no take profit or stop loss. An order's take profits and stop loss become exit orders
 /// once it fills, for the quantity the fill opened: take-profit levels each close their own
 /// quantity, the first ones first when the fill opened less than the order's quantity, as after
-/// closing an opposite position. A level's own stop loss closes the same quantity as its take
-/// profit, and filling or cancelling either cancels the other, so a level stays whole or goes. The
-/// order's stop loss closes the quantity of the levels without one: when one of their take profits
-/// fills, it shrinks by that quantity and is cancelled once nothing is left; when it fills, those
+/// closing an opposite position, and may together close less than the order. A level's own stop
+/// loss closes the same quantity as its take profit, and filling or cancelling either cancels the
+/// other, so a level stays whole or goes. The order's stop loss closes the quantity of the levels
+/// without one and the part no level covers: when one of their take profits fills, it shrinks by
+/// that quantity and is cancelled once nothing is left; when it fills, those
 /// take profits are cancelled. Cancelling it or one of those take profits leaves the rest working.
 /// Cancelling an order the account has already cancelled, such as a level's other exit, succeeds.
 /// An order carries at most 4 levels. Each symbol has one net position with its average price: a fill
@@ -1524,15 +1525,12 @@ impl State {
         if let Some(price) = request.take_profit {
             shares.push((price, protected, None));
         }
-        let shared_stop = if request.take_profit_levels.is_empty() {
-            protected
-        } else {
-            shares
-                .iter()
-                .filter(|(.., stop)| stop.is_none())
+        // The order's stop closes the levels without their own stop and the part no level covers.
+        let shared_stop = protected
+            - (shares.iter())
+                .filter(|(.., stop)| stop.is_some())
                 .map(|(_, share, _)| share)
-                .sum()
-        };
+                .sum::<f64>();
         let tolerance = rounding_tolerance(protected, 1e-9);
         // Only exits in the same group act on each other. None is the order's shared stop.
         let mut planned = Vec::new();
@@ -1722,7 +1720,7 @@ fn validate(order: &OrderRequest, last: f64, point_value: f64) -> Result<(), Fee
                     || level.quantity <= 0.0
                     || level.stop_loss.is_some_and(no_loss)
             })
-            || (levels.iter().map(|level| level.quantity).sum::<f64>() - order.quantity).abs()
+            || levels.iter().map(|level| level.quantity).sum::<f64>() - order.quantity
                 > rounding_tolerance(order.quantity, 1e-9))
         || levels.len() > MAX_TAKE_PROFIT_LEVELS;
     if !order.quantity.is_finite()
@@ -3706,8 +3704,8 @@ mod tests {
         }
     }
 
-    /// Levels close their own quantity, and the first ones first when the fill opened less. A
-    /// take profit shrinks the stop loss so that it protects what is left of the order and no
+    /// Levels close their own quantity, and the first ones first when the fill opened less; the
+    /// part no level covers stays with the stop loss. A take profit shrinks the stop loss so that it protects what is left of the order and no
     /// more, and cancels it with the last level; the stop loss cancels the levels. A regression
     /// leaves the rest unprotected, closes units that were never part of the order, or keeps
     /// levels working on a position they no longer belong to.
@@ -3715,11 +3713,13 @@ mod tests {
     fn take_profit_levels_close_their_quantity_and_shrink_the_stop_loss() {
         let limit = |price, quantity| (OrderType::Limit(price), quantity);
         let stop = |price, quantity| (OrderType::Stop(price), quantity);
-        // (held before, exits, price, exits, price, exits, position, balance)
-        for (held, own_stop, entered, first, partly, second, last, position, balance) in [
+        // (held before, ordered, the second level's own stop, exits, price, exits, price, exits,
+        // position, balance)
+        for (held, ordered, own_stop, entered, first, partly, second, last, position, balance) in [
             // 1 at 106 earns 6 and 2 at 94 lose 12.
             (
                 0.0_f64,
+                3.0,
                 None,
                 vec![limit(105.0, 1.0), limit(110.0, 2.0), stop(95.0, 3.0)],
                 106.0,
@@ -3732,6 +3732,7 @@ mod tests {
             // The same, on top of 5 units the order's exits must leave alone.
             (
                 5.0,
+                3.0,
                 None,
                 vec![limit(105.0, 1.0), limit(110.0, 2.0), stop(95.0, 3.0)],
                 106.0,
@@ -3744,6 +3745,7 @@ mod tests {
             // Closing a short of 1 opens 2 of the 3, which both levels close at 111 for 11 each.
             (
                 -1.0,
+                3.0,
                 None,
                 vec![limit(105.0, 1.0), limit(110.0, 1.0), stop(95.0, 2.0)],
                 111.0,
@@ -3756,6 +3758,7 @@ mod tests {
             // 1 at 106 earns 6; the second level's stop sells 2 at 96, losing 8.
             (
                 0.0,
+                3.0,
                 Some(97.0),
                 vec![
                     limit(105.0, 1.0),
@@ -3773,6 +3776,7 @@ mod tests {
             // The own stop cancels only its take profit: -8, then the shared stop loses 6.
             (
                 0.0,
+                3.0,
                 Some(97.0),
                 vec![
                     limit(105.0, 1.0),
@@ -3790,6 +3794,7 @@ mod tests {
             // Closing a short opens only 2 units: each level and its stop receives 1.
             (
                 -1.0,
+                3.0,
                 Some(97.0),
                 vec![
                     limit(105.0, 1.0),
@@ -3804,6 +3809,19 @@ mod tests {
                 0.0,
                 10_022.0,
             ),
+            // Levels for 3 of 5: the stop loss protects the other 2 and stays on them.
+            (
+                0.0,
+                5.0,
+                None,
+                vec![limit(105.0, 1.0), limit(110.0, 2.0), stop(95.0, 5.0)],
+                106.0,
+                vec![limit(110.0, 2.0), stop(95.0, 4.0)],
+                110.0,
+                vec![stop(95.0, 2.0)],
+                2.0,
+                10_026.0,
+            ),
         ] {
             let paper = PaperAccount::new("USD", 10_000.0);
             paper.set_price("SYM", 100.0);
@@ -3816,7 +3834,7 @@ mod tests {
                 let start = OrderRequest::new("SYM", side, held.abs(), OrderType::Market);
                 place(&paper, start).unwrap();
             }
-            let mut entry = OrderRequest::new("SYM", OrderSide::Buy, 3.0, OrderType::Market);
+            let mut entry = OrderRequest::new("SYM", OrderSide::Buy, ordered, OrderType::Market);
             entry.take_profit_levels = vec![
                 TakeProfitLevel::new(105.0, 1.0),
                 TakeProfitLevel::new(110.0, 2.0),
@@ -4337,8 +4355,8 @@ mod tests {
                 vec![level(105.0, 1.0), stopped(level(110.0, 2.0), f64::NAN)],
                 None,
             ),
-            // They add up to 2 of 3.
-            (vec![level(105.0, 1.0), level(110.0, 1.0)], None),
+            // They add up to 4 of 3.
+            (vec![level(105.0, 2.0), level(110.0, 2.0)], None),
             (vec![level(95.0, 1.0), level(110.0, 2.0)], None),
             (vec![level(f64::NAN, 1.0), level(110.0, 2.0)], None),
             (vec![level(105.0, 0.0), level(110.0, 3.0)], None),
