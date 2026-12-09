@@ -366,8 +366,9 @@ struct Config {
     /// Whether flags and pennants pull back at most `rollback` until their breakout, flag lines are
     /// parallel, double tops and bottoms and cups fail before their breakout at their second
     /// extreme, handle limit or handle duration, cups may hold further pivots, triangles take five
-    /// points and formations of one kind may share pivots; studies saved before restore with it
-    /// off, and the original calculation never applies it.
+    /// points, pennants and cups fail after their breakout beyond their fifth point or handle limit,
+    /// and formations of one kind may share pivots; studies saved before restore with it off, and
+    /// the original calculation never applies it.
     refined_rules: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
@@ -836,10 +837,12 @@ fn flag(
             (false, true) => FormationKind::BearPennant,
         },
         height: pole,
-        fail: if bull {
-            [w[2].price.min(w[4].price), f64::NAN]
-        } else {
-            [f64::NAN, w[2].price.max(w[4].price)]
+        // A refined pennant fails beyond its fifth point, a flag beyond its channel's extreme.
+        fail: match (bull, pennant && config.refined()) {
+            (true, true) => [w[4].price, f64::NAN],
+            (false, true) => [f64::NAN, w[4].price],
+            (true, false) => [w[2].price.min(w[4].price), f64::NAN],
+            (false, false) => [f64::NAN, w[2].price.max(w[4].price)],
         },
         anchors: w,
         trend: None,
@@ -1395,7 +1398,7 @@ fn cup_of(
     } else {
         None
     };
-    // A refined cup fails before its breakout beyond its handle limit.
+    // Before and after its breakout a refined cup fails beyond its handle limit.
     let limit = right.price - side * (depth * (config.handle / 100.0));
     let guard = if config.refined() { limit } else { base.price };
     let (kind, upper, lower, on_up, on_down, shown) = if bull {
@@ -1420,10 +1423,17 @@ fn cup_of(
     Some(Candidate {
         kind,
         height,
-        fail: if bull {
-            [handle.price, f64::NAN]
-        } else {
-            [f64::NAN, handle.price]
+        fail: {
+            let fail = if config.refined() {
+                limit
+            } else {
+                handle.price
+            };
+            if bull {
+                [fail, f64::NAN]
+            } else {
+                [f64::NAN, fail]
+            }
         },
         anchors: vec![left, base, right, handle],
         trend,
@@ -1964,7 +1974,7 @@ impl State {
 /// |---|---|---|
 /// | Bull flag | low, high, low, high, low | pole from the first to the second rises at least `pole` percent; the highs and the lows after the pole fall along two parallel lines of their mean slope, each through the pivot of its side furthest out, every pivot within `deviation` percent of the distance between them; every bar after the pole's top up to the last pivot closes between the lines and reaches at most `deviation` percent of the width beyond them, and their lowest low is at most `rollback` percent of the pole below its top; until its breakout no low lies more than `rollback` percent of the pole below its top |
 /// | Bear flag | mirror | the pole falls and the flag rises |
-/// | Bull pennant | as the bull flag | the highs fall, the lows rise and the end width is at most three quarters of the start width |
+/// | Bull pennant | as the bull flag | the highs fall, the lows rise and the end width is at most three quarters of the start width; after its breakout it fails below its fifth point |
 /// | Bear pennant | as the bear flag | the same converging lines |
 /// | Rectangle | `2 * touches` alternating pivots | each boundary through its first and last pivot is flat, all its pivots within `tolerance` percent of the starting width between the lines, and the end width at least twice that limit |
 /// | Ascending triangle | `2 * touches + 1` alternating pivots, one more on one boundary than on the other | flat upper boundary, rising lower boundary |
@@ -1973,7 +1983,7 @@ impl State {
 /// | Rising wedge | as the rectangle | neither boundary flat, both rise and the lower more steeply; confirms bearish below the lower boundary, fails above the upper |
 /// | Falling wedge | as the rectangle | neither boundary flat, both fall and the upper more steeply; confirms bullish above the upper boundary, fails below the lower |
 ///
-/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base may hold further pivots, its low being the most extreme of them and every high between the rims within half the depth of it; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; with `cup_trend` on, the cup gives back at most `cup_rollback` percent of the trend from the pivot before its left rim; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; an unbroken handle line reaching the handle limit, `handle` percent of the depth below the right rim, drops the formation; fails on a close below that limit, or once the handle has lasted longer than the cup without breaking out |
+/// | Cup and handle | high, low, high, low | the rims differ by at most `tolerance` percent of the height from the higher rim to the cup's low; the cup's mean rim clears its low by at least `depth` percent of that height, lasts between `min_length`, but at least 20, and `max_length` bars and has its low in the middle half of that time; its base may hold further pivots, its low being the most extreme of them and every high between the rims within half the depth of it; its base is rounded, with at least half the bars between the rims low within a third of the depth above the cup's low; the handle pulls back from the right rim by at most `handle` percent of the cup depth over at most the cup's duration; with `cup_trend` on, the cup gives back at most `cup_rollback` percent of the trend from the pivot before its left rim; confirms bullish above the line from the right rim through the flattest handle high after the handle's low while that high lies below the right rim, otherwise above the higher rim; the line replaces the rim from the bar that high becomes a pivot; an unbroken handle line reaching the handle limit, `handle` percent of the depth below the right rim, drops the formation; fails on a close below that limit, or once the handle has lasted longer than the cup without breaking out, and after its breakout on a low below that limit |
 /// | Inverted cup and handle | mirror | confirms bearish below the handle's rising trend line or below the lower rim |
 /// | Double top | high, low, high | the tops differ by at most `tolerance` percent of the height from the higher top to the valley; at least `min_length` bars apart; the valley at least `depth` percent of that height below the tops' mean; with `trend_height` above 0, the trend from the pivot before the first top rises at least `trend_height` percent of the height; the neckline is the valley's low; confirms bearish below it, fails on a close above its second top |
 /// | Double bottom | mirror | the neckline is the valley's high; confirms bullish above it |
@@ -1989,9 +1999,9 @@ impl State {
 /// that height; bearish targets subtract it. Before breakout, rectangles and symmetrical
 /// triangles draw both projections from their current boundaries with Awaiting tooltips.
 /// From the next bar after breakout, a high (low) reaching the target settles a bullish (bearish)
-/// formation as Reached. A low (high) passing the channel's opposite extreme for flags, pennants
-/// and wedges, or the last opposite pivot for rectangles and triangles, last top or bottom,
-/// right shoulder or handle settles it as Failed. A bar
+/// formation as Reached. A low (high) passing the channel's opposite extreme for flags and
+/// wedges, the fifth point for pennants, or the last opposite pivot for rectangles and triangles,
+/// last top or bottom, right shoulder or the handle limit for cups settles it as Failed. A bar
 /// doing both leaves it Indefinable. The breakout bar can reach the target but cannot fail it.
 ///
 /// A boundary is flat when it moves at most `tolerance` percent of the height between the first
@@ -2054,8 +2064,9 @@ impl State {
 /// quarter, a flag's or pennant's pullback is read up to its last pivot only, cups take exactly
 /// four pivots and fail below their low, which their handle line expires on reaching, doubles
 /// fail beyond their outer top by more than `tolerance` percent of their height, triangles take
-/// `2 * touches` pivots, each pivot belongs to at most one formation of a kind and equal
-/// formations are not ranked by shape.
+/// `2 * touches` pivots, cups fail after their breakout beyond their handle and pennants beyond the
+/// further of their third and fifth point, each pivot belongs to at most one formation of a kind
+/// and equal formations are not ranked by shape.
 ///
 /// # Outputs
 ///
@@ -3472,6 +3483,8 @@ mod tests {
         ambiguous[29].low = 118.0;
         let mut breakout_wick = path(&[105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 123.0, 135.0]);
         breakout_wick[31].low = 118.0;
+        let mut pennant = path(&[155.0, 160.0, 130.0, 144.0, 133.0, 141.0, 120.0]);
+        pennant[29].high = 142.0;
         let channel_failure = |anchors: &[f64], last_low: f64, bearish: bool| {
             let mut bars = path(&if bearish {
                 mirror(anchors)
@@ -3664,6 +3677,24 @@ mod tests {
                 None,
                 None,
                 Some(46),
+            ),
+            (
+                "cup fails after its breakout beyond its handle limit",
+                CupAndHandle,
+                path(&[CUP.as_slice(), &[109.0]].concat()),
+                Failed,
+                Some(33),
+                Some(140.0),
+                Some(40),
+            ),
+            (
+                "pennant fails beyond its fifth point",
+                BearPennant,
+                pennant,
+                Failed,
+                Some(28),
+                Some(105.4),
+                Some(29),
             ),
             (
                 "cup on its handle's line",
