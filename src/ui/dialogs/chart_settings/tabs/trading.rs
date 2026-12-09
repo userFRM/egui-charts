@@ -70,14 +70,7 @@ impl SettingsDialog {
             &self.execution_sounds,
             &mut self.sound_preview,
         );
-        ui.horizontal(|ui| {
-            ui.set_min_height(42.0);
-            ui.label(
-                RichText::new(l10n::text(ui.ctx(), "Notifications"))
-                    .size(ui.active_theme().text.title)
-                    .color(text),
-            );
-            ui.add_space((TRADING_LABEL_WIDTH - ui.min_rect().width()).max(0.0));
+        trading_row(ui, "Notifications", text, |ui| {
             let level = &mut trading.notifications;
             styled_dropdown(
                 ui,
@@ -174,14 +167,7 @@ impl SettingsDialog {
                 }
             });
         });
-        ui.horizontal(|ui| {
-            ui.set_min_height(42.0);
-            ui.label(
-                RichText::new(l10n::text(ui.ctx(), "Label alignment"))
-                    .size(ui.active_theme().text.title)
-                    .color(text),
-            );
-            ui.add_space((TRADING_LABEL_WIDTH - ui.min_rect().width()).max(0.0));
+        trading_row(ui, "Label alignment", text, |ui| {
             let alignment = &mut trading.label_alignment;
             use crate::chart::TradingLabelAlignment::{Center, Left, Right};
             let label = match alignment {
