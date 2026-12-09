@@ -1705,12 +1705,12 @@ fn time_studies(bars: &[Bar]) -> Vec<(&'static str, Box<dyn Indicator>, Vec<Bar>
             } else {
                 "Sessions-fixed"
             },
-            Box::new(TradingSessions::new()),
+            Box::new(TradingSessions::new().with_backgrounds(true)),
             sessions.clone(),
         ),
         (
             "Sessions-overnight",
-            Box::new(TradingSessions::new().with_session(
+            Box::new(TradingSessions::new().with_backgrounds(true).with_session(
                 0,
                 "Overnight",
                 hour(22),

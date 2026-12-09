@@ -730,7 +730,9 @@ mod tests {
                 crate::model::Bar::new(time, 10.0, 11.0, 9.0, 10.0, 1.0)
             })
             .collect();
-        let mut sessions = crate::studies::TradingSessions::new();
+        let mut sessions = crate::studies::TradingSessions::new()
+            .with_labels(true, false, false)
+            .with_lines(false, false, false);
         sessions.calculate(&bars);
         let price = PriceMap::new(
             PriceTransform::default(),

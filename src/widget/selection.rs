@@ -536,7 +536,10 @@ mod selection_tests {
 
             // Session boxes are foreground geometry styled past the three background outputs.
             for boxes in [false, true] {
-                let mut sessions = TradingSessions::new();
+                // Without lines, the box is the session's only foreground geometry.
+                let mut sessions = TradingSessions::new()
+                    .with_labels(true, false, false)
+                    .with_lines(false, false, false);
                 sessions
                     .set_input("boxes", InputValue::Toggle(boxes))
                     .unwrap();
