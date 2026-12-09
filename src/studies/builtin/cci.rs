@@ -146,7 +146,11 @@ impl Indicator for CCI {
         );
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
-                let tp = if close { bar.close } else { bar.typical_price() };
+                let tp = if close {
+                    bar.close
+                } else {
+                    bar.typical_price()
+                };
                 state.window.push_back(tp);
                 if state.window.len() > period {
                     state.window.pop_front();
