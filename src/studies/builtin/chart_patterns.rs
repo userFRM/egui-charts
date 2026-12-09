@@ -827,8 +827,14 @@ fn flag(
     } else {
         falling(upper) && falling(lower) && (end / start - 1.0).abs() <= SLACK
     };
-    let side = if bull { 1.0 } else { -1.0 };
     let pole = (w[1].price - w[0].price).abs();
+    let rollback = if config.refined() {
+        let side = if bull { 1.0 } else { -1.0 };
+        // Percentages scale the pole last, so a finite limit stays finite.
+        w[1].price - side * (pole * (config.rollback / 100.0))
+    } else {
+        f64::NAN
+    };
     shaped.then_some(Candidate {
         kind: match (bull, pennant) {
             (true, false) => FormationKind::BullFlag,
@@ -862,12 +868,7 @@ fn flag(
         },
         max_length: config.max_length,
         handle: None,
-        rollback: if config.refined() {
-            // Percentages scale the pole last, so a finite limit stays finite.
-            w[1].price - side * (pole * (config.rollback / 100.0))
-        } else {
-            f64::NAN
-        },
+        rollback,
         deadline: usize::MAX,
     })
 }
