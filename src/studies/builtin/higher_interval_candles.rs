@@ -559,7 +559,7 @@ impl Indicator for HigherIntervalCandles {
         match self.period_box {
             PeriodBox::Ohlc if self.ohlc_wick => None,
             // Pairs start at even indices: the range, then the body painted over it.
-            PeriodBox::Ohlc if at % 2 == 0 => Some([bar.high, bar.low]),
+            PeriodBox::Ohlc if at.is_multiple_of(2) => Some([bar.high, bar.low]),
             PeriodBox::Ohlc => Some([bar.open.max(bar.close), bar.open.min(bar.close)]),
             PeriodBox::HighLow => Some([bar.high, bar.low]),
             PeriodBox::OpenClose => Some([bar.open.max(bar.close), bar.open.min(bar.close)]),
@@ -1054,6 +1054,9 @@ mod tests {
             .set_input("calculation", InputValue::Choice(2))
             .unwrap();
         study
+            .set_input("ohlc_wick", InputValue::Toggle(true))
+            .unwrap();
+        study
             .set_input("auto_interval", InputValue::Toggle(false))
             .unwrap();
         study
@@ -1480,7 +1483,11 @@ mod tests {
             }
             let opens: Vec<_> = study.candles().iter().map(|c| c.bar.time).collect();
             assert_eq!(opens, months, "{source}");
-            // The chart's own interval, chosen or followed, draws a candle per bar.
+            // The chart's own interval, chosen or followed, draws a candle per bar; the listed
+            // intervals' bars open on their own periods.
+            if !Timeframe::all().contains(&source) {
+                continue;
+            }
             for own in [Some(source), None] {
                 study
                     .set_input("interval", InputValue::Timeframe(own))
@@ -1651,6 +1658,10 @@ mod tests {
                 study.set_timeframe(Timeframe::Hour1);
                 study
                     .set_input("calculation", InputValue::Choice(calculation))
+                    .unwrap();
+                // OHLC as a body and wick, as studies saved before it drew two boxes.
+                study
+                    .set_input("ohlc_wick", InputValue::Toggle(calculation == 2))
                     .unwrap();
                 study.calculate(&bars);
                 let mut settings = study.settings();
