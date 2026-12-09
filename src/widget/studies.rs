@@ -978,8 +978,13 @@ fn derived_caption(study: &dyn Indicator) -> String {
         // The caption has no name for another study's output.
         _ => None,
     };
-    let source = study.source();
     let inputs = study.inputs();
+    // A hidden Source input, as a new Woodies CCI has, names no price.
+    let source = study.source().filter(|_| {
+        inputs
+            .iter()
+            .all(|input| input.id != "source" || input.is_shown(&inputs))
+    });
     #[cfg(feature = "studies")]
     let pattern_filters = crate::studies::ChartPatterns::declared_by(&inputs)
         || matches!(study.name(), "Rising Wedge" | "Falling Wedge");
@@ -2609,6 +2614,8 @@ mod tests {
             // Their body average start is left out.
             ("Hammer - Bullish", "SMA50"),
             ("Kicking - Bearish", ""),
+            // Its hidden Source input names no price.
+            ("Woodies CCI", "6 14"),
             // Its legend names its moving average instead.
             ("Volume", ""),
             #[cfg(feature = "drawings")]

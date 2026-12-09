@@ -970,6 +970,15 @@ mod tests {
             saved.inputs.retain(|(id, _)| id != "wait_for_close");
             saved.create_with(&factory).unwrap()
         };
+        // Restored from a save made before Woodies CCI read the close alone: its Source input
+        // stays shown.
+        let woodies: Study = || {
+            let mut saved = StudyTemplate::from_study(&crate::studies::WoodiesCCI::default());
+            saved
+                .inputs
+                .retain(|(id, _)| id != "original_source" && id != "source");
+            saved.create().unwrap()
+        };
         let chart = |study: Study| {
             let mut chart = Chart::new(BarData::from_bars(bars.clone()));
             chart.set_symbol("A");
@@ -1035,6 +1044,7 @@ mod tests {
         let no_count = without("average_count");
         let no_method = without("method");
         let no_volume_method = without("volume_method");
+        let no_original_source = without("original_source");
         let (no_average, sma, ema) = (without("smoothing"), earlier(1), earlier(2));
         let (equal, unequal) = (split(3), split(4));
         let wait = |on| Some(("wait_for_close", InputValue::Toggle(on)));
@@ -1047,7 +1057,7 @@ mod tests {
             Option<(&'a str, InputValue)>,
             bool,
         );
-        let cases: [Case<'_>; 21] = [
+        let cases: [Case<'_>; 22] = [
             // From before an input existed: the last one, which the chart adds after the study's
             // own, or one of the study's own, which comes before the chart's.
             (rsi, &last, None, true),
@@ -1078,6 +1088,7 @@ mod tests {
             (four, &no_count, None, true),
             (double, &no_method, None, true),
             (klinger, &no_volume_method, None, true),
+            (woodies, &no_original_source, None, true),
             (
                 || {
                     Box::new(

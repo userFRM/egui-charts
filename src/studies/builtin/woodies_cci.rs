@@ -1,15 +1,16 @@
 //! Woodies CCI, after Ken Wood's CCI trading method.
 //!
-//! Two Commodity Channel Index lines of the typical price by default, a fast "turbo" CCI and the trading CCI, with the
+//! Two Commodity Channel Index lines of the close, a fast "turbo" CCI and the trading CCI, with the
 //! trading CCI also drawn as columns coloured by how long it has held one side of zero.
 //!
 //! # Formula
 //!
 //! ```text
-//! CCI(n) = (tp - SMA(tp, n)) / (0.015 * mean absolute deviation of tp over n)
+//! CCI(n) = (close - SMA(close, n)) / (0.015 * mean absolute deviation of close over n)
 //! ```
 //!
-//! Here tp = (high + low + close) / 3 by default, or the chosen source.
+//! A study saved before Woodies CCI read the close alone keeps the source it was saved with, and
+//! its Source input.
 //!
 //! Lines, in order: the CCI 14 columns, the CCI Turbo (6) and the CCI 14 line. Levels at 100, 0
 //! and -100.
@@ -79,6 +80,11 @@ pub struct WoodiesCCI {
     /// Column colour of that stage below zero, set with the stage colour when that changes and
     /// kept in `colors()` after the plot colours.
     neutral_negative: Color32,
+    /// The price both CCIs read: the close unless a study saved before Woodies CCI read the
+    /// close alone chose another.
+    source: crate::model::PriceSource,
+    /// Whether the Source input is shown: on for studies saved before the input was hidden.
+    original_source: bool,
     visible: bool,
 }
 
@@ -97,6 +103,8 @@ impl WoodiesCCI {
             transition_negative: palette::DEEP_TEAL,
             neutral_color: palette::BRIGHT_RED,
             neutral_negative: palette::DEEP_TEAL,
+            source: crate::model::PriceSource::Close,
+            original_source: false,
             visible: true,
         }
     }
@@ -121,8 +129,8 @@ impl WoodiesCCI {
     }
 
     /// The values over `data`, every bar of which has a finite price.
-    fn compute(&self, data: &[Bar], price: fn(&Bar) -> f64) -> IndicatorValues {
-        let closes: Vec<f64> = data.iter().map(price).collect();
+    fn compute(&self, data: &[Bar], price: impl Fn(&Bar) -> f64) -> IndicatorValues {
+        let closes: Vec<f64> = data.iter().map(&price).collect();
         let mut values = IndicatorValues::new();
         for i in 0..closes.len() {
             let cci = Self::cci(&closes, i, self.cci_length);
@@ -131,7 +139,7 @@ impl WoodiesCCI {
         values
     }
 
-    fn update_with(&mut self, data: &[Bar], from: usize, price: fn(&Bar) -> f64) {
+    fn update_with(&mut self, data: &[Bar], from: usize, price: impl Fn(&Bar) -> f64 + Copy) {
         let mut values = std::mem::take(&mut self.values);
         update_window(
             &mut values,
@@ -175,9 +183,7 @@ impl Indicator for WoodiesCCI {
     }
 
     fn source(&self) -> Option<crate::studies::StudySource> {
-        Some(crate::studies::StudySource::Price(
-            crate::model::PriceSource::HLC3,
-        ))
+        Some(crate::studies::StudySource::Price(self.source))
     }
 
     crate::studies::inputs::study_inputs!(self;
@@ -185,7 +191,9 @@ impl Indicator for WoodiesCCI {
         cci_length: length("CCI 14 length", 7, 20),
         down_color: color("Established down colour"),
         transition_color: color("Transition colour"),
-        neutral_color: color("Neutral colour")
+        neutral_color: color("Neutral colour"),
+        original_source: toggle("Original source input") if original_source in Vec::new(),
+        source: choice("Source", crate::model::PriceSource::all()) if original_source in vec![1]
     ; changed, previous => {
         // A stage colour recolours both sides of zero only when it changes, so applying it
         // unchanged, as Ok and templates do, keeps the colour below zero.
@@ -257,7 +265,10 @@ impl Indicator for WoodiesCCI {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
-        self.update_with(data, from, Bar::typical_price);
+        let source = self.source;
+        self.update_with(data, from, move |bar: &Bar| {
+            source.compute(bar.open, bar.high, bar.low, bar.close)
+        });
     }
 
     fn update_source(&mut self, data: &[Bar], from: usize, source: &[f64]) {

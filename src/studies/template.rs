@@ -1095,14 +1095,14 @@ impl StudyTemplate {
                     .inputs
                     .push(("smoothing".to_owned(), InputValue::Choice(0)));
             }
-            // A Woodies CCI read the close before it opened on the typical price.
-            "Woodies CCI" if !has("source") && builtin_source => {
-                template.inputs.push((
-                    "source".to_owned(),
-                    InputValue::Source(crate::studies::StudySource::Price(
-                        crate::model::PriceSource::Close,
-                    )),
-                ));
+            // A Woodies CCI saved before it read the close alone keeps its source and the input
+            // for it: the typical price since it opened on it, the close before, as saved.
+            "Woodies CCI"
+                if builtin_source && declares("original_source") && !has("original_source") =>
+            {
+                template
+                    .inputs
+                    .insert(0, ("original_source".to_owned(), InputValue::Toggle(true)));
             }
             // A Rank Correlation had no average, and drew no levels, before it opened with an
             // average, three levels and the band between them filled.
@@ -4736,11 +4736,13 @@ mod tests {
                     ("price_lengths", Toggle(true)),
                 ],
             ),
-            // Saved without a source while the study read the close: restored on the close.
+            // Saved without a source while the study read the close: restored on the close with
+            // its Source input.
             (
                 "Woodies CCI",
                 vec![("turbo_length", Length(6)), ("cci_length", Length(14))],
                 vec![
+                    ("original_source", Toggle(true)),
                     ("turbo_length", Length(6)),
                     ("cci_length", Length(14)),
                     (
@@ -4990,44 +4992,54 @@ mod tests {
             }
         }
 
-        // A new raw study's declared source is saved too, so it is not mistaken for an older
-        // source-less save when restored.
-        let captured = StudyTemplate::from_study(&crate::studies::WoodiesCCI::default());
-        let source = InputValue::Source(crate::studies::StudySource::Price(PriceSource::HLC3));
-        assert_eq!(
-            captured
-                .inputs
-                .iter()
-                .find(|(id, _)| id == "source")
-                .map(|(_, value)| value),
-            Some(&source)
-        );
+        // A new study reads the close with its Source input hidden, also once saved and restored.
+        let captured = StudyTemplate::from_study(&ConfiguredStudy::new(Box::new(
+            crate::studies::WoodiesCCI::default(),
+        )));
         let restored = captured.create().unwrap();
+        let inputs = restored.inputs();
         assert_eq!(
-            restored
-                .inputs()
-                .iter()
-                .find(|input| input.id == "source")
-                .map(|input| &input.value),
-            Some(&source)
+            restored.source(),
+            Some(crate::studies::StudySource::Price(PriceSource::Close))
         );
+        let input = |id: &str| inputs.iter().find(|input| input.id == id);
+        assert_eq!(
+            input("original_source").map(|input| &input.value),
+            Some(&Toggle(false))
+        );
+        assert!(!input("source").unwrap().is_shown(&inputs));
 
-        // Literal saves captured on origin/main cf9bdb1e4, with and without an explicit source.
-        // Both keep their Close source, inputs, plot styles and scale.
-        for text in [
-            r#"{"name":"Woodies CCI","inputs":[["turbo_length",{"Length":6}],["cci_length",{"Length":14}],["down_color",{"Color":[244,67,54,255]}],["transition_color",{"Color":[244,67,54,255]}],["neutral_color",{"Color":[244,67,54,255]}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.WoodiesCCI.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"Histogram","visible":true},{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Solid","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
-            r#"{"name":"Woodies CCI","inputs":[["turbo_length",{"Length":6}],["cci_length",{"Length":14}],["down_color",{"Color":[244,67,54,255]}],["transition_color",{"Color":[244,67,54,255]}],["neutral_color",{"Color":[244,67,54,255]}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.WoodiesCCI.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"Histogram","visible":true},{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Solid","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        // Literal saves captured on origin/main cf9bdb1e4, without and with an explicit close,
+        // and on 6a0c8346b on the typical price. Each keeps its source with its Source input
+        // shown, its other inputs, plot styles and scale.
+        for (text, price) in [
+            (
+                r#"{"name":"Woodies CCI","inputs":[["turbo_length",{"Length":6}],["cci_length",{"Length":14}],["down_color",{"Color":[244,67,54,255]}],["transition_color",{"Color":[244,67,54,255]}],["neutral_color",{"Color":[244,67,54,255]}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.WoodiesCCI.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"Histogram","visible":true},{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Solid","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+                PriceSource::Close,
+            ),
+            (
+                r#"{"name":"Woodies CCI","inputs":[["turbo_length",{"Length":6}],["cci_length",{"Length":14}],["down_color",{"Color":[244,67,54,255]}],["transition_color",{"Color":[244,67,54,255]}],["neutral_color",{"Color":[244,67,54,255]}],["source",{"Source":{"Price":"Close"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.WoodiesCCI.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"Histogram","visible":true},{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Solid","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+                PriceSource::Close,
+            ),
+            (
+                r#"{"name":"Woodies CCI","inputs":[["turbo_length",{"Length":6}],["cci_length",{"Length":14}],["down_color",{"Color":[244,67,54,255]}],["transition_color",{"Color":[244,67,54,255]}],["neutral_color",{"Color":[244,67,54,255]}],["source",{"Source":{"Price":"HLC3"}}],["plot_offset",{"Integer":0}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.WoodiesCCI.html","plots":[{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"Histogram","visible":true},{"color":[0,150,136,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Solid","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dotted","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[0,9,9,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+                PriceSource::HLC3,
+            ),
         ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
             let restored = saved.create().unwrap();
             let inputs = restored.inputs();
-            let close = InputValue::Source(crate::studies::StudySource::Price(PriceSource::Close));
+            let input = |id: &str| inputs.iter().find(|input| input.id == id);
             assert_eq!(
-                inputs
-                    .iter()
-                    .find(|input| input.id == "source")
-                    .map(|input| &input.value),
-                Some(&close)
+                input("source").map(|input| &input.value),
+                Some(&InputValue::Source(crate::studies::StudySource::Price(
+                    price
+                )))
+            );
+            assert!(input("source").unwrap().is_shown(&inputs));
+            assert_eq!(
+                input("original_source").map(|input| &input.value),
+                Some(&Toggle(true))
             );
             for (id, value) in &saved.inputs {
                 assert_eq!(
@@ -6733,7 +6745,7 @@ mod tests {
                 let host_builtin = builtin.create_with(&host).unwrap();
                 assert_eq!(
                     host_builtin.source(),
-                    Some(crate::studies::StudySource::Price(PriceSource::HLC3))
+                    Some(crate::studies::StudySource::Price(PriceSource::Close))
                 );
                 host.register(name, || {
                     let mut study =
