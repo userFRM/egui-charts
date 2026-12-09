@@ -747,7 +747,8 @@ impl Chart {
 
     /// Whether the main series' newest displayed element is still in progress and drawn in its
     /// chart type's forming colours: the newest Range bar, the Line Break line the newest open
-    /// bar made, or the newest Candles bar on a range interval.
+    /// bar made, the newest Kagi line or Point and Figure column parts the bar in progress made,
+    /// or the newest Candles bar on a range interval.
     pub(in crate::widget) fn newest_forming(&self) -> bool {
         match self.chart_type {
             ChartType::Range => {
@@ -775,6 +776,9 @@ impl Chart {
                 matches!(self.timeframe, Some(crate::model::Timeframe::Range(_)))
                     && self.newest_bar_open()
             }
+            ChartType::Kagi | ChartType::PointAndFigure => {
+                self.state.shows_elements() && self.newest_bar_open()
+            }
             _ => false,
         }
     }
@@ -790,7 +794,10 @@ impl Chart {
         source: PriceLineSource,
     ) -> Option<Color32> {
         let range = self.chart_type == ChartType::Range && self.state.shows_elements();
-        let forming = self.newest_forming();
+        // Kagi and Point and Figure label their last value as before; only their painted parts
+        // take forming colours.
+        let forming = self.newest_forming()
+            && !matches!(self.chart_type, ChartType::Kagi | ChartType::PointAndFigure);
         if !range && !forming {
             return None;
         }

@@ -184,11 +184,11 @@ pub struct Instrument {
     /// Beside a `tick_size` of 0.01, `[(10.0, 0.02), (25.0, 0.05)]` moves prices in 0.01 below
     /// 10, in 0.02 from 10 and in 0.05 from 25; each range's prices run from its price in steps
     /// of its tick. The price axis, the Volume Footprint chart's rows, the order ticket, the
-    /// depth ladder, the chart's order lines and the chart menu's order rows use the tick of the
-    /// range a price lies in; other readers, such as studies, range intervals and the strategy
-    /// tester, keep `tick_size`. Empty, the default, keeps `tick_size` at every price. Ignored
-    /// without a valid `tick_size`, and as a whole when a price is not finite, a tick is not
-    /// positive and finite, or the prices do not rise.
+    /// depth ladder, the chart's order lines, the chart menu's order rows and dragged alert
+    /// levels use the tick of the range a price lies in; other readers, such as studies, range
+    /// intervals and the strategy tester, keep `tick_size`. Empty, the default, keeps
+    /// `tick_size` at every price. Ignored without a valid `tick_size`, and as a whole when a
+    /// price is not finite, a tick is not positive and finite, or the prices do not rise.
     pub tick_tiers: Vec<(f64, f64)>,
     /// Price represented by one pip: positive and finite. Unknown for instruments without pips.
     pub pip_size: Option<f64>,
