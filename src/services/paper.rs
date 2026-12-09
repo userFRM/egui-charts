@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 
 use super::{AccountEvent, Broker, Events};
 use crate::data::{FeedError, Reply};
@@ -15,8 +15,12 @@ use crate::model::{
 };
 
 /// The times in force the account supports, the default first.
-const TIMES_IN_FORCE: [TimeInForce; 3] = [
+const TIMES_IN_FORCE: [TimeInForce; 7] = [
     TimeInForce::GoodTillCancelled,
+    TimeInForce::Day,
+    TimeInForce::Week,
+    TimeInForce::Month,
+    TimeInForce::GoodTillDate,
     TimeInForce::ImmediateOrCancel,
     TimeInForce::FillOrKill,
 ];
@@ -35,11 +39,14 @@ const MAX_TAKE_PROFIT_LEVELS: usize = 4;
 /// Feed it the last price of every symbol it trades with [`set_price`](Self::set_price), live or
 /// replayed. During replay, call [`set_replay_time`](Self::set_replay_time) before each price so
 /// fills and history use the source bar's time; it refuses times before the account's last change.
-/// Good-till-cancelled orders work until they fill or
-/// are cancelled. Immediate-or-cancel and fill-or-kill orders fill at placement where a marketable
-/// order would, and are cancelled at once otherwise; since every fill is complete, the two behave
-/// alike. Day, week and month orders are refused, since the account has no trading-session
-/// calendar, and a working order cannot change its time in force. Market orders fill at the bid or
+/// Good-till-cancelled orders work until they fill or are cancelled. Day, week and month orders
+/// work until the next 00:00 UTC, the next Monday at 00:00 UTC and the first of the next month at
+/// 00:00 UTC, and good-till-date orders until their expiry, which must be after the account's
+/// clock; the account has no trading-session calendar. An order still working then is cancelled
+/// when the clock is next read. Immediate-or-cancel and fill-or-kill orders fill at placement
+/// where a marketable order would, and are cancelled at once otherwise; since every fill is
+/// complete, the two behave alike. A working order cannot change its time in force; a
+/// good-till-date order can move its expiry. Market orders fill at the bid or
 /// ask of a usable [quote](Self::set_bid_ask), otherwise at the last price; limit and stop orders
 /// fill at the first price that reaches them, a limit at that price or better; a triggered
 /// stop-limit works on as a limit order. A trailing stop follows the best last price since its
@@ -564,9 +571,9 @@ impl PaperAccount {
     /// point value, leverage and times in force that [`rules`](Broker::rules) answers, so the
     /// order ticket sizes its orders by them. Fills, profit and loss, trade and market values,
     /// margin, commissions and buying power use the symbol's point value and leverage. Rules
-    /// without a leverage take their class's or the account's, and a leverage below 1 counts as 1. Times in force
-    /// the account does not support are left out, and good till cancelled is offered when none is
-    /// left. Replaces earlier rules of the symbol, revalues its position and pushes the account.
+    /// without a leverage take their class's or the account's, and a leverage below 1 counts as 1.
+    /// The symbol offers the times in force of `rules` as given: rules from
+    /// [`TradingRules::new`] offer day orders only. Replaces earlier rules of the symbol, revalues its position and pushes the account.
     /// The account checks no quantity against the rules. Returns `false`, and keeps the earlier
     /// rules, when `rules` are not valid: a step, minimum or point value that is not positive and
     /// finite, a maximum below the minimum, a leverage or pip value that is not positive and
@@ -590,10 +597,6 @@ impl PaperAccount {
     pub fn set_rules(&self, mut rules: TradingRules) -> bool {
         if !rules.is_valid() {
             return false;
-        }
-        rules.time_in_force.retain(|t| TIMES_IN_FORCE.contains(t));
-        if rules.time_in_force.is_empty() {
-            rules.time_in_force.push(TimeInForce::GoodTillCancelled);
         }
         rules.leverage = rules.leverage.map(|leverage| leverage.max(1.0));
         let mut state = self.lock();
@@ -973,9 +976,31 @@ impl State {
         (self.expirations.get(symbol)).is_some_and(|&expiration| self.now() >= expiration)
     }
 
-    /// Ends the contracts whose expiry the clock reached: cancels their working orders and closes
-    /// their positions at their last price.
+    /// Cancels the working orders whose time in force ended by the account's clock.
+    fn lapse(&mut self, terms: &PaperAccount) {
+        let now = self.now();
+        let lapsed: Vec<_> = (self.working.iter())
+            .filter(|order| {
+                (order.placed)
+                    .and_then(|placed| deadline(&order.request, placed))
+                    .is_some_and(|end| now >= end)
+            })
+            .map(|order| order.id.clone())
+            .collect();
+        if lapsed.is_empty() {
+            return;
+        }
+        for id in lapsed {
+            self.log(format!("Order {id} reached the end of its time in force"));
+            self.cancel_working(&id);
+        }
+        self.push(self.account(terms));
+    }
+
+    /// Ends the orders whose time in force ran out, then the contracts whose expiry the clock
+    /// reached: cancels their working orders and closes their positions at their last price.
     fn expire(&mut self, terms: &PaperAccount) {
+        self.lapse(terms);
         if self.expirations.is_empty() {
             return;
         }
@@ -1684,6 +1709,39 @@ impl State {
     }
 }
 
+/// When an order placed at `placed` stops working by its time in force: the next 00:00 UTC for a
+/// day order, the next Monday 00:00 UTC for a week order, the first of the next month at 00:00
+/// UTC for a month order and the expiry of a good-till-date order. `None` for the others.
+fn deadline(request: &OrderRequest, placed: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let day = placed.date_naive();
+    let start = |date: chrono::NaiveDate| date.and_time(chrono::NaiveTime::MIN).and_utc();
+    match request.time_in_force {
+        TimeInForce::Day => day.succ_opt().map(start),
+        TimeInForce::Week => day
+            .checked_add_days(chrono::Days::new(
+                7 - u64::from(day.weekday().num_days_from_monday()),
+            ))
+            .map(start),
+        TimeInForce::Month => (day.with_day(1))
+            .and_then(|first| first.checked_add_months(chrono::Months::new(1)))
+            .map(start),
+        TimeInForce::GoodTillDate => request.expires,
+        _ => None,
+    }
+}
+
+/// Refuses a good-till-date order whose expiry is missing or not after `now`.
+fn check_expiry(order: &OrderRequest, now: DateTime<Utc>) -> Result<(), FeedError> {
+    if order.time_in_force == TimeInForce::GoodTillDate
+        && order.expires.is_none_or(|expires| expires <= now)
+    {
+        return Err(FeedError::Other(
+            "a good-till-date order needs an expiry after the account's time".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Reject malformed requests before they can change the account.
 fn validate(order: &OrderRequest, last: f64, point_value: f64) -> Result<(), FeedError> {
     let price = match order.order_type {
@@ -1785,6 +1843,9 @@ impl Broker for PaperAccount {
         {
             return reply.send(Err(FeedError::NotSupported));
         }
+        if let Err(error) = check_expiry(&order, state.now()) {
+            return reply.send(Err(error));
+        }
         let id = state.id();
         reply.send(Ok(id.clone()));
         state.log(format!("Order {id} placed: {}", describe(&order)));
@@ -1882,8 +1943,11 @@ impl Broker for PaperAccount {
         if let Err(error) = validate(&order, last, state.terms_of(&order.symbol).0) {
             return reply.send(Err(error));
         }
-        if order.time_in_force != TimeInForce::GoodTillCancelled {
+        if order.time_in_force != working.request.time_in_force {
             return reply.send(Err(FeedError::NotSupported));
+        }
+        if let Err(error) = check_expiry(&order, state.now()) {
+            return reply.send(Err(error));
         }
         // A stop loss that closed less than its take profits would cancel them in full on filling.
         if order.position_bracket.is_some() && order.quantity != working.request.quantity {
@@ -2022,10 +2086,6 @@ mod tests {
             TimeInForce::GoodTillCancelled,
         ];
         assert!(paper.set_rules(rules.clone()));
-        rules.time_in_force = vec![
-            TimeInForce::ImmediateOrCancel,
-            TimeInForce::GoodTillCancelled,
-        ];
         assert_eq!(rules_of(&paper, "SYM"), rules);
         for field in [
             "step",
@@ -2204,6 +2264,7 @@ mod tests {
                     .commission_per_unit(per_unit);
                 let mut rules = TradingRules::new("SYM");
                 rules.point_value = point_value;
+                rules.time_in_force = vec![TimeInForce::GoodTillCancelled];
                 assert!(paper.set_rules(rules));
                 paper.set_price("SYM", 100.0);
                 paper
@@ -2257,6 +2318,7 @@ mod tests {
         let paper = PaperAccount::new("USD", 100_000.0);
         let mut rules = TradingRules::new("FUT");
         rules.point_value = 50.0;
+        rules.time_in_force = vec![TimeInForce::GoodTillCancelled];
         assert!(paper.set_rules(rules));
         paper.set_symbol_type("FUT", Some(SymbolType::Futures));
         paper.set_symbol_type("STK", Some(SymbolType::Stock));
@@ -2332,6 +2394,7 @@ mod tests {
         for contract in ["FUTZ", "FUTH"] {
             let mut rules = TradingRules::new(contract);
             rules.point_value = 50.0;
+            rules.time_in_force = vec![TimeInForce::GoodTillCancelled];
             assert!(paper.set_rules(rules));
         }
         paper.set_symbol_type("FUTZ", Some(SymbolType::Futures));
@@ -2490,6 +2553,7 @@ mod tests {
         let paper = PaperAccount::new("USD", 100_000.0).commission_per_order(1.0);
         let mut rules = TradingRules::new("FUT");
         rules.point_value = 50.0;
+        rules.time_in_force = vec![TimeInForce::GoodTillCancelled];
         assert!(paper.set_rules(rules));
         paper.set_replay_time(Some(t(0)));
         paper.set_price("FUT", 100.0);
@@ -4412,9 +4476,9 @@ mod tests {
     }
 
     /// With no partial fills, IOC and FOK either fill in full at placement or cancel without
-    /// ever working. Session durations and duration changes to a working order stay unsupported.
+    /// ever working. Durations cannot change on a working order.
     #[test]
-    fn immediate_orders_fill_at_once_or_are_cancelled_and_session_orders_are_refused() {
+    fn immediate_orders_fill_at_once_or_are_cancelled_and_durations_stay_fixed() {
         use OrderSide::{Buy, Sell};
         use TimeInForce::{
             Day, FillOrKill, GoodTillCancelled, GoodTillDate, ImmediateOrCancel, Month, Week,
@@ -4423,7 +4487,15 @@ mod tests {
         paper.set_price("SYM", 100.0);
         assert_eq!(
             rules_of(&paper, "SYM").time_in_force,
-            [GoodTillCancelled, ImmediateOrCancel, FillOrKill]
+            [
+                GoodTillCancelled,
+                Day,
+                Week,
+                Month,
+                GoodTillDate,
+                ImmediateOrCancel,
+                FillOrKill
+            ]
         );
         let mut request = OrderRequest::new("SYM", Buy, 1.0, OrderType::Limit(90.0));
         request.time_in_force = GoodTillCancelled;
@@ -4458,38 +4530,33 @@ mod tests {
                 ImmediateOrCancel,
                 OrderType::Limit(101.0),
                 Buy,
-                Some(OrderStatus::Filled),
+                OrderStatus::Filled,
             ),
             (
                 FillOrKill,
                 OrderType::Limit(99.0),
                 Sell,
-                Some(OrderStatus::Filled),
+                OrderStatus::Filled,
             ),
             (
                 ImmediateOrCancel,
                 OrderType::Limit(99.0),
                 Buy,
-                Some(OrderStatus::Cancelled),
+                OrderStatus::Cancelled,
             ),
             (
                 FillOrKill,
                 OrderType::Limit(101.0),
                 Sell,
-                Some(OrderStatus::Cancelled),
+                OrderStatus::Cancelled,
             ),
             (
                 ImmediateOrCancel,
                 OrderType::Market,
                 Buy,
-                Some(OrderStatus::Filled),
+                OrderStatus::Filled,
             ),
-            (
-                FillOrKill,
-                OrderType::Stop(99.0),
-                Buy,
-                Some(OrderStatus::Filled),
-            ),
+            (FillOrKill, OrderType::Stop(99.0), Buy, OrderStatus::Filled),
             (
                 ImmediateOrCancel,
                 OrderType::StopLimit {
@@ -4497,7 +4564,7 @@ mod tests {
                     limit: 99.5,
                 },
                 Buy,
-                Some(OrderStatus::Cancelled),
+                OrderStatus::Cancelled,
             ),
             (
                 FillOrKill,
@@ -4506,19 +4573,19 @@ mod tests {
                     limit: 101.0,
                 },
                 Buy,
-                Some(OrderStatus::Filled),
+                OrderStatus::Filled,
             ),
-            (Day, OrderType::Market, Buy, None),
-            (Week, OrderType::Market, Buy, None),
-            (Month, OrderType::Market, Buy, None),
-            (GoodTillDate, OrderType::Market, Buy, None),
+            (Day, OrderType::Market, Buy, OrderStatus::Filled),
+            (Week, OrderType::Market, Buy, OrderStatus::Filled),
+            (Month, OrderType::Market, Buy, OrderStatus::Filled),
+            (GoodTillDate, OrderType::Market, Buy, OrderStatus::Filled),
         ] {
             let paper = PaperAccount::new("USD", 1_000.0);
             paper.set_price("SYM", 100.0);
             let mut request = OrderRequest::new("SYM", side, 1.0, kind);
             request.time_in_force = tif;
             request.expires =
-                (tif == GoodTillDate).then(|| "2026-12-01T21:00:00Z".parse().unwrap());
+                (tif == GoodTillDate).then(|| "2100-01-01T00:00:00Z".parse().unwrap());
             paper.place(request, inbox.reply(0));
             let result = *inbox
                 .drain()
@@ -4528,26 +4595,91 @@ mod tests {
                 .1
                 .downcast::<Result<OrderId, FeedError>>()
                 .unwrap();
-            let events = snapshot(&paper);
-            if let Some(status) = status {
-                let id = result.unwrap();
-                let state = paper.lock();
-                assert!(state.working.is_empty(), "{tif:?} {kind:?}");
-                assert_eq!(state.finished.len(), 1);
-                let order = &state.finished[0];
-                assert_eq!((&order.id, &order.status), (&id, &status));
-                if status == OrderStatus::Filled {
-                    assert_eq!((order.filled, order.fill_price), (1.0, Some(100.0)));
-                    assert_eq!(state.executions.len(), 1);
-                } else {
-                    assert_eq!((order.filled, order.fill_price), (0.0, None));
-                    assert!(state.positions.is_empty() && state.executions.is_empty());
-                }
+            let id = result.unwrap();
+            let state = paper.lock();
+            assert!(state.working.is_empty(), "{tif:?} {kind:?}");
+            assert_eq!(state.finished.len(), 1);
+            let order = &state.finished[0];
+            assert_eq!((&order.id, &order.status), (&id, &status));
+            if status == OrderStatus::Filled {
+                assert_eq!((order.filled, order.fill_price), (1.0, Some(100.0)));
+                assert_eq!(state.executions.len(), 1);
             } else {
-                assert_eq!(result, Err(FeedError::NotSupported));
-                assert_eq!(events.len(), 1);
-                assert!(matches!(events[0], AccountEvent::Account(_)));
+                assert_eq!((order.filled, order.fill_price), (0.0, None));
+                assert!(state.positions.is_empty() && state.executions.is_empty());
             }
+        }
+    }
+
+    /// Day, week and month orders work until the next UTC midnight, Monday and first of the
+    /// month on the account's clock, and good-till-date orders until their expiry; then the
+    /// next clock read cancels them. Good till cancelled never ends. A good-till-date order
+    /// without an expiry after the clock is refused.
+    #[test]
+    fn session_and_dated_orders_work_until_their_time_in_force_ends() {
+        use TimeInForce::{Day, GoodTillCancelled, GoodTillDate, Month, Week};
+        let at = |time: &str| time.parse::<DateTime<Utc>>().unwrap();
+        let placed = at("2026-12-02T15:00:00Z"); // A Wednesday.
+        let place_at = |time_in_force, expires| {
+            let paper = PaperAccount::new("USD", 1_000.0);
+            assert!(paper.set_replay_time(Some(placed)));
+            paper.set_price("SYM", 100.0);
+            let mut request = OrderRequest::new("SYM", OrderSide::Buy, 1.0, OrderType::Limit(90.0));
+            (request.time_in_force, request.expires) = (time_in_force, expires);
+            let inbox = Arc::new(Inbox::default());
+            paper.place(request, inbox.reply(0));
+            let result = *inbox
+                .drain()
+                .answers
+                .pop()
+                .unwrap()
+                .1
+                .downcast::<Result<OrderId, FeedError>>()
+                .unwrap();
+            (paper, result)
+        };
+        // time in force, expiry, end, whether the order ends there
+        for (time_in_force, expires, end, ends) in [
+            (Day, None, "2026-12-03T00:00:00Z", true),
+            (Week, None, "2026-12-07T00:00:00Z", true),
+            (Month, None, "2027-01-01T00:00:00Z", true),
+            (
+                GoodTillDate,
+                Some(at("2026-12-04T12:00:00Z")),
+                "2026-12-04T12:00:00Z",
+                true,
+            ),
+            (GoodTillCancelled, None, "2027-06-01T00:00:00Z", false),
+        ] {
+            let (paper, result) = place_at(time_in_force, expires);
+            let id = result.unwrap();
+            let working = |paper: &PaperAccount| paper.lock().working.len();
+            assert!(paper.set_replay_time(Some(at(end) - chrono::TimeDelta::seconds(1))));
+            assert_eq!(working(&paper), 1, "{time_in_force:?}");
+            assert!(paper.set_replay_time(Some(at(end))));
+            if !ends {
+                assert_eq!(working(&paper), 1, "{time_in_force:?}");
+                continue;
+            }
+            let state = paper.lock();
+            assert!(state.working.is_empty(), "{time_in_force:?}");
+            assert_eq!(
+                (&state.finished[0].id, &state.finished[0].status),
+                (&id, &OrderStatus::Cancelled)
+            );
+            let texts: Vec<_> = (state.journal.iter().rev().take(2).rev())
+                .map(|entry| (entry.time, entry.text.as_str()))
+                .collect();
+            assert_eq!(
+                texts[0],
+                (at(end), "Order 1 reached the end of its time in force")
+            );
+            assert!(texts[1].1.starts_with("Order 1 cancelled"), "{texts:?}");
+        }
+        for expires in [None, Some(placed)] {
+            let (paper, result) = place_at(GoodTillDate, expires);
+            assert!(matches!(result, Err(FeedError::Other(_))), "{expires:?}");
+            assert!(paper.lock().working.is_empty() && paper.lock().journal.is_empty());
         }
     }
 

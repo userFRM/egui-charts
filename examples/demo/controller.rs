@@ -22167,6 +22167,90 @@ mod tests {
         assert!(notice.bottom() <= kind.rect().top(), "{notice:?}");
     }
 
+    /// The demo's paper account offers the session and dated times in force: a ticket opened
+    /// for a good-till-date limit keeps it, shows its expiry and lists all seven times in force,
+    /// and the order reaches the account with its expiry.
+    #[test]
+    fn the_demo_ticket_places_a_good_till_date_order() {
+        use egui::accesskit::Role;
+        use egui_charts::model::{OrderRequest, OrderSide, OrderType, TimeInForce};
+        use egui_kittest::kittest::NodeT as _;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.connect_paper();
+        settle(&mut app, &ctx);
+        let symbol = app.chart.symbol().to_owned();
+        let bars = app.chart.bars(SeriesId::MAIN);
+        let last = bars.iter().rfind(|bar| !bar.is_whitespace()).unwrap().close;
+        let tick = app
+            .chart
+            .instrument()
+            .and_then(|instrument| instrument.tick_size)
+            .unwrap_or(0.01);
+        app.paper.set_price(&symbol, last);
+        app.trading.display.instant_orders = true;
+        // The account runs on the system clock; the expiry field holds whole minutes.
+        let minutes = chrono::Utc::now().timestamp() / 60 + 3 * 24 * 60;
+        let expires = chrono::DateTime::from_timestamp(minutes * 60, 0).unwrap();
+        let mut request = OrderRequest::new(
+            &symbol,
+            OrderSide::Buy,
+            1.0,
+            OrderType::Limit(last - 5.0 * tick),
+        );
+        (request.time_in_force, request.expires) = (TimeInForce::GoodTillDate, Some(expires));
+        app.trading.open_ticket(request);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::TextInput, "Expiry");
+        h.get_by_role_and_label(Role::ComboBox, "Time in force")
+            .click_accesskit();
+        h.run_steps(2);
+        for name in [
+            "Good till cancelled",
+            "Day",
+            "Week",
+            "Month",
+            "Good till date",
+            "Immediate or cancel",
+            "Fill or kill",
+        ] {
+            h.get_by_role_and_label(Role::Button, name);
+        }
+        h.get_by_role_and_label(Role::Button, "Good till date")
+            .click_accesskit();
+        h.run_steps(2);
+        h.query_all_by_role(Role::Button)
+            .find(|node| {
+                node.label()
+                    .is_some_and(|label| label.starts_with("Buy 1 ") && label.ends_with(" LIMIT"))
+            })
+            .expect("the ticket's Buy button")
+            .click_accesskit();
+        h.run_steps(3);
+        let saved = serde_json::to_value(h.state().paper.save()).unwrap();
+        let order = &saved["working"][0]["request"];
+        assert_eq!(order["time_in_force"], "GoodTillDate", "{saved}");
+        assert_eq!(
+            order["expires"],
+            serde_json::to_value(expires).unwrap(),
+            "{saved}"
+        );
+    }
+
     /// The account panel's Modify and the chart order label's Modify order both open a working
     /// trailing stop in the order ticket, whose trailing distance the dialog it replaced could not
     /// change; each confirmed change reaches the paper account as one modification of the same
