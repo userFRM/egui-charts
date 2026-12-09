@@ -364,9 +364,10 @@ struct Config {
     /// before restore with it off, and the original calculation never applies it.
     held_boundaries: bool,
     /// Whether flags and pennants pull back at most `rollback` until their breakout, flag lines are
-    /// parallel, and double tops and bottoms and cups fail before their breakout at their second
-    /// extreme, handle limit or handle duration, and cups may hold further pivots; studies saved
-    /// before restore with it off, and the original calculation never applies it.
+    /// parallel, double tops and bottoms and cups fail before their breakout at their second
+    /// extreme, handle limit or handle duration, cups may hold further pivots and triangles take
+    /// five points; studies saved before restore with it off, and the original calculation never
+    /// applies it.
     refined_rules: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
@@ -852,13 +853,14 @@ fn consolidates(
     pullback <= pole * (config.rollback / 100.0)
 }
 
-/// A rectangle, triangle or wedge through the last `2 * touches` pivots.
+/// A rectangle, triangle or wedge through the last `count` pivots.
 fn channel(
     config: &Config,
     pivots: &VecDeque<Swing>,
     bars: &VecDeque<PatternBar>,
+    count: usize,
 ) -> Option<Candidate> {
-    let w = last_pivots(pivots, 2 * config.touches)?;
+    let w = last_pivots(pivots, count)?;
     let side =
         |high: bool| -> Vec<Swing> { w.iter().filter(|p| p.high == high).copied().collect() };
     let (highs, lows) = (side(true), side(false));
@@ -1417,7 +1419,21 @@ fn candidates(
     .into_iter()
     .find_map(config)
     {
-        found.push(channel(cfg, pivots, bars));
+        let triangle = |c: &Candidate| {
+            matches!(
+                c.kind,
+                FormationKind::AscendingTriangle
+                    | FormationKind::DescendingTriangle
+                    | FormationKind::SymmetricalTriangle
+            )
+        };
+        let refined = cfg.refined();
+        // With the refined rules a triangle takes one point more than a rectangle or wedge.
+        found
+            .push(channel(cfg, pivots, bars, 2 * cfg.touches).filter(|c| !refined || !triangle(c)));
+        if refined {
+            found.push(channel(cfg, pivots, bars, 2 * cfg.touches + 1).filter(triangle));
+        }
     }
     for (kind, bull) in [
         (FormationKind::CupAndHandle, true),
@@ -1445,8 +1461,8 @@ fn candidates(
             found.push(head_and_shoulders(cfg, pivots, top));
         }
     }
-    // A pennant's last four pivots are also a symmetrical triangle, and a narrowing flag's
-    // a wedge; only the flag or pennant is kept.
+    // A pennant's pivots are also a symmetrical triangle, and a narrowing flag's a wedge; only
+    // the flag or pennant is kept.
     let pole = found
         .iter()
         .flatten()
@@ -1462,7 +1478,7 @@ fn candidates(
                         | FormationKind::RisingWedge
                         | FormationKind::FallingWedge
                 )
-                && candidate.anchors.len() == 4
+                && candidate.anchors.len() <= 5
             {
                 return None;
             }
@@ -1888,9 +1904,9 @@ impl State {
 /// | Bull pennant | as the bull flag | the highs fall, the lows rise and the end width is at most three quarters of the start width |
 /// | Bear pennant | as the bear flag | the same converging lines |
 /// | Rectangle | `2 * touches` alternating pivots | each boundary through its first and last pivot is flat, all its pivots within `tolerance` percent of the starting width between the lines, and the end width at least twice that limit |
-/// | Ascending triangle | as the rectangle | flat upper boundary, rising lower boundary |
-/// | Descending triangle | as the rectangle | falling upper boundary, flat lower boundary |
-/// | Symmetrical triangle | as the rectangle | falling upper and rising lower boundary |
+/// | Ascending triangle | `2 * touches + 1` alternating pivots, one more on one boundary than on the other | flat upper boundary, rising lower boundary |
+/// | Descending triangle | as the ascending triangle | falling upper boundary, flat lower boundary |
+/// | Symmetrical triangle | as the ascending triangle | falling upper and rising lower boundary |
 /// | Rising wedge | as the rectangle | neither boundary flat, both rise and the lower more steeply; confirms bearish below the lower boundary, fails above the upper |
 /// | Falling wedge | as the rectangle | neither boundary flat, both fall and the upper more steeply; confirms bullish above the upper boundary, fails below the lower |
 ///
@@ -1924,7 +1940,7 @@ impl State {
 /// confirm bullish above their upper boundary; a bear flag, bear pennant and descending
 /// triangle confirm bearish below their lower boundary. A
 /// rectangle and a symmetrical triangle confirm in the direction of the break. A pennant's
-/// last four pivots also form a symmetrical triangle, and a narrowing flag's a wedge; neither is
+/// pivots also form a symmetrical triangle, and a narrowing flag's a wedge; neither is
 /// then reported. A triple top or bottom follows the double top or bottom of its first two tops.
 /// Each pivot belongs to at most one formation of a kind. At most 16 pivots, 8 developing
 /// formations, 64 that broke out and 64 that failed before breakout are kept, twice as many
@@ -1973,8 +1989,9 @@ impl State {
 /// With `refined_rules` off, as studies saved before these rules restore, or
 /// `original_calculation` on, flag lines run through their pivots and may change width by a
 /// quarter, a flag's or pennant's pullback is read up to its last pivot only, cups take exactly
-/// four pivots and fail below their low, which their handle line expires on reaching, and doubles
-/// fail beyond their outer top by more than `tolerance` percent of their height.
+/// four pivots and fail below their low, which their handle line expires on reaching, doubles
+/// fail beyond their outer top by more than `tolerance` percent of their height, and triangles
+/// take `2 * touches` pivots.
 ///
 /// # Outputs
 ///
@@ -3053,6 +3070,8 @@ mod tests {
     const RECTANGLE: [f64; 6] = [105.0, 110.0, 100.0, 110.5, 100.5, 115.0];
     const ASCENDING: [f64; 6] = [105.0, 110.0, 100.0, 110.5, 103.0, 116.0];
     const SYMMETRICAL: [f64; 6] = [106.0, 112.0, 100.0, 109.0, 103.0, 114.0];
+    const ASCENDING5: [f64; 7] = [108.0, 100.0, 110.0, 103.0, 110.2, 106.0, 116.0];
+    const SYMMETRICAL5: [f64; 7] = [106.0, 100.0, 112.0, 102.0, 108.0, 104.0, 106.0];
 
     fn continuation_cases() -> Vec<Case> {
         use FormationKind::*;
@@ -3070,10 +3089,12 @@ mod tests {
             ("rectangle up", flat(&RECTANGLE), Rectangle, Some((Bullish, 24))),
             ("rectangle down", mirror(&RECTANGLE), Rectangle, Some((Bearish, 24))),
             ("rectangle with unequal lows", vec![105.0, 110.0, 100.0, 110.5, 98.5, 115.0], Rectangle, None),
-            ("ascending triangle", flat(&ASCENDING), AscendingTriangle, Some((Bullish, 24))),
-            ("descending triangle", mirror(&ASCENDING), DescendingTriangle, Some((Bearish, 24))),
+            ("ascending triangle", flat(&ASCENDING5), AscendingTriangle, Some((Bullish, 28))),
+            ("descending triangle", mirror(&ASCENDING5), DescendingTriangle, Some((Bearish, 28))),
+            ("ascending triangle of four points", flat(&ASCENDING), AscendingTriangle, None),
             ("rising channel", vec![105.0, 110.0, 100.0, 113.0, 103.0, 116.0], AscendingTriangle, None),
-            ("symmetrical triangle", flat(&SYMMETRICAL), SymmetricalTriangle, Some((Bullish, 23))),
+            ("symmetrical triangle", flat(&SYMMETRICAL5), SymmetricalTriangle, Some((Bullish, 28))),
+            ("symmetrical triangle of four points", flat(&SYMMETRICAL), SymmetricalTriangle, None),
         ];
         cases
     }
@@ -3131,7 +3152,7 @@ mod tests {
 
         // A symmetrical triangle whose last low is followed by a bounce and a break down
         // confirms bearish, on the first close under its lower line.
-        let down = [106.0, 112.0, 100.0, 109.0, 103.0, 105.5, 95.0];
+        let down = [106.0, 112.0, 100.0, 108.8, 101.0, 106.0, 95.0];
         let formations = found(&mut continuation(), &path(&down));
         assert_eq!(
             formations
@@ -3139,7 +3160,7 @@ mod tests {
                 .filter(|f| f.kind == SymmetricalTriangle)
                 .map(|f| (f.direction, f.confirmed_at))
                 .collect::<Vec<_>>(),
-            [(Some(Bearish), Some(26))]
+            [(Some(Bearish), Some(28))]
         );
 
         // Every chart pattern study opens with pivots of 5 bars on each side; flags, pennants,
@@ -3513,20 +3534,20 @@ mod tests {
             (
                 "ascending triangle fails at last low",
                 AscendingTriangle,
-                channel_failure(&ASCENDING, 102.0, false),
+                channel_failure(&ASCENDING5, 104.0, false),
                 Failed,
-                Some(24),
-                Some(122.45),
-                Some(26),
+                Some(28),
+                Some(120.26),
+                Some(31),
             ),
             (
                 "descending triangle fails at last high",
                 DescendingTriangle,
-                channel_failure(&ASCENDING, 102.0, true),
+                channel_failure(&ASCENDING5, 104.0, true),
                 Failed,
-                Some(24),
-                Some(137.55),
-                Some(26),
+                Some(28),
+                Some(139.74),
+                Some(31),
             ),
             (
                 "cup",
@@ -3590,7 +3611,7 @@ mod tests {
             let formations = found(&mut study, &bars);
             assert_eq!(formations.len(), 1, "{label}");
             let found_at = match kind {
-                Rectangle | AscendingTriangle | DescendingTriangle => 23,
+                Rectangle => 23,
                 DoubleTop | DoubleBottom => 18,
                 CupAndHandle => 33,
                 _ => 28,
@@ -3726,13 +3747,20 @@ mod tests {
                 Some(format!("Bull Flag\nTarget 154.60\n{status}").as_str())
             );
         }
-        for (kind, anchors, projections, breakout_target) in [
-            (FormationKind::Rectangle, RECTANGLE, [121.0, 89.5], 121.0),
+        for (kind, anchors, projections, breakout_target, last) in [
+            (
+                FormationKind::Rectangle,
+                RECTANGLE.to_vec(),
+                [121.0, 89.5],
+                121.0,
+                23,
+            ),
             (
                 FormationKind::SymmetricalTriangle,
-                [106.0, 112.0, 100.0, 109.0, 103.0, 105.0],
-                [120.1, 90.4],
-                119.8,
+                vec![106.0, 97.0, 112.0, 99.0, 110.0, 101.0, 105.0],
+                [124.4, 85.6],
+                124.2,
+                28,
             ),
         ] {
             for bearish in [false, true] {
@@ -3741,10 +3769,10 @@ mod tests {
                 } else {
                     anchors.to_vec()
                 };
-                let mut bars = path(&prices)[..24].to_vec();
+                let mut bars = path(&prices)[..=last].to_vec();
                 let close = if bearish { 145.0 } else { 115.0 };
                 bars.push(Bar::new(
-                    bars[23].time + chrono::TimeDelta::minutes(1),
+                    bars[last].time + chrono::TimeDelta::minutes(1),
                     close,
                     close,
                     close,
@@ -3761,7 +3789,7 @@ mod tests {
                         study
                             .set_input("price_targets", InputValue::Choice(targets))
                             .unwrap();
-                        study.calculate(&bars[..24]);
+                        study.calculate(&bars[..=last]);
                         let formation = study.formations().remove(0);
                         assert_eq!(formation.status, FormationStatus::Developing);
                         assert_eq!(formation.direction, None);
@@ -3783,7 +3811,11 @@ mod tests {
                             projections
                         };
                         for (drawing, price) in projected.iter().zip(prices) {
-                            for (point, bar) in drawing.chart_points.iter().zip([20.0, 23.0]) {
+                            for (point, bar) in drawing
+                                .chart_points
+                                .iter()
+                                .zip([last as f32 - 3.0, last as f32])
+                            {
                                 assert_eq!(point.bar_idx, bar);
                                 assert!((point.price - price).abs() < 1e-9);
                             }
@@ -3801,10 +3833,10 @@ mod tests {
                                 )
                             );
                         }
-                        study.update(&bars, 24);
+                        study.update(&bars, last + 1);
                         let formation = study.formations().remove(0);
                         assert_eq!(formation.status, FormationStatus::Awaiting);
-                        assert_eq!(formation.confirmed_at, Some(24));
+                        assert_eq!(formation.confirmed_at, Some(last + 1));
                         let target: Vec<_> = study
                             .drawings()
                             .iter()
@@ -3819,7 +3851,7 @@ mod tests {
                             } else {
                                 breakout_target
                             };
-                            assert_eq!(drawing.chart_points[0].bar_idx, 24.0);
+                            assert_eq!(drawing.chart_points[0].bar_idx, (last + 1) as f32);
                             assert!((drawing.chart_points[0].price - price).abs() < 1e-9);
                             assert_eq!(drawing.chart_points[1], drawing.chart_points[0]);
                         }
@@ -4606,7 +4638,7 @@ mod tests {
             (make_cont, path(&BULL_FLAG)),
             (make_cont, path(&[BULL_FLAG.as_slice(), &[160.0]].concat())),
             (make_cont, path(&RECTANGLE)),
-            (make_cont, path(&mirror(&ASCENDING))),
+            (make_cont, path(&mirror(&ASCENDING5))),
             (make_rev, path(&TRIPLE_TOP)),
             (make_rev, path(&HEAD_AND_SHOULDERS)),
             (make_rev, path(&mirror(&CUP))),
@@ -5631,6 +5663,24 @@ mod tests {
             [25]
         );
         assert_eq!(marked(restored_fresh.as_mut(), &cup_bars, 0, "CH"), [41]);
+
+        // Saves from before the refined rules keep them off, and so their four-point triangles.
+        let earlier = |kind| {
+            let mut template = StudyTemplate::from_study(&ChartPatterns::only(kind));
+            template.inputs.retain(|(id, _)| id != "refined_rules");
+            let mut study = template.create().unwrap();
+            study.set_input("strength", InputValue::Length(3)).unwrap();
+            study
+        };
+        let mut triangle = earlier(FormationKind::SymmetricalTriangle);
+        assert_eq!(
+            value(triangle.as_ref(), "refined_rules"),
+            Some(Toggle(false))
+        );
+        assert_eq!(
+            marked(triangle.as_mut(), &path(&SYMMETRICAL), 0, "STR"),
+            [23]
+        );
     }
 
     /// A bar of one price at minute `at`.
@@ -5664,6 +5714,14 @@ mod tests {
         };
         let wedges = || ChartPatterns::all().with_patterns(|label| label.ends_with("Wedge"));
         let only: fn(FormationKind) -> ChartPatterns = ChartPatterns::only;
+        // Four-point triangles are found with the earlier rules, which this rule keeps.
+        let earlier = |kind| {
+            let mut study = only(kind);
+            study
+                .set_input("refined_rules", InputValue::Toggle(false))
+                .unwrap();
+            study
+        };
         let pennant = [105.0, 100.0, 130.0, 118.0, 125.0, 121.0];
         let triangle = [106.0, 112.0, 100.0, 109.0, 106.0];
         let wedge = [104.0, 100.0, 110.0, 106.0, 111.0];
@@ -5677,12 +5735,12 @@ mod tests {
             (
                 "symmetrical triangle",
                 tail(&triangle, 107.0),
-                only(SymmetricalTriangle),
+                earlier(SymmetricalTriangle),
             ),
             (
                 "mirrored symmetrical triangle",
                 tail(&mirror(&triangle), 153.0),
-                only(SymmetricalTriangle),
+                earlier(SymmetricalTriangle),
             ),
             ("rising wedge", tail(&wedge, 110.0), wedges()),
             ("falling wedge", tail(&mirror(&wedge), 150.0), wedges()),
@@ -5786,6 +5844,10 @@ mod tests {
                 } else {
                     continuation()
                 };
+                // Four-point triangles are found with the earlier rules, which this rule keeps.
+                study
+                    .set_input("refined_rules", InputValue::Toggle(false))
+                    .unwrap();
                 let direction = match (kind, flip) {
                     (RisingWedge, _) | (_, true) if kind != FallingWedge => Bearish,
                     _ => Bullish,
@@ -5872,6 +5934,12 @@ mod tests {
             if kind == HeadAndShoulders {
                 study
                     .set_input("trend_height", InputValue::Number(0.0))
+                    .unwrap();
+            }
+            if kind == SymmetricalTriangle {
+                // Four-point triangles are found with the earlier rules.
+                study
+                    .set_input("refined_rules", InputValue::Toggle(false))
                     .unwrap();
             }
             let fresh = StudyTemplate::from_study(&study);
