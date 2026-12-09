@@ -1319,7 +1319,9 @@ fn initial_axis_passes_keep_zoom_and_later_measurements_keep_range() {
 
 /// A chart at the live edge with a pixel right margin keeps the margin in pixels when later
 /// labels widen the axis, also when the axis widens while the chart scrolls there, and shows no
-/// scroll to real time button; a chart scrolled into history keeps its range and the button.
+/// scroll to real time button; a chart scrolled into history keeps its range and the button. A
+/// bar spacing change then keeps the margin in pixels at the live edge and the right offset in
+/// history.
 #[test]
 fn pixel_right_margin_survives_a_wider_axis_at_the_live_edge() {
     use crate::model::Instrument;
@@ -1379,6 +1381,107 @@ fn pixel_right_margin_survives_a_wider_axis_at_the_live_edge() {
             assert!(
                 !shown && (margin - 60.0).abs() < 1e-3,
                 "{row}: margin {margin} px, button shown {shown}"
+            );
+        }
+        let offset = scale.right_offset_precise();
+        let mut options = chart.chart_options().clone();
+        options.time_scale.bar_spacing = 30.0;
+        chart.set_chart_options(options);
+        let shown = button(&mut chart, 1.1);
+        let scale = chart.state.time_scale();
+        assert_eq!(scale.bar_spacing(), 30.0, "{row}");
+        if row == "history" {
+            assert!(
+                shown && scale.right_offset_precise() == offset,
+                "{row}: offset {offset} to {}",
+                scale.right_offset_precise()
+            );
+        } else {
+            // 60 px are 2 bars at the new spacing.
+            let margin = scale.right_offset_precise() * 30.0;
+            assert!(
+                !shown && (margin - 60.0).abs() < 1e-3,
+                "{row}: margin {margin} px after the spacing change, button shown {shown}"
+            );
+        }
+    }
+}
+
+/// The scroll to real time button's jump reaches the configured margin when a bar arrives during
+/// its animation: the bars in view keep their place, and the jump still ends at the live edge at
+/// the same zoom and hides the button. A drag during the jump still ends it.
+#[test]
+fn scroll_to_latest_survives_new_bars_and_yields_to_a_drag() {
+    use crate::model::Bar;
+    use crate::widget::SeriesId;
+    use egui::{Color32, Modifiers, PointerButton, vec2};
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let fill = Color32::from_rgb(29, 71, 123);
+    let button = |painted: Vec<Shape>| {
+        painted.into_iter().find_map(|shape| match shape {
+            Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+            _ => None,
+        })
+    };
+    for row in ["append", "drag"] {
+        let ctx = egui::Context::default();
+        let mut chart = chart(&[100.0], &[110.0]);
+        let config = chart.config_mut();
+        config.navigation_buttons = crate::config::NavigationButtons::Never;
+        config.realtime_button_color = fill;
+        config.realtime_button_hover_color = fill;
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        let (spacing, live) = chart.get_time_scale_state();
+        chart.scroll_to_position(-30.0, false);
+        let pos = button(shapes(&ctx, &mut chart, 0.1, vec![]))
+            .expect("the button shows in history")
+            .center();
+        frame(&ctx, &mut chart, 0.2, vec![Event::PointerMoved(pos)]);
+        frame(&ctx, &mut chart, 0.3, vec![press(pos, true)]);
+        frame(&ctx, &mut chart, 0.4, vec![press(pos, false)]);
+        // A 400 ms linear scroll from -30 to the live edge, from the next frame on.
+        frame(&ctx, &mut chart, 0.5, vec![]);
+        frame(&ctx, &mut chart, 0.7, vec![]);
+        let halfway = -30.0 + (live + 30.0) / 2.0;
+        let offset = chart.get_time_scale_state().1;
+        assert!((offset - halfway).abs() < 1e-3, "{row}: {offset} halfway");
+        if row == "append" {
+            let time = chart.bars(SeriesId::MAIN)[99].time + chrono::Duration::days(1);
+            assert!(chart.update(
+                SeriesId::MAIN,
+                Bar::new(time, 100.0, 110.0, 100.0, 110.0, 1.0)
+            ));
+            // The bars in view keep their place, with one more bar after the right edge.
+            let offset = chart.get_time_scale_state().1;
+            assert!((offset - (halfway - 1.0)).abs() < 1e-3, "{row}: {offset}");
+        } else {
+            let start = chart.get_rendered_price_rect().center();
+            let end = start + vec2(60.0, 0.0);
+            frame(&ctx, &mut chart, 0.71, vec![Event::PointerMoved(start)]);
+            frame(&ctx, &mut chart, 0.72, vec![press(start, true)]);
+            let half = start + vec2(30.0, 0.0);
+            frame(&ctx, &mut chart, 0.74, vec![Event::PointerMoved(half)]);
+            frame(&ctx, &mut chart, 0.76, vec![Event::PointerMoved(end)]);
+            frame(&ctx, &mut chart, 0.78, vec![press(end, false)]);
+        }
+        let shown = button(shapes(&ctx, &mut chart, 0.95, vec![]));
+        let (after_spacing, offset) = chart.get_time_scale_state();
+        assert_eq!(after_spacing, spacing, "{row}: zoom");
+        if row == "append" {
+            assert!(
+                offset == live && shown.is_none(),
+                "{row}: offset {offset}, button {shown:?}"
+            );
+        } else {
+            // The drag scrolled 10 bars back from where the jump was.
+            assert!(
+                offset < -1.5 && shown.is_some(),
+                "{row}: offset {offset}, button {shown:?}"
             );
         }
     }
