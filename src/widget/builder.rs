@@ -564,10 +564,12 @@ impl Chart {
     ///
     /// Fixed sizes are in price units. ATR and percentage methods resolve from the loaded history
     /// when this is called, or once the loaded bars give a positive size. They then stay
-    /// fixed through ticks, appends, corrections and prepends. Calling this again or replacing
-    /// the dataset with [`Chart::set_data`] recalculates them. A size the chart cannot use is
-    /// reported on the chart. On price-based types a change
-    /// clears the zoom history and selection and keeps the right-edge item by time and rank.
+    /// fixed through ticks, appends, corrections and prepends. A percentage size rounds to the
+    /// nearest multiple of the instrument's tick size, at least one tick, when the chart has the
+    /// instrument as the size resolves; supply the instrument before the bars. Calling this again
+    /// or replacing the dataset with [`Chart::set_data`] recalculates them. A size the chart
+    /// cannot use is reported on the chart. On price-based types a change clears the zoom
+    /// history and selection and keeps the right-edge item by time and rank.
     /// A volume candles style read from a document saved before that style existed takes the
     /// defaults; applying the document's chart settings builds it from their body colours.
     pub fn set_chart_type_params(&mut self, params: ChartTypeParams) {
@@ -628,6 +630,9 @@ impl Chart {
     /// pending, and since an ATR reads the whole history, it is read again only once the bars
     /// or the pending sizes change.
     pub(super) fn resolve_box_sizes(&mut self) {
+        let tick = self
+            .instrument()
+            .and_then(|instrument| instrument.tick_size);
         let bars = &self.state.data().bars;
         let last = bars
             .last()
@@ -635,7 +640,7 @@ impl Chart {
         let (revision, len) = (self.state.revision(), bars.len());
         if self.box_sizes_read != Some((revision, len, last, self.pending_box_sizes)) {
             self.chart_type_params
-                .resolve_sizes(bars, &mut self.pending_box_sizes);
+                .resolve_sizes(bars, &mut self.pending_box_sizes, tick);
             self.box_sizes_read = Some((revision, len, last, self.pending_box_sizes));
         }
     }
@@ -1516,6 +1521,49 @@ mod tests {
             chart.apply_timescale_config(width);
             let candles = chart.state.time_scale().visible_candles();
             assert_eq!(candles, count, "width {width}");
+        }
+    }
+
+    /// Percentage sizes of all four price-based types round to the instrument's tick, at least
+    /// one tick; fixed sizes and charts without a tick keep the raw size.
+    #[test]
+    fn percentage_box_sizes_round_to_the_instrument_tick() {
+        use crate::model::{BarData, BoxSizeMethod, Instrument};
+        let start = Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap();
+        for (tick, close, method, expected) in [
+            // 103 x 1% = 1.03; 1.03 / 0.25 = 4.12 rounds to 4 ticks.
+            (Some(0.25), 103.0, BoxSizeMethod::Percentage(1.0), 1.0),
+            // 10 x 1% = 0.1; 0.1 / 0.25 = 0.4 rounds to 0, raised to one tick.
+            (Some(0.25), 10.0, BoxSizeMethod::Percentage(1.0), 0.25),
+            (None, 103.0, BoxSizeMethod::Percentage(1.0), 1.03),
+            (Some(0.25), 103.0, BoxSizeMethod::Fixed, 1.03),
+        ] {
+            let bar = Bar::new(start, close, close, close, close, 1.0);
+            let mut chart = Chart::new(BarData::from_bars(vec![bar]));
+            chart.set_instrument(tick.map(|tick| Instrument::new("T").with_tick_size(tick)));
+            chart.set_chart_type_params(ChartTypeParams {
+                renko_size_method: method,
+                kagi_size_method: method,
+                range_size_method: method,
+                pnf_size_method: method,
+                renko_brick_size: 1.03,
+                kagi_reversal: 1.03,
+                range_size: 1.03,
+                pnf_box_size: 1.03,
+                ..Default::default()
+            });
+            let p = chart.chart_type_params();
+            for size in [
+                p.renko_brick_size,
+                p.kagi_reversal,
+                p.range_size,
+                p.pnf_box_size,
+            ] {
+                assert!(
+                    (size - expected).abs() < 1e-12,
+                    "{tick:?} {close} {method:?}: {size}"
+                );
+            }
         }
     }
 
