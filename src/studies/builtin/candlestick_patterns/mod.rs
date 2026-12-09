@@ -1556,12 +1556,7 @@ mod tests {
         let last = appended.len() - 1;
         let expected: Vec<_> = completions[11..].iter().copied().chain([last]).collect();
         assert_eq!(shown(&study, appended.len()), expected, "append");
-        let fresh = |data: &[Bar]| {
-            let mut fresh = StudyTemplate::from_study(&study).create().unwrap();
-            fresh.calculate(data);
-            format!("{:?}", fresh.values())
-        };
-        assert_eq!(format!("{:?}", study.values()), fresh(&appended));
+        same_as_fresh(&study, &appended);
         appended[last] = separator();
         study.update(&appended, last);
         assert_eq!(
@@ -1569,7 +1564,7 @@ mod tests {
             completions[10..],
             "withdrawal"
         );
-        assert_eq!(format!("{:?}", study.values()), fresh(&appended));
+        same_as_fresh(&study, &appended);
 
         // Thirteen Tri-Stars give 39 Doji labels and 13 Tri-Star labels: the two oldest Doji
         // labels are hidden, though no bar of the first formation drops out entirely.
