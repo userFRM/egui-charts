@@ -501,7 +501,7 @@ mod tests {
         for (height, points) in [(172.0, 11.0), (171.0, 10.0), (159.0, 8.0), (120.0, 8.0)] {
             let ctx = egui::Context::default();
             let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, height));
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(rect),
                     ..Default::default()
@@ -510,6 +510,7 @@ mod tests {
                     paint(ui, rect, &table, ui.scope_id().with("table"));
                 },
             );
+            output.textures_delta.clear();
             let size = output
                 .shapes
                 .iter()

@@ -15539,6 +15539,7 @@ mod tests {
         use egui::accesskit::Toggled;
         use egui::{Color32, Role};
         use egui_charts::studies::InputValue;
+        use egui_kittest::kittest::NodeT as _;
 
         type Demo<'a> = Harness<'a, Box<DemoApp>>;
         // The colour well of an input, or of a plot in the Style tab.

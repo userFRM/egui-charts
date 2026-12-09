@@ -2057,7 +2057,7 @@ mod tests {
         }
         study.count_steps(0);
         let alphas: Vec<_> = (0..16)
-            .map(|bar| study.plot_color(2, bar).map(Color32::a))
+            .map(|bar| study.plot_color(2, bar).map(|color| color.a()))
             .collect();
         let expected = [
             None,
