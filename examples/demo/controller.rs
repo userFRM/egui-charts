@@ -22235,7 +22235,7 @@ mod tests {
         h.run_steps(2);
         h.query_all_by_role(Role::Button)
             .find(|node| {
-                node.label()
+                (node.accesskit_node().label())
                     .is_some_and(|label| label.starts_with("Buy 1 ") && label.ends_with(" LIMIT"))
             })
             .expect("the ticket's Buy button")
