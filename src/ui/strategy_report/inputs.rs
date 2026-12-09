@@ -161,7 +161,24 @@ pub(crate) fn show_input(
                         &[("input", &name)],
                     ));
                 *time = NaiveTime::from_hms_opt(hours, minutes, 0).unwrap_or(*time);
-                hours_field | minutes_field
+                // Quarter hours to pick from; the fields take any other minute.
+                let list = egui::ComboBox::from_id_salt(("times", &input.id))
+                    .selected_text("")
+                    .width(0.0)
+                    .show_ui(ui, |ui| {
+                        for quarter in 0..96 {
+                            let at = NaiveTime::from_hms_opt(quarter / 4, quarter % 4 * 15, 0)
+                                .unwrap_or_default();
+                            ui.selectable_value(time, at, at.format("%H:%M").to_string());
+                        }
+                    })
+                    .response
+                    .accessible_name(l10n::format_text(
+                        ui.ctx(),
+                        "{input} times",
+                        &[("input", &name)],
+                    ));
+                hours_field | minutes_field | list
             })
             .inner
         }
