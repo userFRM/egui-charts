@@ -4030,7 +4030,7 @@ mod tests {
             display_rows(
                 &items,
                 sort.as_ref().map(|(c, d)| (c, *d)),
-                |c, s| table_value(c, s, &quotes, &[]),
+                |c, s| table_value(c, s, &quotes, &[], None),
                 None,
                 |row| matches!(row, Row::Item(i) if collapsed.contains(i)),
             )

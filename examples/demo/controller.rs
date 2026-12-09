@@ -6590,10 +6590,11 @@ mod tests {
         click(&mut app, Role::Button, "Overview");
         click(&mut app, Role::ComboBox, "Group by");
         click(&mut app, Role::Button, "Type");
-        // Six symbols: one sixth is 16.7%, two sixths 33.3%.
+        // Six symbols: one sixth is 16.7%, two sixths 33.3%. The chart legend behind the window
+        // also ends in a percentage, but starts with a sign.
         let legend: Vec<String> = painted(&mut app)
             .into_iter()
-            .filter(|text| text.ends_with("%)"))
+            .filter(|text| text.ends_with("%)") && text.starts_with(char::is_alphabetic))
             .collect();
         assert_eq!(
             legend,
