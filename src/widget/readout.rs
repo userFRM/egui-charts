@@ -202,7 +202,9 @@ impl Chart {
         )
     }
 
-    /// Values of visible study plots at a rendered bar index, with legend names and precision.
+    /// Values of visible study plots, and of the readouts a study keeps for plots hidden from the
+    /// chart ([`Indicator::legend_visible`](crate::studies::Indicator::legend_visible)), at a
+    /// rendered bar index, with legend names and precision.
     /// Gaps remain `None`; price-based charts use studies calculated from element OHLC, and
     /// those that hide volume list no volume study.
     /// Call after [`Self::show`] to use refreshed studies.
@@ -240,8 +242,11 @@ impl Chart {
         {
             let names = study.line_names();
             let colors = study.colors();
+            // Drawn plots, and the readouts a study lists for plots it keeps off the chart.
             for line in (0..study.line_count()).filter(|line| {
-                policy == CursorDataPolicy::IncludeHidden || study.plot_style(*line).visible
+                policy == CursorDataPolicy::IncludeHidden
+                    || study.plot_style(*line).visible
+                    || study.legend_visible(*line)
             }) {
                 let row = StudyValue {
                     formatted: study.plot_value(line, index).map(|value| {

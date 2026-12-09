@@ -8,6 +8,17 @@ pub enum StudyCell {
     Text(String),
     /// A percentage, coloured by sign; `None` displays an unavailable value.
     Percent(Option<f64>),
+    /// A number without a plus sign, written with `decimals` decimal places and followed by `%`
+    /// when `percent` is set, such as `6.67%`, `15.28` or `67%`; `None` and non-finite values
+    /// display an unavailable value. It keeps the cell background the table gives it.
+    Number {
+        /// The value, or `None` when unavailable.
+        value: Option<f64>,
+        /// Decimal places, at most 12.
+        decimals: u8,
+        /// Whether `%` follows the number.
+        percent: bool,
+    },
 }
 
 /// A labelled table drawn in a corner, an edge or the middle of the study's pane.
@@ -202,6 +213,19 @@ pub(crate) fn paint(
             }
         }
         StudyCell::Percent(_) => "N/A".into(),
+        StudyCell::Number {
+            value: Some(value),
+            decimals,
+            percent,
+        } if value.is_finite() => {
+            let format = if *percent {
+                crate::scales::StudyFormat::Percent
+            } else {
+                crate::scales::StudyFormat::Fixed(0)
+            };
+            format.format(*value, Some(usize::from(*decimals)))
+        }
+        StudyCell::Number { .. } => "N/A".into(),
     };
     let mut widths: Vec<_> = table
         .columns

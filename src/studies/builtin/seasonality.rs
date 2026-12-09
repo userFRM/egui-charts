@@ -39,12 +39,16 @@
 //!
 //! A new study shows the heatmap in a pane of its own and keeps the Expected and Previous close
 //! lines and the boxes on the price chart; moved to the price pane, it draws everything there.
+//! Average, Standard deviation and Months stay off the chart, and the data window lists them for
+//! the inspected month as a percentage, a two-decimal number and a count, such as `15.00%`,
+//! `7.07` and `2`.
 //!
 //! Month and Average cells use the change's sign colour, from 10% opacity at no change to 50% at
 //! the cutoff and beyond. Positive cells take the same ramp by their distance from 50%, in the
 //! Positive colour from 50% up and the Negative colour below it. Standard deviation cells are
 //! grey at 20% opacity. Older saved studies keep cells that run from transparent at no change to
-//! opaque at the cutoff, with untinted standard deviations.
+//! opaque at the cutoff, with untinted standard deviations. Month cells are signed percentages;
+//! the summary rows read without a sign, such as `6.67%`, `15.28` and `67%`.
 //!
 //! # Inputs
 //! Starting year defaults to 2015. Ignored months accepts comma-separated YYYY-MM entries,
@@ -138,6 +142,9 @@ pub struct Seasonality {
     timeframe: Option<Timeframe>,
     /// The instrument's time zone and session, which date intraday bars.
     days: ExchangeDays,
+    /// The instrument's price decimals, which the price lines keep while the other lines use
+    /// their own units.
+    price_precision: Option<usize>,
     /// Month and close of each requested monthly bar, in time order; empty without them.
     monthly: Vec<((i32, u32), f64)>,
     /// The completed months of `monthly` the history and values were calculated from.
@@ -210,6 +217,7 @@ impl Seasonality {
             visible: true,
             timeframe: None,
             days: ExchangeDays::default(),
+            price_precision: None,
             monthly: Vec::new(),
             completed: Vec::new(),
         }
@@ -371,9 +379,12 @@ impl Indicator for Seasonality {
         }
     }
 
-    /// The instrument's time zone and session date intraday bars. Returns whether the dating
-    /// changed.
+    /// The instrument's time zone and session date intraday bars; its price decimals stay with
+    /// the price lines. Returns whether the dating changed.
     fn set_instrument(&mut self, instrument: Option<&Instrument>) -> bool {
+        self.price_precision = instrument
+            .and_then(crate::scales::instrument_price_precision)
+            .map(usize::from);
         self.days.set(instrument)
     }
 
@@ -638,9 +649,18 @@ impl Indicator for Seasonality {
             };
             let positive =
                 changes().filter(|(_, change)| *change >= 0.0).count() as f64 / n * 100.0;
-            for (index, value) in [mean, deviation, positive].into_iter().enumerate() {
+            // A percentage, a plain number and a whole percentage, all without a sign.
+            for (index, (value, decimals, percent)) in
+                [(mean, 2, true), (deviation, 2, false), (positive, 0, true)]
+                    .into_iter()
+                    .enumerate()
+            {
                 let value = value.is_finite().then_some(value);
-                summaries[index].push(StudyCell::Percent(value));
+                summaries[index].push(StudyCell::Number {
+                    value,
+                    decimals,
+                    percent,
+                });
                 summary_colors[index].push(match (index, value) {
                     (_, None) => EMPTY_FILL,
                     (0, Some(value)) => fill(value, self.color_cutoff),
@@ -831,6 +851,34 @@ impl Indicator for Seasonality {
             plot_type: PlotType::StepLine,
             visible: line < 2,
         }
+    }
+
+    /// Average, Standard deviation and Months are readouts of lines hidden by default, which
+    /// the data window lists.
+    fn legend_visible(&self, line: usize) -> bool {
+        line < self.colors.len()
+    }
+
+    /// The status line lists the Expected and Previous close prices.
+    fn legend_lines(&self) -> Vec<usize> {
+        vec![0, 1]
+    }
+
+    /// Prices for Expected and Previous close, a percentage for Average, a plain two-decimal
+    /// number for Standard deviation and a whole count for Months.
+    fn format_plot_value(&self, line: usize, value: f64) -> String {
+        use crate::scales::StudyFormat;
+        match line {
+            2 => StudyFormat::Percent.format(value, Some(2)),
+            3 => StudyFormat::Fixed(2).format(value, None),
+            4 => StudyFormat::Fixed(0).format(value, None),
+            _ => self.format_value(value),
+        }
+    }
+
+    /// The instrument's price decimals, so a chart passes every line to `format_plot_value`.
+    fn precision(&self) -> Option<usize> {
+        self.price_precision
     }
 
     fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
@@ -1385,8 +1433,8 @@ mod tests {
                     .iter()
                     .find(|row| row[0] == StudyCell::Text(label.into()))
                     .and_then(|row| match row[column] {
-                        StudyCell::Percent(value) => value,
-                        _ => panic!("a summary percentage"),
+                        StudyCell::Number { value, .. } => value,
+                        _ => panic!("a summary number"),
                     });
                 match expected {
                     Some(expected) => assert!(
@@ -1398,7 +1446,14 @@ mod tests {
             }
             if case.skipped {
                 assert_eq!(table.rows[3][1], StudyCell::Text("Skipped".into()));
-                assert_eq!(table.rows[6][1], StudyCell::Percent(Some(50.0)));
+                assert_eq!(
+                    table.rows[6][1],
+                    StudyCell::Number {
+                        value: Some(50.0),
+                        decimals: 0,
+                        percent: true
+                    }
+                );
                 // No distance from 50%: a tenth of the positive colour.
                 assert_eq!(table.cell_colors[6][1].to_array(), [1, 15, 13, 26]);
             } else {
@@ -1425,7 +1480,7 @@ mod tests {
         study.calculate(&bars);
         let table = study.table().unwrap();
         for row in &table.rows[4..] {
-            assert_eq!(row[1], StudyCell::Percent(None));
+            assert!(matches!(row[1], StudyCell::Number { value: None, .. }));
         }
         assert_eq!(study.values().value(4, 5), None);
         assert!(
@@ -1629,10 +1684,10 @@ mod tests {
                     .iter()
                     .find(|row| row.first() == Some(&StudyCell::Text(label.into())))
                     .unwrap();
-                let StudyCell::Percent(value) = row[month] else {
-                    panic!("percentage cell")
-                };
-                value
+                match row[month] {
+                    StudyCell::Percent(value) | StudyCell::Number { value, .. } => value,
+                    _ => panic!("a numeric cell"),
+                }
             };
             for &(label, month, expected) in rows {
                 match expected {
@@ -1920,5 +1975,73 @@ mod tests {
             );
         }
         assert!(redated);
+    }
+
+    /// The data window lists Average, Standard deviation and Months, which stay off the chart,
+    /// in their own units, and the summary rows read without a sign.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn seasonality_readouts_and_summaries_use_their_units() {
+        use crate::model::BarData;
+        use crate::widget::{Chart, test_frames};
+
+        let bars: Vec<Bar> = [
+            (2020, 12, 100.0),
+            (2021, 1, 110.0),
+            (2021, 12, 100.0),
+            (2022, 1, 120.0),
+            (2022, 12, 100.0),
+            (2023, 1, 90.0),
+            (2023, 2, 90.0),
+        ]
+        .into_iter()
+        .map(|(year, month, close)| {
+            Bar::new(
+                Utc.with_ymd_and_hms(year, month, 28, 0, 0, 0).unwrap(),
+                close,
+                close,
+                close,
+                close,
+                1.0,
+            )
+        })
+        .collect();
+        let mut chart = Chart::new(BarData::from_bars(bars));
+        chart.set_instrument(Some(Instrument::new("X").with_tick_size(0.001)));
+        chart.add_indicator(Box::new(Seasonality::new()));
+        let ctx = egui::Context::default();
+        test_frames::shapes(&ctx, &mut chart, 0.0, Vec::new());
+        let painted = test_frames::shapes(&ctx, &mut chart, 0.1, Vec::new());
+        // January 2023 projects 15% over December's 100 from Januaries of +10% and +20%.
+        let readouts: Vec<_> = chart
+            .study_values_at(5)
+            .into_iter()
+            .filter(|row| row.study == "Seasonality")
+            .map(|row| (row.plot, row.formatted))
+            .collect();
+        let expected: Vec<_> = [
+            ("Expected", "115.000"),
+            ("Previous close", "100.000"),
+            ("Average", "15.00%"),
+            ("Standard deviation", "7.07"),
+            ("Months", "2"),
+        ]
+        .map(|(plot, text)| (plot.to_owned(), Some(text.to_owned())))
+        .into();
+        assert_eq!(readouts, expected);
+        let study = chart.indicators().next().unwrap().1;
+        assert!((2..5).all(|line| !study.plot_style(line).visible));
+        assert_eq!(study.legend_lines(), [0, 1]);
+        // The January summaries of +10%, +20% and -10%.
+        let texts: Vec<_> = painted
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        for summary in ["6.67%", "15.28", "67%"] {
+            assert!(texts.contains(&summary), "{summary} in {texts:?}");
+        }
     }
 }
