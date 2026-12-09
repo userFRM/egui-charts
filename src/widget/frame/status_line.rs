@@ -1,5 +1,6 @@
 //! The main pane's status line: the symbol's title and marks, its quotes, the values of the
-//! bar the readout selects and the rows of the studies and added series on the price pane.
+//! bar the readout selects and the rows of the studies, added series and anchored VWAP drawings
+//! on the price pane.
 
 use super::Chart;
 use crate::chart::rendering::{self, SeriesAction, StudyAction};
@@ -39,8 +40,8 @@ pub(super) struct StatusLine {
 
 impl Chart {
     /// Paints the main pane's status line: the symbol, its status and quotes, the bar the
-    /// readout selects with its studies' values, and the added series' rows. Without bars it
-    /// shows every field that needs none.
+    /// readout selects with its studies' values, and the added series' and anchored VWAP
+    /// drawings' rows. Without bars it shows every field that needs none.
     pub(super) fn show_status_line(
         &mut self,
         ui: &mut Ui,
@@ -176,6 +177,12 @@ impl Chart {
             })
             .collect();
         legend.series_rows = &series_rows;
+        #[cfg(feature = "drawings")]
+        let drawing_rows = self.drawing_rows_at(selected, |line| line.status_line);
+        #[cfg(feature = "drawings")]
+        {
+            legend.drawing_rows = &drawing_rows;
+        }
         legend.show_volume =
             values && self.chart_type.supports_volume() && self.config.show_legend_volume;
         #[cfg(feature = "ui")]

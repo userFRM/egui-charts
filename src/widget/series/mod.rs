@@ -980,8 +980,9 @@ impl Chart {
     pub(super) fn edge(&self) -> Edge {
         let bars = &self.state.data().bars;
         Edge {
-            // Within ~1.5 bars of the right edge. With fix_right_edge the right offset is clamped
-            // to <= 0, so near means no farther than 1.5 bars to the left of the edge.
+            // Within 1.5 bars of the live edge with the last bar in view. With fix_right_edge the
+            // right offset is clamped to <= 0, so near means no farther than 1.5 bars to the left
+            // of the edge.
             near_live: self.state.time_scale().is_near_live_edge(),
             right_edge: self.right_edge(),
             tail: bars.last().cloned(),
@@ -1030,7 +1031,8 @@ impl Chart {
                 self.timeframe,
             );
         }
-        let follow = self.chart_options.time_scale.shift_visible_range_on_new_bar;
+        let follow = self.chart_options.time_scale.shift_visible_range_on_new_bar
+            && self.scroll_animation.is_none();
         // New elements keep the one at the right edge in place unless the view follows the live
         // edge, as bars do; a drag in progress keeps it there too.
         let right_edge = self.right_edge();
@@ -1041,13 +1043,15 @@ impl Chart {
             self.move_drag_start(right_edge);
         }
         self.refresh_time_scale_content();
+        self.carry_scroll_animation(right_edge.offset);
         #[cfg(feature = "drawings")]
         self.project_drawing_points();
     }
 
     /// Scrolls to the live edge when the view was near it and a bar was appended, or a
     /// whitespace tail gained a value while the options allow shifting on whitespace
-    /// replacement. Any other view stays on its bars.
+    /// replacement. Any other view stays on its bars, as does a view a scroll animation moves,
+    /// which the animation then carries on to its target.
     pub(super) fn follow_live_edge(&mut self, before: Edge, clock: &BarClock) {
         let bars = &self.state.data().bars;
         let tail = before.tail.as_ref().zip(bars.last());
@@ -1067,13 +1071,15 @@ impl Chart {
             whitespace_replaced && options.allow_shift_visible_range_on_whitespace_replacement;
         let follow = options.shift_visible_range_on_new_bar
             && before.near_live
-            && (appended || shift_for_whitespace);
+            && (appended || shift_for_whitespace)
+            && self.scroll_animation.is_none();
         if follow {
             self.scroll_to_live_edge();
             self.move_pending_range(before.right_edge, clock);
         } else if !self.state.shows_elements() && before.tail.is_some() {
             self.keep_bars_in_view(clock, before.right_edge);
         }
+        self.carry_scroll_animation(before.right_edge.offset);
     }
 
     /// [`follow_live_edge`](Self::follow_live_edge) for the slots the added series give a chart
@@ -1098,7 +1104,11 @@ impl Chart {
                 .checked_sub(after + 1)
                 .is_some_and(|at| shown[at].time == time)
         });
-        if appended && self.chart_options.time_scale.shift_visible_range_on_new_bar && near_live {
+        if appended
+            && self.chart_options.time_scale.shift_visible_range_on_new_bar
+            && near_live
+            && self.scroll_animation.is_none()
+        {
             self.scroll_to_live_edge();
             self.move_pending_range(right_edge, &self.clock());
         } else if in_place {
@@ -1108,6 +1118,7 @@ impl Chart {
         } else {
             self.keep_bars_in_view(&self.clock(), right_edge);
         }
+        self.carry_scroll_animation(right_edge.offset);
     }
 
     fn scroll_to_live_edge(&mut self) {

@@ -439,7 +439,8 @@ pub struct DataWindowInfo {
     /// Visible series added with `Chart::add_series` or `Chart::add_comparison`, in status line
     /// order, listed between the OHLCV values and the studies.
     pub series: Vec<DataWindowSeries>,
-    /// Visible study plots at the same bar as the OHLCV values.
+    /// Visible study plots at the same bar as the OHLCV values, then the lines of the price
+    /// pane's anchored VWAP drawings whose values show in the data window.
     pub studies: Vec<crate::chart::rendering::StudyValue>,
 }
 
