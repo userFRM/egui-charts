@@ -1003,7 +1003,11 @@ fn derived_caption(study: &dyn Indicator) -> String {
                 // Leave these choices out at their original default to keep earlier captions.
                 && (!matches!(
                     input.id.as_str(),
-                    "aggregation" | "fork_type" | "classification" | "gamma_weight"
+                    "aggregation"
+                        | "fork_type"
+                        | "classification"
+                        | "gamma_weight"
+                        | "gamma_wall_rule"
                 ) || input.value != InputValue::Choice(0))
                 && !input.style
                 && !matches!(
