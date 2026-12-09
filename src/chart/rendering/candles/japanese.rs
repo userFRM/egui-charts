@@ -3,11 +3,12 @@
 //! Includes: Renko, Kagi, Line Break, Point & Figure
 
 use super::helpers::{brick_border, draw_brick, draw_o_symbol, draw_x_symbol};
-use crate::model::kagi::{KagiLine, KagiThickness};
+use super::price_based::Built;
+use crate::model::kagi::{KagiBuilder, KagiLine, KagiThickness};
 use crate::model::line_break::LineBreakLine;
-use crate::model::point_figure::PnfColumn;
-use crate::model::{ColumnDirection, RenkoBrick};
-use crate::model::{KagiStyle, RenkoStyle};
+use crate::model::point_figure::{PnfBuilder, PnfColumn};
+use crate::model::{Bar, ChartTypeParams, ColumnDirection, RenkoBrick, or_candle};
+use crate::model::{KagiStyle, PointFigureStyle, RenkoStyle};
 use crate::scales::PriceMap;
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
 
@@ -51,6 +52,96 @@ pub(super) fn render_renko(
     }
 }
 
+/// The parts of `built`, the Kagi lines of `full`, that only the newest valued bar of `full`
+/// makes, as the index among the lines shown from `start` of the first line it changed or made
+/// and the price on that line beyond which it made it; lines after that one it made whole.
+/// `None` when it made nothing, or nothing in or after view.
+pub(super) fn kagi_projection(
+    full: &[Bar],
+    revision: u64,
+    params: &ChartTypeParams,
+    built: &Built<KagiBuilder>,
+    start: usize,
+) -> Option<(usize, f64)> {
+    let at = full.iter().rposition(|bar| !bar.is_whitespace())?;
+    let earlier = super::price_based::kagi(&full[..at], revision, params);
+    let lines = built.elements();
+    let last = lines.last()?;
+    let projected = match earlier.elements().last() {
+        // The first line, moved by this bar alone.
+        None => (lines.len() - 1, last.start_price),
+        Some(before) => {
+            // A new line starts where the one before ended, never where that one began.
+            let new = usize::from(last.start_price != before.start_price);
+            if new == 0 && last.end_price == before.end_price {
+                return None;
+            }
+            // Matched from the newest line, as the element limit can drop an oldest one.
+            match lines.len().checked_sub(1 + new) {
+                Some(index) => (index, before.end_price),
+                None => (lines.len() - 1, last.start_price),
+            }
+        }
+    };
+    shown_projection(projected, start, lines.len(), || lines[start].start_price)
+}
+
+/// As [`kagi_projection`] for Point and Figure columns: the index among the columns shown from
+/// `start` of the first column the newest valued bar changed or made, and the first of its boxes
+/// that bar added; columns after it are its own.
+pub(super) fn pnf_projection(
+    full: &[Bar],
+    revision: u64,
+    params: &ChartTypeParams,
+    built: &Built<PnfBuilder>,
+    start: usize,
+) -> Option<(usize, usize)> {
+    let at = full.iter().rposition(|bar| !bar.is_whitespace())?;
+    let earlier = super::price_based::point_and_figure(&full[..at], revision, params);
+    let columns = built.elements();
+    let last = columns.last()?;
+    let projected = match earlier.elements().last() {
+        None => (columns.len() - 1, 0),
+        Some(before) => {
+            let new = usize::from(
+                last.start_time != before.start_time || last.start_price != before.start_price,
+            );
+            match columns.len().checked_sub(1 + new) {
+                Some(index) => {
+                    let column = &columns[index];
+                    let same = column.direction == before.direction;
+                    // One step back keeps the column's first symbol and turns its direction.
+                    let kept = if same { before.box_cnt } else { 1 };
+                    if new == 0 && same && column.box_cnt == kept {
+                        return None;
+                    }
+                    (index, kept)
+                }
+                None => (columns.len() - 1, 0),
+            }
+        }
+    };
+    shown_projection(projected, start, columns.len(), || 0)
+}
+
+/// `projected`, the index of an element of a build of `len` elements and where the bar in
+/// progress starts on it, among the elements shown from `start`. When it lies before them,
+/// every shown element is the bar's own, from `whole`.
+fn shown_projection<T>(
+    (index, from): (usize, T),
+    start: usize,
+    len: usize,
+    whole: impl FnOnce() -> T,
+) -> Option<(usize, T)> {
+    if index >= start {
+        Some((index - start, from))
+    } else {
+        (len > start).then(|| (0, whole()))
+    }
+}
+
+/// Kagi lines; `projected`, from [`kagi_projection`], draws the parts the bar in progress made
+/// in the style's forming colours.
 pub(super) fn render_kagi(
     painter: &Painter,
     lines: &[KagiLine],
@@ -59,12 +150,27 @@ pub(super) fn render_kagi(
     bullish_color: Color32,
     bearish_color: Color32,
     x_of: impl Fn(usize) -> f32,
+    projected: Option<(usize, f64)>,
 ) {
     // A non-finite width hides its lines, as a non-positive one does.
     let width = |w: f32| if w.is_finite() { w } else { 0.0 };
-    let stroke = |thickness| match thickness {
-        KagiThickness::Thick => Stroke::new(width(style.thick_width), bullish_color),
-        KagiThickness::Thin => Stroke::new(width(style.thin_width), bearish_color),
+    let stroke = |thickness, forming: bool| match thickness {
+        KagiThickness::Thick => Stroke::new(
+            width(style.thick_width),
+            if forming {
+                or_candle(style.forming_up, bullish_color)
+            } else {
+                bullish_color
+            },
+        ),
+        KagiThickness::Thin => Stroke::new(
+            width(style.thin_width),
+            if forming {
+                or_candle(style.forming_down, bearish_color)
+            } else {
+                bearish_color
+            },
+        ),
     };
     let flip = |thickness| match thickness {
         KagiThickness::Thick => KagiThickness::Thin,
@@ -74,22 +180,46 @@ pub(super) fn render_kagi(
     for (i, line) in lines.iter().enumerate() {
         let x = x_of(i);
         let y = |price| price_scale.price_to_y(price);
-        let start = Pos2::new(x, y(line.start_price));
         let start_thickness = line
             .crossing
             .map_or(line.thickness, |_| flip(line.thickness));
+        // Where the bar in progress starts on this line: the line it changed from the price it
+        // reached before, the lines it made whole, joint included.
+        let made = projected.is_some_and(|(j, _)| i > j);
+        let from = match projected {
+            Some((j, price)) if i == j => Some(price),
+            _ => made.then_some(line.start_price),
+        };
         // The shoulder or waist joining the previous line keeps its thickness.
         if let Some(prev_x) = prev_x {
+            let start = Pos2::new(x, y(line.start_price));
             let joint = Pos2::new(prev_x, start.y);
-            painter.add(Shape::line_segment([joint, start], stroke(start_thickness)));
+            painter.add(Shape::line_segment(
+                [joint, start],
+                stroke(start_thickness, made),
+            ));
         }
-        let end = Pos2::new(x, y(line.end_price));
+        // Prices measured along the line, so that its end is the greatest.
+        let rising = line.end_price > line.start_price;
+        let along = |price: f64| if rising { price } else { -price };
+        let piece = |a: f64, b: f64, thickness| {
+            let segment = |a, b, forming| {
+                let points = [Pos2::new(x, y(a)), Pos2::new(x, y(b))];
+                painter.add(Shape::line_segment(points, stroke(thickness, forming)));
+            };
+            match from {
+                Some(from) if along(a) < along(from) && along(from) < along(b) => {
+                    segment(a, from, false);
+                    segment(from, b, true);
+                }
+                _ => segment(a, b, from.is_some_and(|from| along(a) >= along(from))),
+            }
+        };
         if let Some(crossing) = line.crossing {
-            let mid = Pos2::new(x, y(crossing));
-            painter.add(Shape::line_segment([start, mid], stroke(start_thickness)));
-            painter.add(Shape::line_segment([mid, end], stroke(line.thickness)));
+            piece(line.start_price, crossing, start_thickness);
+            piece(crossing, line.end_price, line.thickness);
         } else {
-            painter.add(Shape::line_segment([start, end], stroke(line.thickness)));
+            piece(line.start_price, line.end_price, line.thickness);
         }
         prev_x = Some(x);
     }
@@ -150,16 +280,19 @@ pub(super) fn render_line_break(
     }
 }
 
-/// Point and Figure chart (X and O columns)
+/// Point and Figure chart (X and O columns); `projected`, from [`pnf_projection`], draws the
+/// boxes the bar in progress made in the style's forming colours.
 pub(super) fn render_point_and_figure(
     painter: &Painter,
     price_rect: Rect,
     columns: &[PnfColumn],
     bar_width: f32,
     price_scale: &PriceMap,
+    style: &PointFigureStyle,
     bullish_color: Color32,
     bearish_color: Color32,
     x_of: impl Fn(usize) -> f32,
+    projected: Option<(usize, usize)>,
 ) {
     let coords = *price_scale;
     if columns.is_empty() {
@@ -167,8 +300,17 @@ pub(super) fn render_point_and_figure(
     }
 
     let symbol_size = (bar_width * 0.8).max(4.0);
+    let forming = [
+        or_candle(style.forming_up, bullish_color),
+        or_candle(style.forming_down, bearish_color),
+    ];
     for (i, column) in columns.iter().enumerate() {
         let x = x_of(i);
+        let projected_from = projected.and_then(|(j, from)| match i.cmp(&j) {
+            std::cmp::Ordering::Less => None,
+            std::cmp::Ordering::Equal => Some(from),
+            std::cmp::Ordering::Greater => Some(0),
+        });
 
         draw_pnf_column(
             painter,
@@ -177,8 +319,9 @@ pub(super) fn render_point_and_figure(
             &coords,
             price_rect,
             symbol_size,
-            bullish_color,
-            bearish_color,
+            [bullish_color, bearish_color],
+            forming,
+            projected_from,
         );
     }
 }
@@ -218,6 +361,8 @@ fn calc_line_break_rect(x: f32, open: f64, close: f64, coords: &PriceMap, width:
     )
 }
 
+/// One column; boxes from `projected_from` on take the `forming` colours instead of `completed`,
+/// each pair rising then falling.
 fn draw_pnf_column(
     painter: &Painter,
     x: f32,
@@ -225,23 +370,35 @@ fn draw_pnf_column(
     coords: &PriceMap,
     price_rect: Rect,
     symbol_size: f32,
-    bullish_color: Color32,
-    bearish_color: Color32,
+    completed: [Color32; 2],
+    forming: [Color32; 2],
+    projected_from: Option<usize>,
 ) {
     let up = column.direction == ColumnDirection::Up;
-    let color = if up { bullish_color } else { bearish_color };
     let step = column.box_size;
     let start = column.start_price;
+    let price_of = |k: usize| {
+        let offset = k as f64 * step;
+        if up { start + offset } else { start - offset }
+    };
+    let projected = |k: usize| projected_from.is_some_and(|from| k >= from);
 
     // A box under 2 px tall is not drawable as a symbol: draw the column as a line.
     if (coords.price_to_y(start) - coords.price_to_y(start + step)).abs() < 2.0 {
-        painter.add(Shape::line_segment(
-            [
-                Pos2::new(x, coords.price_to_y(start)),
-                Pos2::new(x, coords.price_to_y(column.end_price)),
-            ],
-            Stroke::new(1.5, color),
-        ));
+        let side = usize::from(!up);
+        let line = |from: f64, to: f64, color| {
+            let points = [from, to].map(|price| Pos2::new(x, coords.price_to_y(price)));
+            painter.add(Shape::line_segment(points, Stroke::new(1.5, color)));
+        };
+        match projected_from {
+            Some(0) => line(start, column.end_price, forming[side]),
+            Some(from) if from < column.box_cnt => {
+                let split = price_of(from - 1);
+                line(start, split, completed[side]);
+                line(split, column.end_price, forming[side]);
+            }
+            _ => line(start, column.end_price, completed[side]),
+        }
         return;
     }
 
@@ -263,13 +420,13 @@ fn draw_pnf_column(
     }
     let half = (symbol_size / 2.0).max(2.0);
     for k in first..=last as usize {
-        let offset = k as f64 * step;
-        let y = coords.price_to_y(if up { start + offset } else { start - offset });
+        let y = coords.price_to_y(price_of(k));
+        let [x_color, o_color] = if projected(k) { forming } else { completed };
         // One step back puts the symbol of the column it continues in its first box.
         if up != (k == 0 && column.stepped_back) {
-            draw_x_symbol(painter, Pos2::new(x, y), half, bullish_color);
+            draw_x_symbol(painter, Pos2::new(x, y), half, x_color);
         } else {
-            draw_o_symbol(painter, Pos2::new(x, y), half, bearish_color);
+            draw_o_symbol(painter, Pos2::new(x, y), half, o_color);
         }
     }
 }
@@ -335,6 +492,103 @@ mod tests {
         }
     }
 
+    /// The parts of Kagi lines and Point and Figure columns that only the bar in progress made
+    /// take the forming colours until a newer bar arrives; a style saved before those colours
+    /// draws them as completed parts. Each painted part is read as its colour and the price at
+    /// its middle.
+    #[test]
+    fn forming_bar_parts_of_kagi_and_point_and_figure_take_forming_colours() {
+        use crate::model::{BarData, ChartType};
+        use crate::widget::test_frames::{frame, shapes};
+        use chrono::TimeZone;
+        let (up, down) = (
+            Color32::from_rgb(169, 220, 195),
+            Color32::from_rgb(245, 166, 174),
+        );
+        let start = chrono::Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap();
+        let forming = |kind, closes: &[f64], saved: bool| {
+            let bars = closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| Bar::new(start + chrono::Duration::days(i as i64), c, c, c, c, 0.0));
+            let mut chart = crate::Chart::new(BarData::from_bars(bars.collect()));
+            chart.config_mut().show_volume = false;
+            let style = chart.series_style_mut(crate::widget::SeriesId::MAIN);
+            style.unwrap().price_line_visible = false;
+            chart.set_chart_type(kind);
+            if saved {
+                let mut params = chart.chart_type_params().clone();
+                let styles = &mut params.styles;
+                [
+                    styles.kagi.forming_up,
+                    styles.kagi.forming_down,
+                    styles.point_figure.forming_up,
+                    styles.point_figure.forming_down,
+                ] = [Color32::PLACEHOLDER; 4];
+                chart.set_chart_type_params(params);
+            }
+            let ctx = egui::Context::default();
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let painted = shapes(&ctx, &mut chart, 0.1, vec![]);
+            let (plot, map) = (chart.get_rendered_price_rect(), chart.last_price_map);
+            let price = |pos: Pos2| map.y_to_price(pos.y);
+            painted
+                .into_iter()
+                .filter_map(|shape| match shape {
+                    Shape::LineSegment { points, stroke } if plot.contains(points[0]) => {
+                        Some((stroke.color, (price(points[0]) + price(points[1])) / 2.0))
+                    }
+                    Shape::Circle(circle) if plot.contains(circle.center) => {
+                        Some((circle.stroke.color, price(circle.center)))
+                    }
+                    _ => None,
+                })
+                .filter(|(color, _)| [up, down, Color32::PLACEHOLDER].contains(color))
+                .collect::<Vec<_>>()
+        };
+        for (kind, closes, expected) in [
+            // The thin line 100 to 102 before the bar, which extends it to 104.
+            (ChartType::Kagi, &[100.0, 102.0, 104.0], vec![(down, 103.0)]),
+            // 102 is below 104 by more than the reversal of 1: a thin line from the joint at 104.
+            (
+                ChartType::Kagi,
+                &[100.0, 104.0, 102.0],
+                vec![(down, 104.0), (down, 103.0)],
+            ),
+            // Boxes of 1 from 100: the bar adds the X boxes at 103 and 104, two strokes each.
+            (
+                ChartType::PointAndFigure,
+                &[100.0, 102.0, 104.0],
+                vec![(up, 103.0), (up, 103.0), (up, 104.0), (up, 104.0)],
+            ),
+            // 104 - 100 = 4 boxes, at least the reversal of 3: a new O column from 103 to 100.
+            (
+                ChartType::PointAndFigure,
+                &[100.0, 104.0, 100.0],
+                vec![(down, 103.0), (down, 102.0), (down, 101.0), (down, 100.0)],
+            ),
+        ] {
+            let painted = forming(kind, closes, false);
+            assert_eq!(
+                painted.len(),
+                expected.len(),
+                "{kind:?} {closes:?}: {painted:?}"
+            );
+            for ((color, price), (expected_color, expected_price)) in painted.iter().zip(&expected)
+            {
+                assert_eq!(color, expected_color, "{kind:?} {closes:?}");
+                assert!(
+                    (price - expected_price).abs() < 1e-6,
+                    "{kind:?} {closes:?}: {price}"
+                );
+            }
+            let mut closed = closes.to_vec();
+            closed.push(closes[2]);
+            assert_eq!(forming(kind, &closed, false), [], "{kind:?} {closed:?}");
+            assert_eq!(forming(kind, closes, true), [], "{kind:?} {closes:?} saved");
+        }
+    }
+
     #[test]
     fn kagi_paints_each_part_of_a_line_with_its_own_thickness() {
         use KagiThickness::{Thick, Thin};
@@ -372,6 +626,7 @@ mod tests {
                 Color32::GREEN,
                 Color32::RED,
                 |i| 10.0 * i as f32,
+                None,
             );
         });
         let segments: Vec<_> = output

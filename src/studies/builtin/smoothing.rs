@@ -54,7 +54,7 @@ impl SmoothingType {
 
     /// The names of the lines this type adds, with the average called `average`.
     pub(super) fn line_names(self, average: &str) -> Vec<String> {
-        let names = [average, "Upper band", "Lower band"];
+        let names = [average, "Upper Bollinger Band", "Lower Bollinger Band"];
         names[..self.lines()]
             .iter()
             .map(|&n| n.to_owned())
@@ -308,7 +308,11 @@ mod tests {
             }
             assert_eq!(
                 &study.line_names()[1..],
-                ["MA-based MA", "Upper band", "Lower band"]
+                [
+                    format!("{name}-based MA").as_str(),
+                    "Upper Bollinger Band",
+                    "Lower Bollinger Band"
+                ]
             );
             assert_eq!(study.fills().len(), 1);
             let appended = [fixture.as_slice(), &[(8., 5.)]].concat();

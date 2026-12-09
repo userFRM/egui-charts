@@ -1443,6 +1443,15 @@ impl ConfiguredStudy {
         self.kept.as_ref().map_or(0, |kept| kept.shift)
     }
 
+    /// The chart's Offset for plot `line`, zero for a plot the study keeps in place.
+    fn line_offset(&self, line: usize) -> isize {
+        if self.offset != 0 && self.study.moves_with_offset(line) {
+            self.offset as isize
+        } else {
+            0
+        }
+    }
+
     /// The inner study's bar for a bar this study is asked about, through its shift and its
     /// alignment to another interval.
     fn inner_bar(&self, bar: usize) -> Option<usize> {
@@ -1563,6 +1572,9 @@ impl Indicator for ConfiguredStudy {
     }
     fn offset_range(&self) -> std::ops::RangeInclusive<i32> {
         self.study.offset_range()
+    }
+    fn moves_with_offset(&self, line: usize) -> bool {
+        self.study.moves_with_offset(line)
     }
     fn inputs(&self) -> Vec<super::StudyInput> {
         let mut inputs = self.study.inputs();
@@ -2333,14 +2345,14 @@ impl Indicator for ConfiguredStudy {
     fn plot_offset(&self, line: usize) -> isize {
         self.study
             .plot_offset(line)
-            .saturating_add(self.offset as isize)
+            .saturating_add(self.line_offset(line))
     }
     fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
         if self.aligned.is_some() {
             bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
         } else {
             let bar = bar
-                .checked_add_signed((self.offset as isize).checked_neg()?)?
+                .checked_add_signed(self.line_offset(line).checked_neg()?)?
                 .checked_add(self.shift())?;
             self.study
                 .plot_source_bar(line, bar)?
@@ -2354,7 +2366,7 @@ impl Indicator for ConfiguredStudy {
             self.study
                 .plot_display_bar(line, bar.checked_add(self.shift())?)?
                 .checked_sub(self.shift())?
-                .checked_add_signed(self.offset as isize)
+                .checked_add_signed(self.line_offset(line))
         }
     }
     fn draws_only_plots(&self) -> bool {
@@ -2390,7 +2402,7 @@ impl Indicator for ConfiguredStudy {
         } else {
             self.study.plot_value(
                 line,
-                bar.checked_add_signed((self.offset as isize).checked_neg()?)?,
+                bar.checked_add_signed(self.line_offset(line).checked_neg()?)?,
             )
         }
     }
@@ -3779,6 +3791,49 @@ mod tests {
                 "{saved}"
             );
             assert_eq!(serde_json::to_string(&plot_type).unwrap(), json, "{saved}");
+        }
+    }
+
+    /// Offset moves the average and leaves its smoothing average and bands on their own
+    /// bars. Closes 9, 7, 6, 2 with Length 2 and an SMA(2) + Bollinger Bands smoothing:
+    /// SMA 8, 6.5, 4 from bar 1; EMA 8, 20/3, 32/9. On bar 3 the smoothing reads
+    /// 5.25, 7.75, 2.75 (SMA) and 46/9, 74/9, 2 (EMA).
+    #[test]
+    fn an_offset_moves_a_moving_average_but_not_its_smoothing() {
+        use super::super::{IndicatorFactory, test_support::make_bar};
+        let bars: Vec<_> = [9.0, 7.0, 6.0, 2.0].into_iter().map(make_bar).collect();
+        for (name, average, smoothing) in [
+            ("SMA", [6.5, 4.0], [5.25, 7.75, 2.75]),
+            (
+                "EMA",
+                [20.0 / 3.0, 32.0 / 9.0],
+                [46.0 / 9.0, 74.0 / 9.0, 2.0],
+            ),
+        ] {
+            let mut study = ConfiguredStudy::new(IndicatorFactory::new().create(name).unwrap());
+            for (id, value) in [
+                ("period", InputValue::Length(2)),
+                ("smoothing", InputValue::Choice(2)),
+                ("smoothing_length", InputValue::Length(2)),
+                ("plot_offset", InputValue::Integer(1)),
+            ] {
+                study.set_input(id, value).unwrap();
+            }
+            study.calculate(&bars);
+            let offsets: Vec<_> = (0..4).map(|line| study.plot_offset(line)).collect();
+            assert_eq!(offsets, [1, 0, 0, 0], "{name}");
+            for (bar, want) in [(3, average[0]), (4, average[1])] {
+                assert!(
+                    (study.plot_value(0, bar).unwrap() - want).abs() < 1e-9,
+                    "{name} {bar}"
+                );
+            }
+            for (line, want) in (1..4).zip(smoothing) {
+                assert!(
+                    (study.plot_value(line, 3).unwrap() - want).abs() < 1e-9,
+                    "{name} {line}"
+                );
+            }
         }
     }
 
