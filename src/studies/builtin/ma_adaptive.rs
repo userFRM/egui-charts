@@ -15,7 +15,7 @@
 //! ```
 //!
 //! The first value is on bar N and starts from the close of bar N - 1. A bar where Z is undefined,
-//! such as a window without movement or one holding a close at or below zero, has no value, and
+//! such as a window without movement or one holding a zero close or a change of sign, has no value, and
 //! the average starts again from that bar's close. A move without volatility takes the close.
 //!
 //! # Default parameters
