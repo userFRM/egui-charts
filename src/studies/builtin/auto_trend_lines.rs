@@ -58,12 +58,12 @@ impl LineSize {
 /// chooses Small, Large or Both. A line's base runs between its pivots, and its touch band
 /// reaches half the average true range at its pivots to either side of it. A line is dropped
 /// when a close crosses its base, or when a low (support) or high (resistance) inside its base
-/// lies within its touch band and is a pivot with at least as many bars on each side as its
-/// second pivot. With Both, a small line whose base lies within the base and touch band of a
-/// large line of its kind is dropped too. Of two remaining lines of one kind that run within a
-/// touch band of each other for more than 30% of the shorter base, the one with more touches
-/// by 3-bar pivots is kept, then the one with greater total drawn length, then the one whose
-/// second pivot is larger, then the steeper.
+/// reaches its touch band or lies beyond the line, and is a pivot with at least as many bars on
+/// each side as its second pivot. With Both, a small line whose base lies within the base and
+/// touch band of a large line of its kind is dropped too. Of two remaining lines of one kind
+/// that run within a touch band of each other for more than 30% of the shorter base, the one
+/// with more touches by 3-bar pivots is kept, then the one with greater total drawn length,
+/// then the one whose second pivot is larger, then the steeper.
 ///
 /// A kept line runs to its breakout, the bar of the last of Bars to breakout consecutive closes
 /// beyond it, and one not broken runs on to the right, as long as that extension is at most
@@ -275,6 +275,18 @@ impl Line<'_> {
             }
     }
 
+    /// Whether a low (support) or high (resistance) at `k` reaches the touch band or crosses
+    /// the line: a touch when ranking, and a rejected base for a pivot as large as the second.
+    fn touched(&self, k: usize, extreme: f64) -> bool {
+        let price = self.at(k);
+        price.is_finite()
+            && if self.support {
+                extreme <= price + self.zone()
+            } else {
+                extreme >= price - self.zone()
+            }
+    }
+
     /// Length of the shared base inside either line's touch band, measured continuously.
     fn overlaps(&self, other: &Self) -> bool {
         let start = self.a.k.max(other.a.k);
@@ -389,15 +401,15 @@ impl Indicator for AutoTrendLines {
                             touches: 0,
                             strength: strengths[b.k],
                         };
-                        // Drop the line for a close beyond its base, or for a pivot on its base at
-                        // least as large as its second pivot.
+                        // Drop the line for a close beyond its base, or for a pivot at least as
+                        // large as its second pivot that reaches its touch band or crosses it.
                         let zone = line.zone();
                         if (a.k + 1..b.k).any(|k| {
-                            let price = if support { -neg_lows[k] } else { highs[k] };
+                            let extreme = if support { -neg_lows[k] } else { highs[k] };
                             line.beyond(k, closes[k])
                                 || (zone.is_finite()
-                                    && (price - line.at(k)).abs() <= zone
-                                    && strengths[k] >= line.strength)
+                                    && strengths[k] >= line.strength
+                                    && line.touched(k, extreme))
                         }) {
                             continue;
                         }
@@ -422,14 +434,8 @@ impl Indicator for AutoTrendLines {
                         }
                         line.touches = (a.k..=line.end)
                             .filter(|&k| {
-                                let price = line.at(k);
-                                price.is_finite()
-                                    && strengths[k] >= TOUCH_PIVOT
-                                    && if support {
-                                        -neg_lows[k] <= price + line.zone()
-                                    } else {
-                                        highs[k] >= price - line.zone()
-                                    }
+                                let extreme = if support { -neg_lows[k] } else { highs[k] };
+                                strengths[k] >= TOUCH_PIVOT && line.touched(k, extreme)
                             })
                             .count();
                         lines.push(line);
@@ -1051,10 +1057,11 @@ mod tests {
         }
     }
 
-    /// A low (support) or high (resistance, the prices mirrored) inside a base that lies within
-    /// its touch band and is a pivot over at least as many bars as the second pivot drops the
-    /// line; a weaker pivot or one beyond the band does not. Appended bars that enlarge the
-    /// second pivot, and a revised inner pivot, restore and withdraw the line and its marks.
+    /// A low (support) or high (resistance, the prices mirrored) inside a base that reaches its
+    /// touch band or crosses the line and is a pivot over at least as many bars as the second
+    /// pivot drops the line; a weaker pivot or one above a support's band (below a resistance's)
+    /// does not. Appended bars that enlarge the second pivot, and a revised inner pivot, restore
+    /// and withdraw the line and its marks.
     #[test]
     fn auto_trend_lines_reject_bases_touching_equal_or_stronger_pivots() {
         let turns = |mid30, mid40| {
@@ -1111,6 +1118,33 @@ mod tests {
                 check_lines(&study, &expected, &label, None);
                 check_marks(&study, &expected, &label);
             }
+        }
+        // A low of 95 at bar 40 (a high of 125 mirrored), 5 below the support from 20 to 80, is
+        // a pivot over 40 bars against 12 at bar 80, so it rejects that base though its close of
+        // 102.1 stays above the line. The supports through the low remain, and the swing down to
+        // it keeps the high at 30 as the first pivot of a resistance to 60.
+        for plot in 0..2 {
+            let flip = |price: f64| if plot == 0 { price } else { 220.0 - price };
+            let turns: Vec<_> = turns(103.0, 102.1)
+                .into_iter()
+                .map(|(k, price)| (k, flip(price)))
+                .collect();
+            let mut bars = path(&turns);
+            if plot == 0 {
+                bars[40].low = 95.0;
+            } else {
+                bars[40].high = 125.0;
+            }
+            let expected: [ExpectedLine; 3] = [
+                (plot, (20, flip(99.0)), (40, flip(95.0)), false),
+                (1 - plot, (30, flip(104.0)), (60, flip(116.0)), true),
+                (plot, (40, flip(95.0)), (80, flip(102.0)), true),
+            ];
+            let label = format!("pivot through the line, plot {plot}");
+            let mut study = AutoTrendLines::new().with_pivots(true);
+            study.calculate(&bars);
+            check_lines(&study, &expected, &label, None);
+            check_marks(&study, &expected, &label);
         }
         // Whitespace retains source slots: the low at 40 is 0.571428... above the drawn
         // support from 20 to 160, outside its unchanged half-band of about 0.528099.
