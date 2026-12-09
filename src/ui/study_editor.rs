@@ -6,11 +6,15 @@
 //! [`set_diagnostics`](StudyEditor::set_diagnostics) and
 //! [`apply_result`](StudyEditor::apply_result), and the edits stay in the panel whatever it
 //! answers. A host that knows its language can also colour the text, offer completions at the
-//! cursor, list example documents and note facts after lines. The panel needs no other part of
+//! cursor, list example documents and note facts after lines. Opening another document over
+//! unsaved text, from the Examples menu or through [`request_open`](StudyEditor::request_open),
+//! asks first whether to save it, discard it or keep editing. The panel needs no other part of
 //! the library and can sit in any layout.
 
 use crate::localization as l10n;
 use crate::ui_kit::buttons::Button;
+use crate::ui_kit::dialog::DialogFooter;
+use crate::ui_kit::modal::Modal;
 use crate::ui_kit::status_message::{MessageKind, status_message};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_edit::{TextEditOutput, TextEditState};
@@ -119,7 +123,8 @@ pub enum StudyEditorAction {
     /// Nothing was asked.
     None,
     /// The user wants to open another document: the host picks one and calls
-    /// [`StudyEditor::open_document`]. Unsaved edits are still in the panel until it does.
+    /// [`StudyEditor::open_document`]. Unsaved edits are still in the panel until it does. Open
+    /// it with [`StudyEditor::request_open`] to ask before unsaved edits are replaced.
     Open,
     /// The user wants the document stored: the host saves it and calls
     /// [`StudyEditor::mark_saved`].
@@ -154,6 +159,14 @@ struct Open {
     cursor: usize,
 }
 
+/// A document waiting to replace the modified one until the user answers.
+struct Replacing {
+    title: String,
+    text: String,
+    /// The text sent to the host to save first, once the user chose to save it.
+    saving: Option<String>,
+}
+
 /// The study editor panel.
 #[derive(Default)]
 pub struct StudyEditor {
@@ -183,6 +196,8 @@ pub struct StudyEditor {
     title_state_ready: bool,
     /// Whether the text's edit state was started afresh for the open document.
     source_state_ready: bool,
+    /// The document the user asked to open over modified text, until they answer.
+    replacing: Option<Replacing>,
 }
 
 impl std::fmt::Debug for StudyEditor {
@@ -193,6 +208,7 @@ impl std::fmt::Debug for StudyEditor {
             .field("saved", &self.saved)
             .field("diagnostics", &self.diagnostics)
             .field("status", &self.status)
+            .field("replacing", &self.replacing.as_ref().map(|r| &r.title))
             .finish_non_exhaustive()
     }
 }
@@ -223,6 +239,41 @@ impl StudyEditor {
         self.completion = None;
         self.title_state_ready = false;
         self.source_state_ready = false;
+        self.replacing = None;
+    }
+
+    /// Opens `title` with `text` as [`open_document`](Self::open_document) does when the text is
+    /// unmodified. Otherwise the panel first asks, in the next frame it is shown, whether to save
+    /// the changes, discard them or keep editing, as it does for an entry of the Examples menu:
+    /// Save changes sends [`StudyEditorAction::Save`] and opens the document once the host calls
+    /// [`mark_saved`](Self::mark_saved) with the saved text; Discard changes opens it; Keep
+    /// editing, Escape and the close button leave the title, the text, the cursor and the undo
+    /// history as they were. An editor made [`with_apply_only`](Self::with_apply_only) offers
+    /// Discard changes and Keep editing only.
+    pub fn request_open(&mut self, title: impl Into<String>, text: impl Into<String>) {
+        if self.is_modified() {
+            self.replacing = Some(Replacing {
+                title: title.into(),
+                text: text.into(),
+                saving: None,
+            });
+        } else {
+            self.open_document(title, text);
+        }
+    }
+
+    /// Opens the document `title` last opened or saved as `saved`, holding the unsaved `text`, as
+    /// a host restores the editor after a restart: it is modified when the two texts differ. Like
+    /// [`open_document`](Self::open_document) it clears diagnostics, notes and status and starts
+    /// fresh cursors and undo histories.
+    pub fn open_modified(
+        &mut self,
+        title: impl Into<String>,
+        saved: impl Into<String>,
+        text: impl Into<String>,
+    ) {
+        self.open_document(title, text);
+        self.saved = saved.into();
     }
 
     /// The document title.
@@ -240,10 +291,23 @@ impl StudyEditor {
         self.text != self.saved
     }
 
+    /// The text as last opened or saved, which [`is_modified`](Self::is_modified) compares with.
+    pub fn saved_text(&self) -> &str {
+        &self.saved
+    }
+
     /// Records that the host stored `text`, which clears the modified state if the user has not
-    /// edited the document since the save request.
+    /// edited the document since the save request. A document waiting for that save, after Save
+    /// changes in the question [`request_open`](Self::request_open) asks, opens then.
     pub fn mark_saved(&mut self, text: &str) {
         self.saved = text.to_owned();
+        if self.text == text
+            && let Some(replacing) = self
+                .replacing
+                .take_if(|r| r.saving.as_deref() == Some(text))
+        {
+            self.open_document(replacing.title, replacing.text);
+        }
     }
 
     /// Replaces the diagnostics shown, most serious first as the host sends them.
@@ -402,7 +466,10 @@ impl StudyEditor {
             });
         });
         if let Some((title, text)) = example {
-            self.open_document(title, text);
+            self.request_open(title, text);
+        }
+        if let Some(save) = self.ask_replacing(ui) {
+            action = save;
         }
         match &self.status {
             Some(Status::Applied) => {
@@ -537,6 +604,62 @@ impl StudyEditor {
             ui.ctx().request_repaint();
         }
         action
+    }
+
+    /// Asks whether to save the modified text before the waiting document replaces it, and acts on
+    /// the answer; the save request when the user chose to save first. The question ends when the
+    /// text changes after a save request the host has not answered.
+    fn ask_replacing(&mut self, ui: &Ui) -> Option<StudyEditorAction> {
+        let replacing = self.replacing.as_ref()?;
+        if let Some(sent) = &replacing.saving {
+            if *sent != self.text {
+                self.replacing = None;
+            }
+            return None;
+        }
+        let apply_only = self.apply_only;
+        let mut open = true;
+        let mut discard = false;
+        let answer = Modal::new(
+            ui.make_persistent_id("study_editor_replace"),
+            "Unsaved changes",
+        )
+        .width(380.0)
+        .show(ui.ctx(), &mut open, |ui| {
+            if apply_only {
+                let body = "Opening another document discards the changes to this one.";
+                ui.label(l10n::text(ui.ctx(), body));
+                let (discarded, kept) = DialogFooter::new("Discard changes")
+                    .danger()
+                    .secondary("Keep editing")
+                    .show(ui);
+                discard = discarded;
+                (false, kept)
+            } else {
+                let body = "Save the changes to this document before opening another one?";
+                ui.label(l10n::text(ui.ctx(), body));
+                DialogFooter::new("Save changes")
+                    .secondary("Keep editing")
+                    .show_with_left(ui, |ui| {
+                        discard = Button::new("Discard changes").ghost().show(ui).clicked();
+                    })
+            }
+        })
+        .map_or((false, false), |response| response.inner);
+        if discard {
+            let replacing = self.replacing.take()?;
+            self.open_document(replacing.title, replacing.text);
+        } else if answer.0 {
+            let text = self.text.clone();
+            self.replacing.as_mut()?.saving = Some(text.clone());
+            return Some(StudyEditorAction::Save {
+                title: self.title.clone(),
+                text,
+            });
+        } else if answer.1 || !open {
+            self.replacing = None;
+        }
+        None
     }
 
     /// Takes the keys of the open completion list before the text sees them, while the text has
@@ -1166,6 +1289,110 @@ mod tests {
             assert_eq!(field(&h), opened, "{open:?}");
             press_z(&mut h, redo);
             assert_eq!(field(&h), format!("{opened}X"), "{open:?}");
+        }
+    }
+
+    #[test]
+    fn replacing_modified_text_asks_first() {
+        use egui::Modifiers;
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        type State = (StudyEditor, Vec<StudyEditorAction>);
+        // How the other document is asked for, and how the question is answered.
+        #[derive(Clone, Copy, Debug)]
+        enum Ask {
+            Examples,
+            Request,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Answer {
+            KeepEditing,
+            Escape,
+            Discard,
+            Save,
+        }
+        let kept = ("one", "first-edit", true);
+        let opened = ("two", "second", false);
+        let rows = [
+            (Ask::Examples, false, Answer::KeepEditing, kept),
+            (Ask::Request, false, Answer::Escape, kept),
+            (Ask::Examples, false, Answer::Discard, opened),
+            (Ask::Request, false, Answer::Save, kept),
+            (Ask::Examples, true, Answer::Discard, opened),
+        ];
+        for (ask, apply_only, answer, expected) in rows {
+            let row = format!("{ask:?} {apply_only} {answer:?}");
+            let mut editor = StudyEditor::new();
+            if apply_only {
+                editor = editor.with_apply_only();
+            }
+            editor.set_examples(vec![("two".into(), "second".into())]);
+            editor.open_document("one", "first");
+            let mut h = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(egui::vec2(600.0, 400.0))
+                .build_ui_state(
+                    |ui, (editor, actions): &mut State| {
+                        let action = editor.show(ui);
+                        if action != StudyEditorAction::None {
+                            actions.push(action);
+                        }
+                    },
+                    (editor, Vec::new()),
+                );
+            h.get_by_role(Role::MultilineTextInput).focus();
+            h.run();
+            h.get_by_role(Role::MultilineTextInput).type_text("-edit");
+            h.run();
+            match ask {
+                Ask::Examples => {
+                    h.get_by_label("Examples").click();
+                    h.run();
+                    h.get_by_label("two").click();
+                }
+                Ask::Request => h.state_mut().0.request_open("two", "second"),
+            }
+            h.run();
+            assert!(h.query_by_label("Unsaved changes").is_some(), "{row}");
+            assert_eq!(
+                h.query_by_label("Save changes").is_some(),
+                !apply_only,
+                "{row}"
+            );
+            match answer {
+                Answer::KeepEditing => h.get_by_label("Keep editing").click(),
+                Answer::Escape => h.key_press(Key::Escape),
+                Answer::Discard => h.get_by_label("Discard changes").click(),
+                Answer::Save => h.get_by_label("Save changes").click(),
+            }
+            h.run();
+            let (editor, actions) = h.state();
+            let shown = (editor.title(), editor.text(), editor.is_modified());
+            assert_eq!(shown, expected, "{row}");
+            assert!(h.query_by_label("Keep editing").is_none(), "{row}");
+            if answer == Answer::Save {
+                let save = StudyEditorAction::Save {
+                    title: "one".into(),
+                    text: "first-edit".into(),
+                };
+                assert_eq!(actions, &[save], "{row}");
+                h.state_mut().0.mark_saved("first-edit");
+                let editor = &h.state().0;
+                let shown = (editor.title(), editor.text(), editor.is_modified());
+                assert_eq!(shown, opened, "{row}");
+            } else if expected == kept {
+                // The text keeps its undo history.
+                h.get_by_role(Role::MultilineTextInput).focus();
+                h.run();
+                for (modifiers, text) in [
+                    (Modifiers::COMMAND, "first"),
+                    (Modifiers::COMMAND | Modifiers::SHIFT, "first-edit"),
+                ] {
+                    h.key_press_modifiers(modifiers, Key::Z);
+                    h.run();
+                    assert_eq!(h.state().0.text(), text, "{row}");
+                }
+            }
         }
     }
 }
