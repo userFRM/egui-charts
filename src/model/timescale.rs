@@ -424,10 +424,12 @@ impl TimeScale {
         self.right_offset
     }
 
-    /// Within 1.5 slots of the live edge, including future whitespace.
+    /// Within 1.5 slots of the live edge with the last slot in view: a view of future whitespace
+    /// alone, with the last slot past the plot's left edge, is not near it.
     #[cfg(feature = "widget")]
     pub(crate) fn is_near_live_edge(&self) -> bool {
         self.right_offset >= -1.5
+            && self.right_offset < (f64::from(self.width) - 1.0) / self.bar_spacing
     }
 
     /// Get current width

@@ -329,8 +329,8 @@ impl Trading {
             timezone: chart.display_timezone(),
             show_orders: display.show_orders,
             extend_lines: display.extend_lines,
-            line_width: 1.0,
-            line_length: 0.0,
+            line_width: display.line_width,
+            line_length: display.line_length,
             label_alignment: display.label_alignment,
             separate_labels: Some(display.separate_labels),
             show_positions: display.show_positions,
@@ -360,6 +360,7 @@ impl Trading {
             formatter: self.formatter.as_deref(),
             tick_size: tick,
             tick_tiers: market.tick_tiers,
+            pip_size: super::dom::pip_size(&market),
         };
         let mut shown_orders = self.orders.clone();
         if let Some(TradingLineAction::Modify(old, request)) = &self.pending
@@ -669,8 +670,8 @@ impl Trading {
                 timezone: chart.display_timezone(),
                 show_orders: true,
                 extend_lines: self.display.extend_lines,
-                line_width: 1.0,
-                line_length: 0.0,
+                line_width: self.display.line_width,
+                line_length: self.display.line_length,
                 label_alignment: self.display.label_alignment,
                 separate_labels: None,
                 show_positions: false,
@@ -699,6 +700,7 @@ impl Trading {
                 formatter: self.formatter.as_deref(),
                 tick_size: tick,
                 tick_tiers: market.tick_tiers,
+                pip_size: super::dom::pip_size(&market),
             };
             let mut order = Order::new(
                 OrderId::new("projected"),
@@ -2356,9 +2358,13 @@ mod tests {
             trading.poll(&ctx, &mut Toasts::new());
             let mut centres = Vec::new();
             for alignment in [Left, Center, Right] {
-                for extended in [false, true] {
+                for (extended, width, length) in
+                    [(false, 1.0, 0.0), (true, 1.0, 0.0), (false, 2.0, 0.5)]
+                {
                     trading.display.label_alignment = alignment;
                     trading.display.extend_lines = extended;
+                    trading.display.line_width = width;
+                    trading.display.line_length = length;
                     trading.display.separate_labels = extended;
                     let json = serde_json::to_string(&trading.display).unwrap();
                     assert_eq!(
@@ -2367,6 +2373,7 @@ mod tests {
                     );
                     let mut label = egui::Rect::NOTHING;
                     let mut line_start = f32::INFINITY;
+                    let mut widths = Vec::new();
                     for frame in 0..3 {
                         let output = ctx.run_ui(
                             egui::RawInput {
@@ -2401,6 +2408,7 @@ mod tests {
                                         && (points[1].y - y).abs() < 0.1 =>
                                 {
                                     line_start = line_start.min(points[0].x.min(points[1].x));
+                                    widths.push(stroke.width);
                                 }
                                 _ => {}
                             }
@@ -2410,12 +2418,20 @@ mod tests {
                     assert!(label.is_positive(), "order label");
                     let pane = chart.get_chart_mapping().rect;
                     assert!(pane.contains_rect(label));
-                    let expected = if extended { pane.left() } else { label.left() };
+                    let expected = if extended {
+                        pane.left()
+                    } else {
+                        label.left().min(pane.right() - length * pane.width())
+                    };
                     assert!(
                         (line_start - expected).abs() < 0.1,
-                        "line starts at {line_start}, expected {expected}"
+                        "{alignment:?} {length}: line starts at {line_start}, expected {expected}"
                     );
-                    if !extended {
+                    assert!(
+                        !widths.is_empty() && widths.iter().all(|w| *w == width),
+                        "{widths:?}"
+                    );
+                    if !extended && length == 0.0 {
                         centres.push(label.center().x);
                         match alignment {
                             Left => assert!((label.left() - pane.left() - 8.0).abs() < 0.1),
