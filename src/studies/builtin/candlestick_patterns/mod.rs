@@ -3077,6 +3077,35 @@ mod tests {
                 |input| input.id == "recent_labels" && input.value == InputValue::Toggle(false)
             )
         );
+        // Saved on origin/main 6a0c8346b, before the 14-candle seed, the RGB (41, 98, 255) bullish
+        // colour and the Doji pointer: each keeps its seed, colours and mark shape.
+        let hammer = r#"{"name":"Hammer - Bullish","inputs":[["trend",{"Choice":0}],["recent_labels",{"Toggle":true}],["atr_ready",{"Toggle":true}],["body_average",{"Choice":0}],["label_offset",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[33,150,243,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[3,15,25,26],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[2,9,15,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let restored = serde_json::from_str::<StudyTemplate>(hammer)
+            .unwrap()
+            .create()
+            .unwrap();
+        assert_eq!(
+            restored
+                .inputs()
+                .into_iter()
+                .find(|input| input.id == "body_average")
+                .map(|input| input.value),
+            Some(InputValue::Choice(0))
+        );
+        assert_eq!(restored.plot_style(0).color, palette::LIGHT_BLUE);
+        assert_eq!(
+            restored.plot_style(1).color,
+            Color32::from_rgba_premultiplied(3, 15, 25, 26)
+        );
+        let doji = r#"{"name":"Doji","inputs":[["recent_labels",{"Toggle":true}],["atr_ready",{"Toggle":true}],["label_offset",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.CandlestickPatterns.html","plots":[{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"Circles","visible":true},{"color":[12,13,14,26],"width":1.0,"pattern":"Solid","plot_type":"BackgroundColor","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[8,8,8,16],"untagged_plots":[0,1],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let restored = serde_json::from_str::<StudyTemplate>(doji)
+            .unwrap()
+            .create()
+            .unwrap();
+        assert_eq!(
+            restored.plot_style(0).plot_type,
+            crate::studies::PlotType::Circles
+        );
         let flat = walk((0..14).map(|i| 100.0 + f64::from(i % 2)));
         let dragonfly = with(flat.clone(), &[(100.0, 100.0625, 96.0, 100.0625)]);
         assert_eq!(
