@@ -2411,6 +2411,12 @@ impl Indicator for ConfiguredStudy {
     fn plot_shape_side(&self, line: usize) -> ShapeSide {
         self.study.plot_shape_side(line)
     }
+    fn plot_circles_beside(&self, line: usize) -> bool {
+        self.study.plot_circles_beside(line)
+    }
+    fn plot_baseline(&self, line: usize) -> f64 {
+        self.study.plot_baseline(line)
+    }
     fn plot_tooltip(&self, line: usize, bar: usize) -> Option<String> {
         self.study.plot_tooltip(line, self.inner_bar(bar)?)
     }

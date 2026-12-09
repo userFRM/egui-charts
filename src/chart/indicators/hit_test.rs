@@ -8,7 +8,7 @@ use super::projection::projection_rect;
 use crate::chart::coords::ChartMapping;
 use crate::chart::hit_test::{HIT_TOLERANCE, point_to_segment_distance};
 use crate::chart::rendering::PlotLayer;
-use crate::studies::{Indicator, PlotType};
+use crate::studies::{Indicator, PlotType, ShapeSide};
 use egui::{Pos2, Rect};
 
 /// Describes which indicator was hit by a click, and at which bar.
@@ -267,7 +267,7 @@ where
             PlotType::BackgroundColor => (click_pos.x - point.x).abs() <= bar_spacing * 0.5,
             PlotType::BarColor => false,
             PlotType::Histogram | PlotType::Columns => {
-                let baseline = value_to_y(0.0);
+                let baseline = value_to_y(indicator.plot_baseline(line_idx));
                 let baseline = if baseline.is_finite() {
                     baseline.clamp(rect.top(), rect.bottom())
                 } else {
@@ -293,7 +293,7 @@ where
                     || ((point.x..=next.x).contains(&click_pos.x) && {
                         let t = (click_pos.x - point.x) / (next.x - point.x);
                         let edge = point.y + t * (next.y - point.y);
-                        let baseline = value_to_y(0.0);
+                        let baseline = value_to_y(indicator.plot_baseline(line_idx));
                         let baseline = if baseline.is_finite() {
                             baseline.clamp(rect.top(), rect.bottom())
                         } else {
@@ -307,11 +307,18 @@ where
                 point_to_segment_distance(click_pos, point - half, point + half)
                     <= HIT_TOLERANCE + plot.width * 0.5
             }
-            PlotType::Circles | PlotType::Crosses | PlotType::Character(_) => {
+            PlotType::Crosses | PlotType::Character(_) => {
                 click_pos.distance(point) <= plot.width + HIT_TOLERANCE
             }
-            // Around the triangle where the renderer draws it, beside its value or on it.
-            PlotType::TriangleUp | PlotType::TriangleDown => {
+            // Around the shape where the renderer draws it, beside its value or on it.
+            PlotType::Circles | PlotType::TriangleUp | PlotType::TriangleDown => {
+                let side = if plot.plot_type != PlotType::Circles
+                    || indicator.plot_circles_beside(line_idx)
+                {
+                    side
+                } else {
+                    ShapeSide::Centred
+                };
                 let centre = crate::chart::rendering::triangle_centre(
                     point,
                     value,

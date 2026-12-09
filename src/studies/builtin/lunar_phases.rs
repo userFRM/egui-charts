@@ -20,13 +20,14 @@
 //! or after the last bar's interval, and a phase of a bar without finite prices, is not marked; a
 //! phase in a gap between bars, such as a weekend, belongs to the bar before it. A bar of more
 //! than a lunar half-month holds only its first phase of each kind. Lines, in order: new moon,
-//! at the low of its bar, full moon, at the high of its bar, then Waxing Moon and Waning Moon, two
-//! background colour plots that tint each bar's column of the pane. A bar takes the state after
-//! the last phase before the end of its interval, waxing after a new moon and waning after a full
-//! moon, with its close as the value; a bar whose interval ends after 2100-01-01 or before the
-//! first phase of 1900 is not tinted. Because which bars are marked and tinted depends on the bar
-//! times alone, paging more history in, scrolling or restoring the study never repeats or moves a
-//! phase.
+//! a circle above its bar holding the bar's high, full moon, a circle below its bar holding the
+//! bar's low, then Waxing Moon and Waning Moon, two background colour plots that tint each bar's
+//! column of the pane. A bar takes the state after the last phase before the end of its interval,
+//! waxing after a new moon and waning after a full moon, with its close as the value; a bar whose
+//! interval ends after 2100-01-01 or before the first phase of 1900 is not tinted. Because which
+//! bars are marked and tinted depends on the bar times alone, paging more history in, scrolling
+//! or restoring the study never repeats or moves a phase. On a chart interval of a month or
+//! longer, the study draws nothing and shows a notice instead.
 //!
 //! # Example
 //! ```
@@ -234,8 +235,8 @@ pub fn lunar_phases(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<LunarPhase> {
     }
 }
 
-/// Lunar phases: a marker at the low of the bar holding each new moon and at the high of the bar
-/// holding each full moon, and each bar tinted as the moon waxes or wanes.
+/// Moon Phases: a circle above the bar holding each new moon and below the bar holding each full
+/// moon, and each bar tinted as the moon waxes or wanes.
 #[derive(Clone, Debug)]
 pub struct LunarPhases {
     values: IndicatorValues,
@@ -244,6 +245,8 @@ pub struct LunarPhases {
     waxing_color: Color32,
     waning_color: Color32,
     visible: bool,
+    /// Shown, with no marks or tints, while the chart interval is a month or longer.
+    notice: Option<crate::studies::StudyTable>,
 }
 
 impl LunarPhases {
@@ -251,12 +254,14 @@ impl LunarPhases {
     pub fn new() -> Self {
         Self {
             values: IndicatorValues::new(),
-            new_color: palette::BLUE.gamma_multiply_u8(128),
-            full_color: palette::WHITE.gamma_multiply_u8(128),
+            // Opaque colours that stand out from both the light and the dark chart background.
+            new_color: palette::BLUE,
+            full_color: palette::GRAY,
             // Faint tints in the colours of the circles that start them.
             waxing_color: palette::BLUE.gamma_multiply_u8(13),
-            waning_color: palette::WHITE.gamma_multiply_u8(13),
+            waning_color: palette::GRAY.gamma_multiply_u8(13),
             visible: true,
+            notice: None,
         }
     }
 
@@ -276,8 +281,8 @@ impl LunarPhases {
         for &LunarPhase { phase, time } in phases.iter().filter(|p| p.time >= first) {
             let bar = data.partition_point(|b| b.time <= time) - 1;
             let (line, price) = match phase {
-                MoonPhase::New => (0, data[bar].low),
-                MoonPhase::Full => (1, data[bar].high),
+                MoonPhase::New => (0, data[bar].high),
+                MoonPhase::Full => (1, data[bar].low),
             };
             if values.value(line, bar).is_none() {
                 values.set_value(line, bar, price);
@@ -312,12 +317,12 @@ impl Default for LunarPhases {
 
 impl Indicator for LunarPhases {
     fn name(&self) -> &str {
-        "Lunar Phases"
+        "Moon Phases"
     }
 
     fn desc(&self) -> &str {
-        "Lunar Phases - New and full moons marked on the bars that hold them, and each bar tinted \
-         as the moon waxes or wanes"
+        "Moon Phases - New and full moons marked beside the bars that hold them, and each bar \
+         tinted as the moon waxes or wanes"
     }
 
     fn calculate(&mut self, data: &[Bar]) {
@@ -325,6 +330,15 @@ impl Indicator for LunarPhases {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
+        if self.notice.is_some() {
+            let mut values = IndicatorValues::missing(data.len());
+            if !data.is_empty() {
+                // All four columns exist, as in `compute`, so the legend keeps its lines.
+                values.set_value(3, 0, f64::NAN);
+            }
+            self.values = values;
+            return;
+        }
         let mut values = std::mem::take(&mut self.values);
         let finite = |b: &Bar| b.high.is_finite() && b.low.is_finite();
         // The last usable bar before the change owns the phases up to the first changed bar, and
@@ -362,13 +376,39 @@ impl Indicator for LunarPhases {
         line >= 2
     }
 
-    fn plot_text(&self, line: usize, bar: usize) -> Option<String> {
-        let text = match line {
-            0 => "New",
-            1 => "Full",
-            _ => return None,
-        };
-        self.values.value(line, bar).map(|_| text.to_owned())
+    fn plot_shape_side(&self, line: usize) -> crate::studies::ShapeSide {
+        // New moons sit above their bar and full moons below it, beyond the price they hold.
+        match line {
+            0 => crate::studies::ShapeSide::Above,
+            1 => crate::studies::ShapeSide::Below,
+            _ => crate::studies::ShapeSide::Centred,
+        }
+    }
+
+    fn plot_circles_beside(&self, line: usize) -> bool {
+        line < 2
+    }
+
+    fn set_bar_clock(&mut self, clock: &crate::model::BarClock) -> bool {
+        let long = clock.timeframe().is_some_and(|interval| {
+            interval.duration_ms() >= crate::model::Timeframe::Month1.duration_ms()
+        });
+        if long == self.notice.is_some() {
+            return false;
+        }
+        self.notice = long.then(|| crate::studies::StudyTable {
+            title: "Moon Phases".to_owned(),
+            columns: vec!["Interval".to_owned()],
+            rows: vec![vec![crate::studies::StudyCell::Text(
+                "Moon phases show on intervals shorter than 1M".into(),
+            )]],
+            ..Default::default()
+        });
+        true
+    }
+
+    fn table(&self) -> Option<&crate::studies::StudyTable> {
+        self.notice.as_ref()
     }
 
     fn values(&self) -> &IndicatorValues {
@@ -476,8 +516,8 @@ mod tests {
         assert!(lunar_phases(DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MAX_UTC).is_empty());
     }
 
-    /// The study marks a phase on the bar holding it, new moons at the low and full moons at the
-    /// high, and tints the bars waxing from the bar holding a new moon to the bar before the one
+    /// The study marks a phase on the bar holding it, new moons at the high and full moons at the
+    /// low, and tints the bars waxing from the bar holding a new moon to the bar before the one
     /// holding the next full moon and waning from there, the bars before the first phase in the
     /// state of the phase before them. A series with earlier bars loaded in front or later bars
     /// cut off marks and tints the same bars, once each, and each tint can be recoloured.
@@ -500,8 +540,8 @@ mod tests {
                     .filter_map(|(i, b)| study.values().value(line, i).map(|v| (b.time, v)))
                     .collect()
             };
-        assert_eq!(marked(&study, &bars, 0), [(utc(2024, 1, 11, 0, 0), 8.0)]);
-        assert_eq!(marked(&study, &bars, 1), [(utc(2024, 1, 25, 0, 0), 12.0)]);
+        assert_eq!(marked(&study, &bars, 0), [(utc(2024, 1, 11, 0, 0), 12.0)]);
+        assert_eq!(marked(&study, &bars, 1), [(utc(2024, 1, 25, 0, 0), 8.0)]);
         // A bar's interval ends at the next bar, so 24 January ends before the full moon and
         // 31 January before the new moon; the tints hold the close.
         let coloured =
@@ -514,8 +554,6 @@ mod tests {
             marked(&study, &bars, 3),
             coloured(0, 2).chain(coloured(13, 17)).collect::<Vec<_>>()
         );
-        assert_eq!(study.plot_text(1, 13).as_deref(), Some("Full"));
-        assert_eq!(study.plot_text(2, 3), None);
         let mut tail = LunarPhases::new();
         tail.calculate(&bars[2..]);
         for line in 0..4 {
@@ -544,7 +582,52 @@ mod tests {
         assert_eq!(study.plot_style(2), tint(Color32::from_rgb(1, 2, 3)));
         assert_eq!(
             study.plot_style(3),
-            tint(palette::WHITE.gamma_multiply_u8(13))
+            tint(palette::GRAY.gamma_multiply_u8(13))
         );
+    }
+
+    /// On a chart interval of a month or longer the study marks and tints nothing and shows a
+    /// notice; on a shorter one it draws, and switching back brings the marks back.
+    #[test]
+    fn study_draws_nothing_on_monthly_and_longer_intervals() {
+        use crate::model::{BarClock, Timeframe};
+        let bars: Vec<Bar> = (0..24)
+            .map(|i| utc(2022 + i / 12, 1 + (i % 12) as u32, 1, 0, 0))
+            .map(|t| Bar::new(t, 10.0, 12.0, 8.0, 11.0, 1.0))
+            .collect();
+        let drawn = |study: &LunarPhases| {
+            (0..4).any(|line| (0..bars.len()).any(|bar| study.values().value(line, bar).is_some()))
+        };
+        for (interval, supported) in [
+            (Timeframe::Month1, false),
+            (
+                Timeframe::Months(std::num::NonZeroU32::new(3).unwrap()),
+                false,
+            ),
+            (
+                Timeframe::Weeks(std::num::NonZeroU32::new(5).unwrap()),
+                false,
+            ),
+            (Timeframe::Week1, true),
+            (Timeframe::Day1, true),
+        ] {
+            let mut study = LunarPhases::new();
+            study.set_bar_clock(&BarClock::new(interval));
+            study.calculate(&bars);
+            assert_eq!(drawn(&study), supported, "{interval:?}");
+            assert_eq!(study.table().is_none(), supported, "{interval:?}");
+        }
+        let mut study = LunarPhases::new();
+        assert!(study.set_bar_clock(&BarClock::new(Timeframe::Month1)));
+        study.calculate(&bars);
+        assert_eq!(
+            study.table().map(|table| &table.rows[0][0]),
+            Some(&crate::studies::StudyCell::Text(
+                "Moon phases show on intervals shorter than 1M".into()
+            ))
+        );
+        assert!(study.set_bar_clock(&BarClock::new(Timeframe::Day1)));
+        study.calculate(&bars);
+        assert!(drawn(&study) && study.table().is_none());
     }
 }

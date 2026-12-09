@@ -593,8 +593,9 @@ mod selection_tests {
                         Some(ChartElementId::Series(SeriesId::MAIN)),
                     ),
                     (body, 2, Some(ChartElementId::Series(SeriesId::MAIN))),
+                    // The new moon's circle sits 6 px above the high it holds.
                     (
-                        Pos2::new(mapping.idx_to_x(2), mapping.price_to_y(bars[2].low)),
+                        Pos2::new(mapping.idx_to_x(2), mapping.price_to_y(bars[2].high) - 6.0),
                         2,
                         Some(ChartElementId::Indicator(SeriesId(2))),
                     ),

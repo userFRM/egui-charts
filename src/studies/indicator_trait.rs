@@ -498,13 +498,31 @@ pub trait Indicator: Send + ConcreteStudy {
     /// [`PlotType::TriangleDown`](super::PlotType::TriangleDown). A study whose triangles mark
     /// bars at their high or low returns [`ShapeSide::Above`](super::ShapeSide::Above) or
     /// [`ShapeSide::Below`](super::ShapeSide::Below), and each triangle is drawn a small gap
-    /// beyond its value, whichever way it points. Other plot types stay centred.
+    /// beyond its value, whichever way it points. Other plot types stay centred, except circles
+    /// where [`plot_circles_beside`](Self::plot_circles_beside) is true.
     /// [`ShapeSide::Centred`](super::ShapeSide::Centred), the default, centres each triangle on
     /// its value. The text of [`plot_text`](Self::plot_text) goes beyond the value on the same
     /// side, for every shape.
     fn plot_shape_side(&self, line: usize) -> super::ShapeSide {
         let _ = line;
         super::ShapeSide::Centred
+    }
+
+    /// Whether the circles of the zero-based output `line` are drawn beside their value on the
+    /// side [`plot_shape_side`](Self::plot_shape_side) names, as its triangles are, so that a
+    /// circle marking a bar's high or low never covers the bar. `false`, the default, centres
+    /// each circle on its value.
+    fn plot_circles_beside(&self, line: usize) -> bool {
+        let _ = line;
+        false
+    }
+
+    /// The value the columns, histogram bars and filled areas of the zero-based output `line`
+    /// grow from: 0, the default, or a level such as 1 for a ratio, from which a column grows up
+    /// for a larger value and down for a smaller one.
+    fn plot_baseline(&self, line: usize) -> f64 {
+        let _ = line;
+        0.0
     }
 
     /// The character a [`PlotType::Character`](super::PlotType::Character) plot of the zero-based

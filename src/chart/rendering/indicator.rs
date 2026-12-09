@@ -673,11 +673,14 @@ impl IndicatorRenderer {
                 plot.plot_type = PlotType::StepLine;
             }
             let joins = plot.plot_type.joins_gaps();
-            // Triangles that mark a bar's high or low are drawn beside their value.
+            // Triangles that mark a bar's high or low are drawn beside their value, and circles
+            // of a study that asks for it.
             let side = if matches!(
                 plot.plot_type,
                 PlotType::TriangleUp | PlotType::TriangleDown
-            ) {
+            ) || (plot.plot_type == PlotType::Circles
+                && indicator.plot_circles_beside(line_idx))
+            {
                 indicator.plot_shape_side(line_idx)
             } else {
                 ShapeSide::Centred
@@ -685,6 +688,7 @@ impl IndicatorRenderer {
             let label_side = indicator.plot_shape_side(line_idx);
             let mut color = plot.color;
             let offset = indicator.plot_offset(line_idx);
+            let baseline = price_scale.price_to_y(indicator.plot_baseline(line_idx));
             let source_start = display_start
                 .checked_add_signed(offset.saturating_neg())
                 .unwrap_or(0);
@@ -751,7 +755,7 @@ impl IndicatorRenderer {
                                 color,
                                 style,
                                 PlotStyle { color, ..plot },
-                                price_scale.price_to_y(0.0),
+                                baseline,
                             );
                             let last = points.last().copied();
                             points.clear();
@@ -778,7 +782,7 @@ impl IndicatorRenderer {
                         color,
                         style,
                         PlotStyle { color, ..plot },
-                        price_scale.price_to_y(0.0),
+                        baseline,
                     );
                     let last = points.last().copied();
                     points.clear();
@@ -846,14 +850,7 @@ impl IndicatorRenderer {
                 } else {
                     // Break the line if we have a None value
                     if !points.is_empty() {
-                        Self::draw_line(
-                            context,
-                            &points,
-                            color,
-                            style,
-                            plot,
-                            price_scale.price_to_y(0.0),
-                        );
+                        Self::draw_line(context, &points, color, style, plot, baseline);
                     }
                     points.clear();
                 }
@@ -887,7 +884,7 @@ impl IndicatorRenderer {
                         previous = point;
                     }
                     if plot.pattern != LineStyle::Solid {
-                        paint_study_plot(&painter, &extension, plot, price_scale.price_to_y(0.0));
+                        paint_study_plot(&painter, &extension, plot, baseline);
                     }
                 }
             }
@@ -913,14 +910,7 @@ impl IndicatorRenderer {
 
             // Draw final segment
             if !points.is_empty() {
-                Self::draw_line(
-                    context,
-                    &points,
-                    color,
-                    style,
-                    plot,
-                    price_scale.price_to_y(0.0),
-                );
+                Self::draw_line(context, &points, color, style, plot, baseline);
             }
             if diamonds {
                 // A diamond marks the first value and each change of value, so the first value in
@@ -2747,15 +2737,18 @@ mod tests {
         }
     }
 
-    /// Triangles that mark a bar at its high or low lie wholly outside the bar, beyond the price
-    /// they mark, on either scale direction and whichever way they point, and a click on the far
-    /// corner of one still selects its study. Prices map at 15 points a unit over 0 to 20: a
-    /// width-1 mark on a low of 6 (y 210) spans y 212 to 218 and one on a high of 12 (y 120)
-    /// spans 112 to 118.
+    /// Triangles, and Moon Phases circles, that mark a bar at its high or low lie wholly outside
+    /// the bar, beyond the price they mark, on either scale direction and whichever way they
+    /// point, and a click on the far corner or edge of one still selects its study. Prices map
+    /// at 15 points a unit over 0 to 20: a width-1 mark on a low of 6 (y 210) spans y 212 to 218
+    /// and one on a high of 12 (y 120) spans 112 to 118; a width-2 circle on a high of 12 is
+    /// centred 6 points above it, at y 114, and spans 112 to 116.
     #[test]
     fn bar_marks_lie_outside_the_bars_they_mark() {
         use crate::chart::indicators::hit_test_indicator;
-        use crate::studies::{BookerReversal, ConfiguredStudy, Reversal, WilliamsFractals};
+        use crate::studies::{
+            BookerReversal, ConfiguredStudy, LunarPhases, Reversal, WilliamsFractals,
+        };
         type Row = (
             &'static str,
             Box<dyn Indicator>,
@@ -2783,7 +2776,10 @@ mod tests {
             (11.0, 6.0, 8.0),
             (10.0, 7.0, 8.0),
         ];
-        let rows: [Row; 5] = [
+        // Daily bars from 8 January 2024: the new moon of 11 January in bar 3 and the full moon of
+        // 25 January in bar 17.
+        const MOON: &[(f64, f64, f64)] = &[(12.0, 6.0, 9.0); 18];
+        let rows: [Row; 7] = [
             (
                 "Reversal",
                 Box::new(Reversal::new(3)),
@@ -2820,6 +2816,20 @@ mod tests {
                 false,
                 &[(2, "above"), (2, "below")],
             ),
+            (
+                "Moon Phases",
+                Box::new(LunarPhases::new()),
+                MOON,
+                false,
+                &[(3, "above"), (17, "below")],
+            ),
+            (
+                "Moon Phases, inverted",
+                Box::new(LunarPhases::new()),
+                MOON,
+                true,
+                &[(3, "above"), (17, "below")],
+            ),
         ];
         let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 300.0));
         let mut wrong = Vec::new();
@@ -2828,7 +2838,8 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &(high, low, close))| {
-                    let time = Utc.timestamp_opt(i as i64 * 86_400, 0).unwrap();
+                    let time = Utc.with_ymd_and_hms(2024, 1, 8, 0, 0, 0).unwrap()
+                        + chrono::Duration::days(i as i64);
                     Bar::new(time, close, high, low, close, 1.0)
                 })
                 .collect();
@@ -2859,6 +2870,15 @@ mod tests {
                 .filter_map(|shape| match &shape.shape {
                     Shape::Path(path) if path.closed && path.points.len() == 3 => {
                         Some([path.points[0], path.points[1], path.points[2]])
+                    }
+                    // A circle by its top, centre and bottom.
+                    Shape::Circle(circle) => {
+                        let radius = egui::vec2(0.0, circle.radius);
+                        Some([
+                            circle.center - radius,
+                            circle.center,
+                            circle.center + radius,
+                        ])
                     }
                     _ => None,
                 })

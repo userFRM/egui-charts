@@ -3701,16 +3701,13 @@ fn pattern_backgrounds_lie_beneath_candles_marks_and_labels() {
     }
 }
 
-/// Separate labels drawn by a study on one side of a candle stack outward without overlapping,
-/// while separated same-direction marks keep their labels beside their own marks, in both scale
-/// directions, with each label's tooltip reachable.
+/// Separate labels drawn by a study on one side of a candle stack outward without overlapping, in
+/// both scale directions, with each label's tooltip reachable.
 #[cfg(feature = "studies")]
 #[test]
 fn combined_pattern_labels_on_one_side_do_not_overlap() {
     use crate::model::{Bar, BarData};
-    use crate::studies::{
-        CandlestickPatterns, ConfiguredStudy, Indicator, LunarPhases, PatternTrend,
-    };
+    use crate::studies::{CandlestickPatterns, ConfiguredStudy, Indicator, PatternTrend};
     use crate::widget::Chart;
     use chrono::{TimeZone, Utc};
     use egui::Event;
@@ -3877,67 +3874,66 @@ fn combined_pattern_labels_on_one_side_do_not_overlap() {
             }
         }
     }
+}
 
-    // Two separated same-direction marks on one bar keep their labels beside their own marks.
-    let lunar_bars = vec![
-        Bar::new(
-            Utc.with_ymd_and_hms(2023, 12, 1, 0, 0, 0).unwrap(),
-            120.0,
-            200.0,
-            100.0,
-            150.0,
-            1.0,
-        ),
-        Bar::new(
-            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
-            120.0,
-            200.0,
-            100.0,
-            150.0,
-            1.0,
-        ),
-    ];
-    for inverted in [false, true] {
-        let ctx = egui::Context::default();
-        let mut chart = Chart::new(BarData::from_bars(lunar_bars.clone()));
-        chart.config_mut().show_volume = false;
-        chart.chart_options.tooltip.enabled = false;
-        chart.price_scale_mut().options_mut().invert_scale = inverted;
-        chart.add_indicator(Box::new(LunarPhases::new()));
-        chart.fit_content();
-        frame(&ctx, &mut chart, 0.0, vec![Event::PointerGone]);
-        frame(&ctx, &mut chart, 0.1, vec![Event::PointerGone]);
-        let painted = shapes(&ctx, &mut chart, 0.2, vec![Event::PointerGone]);
+/// Default Moon Phases circles stand out from the pane on the dark theme and, after switching,
+/// on the light one, in two different colours and without captions.
+#[cfg(feature = "studies")]
+#[test]
+fn default_moon_phases_read_on_light_and_dark() {
+    use crate::model::{Bar, BarData};
+    use crate::studies::LunarPhases;
+    use crate::theme::Theme;
+    use crate::widget::Chart;
+    use chrono::{TimeZone, Utc};
+    use egui::Event;
+
+    // Daily bars from 1 January 2024: the new moon of 11 January and the full moon of 25 January.
+    let bars = (0..31)
+        .map(|day| {
+            let time =
+                Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap() + chrono::Duration::days(day);
+            Bar::new(time, 10.0, 12.0, 8.0, 11.0, 1.0)
+        })
+        .collect();
+    let ctx = egui::Context::default();
+    let mut chart = Chart::new(BarData::from_bars(bars));
+    chart.config_mut().show_volume = false;
+    chart.add_indicator(Box::new(LunarPhases::new()));
+    chart.fit_content();
+    let mut time = 0.0;
+    for (name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+        chart.set_theme(&ctx, &theme);
+        frame(&ctx, &mut chart, time, vec![Event::PointerGone]);
+        frame(&ctx, &mut chart, time + 0.1, vec![Event::PointerGone]);
+        let painted = shapes(&ctx, &mut chart, time + 0.2, vec![Event::PointerGone]);
+        time += 1.0;
         let map = chart.get_chart_mapping();
-        let x = map.idx_to_x(1);
-        let label = |wanted: &str| {
+        let fill = |bar: usize| {
             painted
                 .iter()
                 .find_map(|shape| match shape {
-                    Shape::Text(text) if text.galley.text() == wanted => {
-                        let rect = text.galley.rect.translate(text.pos.to_vec2());
-                        ((rect.center().x - x).abs() <= 1.0).then_some(rect)
+                    Shape::Circle(circle) if (circle.center.x - map.idx_to_x(bar)).abs() <= 1.0 => {
+                        Some(circle.fill)
                     }
                     _ => None,
                 })
-                .unwrap_or_else(|| {
-                    panic!("missing lunar label {wanted} at bar 1 (inverted={inverted})")
-                })
+                .unwrap_or_else(|| panic!("no circle at bar {bar} on {}", name))
         };
-        let rect_new = label("New");
-        let rect_full = label("Full");
-        assert!(
-            !rect_new.expand(2.0).intersects(rect_full.expand(2.0)),
-            "lunar inverted={inverted}: New {rect_new:?} overlaps Full {rect_full:?}"
-        );
-        for (wanted, rect, price) in [("New", rect_new, 100.0), ("Full", rect_full, 200.0)] {
-            let y_mark = map.price_to_y(price);
-            let above = y_mark - rect.bottom();
-            assert!(
-                0.0 < above && above < 30.0,
-                "lunar inverted={inverted}: {wanted} {rect:?} not just above y={y_mark} (above={above})"
-            );
+        let (new, full) = (fill(10), fill(24));
+        for (moon, color) in [("new", new), ("full", full)] {
+            let ratio = crate::theme::contrast(color, theme.chart.bg);
+            assert!(ratio >= 3.0, "{moon} moon {color:?} on {}: {ratio}", name);
         }
+        assert_ne!(new, full, "{}", name);
+        assert!(
+            !painted.iter().any(|shape| matches!(
+                shape,
+                Shape::Text(text) if matches!(text.galley.text(), "New" | "Full")
+            )),
+            "caption painted on {}",
+            name
+        );
     }
 }
 

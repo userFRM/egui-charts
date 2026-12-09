@@ -1261,9 +1261,10 @@ impl StudyTemplate {
                 template.settings.plots.push(declared.plot_style(2));
                 template.settings.fills = hidden_fills(&declared);
             }
-            // Lunar Phases drew only its two circles before it tinted the waxing and waning
-            // bars; hidden, the tints keep the styles they take once shown.
-            "Lunar Phases" if self.settings.plots.len() == 2 => {
+            // Moon Phases, listed as Lunar Phases before, drew only its two circles before it
+            // tinted the waxing and waning bars; hidden, the tints keep the styles they take once
+            // shown.
+            "Moon Phases" if self.settings.plots.len() == 2 => {
                 let declared = crate::studies::LunarPhases::new();
                 template
                     .settings
@@ -1272,6 +1273,9 @@ impl StudyTemplate {
                         visible: false,
                         ..declared.plot_style(line)
                     }));
+                if IndicatorFactory::renamed(&self.name) == Some(study) {
+                    template.name = study.to_owned();
+                }
             }
             // Volume drew three plots before its smoothing line; shown once a type is chosen.
             "Volume" if self.settings.plots.len() == 3 => {
@@ -5545,7 +5549,7 @@ mod tests {
     /// Booker levels saved as whole numbers restore as the same decimals. A Parabolic SAR saved
     /// with its two trend plots restores one, as the chart showed it. A Lunar Phases saved before
     /// it tinted the waxing and waning bars restores its circles as saved and the tints hidden,
-    /// and saving it again keeps them so.
+    /// and saving it again keeps them so; with two plots or four, it restores as Moon Phases.
     #[test]
     fn saved_studies_keep_the_plots_they_had_before_their_defaults_gained_more() {
         // Literal defaults saved on origin/main 834e0d769, before interval anchors and smoothing.
@@ -6433,7 +6437,7 @@ mod tests {
         expected
             .plots
             .extend(
-                [palette::BLUE, palette::WHITE].map(|color| crate::studies::PlotStyle {
+                [palette::BLUE, palette::GRAY].map(|color| crate::studies::PlotStyle {
                     color: color.gamma_multiply_u8(13),
                     width: 1.0,
                     pattern: crate::model::LineStyle::Solid,
@@ -6443,10 +6447,27 @@ mod tests {
             );
         expected.plot_variants.resize(4, Vec::new());
         assert_eq!(restored.settings(), expected);
-        let again = StudyTemplate::from_study(restored.as_ref())
-            .create()
-            .unwrap();
+        // Listed as Lunar Phases then, it restores, and saves again, as Moon Phases.
+        assert_eq!(
+            (restored.registered_name(), restored.name()),
+            ("Moon Phases", "Moon Phases")
+        );
+        let again = StudyTemplate::from_study(restored.as_ref());
+        assert_eq!(again.name, "Moon Phases");
+        let again = again.create().unwrap();
         assert_eq!(again.settings(), expected);
+        // Saved with all four plots, it takes the new name too.
+        let mut four = serde_json::to_value(&saved).unwrap();
+        four["settings"] = serde_json::to_value(&expected).unwrap();
+        let four: StudyTemplate = serde_json::from_value(four).unwrap();
+        assert_eq!(four.name, "Lunar Phases");
+        let restored = four.create().unwrap();
+        assert_eq!(restored.settings(), expected);
+        assert_eq!(restored.registered_name(), "Moon Phases");
+        assert_eq!(
+            StudyTemplate::from_study(restored.as_ref()).name,
+            "Moon Phases"
+        );
     }
 
     /// A Connors RSI saved with guides at 70, 50 and 30 and a Correlation Coefficient saved with
