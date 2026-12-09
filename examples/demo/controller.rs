@@ -3661,6 +3661,10 @@ impl DemoApp {
         for (preset, name, decimals, _) in PRESET_COLUMNS {
             self.watchlist.add_preset_column(preset, name, decimals);
         }
+        // Fixed rates for symbols a visitor adds in other currencies; the catalogue prices in USD.
+        for (currency, rate) in [("EUR", 1.08), ("GBP", 1.27), ("JPY", 0.0067)] {
+            self.watchlist.set_usd_rate(currency, Some(rate));
+        }
         let chart_symbol = self.chart.symbol().to_owned();
         let symbols: Vec<String> = self.watchlist.symbols().map(str::to_owned).collect();
         let mut selected = chart_symbol.clone();
@@ -6417,7 +6421,7 @@ mod tests {
 
     /// The advanced watchlist groups the catalogue's symbols under their exchange, type and
     /// currency, also a symbol added later, and lists a symbol outside the catalogue under Other.
-    /// It offers the column presets the demo supplies.
+    /// It offers the column presets the demo supplies and prices in US dollars.
     #[test]
     fn advanced_watchlist_groups_symbols_by_their_catalogue_details() {
         use eframe::App as _;
@@ -6564,6 +6568,8 @@ mod tests {
         click(&mut app, Role::Button, "Performance");
         assert!(painted(&mut app).contains(&"Perf 1M %".to_owned()));
         click(&mut app, Role::Button, "Overview");
+        click(&mut app, Role::CheckBox, "Prices in USD");
+        assert!(app.watchlist.usd_prices());
     }
 
     /// Notes open from the chart menu, a watchlist row's menu, Alt+N and All notes, each on its

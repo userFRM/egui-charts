@@ -301,7 +301,8 @@ enum SectionUndo {
 /// The wide view groups rows by section, exchange, instrument type, sector or currency from
 /// [`set_instrument`](Self::set_instrument), shows optional summary rows, and shows the host's
 /// numeric columns added with [`add_column`](Self::add_column), with tabs beside Overview for the
-/// [`WatchlistPreset`]s filled with [`add_preset_column`](Self::add_preset_column).
+/// [`WatchlistPreset`]s filled with [`add_preset_column`](Self::add_preset_column). Its Prices in
+/// USD switch converts prices with the host's [`set_usd_rate`](Self::set_usd_rate) rates.
 /// Each symbol has one flag in every list, kept while no list holds it, so it stays in its flag
 /// view until its flag is removed; removing it from a flag view removes its flag.
 pub struct WatchlistPanel {
@@ -320,6 +321,10 @@ pub struct WatchlistPanel {
     section: WatchlistSection,
     grouping: WatchlistGrouping,
     summary: bool,
+    /// US dollars per unit of each currency the host gave a rate for.
+    usd_rates: Vec<(String, f64)>,
+    /// Shows the wide view's prices in US dollars.
+    usd_prices: bool,
     /// Offers Add note in a row's menu.
     add_note: bool,
     groups: HashMap<String, InstrumentGroups>,
@@ -368,6 +373,8 @@ impl std::fmt::Debug for WatchlistPanel {
             .field("section", &self.section)
             .field("grouping", &self.grouping)
             .field("summary", &self.summary)
+            .field("usd_rates", &self.usd_rates)
+            .field("usd_prices", &self.usd_prices)
             .field(
                 "host_columns",
                 &self
@@ -421,6 +428,8 @@ impl WatchlistPanel {
             section: WatchlistSection::default(),
             grouping: WatchlistGrouping::default(),
             summary: false,
+            usd_rates: Vec::new(),
+            usd_prices: false,
             add_note: false,
             groups: HashMap::new(),
             host_columns: Vec::new(),
@@ -597,6 +606,37 @@ impl WatchlistPanel {
     /// symbol, including those under collapsed headings. Missing values are left out.
     pub fn set_summary(&mut self, summary: bool) {
         self.summary = summary;
+    }
+
+    /// Sets the value of one unit of `currency` in US dollars, such as `1.08` for `EUR`, used by
+    /// [Prices in USD](Self::set_usd_prices). Codes match as [`Instrument::currency`] codes do:
+    /// `eur` is `EUR`, while a code mixing cases names a minor unit and matches only itself, so
+    /// `GBp` needs its own rate (`0.0127` for a rate of `1.27` per pound). `None`, a non-finite or
+    /// a non-positive rate removes it. USD itself always converts at 1 and needs no rate.
+    pub fn set_usd_rate(&mut self, currency: &str, rate: Option<f64>) {
+        let currency = currency.trim();
+        if currency.is_empty() {
+            return;
+        }
+        self.usd_rates
+            .retain(|(code, _)| !crate::model::same_currency(code, currency));
+        if let Some(rate) = rate.filter(|rate| rate.is_finite() && *rate > 0.0) {
+            self.usd_rates.push((currency.to_owned(), rate));
+        }
+    }
+
+    /// Whether the wide view shows prices in US dollars.
+    pub fn usd_prices(&self) -> bool {
+        self.usd_prices
+    }
+
+    /// Shows Last, Chg, Ext and Ext chg of the wide view in US dollars, converted with the rates
+    /// of [`set_usd_rate`](Self::set_usd_rate), as its Prices in USD switch does. Sorting,
+    /// summaries and symbol navigation use the converted prices; a symbol without a currency or a
+    /// rate for it shows N/A there. Percent changes, volumes, host columns and the compact view
+    /// are unchanged.
+    pub fn set_usd_prices(&mut self, usd: bool) {
+        self.usd_prices = usd;
     }
 
     /// Offers Add note in a row's menu, off by default. The choice returns as
@@ -798,7 +838,16 @@ impl WatchlistPanel {
                     )
                 })
                 .map(|(c, d)| (c, *d)),
-            |c, s| table_value(c, s, &self.quotes, &self.host_columns),
+            |c, s| {
+                table_value(
+                    c,
+                    s,
+                    &self.quotes,
+                    &self.host_columns,
+                    (self.wide && self.usd_prices)
+                        .then_some((&self.groups, self.usd_rates.as_slice())),
+                )
+            },
             (self.wide && self.grouping != WatchlistGrouping::Sections)
                 .then_some(&group as GroupKey<'_>),
             |_| false,
@@ -945,6 +994,8 @@ impl WatchlistPanel {
             section,
             grouping,
             summary,
+            usd_rates,
+            usd_prices,
             groups,
             host_columns,
             flag_filter,
@@ -1334,6 +1385,7 @@ impl WatchlistPanel {
                         .response
                         .accessible_name(l10n::text(ui.ctx(), "Group by"));
                     ui.checkbox(summary, l10n::text(ui.ctx(), "Summary"));
+                    ui.checkbox(usd_prices, l10n::text(ui.ctx(), "Prices in USD"));
                 }
             });
             if !matches!(section, WatchlistSection::Table(_)) {
@@ -1600,8 +1652,19 @@ impl WatchlistPanel {
             .collect();
         let group_id = |label: &Option<String>| list_id.with(("collapsed_group", *grouping, label));
         let group = |symbol: &str| group_key(groups, *grouping, symbol);
-        let value =
-            |column: &TableColumn, symbol: &str| table_value(column, symbol, quotes, host_columns);
+        let usd = (wide.is_some() && *usd_prices).then_some((&*groups, usd_rates.as_slice()));
+        let value = |column: &TableColumn, symbol: &str| {
+            table_value(column, symbol, quotes, host_columns, usd)
+        };
+        // Decimals of a price figure at `rate` US dollars per unit: the instrument's while
+        // unconverted, else those of the last price; absent without a quote.
+        let price_precision = |symbol: &str, rate: f64| {
+            let last = quotes.get(symbol)?.last;
+            Some(match decimals.get(symbol) {
+                Some(&decimals) if rate == 1.0 => decimals,
+                _ => price_decimals(last * rate),
+            })
+        };
         let order = display_rows(
             &list.items,
             shown_sort.as_ref().map(|(c, d)| (c, *d)),
@@ -1716,12 +1779,7 @@ impl WatchlistPanel {
                         .unwrap_or(0),
                     TableColumn::Quote(_) => symbols
                         .iter()
-                        .filter_map(|s| {
-                            decimals
-                                .get(*s)
-                                .copied()
-                                .or_else(|| quotes.get(*s).map(|q| price_decimals(q.last)))
-                        })
+                        .filter_map(|s| price_precision(s, usd_factor(column, s, usd)?))
                         .max()
                         .unwrap_or(2),
                 };
@@ -1931,19 +1989,18 @@ impl WatchlistPanel {
                             for (at, column) in all_columns.iter().enumerate().skip(1) {
                                 let precision = match column {
                                     TableColumn::Quote(quote_column) => {
-                                        let Some(quote) = quotes.get(symbol.as_str()) else {
+                                        if !quotes.contains_key(symbol.as_str()) {
                                             continue;
-                                        };
+                                        }
                                         if *quote_column == WatchlistColumn::Volume {
                                             groups
                                                 .get(symbol.as_str())
                                                 .and_then(|details| details.volume_decimals)
                                                 .unwrap_or(0)
                                         } else {
-                                            decimals
-                                                .get(symbol.as_str())
-                                                .copied()
-                                                .unwrap_or_else(|| price_decimals(quote.last))
+                                            usd_factor(column, symbol, usd)
+                                                .and_then(|rate| price_precision(symbol, rate))
+                                                .unwrap_or(2)
                                         }
                                     }
                                     TableColumn::Host(name) => host_columns
@@ -1952,8 +2009,16 @@ impl WatchlistPanel {
                                         .map(|c| c.decimals)
                                         .unwrap_or(2),
                                 };
-                                let (text, color) =
-                                    cell_text(column, value(column, symbol), precision, &theme);
+                                // A figure without a rate to convert it is unavailable; a
+                                // missing figure keeps its dash.
+                                let unavailable = usd_factor(column, symbol, usd).is_none()
+                                    && table_value(column, symbol, quotes, host_columns, None)
+                                        .is_some();
+                                let (text, color) = if unavailable {
+                                    ("N/A".to_owned(), theme.ui.text_muted)
+                                } else {
+                                    cell_text(column, value(column, symbol), precision, &theme)
+                                };
                                 ui.new_child(
                                     egui::UiBuilder::new()
                                         .max_rect(cells[at])
@@ -2430,15 +2495,50 @@ fn flagged_symbols(lists: &[Watchlist], flag: WatchlistFlag) -> Vec<(usize, usiz
     found
 }
 
-/// The value of a quote or host column, absent for a missing field.
+/// The instrument details and US dollar rates that convert the price columns while Prices in
+/// USD is on.
+type UsdRates<'a> = Option<(&'a HashMap<String, InstrumentGroups>, &'a [(String, f64)])>;
+
+/// US dollars per unit of the figure `column` shows for `symbol`: 1 for a figure Prices in USD
+/// leaves alone (percentages, volumes, host columns, or the switch off) and for USD prices, the
+/// host's rate for the symbol's currency otherwise, and `None` without a currency or a rate.
+fn usd_factor(column: &TableColumn, symbol: &str, usd: UsdRates<'_>) -> Option<f64> {
+    let converted = matches!(
+        column,
+        TableColumn::Quote(
+            WatchlistColumn::Last
+                | WatchlistColumn::Change
+                | WatchlistColumn::ExtendedLast
+                | WatchlistColumn::ExtendedChange
+        )
+    );
+    let Some((groups, rates)) = usd.filter(|_| converted) else {
+        return Some(1.0);
+    };
+    let currency = groups.get(symbol)?.currency.as_deref()?.trim();
+    if crate::model::same_currency(currency, "USD") {
+        return Some(1.0);
+    }
+    rates
+        .iter()
+        .find(|(code, _)| crate::model::same_currency(code, currency))
+        .map(|&(_, rate)| rate)
+}
+
+/// The value of a quote or host column, in US dollars where `usd` converts it, absent for a
+/// missing field or rate.
 fn table_value(
     column: &TableColumn,
     symbol: &str,
     quotes: &HashMap<String, Quote>,
     host: &[HostColumn],
+    usd: UsdRates<'_>,
 ) -> Option<f64> {
     match column {
-        TableColumn::Quote(column) => column_value(*column, quotes.get(symbol)?),
+        TableColumn::Quote(quote_column) => Some(
+            column_value(*quote_column, quotes.get(symbol)?)? * usd_factor(column, symbol, usd)?,
+        )
+        .filter(|value| value.is_finite()),
         TableColumn::Host(name) => host
             .iter()
             .find(|c| c.name == *name)?
@@ -4887,6 +4987,107 @@ mod tests {
         h.run();
         assert!(texts(&h).contains(&"Last".into()));
         assert!(h.query_by_label("Risk").is_none());
+    }
+
+    /// Prices in USD converts the price columns with the host's rates, sorts, summarises and
+    /// steps through the converted prices, marks symbols without a currency or rate N/A, and
+    /// leaves percentages and the compact view alone.
+    #[test]
+    fn usd_prices_convert_sort_and_summarise_with_host_rates() {
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut panel = WatchlistPanel::new(vec![Watchlist::from_text("List", "EUA,USA,GBX,NOC")]);
+        for (symbol, currency) in [("EUA", "EUR"), ("USA", "USD"), ("GBX", "GBp")] {
+            let mut instrument = Instrument::new(symbol);
+            instrument.currency = Some(currency.into());
+            panel.set_instrument(&instrument);
+        }
+        for (symbol, last, prior) in [
+            ("EUA", 100.0, 90.0),
+            ("USA", 105.0, 100.0),
+            ("GBX", 500.0, 510.0),
+            ("NOC", 50.0, 50.0),
+        ] {
+            panel.set_quote(symbol, Quote::new(last, prior, Default::default()));
+        }
+        panel.set_price_decimals("USA", 3);
+        // GBp is not GBP, and a NaN rate is no rate.
+        panel.set_usd_rate("eur", Some(1.1));
+        panel.set_usd_rate("GBP", Some(1.25));
+        panel.set_usd_rate("JPY", Some(f64::NAN));
+        panel.set_summary(true);
+        panel.set_grouping(WatchlistGrouping::None);
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(vec2(1200.0, 600.0))
+            .build_ui_state(
+                |ui, panel: &mut WatchlistPanel| {
+                    panel.show_wide(ui, &WatchlistDetails::default());
+                },
+                panel,
+            );
+        let texts = |h: &Harness<'_, WatchlistPanel>| {
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let order = |h: &Harness<'_, WatchlistPanel>| {
+            texts(h)
+                .into_iter()
+                .filter(|s| ["EUA", "USA", "GBX", "NOC"].contains(&s.as_str()))
+                .collect::<Vec<_>>()
+        };
+        h.run();
+        h.get_by_role_and_label(Role::ColumnHeader, "Last").click();
+        h.run();
+        assert_eq!(order(&h), ["NOC", "EUA", "USA", "GBX"]);
+        h.get_by_role_and_label(Role::CheckBox, "Prices in USD")
+            .click();
+        h.run();
+        assert!(h.state().usd_prices());
+        // 105 < 100 x 1.1 = 110, then the symbols without a rate in list order.
+        assert_eq!(order(&h), ["USA", "EUA", "GBX", "NOC"]);
+        let painted = texts(&h);
+        // EUA: 110.00 and 10 x 1.1, its percent change 10 / 90 as before. USA keeps its three
+        // decimals. GBX keeps its percent change -10 / 510.
+        for shown in ["110.00", "+11.00", "+11.11%", "105.000", "+5.000", "-1.96%"] {
+            assert!(painted.contains(&shown.into()), "{shown}: {painted:?}");
+        }
+        assert_eq!(painted.iter().filter(|text| *text == "N/A").count(), 4);
+        // Last over 105 and 110 with the most decimals of the two.
+        for (summary, expected) in [
+            ("Average", "107.500"),
+            ("Median", "107.500"),
+            ("Minimum", "105.000"),
+            ("Maximum", "110.000"),
+        ] {
+            let at = painted.iter().position(|text| text == summary).unwrap();
+            assert_eq!(painted[at + 1], expected, "{summary}");
+        }
+        h.state_mut().set_selected("USA");
+        assert_eq!(
+            h.state_mut().select_next_symbol(),
+            WatchlistAction::SelectSymbol("EUA".into())
+        );
+        let mut compact = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(vec2(400.0, 600.0))
+            .build_ui_state(
+                |ui, panel: &mut WatchlistPanel| {
+                    panel.show(ui);
+                },
+                std::mem::take(h.state_mut()),
+            );
+        compact.run();
+        assert!(compact.state().usd_prices());
+        let painted = texts(&compact);
+        assert!(painted.contains(&"100.00".into()), "{painted:?}");
+        assert!(!painted.contains(&"N/A".into()), "{painted:?}");
     }
 
     /// The Vol column and its summaries write volumes with the instrument's volume decimals, and
